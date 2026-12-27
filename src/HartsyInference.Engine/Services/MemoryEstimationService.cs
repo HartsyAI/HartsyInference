@@ -12,6 +12,7 @@ using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.DeepSeekV41;
+using HartsyInference.ModelAssets.Checkpoints;
 
 namespace HartsyInference.Engine.Services;
 
@@ -66,8 +67,22 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         VramPolicy policy = VramPolicyRegistry.Resolve(backend, request.Vram);
         if (spec.Modality == Modality.Mesh)
             return Task.FromResult(AssessMesh(MeshService.IdOf(spec), new MeshRequest { Memory = request.Memory }, request.Vram));
-        if (spec.Modality == Modality.Text && TextMemoryProfile.Handles(spec.LocalPath))
-            return Task.FromResult(TextFit(spec.LocalPath!, policy, ResolveTextLimits(_engine.MemoryPolicy, request)));
+        if (spec.Modality == Modality.Text && Directory.Exists(spec.LocalPath)
+            && HfCheckpointDirectory.TryProbe(spec.LocalPath) is { } directory)
+        {
+            MemoryPolicy limits = ResolveTextLimits(_engine.MemoryPolicy, request);
+            string selector = BackendFactory.CanonicalDeviceKey(request.Text?.Device ?? _engine.BackendSelector);
+            if (HfTextDirectoryLoader.ValidateHostRoute(directory, limits, selector, request.Text?.Placement))
+            {
+                if (directory.ModelType == DeepSeekV41Config.ModelType)
+                    return Task.FromResult(TextFit(spec.LocalPath, policy, limits));
+                return Task.FromResult(new MemoryFit
+                {
+                    Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier,
+                    Reason = $"The {directory.ModelType} directory runs on CPU and has no host memory forecast.",
+                });
+            }
+        }
         if (spec.Modality == Modality.Text && GgufPlacementDevice(spec.LocalPath) is string device)
             return Task.FromResult(GgufTextFit(spec.LocalPath!, device, policy, request));
 

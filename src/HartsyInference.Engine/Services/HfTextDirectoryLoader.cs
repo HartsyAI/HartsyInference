@@ -16,7 +16,10 @@ using HartsyInference.LLM.OutputParsing;
 using HartsyInference.LLM.Models.Spark;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
+using HartsyInference.Core.Configuration;
 using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Engine.Services;
@@ -24,6 +27,24 @@ namespace HartsyInference.Engine.Services;
 /// <summary>Opens a Hugging Face safetensors directory for the Text path; the host reference models (DeepSeek-V4.1, ERNIE-5.5, Maxwell, Kimi K3.1, Hy4 Flash, glm5_next), stateful families (LFM3, Spark-X) and MiniMax-M3 are recognised.</summary>
 internal static class HfTextDirectoryLoader
 {
+    /// <summary>These directory executors always replace the slot backend with a CPU backend.
+    /// Validate that route before evicting or reusing a model, even for a slot named after a GPU.</summary>
+    internal static bool ValidateHostRoute(HfCheckpointInfo info, MemoryPolicy limits, string device, string? placement)
+    {
+        bool deepSeek = info.ModelType == DeepSeekV41Config.ModelType;
+        if (!deepSeek && !IsHy4Flash(info) && !IsQwen4(info) && info.ModelType != MiniMaxM3HfConfigReader.ModelType)
+            return false;
+        if (!limits.AllowsCpuCompute || limits.Mode is not null || limits.SplitMode is not null || limits.SplitRatios is not null
+            || limits.PrimaryDevice is not null || device.Contains('+')
+            || (!limits.AllowsCpuFallback && device != "cpu")
+            || TextPlacementModes.Parse(placement ?? EngineKnobs.TextPlacement.Value) != TextPlacementMode.Auto)
+            throw new NotSupportedException($"The {info.ModelType} directory loader runs only on CPU. The requested placement does not permit that route.");
+        if (deepSeek) DeepSeekV41HostPlanner.DemandSupported(limits);
+        else if (limits.RamLimitBytes.HasValue || limits.RamReserveBytes.HasValue || limits.ExpertCacheRamBytes.HasValue || !limits.AllowsStorage)
+            throw new NotSupportedException($"The {info.ModelType} CPU loader has no profile for enforcing the requested host or storage constraints.");
+        return true;
+    }
+
     /// <summary>The <c>model_type</c> of a Kimi K3.1 checkpoint.</summary>
     internal const string KimiK31ModelType = "kimi_k31";
 

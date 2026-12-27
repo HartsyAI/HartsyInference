@@ -1,0 +1,68 @@
+using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+
+namespace HartsyInference.Engine.Tests.Placement;
+
+/// <summary>Scheduling eligibility is evaluated after resolving both server and request policies on cold and warm calls.</summary>
+public sealed class TextSchedulerAdmissionTests
+{
+    private static TextRequest Ordinary => new() { Messages = [], RawTokenIds = [1, 2], MaxTokens = 8 };
+
+    [Fact]
+    public void UnconstrainedAutoAndDevicePreferencesRemainEligibleForBatching()
+    {
+        Assert.True(TextService.ScheduledRouteAllowed(Ordinary, false));
+        MemoryPolicy policy = new() { Mode = "auto", Devices = ["cuda:0"], VramLimit = "auto", Retention = "keep" };
+        TextRequest resolved = TextService.ResolveMemory(Ordinary, policy, "cuda:0");
+        Assert.True(TextService.ScheduledRouteAllowed(resolved, false));
+    }
+
+    [Fact]
+    public void EveryResolvedBudgetUsesThePipelineForBothColdAndLongerWarmRequests()
+    {
+        MemoryPolicy[] budgets =
+        [
+            new() { VramLimit = "8GiB" }, new() { RamLimit = "16GiB" },
+            new() { VramReserve = "2GiB" }, new() { RamReserve = "512MiB" },
+            new() { PinnedRamLimit = "0" }, new() { ExpertCacheVram = "1GiB" }, new() { ExpertCacheRam = "0" },
+        ];
+        foreach (MemoryPolicy budget in budgets)
+        {
+            TextRequest cold = TextService.ResolveMemory(Ordinary with { Memory = budget }, null, "cuda:0");
+            TextRequest warm = TextService.ResolveMemory(Ordinary with { MaxTokens = 16384, Memory = new() }, budget, "cuda:0");
+            Assert.False(TextService.ScheduledRouteAllowed(cold, false));
+            Assert.False(TextService.ScheduledRouteAllowed(warm, false));
+        }
+    }
+
+    [Fact]
+    public void WarmBudgetedPreviewLeavesAnActiveSchedulersLeaseIntact()
+    {
+        using InferenceEngine engine = new("cpu");
+        TextService text = (TextService)engine.Text;
+        TextDeviceSlot slot = text.EnsureSlot("cpu");
+        TextPlacement placement = new(TextPlacementMode.Cpu, true, ["cpu"], 0, 0, 0, "loaded")
+        {
+            Transformer = new TransformerContext(32768, 4, 8192, 256, 512, 1024),
+        };
+        slot.PlannedPlacement = placement;
+        slot.EnterLease();
+        try
+        {
+            TextRequest request = Ordinary with { Memory = new MemoryPolicy { RamLimit = "8GiB" } };
+            TextPlacement preview = text.PreviewLoaded(new LoadedModelPlacement("cpu", "test.gguf", placement), request);
+            Assert.False(preview.Feasible);
+            Assert.True(preview.TelemetryMissing);
+            Assert.Contains("busy", preview.Reason);
+            Assert.False(slot.WaitForLeases(TimeSpan.Zero));
+            Assert.Same(placement, slot.PlannedPlacement);
+        }
+        finally
+        {
+            slot.ExitLease();
+        }
+        Assert.True(slot.WaitForLeases(TimeSpan.Zero));
+    }
+}

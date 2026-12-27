@@ -3,6 +3,7 @@ using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.ModelAssets.Checkpoints;
 
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
 
@@ -22,6 +23,27 @@ public sealed class SpecializedAdmissionTests
         Assert.Equal(2 * GiB, limits.RamLimitBytes);
         Assert.Equal(GiB, limits.RamReserveBytes);
         Assert.False(limits.AllowsCpuCompute);
+    }
+
+    [Theory]
+    [InlineData("hy_v4_flash")]
+    [InlineData("qwen4_moe")]
+    [InlineData("deepseek_v41")]
+    [InlineData("minimax_m3_vl")]
+    public void GpuNamedSlotCannotBypassHostOnlyDirectoryPolicy(string type)
+    {
+        HfCheckpointInfo info = new("fixture", "config.json", null, null, type, null);
+        bool Check(MemoryPolicy limits, string device = "cuda:0", string? mode = "auto") =>
+            HfTextDirectoryLoader.ValidateHostRoute(info, limits, device, mode);
+        Assert.True(Check(new()));
+        Assert.True(Check(new() { CpuFallback = "off" }, "cpu"));
+        Assert.Throws<NotSupportedException>(() => Check(new() { CpuCompute = "off" }));
+        Assert.Throws<NotSupportedException>(() => Check(new() { Mode = "gpu" }));
+        Assert.Throws<NotSupportedException>(() => Check(new() { CpuFallback = "off" }));
+        Assert.Throws<NotSupportedException>(() => Check(new(), mode: "gpu"));
+        Assert.Throws<NotSupportedException>(() => Check(new(), "cuda:0+cuda:1"));
+        Assert.False(HfTextDirectoryLoader.ValidateHostRoute(info with { ModelType = "maxwell_moe" },
+            new() { Mode = "gpu" }, "cuda:0", "gpu"));
     }
 
     [Fact]

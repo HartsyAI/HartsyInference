@@ -607,16 +607,27 @@ public sealed partial class TextService : ITextService, IDisposable
         return outcome;
     }
 
-    /// <summary>Whether a request may take a slot's scheduler. A prefix-cache request stays on the pipeline, since the scheduler keeps no retained sequences; an image goes to the vision path; and AlwaysFreeMemory unloads the slot after its request, which only the pipeline does.</summary>
+    /// <summary>Only the fixed-cache pipeline admits individual requests against their resolved limits and reserves.
+    /// It drains outstanding scheduler leases before allocating. Keep an idle scheduler for later unconstrained requests.</summary>
     internal static bool ScheduledRouteAllowed(TextRequest request, bool hasImage) =>
         request.PrefixCacheKey is not { Length: > 0 } && request.AlwaysFreeMemory != true && !hasImage
-        && request.ForcedTokenIds is null && request.PrefixCacheCapacityHint is null && !request.ReturnTokenScores;
+        && request.ForcedTokenIds is null && request.PrefixCacheCapacityHint is null && !request.ReturnTokenScores
+        && !RequiresRequestAdmission(request.Memory);
+
+    /// <summary>The paged scheduler draws from an independent shared budget. A device preference alone does not constrain its pages.</summary>
+    private static bool RequiresRequestAdmission(MemoryPolicy? memory) =>
+        memory is not null && (memory.VramLimitBytes.HasValue || memory.RamLimitBytes.HasValue
+            || memory.VramReserveBytes.HasValue || memory.RamReserveBytes.HasValue || memory.PinnedRamLimitBytes.HasValue
+            || memory.ExpertCacheVramBytes.HasValue || memory.ExpertCacheRamBytes.HasValue);
+
+    // Engine-wide limits apply to every request. Avoid constructing a pool nobody can use.
+    private bool SchedulerEnabled => EngineKnobs.ContinuousBatching.Value && !RequiresRequestAdmission(_engine.MemoryPolicy);
 
     /// <summary>The continuous-batching scheduler for a model just loaded on <paramref name="slot"/>, or null when the knob is off or the model cannot batch its decode (the pipeline serves it then). Rounds take the device gate on <paramref name="gateOrdinals"/>; a host-backed model passes none, and its rounds run ungated.</summary>
     private DynamicBatchScheduler? CreateScheduler(TextDeviceSlot slot, IGenerationModel model, ILlmTokenizer tokenizer,
         IChatTemplate template, PagedKvPool? pool, IReadOnlyList<int> gateOrdinals)
     {
-        if (!EngineKnobs.ContinuousBatching.Value || !model.Capabilities.SupportsBatchDecode) return null;
+        if (!SchedulerEnabled || !model.Capabilities.SupportsBatchDecode) return null;
         int[] ordinals = [.. gateOrdinals.Where(o => o >= 0)];
         // A device round takes the engine's round gate (the server's shared queue, when one is set) and then the device gate: the order the pipeline
         // uses too, so the two cannot deadlock. A host-backed round takes neither.
@@ -642,7 +653,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>The scheduler for a freshly loaded GGUF transformer, drawing from a KV pool sized by the engine's KV budget. Allocates nothing when the knob is off.</summary>
     private DynamicBatchScheduler? CreateGgufScheduler(TextDeviceSlot slot, string deviceKey, GgufLanguageModel model, IBackend backend)
     {
-        if (!EngineKnobs.ContinuousBatching.Value) return null;
+        if (!SchedulerEnabled) return null;
         TransformerConfig cfg = model.Config;
         // A looped stack needs a pool sized for every visit, and its decode is not batched: it runs on the sequential pipeline.
         if (cfg.LoopCount > 1) return null;
@@ -661,7 +672,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// pooled sequence can run any loop count a request asks for.</summary>
     private DynamicBatchScheduler? CreateLoopedScheduler(TextDeviceSlot slot, string deviceKey, LoopedLanguageModel model, IBackend backend)
     {
-        if (!EngineKnobs.ContinuousBatching.Value) return null;
+        if (!SchedulerEnabled) return null;
         LoopedTransformerConfig cfg = model.Config;
         int slots = LoopedSchedule.MaxSlotCount(cfg);
         int[] headDimPerLayer = new int[slots];
@@ -1373,11 +1384,11 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>Loads a Hugging Face text directory: a host reference model (DeepSeek-V4.1, ERNIE-5.5, Kimi K3.1), a stateful family, or
     /// MiniMax-M3. DeepSeek-V4.1 keeps its weights on the host, so its slot gets a CPU backend whatever device was asked for.</summary>
-    private void LoadHfDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path, MemoryPolicy limits, CancellationToken cancel)
+    private void LoadHfDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path, MemoryPolicy limits, string? placement, CancellationToken cancel)
     {
+        HfTextDirectoryLoader.ValidateHostRoute(checkpoint, limits, deviceKey, placement);
         HfTextDirectoryLoader.RequireSupported(checkpoint);
         bool deepSeek = checkpoint.ModelType == DeepSeekV41Config.ModelType;
-        if (deepSeek) DeepSeekV41HostPlanner.DemandSupported(limits);
         if (KeepsLoadedModel(slot, path, hfDirectory: true))
         {
             if (deepSeek && slot.ResidencyPlan is null && (limits.RamLimitBytes.HasValue || limits.RamReserveBytes.HasValue || !limits.AllowsStorage))
@@ -2262,7 +2273,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 LoadMossVl(slot, deviceKey, path, request);
                 return;
             }
-            LoadHfDirectory(slot, deviceKey, hfCheckpoint, path, policy, cancel);
+            LoadHfDirectory(slot, deviceKey, hfCheckpoint, path, policy, request.Placement, cancel);
             return;
         }
         if (KeepsLoadedModel(slot, path, hfDirectory: false))
