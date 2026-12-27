@@ -33,15 +33,17 @@ On profiled CUDA text paths a cold Auto plan first selects a route with temporar
 | Route | Admission and execution | Evidence still needed |
 |---|---|---|
 | Qwen35 dense and MoE GGUF | Single CUDA device, profiled CPU expansion, resident Vulkan with the backend's packed format list. Auto can choose an allowed GPU and can fall back to CPU on an unpinned Auto backend. A typed upload OOM can reduce an automatic expert cache once before generation. | Real 35B and other mixed-quant MoE loads, cache hit ratios, storage bandwidth, sustained concurrent traffic, F16 KV growth and large media prompts. No recurrent multi-device split. |
-| Plain CPU Llama and Granite MoE GGUF | Read all shard lengths and tensor shapes. Charge widened weights, projection copies, F32 KV and the larger of prefill or the prefix shrink copy. The loader checks physical memory and Windows commit separately. An unpinned Auto backend may use this slower path. | Mixed-format, tied and sharded synthetic fixtures execute the loader's real weight preparation. Local Granite preview and refusal agree. Additional layouts, fused Granite stacks and attached projectors have no CPU transformer profile. |
+| Plain CPU Llama, Qwen2, Qwen3 and Granite MoE GGUF | Read all shard lengths and tensor shapes. Charge widened weights, projection copies, F32 KV and the larger of prefill or the prefix shrink copy. The loader checks physical memory and Windows commit separately. An unpinned Auto backend may use this slower path. | Mixed-format, tied and sharded synthetic fixtures execute the loader's real weight preparation. Local Granite preview and refusal agree. Additional layouts, fused Granite stacks and attached projectors have no CPU transformer profile. |
 | Ordinary CUDA transformers | Single, supported MoE CPU offload and contiguous byte-weighted layer splits. Exact profiles charge the final head, KV and a full prefill per stage. Forced devices and ratios constrain selection. | Two-card Llama and Granite checked on the initial draft. Remaining gaps include live peak sampling, shared memory, peer-link scoring and tensor-parallel forecasts. Conservative packed host guard retained. |
 | Qwen4 | Existing per-layer expert, attention and recurrent-state calculations used for CUDA stages. Unsupported per-stage cache overrides or ratios produce a diagnostic. | Multi-GPU execution with this patch, cold image tower and storage traces. |
 | Image and video | Existing recipe profiles and streaming floors, phase claims under device gates, explicit retention, host and GPU budgets. | Profiles for header-only recipes, per-device caps on sharded recipes, allocator enforcement and eviction under sustained concurrency. |
-| Vision and embeddings | Primary-device services check GPU allowlists, CPU execution and fallback before loading. Generative perception forwards memory settings to its image pipeline. | Primary-only encoders have no verified byte profile. An applicable hard budget gets an unsupported diagnostic. |
+| Vision and embeddings | Primary-device services check GPU allowlists, CPU execution and fallback before loading. Generative perception forwards memory settings to its image pipeline. | DINOv3 ViT-L/16 CPU has a single-image profile. Other primary-only encoders lack verified byte profiles. Hard limits that cannot be checked get an unsupported diagnostic. |
 | Directory checkpoints and specialized GGUF loaders | Directory preview and load check the same policy before reuse or eviction. DeepSeek retains its dedicated host plan. Unsupported hard limits on unprofiled paths are refused. | Model-specific byte profiles for the remaining directory loaders, tensor parallelism and nonhybrid Vulkan. |
 | Audio and other services | Known audio runner sizes participate in admission. Existing specialized profiles and fallback paths remain. Unsupported restrictions on participating paths are rejected. | Dedicated profiles and executor integration for the rest of the catalog, real runs per checkpoint and all backends. |
 
 A CPU Granite 3.0 1B A400M Instruct Q4_K_M request on Windows had 14 prompt tokens and an 8-token output budget. Preview and a load with a 1 MiB limit reported 6.42 GiB required. This includes the 821,845,024-byte mapping, F32 storage, 23 KV rows, prefill and 512 MiB headroom. The preview saw 4.98 GiB free. This was a real header and an early refusal. No generation was attempted under that limit.
+
+The CPU check also read both Qwen2.5 Coder 7B Instruct quantizations on the RAID. Their headers report a single file with `split.count=0`. At 44 KV rows the Q4_K_M file needed 49.14 GiB and Q6_K needed 50.60 GiB. Both copies of the dense Qwen3 4B Q4_K_M checkpoint needed 26.61 GiB for 23 rows. These are CPU projections, including full conversion of the packed weights and copies for fused projections. Live RAM was below each requirement.
 
 The policy expresses admission limits. It cannot force a driver allocation limit, guarantee that a mapped page stays resident, or make another process release memory. Candidate preference is deterministic and favors resident execution. A calibrated latency model, storage prefetch tuning, automatic context reduction and general allocator recovery remain open. The planner does not intentionally cut a requested prompt or response to fit. The supported projections still depend on backend workspace estimates and incomplete media-token information outside the single-image Qwen35 path.
 
@@ -51,12 +53,12 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 
 | CPU lane | Passed | Skipped |
 |---|---:|---:|
-| Core | 1,189 | 2 |
+| Core | 1,193 | 2 |
 | ModelAssets | 646 | 4 |
-| LLM | 2,037 | 14 |
-| Engine | 3,296 | 33 |
-| API | 320 | 10 |
-| CLI | 258 | 9 |
+| LLM | 2,036 | 15 |
+| Engine | 3,462 | 33 |
+| API | 324 | 10 |
+| CLI | 267 | 9 |
 | Diffusion | 1,788 | 20 |
 | Audio | 1,179 | 21 |
 | ThreeD | 1,457 | 1 |
@@ -66,7 +68,7 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | World | 89 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **12,631** | **115** |
+| **Total** | **12,813** | **116** |
 
 With continuous batching enabled, a request with a memory budget uses the fixed pipeline after scheduled work drains. The warm forecast counts both retained prefixes and allocated scheduler buffers against the limit. Freeing the page indices leaves those buffers allocated. A regression grows two unequal layers, returns every page, and checks admission at the exact limit and one byte below it. Host-only directory executors validate the resolved policy before switching models.
 
@@ -87,6 +89,6 @@ The last engine run used serial collections after one parallel run failed the wa
 
 The GPU integration filter includes both CUDA and Vulkan tests. The first parallel diffusion attempt was excluded. The serial diffusion and audio runs hit inactivity limits during `WanActivationPeakGpuTests.TheForwardsActivationsFitTheirReserve` and the real-checkpoint YuE2 LoRA swap. The remaining cases ran separately with the earlier test sequences excluded. The integration counts describe that original run and exclude separate CLI checks, the two-card reference and diagnostic reruns.
 
-The isolated Wan rerun on a 4090 completed all four forwards. The test measured 5,478 MiB of activation memory against its 6,753 MiB reserve at 33,390 tokens. This measurement covers activations only. The YuE2 swap still needs a completed isolated run.
+The isolated Wan rerun on a 4090 completed all four forwards. The test measured 5,478 MiB of activation memory against its 6,753 MiB reserve at 33,390 tokens. This measurement covers activations only. The isolated YuE2 swap on the 12 GiB RTX 3060 passed in 3.4174 minutes at `a9b5b74b3`. Each of five passes alternated the released int8 checkpoint with or without its instrument LoRA. The cache held 3,026 MiB of weights and casts on base runs and 3,152 MiB with the adapter. Every disposal returned to zero weight bytes and zero retained int8 row-scale buffers. After the final trim 64 MiB remained reserved in the pool, with 11,037 MiB driver free compared with 11,201 MiB at start. This checks the model caches, not reclamation of all driver state.
 
 The GPU failure is `MovieRollVaeGpuTests.Cuda_PipelineDecode_ReadsNothingBackAndPrintsTheMaxErrorAgainstCpu`. Rerunning the same test assembly and tiny fixtures against both the base and the revised runtime produced the same maximum absolute error of 0.003169 at element 92187 of 96768. Both measured 0.124251232 on CPU and 0.12742044 on CUDA. The test threshold remains 0.0025. The later [isolated CUDA tests](CUDA.md#measured-cuda-conversion-choices) passed on a 4090 and a 3060 with the original threshold. The earlier difference remains unexplained.

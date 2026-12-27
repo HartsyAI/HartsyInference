@@ -161,3 +161,20 @@ Pairs give first and second call values in MiB. Forecasts for the second call co
 | Granite split | 2.0575 / 0.0475 | 338.49 / 18.05 | 24.44 / 41.96 | 2009.86 |
 
 The final capped Llama call took 0.0967 seconds with a 20.11 ms first token and 103.17 tokens/s. Each model produced the same decoded output across its tested routes. Logits were not compared. The short offload run traded much lower decode throughput for a smaller GPU footprint.
+
+## CPU expansion and warm CUDA limits
+
+At `eae085937` on the Linux two-card host, cold admission for the same Llama and Granite files forecast 8,927.98 and 6,578.30 MiB respectively. The host had about 58 GiB available and no finite cgroup limit. The planner reserved 49 and 22 KV rows respectively. Each model passed both cold and warm with unchanged decoded output. An intervening 1 MiB limit refused both empty and loaded slots, and the loaded slot was reused afterwards. Warm incremental forecasts were 522.09 and 514.52 MiB. No prefix KV was retained. All physical read and major fault deltas were zero, so the timings exclude cold storage costs. Time to first token here excludes loading.
+
+| Model and invocation | Process high-water RSS MiB | Wall s | First token ms | Decode tokens/s |
+|---|---:|---:|---:|---:|
+| Llama CPU cold | 8551.50 | 7.973 | 2309.77 | 4.14 |
+| Llama CPU warm | 8577.93 | 3.427 | 2021.70 | 4.37 |
+| Llama CPU after refusal | 8585.68 | 3.395 | 1976.22 | 4.30 |
+| Granite CPU cold | 6172.03 | 5.671 | 958.17 | 9.69 |
+| Granite CPU warm | 6175.38 | 1.074 | 403.01 | 10.58 |
+| Granite CPU after refusal | 6178.83 | 1.078 | 432.77 | 10.96 |
+| Qwen3.5 CUDA Auto | 2257.89 | 2.221 | 223.70 | 99.57 |
+| Qwen3.5 CUDA warm with 4522 MiB limit | 2303.33 | 0.100 | 39.44 | 291.66 |
+
+The Qwen3.5 0.8B Q4_K_M route increased device use by 2,760 MiB and then 18 MiB. The second preview kept the live cache intact. Execution disabled further growth, retained 949.125 MiB of casts on the same model and reproduced the first output. An initial harness run used an unsupported byte suffix and was rejected at parsing. The table records the corrected `4522MiB` request.

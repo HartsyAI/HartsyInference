@@ -113,7 +113,7 @@ Of the 324 distinct catalog keys, 48 had CLI attempts. There were 34 completed a
 
 `python -B tools/MemoryCampaign/followup.py` reads the guarded CPU replay reports under `artifacts/memory/raid-runs`. It writes [FOLLOWUP.csv](FOLLOWUP.csv) separately from the initial snapshot. The case column is an opaque fingerprint. A new physical checkpoint can have the same catalog key as an earlier run. A preflight refusal has no worker time or peak. A pressure stop ends that case's own worker. Only a successful exit with an output counts as completed. The script exports no checkpoint paths, prompts, generated files or raw exception messages.
 
-The additional, streaming, guarded and retry batches used the CLI at `0e1d61922` with the guard from `43ecbdcf2`. Use the case-level results for execution coverage. The DINOv3 batch used `71a514169`. Later changes need separate checks against the revised binaries.
+The additional, streaming, guarded and retry batches used the CLI at `0e1d61922` with the guard from `43ecbdcf2`. Use the case-level results for execution coverage. The DINOv3 batch used `71a514169`. The idle batch and speaker packs used `1032b151e`. Later changes need separate checks against the revised binaries.
 
 ## Speaker and visual manifests
 

@@ -3,7 +3,9 @@ guarded,case-1B742C150B6EA0EB,Fx,deformer,,deformer_s,timeout,timeout,720182,161
 guarded,case-840E10B47157891B,Fx,demucs,,htdemucs,timeout,completed,57597,778342400,6740414464,18985660416
 additional,case-D453E689A3C5516C,Fx,demucs,,htdemucs_6s,timeout,completed,47228,691568640,25014071296,44831399936
 guarded,case-7084314A62128A28,Fx,kim-vocal-2,,,timeout,host-pressure,81604,1992097792,7025901568,20042375168
+idle,case-CE64A559CB776D55,Fx,kim-vocal-2,,,timeout,completed,137949,2021642240,12629676032,33188397056
 additional,case-5FBE748652C5A23B,Fx,resemble-enhance,,,unexecuted,host-pressure,101168,2550984704,25540071424,45587783680
+idle,case-0F3289EC756FCA78,Fx,resemble-enhance,,,unexecuted,completed,97882,2359091200,12365697024,29998931968
 streaming,case-0C3285C1890D1A95,Fx,voice-isolator,,,completed,completed,22623,318451712,4571103232,16470302720
 additional,case-C8E08E9FEAA5F50A,Mesh,hunyuan3d,,,unexecuted,host-unavailable,,,7709016064,31033155584
 additional,case-917EFBB8819B23B5,Mesh,hunyuan3d-fast,,,unexecuted,host-unavailable,,,7709880320,31034900480
@@ -15,7 +17,9 @@ additional,case-0822D5D4F8B605B7,Speech,cosyvoice,,2-0.5b,unexecuted,host-unavai
 additional,case-163E9850D1C32E54,Speech,csm,,1b,unexecuted,host-unavailable,,,7555227648,30889377792
 additional,case-71A471170F108168,Speech,dia,,1.6b,unexecuted,host-unavailable,,,7723446272,31048650752
 additional,case-6FF4E18CD49E3A0A,Speech,f5,,v1-base,unexecuted,host-unavailable,,,5688299520,29058293760
+idle,case-436D575E84CD40A8,Speech,f5,,v1-base,unexecuted,completed,166327,1487552512,18061963264,32956739584
 additional,case-9E964EFA2F1A15F8,Speech,fishspeech,,1.4,unexecuted,host-unavailable,,,5720104960,29091880960
+idle,case-87AAE0E8336903B6,Speech,fishspeech,,1.4,unexecuted,completed,25647,4443447296,16224563200,34723557376
 additional,case-4D34A1F0E2B83638,Speech,fishspeech,,1.5,unexecuted,host-unavailable,,,5843714048,29211942912
 additional,case-39E13E5A0B3DE139,Speech,gptsovits,,,unexecuted,completed,27054,1499287552,25240666112,45264306176
 additional,case-2FFCF879533D6BC5,Speech,indextts,,v1_5,unexecuted,host-unavailable,,,5734559744,29102051328
@@ -73,6 +77,9 @@ streaming,case-902B2835690629AE,Transcribe,whisperstreaming,,tiny.en,unexecuted,
 guarded,case-5184C4D030B662D3,Vision,birefnet,,,timeout,host-unavailable,,,4484112384,16520331264
 guarded,case-34B51A23AE250290,Vision,birefnet-hr,,,timeout,host-unavailable,,,4481691648,16049295360
 guarded,case-C687050B52BB130A,Vision,birefnet-lite-2k,,,host-pressure,host-unavailable,,,5606658048,15222484992
+guarded,case-4D150EA1F3C4527F,Vision,birefnet-lucida,,,timeout,host-unavailable,,,6484185088,16955637760
+guarded,case-95C8FDE9723D9915,Vision,birefnet-matting,,,timeout,host-unavailable,,,5332475904,15546757120
+guarded,case-E92D43E6A1F5A517,Vision,birefnet-v2-dis5k,,,timeout,host-unavailable,,,6472814592,16346464256
 guarded,case-8D4E2FDC1CC8BD0A,Vision,da3-metric-l,,,timeout,host-unavailable,,,6108491776,18750570496
 guarded,case-205405D06C041302,Vision,da3-mono-l,,,timeout,host-unavailable,,,5781630976,18883903488
 retry,case-8B48CF842B1CAC68,Vision,da3-s,,,completed,completed,14681,622997504,4996112384,16512233472

@@ -140,6 +140,8 @@ The `dinov3-vitl16` embedding CLI selected the CLIP loader and failed on the mis
 `Dinov3VisionEncoder` on CPU. A 32 by 32 synthetic input returned a finite F32 tensor with shape `[1, 9, 1024]`.
 This isolates a dispatch issue. The standalone encoder check used no image-quality reference.
 
+P3SAM loaded all 513 tensors and ran its CPU encoder and mask heads on 6,000 points. Feature extraction took 62.1 s. All outputs were finite and the three predicted IoU values were 0.520, 0.431 and 0.644. The points are synthetic. This verifies component execution only.
+
 Pixal3D passed a real NAF feature comparison plus three configuration and checkpoint checks. Six TRELLIS.2
 configuration and header checks passed. Five Hunyuan3D checkpoints matched three projection shapes each and
 both Budget3D variants loaded 79 adapter tensors each. UniRig passed separate skeleton and skin checkpoint
@@ -149,13 +151,19 @@ A later Hunyuan3D Mini CPU case used the 256 by 256 shapes fixture with one flow
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 82 results, 29 finished with an output, 49 could not start under current host pressure, three stopped when available RAM dropped during a run, and one timed out. The completed rows cover 16 catalog keys. Seven had no completed CLI run in the original snapshot, bringing combined coverage to 41 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 89 results, 33 finished with an output, 52 could not start under current host pressure, three stopped when available RAM dropped during a run, and one timed out. The completed rows cover 20 catalog keys. Eleven had no completed CLI run in the original snapshot, bringing combined coverage to 45 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
 
-StyleTTS2 LibriTTS completed in 17.726 s and Demucs HTDemucs in 57.597 s. The Deformer small run stopped at its 720 s timeout with a sampled peak working set of 1.51 GiB. The low-memory retries completed both the native ONNX and safetensors variants of Piper, multiple Whisper checkpoints, DA3 Small, PocketTTS and two Kokoro copies.
+After a competing video job finished, Kim Vocal 2 completed in 137.949 s, Resemble Enhance in 97.882 s, F5 v1-base in 166.327 s and Fish Speech 1.4 in 25.647 s. StyleTTS2 LibriTTS completed in 17.726 s and Demucs HTDemucs in 57.597 s. The Deformer small run stopped at its 720 s timeout with a sampled peak working set of 1.51 GiB. The low-memory retries completed both the native ONNX and safetensors variants of Piper, multiple Whisper checkpoints, DA3 Small, PocketTTS and two Kokoro copies.
 
 The DINOv3 image route at `71a514169` reran the earlier failing CLI case with the existing ViT-L/16 weights and portrait. The CLI reported a 1,024-dimensional embedding. The worker ran for 21.010 s with 6.38 GiB free physical RAM and 16.31 GiB of available commit at launch. Its sampled peak working set was 1.19 GiB. This checks the dispatch, load and forward pass. Comparison to a reference vector remains open.
 
 A separate path audit found 32 primary GGUF checkpoint sets and 41 primary image sets after grouping shards. Five GGUF sets and one image set had local execution evidence. Two image GGUFs appear in both lists. These counts cover the scanned roots and available local run logs. They omit sidecars, fixtures, vocabularies and separate GPU-agent runs. Installation completeness and distinct product counts cannot be inferred from filenames.
+
+## DINOv3 CPU admission
+
+At `cbee04d46` the F32 ViT-L/16 profile forecast 1,169.65 MiB, including 1,212,514,304 bytes of borrowed tensor data and 13,955,584 bytes for forward execution and allocation overhead. The two-call test used a 2 GiB server limit. A 1 MiB request failed both before loading and after a successful call with the preview's diagnostic. Warm refusal preserved the cached encoder. The next call produced exactly the same 1,024 floats and unloaded it. The process working set went from 393,166,848 bytes before the first forward to a cold high-water mark of 1,580,347,392 bytes, a 1,132.18 MiB increase. The process peaked at 1,588,232,192 bytes overall and ended the unload at 366,399,488 bytes. This includes runtime allocations and page reclamation. Warm admission allows for every borrowed page to fault back in because the mapping alone does not prove residency.
+
+The standalone CLI with the same model and the original portrait used `--ram-limit 2GiB --ram-reserve 256MiB`. It finished in 5.203 s with 12.81 GiB physical and 31.13 GiB commit headroom at launch. The sampled whole-process peak of 1,219.70 MiB includes startup. Its embedding file matched `71a514169` byte for byte (SHA-256 prefix `784d50d469da3eb7`). The component estimate covers only the model and its forward pass.
 
 ## Individual speaker packs
 
