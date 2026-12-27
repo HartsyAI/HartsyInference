@@ -51,10 +51,7 @@ public sealed class DecisionService : IDecisionService, IDisposable
         if (policy is not null)
         {
             MemoryDevices.ValidateBackend(backend, policy);
-            bool gguf = IsGguf(dir);
-            bool requireResident = policy.Mode == "gpu" || !policy.AllowsCpuOffload || !policy.AllowsStorage;
-            bool preload = requireResident && backend.Device.IsCuda && !gguf && IsNemotron(dir);
-            ValidateMemory(policy, backend.Device, gguf, preload);
+            ValidateMemory(policy, backend.Device, IsGguf(dir));
         }
         return Task.FromResult(_engine.RunUnderDeviceGate(() =>
         {
@@ -62,7 +59,10 @@ public sealed class DecisionService : IDecisionService, IDisposable
             if (policy?.Retention != "unload") return Open(dir).Decide(backend, requestJson, cancel);
 
             // An unload request never publishes an entry that another caller could still be using.
-            IDecisionPipeline transient = Opener(dir, backend);
+            // A preload may outlive its tensors on a shared GPU backend. CUDA GGUF already owns a private backend.
+            IDecisionPipeline transient = IsolateTransient(backend.Device, IsGguf(dir))
+                ? OpenOnOwnBackend(backend.Device, own => Opener(dir, own))
+                : Opener(dir, backend);
             bool completed = false;
             try
             {
@@ -79,7 +79,7 @@ public sealed class DecisionService : IDecisionService, IDisposable
     }
 
     /// <summary>Decisions use a single device. Only CUDA Clef-2 GGUF attaches a bounded expert cache.</summary>
-    internal static void ValidateMemory(MemoryPolicy policy, DeviceKind device, bool gguf, bool preload)
+    internal static void ValidateMemory(MemoryPolicy policy, DeviceKind device, bool gguf)
     {
         if (policy.Mode == "split" || policy.SplitMode is not null || policy.SplitRatios is not null)
             throw new NotSupportedException("Decision models run on one device. A split is unavailable.");
@@ -92,9 +92,10 @@ public sealed class DecisionService : IDecisionService, IDisposable
             throw new NotSupportedException("Only a CUDA Clef-2 GGUF decision supports expert offload.");
         if (offload && (!policy.AllowsCpuOffload || !policy.AllowsCpuCompute || policy.Mode == "gpu"))
             throw new NotSupportedException("CUDA Clef-2 GGUF decisions require host expert offload and CPU computation for cache misses.");
-        if (!preload && !policy.AllowsStorage)
+        // Even Nemotron reads embedding and output rows on the host. Its preload can defer individual weights.
+        if (!policy.AllowsStorage)
             throw new NotSupportedException("This decision model cannot guarantee execution without rereading mapped weights. Storage offload is disabled.");
-        if (device.IsGpu && !preload && (!policy.AllowsCpuOffload || policy.Mode == "gpu"))
+        if (device.IsGpu && (!policy.AllowsCpuOffload || policy.Mode == "gpu"))
             throw new NotSupportedException("This decision model cannot guarantee GPU-resident weights with CPU offload disabled.");
     }
 
@@ -166,13 +167,10 @@ public sealed class DecisionService : IDecisionService, IDisposable
         int fixedMb = EngineKnobs.Qwen4ExpertCacheMb.Value;
         if (fixedMb >= 0 && policy?.ExpertCacheVramBytes is long ceiling && ((long)fixedMb << 20) > ceiling)
             throw new ArgumentException("vram.qwen4ExpertCacheMb exceeds the decision expert cache limit. Unset the fixed size or lower it.");
-        IBackend own = BackendFactory.Create(backend.Device.ToString());
-        try
+        return OpenOnOwnBackend(backend.Device, own =>
         {
-            if (policy is not null) MemoryDevices.ValidateBackend(own, policy);
-            _engine.ApplyVramPolicy(own);
             Qwen4LoadOptions options = new() { HostExpertMissesOnly = policy?.ExpertCacheVramBytes is not null };
-            ClefDecisionPipeline pipeline = ClefDecisionPipeline.OpenGguf(path, own, options, trunk =>
+            return ClefDecisionPipeline.OpenGguf(path, own, options, trunk =>
             {
                 long budget = ExpertBudget(trunk.ExpertOffloadBudgetBytes(), fixedMb, policy);
                 MoeExpertOffload offload = ExpertOffloadSetup.Attach(own, trunk,
@@ -189,11 +187,24 @@ public sealed class DecisionService : IDecisionService, IDisposable
                     throw;
                 }
             });
-            return new OwnBackendDecisionPipeline(pipeline, own);
+        });
+    }
+
+    internal static bool IsolateTransient(DeviceKind device, bool gguf) => device.IsGpu && !(device.IsCuda && gguf);
+
+    private IDecisionPipeline OpenOnOwnBackend(DeviceKind device, Func<IBackend, IDecisionPipeline> open)
+    {
+        IBackend own = BackendFactory.Create(device.ToString());
+        try
+        {
+            if (_engine.MemoryPolicy is { } policy) MemoryDevices.ValidateBackend(own, policy);
+            _engine.ApplyVramPolicy(own);
+            return new OwnBackendDecisionPipeline(open(own), own);
         }
         catch
         {
-            own.Dispose();
+            try { own.Dispose(); }
+            catch (Exception) { /* Preserve the failure opening the checkpoint. */ }
             throw;
         }
     }

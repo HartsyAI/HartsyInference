@@ -84,11 +84,31 @@ public sealed class DecisionPolicyTests
             new() { CpuCompute = "off" }, new() { CpuOffload = "off" }, new() { StorageOffload = "off" },
             new() { VramLimit = "16GiB" }, new() { VramReserve = "1GiB" }, new() { Mode = "gpu" },
         })
-            Assert.Throws<NotSupportedException>(() => DecisionService.ValidateMemory(policy, DeviceKind.Cuda(1), gguf: true, preload: false));
+            Assert.Throws<NotSupportedException>(() => DecisionService.ValidateMemory(policy, DeviceKind.Cuda(1), gguf: true));
 
-        DecisionService.ValidateMemory(new() { Mode = "offload", MultiGpu = "off" }, DeviceKind.Cuda(1), gguf: true, preload: false);
-        DecisionService.ValidateMemory(new() { Mode = "gpu", CpuOffload = "off", StorageOffload = "off" },
-            DeviceKind.Cuda(1), gguf: false, preload: true);
+        DecisionService.ValidateMemory(new() { Mode = "offload", MultiGpu = "off" }, DeviceKind.Cuda(1), gguf: true);
+    }
+
+    [Fact]
+    public void APreloadDoesNotGuaranteeResidentDirectoryWeights()
+    {
+        foreach (MemoryPolicy policy in new MemoryPolicy[]
+        {
+            new() { Mode = "gpu" }, new() { CpuOffload = "off" }, new() { StorageOffload = "off" },
+        })
+            Assert.Throws<NotSupportedException>(() => DecisionService.ValidateMemory(policy, DeviceKind.Cuda(1), gguf: false));
+        DecisionService.ValidateMemory(new(), DeviceKind.Cuda(1), gguf: false);
+    }
+
+    [Fact]
+    public void TransientGpuPreloadsAreIsolatedUnlessTheLoaderAlreadyOwnsItsBackend()
+    {
+        Assert.True(DecisionService.IsolateTransient(DeviceKind.Cuda(1), gguf: false));
+        Assert.True(DecisionService.IsolateTransient(DeviceKind.Vulkan(2), gguf: false));
+        Assert.True(DecisionService.IsolateTransient(DeviceKind.Vulkan(2), gguf: true));
+        Assert.False(DecisionService.IsolateTransient(DeviceKind.Cuda(1), gguf: true));
+        Assert.False(DecisionService.IsolateTransient(DeviceKind.Cpu, gguf: true));
+        Assert.False(DecisionService.IsolateTransient(DeviceKind.Cpu, gguf: false));
     }
 
     [Fact]
