@@ -36,7 +36,7 @@ jobs:
       - name: Check CUDA inventory and stage release assets
         run: |
           python3 tools/ptx/test_ptx.py
-          python3 tools/ptx/ptx.py stage "$RUNNER_TEMP/cuda-stage"
+          bash tools/ptx/rebuild.sh "$RUNNER_TEMP/cuda-stage"
       - run: dotnet pack HartsyInference.sln -c Release -o "$RUNNER_TEMP/packages" -p:HartsyPtxStage="$RUNNER_TEMP/cuda-stage"
       - name: Check the packed CUDA payload
         run: python3 tools/ptx/ptx.py verify "$RUNNER_TEMP/cuda-stage" "$RUNNER_TEMP/packages"/HartsyInference.Cuda.*.nupkg

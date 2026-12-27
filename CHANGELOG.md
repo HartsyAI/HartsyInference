@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.547
+
+- CUDA packages now ship kernels rebuilt from source, including the Blackwell fix for very small NVFP4 activations.
+
 ## alpha.546
 
 - LongCat Avatar now responds to cancellation between transformer blocks, including while it builds the conditioning cache.

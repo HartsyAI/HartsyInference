@@ -82,7 +82,7 @@ jobs:
           echo "Publishing version: $PREFIX-$SUFFIX"
 
       - name: Stage the complete CUDA release before evaluating MSBuild items
-        run: python3 tools/ptx/ptx.py stage "$RUNNER_TEMP/cuda-stage"
+        run: bash tools/ptx/rebuild.sh "$RUNNER_TEMP/cuda-stage"
 
       - name: Pack libraries
         env:

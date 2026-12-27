@@ -12,7 +12,9 @@
   <ItemGroup>
     <None Include="$(MSBuildThisFileDirectory)..\ptx\*.ptx">
       <Link>Ptx\%(Filename)%(Extension)</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <!-- A previous restore can leave newer timestamps on older kernels. Support .NET 8 SDKs too. -->
+      <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+      <CopyToPublishDirectory>Always</CopyToPublishDirectory>
       <Pack>false</Pack>
       <Visible>false</Visible>
     </None>
