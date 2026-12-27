@@ -175,7 +175,7 @@ Across three roots the catalog returned 877 unresolved entries, 8 with incomplet
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 156 results, 61 finished with an output, 90 could not start under current host pressure, three stopped when available RAM dropped during a run, and two timed out. The completed rows cover 33 catalog keys. Twenty-three had no completed CLI run in the original snapshot, bringing combined coverage to 57 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 160 results, 63 finished with an output, 92 could not start under current host pressure, three stopped when available RAM dropped during a run, and two timed out. The completed rows cover 33 catalog keys. Twenty-three had no completed CLI run in the original snapshot, bringing combined coverage to 57 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
 
 The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Untried includes keys without a resolved local checkpoint. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
@@ -230,6 +230,8 @@ For Whisper Small the second cold run retained 1,055,670,272 working-set bytes a
 ### Additional speech checkpoints
 
 The CPU run of Whisper Medium took 194.118 s and peaked at 3,535,663,104 bytes. Medium.en took 159.606 s and peaked at 3,534,036,992 bytes. Both matched the earlier Whisper Small transcript byte for byte. The two variants used their own local release directories.
+
+A subsequent batch run of DistilWhisper Large v3.5 took 191.370 s with 3,160,424,448 bytes peak working set and 135,630,848 bytes sampled private peak. Whisper Large v3 Turbo took 123.498 s with 5,029,896,192 and 3,379,875,840 bytes respectively. Both transcripts matched Whisper Small on this clip. The guard skipped Large v2 and Large v3 in that batch.
 
 The streaming transcription service completed all seven additional selectors below on the same short speech clip. Six transcripts matched Whisper Small. Distil Large v3 matched Whisper Tiny instead. This comparison checks output stability on one clip. It does not establish recognition quality, the maximum duration of a stream or an incremental latency bound.
 
