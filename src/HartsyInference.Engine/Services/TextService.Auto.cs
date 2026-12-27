@@ -14,7 +14,8 @@ public sealed partial class TextService
     /// <summary>Choose a slot before acquiring its lock. The lock holder rechecks the choice against live budgets before upload.</summary>
     internal TextRequest ResolveAuto(string? path, TextRequest input, bool preview)
     {
-        string primary = PrimaryDeviceKey();
+        // An explicit text route does not need the engine's ranked Vulkan backend to choose a default.
+        string primary = input.Device ?? input.Memory?.PrimaryDevice ?? _engine.MemoryPolicy?.PrimaryDevice ?? PrimaryDeviceKey();
         // Resolve a ranked Vulkan selection before comparing it with the GPU allowlist.
         TextRequest source = input.Device is { } selector && !BackendFactory.HasExplicitOrdinal(selector)
             && BackendFactory.CanonicalDeviceKey(selector) == "vulkan:0"

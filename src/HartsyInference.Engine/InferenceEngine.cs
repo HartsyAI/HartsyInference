@@ -411,7 +411,8 @@ public sealed class InferenceEngine : IInferenceEngine
         string referenceKey = referenceAdapter is null ? "" : $"refadapter:{referenceAdapter};";
         MemoryPolicy memory = MemoryPolicy.Resolve(MemoryPolicy, request?.Memory);
         if (request?.Memory is not null || MemoryPolicy is not null)
-            RecipeMemoryAdmission.ValidatePlacement(memory, PlacementSelector, _placement);
+            RecipeMemoryAdmission.ValidatePlacement(memory, PlacementSelector, _placement, recipe.MemorySupportsFor(variant),
+                nWay: recipe is Recipes.Image.QwenImageRecipe, engineSelector: _backendSelector, pinSecondaries: MemoryPolicy is not null);
         VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request?.Memory, request?.Vram);
         ImageDefaults defaults = recipe.DefaultsFor(variant);
         MemoryEstimateRequest geometry = new(request?.Width ?? defaults.Width, request?.Height ?? defaults.Height,
@@ -584,7 +585,7 @@ public sealed class InferenceEngine : IInferenceEngine
         IDisposable gate = DeviceGate.AcquireAll(GateBackends(), cancel);
         try
         {
-            if (!_placement.IsSingle || spec is null || work is not MemoryEstimateRequest request) return gate;
+            if (!RecipeMemoryAdmission.ForRecipe(_placement).IsSingle || spec is null || work is not MemoryEstimateRequest request) return gate;
             MemoryPolicy memory = MemoryPolicy.Resolve(MemoryPolicy, request.Memory);
             MemoryReservation? reservation = RecipeMemoryAdmission.ReserveActivations(spec, request, Backend, memory, cancel);
             if (reservation is null) return gate;
@@ -805,7 +806,8 @@ public sealed class InferenceEngine : IInferenceEngine
         string planKey = plan is null ? "" : plan.CacheIdentity;
         MemoryPolicy memory = MemoryPolicy.Resolve(MemoryPolicy, request?.Memory);
         if (request?.Memory is not null || MemoryPolicy is not null)
-            RecipeMemoryAdmission.ValidatePlacement(memory, PlacementSelector, _placement);
+            RecipeMemoryAdmission.ValidatePlacement(memory, PlacementSelector, _placement, recipe.MemorySupports,
+                nWay: false, engineSelector: _backendSelector, pinSecondaries: MemoryPolicy is not null);
         VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request?.Memory, request?.Vram);
         // Duo releases the live session inside its own device gate. A final-lease eviction cannot reenter that gate.
         if (memory.Retention == "unload" && request?.Extra.ContainsKey(DuoRecipePipeline.ConversationKey) == true)
@@ -1357,7 +1359,7 @@ public sealed class InferenceEngine : IInferenceEngine
     private MemoryReservation? ReserveRecipe(ModelSpec spec, IBackend backend, VramPolicy policy, MemoryEstimateRequest geometry,
         MemoryPolicy memory, bool cached, CancellationToken cancel) =>
         RecipeMemoryAdmission.Admit(spec, geometry, HostMemoryProbe(), HostDeviceProbe(backend, policy), backend,
-            memory, _placement.IsSingle, cached, IdleResidentBytes(), cancel);
+            memory, RecipeMemoryAdmission.ForRecipe(_placement).IsSingle, cached, IdleResidentBytes(), cancel);
 
     /// <summary>Measured device allocations of idle recipe pipelines. A construction must verify how much was actually released.</summary>
     internal long IdleResidentBytes()

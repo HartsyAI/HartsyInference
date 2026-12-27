@@ -3,6 +3,7 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Recipes;
 
 namespace HartsyInference.Engine.Planning.Memory;
 
@@ -51,20 +52,97 @@ internal static class RecipeMemoryAdmission
     internal static VramPolicy ConstructionPolicy(VramPolicy policy, string? retention) =>
         retention == "unload" ? policy with { FreeAfterGeneration = LeverState.Off } : policy;
 
+    /// <summary>Text layer and tensor-parallel devices do not participate in image or video work.
+    /// Only DiT sharding asks the recipe and its device gate to open these devices.</summary>
+    internal static PlacementConfig ForRecipe(PlacementConfig placement) =>
+        placement.EnableDitSharding || (placement.ShardDevices.Count == 0 && placement.ShardRatios is null && placement.TensorParallelDegree == 1)
+            ? placement : placement with { ShardDevices = [], ShardRatios = null, TensorParallelDegree = 1 };
+
+    /// <summary>Stage zero always runs on the primary. Only recipes consuming DitShardBackends take
+    /// every remaining stage. Others receive just the single DitShardBackend.</summary>
+    internal static IEnumerable<string> SecondaryShards(PlacementConfig placement, bool nWay) =>
+        !placement.EnableDitSharding ? [] : placement.ShardDevices.Skip(1).Take(nWay ? int.MaxValue : 1);
+
+    /// <summary>A bare Vulkan selector ranks devices. It cannot prove the work leaves a Vulkan primary.</summary>
+    internal static bool IsOtherDevice(string primary, string? selector)
+    {
+        if (string.IsNullOrWhiteSpace(selector)) return false;
+        string device = BackendFactory.CanonicalDeviceKey(selector);
+        string key = BackendFactory.CanonicalDeviceKey(primary);
+        if (BackendFactory.Kind(key) == "vulkan" && BackendFactory.Kind(device) == "vulkan"
+            && !BackendFactory.HasExplicitOrdinal(selector)) return false;
+        return device != key;
+    }
+
     /// <summary>Validate the selected route before constructing any secondary backend or returning a cache hit.</summary>
-    internal static void ValidatePlacement(MemoryPolicy memory, string primary, PlacementConfig placement)
+    internal static PlacementConfig ValidatePlacement(MemoryPolicy memory, string primary, PlacementConfig placement,
+        MemoryCapabilities? capabilities = null, bool nWay = true, string? engineSelector = null, bool pinSecondaries = false)
     {
         if (memory.Mode == "offload" || memory.SplitMode is "expert" or "tensor" || memory.SplitRatios is not null)
             throw new NotSupportedException("This recipe does not implement the requested text or expert split. Use component or block placement.");
+        placement = ForRecipe(placement);
+        if (!placement.IsSingle && (memory.Devices is not null || !memory.AllowsMultiGpu || memory.Mode == "gpu"))
+        {
+            // EnsureBackend reuses the primary for its own selector. With an engine policy it also
+            // pins secondaries to canonical ordinals. With only a request policy, bare Vulkan ranks
+            // independently, so treating the selector as ordinal zero could open an excluded GPU.
+            string Resolve(string selector)
+            {
+                if (string.IsNullOrWhiteSpace(selector) || selector.Trim().Equals(engineSelector?.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return primary;
+                if (BackendFactory.HasExplicitOrdinal(selector) || BackendFactory.Resolve(selector) != "vulkan") return selector;
+                if (pinSecondaries) return BackendFactory.CanonicalDeviceKey(selector);
+                throw new ArgumentException($"Secondary device '{selector}' ranks Vulkan GPUs automatically. "
+                    + "Configure an explicit permitted ordinal such as vulkan:0 before restricting devices.");
+            }
+            placement = placement with
+            {
+                TextEncoderDevice = placement.TextEncoderDevice is string encoder ? Resolve(encoder) : null,
+                VaeDevice = placement.VaeDevice is string vae ? Resolve(vae) : null,
+                CfgParallelDevice = placement.CfgParallelDevice is string cfg ? Resolve(cfg) : null,
+                ShardDevices = [.. placement.ShardDevices.Select(Resolve)],
+                ContextParallelDevices = [.. placement.ContextParallelDevices.Select(Resolve)],
+            };
+        }
         int gpus = MemoryDevices.ValidatePlacement(memory, primary, placement);
-        if ((memory.Mode == "split" || memory.SplitMode is not null) && gpus < 2)
-            throw new NotSupportedException("A split requires an engine with multiple configured GPUs.");
-        if (memory.SplitMode == "component" && placement.TextEncoderDevice is null && placement.VaeDevice is null)
-            throw new NotSupportedException("Select a text encoder or VAE device for component placement.");
-        if (memory.SplitMode == "layer" && !placement.EnableDitSharding)
-            throw new NotSupportedException("Layer placement requires DiT sharding for this recipe.");
+        if (memory.Mode == "split" || memory.SplitMode is not null)
+        {
+            if (gpus < 2)
+                throw new NotSupportedException("A split requires an engine with multiple configured GPUs.");
+            ValidateSplit(memory, primary, placement, capabilities, nWay);
+        }
         if (!placement.IsSingle && (memory.VramLimitBytes is not null || memory.VramReserveBytes is not null))
             throw new NotSupportedException("This recipe cannot enforce per-device memory limits on a component or multi-device placement.");
+        return placement;
+    }
+
+    /// <summary>Additional GPUs for other roles cannot satisfy a forced split. A preview checks the
+    /// configuration first and the recipe's capabilities once its checkpoint profile is available.</summary>
+    internal static void ValidateSplit(MemoryPolicy memory, string primary, PlacementConfig placement, MemoryCapabilities? capabilities, bool nWay)
+    {
+        string key = BackendFactory.CanonicalDeviceKey(primary);
+        bool OtherGpu(string? selector) => IsOtherDevice(key, selector)
+            && BackendFactory.IsDeviceKind(BackendFactory.Kind(BackendFactory.CanonicalDeviceKey(selector)));
+
+        bool Supports(MemoryCapabilities role) => capabilities is null || capabilities.Value.HasFlag(role);
+
+        // Some recipes wire the text encoder or VAE without declaring ComponentPlacement.
+        bool component = OtherGpu(placement.TextEncoderDevice) || OtherGpu(placement.VaeDevice);
+        if (memory.SplitMode == "component" && !component)
+            throw new NotSupportedException("Component placement requires a text encoder or VAE on a second GPU.");
+        // The primary is always stage zero. Only the following entries supply shard backends.
+        bool layers = Supports(MemoryCapabilities.DitSharding) && SecondaryShards(placement, nWay).Any(OtherGpu);
+        if (memory.SplitMode == "layer" && !layers)
+            throw new NotSupportedException("Layer placement requires a recipe with DiT sharding and a second GPU for its blocks.");
+        if (component || layers || (OtherGpu(placement.CfgParallelDevice) && Supports(MemoryCapabilities.CfgParallel))) return;
+
+        // EnsureCpBackends disables context parallelism if rank zero differs from the primary or ranks alias.
+        if (placement.ContextParallelDevices.Count >= 2 && Supports(MemoryCapabilities.ContextParallel))
+        {
+            string[] ranks = placement.ContextParallelDevices.Select(BackendFactory.CanonicalDeviceKey).ToArray();
+            if (ranks[0] == key && ranks.Distinct().Count() == ranks.Length && ranks.Skip(1).Any(OtherGpu)) return;
+        }
+        throw new NotSupportedException("The configured devices do not provide a supported split for this recipe.");
     }
 
     /// <summary>Raw device room before subtracting pending claims. Only measured idle bytes can be recovered on a model switch.</summary>

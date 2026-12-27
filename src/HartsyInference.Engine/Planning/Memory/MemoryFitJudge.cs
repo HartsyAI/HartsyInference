@@ -7,6 +7,8 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// notion of a device can reuse the rule rather than restating it.</remarks>
 internal static class MemoryFitJudge
 {
+    internal const string PooledEstimateNote = " This estimate pools DiT weights. Each stage still needs a separate fit check.";
+
     /// <summary>Judges <paramref name="estimate"/> against one device.</summary>
     /// <param name="policy">The effective policy: the backend's with the request's overrides applied.</param>
     /// <param name="canStream">Whether the model wires block streaming AND the backend has a streaming cache; the
@@ -40,6 +42,21 @@ internal static class MemoryFitJudge
             _ => $"Needs ~{ByteFormat.GbF1(streamingAllowed ? streamNeed : residentNeed)}"
                 + (streamingAllowed ? " even with weight streaming" : "") + $"; {usable} usable on this device.",
         };
+        if (denoiserBytes > primaryBytes)
+        {
+            // DiT block sharding moves weights, not sequence slices. Context parallelism is mutually
+            // exclusive with this placement and never contributes pooled weight capacity.
+            long activation = estimate.Phases.Where(phase => phase.Component == MemoryComponent.Denoiser && onPrimary(phase.Component))
+                .Select(static phase => phase.ActivationBytes).DefaultIfEmpty().Max();
+            if (activation > primaryBytes)
+            {
+                verdict = MemoryFitVerdict.Infeasible;
+                reason = $"Denoiser activations need ~{ByteFormat.GbF1(activation)} on the primary GPU. "
+                    + $"{ByteFormat.GbF1(primaryBytes)} is usable there. Reduce the workload or free memory on the primary GPU.";
+            }
+            else if (verdict != MemoryFitVerdict.Infeasible)
+                reason += PooledEstimateNote;
+        }
         return new MemoryFit
         {
             Verdict = verdict,
