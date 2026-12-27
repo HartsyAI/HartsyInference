@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -95,6 +96,49 @@ public sealed class JitWorldBlockTests
         Assert.Throws<ArgumentException>(() => JitWorldSampler.Sample(backend, model, block, text, boxes, audio, null, noise[..3]));
         Assert.Throws<OperationCanceledException>(() =>
             JitWorldSampler.Sample(backend, model, block, text, boxes, audio, null, noise, new CancellationToken(true)));
+    }
+
+    [Fact]
+    public void StagingBudgetCountsReusablePoolPagesButReservesLiveBuffersAndScores()
+    {
+        const long gib = 1L << 30;
+        MiniMaxH3Config config = new MiniMaxH3Config();
+        MiniMaxH3Transformer.DuoRoute route = MiniMaxH3Transformer.ResolveDuoRoute(14020, int.MaxValue, 56);
+        DeviceMemoryUsage memory = new(3 * gib, 12 * gib, 8 * gib, gib, 0, 0);
+        Assert.True(MiniMaxH3Transformer.JitSession.CanStage(memory, config, 14020, route));
+        Assert.False(MiniMaxH3Transformer.JitSession.CanStage(memory with { PoolUsedBytes = 7 * gib }, config, 14020, route));
+        Assert.False(MiniMaxH3Transformer.JitSession.CanStage(memory with { PoolUsedBytes = -1 }, config, 14020, route));
+        Assert.False(MiniMaxH3Transformer.JitSession.CanStage(default, config, 14020, route));
+    }
+
+    [Fact]
+    public void RecordingSessionPreservesAllFourTimesAcrossReorderedCallsAndDifferentInputs()
+    {
+        JitWorldBlock block = new JitWorldBlock([2, 3], [0, 1, 1, 1, 1],
+            [false, true, false, true, false], 1, true, 2, 2);
+        using CpuBackend backend = new CpuBackend();
+        using MiniMaxH3Transformer model = Transformer(layers: 2);
+        using MiniMaxH3Transformer.JitSession session = new(model, backend);
+        using Tensor text = MakeTensor(new TensorShape(5, TextDim), Values(31, 5 * TextDim));
+        using Tensor video = MakeTensor(new TensorShape(11, VideoIn), Values(32, 11 * VideoIn));
+        using Tensor audio = MakeTensor(new TensorShape(2, AudioIn), Values(33, 2 * AudioIn));
+        foreach (int step in new[] { 0, 1, 2, 3, 2, 0 })
+        {
+            video.AsSpan<float>()[VideoIn] += 0.1f;
+            float time = JitWorldSampler.Time(step);
+            using Tensor expected = model.ForwardJitWorld(backend, block, text, video, audio, time, chunkRowsOverride: 3);
+            using Tensor result = model.ForwardJitWorld(backend, block, text, video, audio, time,
+                chunkRowsOverride: 3, session: session, step: step);
+            Assert.Equal(expected.AsReadOnlySpan<float>().ToArray(), result.AsReadOnlySpan<float>().ToArray());
+        }
+        Assert.Throws<ArgumentException>(() => session.Validate(model, backend, 1, 0f, 1f));
+        Assert.Throws<ArgumentException>(() => session.Validate(model, backend, 0, 0f, 0.5f));
+        using MiniMaxH3Transformer other = Transformer();
+        Assert.Throws<ArgumentException>(() => session.Validate(other, backend, 0, 0f, 1f));
+        Assert.Throws<OperationCanceledException>(() => model.ForwardJitWorld(backend, block, text, video, audio,
+            0f, session: session, step: 0, cancel: new CancellationToken(true)));
+        session.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => session.Validate(model, backend, 0, 0f, 1f));
     }
 
     [Fact]

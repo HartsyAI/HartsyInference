@@ -11,13 +11,19 @@ internal static class JitWorldSampler
     private static readonly FlowMatchDmdScheduler Schedule = new FlowMatchDmdScheduler([4, 3, 2, 1],
         timestepShift: 3f, numTrainTimesteps: 4);
 
+    /// <summary>Number of distinct target times in the checkpoint schedule.</summary>
+    internal static int Steps => Schedule.NumSteps;
+
+    /// <summary>Endpoint-conditioned target time for one DMD prediction.</summary>
+    internal static float Time(int step) => 1f - Schedule.Sigma(step);
+
     /// <summary>Returns owned video rows for the target only. Conditions and the four noise tensors are borrowed.</summary>
     /// <remarks>For continuation, concatenate previous then current text and audio. Pass the previous
     /// boxes and clean patch rows separately. History is in the selector's slot order.</remarks>
     internal static Tensor Sample(IBackend backend, MiniMaxH3Transformer model, JitWorldBlock block,
         Tensor text, Tensor boxes, Tensor audio, Tensor? firstFrame, IReadOnlyList<Tensor> noise,
         CancellationToken cancel = default, Tensor? previousBoxes = null, Tensor? clean = null,
-        IReadOnlyList<Tensor>? history = null)
+        IReadOnlyList<Tensor>? history = null, MiniMaxH3Transformer.JitSession? session = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(model);
@@ -69,8 +75,8 @@ internal static class JitWorldSampler
             {
                 cancel.ThrowIfCancellationRequested();
                 sample.AsSpan<float>().CopyTo(input.AsSpan<float>().Slice(target, values));
-                float time = 1f - Schedule.Sigma(step);
-                using Tensor velocity = model.ForwardJitWorld(backend, block, text, input, audio, time, cancel: cancel);
+                using Tensor velocity = model.ForwardJitWorld(backend, block, text, input, audio, Time(step),
+                    session: session, step: step, cancel: cancel);
                 if (velocity.Shape != shape || velocity.DType != DType.F32)
                     throw new InvalidOperationException("Expected one H3 video velocity per patch.");
                 // H3 predicts data minus noise. The shared DMD scheduler consumes noise minus data.

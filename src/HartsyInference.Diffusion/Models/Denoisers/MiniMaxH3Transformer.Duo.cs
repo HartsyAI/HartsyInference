@@ -136,7 +136,8 @@ public sealed unsafe partial class MiniMaxH3Transformer
     /// <summary>One endpoint-conditioned JiT-World velocity prediction. Pack previous boxes and clean rows when
     /// continuing, then current boxes, target and memory. Only the target goes through the output head.</summary>
     internal Tensor ForwardJitWorld(IBackend backend, JitWorldBlock block, Tensor text, Tensor video, Tensor audio,
-        float time, float audioTime = 1f, int? chunkRowsOverride = null, CancellationToken cancel = default)
+        float time, float audioTime = 1f, int? chunkRowsOverride = null, MiniMaxH3Transformer.JitSession? session = null,
+        int step = -1, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(block);
         cancel.ThrowIfCancellationRequested();
@@ -144,12 +145,13 @@ public sealed unsafe partial class MiniMaxH3Transformer
         if (!(audioTime >= 0 && audioTime <= 1)) throw new ArgumentOutOfRangeException(nameof(audioTime));
         if (_config.UseAdalnCurves || DuoAdalnTimes.Count > 0)
             throw new NotSupportedException("JiT-World requires the original H3 time embedder and block projections.");
+        session?.Validate(this, backend, step, time, audioTime);
         DuoLayout layout = block.Layout;
         CheckRows(text, layout.TextRows.Length, _config.TextDim, nameof(text));
         CheckRows(video, layout.VideoRows.Length, _config.VideoPatchDim, nameof(video));
         CheckRows(audio, layout.AudioRows.Length, _config.AudioChannels, nameof(audio));
         return ForwardPacked(backend, layout, DuoAttentionMode.Causal, block.Prompts, text, video, audio,
-            [1f, 0.999f, audioTime, time], chunkRowsOverride, block, cancel).Video;
+            [1f, 0.999f, audioTime, time], chunkRowsOverride, block, session, step, cancel).Video;
 
         static void CheckRows(Tensor tensor, int rows, int cols, string name)
         {
@@ -161,7 +163,8 @@ public sealed unsafe partial class MiniMaxH3Transformer
 
     private (Tensor Video, Tensor? Audio) ForwardPacked(IBackend backend, DuoLayout layout, DuoAttentionMode mode,
         IReadOnlyList<DuoGroup> refinerGroups, Tensor textStates, Tensor videoRows, Tensor? audioRows,
-        float[] times, int? chunkRowsOverride, JitWorldBlock? scene, CancellationToken cancel = default)
+        float[] times, int? chunkRowsOverride, JitWorldBlock? scene, JitSession? session = null, int step = -1,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ValidateDuoInputs(layout, refinerGroups, (int)textStates.Shape[0], videoRows, audioRows, times.Length);
@@ -196,10 +199,17 @@ public sealed unsafe partial class MiniMaxH3Transformer
             textCount, videoCount, audioCount);
         try
         {
-            for (int i = 0; i < _config.NumLayers; i++)
+            if (session is not null)
             {
-                cancel.ThrowIfCancellationRequested();
-                ForwardNamedBlock(backend, ref stream, tEmb, modIndex, cos, sin, $"blocks.{i}", route.ChunkRows, attention, adalnRows);
+                session.Run(ref stream, tEmb, modIndex, cos, sin, route, attention, step, cancel);
+            }
+            else
+            {
+                for (int i = 0; i < _config.NumLayers; i++)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    ForwardNamedBlock(backend, ref stream, tEmb, modIndex, cos, sin, $"blocks.{i}", route.ChunkRows, attention, adalnRows);
+                }
             }
 
             // norm_out and the output heads: shared with the cached forward.
