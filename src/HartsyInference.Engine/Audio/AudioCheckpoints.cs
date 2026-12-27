@@ -1,7 +1,9 @@
 using System.Text.Json;
 using HartsyInference.Audio.Cache;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Models;
 using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.PyTorch;
 using HartsyInference.ModelAssets.SafeTensors;
 
@@ -24,9 +26,7 @@ internal static class AudioCheckpoints
         try
         {
             string path = await AudioModelCache.GetAsync(repo, "model.safetensors", category, ct: cancel).ConfigureAwait(false);
-            SafeTensorsLoader loader = new SafeTensorsLoader();
-            loader.Load(path);
-            return (FilterByPrefix(loader.GetAllTensors(), keyPrefixes), [loader]);
+            return LoadRetainedFile(path, keyPrefixes);
         }
         catch (FileNotFoundException ex)
         {
@@ -58,9 +58,7 @@ internal static class AudioCheckpoints
         }
 
         string binPath = await AudioModelCache.GetAsync(repo, "pytorch_model.bin", category, ct: cancel).ConfigureAwait(false);
-        AnyFormatCheckpointLoader pickle = new AnyFormatCheckpointLoader();
-        pickle.Load(binPath);
-        return (FilterByPrefix(pickle.GetAllTensors(), keyPrefixes), [pickle]);
+        return LoadRetainedFile(binPath, keyPrefixes);
     }
 
     /// <summary>Loads from local files only, in <see cref="LoadAsync"/>'s order: single-file safetensors, then a
@@ -72,9 +70,7 @@ internal static class AudioCheckpoints
         string? single = AudioModelCache.TryGetLocal(repo, "model.safetensors", category);
         if (single is not null)
         {
-            SafeTensorsLoader loader = new SafeTensorsLoader();
-            loader.Load(single);
-            return (FilterByPrefix(loader.GetAllTensors(), keyPrefixes), [loader]);
+            return LoadRetainedFile(single, keyPrefixes);
         }
 
         string? indexPath = AudioModelCache.TryGetLocal(repo, "model.safetensors.index.json", category);
@@ -123,13 +119,26 @@ internal static class AudioCheckpoints
         }
 
         string? bin = AudioModelCache.TryGetLocal(repo, "pytorch_model.bin", category);
-        if (bin is not null)
+        return bin is null ? null : LoadRetainedFile(bin, keyPrefixes);
+    }
+
+    /// <summary>Runners using LoadAsync retain the loader for as long as they read the weights. A converted
+    /// safetensors package installed as pytorch_model.bin can therefore borrow the same views as model.safetensors.</summary>
+    internal static (IReadOnlyDictionary<string, Tensor> Dict, IDisposable[] Loaders) LoadRetainedFile(
+        string path, IReadOnlyList<string>? keyPrefixes = null)
+    {
+        bool mapped = path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase)
+            || (CheckpointSource.TrySniff(path, out ModelFormat format) && format == ModelFormat.SafeTensors);
+        (IReadOnlyDictionary<string, Tensor> tensors, IDisposable owner) = OpenFile(path, mapped);
+        try
         {
-            AnyFormatCheckpointLoader pickle = new AnyFormatCheckpointLoader();
-            pickle.Load(bin);
-            return (FilterByPrefix(pickle.GetAllTensors(), keyPrefixes), [pickle]);
+            return (FilterByPrefix(tensors, keyPrefixes), [owner]);
         }
-        return null;
+        catch
+        {
+            owner.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Names the files <see cref="LoadAsync"/> would read, without loading any tensors — for
@@ -237,18 +246,32 @@ internal static class AudioCheckpoints
         }
     }
 
-    /// <summary>Loads a local checkpoint by extension: safetensors (mmap) or a PyTorch pickle.</summary>
-    internal static (IReadOnlyDictionary<string, Tensor> Tensors, IDisposable Loader) LoadFile(string path)
+    /// <summary>Direct consumers retain their original ownership contract. Only a safetensors suffix borrows storage.</summary>
+    internal static (IReadOnlyDictionary<string, Tensor> Tensors, IDisposable Loader) LoadFile(string path) =>
+        OpenFile(path, path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase));
+
+    private static (IReadOnlyDictionary<string, Tensor> Tensors, IDisposable Loader) OpenFile(string path, bool mapped)
     {
-        if (path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+        IDisposable? owner = null;
+        try
         {
-            SafeTensorsLoader safeTensors = new SafeTensorsLoader();
-            safeTensors.Load(path);
-            return (safeTensors.GetAllTensors(), safeTensors);
+            if (mapped)
+            {
+                SafeTensorsLoader safeTensors = new();
+                owner = safeTensors;
+                safeTensors.Load(path);
+                return (safeTensors.GetAllTensors(), safeTensors);
+            }
+            AnyFormatCheckpointLoader pickle = new();
+            owner = pickle;
+            pickle.Load(path);
+            return (pickle.GetAllTensors(), pickle);
         }
-        AnyFormatCheckpointLoader pickle = new AnyFormatCheckpointLoader();
-        pickle.Load(path);
-        return (pickle.GetAllTensors(), pickle);
+        catch
+        {
+            owner?.Dispose();
+            throw;
+        }
     }
 
     private static IReadOnlyDictionary<string, Tensor> FilterByPrefix(IReadOnlyDictionary<string, Tensor> all, IReadOnlyList<string>? keyPrefixes)
