@@ -853,6 +853,7 @@ public static class GenerationDispatch
         {
             Image = image,
             Mode = visionMode,
+            Memory = parameters.Memory,
             Prompt = parameters.Get("query"),
             Threshold = parameters.GetFloat("confidence", 0.25f),
             TargetWidth = parameters.GetIntOrNull("width"),
@@ -971,6 +972,7 @@ public static class GenerationDispatch
         {
             Images = images,
             Mode = mode,
+            Memory = parameters.Memory,
             Kind = frames ? VisionSequenceKind.Frames : VisionSequenceKind.Views,
             Fps = frames ? parameters.GetDoubleOrNull("fps") : null,
             InterpolationFactor = parameters.GetIntOrNull("factor"),

@@ -61,12 +61,15 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         public bool NoThinking { get; init; }
 
         [CommandOption("--width")]
+        [Description("Source image width in pixels for vision, output width for generation.")]
         public int? Width { get; init; }
 
         [CommandOption("--height")]
+        [Description("Source image height in pixels for vision, output height for generation.")]
         public int? Height { get; init; }
 
         [CommandOption("--frames")]
+        [Description("Temporal frame count. Use --batch for Depth Anything 3 views.")]
         public int? Frames { get; init; }
 
         [CommandOption("--grid")]
@@ -78,6 +81,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         public string? SwapModel { get; init; }
 
         [CommandOption("--batch")]
+        [Description("Batch size. For Depth Anything 3, the number of equal-sized views processed together.")]
         public int Batch { get; init; } = 1;
 
         [CommandOption("--prefetch")]
@@ -164,8 +168,12 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             using InferenceEngine engine = new(settings.Backend, policy is null ? null : new EngineOptions { Memory = policy });
             MemoryFit fit = engine.MemoryEstimation.AssessAsync(spec, request, cancel.Token).GetAwaiter().GetResult();
             Console.WriteLine(settings.Json ? JsonSerializer.Serialize(fit, MemoryJsonContext.Default.MemoryFit) : $"{fit.Verdict}: {fit.Reason}");
-            if (settings.Verbose && !settings.Json && fit.Placement is TextPlacement placement)
-                Describe(placement);
+            if (settings.Verbose && !settings.Json)
+            {
+                if (fit.Placement is TextPlacement placement) Describe(placement);
+                if (fit.Host is { Vision: not null } host)
+                    foreach (string line in DescribeVision(host)) Console.WriteLine(line);
+            }
             return fit.Verdict switch
             {
                 MemoryFitVerdict.Infeasible => 2,
@@ -221,8 +229,32 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         return $"Auto checked {candidate.Primary} for {candidate.Mode} on {candidate.DeviceKey} ({status}). {candidate.Reason}";
     }
 
+    /// <summary>Load and generation are separate phases. The requested minimum already includes any cold copies.</summary>
+    internal static IEnumerable<string> DescribeVision(HostMemoryFit host)
+    {
+        if (host.Vision is not { } work) yield break;
+        yield return $"Vision processes {work.Views} {(work.Views == 1 ? "view" : "views")} at {work.ProcessedWidth} × {work.ProcessedHeight} pixels each.";
+        if (host.Load is { } load)
+        {
+            string state = load.Cached ? "Cache reuse" : "Cold load";
+            yield return $"{state} needs {Size(load.RequiredBytes)} additional RAM and {Size(load.CommitBytes)} additional commit.";
+            yield return $"Available RAM is {Size(load.AvailableBytes)} after a {Size(load.ReserveBytes)} reserve. Available commit is {Size(load.CommitAvailableBytes)}.";
+            if (load.PendingBytes > 0 || load.PendingCommitBytes > 0)
+                yield return $"Pending reservations already deducted {Size(load.PendingBytes)} RAM and {Size(load.PendingCommitBytes)} commit.";
+        }
+        yield return $"The minimum for {work.Phase} is {Size(work.RequiredBytes)}, including {Size(work.WorkspaceBytes)} of workspace.";
+        yield return $"Decoder minimum {Size(work.DecoderBytes)}, simultaneous tensors {Size(work.TensorBytes)}, source-size output {Size(work.OutputBytes)}.";
+    }
+
     /// <summary>Host and device availability use the same binary units.</summary>
-    internal static string Size(long? bytes) => bytes is long value ? $"{value / (double)(1L << 30):F2} GiB" : "unknown";
+    internal static string Size(long? bytes) => bytes switch
+    {
+        null => "unknown",
+        >= (1L << 30) => $"{bytes.Value / (double)(1L << 30):F2} GiB",
+        >= (1L << 20) => $"{bytes.Value / (double)(1L << 20):F2} MiB",
+        >= (1L << 10) => $"{bytes.Value / 1024.0:F2} KiB",
+        _ => $"{bytes.Value} B",
+    };
 }
 
 /// <summary>Wire shape for memory diagnostics.</summary>

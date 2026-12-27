@@ -1,6 +1,8 @@
 using System.Text.Json;
 using HartsyInference.Cli.Commands;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine;
+using HartsyInference.Engine.Planning.Memory;
 using Spectre.Console.Cli;
 using Xunit;
 
@@ -66,5 +68,65 @@ public sealed class VisionMemoryCliTests
         MemoryPlanCommand.Settings plan = new() { Modality = Modality.Embedding, CpuFallback = "off" };
         Assert.Null(plan.Estimate().Text);
         Assert.Equal("off", plan.Estimate().Memory!.CpuFallback);
+    }
+
+    [Fact]
+    public void Da3PreviewUsesSourceDimensionsAndBatchForViewsAndMatchesVisionRetention()
+    {
+        VisionCommand.Settings? run = null;
+        MemoryPlanCommand.Settings? preview = null;
+        CommandApp app = new();
+        app.Configure(config =>
+        {
+            config.Settings.StrictParsing = true;
+            config.AddDelegate<VisionCommand.Settings>("vision", (_, settings) => { run = settings; return 0; });
+            config.AddDelegate<MemoryPlanCommand.Settings>("plan", (_, settings) => { preview = settings; return 0; });
+        });
+        string[] controls = ["--model", "da3-s", "--backend", "cpu", "--ram-limit", "8GiB",
+            "--ram-reserve", "512MiB", "--vram-reserve", "1GiB", "--retention", "unload"];
+        Assert.Equal(0, app.Run(["vision", "views", .. controls]));
+        Assert.Equal(0, app.Run(["plan", "--modality", "vision", "--width", "144", "--height", "4", "--batch", "2", .. controls]));
+        Assert.NotNull(run);
+        Assert.NotNull(preview);
+        MemoryEstimateRequest estimate = preview.Estimate();
+        Assert.Equal((144, 4, 2), (estimate.Width, estimate.Height, estimate.Batch));
+        Assert.Null(estimate.Frames);
+        Assert.Null(estimate.Text);
+        Assert.Equal(run.Policy(), estimate.Memory);
+        Assert.Equal("unload", estimate.Memory!.Retention);
+        Assert.Equal("512MiB", estimate.Memory.RamReserve);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { Modality = Modality.Vision, Width = 144 }.Estimate());
+    }
+
+    [Theory]
+    [InlineData(true, 8, 2, "depth decoding")]
+    [InlineData(false, 8, 12, "source-size preview")]
+    public void VisionDetailsPreserveSeparatePhasesInVerboseAndJson(bool cached, int decoderMiB, int outputMiB, string phase)
+    {
+        const long mib = 1L << 20;
+        long weights = cached ? 0 : 3 * mib;
+        long workspace = Math.Max(decoderMiB, outputMiB) * mib;
+        HostMemoryFit host = new()
+        {
+            Verdict = HostMemoryVerdict.Unknown, Reason = "Known minimum",
+            Estimate = new HostMemoryEstimate { OwnedBytes = 3 * mib, MappedBytes = 128 * mib, Declared = false, Parts = [] },
+            Load = new HostLoadBudget(cached, weights, null, weights, 0, mib) { PendingCommitBytes = 512 },
+            Vision = new VisionWorkspaceBudget(2, 504, 14, 6 * mib, decoderMiB * mib, outputMiB * mib, workspace + weights),
+        };
+        string lines = string.Join("\n", MemoryPlanCommand.DescribeVision(host));
+        Assert.Contains("2 views at 504 × 14", lines);
+        Assert.Contains(cached ? "Cache reuse" : "Cold load", lines);
+        Assert.Contains($"{phase} is {MemoryPlanCommand.Size(workspace + weights)}", lines);
+        Assert.Contains($"simultaneous tensors {MemoryPlanCommand.Size(6 * mib)}", lines);
+        Assert.Contains("Available RAM is unknown", lines);
+        Assert.Contains("Available commit is 0 B", lines);
+        Assert.Contains("512 B commit", lines);
+        MemoryFit fit = new() { Verdict = MemoryFitVerdict.Unknown, Reason = host.Reason, EffectiveTier = VramTier.Auto, Host = host };
+        JsonElement json = JsonSerializer.SerializeToElement(fit, MemoryJsonContext.Default.MemoryFit).GetProperty("host");
+        Assert.Equal(cached, json.GetProperty("load").GetProperty("cached").GetBoolean());
+        JsonElement vision = json.GetProperty("vision");
+        Assert.Equal(phase, vision.GetProperty("phase").GetString());
+        Assert.Equal(workspace, vision.GetProperty("workspaceBytes").GetInt64());
+        Assert.Equal(workspace + weights, vision.GetProperty("requiredBytes").GetInt64());
     }
 }

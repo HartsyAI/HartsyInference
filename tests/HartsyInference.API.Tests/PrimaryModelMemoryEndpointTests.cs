@@ -11,6 +11,7 @@ using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Tests;
+using HartsyInference.Tests.Shared;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -20,6 +21,7 @@ using Microsoft.Extensions.DependencyInjection;
 namespace HartsyInference.API.Tests;
 
 /// <summary>Native and compatible HTTP contracts must preserve policy before resolving a backend for inference.</summary>
+[Collection("NativeMemoryAdmission")]
 public sealed class PrimaryModelMemoryEndpointTests
 {
     private static WebApplication CreateServer(MemoryPolicy? memory = null, IInferenceEngine? engine = null)
@@ -368,6 +370,38 @@ public sealed class PrimaryModelMemoryEndpointTests
         JsonElement released = await Preview();
         Assert.Equal("Unknown", released.GetProperty("verdict").GetString());
         Assert.False(released.GetProperty("host").GetProperty("load").GetProperty("blockedByReservation").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task Da3RequestsCannotRaiseTheServerRamCap(int batch)
+    {
+        await using WebApplication app = CreateServer(new MemoryPolicy { RamLimit = "1MiB" });
+        using HttpClient http = await ConnectAsync(app);
+        InferenceEngine engine = Assert.IsType<InferenceEngine>(app.Services.GetRequiredService<IInferenceEngine>());
+        engine.HostMemoryProbe = () => new HostMemoryReading(32L << 30, 16L << 30, 16L << 30);
+        const string model = "da3-s";
+        const int width = 64, height = 48;
+        string modelPath = Da3RandomWeights.SmallCheckpoint();
+        object memory = new { ramLimit = "16GiB" };
+        using HttpResponseMessage preview = await http.PostAsJsonAsync("/v1/native/memory/plan",
+            new { model, modelPath, modality = "Vision", width, height, batch, memory });
+        Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+        JsonElement fit = await preview.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal("Infeasible", fit.GetProperty("verdict").GetString());
+        Assert.Equal(batch, fit.GetProperty("host").GetProperty("vision").GetProperty("views").GetInt32());
+
+        object image = new { width, height, rgb = new byte[width * height * 3] };
+        object request = batch == 1
+            ? new { image, mode = "Depth", memory }
+            : new { images = new[] { image, image }, mode = "Depth", kind = "Views", memory };
+        string route = batch == 1 ? "/v1/native/vision" : "/v1/native/vision/sequence";
+        using HttpResponseMessage response = await http.PostAsJsonAsync(route, new { model, modelPath, request });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        JsonElement failure = (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error");
+        Assert.Equal(fit.GetProperty("reason").GetString(), failure.GetProperty("message").GetString());
+        Assert.Equal(0, engine.VisionInternal.CachedModelCount);
     }
 
     [Fact]

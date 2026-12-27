@@ -35,6 +35,11 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         [Description("Leave this much host memory free, e.g. 4GiB. Requires a memory profile for the model.")]
         public string? RamReserve { get; init; }
 
+        /// <summary>Retention after the image or sequence finishes.</summary>
+        [CommandOption("--retention")]
+        [Description("Model retention after the request (auto, keep or unload). Unload requires loader support.")]
+        public string? Retention { get; init; }
+
         internal MemoryPolicy? Policy()
         {
             MemoryPolicy memory = DevicePolicy() with
@@ -43,6 +48,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
                 CpuFallback = CpuFallback,
                 RamLimit = RamLimit,
                 RamReserve = RamReserve,
+                Retention = Retention,
             };
             return memory == new MemoryPolicy() ? null : memory;
         }
@@ -161,7 +167,10 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         bool da3File = !depthPro2File && !model.Contains("da3", StringComparison.OrdinalIgnoreCase) && IsDepthAnything3File(settings.ModelPath);
         if (da3File && string.Equals(model, "clip", StringComparison.OrdinalIgnoreCase))
             model = settings.ModelPath!;
-        ParamState parameters = new ParamState(Modality.Vision) { Backend = settings.Backend, Model = model, OutputDir = settings.Output };
+        ParamState parameters = new(Modality.Vision)
+        {
+            Backend = settings.Backend, Model = model, OutputDir = settings.Output, Memory = settings.Policy(),
+        };
         parameters.Put("confidence", settings.Confidence.ToString(CultureInfo.InvariantCulture));
         parameters.Put("mode", settings.Mode ?? (depthPro2File ? "metric-depth" : da3File ? "depth" : InferMode(model)));
         if (!string.IsNullOrWhiteSpace(settings.Prompt))
@@ -211,7 +220,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         return CommandRunner.Run(Modality.Vision, spec, settings.Image, parameters, settings.Backend, settings.Quiet,
             settings.Output, label, showResponseRule: false,
-            engineOptions: settings.Policy() is MemoryPolicy memory ? new EngineOptions { Memory = memory } : null);
+            engineOptions: parameters.Memory is MemoryPolicy memory ? new EngineOptions { Memory = memory } : null);
     }
 
     /// <summary>True when <paramref name="path"/> is an existing file whose tensors are a Depth Pro 2 depth network.</summary>
