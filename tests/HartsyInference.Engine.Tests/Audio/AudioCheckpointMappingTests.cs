@@ -8,6 +8,7 @@ using HartsyInference.Engine.Audio;
 using HartsyInference.ModelAssets.PyTorch;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tests.Duo;
+using HartsyInference.Tests;
 
 namespace HartsyInference.Engine.Tests.Audio;
 
@@ -19,6 +20,26 @@ public sealed class AudioCheckpointMappingTests : IDisposable
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("hartsy-audio-map-");
 
     public void Dispose() => _root.Delete(recursive: true);
+
+    [RealWeightsFact("HARTSY_BARK_STANDIN_BIN", "HARTSY_BARK_VOCAB")]
+    [Trait("Category", "Integration")]
+    public void InstalledBarkRunnerReleasesItsConvertedCheckpointAfterEachLoad()
+    {
+        string path = Environment.GetEnvironmentVariable("HARTSY_BARK_STANDIN_BIN")!;
+        string vocab = Environment.GetEnvironmentVariable("HARTSY_BARK_VOCAB")!;
+        long bytes = new FileInfo(path).Length;
+        long baseline = MmapHandle.LiveMappedBytes;
+        for (int cycle = 0; cycle < 2; cycle++)
+        {
+            (IReadOnlyDictionary<string, Tensor> tensors, IDisposable[] loaders) = AudioCheckpoints.LoadRetainedFile(path);
+            using (ITtsRunner runner = BarkTtsModel.CreateRunner(vocab, tensors, loaders))
+            {
+                Assert.Equal(24000, runner.SampleRate);
+                Assert.Equal(baseline + bytes, MmapHandle.LiveMappedBytes);
+            }
+            Assert.Equal(baseline, MmapHandle.LiveMappedBytes);
+        }
+    }
 
     private static void WriteSafeTensors(string path)
     {
