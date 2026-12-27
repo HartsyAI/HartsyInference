@@ -510,8 +510,15 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     }
 
     /// <summary>Nested text options may narrow the estimate or server limits, never replace them.</summary>
-    internal static MemoryPolicy ResolveTextLimits(MemoryPolicy? server, MemoryEstimateRequest estimate) =>
-        MemoryPolicy.Resolve(MemoryPolicy.Resolve(server, estimate.Memory), estimate.Text?.Memory);
+    internal static MemoryPolicy ResolveTextLimits(MemoryPolicy? server, MemoryEstimateRequest estimate)
+    {
+        MemoryPolicy? nested = estimate.Text?.Memory;
+        // Native and CLI previews carry the same policy in both fields. Bind its ratios once, in the
+        // inherited device order, before the executor moves the primary stage to the front.
+        if (nested is null || estimate.Memory is null || ReferenceEquals(nested, estimate.Memory))
+            return MemoryPolicy.Resolve(server, nested ?? estimate.Memory);
+        return MemoryPolicy.Resolve(MemoryPolicy.Resolve(server, estimate.Memory), nested);
+    }
 
     /// <summary>Report the policy a text slot inherits without creating the engine's unrelated recipe backend.
     /// Legacy low-VRAM modes change levers only, so their tier remains Auto.</summary>
@@ -530,7 +537,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     {
         TextRequest input = estimate.Text ?? new TextRequest { Messages = [] };
         if (estimate.Memory is not null)
-            input = input with { Memory = MemoryPolicy.Resolve(estimate.Memory, input.Memory) };
+            input = input with { Memory = ResolveTextLimits(_engine.MemoryPolicy, estimate) };
         TextService service = (TextService)_engine.Text;
         input = service.ResolveAuto(path, input, preview: true);
         string device = service.NormalizeDeviceKey(input.Device);

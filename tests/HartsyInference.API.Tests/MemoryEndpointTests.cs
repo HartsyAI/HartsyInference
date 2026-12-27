@@ -193,6 +193,47 @@ public sealed class MemoryEndpointTests
         Assert.Throws<ArgumentException>(() => new MemoryPlanRequest { Model = "a", Request = request, Memory = memory }.ToEstimate());
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void PreviewBindsRatiosToTheSameServerDevicesAsGeneration(bool nested, bool nameDevices)
+    {
+        MemoryPolicy server = new() { Devices = ["cuda:0", "cuda:1"], PrimaryDevice = "cuda:1", CpuOffload = "off" };
+        MemoryPolicy client = new() { Devices = nameDevices ? ["cuda:0", "cuda:1"] : null, SplitRatios = [2, 1] };
+        TextRequest request = new() { Messages = [], Memory = client };
+        MemoryEstimateRequest estimate = new MemoryPlanRequest
+        {
+            Model = "fixture.gguf", Memory = nested ? null : client, Request = request with { Memory = nested ? client : null },
+        }.ToEstimate();
+
+        MemoryPolicy limits = MemoryEstimationService.ResolveTextLimits(server, estimate);
+        TextRequest preview = TextService.ResolveMemory(estimate.Text! with { Memory = limits }, server, "cuda:1");
+        TextRequest generation = TextService.ResolveMemory(request, server, "cuda:1");
+        Assert.Equal("cuda:1", preview.Device);
+        Assert.Equal("split", preview.Placement);
+        Assert.False(preview.Memory!.AllowsCpuOffload);
+        Assert.Equal(new[] { "cuda:1", "cuda:0" }, preview.Memory.Devices);
+        Assert.Equal(new float[] { 1, 2 }, preview.Memory.SplitRatios);
+        Assert.Equal(generation.Memory!.Devices, preview.Memory.Devices);
+        Assert.Equal(generation.Memory.SplitRatios, preview.Memory.SplitRatios);
+    }
+
+    [Fact]
+    public void PreviewWithoutTextStillInheritsTheServerDeviceListAndRestrictions()
+    {
+        MemoryPolicy server = new() { Devices = ["cuda:0", "cuda:1"] };
+        MemoryEstimateRequest estimate = new MemoryPlanRequest
+        {
+            Model = "fixture.gguf", Memory = new MemoryPolicy { SplitRatios = [2, 1] },
+        }.ToEstimate();
+        MemoryPolicy limits = MemoryEstimationService.ResolveTextLimits(server, estimate);
+        Assert.Equal(server.Devices, limits.Devices);
+        Assert.Equal("cuda:0", limits.PrimaryDevice);
+        Assert.Throws<ArgumentException>(() => MemoryEstimationService.ResolveTextLimits(server with { MultiGpu = "off" }, estimate));
+    }
+
     [Fact]
     public void LoadedPlacementReportsActualStagesAndHostBudget()
     {
