@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Duo;
 
@@ -22,31 +23,41 @@ public sealed unsafe partial class MiniMaxH3Transformer
     /// gets a narrower tile rather than a larger mask. 256 MiB is 1024 rows at S = 65536.</summary>
     internal const long DuoTileBudgetBytes = 256L * 1024 * 1024;
 
+    // A query-dependent mask needs materialized scores on CUDA. Beyond the 32-bit index range,
+    // keep each [heads, rows, seq] F32 score buffer within 2 GiB, leaving room for K/V and projections.
+    private const long MaxDuoDenseScores = 1L << 32;
+    private const long DuoScoreTileBudgetBytes = 2L << 30;
+
     /// <summary>The narrowest tile the budget may force. Below it the layout is refused rather than tiled into slivers.</summary>
     internal const int MinDuoTileRows = 64;
 
     /// <summary>The route one Duo forward takes: the chunk width attention runs at, and whether that width is a bias tile.</summary>
     internal readonly record struct DuoRoute(int ChunkRows, bool Tiled);
 
-    /// <summary>Picks the route for a sequence of <paramref name="seq"/> rows given the policy's chunk width. A sequence that fits that
-    /// width and the dense cap is dense. Anything longer is tiled, and the tile is the chunk width clamped to the byte budget for one
-    /// [tile, seq] mask, so the mask lives inside the budget and the chunk policy's own choice is never exceeded.</summary>
+    /// <summary>Bounds the policy's chunk width by the mask budget and, when the full score matrix
+    /// exceeds the index range, the score budget across all heads. The mask is shared across heads.</summary>
     /// <exception cref="NotSupportedException">The budget leaves fewer than <see cref="MinDuoTileRows"/> rows per tile.</exception>
-    internal static DuoRoute ResolveDuoRoute(int seq, int chunkRows)
+    internal static DuoRoute ResolveDuoRoute(int seq, int chunkRows, int heads)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(seq);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(chunkRows);
-        bool tiled = seq > chunkRows || seq > MaxDuoDenseBiasRows;
-        if (!tiled)
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(heads);
+        long scoresPerRow = (long)heads * seq;
+        bool oversized = seq > MaxDuoDenseScores / scoresPerRow;
+        if (!oversized && seq <= chunkRows && seq <= MaxDuoDenseBiasRows)
         {
             return new DuoRoute(chunkRows, false);
         }
         int budgetRows = DuoTileRowsFor(seq);
+        if (oversized)
+        {
+            budgetRows = (int)Math.Min(budgetRows, DuoScoreTileBudgetBytes / sizeof(float) / scoresPerRow);
+        }
         if (budgetRows < MinDuoTileRows)
         {
             throw new NotSupportedException(
-                $"A Duo layout of {seq} rows leaves {budgetRows} tile rows in the {DuoTileBudgetBytes}-byte mask budget; "
-                + $"the minimum is {MinDuoTileRows}. Shorten the clip or the reference.");
+                $"A Duo layout of {seq} rows and {heads} heads leaves {budgetRows} tile rows within the mask and score budgets. "
+                + $"The minimum is {MinDuoTileRows}. Shorten the clip or the reference.");
         }
         return new DuoRoute(Math.Min(chunkRows, budgetRows), true);
     }
@@ -54,40 +65,68 @@ public sealed unsafe partial class MiniMaxH3Transformer
     /// <summary>Query rows one [rows, seq] F32 mask may take inside <see cref="DuoTileBudgetBytes"/>.</summary>
     internal static int DuoTileRowsFor(int seq) => (int)Math.Min(int.MaxValue, DuoTileBudgetBytes / ((long)seq * sizeof(float)));
 
-    /// <summary>Per-forward tile masks: one reused [rows, seq] F32 buffer per tile height in use (the full tile and the shorter last one).
-    /// Each call refills the buffer from the rectangles, so host work is O(rows·seq) per tile per layer, while memory stays at two tiles
-    /// however long the layout is.</summary>
-    private sealed class DuoTileMasks : IDisposable
+    /// <summary>Borrowed query masks for one forward. Refill by height unless all tiles fit the recording budget.</summary>
+    internal sealed class DuoTileMasks(IReadOnlyList<DuoMaskRect> rects, int seq) : IDisposable
     {
-        private readonly IReadOnlyList<DuoMaskRect> _rects;
-        private readonly int _seq;
         private readonly Dictionary<int, Tensor> _byRows = new();
+        private readonly List<Tensor> _tiles = [];
+        private IBackend? _owner;
+        private int _stride;
 
-        public DuoTileMasks(IReadOnlyList<DuoMaskRect> rects, int seq)
+        /// <summary>Holds the exact mask tile for each query range across all layers of this prediction.</summary>
+        internal void Prepare(IBackend backend, int stride, CancellationToken cancel)
         {
-            _rects = rects;
-            _seq = seq;
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(stride);
+            if (_stride != 0)
+                throw new InvalidOperationException("Mask tiles have already been prepared.");
+            _stride = stride;
+            for (int first = 0; first < seq; first += stride)
+            {
+                cancel.ThrowIfCancellationRequested();
+                int rows = Math.Min(stride, seq - first);
+                Tensor tile = new Tensor(new TensorShape(rows, seq), DType.F32);
+                _tiles.Add(tile);
+                DuoAttentionBias.BuildRowsInto(rects, seq, first, rows, seq, tile.AsSpan<float>());
+            }
+            cancel.ThrowIfCancellationRequested();
+            _owner = backend;
+            backend.PreloadWeights(_tiles);
         }
 
-        /// <summary>Fills the tile of rows <c>[rowStart, rowStart + rows)</c> and returns it. Borrowed: valid until the next call or <see cref="Dispose"/>.</summary>
+        /// <summary>Borrowed until the next call or disposal. A prepared tile never changes its query range.</summary>
         public Tensor Tile(int rowStart, int rows)
         {
+            if (_stride != 0)
+            {
+                if (rowStart < 0 || rowStart >= seq || rowStart % _stride != 0 || rows != Math.Min(_stride, seq - rowStart))
+                    throw new ArgumentOutOfRangeException(nameof(rowStart), "The query range is outside the prepared tile layout.");
+                return _tiles[rowStart / _stride];
+            }
             if (!_byRows.TryGetValue(rows, out Tensor? tile))
             {
-                tile = new Tensor(new TensorShape(rows, _seq), DType.F32);
+                tile = new Tensor(new TensorShape(rows, seq), DType.F32);
                 _byRows[rows] = tile;
             }
-            DuoAttentionBias.BuildRowsInto(_rects, _seq, rowStart, rows, _seq, tile.AsSpan<float>());
+            DuoAttentionBias.BuildRowsInto(rects, seq, rowStart, rows, seq, tile.AsSpan<float>());
             return tile;
         }
 
         public void Dispose()
         {
-            foreach (Tensor tile in _byRows.Values)
+            try
             {
-                tile.Dispose();
+                _owner?.FreeWeights(_tiles);
             }
-            _byRows.Clear();
+            finally
+            {
+                _owner = null;
+                foreach (Tensor tile in _tiles)
+                    tile.Dispose();
+                _tiles.Clear();
+                foreach (Tensor tile in _byRows.Values)
+                    tile.Dispose();
+                _byRows.Clear();
+            }
         }
     }
 
@@ -101,9 +140,9 @@ public sealed unsafe partial class MiniMaxH3Transformer
     /// <param name="roleEmbeddingEnabled">Upstream keeps role embeddings disabled and zero-initialised. Passing true is refused, not ignored.</param>
     /// <param name="chunkRowsOverride">Test seam: forces the chunk width instead of the VRAM policy. A width below the sequence takes the
     /// tiled route, so the tiled bias can be checked against the dense bias on a small layout.</param>
-    /// <remarks>A sequence that fits the chunk width and <see cref="MaxDuoDenseBiasRows"/> takes one dense [S, S] bias through the dense
-    /// attention path. Any longer sequence takes the chunked route with a bias built per query tile, the tile sized by
-    /// <see cref="DuoTileBudgetBytes"/>, so no S x S matrix is built. All inputs are validated before the first device allocation. The body is F32. The bias and index
+    /// <remarks><see cref="ResolveDuoRoute"/> chooses one dense bias or a bias per query tile based on
+    /// sequence length, head count and chunk width. All inputs are validated before the first device allocation.
+    /// The body is F32. The bias and index
     /// tensors are written through host pointers, as <c>BuildModulationIndex</c> does, so they must live where the host can write. The tiled
     /// bias is applied through the chunked path's score mask, which CPU SDPA reads; the GPU backends' mask support is not verified here.</remarks>
     internal (Tensor Video, Tensor? Audio) ForwardDuo(IBackend backend, DuoLayout layout, DuoAttentionMode mode,
@@ -126,7 +165,8 @@ public sealed unsafe partial class MiniMaxH3Transformer
     /// <summary>One endpoint-conditioned JiT-World velocity prediction. Pack previous boxes and clean rows when
     /// continuing, then current boxes, target and memory. Only the target goes through the output head.</summary>
     internal Tensor ForwardJitWorld(IBackend backend, JitWorldBlock block, Tensor text, Tensor video, Tensor audio,
-        float time, float audioTime = 1f, int? chunkRowsOverride = null, CancellationToken cancel = default)
+        float time, float audioTime = 1f, int? chunkRowsOverride = null, MiniMaxH3Transformer.JitSession? session = null,
+        int step = -1, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(block);
         cancel.ThrowIfCancellationRequested();
@@ -134,12 +174,13 @@ public sealed unsafe partial class MiniMaxH3Transformer
         if (!(audioTime >= 0 && audioTime <= 1)) throw new ArgumentOutOfRangeException(nameof(audioTime));
         if (_config.UseAdalnCurves || DuoAdalnTimes.Count > 0)
             throw new NotSupportedException("JiT-World requires the original H3 time embedder and block projections.");
+        session?.Validate(this, backend, step, time, audioTime);
         DuoLayout layout = block.Layout;
         CheckRows(text, layout.TextRows.Length, _config.TextDim, nameof(text));
         CheckRows(video, layout.VideoRows.Length, _config.VideoPatchDim, nameof(video));
         CheckRows(audio, layout.AudioRows.Length, _config.AudioChannels, nameof(audio));
         return ForwardPacked(backend, layout, DuoAttentionMode.Causal, block.Prompts, text, video, audio,
-            [1f, 0.999f, audioTime, time], chunkRowsOverride, block, cancel).Video;
+            [1f, 0.999f, audioTime, time], chunkRowsOverride, block, session, step, cancel).Video;
 
         static void CheckRows(Tensor tensor, int rows, int cols, string name)
         {
@@ -151,7 +192,8 @@ public sealed unsafe partial class MiniMaxH3Transformer
 
     private (Tensor Video, Tensor? Audio) ForwardPacked(IBackend backend, DuoLayout layout, DuoAttentionMode mode,
         IReadOnlyList<DuoGroup> refinerGroups, Tensor textStates, Tensor videoRows, Tensor? audioRows,
-        float[] times, int? chunkRowsOverride, JitWorldBlock? scene, CancellationToken cancel = default)
+        float[] times, int? chunkRowsOverride, JitWorldBlock? scene, JitSession? session = null, int step = -1,
+        CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ValidateDuoInputs(layout, refinerGroups, (int)textStates.Shape[0], videoRows, audioRows, times.Length);
@@ -170,7 +212,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
         // on the tiled route. Every allocation below is a `using`, so a throw disposes whatever was already built.
         (long freeBytes, _) = backend.GetVramInfo();
         int chunkRows = chunkRowsOverride ?? MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeBytes, backend);
-        DuoRoute route = ResolveDuoRoute(seq, chunkRows);
+        DuoRoute route = ResolveDuoRoute(seq, chunkRows, _config.NumAttentionHeads);
         IReadOnlyList<DuoMaskRect> rects = scene?.Attention ?? DuoMask.Build(layout.Groups, layout.Groups, mode);
         DuoAttentionBias.ValidateRows(rects, seq, seq);
         using Tensor? bias = route.Tiled ? null : DuoDeviceWindow.Upload(new TensorShape(seq, seq), DuoAttentionBias.BuildRows(rects, seq, 0, seq, seq));
@@ -186,10 +228,22 @@ public sealed unsafe partial class MiniMaxH3Transformer
             textCount, videoCount, audioCount);
         try
         {
-            for (int i = 0; i < _config.NumLayers; i++)
+            if (session is not null)
             {
-                cancel.ThrowIfCancellationRequested();
-                ForwardNamedBlock(backend, ref stream, tEmb, modIndex, cos, sin, $"blocks.{i}", route.ChunkRows, attention, adalnRows);
+                if (tiles is not null && backend.StreamingCache is not null
+                    && JitSession.CanRetainMasks(backend.GetDeviceMemoryUsage(), HostMemoryInfo.AvailableBytes(), _config, seq, route))
+                {
+                    tiles.Prepare(backend, route.ChunkRows, cancel);
+                }
+                session.Run(ref stream, tEmb, modIndex, cos, sin, route, attention, step, cancel);
+            }
+            else
+            {
+                for (int i = 0; i < _config.NumLayers; i++)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    ForwardNamedBlock(backend, ref stream, tEmb, modIndex, cos, sin, $"blocks.{i}", route.ChunkRows, attention, adalnRows);
+                }
             }
 
             // norm_out and the output heads: shared with the cached forward.
