@@ -42,6 +42,7 @@ public sealed partial class FrameKvCache : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(pinnedBudgetBytes);
         if (storage is { } s && s != DType.F32 && s != DType.F16 && s != DType.BF16)
             throw new ArgumentException($"A frame cache stores F32, F16 or BF16; got {s}.", nameof(storage));
+        DrainPending(backend);
         _backend = backend;
         MaxFrames = maxFrames;
         Offloaded = offload;
@@ -75,6 +76,9 @@ public sealed partial class FrameKvCache : IDisposable
 
     /// <summary>The dtype the cache stores its keys and values in; null before its first write when none was given.</summary>
     public DType? Storage => _storage;
+
+    /// <summary>Newly allocated host bytes after each layer's complete row pair becomes live.</summary>
+    internal Action<long>? HostRowsMaterialized { get; set; }
 
     /// <summary>Bytes a full cache takes: keys and values of <paramref name="tokensPerFrame"/> × <paramref name="hidden"/> for every
     /// frame of every layer.</summary>
@@ -161,13 +165,28 @@ public sealed partial class FrameKvCache : IDisposable
     /// <inheritdoc/>
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
         if (_host is not null)
         {
-            DisposeOffloaded();
+            lock (_host)
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+                HostRowsMaterialized = null;
+                try
+                {
+                    DisposeOffloaded();
+                    PendingDisposal.TryRemove(this, out _);
+                }
+                catch
+                {
+                    PendingDisposal.TryAdd(this, 0);
+                    Volatile.Write(ref _disposed, RetryDisposal);
+                    throw;
+                }
+            }
             return;
         }
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
         foreach (LayerRows rows in _rows!)
             rows.Release(_backend);
     }
@@ -221,7 +240,11 @@ public sealed partial class FrameKvCache : IDisposable
         {
             LayerRows rows = Rows(layer);
             DType storage = Accept(keys, values);
-            rows.Allocate(_backend, (long)MaxFrames * _tokens, _width, storage);
+            if (rows.Allocate(_backend, (long)MaxFrames * _tokens, _width, storage)
+                && HostRowsMaterialized is { } ready && _backend.Device.IsCpu)
+            {
+                ready(EstimateBytes(1, MaxFrames, _tokens, _width, storage));
+            }
             long at = (long)frame * _tokens;
             WriteRows(rows.Keys!, keys, at);
             WriteRows(rows.Values!, values, at);
@@ -387,10 +410,10 @@ public sealed partial class FrameKvCache : IDisposable
         public Tensor?[] ReadValues { get; } = new Tensor?[frames];
 
         /// <summary>Allocates and pins the buffers on the first write.</summary>
-        public void Allocate(IBackend backend, long rows, int width, DType dtype)
+        public bool Allocate(IBackend backend, long rows, int width, DType dtype)
         {
             if (Keys is not null)
-                return;
+                return false;
             Tensor keys = NewRowBuffer(backend, rows, width, dtype);
             Tensor values;
             try
@@ -403,6 +426,7 @@ public sealed partial class FrameKvCache : IDisposable
                 throw;
             }
             (Keys, Values) = (keys, values);
+            return true;
         }
 
         /// <summary>Keeps the pair as the layer's last, pinned like the buffers; a pair it already holds is kept, not freed.</summary>
