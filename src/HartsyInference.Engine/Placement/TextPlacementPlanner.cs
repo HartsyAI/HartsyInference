@@ -191,6 +191,12 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
     /// <summary>Owned CPU allocations credited only until the live post-unload admission check.</summary>
     public long ReplaceableHostBytes { get; init; }
 
+    /// <summary>F32 concatenations avoided by running separate projections on CPU.</summary>
+    public long ProjectionCopyBytesAvoided { get; init; }
+
+    /// <summary>Use separate projections instead of creating additional fused weights during load.</summary>
+    public bool SkipProjectionFusion => ProjectionCopyBytesAvoided > 0;
+
     /// <summary>Peak additional non-reclaimable host memory including headroom.</summary>
     public long? HostRequiredBytes { get; init; }
 

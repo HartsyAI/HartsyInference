@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Decode;
 using HartsyInference.Core.Backends.Gating;
+using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Configuration;
@@ -76,12 +77,16 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     public TransformerConfig Config => _cfg;
 
     /// <summary>Creates the transformer for the given architecture (weights loaded separately).</summary>
-    public GenericTransformer(TransformerConfig cfg)
+    public GenericTransformer(TransformerConfig cfg) : this(cfg, skipProjectionFusion: false) { }
+
+    /// <summary>The profiled CPU loader can keep the original F32 projections without also
+    /// allocating concatenated copies. A checkpoint's own fused weights remain intact.</summary>
+    internal GenericTransformer(TransformerConfig cfg, bool skipProjectionFusion)
     {
         RefuseCompressedKvLayers(cfg);
         _cfg = cfg;
         _layers = new Layer[cfg.NumLayers];
-        for (int i = 0; i < cfg.NumLayers; i++) _layers[i] = new Layer(cfg);
+        for (int i = 0; i < cfg.NumLayers; i++) _layers[i] = new Layer(cfg, skipProjectionFusion);
         _usesLocalWindow = cfg.SlidingWindow > 0 && Enumerable.Range(0, cfg.NumLayers).Any(i => !cfg.IsGlobalLayer(i));
         _usesWindowOrSoftcap = _usesLocalWindow || cfg.AttnLogitSoftcap > 0f;
     }
@@ -1468,7 +1473,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         // per-channel alpha/beta, and the ones the input-scaled post-FFN norm normalizes with.
         private Tensor? _attnGateW, _headNormOnes, _attnAlpha, _attnBeta, _ffnAlpha, _ffnBeta, _postFfnOnes;
 
-        public Layer(TransformerConfig cfg) => _cfg = cfg;
+        private readonly bool _skipProjectionFusion;
+
+        public Layer(TransformerConfig cfg, bool skipProjectionFusion)
+        {
+            _cfg = cfg;
+            _skipProjectionFusion = skipProjectionFusion;
+        }
 
         public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, int layerIndex)
         {
@@ -1612,9 +1623,9 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             // tensor based on shape; K is shared across Q/K/V so this is expected to always hold in practice,
             // but the check keeps an edge case safely falling back to the existing separate-projection path
             // instead of building a nonsensical concatenation).
-            if (fusedCheckpoint)
+            if (fusedCheckpoint || _skipProjectionFusion)
             {
-                // The fused weight is already in place above.
+                // Use the checkpoint as loaded, including any existing fused weight above.
             }
             else if (hasOwnKv && _qW.DType == _kW!.DType && _qW.DType == _vW!.DType && Fusable(_qW, _kW, _vW))
             {
@@ -1743,7 +1754,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 // Fused gate+up dispatch — same rationale/technique as _qkvW (see its doc comment). Dense
                 // SwiGLU/GeGLU only (non-gated FFNs have no gate_proj to fuse with); dtype-match guard for the
                 // same mixed-quant-scheme edge case.
-                if (_cfg.GatedFfn && _gateW is not null && _gateW.DType == _upW!.DType && Fusable(_gateW, _upW))
+                if (!_skipProjectionFusion && _cfg.GatedFfn && _gateW is not null && _gateW.DType == _upW!.DType && Fusable(_gateW, _upW))
                 {
                     _gateUpW = ConcatRows(_gateW, _upW);
                     if (_gateB is not null && _upB is not null)
@@ -1805,8 +1816,27 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 {
                     Tensor gate = new(ff, DType.F32);
                     ProjectGateUp(backend, gate, up, preMlp, n, _cfg.LowVramQuant);
-                    comb = GatedFfn.SwiGlu(backend, _cfg.Activation, gate, up, _cfg.SwigluLimit, _cfg.SwigluAlpha,
-                        _cfg.ActivationSituBeta, _cfg.ActivationSituLinearBeta);
+                    if (_skipProjectionFusion && backend.Device.IsCpu && _cfg.Activation == ActivationKind.Silu && _cfg.SwigluLimit <= 0f)
+                    {
+                        // Keep the fused CPU GLU's sign-aware sigmoid, including its rounding for negative gates.
+                        // Both projections are private F32 results, so no packed activation copy is needed.
+                        using (gate)
+                        using (up)
+                        {
+                            GluSpec spec = GatedFfn.GluFor(_cfg.Activation, _cfg.ActivationSituBeta, _cfg.ActivationSituLinearBeta);
+                            comb = new(ff, DType.F32);
+                            float* g = (float*)gate.DataPointer;
+                            float* u = (float*)up.DataPointer;
+                            float* dst = (float*)comb.DataPointer;
+                            for (long i = 0; i < comb.ElementCount; i++)
+                                dst[i] = GluReference.Gate(g[i], spec) * GluReference.Value(u[i], spec);
+                        }
+                    }
+                    else
+                    {
+                        comb = GatedFfn.SwiGlu(backend, _cfg.Activation, gate, up, _cfg.SwigluLimit, _cfg.SwigluAlpha,
+                            _cfg.ActivationSituBeta, _cfg.ActivationSituLinearBeta);
+                    }
                 }
             }
             else

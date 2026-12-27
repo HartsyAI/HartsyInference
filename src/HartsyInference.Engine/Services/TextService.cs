@@ -478,7 +478,7 @@ public sealed partial class TextService : ITextService, IDisposable
             if (scheduler is null)
             {
                 // The pipeline route generates under the lock, as it always has.
-                return LogStats(await Task.Run(() => RunPipeline(slot, deviceKey, request, sink, diagnosticId, cancel), cancel).ConfigureAwait(false));
+                return LogStats(await Task.Run(() => RunPipeline(slot, deviceKey, spec, request, sink, diagnosticId, cancel), cancel).ConfigureAwait(false));
             }
         }
         finally
@@ -542,7 +542,7 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>The pipeline route: generates on the slot's pipeline under the device gate. Caller holds <see cref="TextDeviceSlot.Lock"/>. Scheduled requests still running on the slot drain first, because the pipeline must not share the model with them.</summary>
-    private GenOutcome RunPipeline(TextDeviceSlot slot, string deviceKey, TextRequest request, Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel)
+    private GenOutcome RunPipeline(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
         if (!slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds)))
@@ -571,7 +571,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 if ((request.ForcedTokenIds is not null || request.ReturnTokenScores) && (image is not null || slot.SsmPipeline is not null))
                     throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
                 if (slot.MossVl is null) RequireNoVideo(request);
-                using MemoryReservation? running = ReserveTextRun(slot, request, cancel);
+                using MemoryReservation? running = ReserveTextRun(slot, spec, request, cancel);
                 outcome = slot.DeepseekOcr is not null ? RunDeepseekOcr(slot, request, sink, cancel)
                     : slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
                     : image is not null && slot.HostReference is KimiK31TextModel kimi ? RunKimiVision(kimi, request, sink, cancel)
@@ -653,7 +653,9 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>The scheduler for a freshly loaded GGUF transformer, drawing from a KV pool sized by the engine's KV budget. Allocates nothing when the knob is off.</summary>
     private DynamicBatchScheduler? CreateGgufScheduler(TextDeviceSlot slot, string deviceKey, GgufLanguageModel model, IBackend backend)
     {
-        if (!SchedulerEnabled) return null;
+        // A pressure fallback was admitted with one request's KV rows and activation scratch.
+        // Keep using the serialized pipeline instead of starting a second paged pool.
+        if (!SchedulerEnabled || slot.PlannedPlacement?.SkipProjectionFusion == true) return null;
         TransformerConfig cfg = model.Config;
         // A looped stack needs a pool sized for every visit, and its decode is not batched: it runs on the sequential pipeline.
         if (cfg.LoopCount > 1) return null;
@@ -2508,7 +2510,8 @@ public sealed partial class TextService : ITextService, IDisposable
         using MemoryReservation? reservation = placement is null ? null : ReserveSingle(placement, policy, backend, cancel);
         if (placement is not null)
         {
-            if (placement.Mode == TextPlacementMode.Offload) Logs.Warning($"[TextService] {placement.Reason}");
+            if (placement.Mode == TextPlacementMode.Offload || placement.SkipProjectionFusion)
+                Logs.Warning($"[TextService] {placement.Reason}");
         }
         else if (qwen4 && !ssmCpuExpansion) EnsureRamHeadroomForQwen4(path);
         else EnsureRamHeadroomFor(path, dequantizesEverything: (dequantize && keepQuantized is null) || (ssm && !ssmCpuExpansion), keepQuantized, expandQuantizedToF32: ssmCpuExpansion);
@@ -2583,8 +2586,12 @@ public sealed partial class TextService : ITextService, IDisposable
         // The engine's on-disk quant is honored as-is; LowVramQuant here is the "keep quant compressed on-device"
         // toggle (any non-empty value enables it) — the loader takes a bool, not a target quant string.
         bool lowVram = !string.IsNullOrEmpty(request.LowVramQuant);
+        if (placement?.SkipProjectionFusion == true && (!backend.Device.IsCpu
+            || placement is not { Mode: TextPlacementMode.Cpu, CpuTransformer: not null }))
+            throw new InvalidOperationException("Separate F32 projections require a profiled CPU placement.");
         slot.Model = GgufLanguageModel.LoadCore(path, lowVram, dequantize, keepQuantized,
-            trackCpuExpertStacks: backend.Device.IsCpu && placement is { Mode: TextPlacementMode.Cpu, CpuTransformer: not null });
+            trackCpuExpertStacks: backend.Device.IsCpu && placement is { Mode: TextPlacementMode.Cpu, CpuTransformer: not null },
+            skipProjectionFusion: placement?.SkipProjectionFusion == true);
         // Unconditional: PreloadWeights is a no-op on a backend with no device memory, and a backend that HAS
         // device memory wants its weights resident — gating on the class meant Vulkan re-uploaded every weight
         // over PCIe on every op.

@@ -254,16 +254,18 @@ public sealed class GgufLanguageModel : IDisposable
         => LoadCore(path, lowVramQuant, dequantizeToF32, keepQuantized, trackCpuExpertStacks: false);
 
     internal static GgufLanguageModel LoadCore(string path, bool lowVramQuant, bool dequantizeToF32,
-        IReadOnlySet<DType>? keepQuantized, bool trackCpuExpertStacks)
+        IReadOnlySet<DType>? keepQuantized, bool trackCpuExpertStacks, bool skipProjectionFusion = false)
     {
+        if (skipProjectionFusion && (!dequantizeToF32 || keepQuantized is { Count: > 0 }))
+            throw new ArgumentException("Separate CPU projections require fully widened F32 weights.", nameof(skipProjectionFusion));
         GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(path);
         List<StackedExperts.CpuStack>? stacks = null;
         try
         {
-            if (trackCpuExpertStacks && dequantizeToF32 && keepQuantized is null && handle.Architecture == "granitemoe")
+            if (trackCpuExpertStacks && dequantizeToF32 && keepQuantized is not { Count: > 0 } && handle.Architecture == "granitemoe")
                 stacks = [];
             (Dictionary<string, Tensor> weights, TransformerConfig config) = PrepareWeights(handle, lowVramQuant, dequantizeToF32, keepQuantized, stacks);
-            GenericTransformer transformer = new(config);
+            GenericTransformer transformer = new(config, skipProjectionFusion);
             transformer.LoadWeights(weights, "model");
 
             ILlmTokenizer tokenizer = BuildTokenizer(handle.Metadata);

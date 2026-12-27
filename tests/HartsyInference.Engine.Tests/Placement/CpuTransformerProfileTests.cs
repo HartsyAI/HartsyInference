@@ -62,6 +62,7 @@ public sealed class CpuTransformerProfileTests
             long widened = allFloat ? 0 : 64 * 32 + (separateHead ? 64 * 32 : 0) + qkv + query * 32
                 + 3 * 32 * 64 * (arch == "granitemoe" ? 3 : 1) + (halfVectors ? 2 * 16 : 0);
             Assert.Equal((widened + qkv + biases + ffn + factors) * sizeof(float), profile.Execution);
+            Assert.Equal((qkv + biases + ffn) * sizeof(float), profile.ProjectionCopyBytes);
         }
         finally
         {
@@ -84,8 +85,87 @@ public sealed class CpuTransformerProfileTests
         Assert.Equal(fixture.Mapped, preview.CpuTransformer!.Value.Mapped);
         TextPlacement refused = TextService.PlanPlacement("cpu", fixture.Path, input with { Memory = new() { RamLimit = "1MiB" } });
         Assert.False(refused.Feasible);
-        Assert.Equal(preview.HostRequiredBytes, refused.HostRequiredBytes);
+        Assert.False(preview.SkipProjectionFusion);
+        Assert.True(refused.SkipProjectionFusion);
+        Assert.Equal(preview.CpuTransformer.Value.ProjectionCopyBytes, refused.ProjectionCopyBytesAvoided);
+        Assert.Equal(preview.HostRequiredBytes - refused.ProjectionCopyBytesAvoided, refused.HostRequiredBytes);
         Assert.Contains("RAM limit", refused.Reason);
+    }
+
+    [Theory]
+    [InlineData("llama")]
+    [InlineData("granitemoe")]
+    [InlineData("qwen2")]
+    [InlineData("qwen3")]
+    public void ProjectionSavingsFitPhysicalAndCommitBudgetsIndependently(string arch)
+    {
+        using Fixture fixture = new(arch, split: true);
+        using GgufLoader probe = new();
+        probe.Load(fixture.Path);
+        CpuTransformerProfile weights = CpuTransformerProfile.Read(probe);
+        TransformerContext context = new(100, weights.Layers, 9, weights.KvPerRow, weights.PrefillPerToken,
+            3 * weights.PrefillPerToken);
+        TextPlacement Plan(long? ram, long? commit) => CpuTransformerAdmission.Plan(
+            weights, context, new() { RamReserve = "0" }, ram, commit, 3, 5, null);
+        TextPlacement full = Plan(long.MaxValue, long.MaxValue);
+        long physical = full.HostRequiredBytes!.Value - weights.ProjectionCopyBytes;
+        long commit = full.CommitBytes - weights.ProjectionCopyBytes;
+        Assert.Equal(physical, commit + weights.Mapped);
+        Assert.False(full.SkipProjectionFusion);
+        foreach (TextPlacement lean in new[] { Plan(physical, long.MaxValue), Plan(long.MaxValue, commit) })
+        {
+            Assert.True(lean.Feasible, lean.Reason);
+            Assert.True(lean.SkipProjectionFusion);
+            Assert.Equal(physical, lean.HostRequiredBytes);
+            Assert.Equal(commit, lean.CommitBytes);
+            Assert.Equal(full.HostPeakPhase, lean.HostPeakPhase);
+            Assert.Equal(full.ContextTokens, lean.ContextTokens);
+        }
+        Assert.False(Plan(physical - 1, long.MaxValue).Feasible);
+        Assert.False(Plan(long.MaxValue, commit - 1).Feasible);
+        TextPlacement missing = Plan(null, long.MaxValue);
+        Assert.True(missing.TelemetryMissing);
+        Assert.False(missing.Feasible);
+        Assert.False(missing.SkipProjectionFusion);
+    }
+
+    [Fact]
+    public void WideAttentionWithNarrowFfnKeepsScratchWhenProjectionCopiesAreOmitted()
+    {
+        const int hidden = 32, dim = 256, q = 4 * dim, kv = 2 * dim, rows = 3;
+        using Fixture fixture = new("qwen3", qwen3HeadDim: dim);
+        TextRequest request = new()
+        {
+            Messages = [], RawTokenIds = new int[rows], MaxTokens = 1, SpeculativeDecode = false,
+            Temperature = 0, TopK = 0, TopP = 1, MinP = 0, RepetitionPenalty = 1,
+            Memory = new() { RamReserve = "0" },
+        };
+        TextPlacement cold = TextService.PlanPlacement("cpu", fixture.Path, request);
+        CpuTransformerProfile weights = cold.CpuTransformer!.Value;
+        TransformerContext context = cold.Transformer!.Value;
+        // Even without fused weights both K/V pairs coexist while switching to head-major layout.
+        const long permute = (2 * hidden + 2 * dim + q + 4 * kv) * sizeof(float);
+        Assert.True(permute > TextPlacementDemandReader.PrefillBufferBytes(hidden, 2 * (q + kv), 64));
+        const long scratch = (3 * hidden + 2 * dim + 2 * (q + 2 * kv)) * sizeof(float);
+        Assert.Equal(scratch, context.PrefillPerToken);
+        Assert.Equal(rows * scratch, context.PlannedPrefill);
+        Assert.Equal("prefill", cold.HostPeakPhase);
+        long commit = weights.Execution - weights.ProjectionCopyBytes
+            + context.PlannedRows * context.KvPerRow + rows * scratch + sizeof(int);
+        TextPlacement Plan(long available) => CpuTransformerAdmission.Plan(weights, context, request.Memory!,
+            long.MaxValue, available, rows, 1, null, request: request);
+        TextPlacement separate = Plan(commit);
+        Assert.True(separate.Feasible, separate.Reason);
+        Assert.True(separate.SkipProjectionFusion);
+        Assert.False(Plan(commit - 1).Feasible);
+
+        const int next = 5;
+        TextRequest longer = request with { RawTokenIds = new int[next] };
+        long growth = (next + 2) * context.KvPerRow + next * scratch + sizeof(int);
+        TextPlacement Warm(long available) => CpuTransformerAdmission.Forecast(separate, longer, next, 0,
+            long.MaxValue, available, 0, false);
+        Assert.True(Warm(growth).Feasible);
+        Assert.False(Warm(growth - 1).Feasible);
     }
 
     [Fact]
@@ -280,7 +360,8 @@ public sealed class CpuTransformerProfileTests
 
         public Fixture(string arch, bool allFloat = false, bool separateHead = false, bool split = false,
             bool extra = false, bool badKey = false, bool fusedExperts = false, bool halfVectors = false,
-            bool unsupportedAttention = false, bool signedAttention = false, int experts = 3, int topK = 2, int groups = 0, uint contextLimit = 0)
+            bool unsupportedAttention = false, bool signedAttention = false, int experts = 3, int topK = 2, int groups = 0,
+            uint contextLimit = 0, int qwen3HeadDim = 16)
         {
             string stem = System.IO.Path.Combine(Directory.CreateTempSubdirectory("hartsy-cpu-").FullName, "model");
             _paths = split ? [stem + "-00001-of-00002.gguf", stem + "-00002-of-00002.gguf"] : [stem + ".gguf"];
@@ -295,7 +376,7 @@ public sealed class CpuTransformerProfileTests
                     writer.SetMetadata($"{arch}.embedding_length", 32u);
                     writer.SetMetadata($"{arch}.attention.head_count", 4u);
                     // Qwen3's query width exceeds hidden. Use its explicit head width for every projection.
-                    int dim = arch == "qwen3" ? 16 : 8;
+                    int dim = arch == "qwen3" ? qwen3HeadDim : 8;
                     if (signedAttention)
                     {
                         // Signed keys are absent from GetUInt32's perspective. Store the actual
@@ -306,8 +387,8 @@ public sealed class CpuTransformerProfileTests
                     }
                     else
                     {
-                        writer.SetMetadata($"{arch}.attention.key_length", arch == "qwen3" ? 16u : 0u);
-                        if (arch == "qwen3") writer.SetMetadata($"{arch}.attention.value_length", 16u);
+                        writer.SetMetadata($"{arch}.attention.key_length", arch == "qwen3" ? (uint)dim : 0u);
+                        if (arch == "qwen3") writer.SetMetadata($"{arch}.attention.value_length", (uint)dim);
                         writer.SetMetadata($"{arch}.attention.head_count_kv", 2u);
                     }
                     writer.SetMetadata($"{arch}.feed_forward_length", arch == "granitemoe" ? 32u : 64u);

@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
 
@@ -15,6 +16,34 @@ public sealed partial class TextService
         if (!OwnsCpuSlot(slot) || !ReplacesLoadedModel(slot, path)) return 0;
         if (slot.SsmModel is not null ? slot.SsmPipeline is null : slot.Pipeline is null) return 0;
         return OwnedCpuWeights(slot).Sum(static tensor => tensor.OwnedHostBytes);
+    }
+
+    /// <summary>A tighter request can fit after reloading the same CPU model without fused copies.
+    /// Called with the slot locked, before any tokens are emitted. Preview only prices the alternative.</summary>
+    private TextPlacement ConsiderCpuReload(TextDeviceSlot slot, TextRequest request, TextPlacement warm)
+    {
+        if (warm.Feasible || warm.TelemetryMissing || warm.CpuTransformer is not { ProjectionCopyBytes: > 0, Architecture: not null } profile
+            || !HasTransformerWork(request) || !OwnsCpuSlot(slot) || slot.Pipeline is null || slot.RetainedKvBytes != 0
+            || slot.LoadedPath is not string path || !File.Exists(path)
+            || !CpuTransformerAdmission.Supports(profile.Architecture, path, request))
+            return warm;
+        lock (_deploymentsGate)
+        {
+            if (_deployedList.Any(record => record.DeviceKey == "cpu"
+                && record.State is DeploymentState.Ready or DeploymentState.Degraded or DeploymentState.Loading))
+                return warm;
+        }
+
+        long owned = OwnedCpuWeights(slot).Sum(static tensor => tensor.OwnedHostBytes);
+        if (owned == 0) return warm;
+        TextPlacement reload = PlanPlacement("cpu", path, request, replaceable: owned);
+        if (!reload.SkipProjectionFusion || reload.CpuTransformer?.Architecture != profile.Architecture) return warm;
+        if (!reload.Feasible)
+            return warm with { Reason = $"{warm.Reason} Reloading with separate projections also fails. {reload.Reason}" };
+        if (request.AlwaysFreeMemory == false || request.Memory is { Retention: "keep" } or { AllowFallback: false }
+            || warm.AdmissionPolicy?.Retention == "keep")
+            return warm with { Reason = $"{warm.Reason} After an explicit unload the request fits with separate F32 projections." };
+        return reload with { Reason = $"Reloading the idle CPU model. {reload.Reason}" };
     }
 
     // A scheduler can outlive its bounded shutdown wait even with no current leases.

@@ -1,5 +1,7 @@
+using System.Globalization;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
@@ -16,6 +18,177 @@ namespace HartsyInference.Engine.Tests.Placement;
 
 public sealed class CpuReplacementTests
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task CpuAutoOmitsOnlyProjectionCopiesWhenTheFusedLoadExceedsTheCap(bool granite, bool allFloat)
+    {
+        using IDisposable knobs = KnobProfile.Create("cpu-projections").With(EngineKnobs.ContinuousBatching, false)
+            .With(EngineKnobs.AllowDownloads, false).Push();
+        using Fixture fixture = new(false, allFloat, granite: granite);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = fixture.Path, LocalPath = fixture.Path, Modality = Modality.Text };
+        TextRequest work = new()
+        {
+            Messages = [], RawTokenIds = [65, 66], ForcedTokenIds = [67], MaxTokens = 1,
+            Memory = new MemoryPolicy { Retention = "keep", RamReserve = "0", RamLimit = "32MiB" },
+        };
+        Task<MemoryFit> Preview(TextRequest request) => engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request });
+        TextRequest Capped(long bytes) => work with
+        {
+            Memory = work.Memory! with { RamLimit = bytes.ToString(CultureInfo.InvariantCulture) },
+        };
+
+        MemoryFit generous = await Preview(work);
+        Assert.Equal(MemoryFitVerdict.Resident, generous.Verdict);
+        TextPlacement fused = generous.Placement!;
+        Assert.False(fused.SkipProjectionFusion);
+        Assert.DoesNotContain("slower", generous.Reason, StringComparison.OrdinalIgnoreCase);
+        CpuTransformerProfile profile = fused.CpuTransformer!.Value;
+        long copies = (32 + 16 + 16 + (granite ? 0 : 2 * 64)) * 32 * sizeof(float);
+        Assert.Equal(copies, profile.ProjectionCopyBytes);
+        TextResult baseline = await engine.Text.GenerateAsync(spec, work);
+        AssertLoadedWeights(engine, fused);
+        Assert.True(engine.Text.Unload());
+
+        long minimum = fused.HostRequiredBytes!.Value - copies;
+        TextRequest tight = Capped(minimum);
+        TextRequest shortByOne = Capped(minimum - 1);
+        async Task AssertBlocked()
+        {
+            MemoryFit refused = await Preview(shortByOne);
+            Assert.Equal(MemoryFitVerdict.Infeasible, refused.Verdict);
+            Assert.Contains("RAM limit", refused.Reason);
+            Assert.Contains("Raise it by 1 B", refused.Reason);
+            HartsyInferenceException error = await Assert.ThrowsAsync<HartsyInferenceException>(
+                () => engine.Text.GenerateAsync(spec, shortByOne));
+            Assert.Contains("Raise it by 1 B", error.Message);
+        }
+
+        await AssertBlocked();
+        Assert.Empty(engine.Text.LoadedPlacements);
+        MemoryFit exact = await Preview(tight);
+        TextPlacement separate = exact.Placement!;
+        Assert.True(separate.Feasible, exact.Reason);
+        Assert.True(separate.SkipProjectionFusion);
+        Assert.Equal(copies, separate.ProjectionCopyBytesAvoided);
+        Assert.Contains("slower", exact.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("projection", exact.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(minimum, separate.HostRequiredBytes);
+        Assert.Equal(fused.CommitBytes - copies, separate.CommitBytes);
+        Assert.Equal(fused.ContextTokens, separate.ContextTokens);
+        CpuTransformerProfile compact = separate.CpuTransformer!.Value;
+        Assert.Equal(0, compact.ProjectionCopyBytes);
+        Assert.Equal(profile.Execution - copies, compact.Execution);
+        Assert.Equal(profile.Mapped, compact.Mapped);
+        // An otherwise eligible continuous batching server must keep the reduced plan on
+        // the fixed pipeline. No additional paged KV pool was part of the admission.
+        using IDisposable batching = KnobProfile.Create("compact-scheduler")
+            .With(EngineKnobs.ContinuousBatching, true).With(EngineKnobs.AllowDownloads, false).Push();
+        TextResult result = await engine.Text.GenerateAsync(spec, tight);
+        TextDeviceSlot compactSlot = ((TextService)engine.Text).SlotFor("cpu")!;
+        Assert.Null(compactSlot.Scheduler);
+        Assert.Null(compactSlot.SchedulerPool);
+        Assert.Equal(2, result.PromptTokens);
+        Assert.Equal(1, result.CompletionTokens);
+        Assert.Equal(Assert.Single(baseline.TokenScores!), Assert.Single(result.TokenScores!));
+        GgufLanguageModel model = AssertLoadedWeights(engine, separate);
+
+        MemoryFit warm = await Preview(tight);
+        Assert.True(warm.Placement!.Feasible, warm.Reason);
+        Assert.True(warm.Placement.SkipProjectionFusion);
+        Assert.Contains("slower", warm.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(minimum - profile.Mapped - compact.Execution, warm.Placement.HostRequiredBytes);
+        await AssertBlocked();
+        Assert.Same(model, AssertLoadedWeights(engine, separate));
+        TextResult reused = await engine.Text.GenerateAsync(spec, tight);
+        Assert.Equal(Assert.Single(result.TokenScores!), Assert.Single(reused.TokenScores!));
+        Assert.Same(model, AssertLoadedWeights(engine, separate));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TighterCapCanReloadOnlyAnIdleUnpinnedCpuModel(bool keep)
+    {
+        using IDisposable knobs = KnobProfile.Create("cpu-reload").With(EngineKnobs.ContinuousBatching, false)
+            .With(EngineKnobs.AllowDownloads, false).Push();
+        using Fixture fixture = new(false, false);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = fixture.Path, LocalPath = fixture.Path, Modality = Modality.Text };
+        TextRequest work = new()
+        {
+            Messages = [], RawTokenIds = [65, 66], ForcedTokenIds = [67], MaxTokens = 1,
+            Memory = new MemoryPolicy { Retention = keep ? "keep" : null, RamReserve = "0", RamLimit = "32MiB" },
+        };
+        Task<MemoryFit> Preview(TextRequest request) => engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request });
+        TextResult baseline = await engine.Text.GenerateAsync(spec, work);
+        TextPlacement fused = Assert.Single(engine.Text.LoadedPlacements).Placement;
+        GgufLanguageModel original = AssertLoadedWeights(engine, fused);
+        CpuTransformerProfile profile = fused.CpuTransformer!.Value;
+        long minimum = fused.HostRequiredBytes!.Value - profile.ProjectionCopyBytes;
+        TextRequest Capped(long bytes, string? retention = null) => work with
+        {
+            Memory = work.Memory! with { Retention = retention, RamLimit = bytes.ToString(CultureInfo.InvariantCulture) },
+        };
+
+        TextRequest shortByOne = Capped(minimum - 1);
+        MemoryFit refused = await Preview(shortByOne);
+        Assert.Equal(MemoryFitVerdict.Infeasible, refused.Verdict);
+        Assert.Contains("Raise it by 1 B", refused.Reason);
+        await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, shortByOne));
+        Assert.Same(original, AssertLoadedWeights(engine, fused));
+
+        TextRequest pinned = Capped(minimum, "keep");
+        Assert.Contains("explicit unload", (await Preview(pinned)).Reason);
+        await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, pinned));
+        Assert.Same(original, AssertLoadedWeights(engine, fused));
+
+        TextRequest tight = Capped(minimum);
+        MemoryFit exact = await Preview(tight);
+        Assert.Same(original, AssertLoadedWeights(engine, fused));
+        if (keep)
+        {
+            Assert.Equal(MemoryFitVerdict.Infeasible, exact.Verdict);
+            Assert.Contains("explicit unload", exact.Reason);
+            await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, tight));
+            Assert.Same(original, AssertLoadedWeights(engine, fused));
+            return;
+        }
+        TextPlacement separate = exact.Placement!;
+        Assert.True(separate.Feasible, exact.Reason);
+        Assert.True(separate.SkipProjectionFusion);
+        Assert.Equal(profile.Execution, separate.ReplaceableHostBytes);
+        Assert.Equal(minimum, separate.HostRequiredBytes);
+        TextResult result = await engine.Text.GenerateAsync(spec, tight);
+        Assert.Equal(Assert.Single(baseline.TokenScores!), Assert.Single(result.TokenScores!));
+        Assert.NotSame(original, AssertLoadedWeights(engine, separate));
+        Assert.Equal(0, Assert.Single(engine.Text.LoadedPlacements).Placement.ReplaceableHostBytes);
+    }
+
+    private static GgufLanguageModel AssertLoadedWeights(InferenceEngine engine, TextPlacement expected)
+    {
+        TextPlacement actual = Assert.Single(engine.Text.LoadedPlacements).Placement;
+        Assert.Equal(TextPlacementMode.Cpu, actual.Mode);
+        Assert.Equal(expected.SkipProjectionFusion, actual.SkipProjectionFusion);
+        Assert.Equal(expected.ProjectionCopyBytesAvoided, actual.ProjectionCopyBytesAvoided);
+        Assert.Equal(expected.HostRequiredBytes, actual.HostRequiredBytes);
+        Assert.Equal(expected.CommitBytes, actual.CommitBytes);
+        TextDeviceSlot slot = ((TextService)engine.Text).SlotFor("cpu")!;
+        Assert.True(slot.Lock.Wait(0));
+        try
+        {
+            // Tied embeddings and all converted expert stacks are visible to the idle-slot ownership walk.
+            Assert.Equal(expected.CpuTransformer!.Value.Execution, TextService.ReplaceableCpuWeights(slot, "other.gguf"));
+            return slot.Model!;
+        }
+        finally
+        {
+            slot.Lock.Release();
+        }
+    }
+
     [Theory]
     [InlineData(".gguf", false)]
     [InlineData(".bin", false)]

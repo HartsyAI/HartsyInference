@@ -266,6 +266,18 @@ public sealed class MemoryEndpointTests
     }
 
     [Fact]
+    public void LoadedCpuProjectionChoiceIsVisibleInTheAdminReport()
+    {
+        TextPlacement plan = new(TextPlacementMode.Cpu, true, ["cpu"], 0, 8192, 12288, "Separate CPU projections.")
+        {
+            ProjectionCopyBytesAvoided = 16384,
+        };
+        LoadedModelPlacementDto dto = LoadedModelPlacementDto.For(new LoadedModelPlacement("cpu", "model", plan));
+        Assert.True(dto.SkipProjectionFusion);
+        Assert.Equal(16384, dto.ProjectionCopyBytesAvoided);
+    }
+
+    [Fact]
     public async Task ServerPolicyBindsAndValidationRunsBeforePreview()
     {
         WebApplicationBuilder builder = WebApplication.CreateBuilder();

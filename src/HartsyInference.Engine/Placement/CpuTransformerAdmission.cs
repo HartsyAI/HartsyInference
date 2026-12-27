@@ -52,18 +52,40 @@ internal static class CpuTransformerAdmission
         long needed = checked(owned + weights.Mapped);
         long? room = host is long available ? Math.Min(available, policy.RamLimitBytes ?? long.MaxValue) : null;
         string? refusal = Check(phase, needed, owned, host, commit, policy.RamLimitBytes);
-        string reason = refusal ?? $"CPU {phase} fits with F32 weights. {Size(needed)} of {Size(room!.Value)} available.";
+        long avoided = 0;
+        if (refusal is not null && host.HasValue && weights.ProjectionCopyBytes > 0)
+        {
+            // Both conversion and execution hold the same optional copies. Dropping them leaves
+            // the peak phase unchanged. All source weights, KV rows and scratch still count.
+            avoided = weights.ProjectionCopyBytes;
+            weights = weights with
+            {
+                Conversion = checked(weights.Conversion - avoided),
+                Execution = checked(weights.Execution - avoided),
+                ProjectionCopyBytes = 0,
+            };
+            owned = checked(owned - avoided);
+            needed = checked(needed - avoided);
+            refusal = Check(phase, needed, owned, host, commit, policy.RamLimitBytes);
+        }
+        string reason = refusal ?? $"The CPU {phase} phase fits with F32 weights. {Size(needed)} of {Size(room!.Value)} available.";
+        if (avoided > 0)
+            reason += refusal is null ? ProjectionWarning(avoided) : $" This already excludes {Size(avoided)} of optional projection copies.";
         if (fallback is not null)
             reason = refusal is null ? $"Using slower CPU execution. {reason} GPU placement failed. {fallback}"
                 : $"{refusal} GPU placement failed. {fallback}";
         return new TextPlacement(TextPlacementMode.Cpu, refusal is null, ["cpu"], 0, needed, room ?? 0, reason)
         {
             CpuTransformer = weights, Transformer = context, AutoFallbackReason = fallback,
+            ProjectionCopyBytesAvoided = avoided,
             ContextTokens = context.PlannedRows, AssumedContext = !prompt.HasValue, PromptTokens = prompt, MaxNewTokens = reply,
             HostRequiredBytes = needed, HostAvailableBytes = room, HostPeakPhase = phase, TelemetryMissing = host is null,
             CommitBytes = owned, CommitAvailableBytes = commit,
         };
     }
+
+    private static string ProjectionWarning(long avoided) =>
+        $" Separate F32 projections save {Size(avoided)} of host RAM and may run slower.";
 
     /// <summary>The old cache and all mapped or converted weights already reduce free RAM. Charge them once against the cap.</summary>
     internal static TextPlacement Forecast(TextPlacement loaded, TextRequest request, int prompt, int configured,
@@ -82,7 +104,9 @@ internal static class CpuTransformerAdmission
         string? refusal = Check(phase, needed, incremental, host, commit, policy.RamLimitBytes, resident);
         return loaded with
         {
-            Feasible = refusal is null, Reason = refusal ?? $"Already loaded on CPU. The {phase} phase and {rows:N0} KV rows fit.",
+            Feasible = refusal is null,
+            Reason = refusal ?? $"Already loaded on CPU. The {phase} phase and {rows:N0} KV rows fit."
+                + (loaded.SkipProjectionFusion ? ProjectionWarning(loaded.ProjectionCopyBytesAvoided) : string.Empty),
             RequiredBytes = needed, AvailableBytes = host ?? 0, HostRequiredBytes = needed, HostAvailableBytes = host,
             CommitBytes = incremental, CommitAvailableBytes = commit, HostPeakPhase = phase, TelemetryMissing = host is null,
             ContextTokens = rows, AssumedContext = assumed, PromptTokens = assumed ? null : prompt,
@@ -132,7 +156,7 @@ internal static class CpuTransformerAdmission
         if (host >= needed && (limit is null || total <= limit) && (commit is null || owned <= commit)) return null;
 
         string amount = resident == 0 ? "of host RAM" : "of additional host RAM";
-        string reason = $"CPU {phase} needs {Size(needed)} {amount}.";
+        string reason = $"The CPU {phase} phase needs {Size(needed)} {amount}.";
         if (limit is long cap && total > cap)
         {
             if (resident != 0) reason += $" Including resident weights and retained KV, the total is {Size(total)}.";

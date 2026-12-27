@@ -5,6 +5,7 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
+using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
@@ -51,7 +52,9 @@ public sealed partial class TextService
             if (plan.Transformer is not null)
             {
                 if (slot.HasLeases) return Unavailable();
-                return TransformerRunPlan(slot, request, preview: true) ?? plan with
+                if (TransformerRunPlan(slot, request, preview: true) is { } warm)
+                    return ConsiderCpuReload(slot, request, warm);
+                return plan with
                 {
                     Feasible = false, TelemetryMissing = true, Reason = "This route does not use the fixed text cache forecast.",
                 };
@@ -70,7 +73,7 @@ public sealed partial class TextService
     }
 
     /// <summary>The slot lock and device gate are held. The load reservation has ended and weights already affect live free readings.</summary>
-    private static MemoryReservation? ReserveTextRun(TextDeviceSlot slot, TextRequest request, CancellationToken cancel)
+    private MemoryReservation? ReserveTextRun(TextDeviceSlot slot, ModelSpec spec, TextRequest request, CancellationToken cancel)
     {
         if (slot.PlannedPlacement is { } qwen4 && slot.SsmModel is { Model: Qwen4SsmModel model } ssm)
         {
@@ -84,6 +87,20 @@ public sealed partial class TextService
         }
         TextPlacement? plan = HybridRunPlan(slot, request) ?? TransformerRunPlan(slot, request);
         if (plan is null) return null;
+        if (!plan.Feasible && plan.CpuTransformer is not null)
+        {
+            plan = ConsiderCpuReload(slot, request, plan);
+            if (plan.Feasible)
+            {
+                cancel.ThrowIfCancellationRequested();
+                // Only the cold plan above can have turned the refusal into a fit. Drop provisional
+                // credit and use normal load admission with fresh RAM and commit readings exactly once.
+                UnloadSlot(slot, reclaim: true);
+                LoadInto(slot, "cpu", spec, request, cancel);
+                plan = TransformerRunPlan(slot, request)
+                    ?? throw new HartsyInferenceException("Cannot verify CPU memory after reloading the model.");
+            }
+        }
         if (!plan.Feasible) throw new HartsyInferenceException(TextPlacementProbe.IncludeCpuRejection(plan, request.CpuRejection).Reason);
         // The incremental forecast already includes the full requested GPU headroom.
         cancel.ThrowIfCancellationRequested();

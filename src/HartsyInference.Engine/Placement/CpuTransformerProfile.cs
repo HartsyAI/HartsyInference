@@ -15,6 +15,10 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
     internal int VocabSize { get; init; }
     internal int Layers { get; init; }
     internal long KvPerRow { get; init; }
+
+    /// <summary>Additional F32 QKV and gate/up concatenations that the standard CPU decoder
+    /// can omit. The original projections remain allocated in either representation.</summary>
+    internal long ProjectionCopyBytes { get; init; }
     internal long PrefillPerToken { get; init; }
 
     private (int Experts, int Selected, int Groups, int Width) Router { get; init; }
@@ -116,7 +120,7 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         }
 
         Dictionary<int, long> parts = [];
-        long widened = 0, copies = 0;
+        long widened = 0, copies = 0, fixedCopies;
         int visited = 0;
         int vocab = Width("token_embd.weight", 2);
         // Only the two-visit dense layout has a CPU profile. The loop visits share every
@@ -137,6 +141,8 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
             if ((arch is "llama" or "granitemoe") && probe.Descriptors.ContainsKey("rope_freqs.weight"))
                 copies += Add("rope_freqs.weight", dim / 2); // BuildRopeScaling retains a float[] of frequency factors.
 
+            // The rope factors are retained with or without concatenation.
+            fixedCopies = copies;
             for (int layer = 0; layer < layers; layer++)
             {
                 string prefix = $"blk.{layer}.";
@@ -186,13 +192,19 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         // CastTo and DequantizeToF32 write directly into final storage, and ConcatRows copies directly
         // into the retained fusion. No temporary full-weight scratch coexists with these destinations.
         long owned = checked(widened + copies);
+        long prefill = TextPlacementDemandReader.PrefillBufferBytes(hidden, 2L * (q + (long)kv), (long)intermediate * topK);
+        // A narrow FFN can leave too little allowance for wide attention. Forward keeps the input
+        // embeddings, hidden state, pre-norm and both RoPE tables while ProjectQkv slices the fused
+        // result into Q, K and V. This also bounds the separate path's subsequent K/V permutations.
+        long attention = checked((3L * hidden + 2L * dim + 2L * q + 4L * kv) * sizeof(float));
         return new CpuTransformerProfile(parts.Values.Sum(), owned, owned)
         {
             Architecture = arch, HiddenSize = hidden, VocabSize = vocab,
+            ProjectionCopyBytes = looped ? 0 : checked(copies - fixedCopies),
             Layers = layers,
             Router = experts == 0 ? default : (experts, topK, ReadInt("expert_group_count"), intermediate),
             KvPerRow = checked(2L * layers * loops * kv * sizeof(float)),
-            PrefillPerToken = TextPlacementDemandReader.PrefillBufferBytes(hidden, 2L * (q + (long)kv), (long)intermediate * topK),
+            PrefillPerToken = Math.Max(prefill, attention),
         };
 
         int Width(string name, int rank) =>

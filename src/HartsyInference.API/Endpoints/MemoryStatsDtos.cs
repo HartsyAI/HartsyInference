@@ -45,6 +45,8 @@ public sealed record LoadedModelPlacementDto
     [JsonPropertyName("auto_fallback_reason")] public string? AutoFallbackReason { get; init; }
     [JsonPropertyName("upload_retry_reason")] public string? UploadRetryReason { get; init; }
     [JsonPropertyName("cache_weight_casts")] public bool? CacheWeightCasts { get; init; }
+    [JsonPropertyName("skip_projection_fusion")] public bool SkipProjectionFusion { get; init; }
+    [JsonPropertyName("projection_copy_bytes_avoided")] public long ProjectionCopyBytesAvoided { get; init; }
     [JsonPropertyName("expert_upload_bytes")] public long ExpertUploadBytes { get; init; }
     [JsonPropertyName("stages")] public IReadOnlyList<LlmStagePlan>? Stages { get; init; }
     [JsonPropertyName("device_budgets")] public IReadOnlyList<TextDeviceBudget>? DeviceBudgets { get; init; }
@@ -74,6 +76,8 @@ public sealed record LoadedModelPlacementDto
         AutoFallbackReason = loaded.Placement.AutoFallbackReason,
         UploadRetryReason = loaded.Placement.UploadRetryReason,
         CacheWeightCasts = loaded.Placement.CacheWeightCasts,
+        SkipProjectionFusion = loaded.Placement.SkipProjectionFusion,
+        ProjectionCopyBytesAvoided = loaded.Placement.ProjectionCopyBytesAvoided,
         ExpertUploadBytes = loaded.Placement.ExpertUploadBytes,
         Stages = loaded.Placement.Stages,
         DeviceBudgets = loaded.Placement.DeviceBudgets,
