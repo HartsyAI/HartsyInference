@@ -25,12 +25,14 @@ public sealed partial class TextService
     private TextPlacement PreviewLoadedCore(LoadedModelPlacement loaded, TextRequest request)
     {
         TextPlacement plan = loaded.Placement;
-        if (plan.Hybrid is null && plan.Transformer is null) return plan with { Reason = $"Already loaded. {plan.Reason}" };
+        if (plan.Hybrid is null && plan.Transformer is null && !HasQwen4Copies(plan))
+            return plan with { Reason = $"Already loaded. {plan.Reason}" };
         if (!_slots.TryGetValue(loaded.DeviceKey, out TextDeviceSlot? slot) || !slot.Lock.Wait(0))
             return Unavailable();
         try
         {
             if (!ReferenceEquals(slot.PlannedPlacement, plan)) return Unavailable();
+            if (HasQwen4Copies(plan)) return Qwen4CopyPlan(slot, plan, request.Memory, out _, out _);
             if (plan.Transformer is not null)
             {
                 if (slot.HasLeases) return Unavailable();
@@ -55,6 +57,8 @@ public sealed partial class TextService
     /// <summary>The slot lock and device gate are held. The load reservation has ended and weights already affect live free readings.</summary>
     private static MemoryReservation? ReserveTextRun(TextDeviceSlot slot, TextRequest request, CancellationToken cancel)
     {
+        if (slot.PlannedPlacement is { } qwen4 && HasQwen4Copies(qwen4))
+            return ReserveQwen4Copies(slot, qwen4, request.Memory, cancel);
         TextPlacement? plan = HybridRunPlan(slot, request) ?? TransformerRunPlan(slot, request);
         if (plan is null) return null;
         if (!plan.Feasible) throw new HartsyInferenceException(TextPlacementProbe.IncludeCpuRejection(plan, request.CpuRejection).Reason);

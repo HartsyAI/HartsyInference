@@ -10,6 +10,7 @@ using HartsyInference.Cuda;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Tests.PlacementChecks;
@@ -43,6 +44,54 @@ public sealed class Qwen4TextPathTests : IDisposable
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(128)]
+    [InlineData(2048)]
+    public void FixedExpertCache_UsesTheConfiguredBudgetOnEveryAutoPrimary(int cacheMb)
+    {
+        MemoryPolicy policy = new();
+        TextPlacementDemand demand = TextPlacementProbe.ForQwen4Cache(new(2 * Gib, 8 * Gib, 8, 0, 16),
+            TextPlacementMode.Auto, policy, cacheMb);
+        long cache = cacheMb * Mib;
+        long required = demand.DenseBytes + TextPlacementPlanner.ReserveBytes + cache;
+        TextPlacement Plan(long free) => TextPlacementProbe.PlanSnapshot(demand, null,
+            [new("cuda:0", free), new("cuda:1", 24 * Gib)], TextPlacementMode.Auto, policy, 32 * Gib, null, 16);
+
+        TextPlacement rejected = Plan(required - 1);
+        Assert.False(rejected.Feasible);
+        Assert.Equal(required, rejected.RequiredBytes);
+        Assert.Contains("fixed", rejected.Reason);
+        foreach (long available in new[] { required, 24 * Gib })
+        {
+            TextPlacement plan = Plan(available);
+            Assert.True(plan.Feasible, plan.Reason);
+            Assert.Equal(TextPlacementMode.Offload, plan.Mode);
+            Assert.Equal("cuda:0", plan.DeviceKey);
+            Assert.Equal(required, Assert.Single(plan.DeviceBudgets!).RequiredBytes);
+            Assert.Equal(cache, plan.ExpertBudgetBytes);
+            Assert.Equal(Math.Max(1, cache), TextService.Qwen4ExpertCacheBudget(plan.ExpertBudgetBytes, cacheMb));
+        }
+    }
+
+    [Fact]
+    public void FixedExpertCache_RespectsExplicitRoutesAndHostKernels()
+    {
+        TextPlacementDemand demand = new(2 * Gib, 8 * Gib, 8, 0, 16);
+        MemoryPolicy policy = new();
+        Assert.Throws<ArgumentException>(() => TextPlacementProbe.ForQwen4Cache(demand, TextPlacementMode.Gpu, policy, 0));
+        Assert.Throws<ArgumentException>(() => TextPlacementProbe.ForQwen4Cache(demand, TextPlacementMode.Auto,
+            new() { ExpertCacheVram = "1GiB" }, 1025));
+        Assert.Null(TextPlacementProbe.ForQwen4Cache(demand, TextPlacementMode.Split, policy, 0).FixedExpertCache);
+        TextPlacementDemand fixedCache = TextPlacementProbe.ForQwen4Cache(demand with
+        {
+            ExpertsHostRunnable = false, ExpertsHostReason = "no matching CPU kernel",
+        }, TextPlacementMode.Auto, policy, 0);
+        TextPlacement plan = TextPlacementPlanner.Plan(fixedCache, [new("cuda:0", 24 * Gib)], 32 * Gib, TextPlacementMode.Auto);
+        Assert.False(plan.Feasible);
+        Assert.Contains("no matching CPU kernel", plan.Reason);
     }
 
     [Fact]

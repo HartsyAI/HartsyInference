@@ -1699,6 +1699,7 @@ public sealed partial class TextService : ITextService, IDisposable
                         $"[TextService] Qwen4 stage {stagePlan.Device}");
                     slot.ExpertOffloads.Add(stageOffloads[s]!);
                 }
+                LimitQwen4Copies(slot, selected?.ExpertHostBudgetBytes ?? 0, selected?.Qwen4Stages);
                 slot.CacheWeightCastsApplied = false;
             }
 

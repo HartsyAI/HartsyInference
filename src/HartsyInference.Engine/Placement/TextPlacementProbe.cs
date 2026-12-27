@@ -259,6 +259,9 @@ public static class TextPlacementProbe
                 residentHost = checked((long)Math.Ceiling(packed * TextService.QuantizedResidentHeadroomMultiplier) + expandedHost);
             }
         }
+        if (arch == SsmLanguageModel.Qwen4GgufArchitecture)
+            demand = ForQwen4Cache(demand, mode, policy, EngineKnobs.Qwen4ExpertCacheMb.Value);
+
         TextPlacement Evaluate()
         {
             bool specialized = arch == SsmLanguageModel.Qwen4GgufArchitecture && devices.Count > 1;
@@ -266,26 +269,6 @@ public static class TextPlacementProbe
                 hostCopyMb, request?.CacheWeightCasts, expandedHost)
                 with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = reply, Transformer = transformer };
             if (hybrid) return result;
-            if (arch == SsmLanguageModel.Qwen4GgufArchitecture && EngineKnobs.Qwen4ExpertCacheMb.Value >= 0
-                && result.Mode != TextPlacementMode.Split && !specialized)
-            {
-                long fixedBytes = (long)EngineKnobs.Qwen4ExpertCacheMb.Value << 20;
-                if (mode == TextPlacementMode.Gpu || !policy.AllowsCpuOffload || !policy.AllowsCpuCompute
-                    || fixedBytes > policy.ExpertCacheVramBytes)
-                    throw new ArgumentException("The configured Qwen4 expert cache conflicts with this placement. Unset vram.qwen4ExpertCacheMb.");
-                if (result.Feasible)
-                {
-                    long need = checked(result.RequiredBytes - (result.Mode == TextPlacementMode.Gpu ? demand.ExpertBytes : result.ExpertBudgetBytes) + fixedBytes);
-                    if (need > result.AvailableBytes)
-                        return result with { Feasible = false, Reason = "The fixed Qwen4 expert cache exceeds the device budget." };
-                    result = result with
-                    {
-                        Mode = TextPlacementMode.Offload, CpuExperts = true, ExpertBudgetBytes = fixedBytes,
-                        RequiredBytes = need, Reason = $"Qwen4 uses a fixed {GiB(fixedBytes)} cache. Expert misses run on the CPU.",
-                        DeviceBudgets = [new(deviceKey, need, result.AvailableBytes, TextPlacementPlanner.ReserveBytes)],
-                    };
-                }
-            }
             if (specialized) result = Qwen4StagePlacement.Select(probe, demand, devices, policy, mode, result);
             if (result.Mode == TextPlacementMode.Offload && (policy.ExpertCacheRamBytes.HasValue || policy.PinnedRamLimitBytes.HasValue))
                 result = result with { ExpertHostBudgetBytes = Math.Min(policy.ExpertCacheRamBytes ?? long.MaxValue, policy.PinnedRamLimitBytes ?? long.MaxValue) };
@@ -305,11 +288,13 @@ public static class TextPlacementProbe
                 return result with { Feasible = false, Reason = $"Load needs {GiB(needed)} host RAM, {GiB(room)} available. Free {GiB(needed - room)}." };
             if (result.Feasible && commit is long availableCommit && commitNeed > availableCommit)
                 return result with { Feasible = false, Reason = $"Upload needs {GiB(commitNeed)} commit, {GiB(availableCommit)} available. Free {GiB(commitNeed - availableCommit)}." };
-            return result;
+            return result.Feasible && arch == SsmLanguageModel.Qwen4GgufArchitecture
+                ? TextService.WithQwen4HostCopies(result, demand.ExpertBytes, policy,
+                    OperatingSystem.IsWindows() && commit is null ? 0 : hostCopyMb) : result;
         }
         TextPlacement single = IncludeCpuRejection(Evaluate(), request?.CpuRejection);
         if (hybrid || !policy.AllowsMultiGpu || mode is TextPlacementMode.Gpu or TextPlacementMode.Offload
-            || (arch == SsmLanguageModel.Qwen4GgufArchitecture && EngineKnobs.Qwen4ExpertCacheMb.Value >= 0 && mode == TextPlacementMode.Auto && single.Feasible)
+            || demand.FixedExpertCache.HasValue
             || (mode == TextPlacementMode.Auto && single.Feasible && single.Mode == TextPlacementMode.Gpu))
             return single;
         if (policy.Devices is not null)
@@ -335,6 +320,20 @@ public static class TextPlacementProbe
                 TotalBytes = gpu.TotalMemoryBytes,
             };
         }
+    }
+
+    /// <summary>The Qwen4 construction knob applies only to a single-device load. Auto may try another
+    /// primary, but adding a second visible device cannot change or drop the configured cache.</summary>
+    internal static TextPlacementDemand ForQwen4Cache(TextPlacementDemand demand, TextPlacementMode mode,
+        MemoryPolicy policy, int fixedMb)
+    {
+        if (fixedMb < 0 || mode == TextPlacementMode.Split || demand.RequireAllDevices || demand.Ratios is not null)
+            return demand;
+        long bytes = (long)fixedMb << 20;
+        if (mode == TextPlacementMode.Gpu || !policy.AllowsCpuOffload || !policy.AllowsCpuCompute
+            || bytes > policy.ExpertCacheVramBytes)
+            throw new ArgumentException("The configured Qwen4 expert cache conflicts with this placement. Unset vram.qwen4ExpertCacheMb.");
+        return demand with { FixedExpertCache = bytes, MappedExperts = policy.AllowsStorage };
     }
 
     private static int PromptLength(GgufMetadata metadata, TextRequest request, string architecture,

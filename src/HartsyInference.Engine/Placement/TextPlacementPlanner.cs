@@ -111,6 +111,9 @@ public readonly record struct TextPlacementDemand(long DenseBytes, long ExpertBy
     /// <summary>Only enabled for a loader with validated mapped expert reads.</summary>
     internal bool MappedExperts { get; init; }
 
+    /// <summary>Single-device Qwen4 cache fixed by the executor. Zero executes every routed expert on the host.</summary>
+    internal long? FixedExpertCache { get; init; }
+
     /// <summary>Optional upper bound on the auto-sized expert cache.</summary>
     internal long? ExpertLimit { get; init; }
 
@@ -287,7 +290,7 @@ public static class TextPlacementPlanner
 
         if (mode == TextPlacementMode.Auto && (demand.RequireAllDevices || demand.Ratios is not null))
             mode = TextPlacementMode.Split;
-        if (mode == TextPlacementMode.Offload) return OnDevice(Offload(demand, primary, hostFreeBytes));
+        if (mode == TextPlacementMode.Offload || demand.FixedExpertCache.HasValue) return OnDevice(Offload(demand, primary, hostFreeBytes));
         TextPlacement single = OnDevice(Single(demand, primary));
         if (mode == TextPlacementMode.Gpu || (mode == TextPlacementMode.Auto && single.Feasible)) return single;
 
@@ -592,8 +595,8 @@ public static class TextPlacementPlanner
             DecodeSlack = checked(demand.Uploads.DecodeSlack + extra),
         };
         long cacheRoom = window.CacheRoom(room, demand.ExpertBytes);
-        long budget = Math.Min(cacheRoom, Math.Min(demand.ExpertBytes, demand.ExpertLimit ?? long.MaxValue));
-        if (budget < MinExpertBudgetBytes)
+        long budget = demand.FixedExpertCache ?? Math.Min(cacheRoom, Math.Min(demand.ExpertBytes, demand.ExpertLimit ?? long.MaxValue));
+        if (!demand.FixedExpertCache.HasValue && budget < MinExpertBudgetBytes)
         {
             long uploads = window.Peak(Math.Max(0, demand.ExpertBytes - MinExpertBudgetBytes));
             long required = checked(fixedNeed + MinExpertBudgetBytes + uploads);
@@ -605,16 +608,21 @@ public static class TextPlacementPlanner
             return new TextPlacement(TextPlacementMode.Offload, false, [device.Device], 0, required,
                 device.FreeBytes, reason) { ExpertUploadBytes = uploads };
         }
-        long hostExperts = demand.ExpertBytes - budget;
+        long hostExperts = Math.Max(0, demand.ExpertBytes - budget);
         long upload = window.Peak(hostExperts);
         long peak = checked(fixedNeed + budget + upload);
+        if (peak > device.FreeBytes)
+            return new TextPlacement(TextPlacementMode.Offload, false, [device.Device], budget, peak, device.FreeBytes,
+                $"Offload with a fixed {Gb(budget)} expert cache needs {Gb(peak)} on {device.Device}. "
+                + $"{Gb(device.FreeBytes)} available. Free {Gb(peak - device.FreeBytes)} or unset vram.qwen4ExpertCacheMb.")
+                { ExpertUploadBytes = upload };
         if (!demand.MappedExperts && hostFreeBytes is long host && hostExperts > host)
         {
             return new TextPlacement(TextPlacementMode.Offload, false, [device.Device], budget, peak, device.FreeBytes,
                 $"The {Gb(hostExperts)} of experts left on the CPU do not fit the {Gb(host)} of free host RAM.");
         }
         bool storage = hostFreeBytes is long free && hostExperts > free;
-        string experts = budget >= demand.ExpertBytes
+        string experts = budget == 0 ? "every routed expert runs on the CPU" : budget >= demand.ExpertBytes
             ? $"every expert ({Gb(budget)}) cached there"
             : $"{(double)budget / demand.ExpertBytes:P0} of the experts ({Gb(budget)}) cached there, the rest run on the CPU";
         return new TextPlacement(TextPlacementMode.Offload, true, [device.Device], budget, peak, device.FreeBytes,
