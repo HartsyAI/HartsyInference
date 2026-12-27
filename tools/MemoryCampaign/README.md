@@ -62,9 +62,31 @@ Build the CLI first. Supply a JSON array of trusted workloads like this one. Inc
 dotnet run -c Release -f net10.0 --project tools/MemoryCampaign -- run artifacts/memory/new/HartsyInference.Cli.exe artifacts/memory/cases.json artifacts/memory/replay
 ```
 
-Use CLI verbs accepting model, backend and output directory options. The runner supplies those options, disables model downloads, and starts one process per case. Use test inputs suitable for local logs. Keep result directories private. Backend defaults to CPU and timeout to 600 seconds. A 2 GiB available-host-memory check before launch and every 200 ms during execution is a stop condition. It cannot prevent allocations between samples. Ctrl+C stops the current worker.
+Use CLI verbs accepting model, backend and output directory options. The runner supplies those options, disables model downloads, and starts one process per case. Use test inputs suitable for local logs. Keep result directories private. Backend defaults to CPU and timeout to 600 seconds. Ctrl+C cancels admission or stops the current worker.
 
-Completed cases with intact nonempty files are skipped on rerun. The key includes settings and file stamps for the CLI, HartsyInference assemblies and declared inputs. Use a fresh output directory after changing environment, device, cache state, undeclared inputs or other dependencies. Failed runs keep separate logs. The exit code is 1 if a case fails or cannot run.
+### Shared machines
+
+Add an optional `HostGuard` object to each workload. These example thresholds allow room for the worker's own allocations after launch.
+
+```json
+{
+  "HostGuard": {
+    "LaunchRamMiB": 16384,
+    "LaunchCommitMiB": 17408,
+    "MinimumRamMiB": 6656,
+    "MinimumCommitMiB": 8704,
+    "WaitSeconds": 180
+  }
+}
+```
+
+The running floors default to 2,048 MiB and cannot be lower. Launch thresholds default to their corresponding floors and can only be higher. Free RAM uses the engine's host reading, including Linux cgroup constraints. Windows also checks available commit without page-file growth. Other systems skip the commit check. An unavailable reading on an applicable system blocks launch or stops the worker.
+
+Admission waits up to `WaitSeconds` (default zero), checking once a second. The case timeout starts separately after admission. During execution the runner checks the running floors every 200 ms. It cannot prevent allocations between samples. Only the worker's process tree is stopped. Re-run the same campaign when more room is available.
+
+`result.json` includes `WaitMilliseconds`, the final `LaunchCheck` and any `StopCheck`. Each reading gives free RAM and commit in bytes and whether commit applies. Status names begin with `host-` for RAM or `commit-` for commit. A suffix of `unavailable` means the launch threshold was missed, `pressure` means a running floor was crossed and `unknown` means the reading was missing.
+
+Completed cases with intact nonempty files are skipped on rerun. Omitting `HostGuard` preserves existing resume keys. Changing guard settings creates a new case. The key includes settings and file stamps for the CLI, HartsyInference assemblies and declared inputs. Use a fresh output directory after changing environment, device, cache state, undeclared inputs or other dependencies. Failed runs keep separate logs. The exit code is 1 if a case fails or cannot run.
 
 `result.json` records exit status, elapsed wall time, sampled process peak working set and private bytes. A short-lived worker can finish between samples. These figures exclude child processes and GPU allocations. Completion requires a zero exit code and a nonempty output with the expected extension. Compare hashes or run a numerical parity test separately.
 

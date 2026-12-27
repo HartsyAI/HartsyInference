@@ -11,7 +11,7 @@ namespace HartsyInference.MemoryCampaign;
 /// <summary>Runs trusted, local CLI workloads sequentially. Each attempt owns a fresh process and output directory.</summary>
 internal static class CaseRunner
 {
-    private const long MinimumFreeBytes = 2L << 30;
+    private static readonly HostGuard DefaultGuard = new();
 
     /// <summary>Runs each manifest entry to completion or a bounded failure and reuses completed cases.</summary>
     public static async Task<int> RunAsync(string cli, string manifest, string output, CancellationToken cancel)
@@ -75,6 +75,7 @@ internal static class CaseRunner
             string.IsNullOrEmpty(work.Extension) || !work.Extension.StartsWith('.') ||
             work.Extension.Equals(".log", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Supply a model, root, backend, input files, arguments, positive timeout and output extension.");
+        work.HostGuard?.Validate();
         if (work.Arguments[0] is not ("image" or "text" or "transcribe" or "signal" or "speak" or "3d" or "vision" or
             "music" or "convert" or "fx" or "video" or "restore" or "world"))
             throw new InvalidDataException("Expected a local inference command.");
@@ -92,8 +93,19 @@ internal static class CaseRunner
         string[] missing = [.. work.Files.Where(path => !File.Exists(path))];
         if (missing.Length > 0 || !Directory.Exists(work.Root))
             return row with { Status = "missing-assets", Missing = missing };
-        if (HostMemoryInfo.AvailableBytes() is not long free || free < MinimumFreeBytes)
-            return row with { Status = "host-unavailable" };
+        HostGuard guard = work.HostGuard ?? DefaultGuard;
+        Stopwatch wait = Stopwatch.StartNew();
+        while (true)
+        {
+            cancel.ThrowIfCancellationRequested();
+            HostSample room = HostSample.Read();
+            row = row with { WaitMilliseconds = wait.ElapsedMilliseconds, LaunchCheck = room };
+            string? blocked = guard.Check(room, launch: true);
+            if (blocked is null) break;
+            long remaining = guard.WaitSeconds * 1000L - wait.ElapsedMilliseconds;
+            if (remaining <= 0) return row with { Status = blocked };
+            await Task.Delay((int)Math.Min(remaining, 1000), cancel);
+        }
         string trial = Directory.CreateDirectory(Path.Combine(folder, Guid.NewGuid().ToString("N"))).FullName;
         ProcessStartInfo start = new(cli)
         {
@@ -107,6 +119,7 @@ internal static class CaseRunner
         Stopwatch watch = Stopwatch.StartNew();
         using FileStream output = File.Create(Path.Combine(trial, "stdout.log"));
         using FileStream errors = File.Create(Path.Combine(trial, "stderr.log"));
+        cancel.ThrowIfCancellationRequested();
         using Process child = Process.Start(start) ?? throw new InvalidOperationException("CLI launch failed.");
         Task stdout = child.StandardOutput.BaseStream.CopyToAsync(output);
         Task stderr = child.StandardError.BaseStream.CopyToAsync(errors);
@@ -128,8 +141,13 @@ internal static class CaseRunner
                     break;
                 }
                 if (watch.Elapsed.TotalSeconds >= work.TimeoutSeconds) stop = "timeout";
-                if (HostMemoryInfo.AvailableBytes() is long available && available < MinimumFreeBytes) stop = "host-pressure";
-                if (stop is not null) break;
+                HostSample room = HostSample.Read();
+                stop ??= guard.Check(room, launch: false);
+                if (stop is not null)
+                {
+                    row = row with { StopCheck = room };
+                    break;
+                }
                 await Task.Delay(200, cancel);
             }
         }
@@ -162,7 +180,40 @@ internal static class CaseRunner
 
 /// <summary>One explicit workload. Files identify all weights and inputs relevant to reuse of a completed run.</summary>
 internal sealed record Workload(string Modality, string Model, string Root, string[] Files, string[] Arguments, string Extension,
-    string Backend = "cpu", int TimeoutSeconds = 600);
+    string Backend = "cpu", int TimeoutSeconds = 600,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] HostGuard? HostGuard = null);
+
+/// <summary>Minimum free memory for a case. A larger launch threshold can allow for the worker's own allocations.</summary>
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+internal sealed record HostGuard(int MinimumRamMiB = 2048, int MinimumCommitMiB = 2048,
+    int? LaunchRamMiB = null, int? LaunchCommitMiB = null, int WaitSeconds = 0)
+{
+    public void Validate()
+    {
+        if (WaitSeconds < 0 || MinimumRamMiB < 2048 || MinimumCommitMiB < 2048
+            || LaunchRamMiB < MinimumRamMiB || LaunchCommitMiB < MinimumCommitMiB)
+            throw new InvalidDataException("HostGuard requires nonnegative wait time and launch thresholds at least as high as the running floors (2048 MiB minimum).");
+    }
+
+    /// <summary>Null permits the worker to start or continue. Unknown applicable readings fail closed.</summary>
+    public string? Check(HostSample room, bool launch)
+    {
+        long ram = launch ? LaunchRamMiB ?? MinimumRamMiB : MinimumRamMiB;
+        long commit = launch ? LaunchCommitMiB ?? MinimumCommitMiB : MinimumCommitMiB;
+        if (room.AvailableRamBytes is not long free) return "host-unknown";
+        if (free < (ram << 20)) return launch ? "host-unavailable" : "host-pressure";
+        if (!room.CommitApplicable) return null;
+        if (room.AvailableCommitBytes is not long available) return "commit-unknown";
+        if (available < (commit << 20)) return launch ? "commit-unavailable" : "commit-pressure";
+        return null;
+    }
+}
+
+/// <summary>Free RAM includes cgroup restrictions. Commit headroom is a separate Windows reading.</summary>
+internal readonly record struct HostSample(long? AvailableRamBytes, long? AvailableCommitBytes, bool CommitApplicable)
+{
+    internal static HostSample Read() => new(HostMemoryInfo.AvailableBytes(), HostMemoryInfo.AvailableCommitBytes(), OperatingSystem.IsWindows());
+}
 
 /// <summary>A completed CLI run certifies non-empty output. Numerical parity requires a separate reference.</summary>
 internal sealed record Observation(string Modality, string Model, string Backend)
@@ -171,6 +222,9 @@ internal sealed record Observation(string Modality, string Model, string Backend
     public string? Trial { get; init; }
     public string? Error { get; init; }
     public int? ExitCode { get; init; }
+    public long WaitMilliseconds { get; init; }
+    public HostSample? LaunchCheck { get; init; }
+    public HostSample? StopCheck { get; init; }
     public long Milliseconds { get; init; }
     public long PeakWorkingSet { get; init; }
     public long SampledPrivateBytes { get; init; }
