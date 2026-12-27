@@ -49,29 +49,34 @@ public static class TextPlacementProbe
         bool images = request?.Messages.Any(static m => m.Images?.Count > 0 || m.VideoFrames?.Count > 0) == true;
         ImageData? image = hybrid && request is not null ? TextService.LastImage(request) : null;
         HybridMemoryProfile.Projector? projector = hybrid ? HybridMemoryProfile.ReadProjector(path, image is not null) : null;
-        bool canTokenize = hybrid || (!SsmLanguageModel.IsSsmArchitecture(arch) && !images
+        bool generic = !SsmLanguageModel.IsSsmArchitecture(arch);
+        bool canTokenize = hybrid || (generic && !images
             && (request?.RawTokenIds is not null || probe.Metadata.ContainsKey("tokenizer.ggml.tokens")));
         bool assumed = !canTokenize || request is null || (request.Messages.Count == 0 && request.RawTokenIds is null);
         int prompt = 0;
+        long limit = probe.Metadata.GetUInt32($"{arch}.context_length", uint.MaxValue);
+        int? reply = generic ? request?.ForcedTokenIds?.Count ?? request?.MaxTokens : request?.MaxTokens;
         (long initial, long copied) = (0, 0);
         if (!assumed && request is not null)
         {
             prompt = PromptLength(probe.Metadata, request, arch, image, projector);
-            long needed = checked((long)prompt + request.MaxTokens + (hybrid ? 8 : 0));
-            long limit = probe.Metadata.GetUInt32($"{arch}.context_length", uint.MaxValue);
-            if (needed > limit || (EngineKnobs.TextContextTokens.Value > 0 && needed > contextTokens))
-                throw new ArgumentException($"The prompt and reply need {needed} context tokens including any padding.");
             if (hybrid)
             {
+                long needed = checked((long)prompt + request.MaxTokens + 8);
+                if (needed > limit || (EngineKnobs.TextContextTokens.Value > 0 && needed > contextTokens))
+                    throw new ArgumentException($"The prompt and reply need {needed} context tokens including any padding.");
                 (long initialRows, long finalRows, long peakRows) = HybridMemoryProfile.CacheRows(
                     TextPlacementPlanner.MinContextTokens, limit, prompt, request.MaxTokens);
                 (initial, copied) = (initialRows, peakRows);
                 contextTokens = checked((int)finalRows);
             }
-            else if (EngineKnobs.TextContextTokens.Value <= 0)
-            {
-                contextTokens = checked((int)Math.Max(TextPlacementPlanner.MinContextTokens, needed));
-            }
+        }
+        if (generic && request is not null && (!assumed || request.PrefixCacheCapacityHint.HasValue || request.ForcedTokenIds is not null))
+        {
+            int configured = EngineKnobs.TextContextTokens.Value;
+            int capacity = TransformerContext.Capacity(request, prompt, limit, configured);
+            int baseline = assumed ? contextTokens : configured > 0 ? configured : TextPlacementPlanner.MinContextTokens;
+            contextTokens = Math.Max(capacity, baseline);
         }
         if (hybrid) contextTokens = Math.Max(TextPlacementPlanner.MinContextTokens, contextTokens);
         TextPlacementDemand demand = TextPlacementDemandReader.FromProbe(probe, contextTokens,
@@ -81,6 +86,13 @@ public static class TextPlacementProbe
             RequireAllDevices = requireAllDevices,
             ExpertLimit = policy.ExpertCacheVramBytes,
         };
+        if (generic && !assumed)
+        {
+            // The extra rows requested for retention or teacher forcing are not prompt activations.
+            demand = demand with { PrefillBytesBound = checked(demand.PrefillBytesPerToken * Math.Max(1, prompt)) };
+        }
+        TransformerContext? transformer = generic ? new TransformerContext(limit, demand.LayerCount, contextTokens,
+            demand.KvBytesPerToken, demand.PrefillBytesPerToken, demand.PrefillBytes) : null;
         long hostCopyMb = EngineKnobs.MoeExpertHostCopyMb.Value;
         long? host = MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes());
         long? commit = MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes());
@@ -165,7 +177,7 @@ public static class TextPlacementProbe
         {
             bool specialized = arch == SsmLanguageModel.Qwen4GgufArchitecture && devices.Count > 1;
             TextPlacement result = PlanSnapshot(demand, profile, specialized ? [devices[0]] : devices, mode, policy, host, commit, prompt, hostCopyMb)
-                with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = request?.MaxTokens };
+                with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = reply, Transformer = transformer };
             if (hybrid) return result;
             if (arch == SsmLanguageModel.Qwen4GgufArchitecture && EngineKnobs.Qwen4ExpertCacheMb.Value >= 0
                 && result.Mode != TextPlacementMode.Split && !specialized)
@@ -248,6 +260,7 @@ public static class TextPlacementProbe
         ImageData? image, HybridMemoryProfile.Projector? projector)
     {
         if (request.RawTokenIds is not null) return request.RawTokenIds.Count;
+        request = TextSamplingDefaults.WithDefaultThinking(request, architecture);
         ModelAssets.Tokenizers.ILlmTokenizer tokenizer = GgufLanguageModel.BuildTokenizer(metadata);
         LLM.ChatTemplates.IChatTemplate template = GgufLanguageModel.BuildTemplate(metadata, tokenizer);
         if (image is not null)

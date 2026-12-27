@@ -22,12 +22,20 @@ public sealed partial class TextService
     internal TextPlacement PreviewLoaded(LoadedModelPlacement loaded, TextRequest request)
     {
         TextPlacement plan = loaded.Placement;
-        if (plan.Hybrid is null) return plan with { Reason = $"Already loaded. {plan.Reason}" };
+        if (plan.Hybrid is null && plan.Transformer is null) return plan with { Reason = $"Already loaded. {plan.Reason}" };
         if (!_slots.TryGetValue(loaded.DeviceKey, out TextDeviceSlot? slot) || !slot.Lock.Wait(0))
             return Unavailable();
         try
         {
             if (!ReferenceEquals(slot.PlannedPlacement, plan)) return Unavailable();
+            if (plan.Transformer is not null)
+            {
+                if (slot.HasLeases) return Unavailable();
+                return TransformerRunPlan(slot, request) ?? plan with
+                {
+                    Feasible = false, TelemetryMissing = true, Reason = "This route does not use the fixed text cache forecast.",
+                };
+            }
             return HybridRunPlan(slot, request) ?? Unavailable();
         }
         finally
@@ -42,13 +50,24 @@ public sealed partial class TextService
     }
 
     /// <summary>The slot lock and device gate are held. The load reservation has ended and weights already affect live free readings.</summary>
-    private static MemoryReservation? ReserveHybridRun(TextDeviceSlot slot, TextRequest request, CancellationToken cancel)
+    private static MemoryReservation? ReserveTextRun(TextDeviceSlot slot, TextRequest request, CancellationToken cancel)
     {
-        TextPlacement? plan = HybridRunPlan(slot, request);
-        if (plan is null) return null;
+        TextPlacement? plan = HybridRunPlan(slot, request) ?? TransformerRunPlan(slot, request);
+        if (plan is null || plan.AssumedContext && plan.Transformer is not null) return null;
         if (!plan.Feasible) throw new HartsyInferenceException(plan.Reason);
         // The incremental forecast already includes the full requested GPU headroom.
-        return ReserveSingle(plan, new MemoryPolicy(), slot.Backend!, cancel);
+        if (plan.Devices.Count == 1) return ReserveSingle(plan, new MemoryPolicy(), slot.Backend!, cancel);
+        List<MemoryClaim> claims =
+        [
+            new("host", plan.HostRequiredBytes ?? 0, HostMemoryInfo.LoadRoomBytes()),
+            new("commit", OperatingSystem.IsWindows() ? plan.CommitBytes : 0, HostMemoryInfo.AvailableCommitBytes()),
+        ];
+        for (int i = 0; i < plan.Devices.Count; i++)
+        {
+            TextDeviceBudget stage = plan.DeviceBudgets![i];
+            claims.Add(new MemoryClaim(stage.Device, stage.RequiredBytes, AdmissionRoom(slot.Placement!.Stages[i].Backend, plan)));
+        }
+        return MemoryReservation.Acquire(claims, cancel);
     }
 
     private static string VisionTail(IChatTemplate template, ILlmTokenizer tokenizer, TextRequest request) =>

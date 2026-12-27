@@ -571,7 +571,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 if ((request.ForcedTokenIds is not null || request.ReturnTokenScores) && (image is not null || slot.SsmPipeline is not null))
                     throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
                 if (slot.MossVl is null) RequireNoVideo(request);
-                using MemoryReservation? running = ReserveHybridRun(slot, request, cancel);
+                using MemoryReservation? running = ReserveTextRun(slot, request, cancel);
                 outcome = slot.DeepseekOcr is not null ? RunDeepseekOcr(slot, request, sink, cancel)
                     : slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
                     : image is not null && slot.HostReference is KimiK31TextModel kimi ? RunKimiVision(kimi, request, sink, cancel)
@@ -610,7 +610,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Whether a request may take a slot's scheduler. A prefix-cache request stays on the pipeline, since the scheduler keeps no retained sequences; an image goes to the vision path; and AlwaysFreeMemory unloads the slot after its request, which only the pipeline does.</summary>
     internal static bool ScheduledRouteAllowed(TextRequest request, bool hasImage) =>
         request.PrefixCacheKey is not { Length: > 0 } && request.AlwaysFreeMemory != true && !hasImage
-        && request.ForcedTokenIds is null && !request.ReturnTokenScores;
+        && request.ForcedTokenIds is null && request.PrefixCacheCapacityHint is null && !request.ReturnTokenScores;
 
     /// <summary>The continuous-batching scheduler for a model just loaded on <paramref name="slot"/>, or null when the knob is off or the model cannot batch its decode (the pipeline serves it then). Rounds take the device gate on <paramref name="gateOrdinals"/>; a host-backed model passes none, and its rounds run ungated.</summary>
     private DynamicBatchScheduler? CreateScheduler(TextDeviceSlot slot, IGenerationModel model, ILlmTokenizer tokenizer,
@@ -1373,11 +1373,26 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>Loads a Hugging Face text directory: a host reference model (DeepSeek-V4.1, ERNIE-5.5, Kimi K3.1), a stateful family, or
     /// MiniMax-M3. DeepSeek-V4.1 keeps its weights on the host, so its slot gets a CPU backend whatever device was asked for.</summary>
-    private void LoadHfDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path)
+    private void LoadHfDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path, MemoryPolicy limits, CancellationToken cancel)
     {
         HfTextDirectoryLoader.RequireSupported(checkpoint);
+        bool deepSeek = checkpoint.ModelType == DeepSeekV41Config.ModelType;
+        if (deepSeek) DeepSeekV41HostPlanner.DemandSupported(limits);
         if (KeepsLoadedModel(slot, path, hfDirectory: true))
+        {
+            if (deepSeek && slot.ResidencyPlan is null && (limits.RamLimitBytes.HasValue || limits.RamReserveBytes.HasValue || !limits.AllowsStorage))
+                throw new NotSupportedException("The loaded DeepSeek-V4.1 host plan is unknown. Unload it before imposing RAM or storage limits.");
+            if (deepSeek && slot.ResidencyPlan is { } warm)
+            {
+                DeepSeekV41HostPlanner.ApplyStoragePolicy(warm, limits);
+                if (warm.WorkingSetBytes + warm.HeadroomBytes + (limits.AllowsStorage ? 0 : warm.MappedBytes) > limits.RamLimitBytes
+                    || limits.RamReserveBytes > warm.HeadroomBytes)
+                    throw new HartsyInferenceException("The loaded DeepSeek-V4.1 host plan exceeds the new RAM limits. Unload it before replanning.");
+            }
             return;
+        }
+        // Validate a replacement before unloading. The actual claim below rechecks the live reading.
+        ResidencyPlan? deepSeekPlan = deepSeek ? EnsureRamHeadroomForDeepSeekV41(checkpoint.Root, limits) : null;
         // Before the unload, so a refused placement leaves the slot's model in place; only a load that will happen reads the config.
         if (HfTextDirectoryLoader.IsKimiK31(checkpoint))
         {
@@ -1459,9 +1474,11 @@ public sealed partial class TextService : ITextService, IDisposable
             LoadGlm5NextDirectory(slot, deviceKey, checkpoint, path);
             return;
         }
-        // after the unload, so the memory of a model this load replaces counts as free
         const string modelName = "DeepSeek-V4.1";
-        ResidencyPlan? plan = EnsureRamHeadroomForDeepSeekV41(checkpoint.Root);
+        ResidencyPlan? plan = deepSeekPlan;
+        using MemoryReservation? claim = plan is null ? null : MemoryReservation.Acquire(
+            [new MemoryClaim("host", checked(plan.WorkingSetBytes + plan.HeadroomBytes + (limits.AllowsStorage ? 0 : plan.MappedBytes)),
+                HostMemoryInfo.LoadRoomBytes())], cancel);
         if (plan is not null)
             ResidencyPlanner.RequireAdmitted(plan);
         // Host-backed and CPU-only: its rounds run ungated.
@@ -2033,7 +2050,18 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>Refuses a V4.1 load that would not fit: the weights stay as mapped checkpoint bytes the kernel can drop and re-read, so what must fit in RAM is the working set (sequence state, prefill activations, small widened tensors and Engram row caches) plus a fixed margin.</summary>
-    private static ResidencyPlan? EnsureRamHeadroomForDeepSeekV41(string directory) => EnsureRamHeadroomForDeepSeekV41(directory, ReadAvailableMemoryKb());
+    private static ResidencyPlan? EnsureRamHeadroomForDeepSeekV41(string directory, MemoryPolicy limits)
+    {
+        long? free = MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes());
+        if (free is null)
+        {
+            if (limits.RamLimitBytes.HasValue || limits.RamReserveBytes.HasValue || !limits.AllowsStorage)
+                throw new NotSupportedException("Cannot verify DeepSeek-V4.1 RAM or storage limits without free host memory.");
+            Logs.Warning("[TextService] Free host memory is unknown. DeepSeek-V4.1 host admission is unverified.");
+            return null;
+        }
+        return RequireDeepSeekFit(directory, DeepSeekV41HostPlanner.Plan(directory, free.Value, limits));
+    }
 
     /// <summary>The guard with the free host RAM supplied, so a test can judge synthetic memory. Plans from the checkpoint headers only, before any weight is mapped.</summary>
     /// <param name="availableKb">Free host RAM in KiB; below zero means unknown, and the plan is not made and the load is not refused. Zero is a
@@ -2043,7 +2071,11 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         if (availableKb < 0)
             return null;
-        ResidencyPlan plan = DeepSeekV41HostPlanner.Plan(directory, availableKb * 1024);
+        return RequireDeepSeekFit(directory, DeepSeekV41HostPlanner.Plan(directory, checked(availableKb * 1024)));
+    }
+
+    private static ResidencyPlan RequireDeepSeekFit(string directory, ResidencyPlan plan)
+    {
         if (plan.Verdict == MemoryFitVerdict.Infeasible)
         {
             throw new HartsyInferenceException(
@@ -2067,7 +2099,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         for (int attempt = 0; ; attempt++)
         {
-            TextPlacement? attempted = null;
+            (TextPlacement? Plan, bool Qwen4Resident) attempted = default;
             try
             {
                 cancel.ThrowIfCancellationRequested();
@@ -2079,8 +2111,19 @@ public sealed partial class TextService : ITextService, IDisposable
                 // Nothing has generated a token yet. Refuse to retry a warm model or a scheduler with outstanding work.
                 if (slot.LoadedPath is not null || slot.HasLeases) throw;
                 UnloadSlot(slot, reclaim: true);
+                // Resident upload can fail before slot.SsmModel is assigned. In that case UnloadSlot
+                // has no model to free, so retire this slot's backend before measuring the retry.
+                if (attempted.Qwen4Resident) DisposeStageBackends(slot);
                 cancel.ThrowIfCancellationRequested();
-                if (attempt != 0 || SmallerExpertCache(attempted, policy, error) is not { } retry) throw;
+                if (attempt != 0) throw;
+                if (attempted.Qwen4Resident)
+                {
+                    if (Qwen4OffloadRetry(request, policy, error) is not { } offload) throw;
+                    request = offload;
+                    Logs.Warning("[TextService] Qwen4 resident upload ran out of VRAM. Replanning once for expert offload.");
+                    continue;
+                }
+                if (SmallerExpertCache(attempted.Plan, policy, error) is not { } retry) throw;
                 policy = retry;
                 request = request with { Memory = retry };
                 Logs.Warning($"[TextService] Expert upload ran out of VRAM. Replanning once with {retry.ExpertCacheVramBytes >> 20} MiB of expert cache.");
@@ -2121,16 +2164,60 @@ public sealed partial class TextService : ITextService, IDisposable
     internal static void ValidateReuse(TextPlacement loaded, MemoryPolicy policy, TextRequest request)
     {
         foreach (string key in loaded.Devices) MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(key), policy);
-        TextPlacementMode mode = TextPlacementModes.Parse(request.Placement);
+        TextPlacementMode mode = TextPlacementModes.Parse(request.Placement ?? policy.Mode ?? EngineKnobs.TextPlacement.Value);
+        MemoryPolicy previous = loaded.AdmissionPolicy ?? new MemoryPolicy();
+        bool offload = loaded.Mode == TextPlacementMode.Offload || loaded.CpuExperts;
+        bool split = loaded.Mode == TextPlacementMode.Split;
+        if (policy.SplitMode is "expert" or "component" or "tensor")
+            throw new NotSupportedException($"This GGUF planner has no {policy.SplitMode} split executor.");
+        if (policy.SplitRatios is { } ratios && (!split || policy.Devices is null || !loaded.Devices.SequenceEqual(policy.Devices)
+            || previous.SplitRatios is not { } applied || !SameRatios(applied, ratios)))
+            throw new HartsyInferenceException("The loaded split has different devices or ratios. Unload it before changing the split.");
+
+        // The hybrid executor rechecks incremental allocations and current headroom in ForecastHybridRun.
+        // A cached static estimate cannot prove that an increase in headroom fits without a new admission.
+        bool profiled = loaded.Hybrid is not null;
+        long fixedReserve = loaded.Qwen4Stages is null ? TextPlacementPlanner.ReserveBytes : Qwen4PlanSlackBytes;
+        long requestedReserve = policy.VramReserveBytes ?? 0;
+        long admittedReserve = Math.Max(fixedReserve, previous.VramReserveBytes ?? 0);
+        long extra = loaded.Qwen4Stages is null ? AdditionalReserve(policy) : 0;
+        bool exceedsDevice = policy.VramLimitBytes is long cap && loaded.Mode != TextPlacementMode.Cpu
+            && (loaded.DeviceBudgets is { } budgets ? budgets.Any(b => b.RequiredBytes > cap - extra) : loaded.RequiredBytes > cap - extra);
+        long copies = loaded.ExpertHostBudgetBytes ?? (offload ? long.MaxValue : 0);
         if ((!policy.AllowsMultiGpu && loaded.Devices.Count > 1) || (!policy.AllowsCpuCompute && loaded.CpuExperts)
-            || (!policy.AllowsCpuOffload && loaded.Mode == TextPlacementMode.Offload) || (!policy.AllowsStorage && loaded.StorageBacked)
+            || (!policy.AllowsCpuOffload && offload) || (!policy.AllowsStorage && loaded.StorageBacked)
+            || (policy.PrimaryDevice is { } primary && loaded.Devices[0] != primary) || (policy.SplitMode == "layer" && !split)
             || (mode != TextPlacementMode.Auto && mode != loaded.Mode) || loaded.ExpertBudgetBytes > policy.ExpertCacheVramBytes
-            || loaded.HostRequiredBytes > policy.RamLimitBytes
-            || (loaded.Mode != TextPlacementMode.Cpu && (loaded.DeviceBudgets is { } budgets
-                ? budgets.Any(b => b.RequiredBytes > policy.VramLimitBytes) : loaded.RequiredBytes > policy.VramLimitBytes))
-            || loaded.ExpertHostBudgetBytes > policy.PinnedRamLimitBytes
-            || loaded.ExpertHostBudgetBytes > policy.ExpertCacheRamBytes)
+            || loaded.HostRequiredBytes > policy.RamLimitBytes || exceedsDevice
+            || (!profiled && (requestedReserve > admittedReserve || (policy.RamReserveBytes ?? 0) > (previous.RamReserveBytes ?? 0)))
+            || copies > policy.PinnedRamLimitBytes || copies > policy.ExpertCacheRamBytes)
             throw new HartsyInferenceException("The loaded placement conflicts with this request. Unload the idle model before changing placement.");
+
+        static bool SameRatios(IReadOnlyList<float> a, IReadOnlyList<float> b)
+        {
+            if (a.Count != b.Count) return false;
+            for (int i = 1; i < a.Count; i++)
+                if ((double)a[i] * b[0] != (double)b[i] * a[0]) return false;
+            return true;
+        }
+    }
+
+    /// <summary>Retry a failed Qwen4 resident upload through the ordinary planner, admission and loader with all original limits.</summary>
+    internal static TextRequest? Qwen4OffloadRetry(TextRequest request, MemoryPolicy policy, Exception error)
+    {
+        if (policy.AllowFallback == false || !policy.AllowsCpuOffload || !policy.AllowsCpuCompute || !policy.AllowsStorage
+            || policy.Mode is not null || policy.SplitMode is not null || policy.SplitRatios is not null
+            || TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value) != TextPlacementMode.Auto
+            || !Recoverable(error)) return null;
+        return request with { Placement = "offload", Memory = policy };
+
+        static bool Recoverable(Exception failure) => failure switch
+        {
+            OutOfVramException oom => !oom.RetryCannotHelp,
+            OperationCanceledException or InvalidDataException or NotSupportedException => false,
+            AggregateException aggregate => aggregate.InnerExceptions.Count > 0 && aggregate.InnerExceptions.All(Recoverable),
+            _ => failure.InnerException is { } inner && Recoverable(inner),
+        };
     }
 
     internal static MemoryPolicy? SmallerExpertCache(TextPlacement? plan, MemoryPolicy policy, Exception error)
@@ -2143,7 +2230,7 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     private void LoadCore(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, MemoryPolicy policy,
-        CancellationToken cancel, ref TextPlacement? attempted)
+        CancellationToken cancel, ref (TextPlacement? Plan, bool Qwen4Resident) attempted)
     {
         string? path = spec.LocalPath;
         if (string.IsNullOrEmpty(path))
@@ -2175,7 +2262,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 LoadMossVl(slot, deviceKey, path, request);
                 return;
             }
-            LoadHfDirectory(slot, deviceKey, hfCheckpoint, path);
+            LoadHfDirectory(slot, deviceKey, hfCheckpoint, path, policy, cancel);
             return;
         }
         if (KeepsLoadedModel(slot, path, hfDirectory: false))
@@ -2207,7 +2294,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 ? PlanPlacement(deviceKey, path, request, replaceable: replaceable) : null;
         if (placement is { Feasible: false }) throw new HartsyInferenceException(placement.Reason);
         TextPlacement? hybridPlan = hybrid ? placement : null;
-        if (!qwen4) attempted = placement;
+        if (!qwen4) attempted = (placement, false);
         cancel.ThrowIfCancellationRequested();
         UnloadSlot(slot, reclaim: true);
         if (placement is not null && replaceable > 0)
@@ -2218,7 +2305,7 @@ public sealed partial class TextService : ITextService, IDisposable
             placement = PlanPlacement(deviceKey, path, request);
             if (!placement.Feasible) throw new HartsyInferenceException(placement.Reason);
             if (hybrid) hybridPlan = placement;
-            if (!qwen4) attempted = placement;
+            if (!qwen4) attempted = (placement, false);
         }
         // MOSS-VL's cross-attention decoder and in-file vision tower have their own loader; it runs on one device.
         if (string.Equals(architecture0, LLM.Models.MossVl.MossVlConfig.ModelType, StringComparison.Ordinal))
@@ -2338,13 +2425,23 @@ public sealed partial class TextService : ITextService, IDisposable
             // A backend with no quantized multiply (the CPU) takes the F32 expansion; quantized backends keep the packed weights.
             // A device load preallocates each sequence's attention caches for the planned context; the CPU grows them as it goes.
             int reservedContext = qwen4 && !backend.Device.IsCpu ? PlannedContextTokens(request) : 0;
-            SsmLanguageModel? residentQwen4 = qwen4 ? TryLoadQwen4Resident(path, backend, placement, reservedContext,
-                policy.AllowFallback != false && policy.AllowsCpuOffload && policy.AllowsCpuCompute && policy.AllowsStorage
-                    && TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value) == TextPlacementMode.Auto) : null;
-            bool qwen4Resident = residentQwen4 is not null;
-            slot.SsmModel = residentQwen4 ?? (qwen4
-                ? SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions { ReservedContextTokens = reservedContext, ContextSetByUser = ContextSetByUser })
-                : SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend));
+            bool qwen4Resident = qwen4 && UsesResidentQwen4Experts(placement?.Mode, EngineKnobs.Qwen4ExpertCacheMb.Value, backend is CudaBackend);
+            if (qwen4Resident)
+            {
+                attempted = (placement, true);
+                slot.SsmModel = SsmLanguageModel.LoadQwen4Gguf(path, backend, Qwen4ResidentLoadOptions(reservedContext));
+                attempted = default;
+                Logs.Info("[TextService] Qwen4 load: resident weights, device-routed experts (no expert offload).");
+            }
+            else
+            {
+                slot.SsmModel = qwen4
+                    ? SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions
+                    {
+                        ReservedContextTokens = reservedContext, ContextSetByUser = ContextSetByUser,
+                    })
+                    : SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend);
+            }
             if (slot.SsmModel.Model is Qwen4SsmModel qwen4Model) Logs.Info($"[TextService] {qwen4Model.Trunk.DescribeContextReserve()}");
             if (hybridPlan is not null && !backend.Device.IsCpu && slot.SsmModel.Model is Qwen35Model trunk)
             {
@@ -2477,7 +2574,7 @@ public sealed partial class TextService : ITextService, IDisposable
     internal static TextPlacement PlanPlacement(string deviceKey, string path, TextRequest request, IBackend? backend = null, long replaceable = 0) =>
         TextPlacementProbe.PlanGguf(path, deviceKey, TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value),
             PlannedContextTokens(request), request.PreloadRedundantWeightSplits ?? true, request, request.Memory ?? new MemoryPolicy(), backend,
-            replaceable: replaceable) with { ReplaceableDeviceBytes = replaceable };
+            replaceable: replaceable) with { ReplaceableDeviceBytes = replaceable, AdmissionPolicy = request.Memory };
 
     private static long AdditionalReserve(MemoryPolicy memory) =>
         Math.Max(0, (memory.VramReserveBytes ?? 0) - TextPlacementPlanner.ReserveBytes);
@@ -2506,14 +2603,15 @@ public sealed partial class TextService : ITextService, IDisposable
         foreach (string key in keys) MemoryDevices.RequireAllowed(key, policy);
         if (policy.SplitRatios is not null && policy.Devices?.SequenceEqual(keys) != true)
             throw new ArgumentException("The stage order must match the devices specified for the ratios.");
+        MemoryPolicy effective = policy with { Devices = keys, SplitRatios = policy.SplitRatios ?? ratios?.ToArray() };
         return TextPlacementProbe.PlanGguf(path, keys[0], TextPlacementMode.Split, PlannedContextTokens(request),
-            false, request, policy with { Devices = keys, SplitRatios = policy.SplitRatios ?? ratios }, requireAllDevices: true);
+            false, request, effective, requireAllDevices: true) with { AdmissionPolicy = effective };
     }
 
     private static long? AdmissionRoom(IBackend backend, TextPlacement plan)
     {
         if (backend.Device.IsCpu) return null;
-        if (plan.Hybrid is null) return MemoryDeviceInventory.ConstrainFree(backend, backend.FreeMemoryBytes());
+        if (plan.Hybrid is null && plan.Transformer is null) return MemoryDeviceInventory.ConstrainFree(backend, backend.FreeMemoryBytes());
         DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
         return UsableDeviceBytes(usage with { FreeBytes = MemoryDeviceInventory.ConstrainFree(backend, usage.FreeBytes) });
     }
@@ -2663,26 +2761,6 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <paramref name="reservedContext"/>. Nothing for the image tower, which loads on the first image.</summary>
     internal static Qwen4LoadOptions Qwen4ResidentLoadOptions(int reservedContext) =>
         new() { ResidentWeights = true, PreloadExperts = true, ReservedContextTokens = reservedContext, ContextSetByUser = ContextSetByUser };
-
-    /// <summary>Loads the qwen4exp trunk resident, routed experts preloaded (grouped per projection, one allocation per layer), when <see cref="UsesResidentQwen4Experts"/>
-    /// says so. The load checks the device budget over every weight, the gated-residual tensors included, before it uploads anything; a refusal or a failed upload frees
-    /// what reached the device, and this returns null (after logging why) so the caller loads with the expert offload instead. Returns the
-    /// model when the resident load took.</summary>
-    private static SsmLanguageModel? TryLoadQwen4Resident(string path, IBackend backend, TextPlacement? placement, int reservedContext, bool fallback)
-    {
-        if (!UsesResidentQwen4Experts(placement?.Mode, EngineKnobs.Qwen4ExpertCacheMb.Value, backend is CudaBackend)) return null;
-        try
-        {
-            SsmLanguageModel model = SsmLanguageModel.LoadQwen4Gguf(path, backend, Qwen4ResidentLoadOptions(reservedContext));
-            Logs.Info("[TextService] Qwen4 load: resident weights, device-routed experts (no expert offload).");
-            return model;
-        }
-        catch (Exception ex) when (fallback && ex is not OperationCanceledException && OutOfVramException.FindIn(ex) is not null)
-        {
-            Logs.Warning($"[TextService] Qwen4 resident load refused ({ex.Message}); loading with the expert offload instead.");
-            return null;
-        }
-    }
 
     /// <summary>The single-device qwen4exp expert cache size from the planner's or the trunk's live figure (<paramref name="plannedBytes"/>):
     /// <paramref name="fixedCacheMb"/> when the knob fixes it (0 or more), else the figure rounded down to 256 MiB; a one-byte host-only

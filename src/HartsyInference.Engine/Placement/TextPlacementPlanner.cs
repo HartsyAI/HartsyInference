@@ -144,6 +144,12 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
     /// <summary>Phase which determines the host requirement.</summary>
     public string? HostPeakPhase { get; init; }
 
+    /// <summary>Resolved limits and ordered ratios applied at load, for validating a later request against the same slot.</summary>
+    internal Planning.Memory.MemoryPolicy? AdmissionPolicy { get; init; }
+
+    /// <summary>Fixed KV cache and prefill costs of a generic CUDA text pipeline.</summary>
+    internal TransformerContext? Transformer { get; init; }
+
     /// <summary>Immutable loader facts reused after construction without reopening the checkpoint.</summary>
     internal HybridMemoryProfile? Hybrid { get; init; }
 

@@ -40,14 +40,16 @@ internal sealed record Qwen4StagePlacement(IReadOnlyList<LlmStagePlan> Ranges, b
             for (int i = 0; i < ranges.Count; i++)
             {
                 LlmStagePlan stage = ranges[i];
-                long reserve = devices[i].FreeBytes - budgets[i] + TextService.Qwen4PlanSlackBytes;
+                // Space outside the policy limit is unavailable, not a reservation of this model.
+                long capacity = Math.Min(devices[i].FreeBytes, policy.VramLimitBytes ?? long.MaxValue);
+                long reserve = capacity - budgets[i] + TextService.Qwen4PlanSlackBytes;
                 long bytes = reserve + (i == ranges.Count - 1 ? head : 0);
                 if (offloaded[i]) bytes += Math.Max(1, TextService.StableExpertBudget(cache[i]));
                 for (int l = stage.StartLayer; l < stage.EndLayer; l++)
                     bytes = checked(bytes + kv[l] + dense[l] + (offloaded[i] ? 0 : experts[l]));
-                if (bytes > devices[i].FreeBytes)
-                    throw new NotSupportedException($"Qwen4 stage {stage.Device} needs {bytes - devices[i].FreeBytes:N0} more bytes.");
-                costs.Add(new(stage.Device, bytes, devices[i].FreeBytes, reserve));
+                if (bytes > capacity)
+                    throw new NotSupportedException($"Qwen4 stage {stage.Device} needs {bytes - capacity:N0} more bytes.");
+                costs.Add(new(stage.Device, bytes, capacity, reserve));
             }
             return new TextPlacement(TextPlacementMode.Split, true, names, caches, costs.Sum(static c => c.RequiredBytes),
                 costs.Sum(static c => c.AvailableBytes), string.Join(". ", lines))
