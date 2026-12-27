@@ -2583,7 +2583,8 @@ public sealed partial class TextService : ITextService, IDisposable
         // The engine's on-disk quant is honored as-is; LowVramQuant here is the "keep quant compressed on-device"
         // toggle (any non-empty value enables it) — the loader takes a bool, not a target quant string.
         bool lowVram = !string.IsNullOrEmpty(request.LowVramQuant);
-        slot.Model = GgufLanguageModel.Load(path, lowVram, dequantizeToF32: dequantize, keepQuantized);
+        slot.Model = GgufLanguageModel.LoadCore(path, lowVram, dequantize, keepQuantized,
+            trackCpuExpertStacks: backend.Device.IsCpu && placement is { Mode: TextPlacementMode.Cpu, CpuTransformer: not null });
         // Unconditional: PreloadWeights is a no-op on a backend with no device memory, and a backend that HAS
         // device memory wants its weights resident — gating on the class meant Vulkan re-uploaded every weight
         // over PCIe on every op.

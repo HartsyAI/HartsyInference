@@ -20,6 +20,13 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
 {
     private readonly GgufModelLoader.LoadedGgufModel? _handle;
     private readonly List<Tensor> _ownedTensors = [];
+
+    /// <summary>Private GGUF conversions released by <see cref="Dispose"/>. The loader retains the
+    /// original allocations even when a projection is split into views. This excludes the borrowed
+    /// checkpoint, separate projector, recurrent state and KV storage. Read under the model slot lock.</summary>
+    internal IReadOnlyList<Tensor> OwnedGgufWeights =>
+        _handle is not null && Volatile.Read(ref _disposed) == 0 ? _ownedTensors : [];
+
     private readonly IReadOnlyDictionary<string, Tensor> _w;
     private bool _headless;   // an untied HuggingFace build whose caller projects the hidden states itself
 

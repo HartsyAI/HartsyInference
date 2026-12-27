@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning.Memory;
@@ -16,13 +17,14 @@ namespace HartsyInference.Engine.Tests.Placement;
 public sealed class CpuReplacementTests
 {
     [Theory]
-    [InlineData(".gguf")]
-    [InlineData(".bin")]
-    public async Task ModelSwitchUsesConditionalCreditOnlyUntilThePreviousLoadIsReleased(string extension)
+    [InlineData(".gguf", false)]
+    [InlineData(".bin", false)]
+    [InlineData(".gguf", true)]
+    public async Task ModelSwitchUsesConditionalCreditOnlyUntilThePreviousLoadIsReleased(string extension, bool granite)
     {
         using IDisposable knobs = KnobProfile.Create("cpu-switch").With(EngineKnobs.ContinuousBatching, false)
             .With(EngineKnobs.AllowDownloads, false).Push();
-        using Fixture first = new(false, false, extension);
+        using Fixture first = new(false, false, extension, granite);
         using Fixture second = new(true, true);
         using InferenceEngine engine = new("cpu");
         TextRequest work = new()
@@ -34,10 +36,12 @@ public sealed class CpuReplacementTests
         await engine.Text.GenerateAsync(Spec(first.Path), work);
         TextDeviceSlot slot = ((TextService)engine.Text).SlotFor("cpu")!;
         Tensor original = slot.Model!.Transformer.EmbeddingTable!;
+        StackedExperts.CpuStack[] stacks = [.. slot.Model.CpuExpertStacks];
+        Assert.Equal(granite ? 3 : 0, stacks.Length);
         Read(original);
         ModelSpec target = Spec(second.Path);
         MemoryFit preview = await engine.MemoryEstimation.AssessAsync(target, new(1, 1) { Text = work });
-        Assert.True(preview.Placement!.ReplaceableHostBytes >= original.ElementCount * sizeof(float));
+        Assert.Equal(slot.PlannedPlacement!.CpuTransformer!.Value.Execution, preview.Placement!.ReplaceableHostBytes);
         Assert.Equal(0, preview.Placement.ReplaceableDeviceBytes);
         TextRequest capped = work with { Memory = work.Memory! with { RamLimit = "1" } };
         MemoryFit blocked = await engine.MemoryEstimation.AssessAsync(target, new(1, 1) { Text = capped });
@@ -46,14 +50,74 @@ public sealed class CpuReplacementTests
             engine.Text.GenerateAsync(target, capped));
         Assert.Equal(first.Path, slot.LoadedPath);
         Read(original);
+        foreach (StackedExperts.CpuStack stack in stacks) Read(stack.Source);
         await engine.Text.GenerateAsync(target, work);
         Assert.Throws<ObjectDisposedException>(() => Read(original));
+        foreach (StackedExperts.CpuStack stack in stacks) AssertReleased(stack);
         LoadedModelPlacement loaded = Assert.Single(engine.Text.LoadedPlacements);
         Assert.Equal(second.Path, loaded.ModelPath);
         Assert.Equal(0, loaded.Placement.ReplaceableHostBytes);
         Assert.Equal(preview.Placement.HostRequiredBytes, loaded.Placement.HostRequiredBytes);
         Assert.True(engine.Text.Unload());
         Assert.Empty(engine.Text.LoadedPlacements);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void GraniteCreditsOnlyPrivateConvertedStacksOnceAndInvalidatesTheirViews(bool mapped)
+    {
+        using Fixture fixture = new(false, mapped, granite: true);
+        TextDeviceSlot slot = fixture.Slot;
+        StackedExperts.CpuStack[] stacks = [.. slot.Model!.CpuExpertStacks];
+        Tensor[] views = [.. slot.Model.Transformer.EnumerateExpertWeights()];
+        Assert.Equal(9, views.Length);
+        Assert.All(views, view => Assert.Equal(mapped, MappedTensorReads.IsMappedView(view)));
+        Assert.Equal(mapped ? 0 : 3, stacks.Length);
+        const long qkv = (32 + 16 + 16) * 32 * sizeof(float);
+        const long direct = (257 + 32) * 32 * sizeof(float) + 2 * qkv;
+        const long experts = 3 * 3 * 64 * 32 * sizeof(float);
+        long expected = mapped ? qkv : direct + experts;
+        Assert.Equal(expected, TextService.ReplaceableCpuWeights(slot, "other.gguf"));
+        slot.VisionPath = "mmproj.gguf";
+        Assert.Equal(0, TextService.ReplaceableCpuWeights(slot, "other.gguf"));
+        slot.Pipeline = null;
+        TextService.ReleaseCpuWeights(slot);
+        foreach (Tensor view in views) Read(view);
+        slot.VisionPath = null;
+        TextService.ReleaseCpuWeights(slot);
+        TextService.ReleaseCpuWeights(slot);
+        if (mapped)
+        {
+            foreach (Tensor view in views) Read(view);
+        }
+        else
+        {
+            foreach (StackedExperts.CpuStack stack in stacks) AssertReleased(stack);
+            foreach (Tensor view in views) Assert.Throws<ObjectDisposedException>(() => Read(view));
+        }
+    }
+
+    [Fact]
+    public void BorrowedExpertStackDoesNotTransferItsBackingAllocation()
+    {
+        using Fixture fixture = new(false, true, granite: true);
+        using Tensor external = new(new TensorShape(3 * 64, 32), DType.F32);
+        using Tensor borrowed = external.Reshape(new TensorShape(32, 64, 3));
+        Dictionary<string, Tensor> weights = new() { ["model.layers.0.mlp.up_exps.weight"] = borrowed };
+        List<StackedExperts.CpuStack> converted = [];
+        GgufLanguageModel.SplitStackedExperts(weights, fixture.Slot.Model!.Config, converted);
+        Assert.Empty(converted);
+        Assert.Equal(3, weights.Count);
+        foreach (Tensor view in weights.Values) view.Dispose();
+        Read(external);
+    }
+
+    private static void AssertReleased(StackedExperts.CpuStack stack)
+    {
+        Assert.Throws<ObjectDisposedException>(() => Read(stack.Source));
+        Assert.Throws<ObjectDisposedException>(() => Read(stack.Flat));
+        Assert.All(stack.Views, view => Assert.Throws<ObjectDisposedException>(() => Read(view)));
     }
 
     [Theory]
@@ -138,7 +202,7 @@ public sealed class CpuReplacementTests
         public string Path { get; }
         public TextDeviceSlot Slot { get; } = new();
 
-        public Fixture(bool separateHead, bool allFloat, string extension = ".gguf")
+        public Fixture(bool separateHead, bool allFloat, string extension = ".gguf", bool granite = false)
         {
             Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"hartsy-{Guid.NewGuid():N}{extension}");
             Slot.Lock.Wait();
@@ -146,13 +210,19 @@ public sealed class CpuReplacementTests
             {
                 using (GgufWriter writer = new(Path))
                 {
-                    writer.SetMetadata("general.architecture", "llama");
-                    writer.SetMetadata("llama.block_count", 1u);
-                    writer.SetMetadata("llama.embedding_length", 32u);
-                    writer.SetMetadata("llama.attention.head_count", 4u);
-                    writer.SetMetadata("llama.attention.head_count_kv", 2u);
-                    writer.SetMetadata("llama.feed_forward_length", 64u);
-                    writer.SetMetadata("llama.vocab_size", 257u);
+                    string arch = granite ? "granitemoe" : "llama";
+                    writer.SetMetadata("general.architecture", arch);
+                    writer.SetMetadata($"{arch}.block_count", 1u);
+                    writer.SetMetadata($"{arch}.embedding_length", 32u);
+                    writer.SetMetadata($"{arch}.attention.head_count", 4u);
+                    writer.SetMetadata($"{arch}.attention.head_count_kv", 2u);
+                    writer.SetMetadata($"{arch}.feed_forward_length", 64u);
+                    writer.SetMetadata($"{arch}.vocab_size", 257u);
+                    if (granite)
+                    {
+                        writer.SetMetadata($"{arch}.expert_count", 3u);
+                        writer.SetMetadata($"{arch}.expert_used_count", 2u);
+                    }
                     string[] tokens = new string[257];
                     for (int i = 0; i < 256; i++) tokens[i] = ByteLevelCodec.EncodeBytes([(byte)i]);
                     tokens[256] = "hi";
@@ -174,9 +244,19 @@ public sealed class CpuReplacementTests
                     Add("blk.0.attn_k.weight", DType.F16, 16, 32);
                     Add("blk.0.attn_v.weight", DType.BF16, 16, 32);
                     Add("blk.0.attn_output.weight", DType.Q8_0, 32, 32);
-                    Add("blk.0.ffn_gate.weight", DType.Q8_0, 64, 32);
-                    Add("blk.0.ffn_up.weight", DType.F16, 64, 32);
-                    Add("blk.0.ffn_down.weight", DType.Q8_0, 32, 64);
+                    if (granite)
+                    {
+                        Add("blk.0.ffn_gate_inp.weight", DType.F32, 3, 32);
+                        Add("blk.0.ffn_gate_exps.weight", DType.Q8_0, 3, 64, 32);
+                        Add("blk.0.ffn_up_exps.weight", DType.F16, 3, 64, 32);
+                        Add("blk.0.ffn_down_exps.weight", DType.Q4_0, 3, 32, 64);
+                    }
+                    else
+                    {
+                        Add("blk.0.ffn_gate.weight", DType.Q8_0, 64, 32);
+                        Add("blk.0.ffn_up.weight", DType.F16, 64, 32);
+                        Add("blk.0.ffn_down.weight", DType.Q8_0, 32, 64);
+                    }
                     writer.Flush();
                 }
                 using GgufLoader probe = new();
@@ -186,7 +266,8 @@ public sealed class CpuReplacementTests
                     CpuTransformer = CpuTransformerProfile.Read(probe),
                 };
                 Slot.Backend = new CpuBackend();
-                Slot.Model = GgufLanguageModel.Load(Path, dequantizeToF32: true);
+                Slot.Model = GgufLanguageModel.LoadCore(Path, lowVramQuant: false, dequantizeToF32: true,
+                    keepQuantized: null, trackCpuExpertStacks: granite);
                 Slot.Pipeline = new TextGenerationPipeline(Slot.Model.Transformer, Slot.Model.Tokenizer, Slot.Backend, Slot.Model.Template);
                 Slot.LoadedPath = Path;
             }
