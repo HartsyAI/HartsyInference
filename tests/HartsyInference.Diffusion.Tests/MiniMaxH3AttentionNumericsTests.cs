@@ -50,7 +50,7 @@ public sealed class MiniMaxH3AttentionNumericsTests
     public void OnlyTiledRecordingBlocksReceiveTheSessionBf16Grant(bool enabled, int chunkRows)
     {
         using IBackend cpu = new HartsyInference.Core.Backends.Cpu.CpuBackend();
-        using MiniMaxH3Transformer model = Transformer();
+        using MiniMaxH3Transformer model = MiniMaxH3DuoForwardTests.Transformer();
         using IDisposable scope = KnobProfile.Create("jit-attention").With(EngineKnobs.JitWorldBf16, enabled).Push();
         using MiniMaxH3Transformer.JitSession session = new(model, cpu);
         using IDisposable changed = KnobProfile.Create("next-recording").With(EngineKnobs.JitWorldBf16, !enabled).Push();
