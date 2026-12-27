@@ -110,8 +110,10 @@ internal static class CpuTransformerAdmission
         long logits = checked(((long)weights.HiddenSize * sizeof(float) + vocab) * rows + sampler);
         if (!forced && request.ReturnTokenScores) logits = checked(logits + vocab);
         (long bytes, string phase) = (prefill, "prefill");
+        long routed = weights.RoutedPeakBytes(Math.Max(1, prompt ?? context.PlannedRows));
+        if (routed > bytes) (bytes, phase) = (routed, "MoE prefill");
         if (logits > bytes) (bytes, phase) = (logits, "logits and sampling");
-        long decode = checked(sampler + context.PrefillPerToken * rows);
+        long decode = checked(sampler + Math.Max(context.PrefillPerToken * rows, weights.RoutedPeakBytes(rows)));
         if (count > 0 && decode > bytes) (bytes, phase) = (decode, "decode");
         long scores = forced || request.ReturnTokenScores ? (long)count * Unsafe.SizeOf<TokenLogProb>() : 0;
         if (scores > bytes) (bytes, phase) = (scores, "score conversion");

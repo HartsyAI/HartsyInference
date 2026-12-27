@@ -17,7 +17,55 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
     internal long KvPerRow { get; init; }
     internal long PrefillPerToken { get; init; }
 
+    private (int Experts, int Selected, int Groups, int Width) Router { get; init; }
+
     internal bool Looped => Architecture == "nanbeige";
+
+    /// <summary>The CPU path in MoeFeedForward.ForwardRouted scores every expert, then gathers
+    /// one expert at a time. A wide router can peak above even the full top-k FFN allowance.</summary>
+    internal long RoutedPeakBytes(int rows)
+    {
+        if (Router.Experts == 0 || rows <= 0) return 0;
+        checked
+        {
+            long experts = Router.Experts, topK = Router.Selected, groups = Router.Groups;
+            long logits = rows * experts * sizeof(float);
+            long pairs = rows * topK;
+            long distinct = Math.Min(experts, pairs);
+            long hidden = (long)rows * HiddenSize * sizeof(float);
+            // During the copy, the F32 projection and the managed logits array are both live.
+            long references = 2 * experts * IntPtr.Size;
+            long projection = 2 * logits + references;
+
+            // The two per-expert lists hold token indices and weights. Each list starts with
+            // four slots and doubles, so its capacity is at most 2 * count + 2 when nonempty.
+            long lists = references + 2 * experts * (3 * IntPtr.Size + 2 * sizeof(int));
+            long capacity = 2 * pairs + 2 * distinct;
+            long buckets = 2 * (capacity * sizeof(int) + distinct * 3 * IntPtr.Size);
+            long selection;
+            if (groups > 0)
+            {
+                // RouteGroupLimited reuses three score vectors and one mask across the rows.
+                selection = (3 * experts + groups + topK) * sizeof(float) + groups * sizeof(bool) + buckets;
+            }
+            else
+            {
+                // Route uses two expert vectors and a top-k pair per worker. Bound workers by
+                // rows without assuming a thread count. The parallel result arrays outlive the
+                // workers and are still read as the picks are merged into the expert lists.
+                long worker = (2 * experts + 2 * topK) * sizeof(float);
+                long parallel = 2 * pairs * sizeof(int) + Math.Max(rows * worker, buckets);
+                selection = Math.Max(worker + buckets, parallel);
+            }
+            // One expert can receive every row. Its gather and accumulator coexist with the
+            // SwiGLU activation/up/product, or with the product and the down-projected rows.
+            long width = (long)rows * Router.Width * sizeof(float);
+            long expert = buckets + 2L * rows * sizeof(int) + 2 * hidden + Math.Max(3 * width, width + hidden);
+            // Keep the same four hidden-wide buffers as the ordinary prefill estimate. Routing
+            // and the expert loop are sequential and neither holds the attention workspace.
+            return 4 * hidden + Math.Max(projection, lists + Math.Max(logits + selection, expert));
+        }
+    }
 
     internal static bool Handles(string arch) => arch is "llama" or "granitemoe" or "qwen2" or "qwen3" or "nanbeige";
 
@@ -142,6 +190,7 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         {
             Architecture = arch, HiddenSize = hidden, VocabSize = vocab,
             Layers = layers,
+            Router = experts == 0 ? default : (experts, topK, ReadInt("expert_group_count"), intermediate),
             KvPerRow = checked(2L * layers * loops * kv * sizeof(float)),
             PrefillPerToken = TextPlacementDemandReader.PrefillBufferBytes(hidden, 2L * (q + (long)kv), (long)intermediate * topK),
         };

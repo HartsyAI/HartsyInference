@@ -12,7 +12,7 @@ namespace HartsyInference.Engine.Services;
 public sealed partial class TextService
 {
     /// <summary>A load-only placeholder has neither prompt input nor an explicit sequence budget.</summary>
-    private static bool HasTransformerWork(TextRequest request) =>
+    internal static bool HasTransformerWork(TextRequest request) =>
         request.RawTokenIds is not null || request.Messages.Count != 0 || !string.IsNullOrEmpty(request.SystemPrompt)
         || request.HasMaxTokens || request.PrefixCacheCapacityHint.HasValue || request.ForcedTokenIds is not null;
 

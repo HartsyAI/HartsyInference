@@ -171,6 +171,11 @@ public static class TextPlacementProbe
                 throw new NotSupportedException("CPU admission has no profile for this GGUF architecture or vision sidecar.");
             // Use the same widths validated against the CPU loader's tensors for cold and warm requests.
             CpuTransformerProfile weights = CpuTransformerProfile.Read(probe);
+            // The default preview should not price a sequence longer than the model supports.
+            // Fixed caches keep one spare row. Never shorten a request or a configured context.
+            if (assumed && limit > 0 && contextTokens == TextPlacementPlanner.MinContextTokens
+                && EngineKnobs.TextContextTokens.Value <= 0 && (request is null || !TextService.HasTransformerWork(request)))
+                contextTokens = (int)Math.Min(contextTokens, limit + 1);
             long scratch = checked(weights.PrefillPerToken * (assumed ? contextTokens : Math.Max(1, prompt)));
             TransformerContext cpuContext = new(limit, weights.Layers, contextTokens, weights.KvPerRow, weights.PrefillPerToken, scratch);
             long retention = RetentionCopy(cpuContext);

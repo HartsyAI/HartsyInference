@@ -1,3 +1,4 @@
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Placement;
@@ -107,6 +108,24 @@ public sealed class CpuTransformerProfileTests
     }
 
     [Fact]
+    public void OnlyTheAutomaticModelOnlyContextUsesTheCheckpointCeiling()
+    {
+        using Fixture fixture = new("granitemoe", contextLimit: 4096);
+        using IDisposable defaults = KnobProfile.Create("cpu-model-only").With(EngineKnobs.TextContextTokens, 0).Push();
+        TextRequest load = new() { Messages = [] };
+        TextPlacement plan = TextService.PlanPlacement("cpu", fixture.Path, load);
+        Assert.True(plan.AssumedContext);
+        Assert.Equal(4097, plan.ContextTokens);
+        TextService.ValidateReuse(plan, new() { VramReserve = "3GiB" }, load);
+        TextRequest actual = load with { RawTokenIds = [1, 2], MaxTokens = 4095 };
+        Assert.Throws<ArgumentException>(() => TextService.PlanPlacement("cpu", fixture.Path, actual));
+        TextRequest hint = load with { PrefixCacheCapacityHint = 10000 };
+        Assert.Equal(10000, TextService.PlanPlacement("cpu", fixture.Path, hint).ContextTokens);
+        using IDisposable configured = KnobProfile.Create("cpu-model-context").With(EngineKnobs.TextContextTokens, 8192).Push();
+        Assert.Equal(8192, TextService.PlanPlacement("cpu", fixture.Path, load).ContextTokens);
+    }
+
+    [Fact]
     public void GranitePrefillUsesTheValidatedStackWidthAndSelectedExpertCount()
     {
         using Fixture fixture = new("granitemoe");
@@ -120,6 +139,62 @@ public sealed class CpuTransformerProfileTests
         TextPlacement plan = TextService.PlanPlacement("cpu", fixture.Path, input);
         const long scratch = (4 * 32 + 2 * (32 + 16) + 4 * 64 * 2) * sizeof(float);
         Assert.Equal(scratch, plan.Transformer!.Value.PrefillPerToken);
+    }
+
+    [Fact]
+    public void WideGraniteRouterPeaksAboveTheSelectedExpertWidthOnColdAndWarmPrefill()
+    {
+        const int experts = 512, rows = 128;
+        using Fixture fixture = new("granitemoe", experts: experts, topK: 1);
+        TextRequest request = new()
+        {
+            Messages = [], RawTokenIds = new int[rows], MaxTokens = 1, SpeculativeDecode = false,
+            Temperature = 0, TopK = 0, TopP = 1, MinP = 0, RepetitionPenalty = 1,
+            Memory = new() { RamReserve = "0" },
+        };
+        TextPlacement cold = TextService.PlanPlacement("cpu", fixture.Path, request);
+        CpuTransformerProfile weights = cold.CpuTransformer!.Value;
+        TransformerContext context = cold.Transformer!.Value;
+        // ComputeRouterLogits and the host copy alone exceed the old top-1 FFN bound.
+        const long twoLogits = 2L * rows * experts * sizeof(float);
+        Assert.True(twoLogits > context.PlannedPrefill);
+        long routed = weights.RoutedPeakBytes(rows);
+        Assert.True(routed >= twoLogits + 2L * experts * sizeof(float));
+        Assert.Equal("MoE prefill", cold.HostPeakPhase);
+        long incremental = context.PlannedRows * context.KvPerRow + routed + sizeof(int);
+        Assert.Equal(weights.Execution + incremental, cold.CommitBytes);
+        Assert.Equal(weights.Mapped + cold.CommitBytes, cold.HostRequiredBytes);
+
+        const int next = 256;
+        long growth = (next + 2) * context.KvPerRow + weights.RoutedPeakBytes(next) + sizeof(int);
+        TextRequest longer = request with { RawTokenIds = new int[next] };
+        TextPlacement Warm(long commit) => CpuTransformerAdmission.Forecast(cold, longer, next, 0, growth, commit, 0, false);
+        Assert.Equal("MoE prefill", Warm(growth).HostPeakPhase);
+        Assert.True(Warm(growth).Feasible);
+        Assert.Equal(growth, Warm(growth).CommitBytes);
+        Assert.False(Warm(growth - 1).Feasible);
+    }
+
+    [Fact]
+    public void GroupLimitedGranitePricesSelectionVectorsAndCommitOnOneRow()
+    {
+        const int experts = 512, groups = 128, topK = 2;
+        using Fixture fixture = new("granitemoe", experts: experts, topK: topK, groups: groups);
+        using GgufLoader probe = new();
+        probe.Load(fixture.Path);
+        CpuTransformerProfile weights = CpuTransformerProfile.Read(probe);
+        // The logits, sigmoid, corrected choices, masked scores, group scores, group mask and picks coexist.
+        const long vectors = (4 * experts + groups + topK) * sizeof(float) + groups * sizeof(bool);
+        Assert.True(weights.RoutedPeakBytes(1) >= vectors);
+        Assert.Equal(0, weights.RoutedPeakBytes(0));
+        TextRequest request = new()
+        {
+            Messages = [], RawTokenIds = [1], MaxTokens = 1, SpeculativeDecode = false,
+            Temperature = 0, TopK = 0, TopP = 1, MinP = 0, RepetitionPenalty = 1,
+            Memory = new() { RamReserve = "0" },
+        };
+        TextPlacement plan = TextService.PlanPlacement("cpu", fixture.Path, request);
+        Assert.Equal(weights.Execution + 3 * weights.KvPerRow + weights.RoutedPeakBytes(1) + sizeof(int), plan.CommitBytes);
     }
 
     [Fact]
@@ -205,7 +280,7 @@ public sealed class CpuTransformerProfileTests
 
         public Fixture(string arch, bool allFloat = false, bool separateHead = false, bool split = false,
             bool extra = false, bool badKey = false, bool fusedExperts = false, bool halfVectors = false,
-            bool unsupportedAttention = false, bool signedAttention = false)
+            bool unsupportedAttention = false, bool signedAttention = false, int experts = 3, int topK = 2, int groups = 0, uint contextLimit = 0)
         {
             string stem = System.IO.Path.Combine(Directory.CreateTempSubdirectory("hartsy-cpu-").FullName, "model");
             _paths = split ? [stem + "-00001-of-00002.gguf", stem + "-00002-of-00002.gguf"] : [stem + ".gguf"];
@@ -216,6 +291,7 @@ public sealed class CpuTransformerProfileTests
                     using GgufWriter writer = new(_paths[part]);
                     writer.SetMetadata("general.architecture", arch);
                     writer.SetMetadata($"{arch}.block_count", 1u);
+                    if (contextLimit > 0) writer.SetMetadata($"{arch}.context_length", contextLimit);
                     writer.SetMetadata($"{arch}.embedding_length", 32u);
                     writer.SetMetadata($"{arch}.attention.head_count", 4u);
                     // Qwen3's query width exceeds hidden. Use its explicit head width for every projection.
@@ -237,8 +313,13 @@ public sealed class CpuTransformerProfileTests
                     writer.SetMetadata($"{arch}.feed_forward_length", arch == "granitemoe" ? 32u : 64u);
                     if (arch == "granitemoe")
                     {
-                        writer.SetMetadata($"{arch}.expert_count", 3u);
-                        writer.SetMetadata($"{arch}.expert_used_count", 2u);
+                        writer.SetMetadata($"{arch}.expert_count", (uint)experts);
+                        writer.SetMetadata($"{arch}.expert_used_count", (uint)topK);
+                        if (groups > 0)
+                        {
+                            writer.SetMetadata($"{arch}.expert_group_count", (uint)groups);
+                            writer.SetMetadata($"{arch}.expert_group_used_count", 1u);
+                        }
                     }
                     if (split)
                     {
@@ -287,15 +368,15 @@ public sealed class CpuTransformerProfileTests
                         }
                         else
                         {
-                            Add("blk.0.ffn_gate_inp.weight", DType.F32, 3, 32);
+                            Add("blk.0.ffn_gate_inp.weight", DType.F32, experts, 32);
                             if (fusedExperts)
-                                Add("blk.0.ffn_gate_up_exps.weight", DType.Q4_0, 3, 128, 32);
+                                Add("blk.0.ffn_gate_up_exps.weight", DType.Q4_0, experts, 128, 32);
                             else
                             {
-                                Add("blk.0.ffn_gate_exps.weight", DType.Q4_0, 3, 64, 32);
-                                Add("blk.0.ffn_up_exps.weight", DType.Q8_0, 3, 64, 32);
+                                Add("blk.0.ffn_gate_exps.weight", DType.Q4_0, experts, 64, 32);
+                                Add("blk.0.ffn_up_exps.weight", DType.Q8_0, experts, 64, 32);
                             }
-                            Add("blk.0.ffn_down_exps.weight", DType.Q4_0, 3, 32, 64);
+                            Add("blk.0.ffn_down_exps.weight", DType.Q4_0, experts, 32, 64);
                         }
                     }
                     if (!split && arch == "qwen2")
