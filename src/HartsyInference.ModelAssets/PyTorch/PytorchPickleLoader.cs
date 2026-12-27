@@ -72,9 +72,9 @@ public sealed class PytorchPickleLoader : IDisposable
             TensorShape shape = new(meta.Size);
             Tensor t = new(shape, meta.Storage.DType);
             ReadStorageInto(zip, meta, (byte*)t.DataPointer, shape.ElementCount * meta.Storage.DType.SizeInBytes);
-            MakeRowMajor(t, meta.Size, meta.Stride, meta.Storage.DType);
+            bool reordered = MakeRowMajor(t, meta.Size, meta.Stride, meta.Storage.DType);
             _tensors[name] = t;
-            descriptors[name] = new PytorchTensorDescriptor { Name = name, DType = meta.Storage.DType, Shape = shape };
+            descriptors[name] = new PytorchTensorDescriptor { Name = name, DType = meta.Storage.DType, Shape = shape, RequiresReorder = reordered };
         }
         Descriptors = descriptors;
     }
@@ -112,10 +112,12 @@ public sealed class PytorchPickleLoader : IDisposable
             Dictionary<string, PytorchTensorDescriptor> descriptors = new(metas.Count);
             foreach ((string name, PickleTensor meta) in metas)
             {
+                TensorShape shape = new(meta.Size);
                 descriptors[name] = new PytorchTensorDescriptor
                 {
-                    Name = name, DType = meta.Storage.DType, Shape = new TensorShape(meta.Size),
+                    Name = name, DType = meta.Storage.DType, Shape = shape,
                     StorageKey = meta.Storage.Key, StorageByteOffset = meta.Offset * meta.Storage.DType.SizeInBytes,
+                    RequiresReorder = RequiresReorder(shape, meta.Stride),
                 };
             }
 
@@ -309,9 +311,9 @@ public sealed class PytorchPickleLoader : IDisposable
             long src = keyDataOffset[meta.Storage.Key] + meta.Offset * meta.Storage.DType.SizeInBytes; // storage_offset
             if (src + byteCount > length) throw new EndOfStreamException($"Tensor '{name}' storage out of range.");
             Buffer.MemoryCopy(pAll + src, (byte*)t.DataPointer, byteCount, byteCount);
-            MakeRowMajor(t, meta.Size, meta.Stride, meta.Storage.DType);
+            bool reordered = MakeRowMajor(t, meta.Size, meta.Stride, meta.Storage.DType);
             _tensors[name] = t;
-            descriptors[name] = new PytorchTensorDescriptor { Name = name, DType = meta.Storage.DType, Shape = shape };
+            descriptors[name] = new PytorchTensorDescriptor { Name = name, DType = meta.Storage.DType, Shape = shape, RequiresReorder = reordered };
         }
         Descriptors = descriptors;
     }
@@ -332,17 +334,11 @@ public sealed class PytorchPickleLoader : IDisposable
     }
 
     /// <summary>Reorders a just-materialized tensor from its torch STORAGE order into row-major (C-contiguous) order when the tensor's <paramref name="stride"/> is non-contiguous (e.g. a transposed <c>.t()</c> view, which <c>torch.save</c> preserves as size + non-row-major stride over shared storage). The raw copy above wrote the storage bytes as-is; for a contiguous stride that is already correct (no-op fast path), but for a view it yields the transpose — which silently mis-loads e.g. bert-base-uncased Linear weights. Gathers each row-major element from its strided source position. Only fires for the rare non-contiguous case.</summary>
-    private static unsafe void MakeRowMajor(Tensor t, long[] size, long[] stride, DType dt)
+    private static unsafe bool MakeRowMajor(Tensor t, long[] size, long[] stride, DType dt)
     {
+        if (!RequiresReorder(t.Shape, stride)) return false;
         int nd = size.Length;
-        if (nd == 0 || stride is null || stride.Length != nd) return;
-        long[] contiguous = new long[nd];
-        long acc = 1;
-        for (int i = nd - 1; i >= 0; i--) { contiguous[i] = acc; acc *= size[i]; }
-        bool isContiguous = true;
-        for (int i = 0; i < nd; i++) if (stride[i] != contiguous[i]) { isContiguous = false; break; }
-        if (isContiguous) return;
-        long n = acc;
+        long n = t.ElementCount;
         int es = dt.SizeInBytes;
         byte* data = (byte*)t.DataPointer;
         byte* tmp = (byte*)System.Runtime.InteropServices.NativeMemory.Alloc((nuint)(n * es));
@@ -359,6 +355,15 @@ public sealed class PytorchPickleLoader : IDisposable
             }
         }
         finally { System.Runtime.InteropServices.NativeMemory.Free(tmp); }
+        return true;
+    }
+
+    private static bool RequiresReorder(in TensorShape shape, long[]? stride)
+    {
+        if (stride is null || stride.Length != shape.Rank) return false;
+        for (int i = 0; i < stride.Length; i++)
+            if (stride[i] != shape.Stride(i)) return true;
+        return false;
     }
 
     private static unsafe void ReadStorageInto(ZipArchive zip, PickleTensor meta, byte* dst, long byteCount)
@@ -485,6 +490,10 @@ public sealed class PytorchTensorDescriptor
     public required string Name { get; init; }
     public required DType DType { get; init; }
     public required TensorShape Shape { get; init; }
+
+    /// <summary>True when loading uses a temporary copy of the source storage to restore row-major order.
+    /// That copy is released before any dtype conversion.</summary>
+    public bool RequiresReorder { get; init; }
 
     /// <summary>The storage entry the tensor is a view of (set by <see cref="PytorchPickleLoader.OpenLazy"/>).</summary>
     public string StorageKey { get; init; } = string.Empty;

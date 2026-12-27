@@ -8,17 +8,22 @@ namespace HartsyInference.ModelAssets.PyTorch;
 /// returned owner. The other envelopes are never read.</summary>
 public static class PytorchEnvelopeReader
 {
-    /// <summary>Reads every tensor under <paramref name="envelope"/> whose name continues with <paramref name="wrapperPrefix"/>,
-    /// stripping both, and returns them with an owner that frees them.</summary>
-    /// <exception cref="InvalidOperationException">The file has no <paramref name="envelope"/> dict, or a tensor under it lacks the prefix.</exception>
-    public static (Dictionary<string, Tensor> Weights, IDisposable Owner) Read(string path, string envelope, string wrapperPrefix, DType dtype)
+    /// <summary>Lists the original tensor names, source layouts and storage offsets in the order <see cref="Read"/>
+    /// consumes them. Only the pickle metadata is read. Storage entries are checked during loading.</summary>
+    public static IReadOnlyList<PytorchTensorDescriptor> Inspect(string path, string envelope, string wrapperPrefix)
+    {
+        using PytorchPickleLoader pickle = new();
+        return Select(pickle, path, envelope, wrapperPrefix, out _);
+    }
+
+    private static IReadOnlyList<PytorchTensorDescriptor> Select(PytorchPickleLoader pickle, string path,
+        string envelope, string wrapperPrefix, out string strip)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentException.ThrowIfNullOrEmpty(envelope);
         ArgumentNullException.ThrowIfNull(wrapperPrefix);
 
         string head = envelope + ".";
-        using PytorchPickleLoader pickle = new PytorchPickleLoader();
         // Recursive flatten gives every tensor its full dotted name ("generator_ema.model._fsdp_wrapped_module.…"), so the
         // envelope can be chosen by name. The default would descend into whichever dict comes first in the pickle.
         pickle.OpenLazy(path, recursiveFlatten: true);
@@ -40,18 +45,31 @@ public static class PytorchEnvelopeReader
                 $"'{path}' has no '{envelope}' dict; its top-level entries are: {string.Join(", ", available)}.");
         }
 
-        string strip = head + wrapperPrefix;
+        strip = head + wrapperPrefix;
+        foreach (PytorchTensorDescriptor descriptor in selected)
+        {
+            if (!descriptor.Name.StartsWith(strip, StringComparison.Ordinal))
+            {
+                throw new InvalidOperationException(
+                    $"'{path}' has tensor '{descriptor.Name}' under '{envelope}' but outside the expected '{strip}' prefix.");
+            }
+        }
+        return selected.AsReadOnly();
+    }
+
+    /// <summary>Reads every tensor under <paramref name="envelope"/> whose name continues with <paramref name="wrapperPrefix"/>,
+    /// stripping both, and returns them with an owner that frees them.</summary>
+    /// <exception cref="InvalidOperationException">The file has no <paramref name="envelope"/> dict, or a tensor under it lacks the prefix.</exception>
+    public static (Dictionary<string, Tensor> Weights, IDisposable Owner) Read(string path, string envelope, string wrapperPrefix, DType dtype)
+    {
+        using PytorchPickleLoader pickle = new();
+        IReadOnlyList<PytorchTensorDescriptor> selected = Select(pickle, path, envelope, wrapperPrefix, out string strip);
         Dictionary<string, Tensor> weights = new Dictionary<string, Tensor>(selected.Count, StringComparer.Ordinal);
         List<Tensor> owned = new List<Tensor>(selected.Count);
         try
         {
             foreach (PytorchTensorDescriptor descriptor in selected)
             {
-                if (!descriptor.Name.StartsWith(strip, StringComparison.Ordinal))
-                {
-                    throw new InvalidOperationException(
-                        $"'{path}' has tensor '{descriptor.Name}' under '{envelope}' but outside the expected '{strip}' prefix.");
-                }
                 Tensor tensor = pickle.ReadTensor(descriptor.Name, dtype);
                 owned.Add(tensor);
                 weights[descriptor.Name[strip.Length..]] = tensor;
