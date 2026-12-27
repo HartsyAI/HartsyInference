@@ -65,6 +65,26 @@ public sealed class Qwen4TensorLayoutTests
         }
     }
 
+    [Theory]
+    [InlineData("ffn_gate_inp.weight", 8)]
+    [InlineData("ffn_gate_inp_shexp.weight", 1)]
+    public void RouterCopiesAreF32ParametersAndUseOneDeviceMatrix(string suffix, int rows)
+    {
+        Qwen4TensorLayout layout = default;
+        long bytes = 256L * rows * sizeof(float);
+        foreach (DType type in new[] { DType.F32, DType.F16, DType.BF16, DType.Q8_0 })
+        {
+            GgufTensorDescriptor gate = TensorOf("blk.0." + suffix, type, 256, rows);
+            long copy = type == DType.F32 ? 0 : bytes;
+            Assert.Equal(new Qwen4TensorStorage(bytes, Parameters: copy), layout.Measure(gate));
+            (long[] dense, long[] experts, _) = TextService.Qwen4ByteSplit([gate], 1, Metadata(2));
+            Assert.Equal(bytes, dense[0]);
+            Assert.Equal(0, experts[0]);
+            TextService.Qwen4HostRamBytes([gate], out _, out double expanded, Metadata(2));
+            Assert.Equal((double)copy, expanded);
+        }
+    }
+
     [Fact]
     public void PackedColumnsRequireTheKnobAndAlignedValueHeads()
     {

@@ -424,6 +424,9 @@ internal readonly record struct Qwen4TensorLayout(long Hidden, long Inner, long 
         checked
         {
             long wide = tensor.Elements * sizeof(float);
+            // Qwen4 builds the two F32 gates after untile scratch is gone. An F32 mapping needs no copy.
+            if (key is "ffn_gate_inp.weight" or "ffn_gate_inp_shexp.weight")
+                return new(wide, Parameters: type == DType.F32 ? 0 : wide);
             if (key == "attn_qkv_gate.weight" && !identity)
             {
                 // Q/K stay views of the mapping. Only V and Z get new whole-row copies.

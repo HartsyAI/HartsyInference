@@ -323,7 +323,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// <summary>A router or router-vector weight as F32, through the same <see cref="GenericTransformer.EnsureF32"/> the rest of the engine uses:
     /// F32 passes through, F16 and BF16 cast, and quantized GGUF formats (Q8_0, the K-quants) dequantize at load. A dtype that cannot convert
     /// to F32 is refused by name, with the tensor key and its dtype.</summary>
-    private static Tensor RouterF32(Tensor t, string key)
+    internal static Tensor RouterF32(Tensor t, string key)
     {
         try
         {

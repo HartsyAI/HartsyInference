@@ -392,11 +392,24 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         };
         for (int i = 0; i < _cfg.NumLayers; i++)
         {
+            string layer = Prefix + $"layers.{i}";
+            PrepareRouter(layer + ".mlp.gate.weight");
+            if (_cfg.SharedExpertIntermediateSize > 0) PrepareRouter(layer + ".mlp.shared_expert_gate.weight");
             MoeFeedForward ff = new(moe, _d, lowVram: false);
-            ff.LoadWeights(_m, Prefix + $"layers.{i}");
+            ff.LoadWeights(_m, layer);
             ff.CountPoolIdleAsRoom = true;
             _moe[i] = ff;
         }
+    }
+
+    // The MoE block reads F32 gate tensors. Own the conversion before loading the block so that
+    // the stage preloads the same tensor and even a later load failure releases its private bytes.
+    private void PrepareRouter(string key)
+    {
+        if (!_m.TryGetValue(key, out Tensor? source) || source.DType == DType.F32) return;
+        Tensor converted = MoeFeedForward.RouterF32(source, key);
+        _owned.Add(converted);
+        _m[key] = converted;
     }
 
     /// <inheritdoc/>
