@@ -9,6 +9,14 @@ __device__ __forceinline__ U32 index1d()
     return blockIdx.x * blockDim.x + threadIdx.x;
 }
 
+// Widen before scaling to keep the original shift and add address calculation.
+__device__ __forceinline__ U64 widen(U32 index)
+{
+    U64 offset;
+    asm("cvt.u64.u32 %0, %1;" : "=l"(offset) : "r"(index));
+    return offset;
+}
+
 struct F32
 {
     typedef float Value;
