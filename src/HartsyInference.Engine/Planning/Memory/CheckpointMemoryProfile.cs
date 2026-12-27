@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Catalog;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
@@ -69,6 +70,11 @@ internal sealed class CheckpointMemoryProfile
     /// <summary>The memory behaviours the family's recipe wires.</summary>
     public MemoryCapabilities Capabilities { get; }
 
+    /// <summary>Exact resident DiT weights for layouts whose loader can consume the projected ranges.</summary>
+    internal DitStageProfile? DitStages { get; private init; }
+
+    internal bool StagesAllWeights => Model?.StagedWeightType is not null;
+
     private CheckpointWeightInventory Checkpoint { get; }
 
     private CheckpointWeightInventory? TextEncoder { get; }
@@ -82,6 +88,22 @@ internal sealed class CheckpointMemoryProfile
     /// <summary>The checkpoint as the recipe loads it: every shard when the spec names one shard file, which <see cref="Checkpoint"/>
     /// reads alone.</summary>
     private CheckpointWeightInventory HostCheckpoint { get; }
+
+    /// <summary>Return a host-only route only when the recipe declares the storage for every component.</summary>
+    internal static CheckpointMemoryProfile? ForStagedCpu(ModelSpec spec)
+    {
+        if (spec.Modality != Modality.Image || string.IsNullOrEmpty(spec.LocalPath)) return null;
+        try
+        {
+            CheckpointMemoryProfile profile = For(HostMemoryPreflight.ShardSetSpec(spec));
+            return profile.StagesAllWeights ? profile : null;
+        }
+        catch (Exception unreadable) when (unreadable is not (OperationCanceledException or OutOfMemoryException))
+        {
+            Core.Logging.Logs.Debug($"[HostMemory] No staged CPU estimate for {spec.Requested}: {unreadable.Message}");
+            return null;
+        }
+    }
 
     /// <summary>The cached profile for <paramref name="spec"/>, reading its header(s) on first use only.</summary>
     /// <exception cref="FileNotFoundException">The spec names no readable checkpoint.</exception>
@@ -107,9 +129,15 @@ internal sealed class CheckpointMemoryProfile
         }
     }
 
+    /// <summary>The generic allowance for one request item. A recipe with measured load sizes
+    /// can still need this fallback when its denoiser has no geometry-specific workspace model.</summary>
+    internal static long DefaultDenoiserWorkspace(MemoryEstimateRequest request) =>
+        checked(GenericActivationBaseBytes + (long)Math.Max(1, request.Width) * Math.Max(1, request.Height)
+            * Math.Max(1, request.Frames ?? 1) * GenericActivationBytesPerPixel);
+
     /// <summary>The estimate for one geometry, with weights sized for a device described by
     /// <paramref name="supportsResidentQuant"/>.</summary>
-    public MemoryEstimate Estimate(MemoryEstimateRequest request, Func<DType, bool> supportsResidentQuant)
+    public MemoryEstimate Estimate(MemoryEstimateRequest request, Func<DType, bool> supportsResidentQuant, VramPolicy? policy = null)
     {
         ArgumentNullException.ThrowIfNull(supportsResidentQuant);
         request = request with { Frames = request.Frames ?? DefaultFrames };
@@ -128,7 +156,9 @@ internal sealed class CheckpointMemoryProfile
         {
             phases.Add(new MemoryPhase(MemoryComponent.TextEncoder, textEncoderBytes, TextEncodeActivationBytes, 0, false));
         }
-        long denoiserBytes = Checkpoint.ResidentBytes(MemoryComponent.Denoiser, supportsResidentQuant, Model?.DenoiserLoadedDType);
+        long denoiserBytes = Model?.StagedWeightType is DType staged
+            ? Checkpoint.StagedBytes(MemoryComponent.Denoiser, staged)
+            : Checkpoint.ResidentBytes(MemoryComponent.Denoiser, supportsResidentQuant, Model?.DenoiserLoadedDType);
         phases.Add(new MemoryPhase(MemoryComponent.Denoiser, denoiserBytes, denoiserActivation,
             Checkpoint.DenoiserStreamFloorBytes(supportsResidentQuant, StreamWindowBlocks, Model?.DenoiserLoadedDType), streamable));
         long vaeBytes = ComponentBytes(MemoryComponent.Vae, Vae, supportsResidentQuant);
@@ -139,6 +169,7 @@ internal sealed class CheckpointMemoryProfile
             FamilyId = FamilyId,
             Phases = phases,
             Accuracy = Model is null ? MemoryEstimateAccuracy.HeaderOnly : MemoryEstimateAccuracy.Recipe,
+            RetainDenoiser = Model?.RetainDenoiser?.Invoke(policy ?? VramPolicy.For(VramTier.Auto)) == true,
         };
     }
 
@@ -150,6 +181,26 @@ internal sealed class CheckpointMemoryProfile
     public HostMemoryEstimate HostEstimate(bool streamed, bool keepsNvfp4Packed = false)
     {
         List<HostMemoryPart> parts = [];
+        if (Model?.StagedWeightType is DType target)
+        {
+            void Stage(string name, MemoryComponent component, CheckpointWeightInventory? side)
+            {
+                CheckpointWeightInventory? source = HostCheckpoint.Has(component) ? HostCheckpoint : side;
+                if (source is not null)
+                    parts.Add(new HostMemoryPart(name, source.StagedBytes(component, target), source.StoredBytes(component)));
+            }
+            Stage("denoiser", MemoryComponent.Denoiser, null);
+            Stage("text encoder", MemoryComponent.TextEncoder, TextEncoder);
+            Stage("VAE", MemoryComponent.Vae, Vae);
+            long staged = parts.Sum(static part => part.OwnedBytes);
+            parts.Add(new HostMemoryPart("runtime", HostRuntimeBytes, 0));
+            return new HostMemoryEstimate
+            {
+                Declared = true, Parts = parts, StagedBytes = staged,
+                OwnedBytes = checked(staged + HostRuntimeBytes),
+                MappedBytes = parts.Sum(static part => part.MappedBytes),
+            };
+        }
         (long ditOwned, long ditMapped) = HostCheckpoint.HostBytes(MemoryComponent.Denoiser, HostModel?.DenoiserCopiedAs,
             HostModel?.DenoiserNvfp4As, embeddingToF32: false);
         bool firm = HostModel?.Refuses == true;
@@ -184,8 +235,12 @@ internal sealed class CheckpointMemoryProfile
     }
 
     /// <summary>A component's bytes: bundled in the checkpoint when it carries one, else the recipe's side model.</summary>
-    private long ComponentBytes(MemoryComponent component, CheckpointWeightInventory? side, Func<DType, bool> quant) =>
-        Checkpoint.Has(component) ? Checkpoint.ResidentBytes(component, quant) : side?.ResidentBytes(component, quant) ?? 0;
+    private long ComponentBytes(MemoryComponent component, CheckpointWeightInventory? side, Func<DType, bool> quant)
+    {
+        CheckpointWeightInventory? source = Checkpoint.Has(component) ? Checkpoint : side;
+        if (source is null) return 0;
+        return Model?.StagedWeightType is DType target ? source.StagedBytes(component, target) : source.ResidentBytes(component, quant);
+    }
 
     private static CheckpointMemoryProfile Build(ModelSpec spec)
     {
@@ -209,10 +264,11 @@ internal sealed class CheckpointMemoryProfile
             // An unregistered family has no frame count to size activations for; estimating one would route on fiction.
             IVideoRecipe recipe = VideoRecipeRegistry.Resolve(familyId)
                 ?? throw new RecipeNotRegisteredException(Modality.Video, familyId, VideoRecipeRegistry.RegisteredNames);
-            capabilities = recipe.MemorySupports;
+            ResolvedModelVariant? variant = RecipeResolution.ResolveVariant(recipe.Variants, spec);
+            capabilities = recipe.MemorySupportsFor(variant, representative);
             model = recipe.DescribeMemory(representative);
             hostModel = recipe.DescribeHostMemory;
-            defaultFrames = recipe.DefaultsFor(RecipeResolution.ResolveVariant(recipe.Variants, spec)).Frames;
+            defaultFrames = recipe.DefaultsFor(variant).Frames;
         }
         else
         {
@@ -225,7 +281,11 @@ internal sealed class CheckpointMemoryProfile
         }
         return new CheckpointMemoryProfile(familyId, defaultFrames, capabilities, checkpoint,
             SideInventory(model?.TextEncoder, MemoryComponent.TextEncoder),
-            SideInventory(model?.Vae is null ? null : SideModelSet.Of(model.Vae), MemoryComponent.Vae), model, hostModel, ShardSet(layout) ?? checkpoint);
+            SideInventory(model?.Vae is null ? null : SideModelSet.Of(model.Vae), MemoryComponent.Vae), model, hostModel, ShardSet(layout) ?? checkpoint)
+        {
+            DitStages = !video && layout.Kind == ModelLayoutKind.SingleFile && capabilities.HasFlag(MemoryCapabilities.DitSharding)
+                ? DitStageProfile.Read(familyId, representative) : null,
+        };
     }
 
     /// <summary>Every shard of the set a single-file spec names one of, as the recipes load it; null when the file stands alone or a

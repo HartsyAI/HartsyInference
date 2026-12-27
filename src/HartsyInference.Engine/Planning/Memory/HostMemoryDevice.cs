@@ -9,8 +9,13 @@ namespace HartsyInference.Engine.Planning.Memory;
 internal readonly record struct HostMemoryDevice(bool CanStream, long UsableBytes, Func<DType, bool> ResidentQuant, VramPolicy Policy,
     bool NativeNvfp4)
 {
+    /// <summary>When components move away, only local phases can trigger streaming on the primary.</summary>
+    internal PlacementConfig? Placement { get; init; }
+    internal string? Primary { get; init; }
+    internal bool IsCpu { get; init; }
+
     /// <summary>The device <paramref name="backend"/> drives, with <paramref name="usableBytes"/> of memory under
     /// <paramref name="policy"/>.</summary>
     public static HostMemoryDevice Of(IBackend backend, long usableBytes, VramPolicy policy) =>
-        new(backend.StreamingCache is not null, usableBytes, backend.SupportsResidentQuant, policy, backend.Capabilities.NativeBlockScaledGemm);
+        new(backend.StreamingCache is not null, usableBytes, backend.SupportsResidentQuant, policy, backend.Capabilities.NativeBlockScaledGemm) { IsCpu = backend.Device.IsCpu };
 }

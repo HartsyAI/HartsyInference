@@ -36,7 +36,7 @@ public sealed class RecipeStreamingBudgetTests
         Assert.Equal(MemoryFitVerdict.Streamed,
             MemoryFitJudge.Judge(Estimate, Policy, true, 50, 50, static _ => true).Verdict);
         NotSupportedException preview = Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.Preview(
-            new HostMemoryReading(100, 100, 100), device, gpu, memory, true, host, Estimate, true, 100));
+            new HostMemoryReading(100, 100, 100), device, gpu, memory, host, Estimate, true, 100));
         NotSupportedException admission = Assert.Throws<NotSupportedException>(() =>
             RecipeMemoryAdmission.DeviceClaimBytes(Estimate, Policy, memory, true, 50));
         Assert.Equal(preview.Message, admission.Message);

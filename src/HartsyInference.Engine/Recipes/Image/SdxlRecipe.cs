@@ -5,6 +5,8 @@ using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.SafeTensors;
 using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
@@ -46,8 +48,19 @@ public sealed class SdxlRecipe : IArchitectureRecipe
     public ImageDefaults Defaults => FamilyDefaults;
 
     /// <inheritdoc/>
-    /// <inheritdoc/>
     public MemoryCapabilities MemorySupports => MemoryCapabilities.CfgParallel | MemoryCapabilities.ComponentPlacement;
+
+    /// <inheritdoc/>
+    public RecipeMemoryModel DescribeMemory(CheckpointHeader header) => new()
+    {
+        // Construct stages every component through WeightStaging.ToOwnedF32, including already-F32 tensors.
+        StagedWeightType = DType.F32,
+        Vae = SideModels.SdxlVae,
+        RetainDenoiser = SdxlPipeline.RequiresUnetRetention,
+        DenoiserActivationBytes = CheckpointMemoryProfile.DefaultDenoiserWorkspace,
+        VaeActivationBytes = request => VaeDecoder.EstimateTiledDecodeBytes(VaeConfig.Sdxl,
+            Math.Max(1, request.Height / 8), Math.Max(1, request.Width / 8), DType.F32.SizeInBytes, 1),
+    };
 
     private static string ResolveComponent(ModelAsset asset, string component, CancellationToken cancel)
     {

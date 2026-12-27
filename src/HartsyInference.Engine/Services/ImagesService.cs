@@ -105,6 +105,7 @@ public sealed class ImagesService : IImagesService
                 MemoryEstimateRequest work = new(settings.Width, settings.Height, Batch: cropped.Batch, Vram: cropped.Vram)
                 {
                     Memory = cropped.Memory,
+                    EffectivePlacement = RecipeMemoryAdmission.ForImage(_engine.RecipePlacement, _engine.RecipeFor(spec), cropped),
                 };
                 ImageResult generated = _engine.GenerateWithVramCleanup(
                     () => pipeline.Generate(cropped, settings, progress, cancel), spec, work, cancel);

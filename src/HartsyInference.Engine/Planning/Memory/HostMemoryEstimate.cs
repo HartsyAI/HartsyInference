@@ -18,6 +18,12 @@ public sealed record HostMemoryEstimate
     /// <summary>Owned and mapped bytes per part, for the message a refusal or warning gives.</summary>
     public required IReadOnlyList<HostMemoryPart> Parts { get; init; }
 
+    /// <summary>Coexisting owned weight copies required even on a resident route.</summary>
+    internal long StagedBytes { get; init; }
+
+    /// <summary>CPU generation workspace after closing the file that supplied the owned tensors.</summary>
+    internal long CpuWorkspaceBytes { get; init; }
+
     /// <summary>The owned bytes that can refuse a run: the copies a measured recipe declaration says the load makes. The runtime, the
     /// streaming staging and undeclared or unmeasured copies only warn.</summary>
     public long FirmBytes => Parts.Where(part => part.Firm).Sum(part => part.OwnedBytes);

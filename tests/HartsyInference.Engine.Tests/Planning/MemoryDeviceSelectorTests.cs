@@ -67,10 +67,10 @@ public sealed class MemoryDeviceSelectorTests
         Assert.Equal("vulkan:device-uuid", engine.DeviceKey);
         PrimaryModelAdmission.Validate(engine, Modality.Embedding, null);
         Assert.Null(RecipeMemoryAdmission.Admit(Image, new(1, 1), default, default, backend, Allowed,
-            singleDevice: true, cached: true, idleBytes: 0, CancellationToken.None));
+            PlacementConfig.Single, cached: true, idleBytes: 0, CancellationToken.None, _ => backend));
         Assert.Throws<ArgumentException>(() =>
             RecipeMemoryAdmission.Admit(Image, new(1, 1), default, default, backend, Excluded,
-                singleDevice: true, cached: true, idleBytes: 0, CancellationToken.None));
+                PlacementConfig.Single, cached: true, idleBytes: 0, CancellationToken.None, _ => backend));
         using MemoryReservation claim = MemoryReservation.Acquire([new MemoryClaim(engine.DeviceKey, 40, 100)]);
         Assert.Equal(60L, RecipeMemoryAdmission.Capacity(100, Allowed, backend.DeviceKey, 100));
         Assert.Equal(100L, MemoryReservation.Available(engine.PlacementSelector, 100));

@@ -84,6 +84,11 @@ internal static class MemoryFitJudge
             long pinnedToPrimary = total - denoiserWeights;
             return (total <= denoiserBytes && pinnedToPrimary <= primaryBytes, total);
         }
+        if (estimate.RetainDenoiser && primaryBytes == denoiserBytes)
+        {
+            long retained = streamed ? estimate.FloorBytes(true, onPrimary) : estimate.PeakBytes(true, onPrimary);
+            return (retained <= primaryBytes, retained);
+        }
         bool fits = true;
         long need = 0;
         foreach (MemoryPhase phase in estimate.Phases)

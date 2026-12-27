@@ -454,7 +454,7 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
                 IVideoRecipePipeline pipeline = leased.Pipeline;
                 VideoGenerationResult result = _engine.GenerateWithVramCleanup(
                     () => pipeline.Generate(effectiveRequest, executionPlan.EffectiveSettings, progress, cancel),
-                    executionPlan.Model, GenerationWork(executionPlan.EffectiveSettings, effectiveRequest), cancel);
+                    executionPlan.Model, GenerationWork(executionPlan.EffectiveSettings, effectiveRequest, leased), cancel);
                 // An explicit request fps always wins; else a pipeline-pinned rate (e.g. a decoded driving clip's,
                 // so motion speed matches the driving video); else the family default the resolver applied.
                 int? fps = executionRequest.Fps ?? result.Fps ?? effectiveRequest.Fps;
@@ -524,7 +524,7 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
                 $"Video model family '{InferenceEngine.FamilyIdFor(executionPlan.Model)}' does not support streaming generation.");
         }
         // Frames come from a background producer that owns the lease; see VideoFrameStream.
-        MemoryEstimateRequest work = GenerationWork(executionPlan.EffectiveSettings, resolved);
+        MemoryEstimateRequest work = GenerationWork(executionPlan.EffectiveSettings, resolved, leased);
         await foreach (VideoFrame frame in VideoFrameStream.Produce(pipeline, resolved, executionPlan.EffectiveSettings, progress,
             videoLease, ct => _engine.EnterRecipeGeneration(executionPlan.Model, work, ct), cancel).ConfigureAwait(false))
         {
@@ -532,8 +532,12 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
         }
     }
 
-    private static MemoryEstimateRequest GenerationWork(VideoEffectiveSettings settings, VideoRequest request) =>
-        new(settings.Width, settings.Height, settings.Frames, Vram: request.Vram) { Memory = request.Memory };
+    private static MemoryEstimateRequest GenerationWork(VideoEffectiveSettings settings, VideoRequest request, LeasedVideoRecipe leased) =>
+        new(settings.Width, settings.Height, settings.Frames, Vram: request.Vram)
+        {
+            Memory = request.Memory,
+            EffectivePlacement = leased.EffectivePlacement,
+        };
 
     /// <summary>Builds an exact H3 execution summary. Generic video families still perform family-specific
     /// geometry/schedule normalization inside their pipelines; reporting their pre-pipeline plan as "actual" would

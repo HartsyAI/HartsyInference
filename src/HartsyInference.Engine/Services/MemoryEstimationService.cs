@@ -12,6 +12,7 @@ using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
+using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.DeepSeekV41;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -142,6 +143,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 engineSelector: _engine.BackendSelector, pinSecondaries: _engine.MemoryPolicy is not null);
             policy = VramPolicyRegistry.Resolve(backend, RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, request.Memory, request.Vram));
         }
+        if (backend.Device.IsCpu && placement.IsSingle && CheckpointMemoryProfile.ForStagedCpu(spec) is { } staged)
+            return Task.FromResult(AssessStagedCpu(staged, request, backend, policy, memory));
         long totalBytes = TotalBytes(backend);
         if (totalBytes <= 0)
         {
@@ -154,26 +157,43 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         }
 
         CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec));
-        MemoryEstimate estimate = profile.Estimate(request, backend.SupportsResidentQuant);
-        bool sharding = placement.EnableDitSharding && profile.Capabilities.HasFlag(MemoryCapabilities.DitSharding);
+        MemoryEstimate estimate = profile.Estimate(request, backend.SupportsResidentQuant, policy);
+        MemoryCapabilities capabilities = profile.Capabilities;
+        if (spec.Modality == Modality.Video && VideoRecipeRegistry.Resolve(profile.FamilyId) is WanVideoRecipe)
+        {
+            VideoRequest? video = InferenceEngine.WithCatalogSwapExpert(spec, new VideoRequest { Prompt = string.Empty });
+            capabilities = WanVideoRecipe.ForExpertSwap(capabilities, video);
+            bool stepCache = placement.ContextParallelDevices.Count == 2 && capabilities.HasFlag(MemoryCapabilities.ContextParallel)
+                && Diffusion.Utilities.StepCacheEnv.ReadThreshold() > 0 && backend.SupportsDeviceStepCacheGate;
+            placement = WanVideoRecipe.EffectivePlacement(placement, capabilities, video, request.Frames ?? profile.DefaultFrames, stepCache);
+            if (!capabilities.HasFlag(MemoryCapabilities.BlockStreaming))
+                policy = policy with { WeightStreaming = LeverState.Off };
+        }
+        bool sharding = placement.EnableDitSharding && capabilities.HasFlag(MemoryCapabilities.DitSharding);
         bool nWay = sharding && spec.Modality == Modality.Image && RecipeRegistry.Resolve(profile.FamilyId) is QwenImageRecipe;
         string primarySelector = _engine.PlacementSelector;
         if (memory.Mode == "split" || memory.SplitMode is not null)
-            RecipeMemoryAdmission.ValidateSplit(memory, primarySelector, placement, profile.Capabilities, nWay);
-        long? room = RecipeMemoryAdmission.DeviceRoom(backend, memory, placement.IsSingle || sharding, _engine.IdleResidentBytes());
-        long primary = RecipeMemoryAdmission.Capacity(Math.Max(0, totalBytes - PlacementPlanner.PerDeviceReserveBytes), memory,
-            backend.DeviceKey, room);
-        bool canStream = profile.Capabilities.HasFlag(MemoryCapabilities.BlockStreaming) && backend.StreamingCache is not null;
+            RecipeMemoryAdmission.ValidateSplit(memory, primarySelector, placement, capabilities, nWay);
+        long? room = RecipeMemoryAdmission.DeviceRoom(backend, memory, _engine.IdleResidentBytes());
+        RecipeDevicePlan plan = RecipeDevicePlan.Create(estimate, placement, capabilities, primarySelector);
+        long usable = Math.Max(0, totalBytes - PlacementPlanner.PerDeviceReserveBytes);
+        long primary = backend.Device.IsGpu && profile.StagesAllWeights
+            ? RecipeMemoryAdmission.StagedCapacity(usable, memory, backend.DeviceKey, room, plan.Primary, policy)
+            : RecipeMemoryAdmission.Capacity(usable, memory, backend.DeviceKey, room);
+        bool canStream = !nWay && capabilities.HasFlag(MemoryCapabilities.BlockStreaming) && backend.StreamingCache is not null;
         long? pooled = sharding ? PooledShardBytes(placement, primarySelector, nWay, CudaTopology.ProbeDevice) : 0;
         MemoryFit onDevice = MemoryFitJudge.Judge(estimate, policy, canStream, primary,
-            checked(primary + (pooled ?? 0)), OnPrimary(placement, profile.Capabilities, primarySelector));
-        if (sharding && (pooled is null || room is null))
+            checked(primary + (pooled ?? 0)), RecipeDevicePlan.OnPrimary(placement, capabilities, primarySelector));
+        if (pooled is null || backend.Device.IsGpu && room is null)
             onDevice = onDevice with
             {
                 Verdict = MemoryFitVerdict.Unknown,
-                Reason = "Free VRAM is unavailable for one or more DiT stages. Check the selected GPU ordinals and device telemetry.",
+                Reason = sharding ? "Free VRAM is unavailable for one or more DiT stages. Check the selected GPU ordinals and device telemetry."
+                    : $"Free VRAM is unknown on {backend.DeviceKey}. Check device telemetry before loading.",
             };
-        HostMemoryDevice target = HostMemoryDevice.Of(backend, primary, policy);
+        if (nWay && profile.DitStages is { } stages)
+            onDevice = RecipeDitAdmission.WithStages(onDevice, RecipeDitAdmission.Preview(stages, placement, backend));
+        HostMemoryDevice target = HostMemoryDevice.Of(backend, primary, policy) with { Placement = placement, Primary = primarySelector };
         HostMemoryReading machine = _engine.HostMemoryProbe();
         HostMemoryFit? host = HostFit(profile, target, machine, request);
         if (host is null && RecipeMemoryAdmission.RequiresProfile(memory))
@@ -193,8 +213,9 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 };
             try
             {
-                RecipeMemoryAdmission.Preview(machine, target, backend, memory, placement.IsSingle, host, estimate, streamed,
-                    room);
+                IEnumerable<MemoryClaim> secondary = plan.SecondaryClaims(policy,
+                    selector => (selector, RecipeDevicePlan.ProbeRoom(selector, CudaTopology.ProbeDevice)), activationsOnly: false);
+                RecipeMemoryAdmission.Preview(machine, target, backend, memory, host, plan.ForAdmission(sharding), streamed, room, secondary);
             }
             catch (Exception failure) when (failure is OutOfHostMemoryException or OutOfVramException or NotSupportedException)
             {
@@ -206,6 +227,41 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             }
         }
         return Task.FromResult(WithHost(onDevice, host));
+    }
+
+    private MemoryFit AssessStagedCpu(CheckpointMemoryProfile profile, MemoryEstimateRequest request, IBackend backend,
+        VramPolicy policy, MemoryPolicy memory)
+    {
+        MemoryEstimate estimate = profile.Estimate(request, backend.SupportsResidentQuant, policy);
+        HostMemoryDevice cpu = HostMemoryDevice.Of(backend, 0, policy);
+        HostMemoryReading machine = _engine.HostMemoryProbe();
+        HostMemoryFit host = HostMemoryPreflight.Assess(profile, cpu, machine, EngineKnobs.HostRamRefuse.Value, request);
+        long? room = machine.LoadRoom(memory.AllowsStorage) is long available
+            ? Math.Max(0, available - (memory.RamReserveBytes ?? 0)) : null;
+        long capacity = Math.Min(MemoryReservation.Available("host", room) ?? 0, memory.RamLimitBytes ?? long.MaxValue);
+        MemoryFit result = new()
+        {
+            EffectiveTier = policy.Tier, Estimate = estimate, Host = host, CapacityBytes = capacity,
+            Verdict = MemoryFitVerdict.Unknown, Reason = "Available host RAM is unknown for this CPU request.",
+        };
+        try
+        {
+            RecipeMemoryAdmission.Preview(machine, cpu, backend, memory, host, estimate, false, null);
+        }
+        catch (Exception failure) when (failure is OutOfHostMemoryException or NotSupportedException)
+        {
+            return result with
+            {
+                Verdict = failure is NotSupportedException ? MemoryFitVerdict.Unknown : MemoryFitVerdict.Infeasible,
+                Reason = failure.Message,
+            };
+        }
+        return room is null ? result : result with
+        {
+            Verdict = MemoryFitVerdict.Resident,
+            Reason = $"CPU weights and workspace need {host.Estimate.OwnedBytes / 1073741824.0:F2} GiB. "
+                + $"{capacity / 1073741824.0:F2} GiB of host RAM is available.",
+        };
     }
 
     /// <summary>The host fit on this machine, or null when it could not be worked out: the device verdict then stands alone.</summary>
@@ -260,7 +316,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         }
         if (limits.VramLimitBytes is null && limits.VramReserveBytes is null)
             return MeshMemoryProfile.Judge(estimate, totalBytes, tier);
-        long? room = RecipeMemoryAdmission.DeviceRoom(backend, limits, singleDevice: true, idleBytes: 0);
+        long? room = RecipeMemoryAdmission.DeviceRoom(backend, limits, idleBytes: 0);
         return MeshMemoryProfile.BoundedFit(estimate, totalBytes, tier, limits, MemoryReservation.Available(backend.DeviceKey, room));
     }
 
@@ -403,25 +459,6 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         return total;
     }
 
-    /// <summary>Which components count against the primary device: a text encoder or VAE placed on another device
-    /// does not, provided the model actually honours component placement.</summary>
-    internal static Func<MemoryComponent, bool> OnPrimary(PlacementConfig placement, MemoryCapabilities capabilities, string primary)
-    {
-        if (!capabilities.HasFlag(MemoryCapabilities.ComponentPlacement))
-        {
-            return static _ => true;
-        }
-        bool textEncoderAway = RecipeMemoryAdmission.IsOtherDevice(primary, placement.TextEncoderDevice);
-        bool vaeAway = !capabilities.HasFlag(MemoryCapabilities.TextEncoderOnly)
-            && RecipeMemoryAdmission.IsOtherDevice(primary, placement.VaeDevice);
-        return component => component switch
-        {
-            MemoryComponent.TextEncoder => !textEncoderAway,
-            MemoryComponent.Vae => !vaeAway,
-            _ => true,
-        };
-    }
-
     /// <summary>Only probe secondary CUDA stages used by the executor. A repeated ordinal shares its
     /// physical headroom and outstanding reservations across all stages.</summary>
     internal static long? PooledShardBytes(PlacementConfig placement, string primary, bool nWay, Func<int, GpuTopologyInfo?> probe)
@@ -431,10 +468,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         foreach (string device in RecipeMemoryAdmission.SecondaryShards(placement, nWay)
             .Select(BackendFactory.CanonicalDeviceKey).Distinct())
         {
-            if (device == key || BackendFactory.Kind(device) != "cuda") continue;
-            if (probe(BackendFactory.ParseOrdinal(device)) is not GpuTopologyInfo gpu || gpu.TotalMemoryBytes <= 0) return null;
-            long free = Math.Min(gpu.FreeMemoryBytes, gpu.PhysicalFreeBytes ?? long.MaxValue);
-            long usable = Math.Max(0, Math.Min(free, gpu.TotalMemoryBytes) - PlacementPlanner.PerDeviceReserveBytes);
+            if (device == key) continue;
+            if (RecipeDevicePlan.ProbeRoom(device, probe) is not long usable) return null;
             pooled = checked(pooled + (MemoryReservation.Available(device, usable) ?? 0));
         }
         return pooled;

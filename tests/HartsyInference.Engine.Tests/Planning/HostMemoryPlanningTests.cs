@@ -432,6 +432,56 @@ public sealed class HostMemoryPlanningTests : IDisposable
         Parts = [new HostMemoryPart("denoiser", owned, mapped, firm)],
     };
 
+    [Fact]
+    public async Task SdxlChargesOwnedF32CopiesAndPinnedUnetDuringDecode()
+    {
+        string path = Path.Combine(_dir, "sdxl-mixed.safetensors");
+        using Tensor unet = new(new TensorShape(8, 8), DType.F16);
+        using Tensor clipL = new(new TensorShape(4, 8), DType.BF16);
+        using Tensor clipG = new(new TensorShape(8), DType.F32);
+        using Tensor vae = new(new TensorShape(2, 1, 3, 3), DType.F16);
+        SafeTensorsWriter.Save(path, new Dictionary<string, Tensor>
+        {
+            ["model.diffusion_model.input_blocks.0.0.weight"] = unet,
+            ["conditioner.embedders.0.transformer.text_model.embeddings.token_embedding.weight"] = clipL,
+            ["conditioner.embedders.1.model.text_projection"] = clipG,
+            ["first_stage_model.decoder.conv_in.weight"] = vae,
+        });
+        ModelSpec spec = new() { Modality = Modality.Image, Requested = "sdxl", LocalPath = path };
+        CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(spec);
+        HostMemoryEstimate host = profile.HostEstimate(streamed: false);
+        Assert.Equal((64 + 32 + 8 + 18) * 4, host.StagedBytes);
+        Assert.Equal(host.StagedBytes + CheckpointMemoryProfile.HostRuntimeBytes, host.OwnedBytes);
+        Assert.Equal((64 + 32 + 18) * 2 + 8 * 4, host.MappedBytes);
+        VramPolicy policy = VramPolicy.For(VramTier.Auto) with { KeepResident = LeverState.Off };
+        MemoryEstimate ordinary = profile.Estimate(new(512, 512), static _ => false, policy);
+        Assert.Equal(256, ordinary.Phases.Single(phase => phase.Component == MemoryComponent.Denoiser).WeightBytes);
+        Assert.Equal(160, ordinary.Phases.Single(phase => phase.Component == MemoryComponent.TextEncoder).WeightBytes);
+        MemoryPhase decode = ordinary.Phases.Single(phase => phase.Component == MemoryComponent.Vae);
+        Assert.Equal(72, decode.WeightBytes);
+        Assert.True(decode.ActivationBytes >= 2 * GiB);
+        Assert.Equal(decode.ResidentBytes, ordinary.PeakResidentBytes);
+        VramPolicy keep = policy with { KeepResident = LeverState.On };
+        MemoryEstimate retained = profile.Estimate(new(512, 512), static _ => false, keep);
+        Assert.Equal(decode.ResidentBytes + 256, retained.PeakResidentBytes);
+        Assert.Equal(decode.ResidentBytes, retained.PeakBytes(true, static role => role == MemoryComponent.Vae));
+        Assert.Equal(MemoryFitVerdict.Infeasible, MemoryFitJudge.Judge(retained, keep, false,
+            ordinary.PeakResidentBytes, ordinary.PeakResidentBytes, static _ => true).Verdict);
+
+        using InferenceEngine engine = new("cpu");
+        engine.HostMemoryProbe = () => new HostMemoryReading(16 * GiB, 8 * GiB, 12 * GiB);
+        MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, new(512, 512));
+        Assert.Equal(MemoryFitVerdict.Resident, fit.Verdict);
+        Assert.Equal(decode.ActivationBytes + host.StagedBytes, fit.Host!.Estimate.OwnedBytes);
+        engine.HostMemoryProbe = () => new HostMemoryReading(16 * GiB, 8 * GiB, 1);
+        MemoryFit refused = await engine.MemoryEstimation.AssessAsync(spec, new(512, 512));
+        Assert.Equal(MemoryFitVerdict.Infeasible, refused.Verdict);
+        Assert.Contains("commit", refused.Reason);
+        Assert.Throws<OutOfHostMemoryException>(() =>
+            engine.GetOrConstructRecipe(spec, new ImageRequest { Prompt = "test", Width = 512, Height = 512 }));
+        Assert.Equal(1L, MemoryReservation.Available("commit", 1));
+    }
+
     private static ModelSpec OvbSpec(string path) =>
         new() { Requested = "flux2:open-vision-banana-4b", Modality = Modality.Image, LocalPath = path };
 

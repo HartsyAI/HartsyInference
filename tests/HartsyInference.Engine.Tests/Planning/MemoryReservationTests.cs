@@ -211,7 +211,7 @@ public sealed class MemoryReservationTests
     public void MissingDeviceRoomIsDistinctFromACompletelyUsedCard()
     {
         IBackend missing = DispatchProxy.Create<IBackend, GateBackend>();
-        Assert.Null(RecipeMemoryAdmission.DeviceRoom(missing, new MemoryPolicy(), true, 0));
+        Assert.Null(RecipeMemoryAdmission.DeviceRoom(missing, new MemoryPolicy(), 0));
         Assert.Equal(0L, RecipeMemoryAdmission.Capacity(100, new MemoryPolicy(), "cuda:12345", 0));
         Assert.Equal(100L, RecipeMemoryAdmission.Capacity(100, new MemoryPolicy(), "cuda:12345", null));
     }

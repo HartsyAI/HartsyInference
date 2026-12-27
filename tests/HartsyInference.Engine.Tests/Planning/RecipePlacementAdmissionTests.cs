@@ -6,6 +6,7 @@ using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
@@ -102,9 +103,29 @@ public sealed class RecipePlacementAdmissionTests
             NotSupportedException error = Assert.Throws<NotSupportedException>(() =>
                 RecipeMemoryAdmission.ValidatePlacement(Components, Primary, both, capabilities));
             Assert.Contains("VAE", error.Message);
-            Func<MemoryComponent, bool> primary = MemoryEstimationService.OnPrimary(both, capabilities, Primary);
+            Func<MemoryComponent, bool> primary = RecipeDevicePlan.OnPrimary(both, capabilities, Primary);
             Assert.True(primary(MemoryComponent.Vae));
             Assert.False(primary(MemoryComponent.TextEncoder));
+        }
+    }
+
+    [Fact]
+    public void ControlNetUsesThePrimaryForwardAndCannotReuseTheShardedEntry()
+    {
+        PlacementConfig split = new() { EnableDitSharding = true, ShardDevices = [Primary, "cuda:1"] };
+        ImageRequest request = new()
+        {
+            Prompt = "control",
+            ControlNets = [new ControlNetConditioning { Model = "test", Image = new() { Width = 1, Height = 1, Rgb = [0, 0, 0] } }],
+        };
+        foreach (IArchitectureRecipe recipe in new IArchitectureRecipe[] { new QwenImageRecipe(), new Flux1Recipe() })
+        {
+            PlacementConfig actual = RecipeMemoryAdmission.ForImage(split, recipe, request);
+            Assert.True(actual.IsSingle);
+            Assert.NotEqual(split.CacheKey(), actual.CacheKey());
+            Assert.Throws<NotSupportedException>(() =>
+                RecipeMemoryAdmission.ValidateSplit(Layers, Primary, actual, recipe.MemorySupports, false));
+            Assert.Same(split, RecipeMemoryAdmission.ForImage(split, recipe, request with { ControlNets = null }));
         }
     }
 
@@ -127,6 +148,8 @@ public sealed class RecipePlacementAdmissionTests
         Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.ValidatePlacement(Split, Primary, cfg, MemoryCapabilities.ContextParallel));
         PlacementConfig ranks = new() { ContextParallelDevices = ["cuda", "cuda:1"] };
         RecipeMemoryAdmission.ValidatePlacement(Split, Primary, ranks, MemoryCapabilities.ContextParallel);
+        Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.ValidatePlacement(Split, Primary,
+            ranks with { ContextParallelDevices = [Primary, "cuda:1", "cuda:2"] }, MemoryCapabilities.ContextParallel));
         Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.ValidatePlacement(Split, Primary, ranks, MemoryCapabilities.CfgParallel));
         Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.ValidatePlacement(Split, Primary,
             ranks with { ContextParallelDevices = ["cuda:1", Primary] }, MemoryCapabilities.ContextParallel));
@@ -177,10 +200,10 @@ public sealed class RecipePlacementAdmissionTests
     {
         const string ranked = "vulkan:61329";
         PlacementConfig placement = new() { TextEncoderDevice = ranked, VaeDevice = "vulkan:0" };
-        Func<MemoryComponent, bool> onPrimary = MemoryEstimationService.OnPrimary(placement, MemoryCapabilities.ComponentPlacement, ranked);
+        Func<MemoryComponent, bool> onPrimary = RecipeDevicePlan.OnPrimary(placement, MemoryCapabilities.ComponentPlacement, ranked);
         Assert.True(onPrimary(MemoryComponent.TextEncoder));
         Assert.False(onPrimary(MemoryComponent.Vae));
-        Assert.True(MemoryEstimationService.OnPrimary(placement, MemoryCapabilities.None, ranked)(MemoryComponent.Vae));
+        Assert.True(RecipeDevicePlan.OnPrimary(placement, MemoryCapabilities.None, ranked)(MemoryComponent.Vae));
         Assert.False(RecipeMemoryAdmission.IsOtherDevice(ranked, "vulkan"));
         Assert.False(RecipeMemoryAdmission.IsOtherDevice(Primary, "cuda"));
     }

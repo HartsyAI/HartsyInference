@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -12,6 +13,7 @@ using HartsyInference.Video.Pipelines;
 using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Requests;
 
 using HartsyInference.Engine.Variants;
 
@@ -185,9 +187,58 @@ public sealed class WanVideoRecipe : IVideoRecipe
     public VideoConstraints Constraints { get; } = new VideoConstraints { Frames = FrameGrid.StepPlusOne(new WanVideoConfig().VaeTemporalCompression, FrameNormalization.SnapNearest) };
 
     /// <inheritdoc/>
-    /// <inheritdoc/>
     public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming | MemoryCapabilities.CfgParallel
         | MemoryCapabilities.ContextParallel | MemoryCapabilities.ComponentPlacement;
+
+    /// <inheritdoc/>
+    /// <remarks>Conditioned variants have their own executors. The concat-I2V loop preloads the complete
+    /// active expert and runs both guidance branches on the primary.</remarks>
+    public MemoryCapabilities MemorySupportsFor(ResolvedModelVariant? variant, CheckpointHeader? header = null)
+    {
+        if (DelegateFor(variant) is { } delegated) return delegated.MemorySupports;
+        // Wan 2.1 CLIP-I2V is a base variant. Its 36-channel embedding selects the same concat
+        // executor as 2.2 I2V, unlike the ordinary 16-channel T2V and 48-channel TI2V checkpoints.
+        bool concat = variant?.Is(WanVideoVariants.I2V22_14B) == true
+            || _familyId is not (Wan21_1_3BCompatClassId or Wan22_5BCompatClassId)
+            && header?.Descriptors.Values.Any(d => IsTopLevel(d.Name, "patch_embedding.weight")
+                && d.Shape.Rank == 5 && d.Shape[1] == 36) == true;
+        return concat ? MemoryCapabilities.ComponentPlacement : MemorySupports;
+    }
+
+    private IVideoRecipe? DelegateFor(ResolvedModelVariant? variant) => variant?.Id switch
+    {
+        "vace" => new WanVaceRecipe(_familyId),
+        "animate" => new WanAnimateRecipe(),
+        "animate2" => new WanAnimate2Recipe(),
+        "s2v" => new WanS2VRecipe(),
+        BerniniRecipe.FamilyId => new BerniniRecipe(),
+        _ => null,
+    };
+
+    /// <summary>WanVideoPipeline.SwapToExpert preloads one complete expert at a time. A second
+    /// transformer disables block streaming and both replicated forwards.</summary>
+    internal static MemoryCapabilities ForExpertSwap(MemoryCapabilities capabilities, VideoRequest? request) =>
+        string.IsNullOrWhiteSpace(request?.VideoSwapModel) ? capabilities
+            : capabilities & ~(MemoryCapabilities.BlockStreaming | MemoryCapabilities.CfgParallel | MemoryCapabilities.ContextParallel);
+
+    /// <summary>Mirror RunDenoise's replica eligibility, including a low-noise model from the catalog.</summary>
+    internal static PlacementConfig EffectivePlacement(PlacementConfig placement, MemoryCapabilities capabilities,
+        VideoRequest? request, int frames, bool stepCacheActive = false)
+    {
+        if (placement.IsSingle) return placement;
+        capabilities = ForExpertSwap(capabilities, request);
+        bool components = capabilities.HasFlag(MemoryCapabilities.ComponentPlacement);
+        bool cfg = capabilities.HasFlag(MemoryCapabilities.CfgParallel);
+        bool context = !stepCacheActive && capabilities.HasFlag(MemoryCapabilities.ContextParallel)
+            && placement.ContextParallelDevices.Count == 2 && frames > new WanVideoConfig().VaeTemporalCompression;
+        return placement with
+        {
+            TextEncoderDevice = components ? placement.TextEncoderDevice : null,
+            VaeDevice = components ? placement.VaeDevice : null,
+            CfgParallelDevice = cfg ? placement.CfgParallelDevice : null,
+            ContextParallelDevices = context ? placement.ContextParallelDevices : [],
+        };
+    }
 
     /// <inheritdoc/>
     /// <remarks>Reads the DiT width and the VAE's latent width off <c>patch_embedding.weight</c> and the output head —
@@ -254,23 +305,16 @@ public sealed class WanVideoRecipe : IVideoRecipe
     {
         // TODO(E-IMG-4/5): VideoRequest.Components overrides for the umT5 / VAE / CLIP-Vision picks are deferred.
         ResolvedModelVariant variant = context.ResolveVariant(WanVideoVariants.Catalog);
-        if (variant.Is(WanVideoVariants.Bernini)) return new BerniniRecipe().Construct(context);
         if (!IsPlainBackbone(variant))
         {
-            if (context.VideoSwapModelPath is not null)
+            if (context.VideoSwapModelPath is not null && !variant.Is(WanVideoVariants.Bernini))
             {
                 throw new NotSupportedException(
                     $"Video Swap Model is only supported on plain Wan T2V/I2V checkpoints — the loaded checkpoint is a {variant.Variant.DisplayName} variant.");
             }
             Logs.Info($"[WanVideoRecipe] Checkpoint is a {variant.Variant.DisplayName} variant — delegating to its recipe.");
-            return variant.Id switch
-            {
-                "vace" => new WanVaceRecipe(_familyId).Construct(context),
-                "animate" => new WanAnimateRecipe().Construct(context),
-                "animate2" => new WanAnimate2Recipe().Construct(context),
-                "s2v" => new WanS2VRecipe().Construct(context),
-                _ => throw new InvalidOperationException($"Unhandled Wan variant '{variant.Id}'."),
-            };
+            IVideoRecipe delegated = DelegateFor(variant) ?? throw new InvalidOperationException($"Unhandled Wan variant '{variant.Id}'.");
+            return delegated.Construct(context);
         }
         return ConstructBase(context, _familyId);
     }

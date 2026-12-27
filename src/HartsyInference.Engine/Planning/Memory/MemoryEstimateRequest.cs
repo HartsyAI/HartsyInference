@@ -20,6 +20,9 @@ public readonly record struct MemoryEstimateRequest(int Width, int Height, int? 
     /// <summary>Resource limits supplied with the estimate.</summary>
     public MemoryPolicy? Memory { get; init; }
 
+    /// <summary>Roles this request can execute, after resolving the recipe and any per-request fallbacks.</summary>
+    internal Core.Backends.PlacementConfig? EffectivePlacement { get; init; }
+
     /// <summary>Pixels processed per generation (width x height x frames x batch): a single monotone size measure, so
     /// two requests for the same model compare by one number — a larger workload never needs less memory. An unset
     /// frame count counts as one; compare workloads of requests resolved the same way.</summary>

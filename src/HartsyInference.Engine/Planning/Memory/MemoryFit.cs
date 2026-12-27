@@ -11,6 +11,9 @@ public sealed record MemoryFit
     /// <summary>Executable placement projected for this request.</summary>
     public Placement.TextPlacement? Placement { get; init; }
 
+    /// <summary>Physical device budgets and half-open block ranges when the DiT loader supports header planning.</summary>
+    public DitStagePlan? DitPlan { get; init; }
+
     /// <summary>How the generation fits this device.</summary>
     public required MemoryFitVerdict Verdict { get; init; }
 

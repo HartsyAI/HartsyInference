@@ -35,6 +35,10 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
     private bool KeepModelsResident => VramLevers.KeepResident(Backend);
     private bool _ditResident;
 
+    /// <summary>Recheck all planned weight ranges immediately before a cold sharded upload.
+    /// Already resident weights are reflected in live free memory and need no second claim.</summary>
+    public Func<IDisposable?>? ReserveDitPreload { get; init; }
+
     /// <summary>True when N-way DiT block-range sharding (Phase 8+ generalization) is configured for this pipeline. Qwen-Image is the one pipeline that reads <see cref="DiffusionPipelineBase.DitShardStages"/> instead of the base class's 2-way <c>DitShardBackend</c>/<c>DitShardSplitBlock</c> — see <c>QwenImageRecipe</c> for how the stage list is built from <c>PlacementConfig.ShardDevices</c>.</summary>
     private bool IsDitSharded => DitShardStages is { Count: > 0 };
 
@@ -725,6 +729,7 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
                 Logs.Info("QwenImage: DiT sharding overrides low-VRAM block streaming for this generation.");
             if (!_ditResident)
             {
+                using IDisposable? admission = ReserveDitPreload?.Invoke();
                 Backend.PreloadWeights(_transformer.EnumerateSharedWeights());
                 foreach (DitShardStage stage in DitShardStages!)
                     stage.Backend.PreloadWeights(_transformer.EnumerateBlockRangeWeights(stage.StartBlock, stage.EndBlock));

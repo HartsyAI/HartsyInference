@@ -6,6 +6,7 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
@@ -105,6 +106,49 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
     /// <inheritdoc/>
     public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming | MemoryCapabilities.DitSharding | MemoryCapabilities.ContextParallel | MemoryCapabilities.ComponentPlacement;
 
+    /// <summary>Bind the exact ranges whose weights were admitted. Reading device free bytes again
+    /// here could give a different partition and invalidate both the reservation and its forecast.</summary>
+    internal static List<DitShardStage>? BindDitPlan(RecipeContext context, QwenImageTransformer transformer)
+    {
+        if (context.DitPlan is not { } plan) return null;
+        if (plan.Failure is string reason) throw new InvalidOperationException(reason);
+        if (context.DitShardBackends is not { Count: > 0 } others || plan.Stages.Count != others.Count + 1)
+            throw new InvalidOperationException("The Qwen-Image DiT stage count changed after admission.");
+
+        List<DitShardStage> result = new(plan.Stages.Count);
+        Dictionary<string, long> resident = new(StringComparer.Ordinal);
+        int start = 0;
+        foreach (DitStageRange range in plan.Stages)
+        {
+            IBackend backend = result.Count == 0 ? context.Backend : others[result.Count - 1];
+            if (backend.DeviceKey != range.Device)
+                throw new InvalidOperationException($"Qwen-Image DiT expected {range.Device} but found {backend.DeviceKey}.");
+            if (range.StartBlock != start || range.EndBlock <= start || range.EndBlock > transformer.BlockCount)
+                throw new InvalidOperationException("Qwen-Image DiT ranges must cover consecutive, non-empty blocks.");
+
+            long bytes = DitShardPlanner.SumWeightBytes(LowRankAdjunct.ExpandWeights(
+                transformer.EnumerateBlockRangeWeights(start, range.EndBlock)));
+            if (start == 0)
+                bytes = checked(bytes + DitShardPlanner.SumWeightBytes(LowRankAdjunct.ExpandWeights(transformer.EnumerateSharedWeights())));
+            if (bytes != range.WeightBytes)
+                throw new InvalidOperationException($"Qwen-Image DiT on {range.Device} prepared {bytes:N0} B, planned {range.WeightBytes:N0} B.");
+            resident[range.Device] = checked(resident.GetValueOrDefault(range.Device) + bytes);
+            result.Add(new DitShardStage(backend, start, range.EndBlock));
+            start = range.EndBlock;
+        }
+        if (start != transformer.BlockCount)
+            throw new InvalidOperationException("Qwen-Image DiT ranges omit the final blocks.");
+        foreach (DitStageBudget device in plan.Devices)
+        {
+            if (!resident.Remove(device.Device, out long bytes) || device.WeightBytes != bytes
+                || device.RequiredBytes < bytes || (device.RequiredBytes ?? bytes) > device.AvailableBytes)
+                throw new InvalidOperationException($"Qwen-Image DiT ranges do not match the admitted budget on {device.Device}.");
+        }
+        if (resident.Count > 0) throw new InvalidOperationException("A Qwen-Image DiT device has no admitted budget.");
+        return result;
+    }
+
+    /// <inheritdoc/>
     public IRecipePipeline Construct(RecipeContext context)
     {
         // TODO(E-IMG-4): honor user VAE / Qwen text-encoder overrides from ImageRequest.Components (the loader read
@@ -190,8 +234,8 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
                 loaders.Add(RecipeBackendFlags.DisableCacheWeightCastsForMarkedFp8(context, converted.Transformer.Values, "QwenImageRecipe"));
             }
 
-            // DiT sharding stages — computed here, not in InferenceEngine, because block count and live free VRAM
-            // are only known once the transformer weights are loaded. Qwen's 60 blocks are homogeneous, so the
+            // Keep the admitted cuts when a header profile exists. Other layouts use the original split
+            // against live free VRAM at construction. Qwen's 60 blocks are homogeneous, so the
             // count-proportional plan is already byte-accurate. Qwen-Image is the one recipe wired for N-way
             // sharding (ROADMAP.md item 7); the other five sharded families still resolve a single split point
             // from context.DitShardBackend.
@@ -214,8 +258,8 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
             // would be required, at a real, model-wide throughput cost (~1.7x slower single-GPU, measured) — not a
             // decision to make here (same class of finding as MiniMaxH3Recipe's already-accepted cross-device
             // limitation). No code fix is wired here.
-            List<DitShardStage>? ditShardStages = null;
-            if (context.DitShardBackends is { Count: > 0 })
+            List<DitShardStage>? ditShardStages = BindDitPlan(context, transformer);
+            if (ditShardStages is null && context.DitShardBackends is { Count: > 0 })
             {
                 long sharedWeightBytes = 0;
                 foreach (Tensor t in transformer.EnumerateSharedWeights())
@@ -250,6 +294,9 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
                     ditShardStages.Add(new DitShardStage(stageBackends[i], start, start + counts[i]));
                     start += counts[i];
                 }
+            }
+            if (ditShardStages is not null)
+            {
                 Logs.Info($"[QwenImageRecipe] DiT sharding enabled across {ditShardStages.Count} stages: "
                     + string.Join(", ", ditShardStages.Select(s => $"[{s.StartBlock},{s.EndBlock})")));
             }
@@ -310,6 +357,8 @@ public sealed class QwenImageRecipe : IArchitectureRecipe
                 TextEncoderBackend = context.TextEncoderBackendOrDefault,
                 VaeBackend = context.VaeBackendOrDefault,
                 DitShardStages = ditShardStages,
+                ReserveDitPreload = context.DitPlan is { } admitted
+                    ? () => RecipeDitAdmission.ReservePreload(admitted, context.Backend, context.DitShardBackends!) : null,
                 CpBackends = context.CpBackends,
             };
             Qwen3Tokenizer tokenizer = new Qwen3Tokenizer(maxLength: 512);

@@ -54,9 +54,19 @@ internal static class HostMemoryPreflight
         MemoryEstimateRequest? request = null)
     {
         ArgumentNullException.ThrowIfNull(profile);
-        MemoryEstimate onDevice = profile.Estimate(request ?? new MemoryEstimateRequest(1024, 1024), device.ResidentQuant);
+        MemoryEstimate onDevice = profile.Estimate(request ?? new MemoryEstimateRequest(1024, 1024), device.ResidentQuant, device.Policy);
         bool streamed = Streams(profile, device, onDevice);
         HostMemoryEstimate estimate = profile.HostEstimate(streamed, device.NativeNvfp4);
+        if (device.IsCpu && profile.StagesAllWeights)
+        {
+            long workspace = RecipeDevicePlan.WorkingBytes(onDevice);
+            HostMemoryPart[] parts = [.. estimate.Parts.Where(static part => part.Name != "runtime"),
+                new HostMemoryPart("CPU workspace", workspace, 0)];
+            estimate = estimate with
+            {
+                Parts = parts, CpuWorkspaceBytes = workspace, OwnedBytes = checked(estimate.StagedBytes + workspace),
+            };
+        }
         long deviceCharge = OperatingSystem.IsWindows() && device.UsableBytes > 0
             ? Math.Min(device.UsableBytes, onDevice.PeakResidentBytes)
             : 0;
@@ -68,12 +78,16 @@ internal static class HostMemoryPreflight
     /// whose memory is unknown is taken as resident unless the policy forces streaming.</summary>
     internal static bool Streams(CheckpointMemoryProfile profile, HostMemoryDevice device, MemoryEstimate onDevice)
     {
+        // Qwen-Image preloads its shard ranges directly and bypasses the block streaming controller.
+        if (device.Placement?.EnableDitSharding == true && profile.FamilyId == "qwen-image") return false;
         bool canStream = device.CanStream && profile.Capabilities.HasFlag(MemoryCapabilities.BlockStreaming);
         if (!canStream || device.Policy.WeightStreaming == LeverState.Off)
             return false;
         if (device.Policy.WeightStreaming == LeverState.On)
             return true;
+        Func<MemoryComponent, bool> local = device.Placement is { IsSingle: false } placement && device.Primary is string primary
+            ? RecipeDevicePlan.OnPrimary(placement, profile.Capabilities, primary) : static _ => true;
         return device.UsableBytes > 0 && MemoryFitJudge.Judge(onDevice, device.Policy, canStream, device.UsableBytes, device.UsableBytes,
-            static _ => true).Verdict != MemoryFitVerdict.Resident;
+            local).Verdict != MemoryFitVerdict.Resident;
     }
 }

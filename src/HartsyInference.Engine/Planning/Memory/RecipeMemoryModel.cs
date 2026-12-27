@@ -17,6 +17,13 @@ public sealed record RecipeMemoryModel
     /// null sizes every tensor as stored.</summary>
     public Func<Core.Tensors.DType, Core.Tensors.DType>? DenoiserLoadedDType { get; init; }
 
+    /// <summary>When every component is copied to owned storage, including weights already at the requested
+    /// precision, the file views coexist with these copies until the loader closes.</summary>
+    public Core.Tensors.DType? StagedWeightType { get; init; }
+
+    /// <summary>Whether explicit retention keeps the denoiser beside other phases.</summary>
+    public Func<Core.Memory.Vram.VramPolicy, bool>? RetainDenoiser { get; init; }
+
     /// <summary>The text encoder the recipe loads when the checkpoint does not bundle one: the files of the build in use, in load
     /// order (a later file's tensor replaces an earlier one of the same name, as when the set is opened).</summary>
     public SideModelSet? TextEncoder { get; init; }
