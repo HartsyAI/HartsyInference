@@ -99,7 +99,7 @@ public static class PlacementCli
         {
             if (autoRequested && modality is HartsyInference.Engine.Modality m)
             {
-                ParallelPlan plan = MemoryDeviceInventory.SuggestParallel(m, modelBytes, memory);
+                ParallelPlan plan = MemoryDeviceInventory.SuggestParallel(m, modelBytes, memory, backendSelector, settings.Gpu);
                 if (!plan.Placement.IsSingle)
                 {
                     return (settings.Gpu, new EngineOptions { Placement = plan.Placement, Memory = memory });

@@ -18,11 +18,19 @@ public sealed record MemoryDeviceInventory(long? HostTotalBytes, long? HostAvail
         BackendFactory.ParseOrdinal(MemoryDevices.Primary(backend, policy is null ? null : MemoryPolicy.Resolve(policy, null)));
 
     /// <summary>Constrain the existing parallelism suggestion to devices this engine may use.</summary>
-    public static ParallelPlan SuggestParallel(Modality modality, long modelBytes, MemoryPolicy? policy = null)
+    public static ParallelPlan SuggestParallel(Modality modality, long modelBytes, MemoryPolicy? policy = null) =>
+        SuggestParallel(modality, modelBytes, policy, "auto", null);
+
+    /// <summary>Plan around the same primary selected by the engine, including an explicit ordinal zero.</summary>
+    public static ParallelPlan SuggestParallel(Modality modality, long modelBytes, MemoryPolicy? policy, string backend, int? gpu)
     {
         MemoryPolicy memory = MemoryPolicy.Resolve(policy, null);
+        string selector = gpu is int ordinal ? BackendFactory.WithOrdinal(backend, ordinal) : MemoryDevices.Primary(backend, memory);
+        int primary = BackendFactory.ParseOrdinal(selector);
         bool single = !memory.AllowsMultiGpu || memory.Mode == "gpu" || memory.Devices is { Count: 1 }
-            || memory.VramLimit is not null || memory.VramReserve is not null;
+            || memory.VramLimit is not null || memory.VramReserve is not null
+            || memory.Devices is { } allowed && !allowed.Contains($"cuda:{primary}")
+            || BackendFactory.Resolve(selector) != "cuda";
         // Multi-device recipes cannot yet enforce per-device caps. Avoid even opening secondary contexts in that case.
         IReadOnlyList<GpuTopologyInfo> gpus = single ? [] : Read(memory).CudaDevices;
         HashSet<int> ordinals = [.. gpus.Select(static gpu => gpu.Ordinal)];
@@ -30,6 +38,7 @@ public sealed record MemoryDeviceInventory(long? HostTotalBytes, long? HostAvail
         {
             Modality = modality,
             ModelBytes = modelBytes,
+            PrimaryOrdinal = primary,
             Gpus = gpus,
             Links = gpus.Count < 2 ? [] : CudaTopology.ProbeLinks()
                 .Where(link => ordinals.Contains(link.From) && ordinals.Contains(link.To)).ToArray(),
