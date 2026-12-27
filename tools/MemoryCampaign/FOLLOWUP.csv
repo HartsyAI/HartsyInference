@@ -12,6 +12,8 @@ idle,case-D06A2AE8645E0EB9,Image,flux2-klein-4b,,,unexecuted,host-unavailable,,,
 sd15-cpu8,case-7F6CA311B8F7FBF9,Image,sd15,,,completed,completed,68143,5294374912,17822937088,35309125632
 idle,case-C4ED5725E9BD2165,Image,sdxl,,,unexecuted,host-unavailable,,,17737908224,29204484096
 idol16,case-EA60F810C48C5087,Mesh,budget3d-idol,,,unexecuted,completed,1150466,6542307328,20387614720,46016905216
+idol17q,case-C40B95CCB4C75C36,Mesh,budget3d-idol,,,unexecuted,completed,1329152,6548299776,20163432448,47232593920
+idol18tile,case-3EDEF0BE0BFC0171,Mesh,budget3d-idol,,,unexecuted,completed,1502433,5441249280,18517053440,44579258368
 additional,case-C8E08E9FEAA5F50A,Mesh,hunyuan3d,,,unexecuted,host-unavailable,,,7709016064,31033155584
 idle,case-2BCA6A57C3415813,Mesh,hunyuan3d,,,unexecuted,host-unavailable,,,13752225792,32350769152
 additional,case-917EFBB8819B23B5,Mesh,hunyuan3d-fast,,,unexecuted,host-unavailable,,,7709880320,31034900480
@@ -25,6 +27,8 @@ part13p,case-52784056B4654730,Mesh,hunyuan3d-part,,,unexecuted,timeout,1800162,3
 part16p,case-EB49B94E471E457B,Mesh,hunyuan3d-part,,,unexecuted,completed,3641164,4044324864,21055836160,40319131648
 additional,case-FD9EB05CA41D10BE,Mesh,hunyuan3d-turbo,,,unexecuted,host-unavailable,,,7709921280,31034900480
 idle,case-C4DD72EDED0FCCBD,Mesh,hunyuan3d-turbo,,,unexecuted,host-unavailable,,,12904681472,32264425472
+sound180,case-E17760573C9305EE,Music,musicgen,,,unexecuted,completed,38806,2350657536,19152072704,45414891520
+sound181,case-B2272FC93F9A4729,Music,stableaudio,,,unexecuted,completed,208505,3834503168,18766188544,45002080256
 ab9u-branch1,case-63483FA35F3B4CC9,Signal,universal-brain-base,,,completed,completed,1511,562778112,14739984384,32835227648
 ab9u-branch2,case-63483FA35F3B4CC9,Signal,universal-brain-base,,,completed,completed,1074,509034496,14773338112,33129562112
 additional,case-832869A6E35EB53F,Speech,bark,,,unexecuted,host-unavailable,,,7555358720,30889377792
@@ -183,6 +187,7 @@ da10h,case-8A424373746A731E,Vision,da3-mono-l,,,timeout,completed,84849,27596881
 guarded,case-205405D06C041302,Vision,da3-mono-l,,,timeout,host-unavailable,,,5781630976,18883903488
 da17ab-branch1,case-83D7FD15C6F7E85F,Vision,da3-s,,,completed,completed,10633,624459776,17787547648,39862018048
 da17ab-branch2,case-83D7FD15C6F7E85F,Vision,da3-s,,,completed,completed,10375,624664576,19509473280,44764516352
+da18check,case-93FEE04F2851EE1F,Vision,da3-s,,,completed,completed,7872,600100864,18452221952,44549623808
 retry,case-8B48CF842B1CAC68,Vision,da3-s,,,completed,completed,14681,622997504,4996112384,16512233472
 streaming,case-9464DDBE31A9922A,Vision,da3-s,,,completed,host-unavailable,,,3386687488,15021715456
 ab9u-branch1,case-1029DB680341CA00,Vision,depth-anything,,,completed,completed,6330,547864576,14841110528,32920633344

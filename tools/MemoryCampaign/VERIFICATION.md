@@ -325,7 +325,7 @@ With the same real P3-SAM checkpoint and Mini GLB, the API tests checked a one-b
 
 ### Idol conditioning on CPU
 
-The four Idol and Budget3D variants share the local DINOv3 Huge Plus and FLUX.2 VAE files. These figures are header and allocation estimates for the CPU path. The generic GPU path has no equivalent profile.
+The four Idol and Budget3D variants share the local DINOv3 Huge Plus and FLUX.2 VAE files. These figures are header and allocation estimates for the CPU path. The generic GPU path has no equivalent profile. The first table describes the original single-matrix convolution in the admission replay at `f5b562459`. The bounded implementation below supersedes that estimate.
 
 | Stage | Private minimum in bytes | Mapped file bytes | What survives |
 |---|---:|---:|---|
@@ -338,7 +338,34 @@ The pre-admission Windows CPU worker for `budget3d-idol` reported build `07586d8
 
 The binary PLY contained 32,768 vertices with 17 finite float properties each. The file SHA-256 was `7a1e9411a3765cecb1cfe4929863123d38e856bc4486c08d6666a850bbbae366`. This checks structure only. The run predates the admission changes. Excluding the build stamp and other header metadata, the vertex data SHA-256 was `197d30f87a4c581a04ce81def1948b603b9858f0a21dcd5dd03d68f2c2d9fcfc`.
 
+The admission replay at `f5b562459` used the same manifest and initial guard. It started with 20,163,432,448 bytes of free RAM and 47,232,593,920 bytes of available commit. The worker completed in 1,329.152 s. Peak working set was 6,548,299,776 bytes, and sampled private memory reached 6,518,837,248 bytes over 6,189 readings, with a longest gap of 362 ms. The observed private peak exceeded the conditioning minimum by 42,806,272 bytes. All 2,228,224 bytes of vertex data matched the earlier run exactly. Elapsed time increased by 178.686 seconds under different concurrent CPU and storage loads. These two runs do not isolate the cost of admission.
+
 The local Budget3D service test checks both preview entry points and generation. One byte below the private minimum fails before image preparation. A generous 12 GiB cap still cannot be guaranteed because the whole pipeline is unpriced. Under Auto a fitting minimum permits execution. Model-free cases exercise unequal physical and commit peaks, both supported VAE layouts, cancellation, competing reservations, pressure after opening the VAE and corrupt sidecars.
+
+#### Bounded CPU convolution
+
+From `06cae461c`, the CPU kernel reuses one F32 im2col window across a batch element's spatial columns. The target is 256 MiB per convolution. The minimum is a single 32-column GEMM tile, or the full matrix if narrower. Windows can cross an output row. Keeping boundaries on whole tiles preserves the scalar tail and the accumulation order. The kernel writes to the destination at the original channel stride. Overlapping input and output require a private copy of the input. The profiled IDOL and DA3 calls use distinct source and destination tensors.
+
+| Current CPU phase | Private minimum in bytes | With mapping charged | Derivation |
+|---|---:|---:|---|
+| DINOv3 forward | 3,692,004,864 | 5,373,252,560 | The 3,362,365,440 bytes of copies coexist with RGB, two RoPE tensors, three hidden tensors and three SwiGLU intermediates. |
+| First VAE residual convolution | 1,912,562,688 | 2,248,773,980 | The same surviving features, pixels and three planes now share 268,369,920 bytes of scratch for 58,240 columns. |
+
+DINOv3 now sets the larger known minimum. The engine retires only the weight copies after loading, keeping 329,639,424 bytes pending for the encoder. It checks again before the forward pass and when opening the VAE. The 18 CPU kernel cases compare windowed and full-matrix results bit for bit, check a separate scalar reference within 1e-5, and cover aliases, batch, stride, padding, tails and overflow. For 504 by 378 DA3 Mono Large the decoder estimate including positions drops to 413,256,448 bytes. The unknown encoder and managed allocations still prevent a complete peak guarantee.
+
+The `8d29fcde8` Budget3D replay used the identical one-step manifest. At launch 18,517,053,440 bytes of physical RAM and 44,579,258,368 bytes of commit were available. In 1,502.433 s it produced the same 32,768 splats. All 2,228,224 binary vertex bytes after the PLY header matched both previous runs, including the same SHA-256. All 557,056 float values were finite.
+
+| Budget3D CPU run | Peak working set (bytes) | Sampled private peak (bytes) | Seconds |
+|---|---:|---:|---:|
+| Before admission | 6,542,307,328 | 6,515,949,568 | 1,150.466 |
+| With admission | 6,548,299,776 | 6,518,837,248 | 1,329.152 |
+| With admission and windowed convolutions | 5,441,249,280 | 3,727,515,648 | 1,502.433 |
+
+Compared with the admission replay, the working set peak fell 1,107,050,496 bytes and the sampled private peak fell 2,791,321,600 bytes (42.8%). The new private peak exceeded the DINOv3 minimum by 35,510,784 bytes. It includes the rest of the process. The 6,880 samples had a longest gap of 574 ms, so the private peak could miss brief allocations. Shared CPU load and concurrent builds varied. The longer elapsed time warrants an isolated comparison before drawing speed conclusions.
+
+On the installed DA3 Small checkpoint, a 504 by 490 image forced two convolution windows. The cold decoder prediction was 397,611,584 bytes including weight copies. The cached call predicted 386,204,736 additional bytes. Both matched native tensor bytes plus concurrent scratch exactly. The scratch allocation was 268,406,784 bytes on each call. After the first call the retained native and mapped counts were 11,406,848 and 137,248,940 bytes. Explicit unload returned both counters to baseline. The two depth arrays matched.
+
+A separate CPU CLI replay on `8d29fcde8` used the same 256 by 256 input as the [main comparison](#da3-small-output-comparison). The 65,536 finite floats and both PNGs matched main byte for byte. The run took 7,872 ms, peak working set was 600,100,864 bytes and sampled private memory peaked at 459,726,848 bytes. The 37 process samples had a longest gap of 224 ms. This is a single comparison on a shared machine.
 
 ### Fish Realtime1-Mini Thinker and Qwen35 routing weights
 
@@ -427,9 +454,9 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 205 recorded attempts. Of those, 101 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, three timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 48 distinct catalog keys, including 32 without a completed CLI run in the original snapshot. Combined coverage is 66 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 210 recorded attempts. Of those, 106 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, three timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 50 distinct catalog keys, including 34 without a completed CLI run in the original snapshot. Combined coverage is 68 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
-The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 243 untried keys, the original scanner found 37 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
+The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 241 untried keys, the original scanner found 37 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 188 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
 | Modality | Output | Unsuccessful | Preflight only | Untried | Total |
 |---|---:|---:|---:|---:|---:|
@@ -439,7 +466,7 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Image | 1 | 0 | 2 | 53 | 56 |
 | LiveMusic | 0 | 0 | 0 | 1 | 1 |
 | Mesh | 3 | 0 | 4 | 15 | 22 |
-| Music | 0 | 0 | 0 | 12 | 12 |
+| Music | 2 | 0 | 0 | 10 | 12 |
 | Restore | 0 | 0 | 0 | 15 | 15 |
 | Signal | 1 | 0 | 0 | 0 | 1 |
 | Speech | 17 | 0 | 4 | 9 | 30 |
@@ -526,6 +553,17 @@ DistilWhisper ran with 14 GiB free at launch as the minimum for this separate ch
 
 For Whisper Small the second cold run retained 1,055,670,272 working-set bytes at return. The following warm run unloaded its runner and left 90,292,224 bytes. The observed decrease of 965,378,048 bytes is close to the 966,995,880-byte mapping. Process readings include runtime activity and cannot establish that every page belonged to the mapping.
 
+### MusicGen and Stable Audio Open Small
+
+Both unversioned catalog keys were unresolved in the frozen snapshot. The Windows worker used existing local files, disabled downloads and requested one second of a nonmusical click with seed 42. It ran on CPU at `8d29fcde8`. The MusicGen small alias points to the combined 2,364,428,104-byte F32 checkpoint. Stable Audio Open Small used the local transformer, conditioner, VAE and T5-base files with one denoising step. These were fresh processes. PCM was nonconstant. There is no independent reference for audio quality or cold versus warm reuse.
+
+| Model | Seconds | Peak working set (bytes) | Sampled private (bytes) | Samples | Longest gap (ms) | PCM16 frames |
+|---|---:|---:|---:|---:|---:|---|
+| MusicGen small | 38.806 | 2,350,657,536 | 164,823,040 | 182 | 241 | 32,000 mono at 32 kHz |
+| Stable Audio Open Small | 208.505 | 3,834,503,168 | 1,469,788,160 | 961 | 298 | 44,100 stereo at 44.1 kHz |
+
+The PCM payload hashes were `38331dd38135a94224751c094b84a70f854713b1e0abdde441d283fe2a9ac3c8` and `00d31b0e3be77d340c04daad6841c0729155135b16387184131dea8a9df03de5` respectively. The separate launch readings are in [FOLLOWUP.csv](FOLLOWUP.csv). The large difference between working set and private memory shows why mapped checkpoint size alone cannot predict commit.
+
 ### Additional speech checkpoints
 
 The CPU run of Whisper Medium took 194.118 s and peaked at 3,535,663,104 bytes. Medium.en took 159.606 s and peaked at 3,534,036,992 bytes. Both matched the earlier Whisper Small transcript byte for byte. The two variants used their own local release directories.
@@ -560,6 +598,18 @@ These offline CPU tests used existing local weights with two logical processors.
 | SilentCipher | Recovered an embedded payload from 2 s of speech at 44.1 kHz | 30.062 | 594,714,624 |
 
 The five-second SilentCipher run reached the 135 s timeout with 822,353,920 bytes of peak working set. The 48 kHz check remains open. The Omni comparison checks the encoder formula with the same staged weights and omits full mesh generation.
+
+### PixVid text encoder and AuraFlow lifetime
+
+The local 1.3B 480p PixVid checkpoint and scaled FP8 umT5-XXL sidecar were read offline. The earlier 512 by 512, 21-frame header estimate was 4,388,514,594 bytes. Including the encoder preload of 8,832,106,496 bytes and the existing 1 GiB activation allowance raises the estimated resident device peak to 9,905,848,320 bytes. The text phase follows the selected encoder device. Its activation allowance remains heuristic. This is a preview, with no PixVid frame generation or GPU measurement.
+
+Code review found that cold Auto could skip the GPU claim when the denoiser projection came from headers alone. At `e4d92b519` the loader also checks the encoder phase on its assigned GPU. Every prompt checks current room before preloading and reserves the missing weights plus any activation allowance not already held. A missing free reading yields an unverified warning on Auto and prevents verification of a forced budget. The 20 focused checks passed, including the installed 1.3B header, simulated primary and secondary devices at exact fit and one byte short, unknown telemetry, warm reuse and reservation release.
+
+A subsequent review found two warm-run gaps. At `ef6629929` a refused reservation on one card preserves other caches. A concurrent driver failure still triggers cleanup. At `988eaa1d6` a capped PixVid request includes already-resident encoder weights when checking the cap and charges only missing uploads against physical free memory. A retained denoiser must fit beside the encoder when explicitly kept. Automatic retention can release that pipeline's denoiser before preload. The expanded 71-case check passed with the same local header and simulated GPU budgets. Hard per-device limits on a multi-device recipe remain unsupported.
+
+Through the first prompt, the CPU path charges 5,979,979,776 bytes of private memory including a 160 MiB projection cast. A GPU text encoder removes that host cast. Both prompts share a 1,610,612,736-byte position bias cache. The encoder file contributes a separate 6,735,906,897 bytes of mapped backing. The installed-header test rejected a CPU commit reading one byte below the minimum. Missing or unrecognized sidecars cannot give a confident fit. CPU generation remains unpriced.
+
+Two model-free AuraFlow tests exercised release after success and a missing layer after T5 conversion. The recipe frees owned casts, including widened embeddings, while borrowed originals stay readable. Neither test ran a real denoiser or measured a GPU cache.
 
 ### FastFrames-S training archive
 
