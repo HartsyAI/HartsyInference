@@ -12,6 +12,13 @@ internal sealed class MemoryReservation : IDisposable
 
     private MemoryReservation() { }
 
+    /// <summary>Use one ledger snapshot for all phases of a load-only forecast.</summary>
+    internal static (long Host, long Commit) PendingHost()
+    {
+        lock (Sync)
+            return (Pending.GetValueOrDefault("host"), Pending.GetValueOrDefault("commit"));
+    }
+
     /// <summary>Against a live reading, subtract only unmaterialized claims. Null means telemetry is missing.</summary>
     internal static long? Available(string resource, long? availableBytes)
     {

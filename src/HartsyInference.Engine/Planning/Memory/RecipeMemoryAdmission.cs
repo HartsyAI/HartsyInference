@@ -253,14 +253,23 @@ internal static class RecipeMemoryAdmission
     }
 
     /// <summary>Check the same pending claims used by admission without acquiring them.</summary>
-    internal static void ValidateClaims(IEnumerable<MemoryClaim> claims)
+    internal static void ValidateClaims(IEnumerable<MemoryClaim> claims, (long Host, long Commit)? pendingHost = null)
     {
         foreach (MemoryClaim claim in claims)
         {
             if (claim.AvailableBytes is null && claim.Resource is not ("host" or "commit"))
                 throw new NotSupportedException($"Free memory is unknown on {claim.Resource}. Check device telemetry before loading.");
-            if (MemoryReservation.Available(claim.Resource, claim.AvailableBytes) is long free && claim.RequiredBytes > free)
-                throw MemoryReservation.Refusal(claim, free, claim.AvailableBytes!.Value - free);
+            if (claim.AvailableBytes is not long available) continue;
+            long? snapshot = claim.Resource switch
+            {
+                "host" => pendingHost?.Host,
+                "commit" => pendingHost?.Commit,
+                _ => null,
+            };
+            long free = snapshot is long pending ? Math.Max(0, available - pending)
+                : MemoryReservation.Available(claim.Resource, available)!.Value;
+            if (claim.RequiredBytes > free)
+                throw MemoryReservation.Refusal(claim, free, snapshot ?? available - free);
         }
     }
 
@@ -455,15 +464,17 @@ internal static class RecipeMemoryAdmission
     internal static MemoryFit PreviewHostLoad(HostMemoryReading machine, MemoryPolicy memory, VramTier tier,
         HostMemoryEstimate estimate, string reason, bool cached = false)
     {
-        bool refused = false;
+        bool refused = false, competing = false;
+        (long host, long commit) = MemoryReservation.PendingHost();
         try
         {
-            ValidateClaims(HostClaims(machine, memory, cached, estimate, streamed: false));
+            ValidateClaims(HostClaims(machine, memory, cached, estimate, streamed: false), (host, commit));
         }
         catch (Exception failure) when (failure is OutOfHostMemoryException or NotSupportedException)
         {
             reason = failure.Message;
             refused = failure is OutOfHostMemoryException;
+            competing = failure is OutOfHostMemoryException { BlockedByReservation: true };
         }
         long reserve = memory.RamReserveBytes ?? 0;
         long? free = machine.LoadRoom(memory.AllowsStorage) is long room ? Math.Max(0, room - reserve) : null;
@@ -478,8 +489,14 @@ internal static class RecipeMemoryAdmission
             {
                 Verdict = refused ? HostMemoryVerdict.Infeasible : HostMemoryVerdict.Unknown,
                 Estimate = estimate,
-                Load = new HostLoadBudget(cached, required, MemoryReservation.Available("host", free),
-                    Math.Min(required, estimate.OwnedBytes), MemoryReservation.Available("commit", machine.AvailableCommitBytes), reserve),
+                Load = new HostLoadBudget(cached, required, free.HasValue ? Math.Max(0, free.Value - host) : null,
+                    Math.Min(required, estimate.OwnedBytes),
+                    machine.AvailableCommitBytes is long capacity ? Math.Max(0, capacity - commit) : null, reserve)
+                {
+                    PendingBytes = host,
+                    PendingCommitBytes = commit,
+                    BlockedByReservation = competing,
+                },
                 TotalBytes = machine.TotalBytes,
                 Reason = reason,
             },

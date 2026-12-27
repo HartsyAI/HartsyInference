@@ -60,12 +60,18 @@ internal readonly record struct Hunyuan3DHostProfile(long MappedBytes, long Owne
         {
             try
             {
-                RecipeMemoryAdmission.ValidateClaims(Claims(machine, memory, cached, workspace));
+                RecipeMemoryAdmission.ValidateClaims(Claims(machine, memory, cached, workspace),
+                    (host.Load!.PendingBytes, host.Load.PendingCommitBytes));
             }
             catch (OutOfHostMemoryException failure)
             {
                 reason = WorkspaceReason(workspace, failure);
-                host = host with { Verdict = HostMemoryVerdict.Infeasible, Reason = reason };
+                host = host with
+                {
+                    Verdict = HostMemoryVerdict.Infeasible,
+                    Reason = reason,
+                    Load = host.Load! with { BlockedByReservation = failure.BlockedByReservation },
+                };
                 return fit with { Host = host, Verdict = MemoryFitVerdict.Infeasible, Reason = reason };
             }
             catch (NotSupportedException missing)

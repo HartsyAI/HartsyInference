@@ -286,6 +286,8 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
             MemoryEstimationService planner = (MemoryEstimationService)_engine.MemoryEstimation;
             MemoryFit fit = planner.AssessMesh(spec, request, request.Vram);
             bool bounded = planner.RequiresMeshFit(request.Memory);
+            if (fit.Host?.Load?.BlockedByReservation == true)
+                throw new OutOfHostMemoryException(fit.Reason) { BlockedByReservation = true };
             if (fit.Verdict == MemoryFitVerdict.Infeasible && (fit.Host is not null || bounded))
                 throw new HartsyInferenceException(fit.Reason);
             if (fit.Verdict == MemoryFitVerdict.Unknown && bounded)

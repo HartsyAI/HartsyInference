@@ -148,6 +148,27 @@ public sealed class Hunyuan3DAdmissionTests
     }
 
     [Fact]
+    public void AnUnrelatedCommitLeaseOnlyBlocksTheGenerationWindow()
+    {
+        Hunyuan3DHostProfile profile = Shape with { Config = Hunyuan3DConfig.Hunyuan3D2 };
+        MeshWorkspaceBudget work = profile.Workspace(16, true, null, false)!;
+        HostMemoryReading machine = new(16 * GiB, work.RequiredBytes, work.RequiredBytes);
+        using MemoryReservation other = MemoryReservation.Acquire([new MemoryClaim("commit", 1, work.RequiredBytes)]);
+        MemoryFit fit = profile.Preview(machine, new(), VramTier.Auto, false, work);
+        Assert.Equal(MemoryFitVerdict.Infeasible, fit.Verdict);
+        Assert.Contains("mesh decode", fit.Reason);
+        Assert.True(fit.Host!.Load!.BlockedByReservation);
+        Assert.Equal(0, fit.Host.Load.PendingBytes);
+        Assert.Equal(1, fit.Host.Load.PendingCommitBytes);
+        Assert.Equal(work.RequiredBytes, fit.Host.Load.AvailableBytes);
+        Assert.Equal(work.RequiredBytes - 1, fit.Host.Load.CommitAvailableBytes);
+        other.Materialized("commit", 1);
+        MemoryFit stillShort = profile.Preview(machine with { AvailableCommitBytes = work.RequiredBytes - 1 }, new(), VramTier.Auto, false, work);
+        Assert.False(stillShort.Host!.Load!.BlockedByReservation);
+        Assert.Equal(0, stillShort.Host.Load.PendingCommitBytes);
+    }
+
+    [Fact]
     public void PendingLoadsAreVisibleToPreviewAndCancellationDoesNotLeak()
     {
         using (MemoryReservation? first = Shape.Reserve(Exact, new(), default))
@@ -155,6 +176,9 @@ public sealed class Hunyuan3DAdmissionTests
             MemoryFit second = Shape.Preview(Exact, new(), VramTier.Auto, false);
             Assert.Equal(0, second.Host!.Load!.AvailableBytes);
             Assert.Equal(0, second.Host.Load.CommitAvailableBytes);
+            Assert.Equal(Shape.OwnedBytes, second.Host.Load.PendingBytes);
+            Assert.Equal(Shape.OwnedBytes, second.Host.Load.PendingCommitBytes);
+            Assert.True(second.Host.Load.BlockedByReservation);
             Assert.Equal(MemoryFitVerdict.Infeasible, second.Verdict);
             OutOfHostMemoryException failure = Assert.Throws<OutOfHostMemoryException>(() => Shape.Reserve(Exact, new(), default));
             Assert.True(failure.BlockedByReservation);
