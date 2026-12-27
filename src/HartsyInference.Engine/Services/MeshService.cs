@@ -87,7 +87,7 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
         {
             return await run().ConfigureAwait(false);
         }
-        catch (Exception ex) when (InferenceEngine.IsOutOfVram(ex))
+        catch (Exception ex) when (InferenceEngine.NeedsVramCleanup(ex))
         {
             Logs.Warning($"[Mesh] A generation ran out of VRAM; freeing the loaded 3D models and retrying once: {ex.Message}");
             free();

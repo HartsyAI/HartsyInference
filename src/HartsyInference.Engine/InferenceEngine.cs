@@ -573,7 +573,7 @@ public sealed class InferenceEngine : IInferenceEngine
         {
             return generate();
         }
-        catch (Exception ex) when (IsOutOfVram(ex))
+        catch (Exception ex) when (NeedsVramCleanup(ex))
         {
             Logs.Error("[Engine] Generation ran out of VRAM — releasing device memory held by the partially-loaded pipeline.", ex);
             try
@@ -667,15 +667,11 @@ public sealed class InferenceEngine : IInferenceEngine
         });
     }
 
-    /// <summary>An out-of-VRAM failure, alone or as one branch of two concurrent ones (<c>CfgBranchRunner</c>).</summary>
-    internal static bool IsOutOfVram(Exception error)
-    {
-        if (error is OutOfVramException) return true;
-        if (error is not AggregateException aggregate) return false;
-        foreach (Exception inner in aggregate.InnerExceptions)
-            if (inner is OutOfVramException) return true;
-        return false;
-    }
+    /// <summary>A refused reservation may belong to a secondary stage. Leave the primary's
+    /// warm weights intact unless at least one branch actually failed during allocation.</summary>
+    internal static bool NeedsVramCleanup(Exception error) =>
+        error is OutOfVramException { IsAdmissionRefusal: false }
+        || error is AggregateException aggregate && aggregate.InnerExceptions.Any(NeedsVramCleanup);
 
     /// <summary>Escalating a VRAM policy and retrying CANNOT live here, despite this being the engine's OOM boundary.</summary>
     /// <remarks>Two independent reasons, both learned by producing corrupted output rather than by reading:

@@ -134,7 +134,7 @@ internal sealed class MemoryReservation : IDisposable
             {
                 BlockedByReservation = pending > 0 && claim.AvailableBytes >= claim.RequiredBytes,
             }
-            : new OutOfVramException(reason) { RetryCannotHelp = true };
+            : new OutOfVramException(reason, claim.RequiredBytes, available);
     }
 
     /// <summary>Distinguish a policy limit from live pressure. Increasing a limit does not create physical memory.</summary>

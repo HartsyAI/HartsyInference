@@ -13,6 +13,18 @@ public sealed class OutOfVramException : HartsyInferenceException
     /// Whoever knows the next run will leave that stage more room (<see cref="Memory.Vram.StageResidency.Fail"/>) clears it.</summary>
     public bool RetryCannotHelp { get; set; }
 
+    /// <summary>The engine rejected a claim before allocation. Unlike a failed driver call, this cannot
+    /// leave a partial upload to clean up. Retry policy alone does not distinguish the two.</summary>
+    internal bool IsAdmissionRefusal { get; }
+
+    internal OutOfVramException(string message, long requestedBytes, long availableBytes) : base(message)
+    {
+        RequestedBytes = requestedBytes;
+        AvailableBytes = availableBytes;
+        IsAdmissionRefusal = true;
+        RetryCannotHelp = true;
+    }
+
     public OutOfVramException(long requestedBytes, long availableBytes)
         : this(requestedBytes, availableBytes, 0) { }
 

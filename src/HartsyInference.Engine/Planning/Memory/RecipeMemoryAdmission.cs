@@ -442,8 +442,7 @@ internal static class RecipeMemoryAdmission
         if (DeviceBound(memory) && bytes > usable)
         {
             if (memory.VramLimitBytes is long limit && bytes > limit)
-                throw new OutOfVramException(MemoryReservation.LimitReason($"{estimate.FamilyId} peak VRAM", bytes, limit))
-                    { RetryCannotHelp = true };
+                throw new OutOfVramException(MemoryReservation.LimitReason($"{estimate.FamilyId} peak VRAM", bytes, limit), bytes, limit);
             throw MemoryReservation.Refusal(new MemoryClaim($"{estimate.FamilyId} peak VRAM", bytes, usable), usable, 0);
         }
         if (!streamed || (memory.VramLimitBytes is null && memory.VramReserveBytes is not > 0)) return bytes;

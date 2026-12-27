@@ -4,6 +4,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Tests.PlacementChecks;
@@ -247,6 +248,29 @@ public sealed class AudioRuntimeRetryTests
         Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw new OutOfVramException(1, 0)));
         Assert.False(audio.Disposed);
         Assert.Equal(0, ((SweepBackend)backend).Sweeps);
+    }
+
+    [Fact]
+    public void SecondaryAdmissionRefusalPreservesPrimaryButDriverFailuresStillSweep()
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, SweepBackend>();
+        using InferenceEngine engine = new(backend, "cpu");
+        string key = "secondary-" + Guid.NewGuid().ToString("N");
+        using MemoryReservation pending = MemoryReservation.Acquire([new MemoryClaim(key, 1, 4096)]);
+        OutOfVramException refusal = Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup(() =>
+            MemoryReservation.Acquire([new MemoryClaim(key, 4096, 4096)])));
+        Assert.Equal(4096, refusal.RequestedBytes);
+        Assert.Equal(4095, refusal.AvailableBytes);
+        Assert.True(refusal.RetryCannotHelp);
+        Assert.Equal(4095, MemoryReservation.Available(key, 4096));
+        Assert.Throws<AggregateException>(() => engine.GenerateWithVramCleanup<int>(() =>
+            throw new AggregateException(refusal, new InvalidOperationException())));
+        Assert.Equal(0, ((SweepBackend)backend).Sweeps);
+
+        OutOfVramException driver = new(4096, 0) { RetryCannotHelp = true };
+        Assert.Throws<AggregateException>(() => engine.GenerateWithVramCleanup<int>(() =>
+            throw new AggregateException(refusal, driver)));
+        Assert.Equal(1, ((SweepBackend)backend).Sweeps);
     }
 
     /// <summary>Counts device-wide releases without opening a GPU context.</summary>
