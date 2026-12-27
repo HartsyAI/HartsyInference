@@ -11,7 +11,7 @@ namespace HartsyInference.Engine.Services;
 /// <summary>Runs one spoken user turn at a time on a caller-owned Thinker session.</summary>
 /// <remarks>Keep the session exclusive to this service. Each turn starts with text history and ends with a reset.
 /// Use the Thinker tokenizer with the default byte-level BPE control handling and its own chat template.</remarks>
-public sealed class FishThinkerReplyService
+public sealed partial class FishThinkerReplyService : IDisposable
 {
     private const string Placeholder = "FISH_AUDIO_INPUT";
     private readonly FishThinkerSession _session;
@@ -76,7 +76,9 @@ public sealed class FishThinkerReplyService
             throw new ArgumentException("A spoken reply cannot use a JSON grammar.", nameof(options));
         }
         cancellationToken.ThrowIfCancellationRequested();
-        if (Interlocked.Exchange(ref _active, 1) != 0) throw new InvalidOperationException("A Thinker turn is already active.");
+        int previous = Interlocked.CompareExchange(ref _active, 1, 0);
+        ObjectDisposedException.ThrowIf(previous == Closed, this);
+        if (previous != 0) throw new InvalidOperationException("A Thinker turn is already active.");
         try
         {
             if (_session.Position != 0) throw new InvalidOperationException("A spoken turn requires an empty Thinker session.");
