@@ -1,3 +1,4 @@
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Video.Pipelines;
 
 namespace HartsyInference.Engine.Planning.Memory;
@@ -18,6 +19,24 @@ internal sealed class FastFramesHostWindow(Func<HostMemoryReading> probe, long o
 
     // The output claim remains live across frames. Its recheck includes every pending cache claim.
     public void Recheck() => _output.RecheckHost(probe, cancel);
+
+    /// <summary>Decline optional K/V on unknown RAM or a known shortage. The caller can reproject each pass.</summary>
+    public IDisposable? TryReserveText(long bytes)
+    {
+        HostMemoryReading OptionalRoom()
+        {
+            HostMemoryReading reading = probe();
+            return reading.LoadRoom(allowStorage: true).HasValue ? reading : reading with { AvailableBytes = 0 };
+        }
+        try
+        {
+            return MemoryReservation.AcquireHost(OptionalRoom, bytes, cancel);
+        }
+        catch (OutOfHostMemoryException)
+        {
+            return null;
+        }
+    }
 
     public void Materialized(long bytes)
     {

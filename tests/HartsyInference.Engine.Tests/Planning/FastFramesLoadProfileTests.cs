@@ -193,6 +193,31 @@ public sealed class FastFramesLoadProfileTests
     }
 
     [Fact]
+    public void TextKvUsesOnlySurplusAfterMandatoryRowsAndSkipsUnknownRam()
+    {
+        HostMemoryReading reading = new(1000, 800, 800);
+        using CancellationTokenSource cancel = new();
+        using (FastFramesHostWindow window = new(() => reading, 100, cancel.Token))
+        {
+            window.ReserveCache(500);
+            Assert.Null(window.TryReserveText(201));
+            using (IDisposable? claim = window.TryReserveText(200))
+            {
+                Assert.NotNull(claim);
+                Assert.Equal((800L, 800L), MemoryReservation.PendingHost());
+            }
+            reading = reading with { AvailableCommitBytes = 799 };
+            Assert.Null(window.TryReserveText(200));
+            reading = new(null, null, null);
+            Assert.Null(window.TryReserveText(1));
+            Assert.Equal((600L, 600L), MemoryReservation.PendingHost());
+            cancel.Cancel();
+            Assert.Throws<OperationCanceledException>(() => window.TryReserveText(1));
+        }
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+    }
+
+    [Fact]
     public void RolloutRechecksLiveCommitAndReleasesOnlyMaterializedRowsAndRgb()
     {
         HostMemoryReading reading = new(1200, 1000, 1000);

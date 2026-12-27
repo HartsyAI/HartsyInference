@@ -590,8 +590,51 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
             Assert.Equal(expected[i].Rgb, actual[i].Rgb);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BatchedPromptCountsEveryTextRowAndOptionalCacheMissPreservesRgb(bool admit)
+    {
+        using TinyModel model = new();
+        using Tensor prompt = FastFramesOps.CopyF32(model.Io["prompt_embeds"], new TensorShape(1, 8, 16));
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+        using CpuBackend backend = new();
+        using FastFramesPipeline pipeline = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny);
+        ClipBudget budget = new() { AllowText = admit };
+        List<VideoFrame> actual = [];
+        foreach (VideoFrame frame in pipeline.GenerateWithBudget(prompt, noise, Frames, budget, null, default))
+        {
+            Assert.Equal(admit, model.Transformer.TextCrossAttentionKvOpen);
+            Assert.False(budget.PendingText);
+            actual.Add(frame);
+        }
+        Assert.Equal(2L * 2 * 8 * 64 * sizeof(float), Assert.Single(budget.TextRequests));
+        Assert.False(model.Transformer.TextCrossAttentionKvOpen);
+        using Tensor flat = PaddedPrompt(model);
+        List<VideoFrame> expected = pipeline.GenerateFrames(flat, noise, Frames).ToList();
+        Assert.Equal(9, actual.Count);
+        for (int i = 0; i < actual.Count; i++) Assert.Equal(expected[i].Rgb, actual[i].Rgb);
+    }
+
     private sealed class ClipBudget(int refuseAt = -1) : IFastFramesHostBudget
     {
+        internal bool AllowText { get; init; } = true;
+        internal bool PendingText { get; private set; }
+        internal List<long> TextRequests { get; } = [];
+
+        public IDisposable? TryReserveText(long bytes)
+        {
+            TextRequests.Add(bytes);
+            if (!AllowText) return null;
+            PendingText = true;
+            return new TextClaim(this);
+        }
+
+        private sealed class TextClaim(ClipBudget owner) : IDisposable
+        {
+            public void Dispose() => owner.PendingText = false;
+        }
+
         internal InvalidOperationException Refusal { get; } = new("injected host pressure");
         internal List<long> Reservations { get; } = [];
         internal List<long> Materializations { get; } = [];

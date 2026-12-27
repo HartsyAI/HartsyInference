@@ -23,6 +23,7 @@ internal interface IFastFramesHostBudget
     void ReserveCache(long bytes);
     void Materialized(long bytes);
     void Recheck();
+    IDisposable? TryReserveText(long bytes);
 }
 
 /// <summary>The numerical recipe of one released FastFrames model (arXiv 2611.23226; <c>FastFramesConfig</c> in
@@ -580,23 +581,27 @@ public sealed class FastFramesPipeline : IDisposable
         bool streamed = streaming.StreamedBlocks > 0;
         FastFramesStageTimer? timer = FastFramesStageTimer.StartIfEnabled(_backend);
         LastStageTimer = timer;
-        IDisposable? textKv = null;
+        IDisposable? textKv = null, pendingText = null;
         try
         {
-            // Opened after the placement, so it never takes VRAM the placement reserved; disposed with the clip, also when opening it throws.
-            textKv = OpenTextKvCache(promptEmbeds, streamed, kvNeed);
             for (int frame = 0; frame < latentFrames; frame++)
             {
                 cancel.ThrowIfCancellationRequested();
                 // Refuses a frame started after Dispose. A Dispose while the consumer held the previous frame is caught after the yield below.
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 budget?.Recheck();
+                // Decide on the optional text cache only after reserving the mandatory rows and output.
+                if (frame == 0)
+                    textKv = OpenTextKvCache(promptEmbeds, streamed, kvNeed, budget, out pendingText);
                 timer?.BeginFrame();
                 (float[] latent, Tensor pixels) = DenoiseAndDecode(promptEmbeds, noise, frame, frames, decoderState, timer);
                 FastFramesFrame output;
                 using (pixels)
                     output = new FastFramesFrame(frame, latent, pixels.AsReadOnlySpan<float>().ToArray(), _decoder.Config.PatchT,
                         (int)pixels.Shape[2], (int)pixels.Shape[3]);
+                // All blocks have projected this clip's context. Free readings now account for the cache.
+                pendingText?.Dispose();
+                pendingText = null;
                 yield return output;
 
                 // Disposed while the consumer held the frame: stop before any cache or weight work runs on freed weights. The throw
@@ -619,7 +624,7 @@ public sealed class FastFramesPipeline : IDisposable
         finally
         {
             // Evict the window before releasing the generator. Attempt the cache drain even if eviction failed.
-            new CompositeDisposable(textKv, streaming, frames).Dispose();
+            new CompositeDisposable(textKv, pendingText, streaming, frames).Dispose();
             ReleaseOrKeepGenerator(streamed);
         }
     }
@@ -629,12 +634,14 @@ public sealed class FastFramesPipeline : IDisposable
     /// would project, so the output is the same. Only when every block is resident and the free VRAM after the placement holds the frame cache
     /// still to be written, the activation allowance and the text keys and values; a streamed clip (FastFrames-L on 24 GB) keeps its placement as
     /// it was. Null when it is not opened.</summary>
-    private IDisposable? OpenTextKvCache(Tensor promptEmbeds, bool streamed, long kvNeedBytes)
+    private IDisposable? OpenTextKvCache(Tensor promptEmbeds, bool streamed, long kvNeedBytes,
+        IFastFramesHostBudget? budget, out IDisposable? pending)
     {
+        pending = null;
         if (!CacheTextKv || streamed)
             return null;
         DType branch = BranchDType;
-        long textKvBytes = _transformer.TextCrossAttentionKvBytes((int)promptEmbeds.Shape[0], contexts: 1, branch);
+        long textKvBytes = _transformer.TextCrossAttentionKvBytes(WanDitOps.TextRows(promptEmbeds), contexts: 1, branch);
         (long freeBytes, long totalBytes) = _backend.GetVramInfo();
         if (!TextKvCacheFits(streamed, freeBytes, totalBytes, kvNeedBytes, textKvBytes))
         {
@@ -642,8 +649,24 @@ public sealed class FastFramesPipeline : IDisposable
                 + $"and the activations in {ByteFormat.Mb(freeBytes)} free).");
             return null;
         }
-        // Null when another rollout on the same transformer holds it open: this clip then projects per pass, as before.
-        return _transformer.TryCacheTextCrossAttentionKv(branch);
+        if (_backend.Device.IsCpu && budget is not null)
+        {
+            pending = budget.TryReserveText(textKvBytes);
+            if (pending is null)
+            {
+                Logs.Warning($"[FastFrames] Cannot reserve {ByteFormat.Mb(textKvBytes)} for optional CPU text K/V. "
+                    + "Projecting text each pass may take longer.");
+                return null;
+            }
+        }
+        // Another rollout can own the cache already. This clip then projects per pass.
+        IDisposable? scope = _transformer.TryCacheTextCrossAttentionKv(branch);
+        if (scope is null)
+        {
+            pending?.Dispose();
+            pending = null;
+        }
+        return scope;
     }
 
     /// <summary>The text K/V cache's gate: no streamed block, and (on a backend that reports VRAM) free bytes for the frame cache still to be
