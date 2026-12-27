@@ -238,6 +238,33 @@ public sealed class DuoRepackerTests : IDisposable
     }
 
     [Fact]
+    public void MergeBackboneReadsEverySourceTensorThroughTheChunkReader()
+    {
+        Fixture fx = Build();
+        long expected = 0;
+        foreach (string shard in Directory.GetFiles(fx.Backbone, "*.safetensors"))
+        {
+            using SafeTensorsLoader loader = new();
+            loader.Load(shard);
+            expected += loader.Descriptors.Values.Sum(t => t.ByteLength);
+        }
+        long read = 0;
+        using DuoLoraSource lora = DuoLoraSource.FromDcp(fx.Dcp);
+        try
+        {
+            ShardedSafeTensorSet.OwnedCopyObserver = (_, bytes) => read += bytes;
+            DuoRepacker.MergeBackbone(fx.Backbone, lora, Path.Combine(_root, "streamed"),
+                new DuoMergeOptions { Heads = Heads, HeadDim = HeadDim });
+        }
+        finally
+        {
+            ShardedSafeTensorSet.OwnedCopyObserver = null;
+        }
+        Assert.True(expected > 0);
+        Assert.Equal(expected, read);
+    }
+
+    [Fact]
     public void MergeBackbone_ReordersQkvMergesEachSliceAndSwapsFc1HalvesLikeUpstream()
     {
         Fixture fx = Build();
