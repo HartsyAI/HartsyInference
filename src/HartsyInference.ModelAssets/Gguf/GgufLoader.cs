@@ -25,7 +25,11 @@ public sealed class GgufLoader : IDisposable
     public int Version { get; private set; }
 
     /// <summary>Loads a GGUF file, or every part of a split set, parsing the header, metadata, and tensor info.</summary>
-    public void Load(string filePath)
+    public void Load(string filePath) => Load(filePath, reuseHeaders: false);
+
+    /// <summary>Read a planning probe, optionally reusing parsed headers after checking each mapped part's contents.
+    /// Neither mappings nor tensors are retained by the cache.</summary>
+    public void Load(string filePath, bool reuseHeaders)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
@@ -35,7 +39,7 @@ public sealed class GgufLoader : IDisposable
         {
             MmapHandle given = MmapHandle.OpenRead(filePath);
             _parts.Add(given);
-            ParsePart(given, filePath, out GgufMetadata givenMetadata, out List<GgufTensorDescriptor> givenTensors);
+            ParsePart(given, filePath, reuseHeaders, out GgufMetadata givenMetadata, out List<GgufTensorDescriptor> givenTensors);
 
             IReadOnlyList<string> paths = GgufSplitDetector.PartPaths(filePath, givenMetadata);
             if (paths.Count == 1)
@@ -48,7 +52,7 @@ public sealed class GgufLoader : IDisposable
             }
 
             ReleaseParts();
-            LoadSplit(paths);
+            LoadSplit(paths, reuseHeaders);
         }
         catch
         {
@@ -58,14 +62,14 @@ public sealed class GgufLoader : IDisposable
     }
 
     /// <summary>Maps every part, checks each declares its own position, and indexes the tensors of all parts together.</summary>
-    private void LoadSplit(IReadOnlyList<string> paths)
+    private void LoadSplit(IReadOnlyList<string> paths, bool reuseHeaders)
     {
         Dictionary<string, GgufTensorDescriptor> descriptors = new();
         for (int index = 0; index < paths.Count; index++)
         {
             MmapHandle handle = MmapHandle.OpenRead(paths[index]);
             _parts.Add(handle);
-            ParsePart(handle, paths[index], out GgufMetadata metadata, out List<GgufTensorDescriptor> tensors);
+            ParsePart(handle, paths[index], reuseHeaders, out GgufMetadata metadata, out List<GgufTensorDescriptor> tensors);
             GgufSplitDetector.ValidatePart(metadata, paths[index], index, paths.Count);
             if (index == 0)
                 Metadata = metadata;
@@ -79,7 +83,7 @@ public sealed class GgufLoader : IDisposable
     }
 
     /// <summary>Reads one file's header, metadata and tensor descriptors. Each descriptor's absolute offset is within that file.</summary>
-    private unsafe void ParsePart(MmapHandle handle, string path, out GgufMetadata metadata, out List<GgufTensorDescriptor> tensors)
+    private unsafe void ParsePart(MmapHandle handle, string path, bool reuseHeaders, out GgufMetadata metadata, out List<GgufTensorDescriptor> tensors)
     {
         byte* ptr = handle.BasePointer;
         long remaining = handle.ByteLength;
@@ -97,6 +101,13 @@ public sealed class GgufLoader : IDisposable
         if (version < 2 || version > SupportedVersion)
             throw new HartsyInference.Core.Exceptions.UnsupportedModelException($"Unsupported GGUF version: {version}.", null, "GGUF");
         Version = (int)version;
+
+        if (reuseHeaders && GgufHeaderCache.TryRead(path, handle, out GgufHeaderCache? cached))
+        {
+            metadata = cached.Metadata.Copy();
+            tensors = [.. cached.Tensors.Select(static tensor => tensor.Copy())];
+            return;
+        }
 
         ulong tensorCount = *(ulong*)(ptr + offset);
         offset += 8;
@@ -127,6 +138,7 @@ public sealed class GgufLoader : IDisposable
         {
             desc.AbsoluteOffset = dataStart + desc.RelativeOffset;
         }
+        if (reuseHeaders) GgufHeaderCache.Remember(path, handle, offset, metadata, tensors);
     }
 
     private static void AddPartTensors(
@@ -450,4 +462,6 @@ public sealed class GgufTensorDescriptor
 
     /// <summary>Absolute offset from file start (set after alignment calculation).</summary>
     public long AbsoluteOffset { get; internal set; }
+
+    internal GgufTensorDescriptor Copy() => (GgufTensorDescriptor)MemberwiseClone();
 }
