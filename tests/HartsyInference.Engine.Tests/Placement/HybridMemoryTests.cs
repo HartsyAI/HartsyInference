@@ -53,6 +53,29 @@ public sealed class HybridMemoryTests
     }
 
     [Fact]
+    public void FailedAutoExplainsBothBudgetsWithoutCarryingStaleErrorsIntoASuccess()
+    {
+        TextPlacement failed = Plan(Profile(true), GiB);
+        const string cpu = "CPU prefill needs 26 GiB.";
+        TextPlacement rejection = TextPlacementProbe.IncludeCpuRejection(failed, cpu);
+        Assert.Contains(failed.Reason, rejection.Reason);
+        Assert.Contains(cpu, rejection.Reason);
+        Assert.Same(failed, TextPlacementProbe.IncludeCpuRejection(failed, null));
+        TextPlacement fits = Plan(Profile(true), 36 * GiB);
+        Assert.True(fits.Feasible);
+        Assert.Same(fits, TextPlacementProbe.IncludeCpuRejection(fits, cpu));
+    }
+
+    [Fact]
+    public void DeviceRecheckCountsOnlyReusablePoolPages()
+    {
+        DeviceMemoryUsage memory = new(GiB, 12 * GiB, 8 * GiB, 7 * GiB, 5 * GiB, GiB);
+        Assert.Equal(2 * GiB, TextService.UsableDeviceBytes(memory));
+        Assert.Equal(0, TextService.UsableDeviceBytes(memory with { FreeBytes = 0, PoolUsedBytes = 8 * GiB }));
+        Assert.Null(TextService.UsableDeviceBytes(memory with { TotalBytes = 0 }));
+    }
+
+    [Fact]
     public void AModelSwitchCreditsOnlyMeasuredWeightsOfAnIdleLocalSlot()
     {
         IBackend backend = DispatchProxy.Create<IBackend, SwitchBackend>();

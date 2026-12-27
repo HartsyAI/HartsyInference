@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
@@ -62,6 +63,10 @@ public sealed partial class TextService
         return checked(before.Length + tower.Project(image.Width, image.Height).Tokens + after.Length);
     }
 
+    /// <summary>Idle pool pages are immediately reusable on this device. Never count the pages already in use.</summary>
+    internal static long? UsableDeviceBytes(DeviceMemoryUsage usage) =>
+        usage.AvailableBytes < 0 ? null : Math.Min(usage.AvailableBytes, usage.TotalBytes);
+
     private static TextPlacement? HybridRunPlan(TextDeviceSlot slot, TextRequest request)
     {
         if (slot.PlannedPlacement is not { Hybrid: not null } loaded || slot.SsmModel is not { Model: Qwen35Model model } ssm
@@ -96,8 +101,10 @@ public sealed partial class TextService
         long? free = null;
         if (!backend.Device.IsCpu)
         {
-            (long available, long total) = backend.GetVramInfo();
-            if (total > 0) free = MemoryReservation.Available(backend.DeviceKey, available);
+            DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
+            usage = usage with { FreeBytes = MemoryDeviceInventory.ConstrainFree(backend, usage.FreeBytes) };
+            free = MemoryReservation.Available(backend.DeviceKey, UsableDeviceBytes(usage));
+            Logs.Debug($"[Memory] Hybrid request on {backend.DeviceKey}. {usage.Describe()}. Forecast weights {facts.DeviceWeights:N0} B.");
         }
         HybridExpertUsage? experts = null;
         if (loaded.Mode == TextPlacementMode.Offload && slot.ExpertOffloads.FirstOrDefault()?.CacheBase is CudaExpertCache cache

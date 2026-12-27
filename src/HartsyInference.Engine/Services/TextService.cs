@@ -2510,11 +2510,19 @@ public sealed partial class TextService : ITextService, IDisposable
             false, request, policy with { Devices = keys, SplitRatios = policy.SplitRatios ?? ratios }, requireAllDevices: true);
     }
 
+    private static long? AdmissionRoom(IBackend backend, TextPlacement plan)
+    {
+        if (backend.Device.IsCpu) return null;
+        if (plan.Hybrid is null) return MemoryDeviceInventory.ConstrainFree(backend, backend.FreeMemoryBytes());
+        DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
+        return UsableDeviceBytes(usage with { FreeBytes = MemoryDeviceInventory.ConstrainFree(backend, usage.FreeBytes) });
+    }
+
     private static MemoryReservation ReserveSingle(TextPlacement plan, MemoryPolicy policy, IBackend backend, CancellationToken cancel) =>
         MemoryReservation.Acquire([
             new MemoryClaim("host", plan.HostRequiredBytes ?? 0, HostMemoryInfo.LoadRoomBytes()),
             new MemoryClaim("commit", OperatingSystem.IsWindows() ? plan.CommitBytes : 0, HostMemoryInfo.AvailableCommitBytes()),
-            new MemoryClaim(plan.DeviceKey, backend.Device.IsCpu ? 0 : checked(plan.RequiredBytes + AdditionalReserve(policy)), backend.Device.IsCpu ? null : backend.FreeMemoryBytes()),
+            new MemoryClaim(plan.DeviceKey, backend.Device.IsCpu ? 0 : checked(plan.RequiredBytes + AdditionalReserve(policy)), AdmissionRoom(backend, plan)),
         ], cancel);
 
     private static MoeExpertOffload AttachPlannedExperts(IBackend backend, IExpertOffloadTarget target,

@@ -67,6 +67,7 @@ internal static class RecipeMemoryAdmission
         try
         {
             (free, total) = backend.GetVramInfo();
+            free = MemoryDeviceInventory.ConstrainFree(backend, free);
         }
         catch (NotSupportedException)
         {

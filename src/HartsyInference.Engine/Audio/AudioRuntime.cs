@@ -637,7 +637,8 @@ internal sealed class AudioRuntime
     {
         try
         {
-            return backend.GetVramInfo();
+            (long free, long total) = backend.GetVramInfo();
+            return (MemoryDeviceInventory.ConstrainFree(backend, free), total);
         }
         catch (Exception ex)
         {

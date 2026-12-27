@@ -33,6 +33,11 @@ public static class TextPlacementProbe
         return PlanGguf(path, deviceKey, mode, contextTokens, includeRedundantSplits, null, new MemoryPolicy());
     }
 
+    internal static TextPlacement IncludeCpuRejection(TextPlacement plan, string? rejection) =>
+        !plan.Feasible && rejection is not null
+            ? plan with { Reason = $"{plan.Reason} CPU fallback also failed. {rejection}", AutoFallbackReason = rejection }
+            : plan;
+
     /// <summary>Projects actual request settings before the loader constructs a backend.</summary>
     internal static TextPlacement PlanGguf(string path, string deviceKey, TextPlacementMode mode, int contextTokens,
         bool includeRedundantSplits, TextRequest? request, MemoryPolicy policy, IBackend? singleBackend = null, bool requireAllDevices = false, long replaceable = 0)
@@ -100,7 +105,7 @@ public static class TextPlacementProbe
             string reason = host is null || available is null ? "Free host RAM is unknown. Cannot confirm CPU expansion."
                 : owned > commit ? $"CPU expansion needs {GiB(owned)} of commit. Only {GiB(commit!.Value)} available."
                 : fits ? $"CPU {phase} fits with F32 expansion, {GiB(required)} of {GiB(available.Value)}."
-                : $"CPU {phase} needs {GiB(required)} including F32 expansion. Free {GiB(required - available.Value)} more host RAM.";
+                : $"CPU {phase} needs {GiB(required)} including F32 expansion. {GiB(available.Value)} available. Free {GiB(required - available.Value)} more host RAM.";
             if (request?.AutoFallbackReason is string rejected)
                 reason = $"Using slower CPU execution. {reason} GPU placement failed. {rejected}";
             return new TextPlacement(TextPlacementMode.Cpu, fits, ["cpu"], 0, required, available ?? 0, reason)
@@ -203,7 +208,7 @@ public static class TextPlacementProbe
                 return result with { Feasible = false, Reason = $"Upload needs {GiB(commitNeed)} commit, {GiB(availableCommit)} available. Free {GiB(commitNeed - availableCommit)}." };
             return result;
         }
-        TextPlacement single = Evaluate();
+        TextPlacement single = IncludeCpuRejection(Evaluate(), request?.CpuRejection);
         if (hybrid || !policy.AllowsMultiGpu || mode is TextPlacementMode.Gpu or TextPlacementMode.Offload
             || (arch == SsmLanguageModel.Qwen4GgufArchitecture && EngineKnobs.Qwen4ExpertCacheMb.Value >= 0 && mode == TextPlacementMode.Auto && single.Feasible)
             || (mode == TextPlacementMode.Auto && single.Feasible && single.Mode == TextPlacementMode.Gpu))

@@ -57,7 +57,7 @@ public sealed partial class TextService
         if (!_slots.TryGetValue("cpu", out TextDeviceSlot? host) || host.LoadedPath != path)
         {
             TextPlacement fallback = PlanPlacement("cpu", path, request);
-            if (!fallback.Feasible) return request;
+            if (!fallback.Feasible) return request with { CpuRejection = fallback.Reason };
         }
         if (!preview) Logs.Warning($"[TextService] No allowed GPU fits. Using slower CPU execution. {first.Reason}");
         return request with { Device = "cpu", AutoFallbackReason = first.Reason };

@@ -9,6 +9,9 @@ public sealed record TextRequest
     /// <summary>Reason an automatically selected backend was rejected. Only the engine supplies this.</summary>
     internal string? AutoFallbackReason { get; init; }
 
+    /// <summary>Why the CPU alternative failed during this request's Auto selection.</summary>
+    internal string? CpuRejection { get; init; }
+
     /// <summary>Request restrictions within the engine memory policy.</summary>
     public Planning.Memory.MemoryPolicy? Memory { get; init; }
 

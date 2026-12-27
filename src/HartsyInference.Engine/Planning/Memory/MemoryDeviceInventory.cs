@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Cuda;
 using HartsyInference.Engine.Placement;
@@ -8,6 +9,10 @@ namespace HartsyInference.Engine.Planning.Memory;
 public sealed record MemoryDeviceInventory(long? HostTotalBytes, long? HostAvailableBytes, long? HostAvailableCommitBytes,
     IReadOnlyList<GpuTopologyInfo> CudaDevices)
 {
+    /// <summary>Use the tighter reading before adding reusable device-pool pages. A known zero is exhaustion.</summary>
+    internal static long ConstrainFree(IBackend backend, long free) =>
+        backend is CudaBackend cuda ? Math.Min(free, cuda.Context.PhysicalFreeBytes() ?? long.MaxValue) : free;
+
     /// <summary>The ordinal used by the engine for component placement when no separate GPU id is supplied.</summary>
     public static int PrimaryOrdinal(string backend, MemoryPolicy? policy) =>
         BackendFactory.ParseOrdinal(MemoryDevices.Primary(backend, policy is null ? null : MemoryPolicy.Resolve(policy, null)));
