@@ -2418,7 +2418,7 @@ public sealed partial class TextService : ITextService, IDisposable
         if (shardDevices.Length >= 2 && tpDegree <= 1 && !singleDeviceOnly && !genericSplit)
         {
             EnsureRamHeadroomFor(path, dequantizesEverything: false);
-            LoadSharded(slot, deviceKey, path, request, shardDevices);
+            LoadSharded(slot, deviceKey, path, request, shardDevices, cancel);
             return;
         }
         // The placement planner decides a GGUF on one CUDA device before any backend is built, so a split or a refusal never
@@ -2445,8 +2445,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 }
                 else
                 {
-                    LoadSharded(slot, placement.DeviceKey, path, request, [.. placement.Devices], preloadPlannedStages: true,
-                        plannedStages: placement.Stages);
+                    LoadSharded(slot, placement.DeviceKey, path, request, [.. placement.Devices], cancel,
+                        placement, splitReservation);
                 }
                 if (!qwen4) slot.PlannedPlacement = placement;
                 slot.PlacementRequested = request.Placement;
@@ -2982,56 +2982,44 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>Layer-split load: plans layer ranges across <paramref name="shardDevices"/> (explicit engine ratios win, else free-VRAM proportional), builds one backend per stage (slot-owned), and hands the placement to the pipeline. VRAM pooling — a model larger than any single card runs across them. The vision sidecar loads the same as the unsharded path (<see cref="LoadVisionInto"/>): both VLM generators (<see cref="MllamaGenerator"/>'s per-stage cross-attention-state peer copy, <see cref="MultimodalGenerator"/>'s plain staged embeds handoff) drive <see cref="GenericTransformer.ForwardEmbedsStaged"/> across the full placement rather than the single last-stage backend, so the split is preserved for image questions too. SSM never reaches here (layer-split isn't offered for recurrent architectures).</summary>
     private void LoadSharded(TextDeviceSlot slot, string deviceKey, string path, TextRequest request, string[] shardDevices,
-        bool preloadPlannedStages = false, IReadOnlyList<LlmStagePlan>? plannedStages = null)
+        CancellationToken cancel, TextPlacement? selected = null, MemoryReservation? reservation = null)
     {
         DisposeStageBackends(slot);
         bool lowVram = !string.IsNullOrEmpty(request.LowVramQuant);
-        slot.Model = GgufLanguageModel.Load(path, lowVram, dequantizeToF32: false);
-        int layers = slot.Model.Transformer.Config.NumLayers;
+        GgufLanguageModel model = GgufLanguageModel.Load(path, lowVram, dequantizeToF32: false);
+        slot.Model = model;
+        int layers = model.Transformer.Config.NumLayers;
         long totalBytes = 0;
-        foreach (Tensor t in slot.Model.Transformer.EnumerateWeights(includeRedundantSplits: false))
+        foreach (Tensor t in model.Transformer.EnumerateWeights(includeRedundantSplits: false))
         {
             totalBytes += Tensor.ComputeByteSize(t.Shape, t.DType);
         }
         IReadOnlyList<float>? ratios = deviceKey.Contains('+') ? null : _engine.Placement.ShardRatios;
-        IReadOnlyList<LlmStagePlan> plan = plannedStages ?? PlacementPlanner.LlmSplitPlan(
+        IReadOnlyList<LlmStagePlan> plan = selected?.Stages ?? PlacementPlanner.LlmSplitPlan(
             shardDevices, ratios, layers, totalBytes / Math.Max(1, layers));
 
-        List<LlmStage> stages = new(plan.Count);
-        try
+        LlmPlacement placement = OpenSplitStages(plan, layers, CreateBackendFor, selected, reservation, cancel, stages =>
         {
-            foreach (LlmStagePlan stagePlan in plan)
-                stages.Add(new LlmStage(CreateBackendFor(stagePlan.Device), stagePlan.StartLayer, stagePlan.EndLayer));
-        }
-        catch
-        {
-            foreach (LlmStage stage in stages) stage.Backend.Dispose();
-            throw;
-        }
-        LlmPlacement placement = new([.. stages]);
-        slot.Placement = placement;
-        slot.Backend = placement.LastBackend;
-        slot.ExtraStageBackends = [.. stages.Select(s => s.Backend).Where(b => !ReferenceEquals(b, placement.LastBackend))];
-        ApplyCacheWeightCastsOverride(slot, request, stages.Select(s => s.Backend), plannedStages is not null);
-        // A split the planner chose is known to fit, so each stage preloads its weights up front, grouped so a MoE layer's
-        // experts take one allocation per projection. An explicit split key keeps its lazy residency: nothing has checked that
-        // its stages fit.
-        if (preloadPlannedStages)
-        {
+            ApplyCacheWeightCastsOverride(slot, request, stages.Select(s => s.Backend), selected?.Stages is not null);
+            // Unprofiled explicit splits retain lazy residency. Only admitted splits preload grouped expert projections.
+            if (selected is null) return;
             for (int s = 0; s < stages.Count; s++)
             {
-                stages[s].Backend.PreloadWeightGroups(slot.Model.Transformer.EnumerateStageWeightGroups(stages[s].StartLayer,
+                cancel.ThrowIfCancellationRequested();
+                stages[s].Backend.PreloadWeightGroups(model.Transformer.EnumerateStageWeightGroups(stages[s].StartLayer,
                     stages[s].EndLayer, isFirstStage: s == 0, isLastStage: s == stages.Count - 1));
             }
-        }
-        // LoadSharded's own preload above (line ~490) always passes includeRedundantSplits: false, unconditionally
-        // — TextRequest.PreloadRedundantWeightSplits is only read by the single-device path.
+        });
+        slot.Placement = placement;
+        slot.Backend = placement.LastBackend;
+        slot.ExtraStageBackends = [.. placement.Stages.Select(s => s.Backend).Where(b => !ReferenceEquals(b, placement.LastBackend))];
+        // The sharded preload never includes redundant weight splits.
         slot.PreloadRedundantWeightSplitsApplied = false;
-        slot.Pipeline = new TextGenerationPipeline(slot.Model.Transformer, slot.Model.Tokenizer,
-            placement.LastBackend, slot.Model.Template, placement);
+        slot.Pipeline = new TextGenerationPipeline(model.Transformer, model.Tokenizer,
+            placement.LastBackend, model.Template, placement);
         slot.LoadedPath = path;
         LoadVisionInto(slot, path);
-        Logs.Info($"[TextService] Loaded GGUF model '{Path.GetFileName(path)}' ({slot.Model.Architecture}) "
+        Logs.Info($"[TextService] Loaded GGUF model '{Path.GetFileName(path)}' ({model.Architecture}) "
             + $"layer-split across {string.Join(" + ", plan.Select(p => $"{p.Device}[{p.StartLayer},{p.EndLayer})"))}"
             + (slot.VisionPath is not null ? $" + vision '{Path.GetFileName(slot.VisionPath)}'." : "."));
     }
@@ -4084,8 +4072,16 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         TextPlacementProbe.RequireCudaKernels(key);
         IBackend backend = BackendFactory.Create(key);
-        _engine.ApplyVramPolicy(backend);
-        return backend;
+        try
+        {
+            _engine.ApplyVramPolicy(backend);
+            return backend;
+        }
+        catch
+        {
+            DisposeFailedStage(backend);
+            throw;
+        }
     }
 
     private static IReadOnlyList<TokenLogProb>? ToLogProbs(IReadOnlyList<TokenScore>? scores) =>
