@@ -1,0 +1,325 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using HartsyInference.Engine.Requests;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Host;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Engine;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Registry;
+using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.Onnx;
+using HartsyInference.ModelAssets.PyTorch;
+using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.ModelAssets.Tflite;
+using Microsoft.VisualBasic.FileIO;
+
+namespace HartsyInference.MemoryCampaign;
+
+/// <summary>Checks catalog resolution and the engine's actual header readers without downloading or loading weights.</summary>
+internal static class Program
+{
+    private static async Task<int> Main(string[] args)
+    {
+        if (args is ["warm", string checkpoint, string backend])
+            return await WarmAsync(checkpoint, backend);
+        if (args is ["run", string executable, string manifest, string output])
+        {
+            using CancellationTokenSource interruption = new();
+            Console.CancelKeyPress += (_, eventArgs) =>
+            {
+                eventArgs.Cancel = true;
+                interruption.Cancel();
+            };
+            try
+            {
+                return await CaseRunner.RunAsync(executable, manifest, output, interruption.Token);
+            }
+            catch (OperationCanceledException) when (interruption.IsCancellationRequested)
+            {
+                Console.Error.WriteLine("Campaign interrupted. Resume with the same manifest and results directory.");
+                return 130;
+            }
+        }
+        if (args.Length < 3 || (args[0] == "run" && args.Length != 4) || (args[0] == "preview" && args.Length is not (4 or 5)))
+        {
+            Console.Error.WriteLine("usage: MemoryCampaign <inventory.csv> <results-dir> <model-root> [model-root ...]");
+            Console.Error.WriteLine("       MemoryCampaign preview <paths.csv> <output.jsonl> <model-root> [backend]");
+            Console.Error.WriteLine("       MemoryCampaign warm <local.gguf> <backend>");
+            Console.Error.WriteLine("       MemoryCampaign run <cli> <cases.json> <results-dir>");
+            return 2;
+        }
+        if (args is ["preview", string paths, string destination, string modelRoot, ..])
+            return await PreviewAsync(paths, destination, modelRoot, args.Length == 5 ? args[4] : "cpu");
+
+        Directory.CreateDirectory(args[1]);
+        using IDisposable offline = KnobProfile.Create("offline").With(EngineKnobs.AllowDownloads, false).Push();
+        using InferenceEngine engine = new("cpu");
+        int catalogFailures = 0;
+        using (StreamWriter catalog = new(Path.Combine(args[1], "catalog.jsonl")) { AutoFlush = true })
+        {
+            foreach (string root in args[2..])
+            {
+                if (!Directory.Exists(root)) throw new DirectoryNotFoundException(root);
+                using IDisposable scope = KnobProfile.Create("root").With(EngineKnobs.ModelsRoot, Path.GetFullPath(root)).Push();
+                foreach (CatalogEntry entry in ModelCatalog.All)
+                {
+                    if (!await CheckEntryAsync(engine, catalog, entry, null)) catalogFailures++;
+                    foreach (CatalogVariant variant in entry.Variants)
+                        if (!await CheckEntryAsync(engine, catalog, entry, variant)) catalogFailures++;
+                }
+            }
+        }
+
+        int headers = InspectFiles(args[0], Path.Combine(args[1], "headers.jsonl"));
+        return headers == 0 && catalogFailures == 0 ? 0 : 1;
+    }
+
+    private static async Task<int> WarmAsync(string checkpoint, string backend)
+    {
+        if (!File.Exists(checkpoint)) throw new FileNotFoundException("Local GGUF required.", checkpoint);
+        using IDisposable offline = KnobProfile.Create("offline").With(EngineKnobs.AllowDownloads, false).Push();
+        using InferenceEngine engine = new(backend);
+        ModelSpec spec = ModelResolver.Resolve(Path.GetFileName(checkpoint), Path.GetFullPath(checkpoint), Modality.Text);
+        TextRequest request = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "The capital of France is" }],
+            MaxTokens = 12, Temperature = 0, Seed = 42, EnableThinking = false,
+            Memory = new MemoryPolicy { Retention = "keep" },
+        };
+        string? first = null;
+        Console.WriteLine("Cycle,Pass,Mode,Device,ForecastHost,ForecastDevice,ForecastCommit,ElapsedMs,PrefillMs,DecodeMs,Tokens,Cached,WorkingSet,PrivateBytes,Digest");
+        for (int cycle = 0; cycle < 2; cycle++)
+        {
+            for (int pass = 0; pass < 2; pass++)
+            {
+                MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(1, 1) { Text = request });
+                if (fit.Placement is not { Feasible: true } plan)
+                    throw new InvalidOperationException(fit.Reason);
+                Stopwatch watch = Stopwatch.StartNew();
+                TextResult result = await engine.Text.GenerateAsync(spec, request);
+                watch.Stop();
+                LoadedModelPlacement loaded = engine.Text.LoadedPlacements.Single();
+                if (plan.Mode != loaded.Placement.Mode || plan.DeviceKey != loaded.Placement.DeviceKey)
+                    throw new InvalidOperationException("Placement disagrees with the preview.");
+                string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(result.RawText ?? result.Text)));
+                first ??= digest;
+                using Process process = Process.GetCurrentProcess();
+                Console.WriteLine(FormattableString.Invariant($"{cycle},{pass},{plan.Mode},{plan.DeviceKey},{plan.HostRequiredBytes},{plan.RequiredBytes},{plan.CommitBytes},{watch.ElapsedMilliseconds},{result.PrefillMilliseconds:F2},{result.DecodeMilliseconds:F2},{result.CompletionTokens},{result.CachedPromptTokens},{process.WorkingSet64},{process.PrivateMemorySize64},{digest}"));
+                if (digest != first) throw new InvalidOperationException("Repeated greedy output changed.");
+            }
+            if (!engine.Text.Unload() || engine.Text.LoadedPlacements.Count != 0)
+                throw new InvalidOperationException("The model is still listed after unload.");
+        }
+        return 0;
+    }
+
+    private static async Task<int> PreviewAsync(string paths, string destination, string modelRoot, string backend)
+    {
+        using IDisposable scope = KnobProfile.Create("offline")
+            .With(EngineKnobs.AllowDownloads, false).With(EngineKnobs.ModelsRoot, Path.GetFullPath(modelRoot)).Push();
+        using InferenceEngine engine = new(backend);
+        using TextFieldParser reader = new(paths);
+        reader.SetDelimiters(",");
+        if (reader.ReadFields() is not ["Modality", "Model", "Variant", "Path"])
+            throw new InvalidDataException("Expected Modality,Model,Variant,Path for explicit previews.");
+        using StreamWriter writer = new(destination) { AutoFlush = true };
+        int errors = 0;
+        while (!reader.EndOfData)
+        {
+            if (reader.ReadFields() is not [string kind, string model, string variant, string path] ||
+                !Enum.TryParse(kind, out Modality modality) || !Enum.IsDefined(modality) || string.IsNullOrWhiteSpace(path))
+                throw new InvalidDataException("Expected a known modality and explicit model path.");
+            CatalogObservation row = new(RepoPaths.ModelsRoot(), kind, model, variant.Length == 0 ? null : variant) { Path = path, Backend = backend };
+            try
+            {
+                ModelSpec spec = ModelResolver.Resolve(model, Path.GetFullPath(path), modality);
+                if (row.Variant is not null) spec = spec with { Variant = row.Variant };
+                row = row with { Status = "resolved", Path = spec.LocalPath };
+                if (modality is Modality.Image or Modality.Video or Modality.Mesh or Modality.Text)
+                {
+                    MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(512, 512));
+                    row = row with
+                    {
+                        Status = "preview", Verdict = fit.Verdict.ToString(), Reason = fit.Reason,
+                        PeakBytes = fit.Placement?.RequiredBytes ?? fit.Estimate?.PeakResidentBytes, Accuracy = fit.Estimate?.Accuracy.ToString(),
+                        HostBytes = fit.Placement?.HostRequiredBytes, Device = fit.Placement?.DeviceKey, Mode = fit.Placement?.Mode.ToString(),
+                    };
+                }
+            }
+            catch (Exception error) when (error is not OutOfMemoryException and not OperationCanceledException)
+            {
+                string status = error is NotSupportedException or UnsupportedModelException ? "unsupported" : "error";
+                row = row with { Status = status, Error = $"{error.GetType().Name}: {error.Message}" };
+                errors++;
+            }
+            writer.WriteLine(JsonSerializer.Serialize(row, CampaignJson.Default.CatalogObservation));
+        }
+        return errors == 0 ? 0 : 1;
+    }
+
+    private static async Task<bool> CheckEntryAsync(InferenceEngine engine, StreamWriter writer, CatalogEntry entry,
+        CatalogVariant? variant)
+    {
+        CatalogObservation row = new(RepoPaths.ModelsRoot(), entry.Modality.ToString(), entry.Id, variant?.Id);
+        try
+        {
+            IReadOnlyList<ModelAsset> assets = variant is null ? entry.Assets : ModelDownloader.VariantAssets(entry, variant.Id);
+            string[] files = [.. assets.Select(ModelDownloader.TargetPath)];
+            string[] missing = [.. files.Where(path => !File.Exists(path))];
+            string? path = variant is null ? ModelResolver.Resolve(entry.Id, null, entry.Modality).LocalPath
+                : ModelDownloader.VariantFolder(entry, variant.Id) ?? files.FirstOrDefault(File.Exists);
+            row = row with { Path = path, Assets = files, Missing = missing };
+            if (path is null)
+                row = row with { Status = "unresolved" };
+            else if (missing.Length != 0)
+                row = row with { Status = "incomplete-assets" };
+            else if (entry.Modality is Modality.Image or Modality.Video or Modality.Mesh)
+            {
+                ModelSpec spec = ModelResolver.Resolve(entry.Id, path, entry.Modality) with { Variant = variant?.Id };
+                MemoryEstimate estimate = await engine.MemoryEstimation.EstimateAsync(spec, new MemoryEstimateRequest(512, 512));
+                long peak = estimate.PeakResidentBytes;
+                long floor = estimate.FloorBytes(true, static _ => true);
+                if (peak <= 0 || floor < 0 || floor > peak) throw new InvalidDataException("Invalid phase peak or streaming floor.");
+                row = row with { Status = "estimate", PeakBytes = peak, FloorBytes = floor, Accuracy = estimate.Accuracy.ToString() };
+            }
+            else
+                row = row with { Status = "resolved" };
+        }
+        catch (Exception error) when (error is not OutOfMemoryException and not OperationCanceledException)
+        {
+            string status = error is NotSupportedException or UnsupportedModelException ? "unsupported" : "error";
+            row = row with { Status = status, Error = $"{error.GetType().Name}: {error.Message}" };
+        }
+        writer.WriteLine(JsonSerializer.Serialize(row, CampaignJson.Default.CatalogObservation));
+        return row.Status != "error";
+    }
+
+    private static int InspectFiles(string inventory, string report)
+    {
+        Dictionary<string, HeaderObservation> previous = new(StringComparer.Ordinal);
+        if (File.Exists(report))
+        {
+            foreach (string line in File.ReadLines(report))
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                HeaderObservation row = JsonSerializer.Deserialize(line, CampaignJson.Default.HeaderObservation)!;
+                previous[row.Identity] = row;
+            }
+        }
+        using TextFieldParser reader = new(inventory);
+        reader.SetDelimiters(",");
+        if (reader.ReadFields() is not ["Path", "Bytes", "PhysicalId"])
+            throw new InvalidDataException("Expected Path,Bytes,PhysicalId inventory columns.");
+        using StreamWriter writer = new(report, append: true) { AutoFlush = true };
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        int failed = 0;
+        while (!reader.EndOfData)
+        {
+            if (reader.ReadFields() is not [string path, string size, string id] || string.IsNullOrWhiteSpace(id))
+                throw new InvalidDataException("Incomplete inventory row.");
+            if (!seen.Add(id)) continue;
+            HeaderObservation row = new(id, path, long.Parse(size, CultureInfo.InvariantCulture));
+            try
+            {
+                FileInfo info = new(path);
+                if (info.Length != row.Bytes) throw new InvalidDataException("Length changed since inventory.");
+                row = row with { ModifiedTicks = info.LastWriteTimeUtc.Ticks };
+                if (previous.TryGetValue(id, out HeaderObservation? cached) && cached.Path == path &&
+                    cached.ModifiedTicks == row.ModifiedTicks && cached.Bytes == row.Bytes && cached.Status == "header" &&
+                    !path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) continue;
+                row = Inspect(row);
+            }
+            catch (Exception error) when (error is not OutOfMemoryException and not OperationCanceledException)
+            {
+                string status = error is NotSupportedException or UnsupportedModelException ? "unsupported" : "error";
+                row = row with { Status = status, Error = $"{error.GetType().Name}: {error.Message}" };
+                failed++;
+            }
+            writer.WriteLine(JsonSerializer.Serialize(row, CampaignJson.Default.HeaderObservation));
+        }
+        Console.WriteLine($"{seen.Count} distinct files, {failed} inspection errors.");
+        return failed == 0 ? 0 : 1;
+    }
+
+    private static unsafe HeaderObservation Inspect(HeaderObservation row)
+    {
+        if (row.Path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase) || AnyFormatCheckpointLoader.IsSafeTensors(row.Path))
+        {
+            SafeTensorHeader header = SafeTensorHeaderReader.Read(row.Path);
+            return row with { Status = "header", Tensors = header.Tensors.Count, TensorBytes = header.Tensors.Values.Sum(t => t.ByteLength) };
+        }
+        if (row.Path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+        {
+            using GgufLoader model = new();
+            model.Load(row.Path);
+            long bytes = model.Descriptors.Values.Sum(t => Tensor.ComputeByteSize(t.Shape, t.DType));
+            return row with
+            {
+                Status = "header", Tensors = model.Descriptors.Count, TensorBytes = bytes,
+                Architecture = model.Metadata.GetString("general.architecture"),
+            };
+        }
+        if (row.Path.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase))
+        {
+            using MmapHandle mapping = MmapHandle.OpenRead(row.Path);
+            if (mapping.ByteLength > int.MaxValue) throw new NotSupportedException("ONNX file exceeds the reader's span limit.");
+            OnnxModel graph = OnnxModel.Parse(new ReadOnlySpan<byte>(mapping.PointerAt(0), (int)mapping.ByteLength));
+            if (graph.Nodes.Count == 0 && graph.Initializers.Count == 0) throw new InvalidDataException("Empty or unrecognized ONNX graph.");
+            return row with { Status = "header", Tensors = graph.Initializers.Count };
+        }
+        if (row.Path.EndsWith(".tflite", StringComparison.OrdinalIgnoreCase))
+        {
+            using TfliteModel model = TfliteModel.Open(row.Path);
+            return row with { Status = "header", Tensors = model.Subgraphs.Sum(graph => graph.Tensors.Count) };
+        }
+        if (PytorchPickleLoader.IsZipCheckpoint(row.Path))
+        {
+            using PytorchPickleLoader model = new();
+            model.OpenLazy(row.Path, recursiveFlatten: true);
+            if (model.Descriptors.Count == 0) throw new NotSupportedException("No recognized state dictionary in ZIP.");
+            return row with { Status = "header", Tensors = model.Descriptors.Count };
+        }
+        return row with { Status = "uninspected-format" };
+    }
+}
+
+/// <summary>Per-root catalog outcome. A resolved path alone is not inference evidence.</summary>
+internal sealed record CatalogObservation(string Root, string Modality, string Model, string? Variant)
+{
+    public string? Status { get; init; }
+    public string? Path { get; init; }
+    public string[] Assets { get; init; } = [];
+    public string[] Missing { get; init; } = [];
+    public string? Backend { get; init; }
+    public string? Device { get; init; }
+    public string? Mode { get; init; }
+    public long? HostBytes { get; init; }
+    public long? PeakBytes { get; init; }
+    public long? FloorBytes { get; init; }
+    public string? Accuracy { get; init; }
+    public string? Verdict { get; init; }
+    public string? Reason { get; init; }
+    public string? Error { get; init; }
+}
+
+/// <summary>One physical checkpoint file. A GGUF row includes all shards in its logical checkpoint.</summary>
+internal sealed record HeaderObservation(string Identity, string Path, long Bytes)
+{
+    public long ModifiedTicks { get; init; }
+    public string? Status { get; init; }
+    public string? Architecture { get; init; }
+    public int? Tensors { get; init; }
+    public long? TensorBytes { get; init; }
+    public string? Error { get; init; }
+}
+
+[JsonSerializable(typeof(CatalogObservation))]
+[JsonSerializable(typeof(HeaderObservation))]
+internal sealed partial class CampaignJson : JsonSerializerContext;

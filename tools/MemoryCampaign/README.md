@@ -1,0 +1,88 @@
+# Offline memory campaign
+
+Use a trusted local model tree, .NET 10 and Python 3.12 or later. The campaign distinguishes physical files, catalog entries, memory forecasts and executions. A projection or a readable header alone says nothing about output quality.
+
+## Inventory and catalog
+
+From the repository root on Windows, with an existing results directory, run
+
+```powershell
+python tools/MemoryCampaign/inventory.py E:/Models artifacts/memory/raid.csv
+dotnet run -c Release -f net10.0 --project tools/MemoryCampaign -- artifacts/memory/raid.csv artifacts/memory/scan E:/Models/HartsyInference E:/Models/SwarmUI E:/Models
+```
+
+The inventory keeps aliases and skips linked directories, Git, virtual environments, node_modules and Python caches. It includes safetensors, GGUF, PyTorch checkpoint extensions, ONNX, TFLite and generic binary files. Expect fixtures, model components and raw voice banks among the results. Inspect the inventory for read errors or missing locations before counting coverage.
+
+- `catalog.jsonl` records each catalog ID and variant under each root, including missing declared assets. For image, video and mesh entries it requests the engine estimate at 512 by 512 with default frames and batch 1. Mesh uses its default profile. A resolved entry can still lack inputs or weights required for execution.
+- `headers.jsonl` records physical files once per scan. On resume use the **last row per Identity** for the current inventory. Unchanged successful single-file headers are reused by path, identity, length and write time. GGUF is rechecked because sibling shards can change. A GGUF descriptor count can cover several shards. ONNX counts graph initializers, TFLite counts graph tensors, and PyTorch ZIP uses the engine’s restricted lazy reader. Other binary layouts remain uninspected. The scanner exits with code 1 on reader errors and retains the evidence. Start a new output directory when changing reader implementations.
+- A file can have multiple names or hold a different format from its extension. The scanner checks for safetensors magic before falling back to format-specific readers. Neither the descriptor byte sum nor the file length is an allocation peak.
+
+## Explicit path previews
+
+For a moved checkpoint, supply a CSV with a header and one path per request. Leave Variant empty when using model defaults. Verify the model identity and sidecars separately when discovering candidates by file name.
+
+```csv
+Modality,Model,Variant,Path
+Image,sd15,,E:/Models/HartsyInference/Stable-Diffusion/SD15/v1-5-pruned-emaonly-fp16.safetensors
+Text,qwen35,,E:/Models/HartsyInference/LLM/qwen35/Qwen3.5-0.8B-Q4_K_M.gguf
+```
+
+```powershell
+dotnet run -c Release -f net10.0 --project tools/MemoryCampaign -- preview artifacts/memory/local.csv artifacts/memory/preview.jsonl E:/Models/HartsyInference
+```
+
+This passes the explicit path to the engine resolver and requests CPU assessment for text, image, video and mesh. Text uses assumed context. Other modalities record resolution only. A missing capacity reading can return Unknown. Compare the recorded reasons against the current machine before starting inference.
+
+## Replay
+
+Build the CLI first. Supply a JSON array of trusted workloads like this one. Include every weight, sidecar and input affecting the command in Files. Use the working directory in which the paths resolve.
+
+```json
+[
+  {
+    "Modality": "Vision",
+    "Model": "yolo11",
+    "Root": "E:/Models/HartsyInference",
+    "Files": [
+      "tests/HartsyInference.LLM.Tests/Fixtures/MossVl/Preprocess/shapes_256x256.png",
+      "E:/Models/HartsyInference/yolov8/yolo11n.safetensors"
+    ],
+    "Arguments": [
+      "vision", "tests/HartsyInference.LLM.Tests/Fixtures/MossVl/Preprocess/shapes_256x256.png",
+      "-p", "yolo-yolo11n", "--model-path", "E:/Models/HartsyInference/yolov8/yolo11n.safetensors"
+    ],
+    "Extension": ".txt",
+    "TimeoutSeconds": 240,
+    "Backend": "cpu"
+  }
+]
+```
+
+```powershell
+dotnet run -c Release -f net10.0 --project tools/MemoryCampaign -- run artifacts/memory/new/HartsyInference.Cli.exe artifacts/memory/cases.json artifacts/memory/replay
+```
+
+Use CLI verbs accepting model, backend and output directory options. The runner supplies those options, disables model downloads, and starts one process per case. Use test inputs suitable for local logs. Keep result directories private. Backend defaults to CPU and timeout to 600 seconds. A 2 GiB available-host-memory check before launch and every 200 ms during execution is a stop condition. It cannot prevent allocations between samples. Ctrl+C stops the current worker.
+
+Completed cases with intact nonempty files are skipped on rerun. The key includes settings and file stamps for the CLI, HartsyInference assemblies and declared inputs. Use a fresh output directory after changing environment, device, cache state, undeclared inputs or other dependencies. Failed runs keep separate logs. The exit code is 1 if a case fails or cannot run.
+
+`result.json` records exit status, elapsed wall time, sampled process peak working set and private bytes. A short-lived worker can finish between samples. These figures exclude child processes and GPU allocations. Completion requires a zero exit code and a nonempty output with the expected extension. Compare hashes or run a numerical parity test separately.
+
+## Warm requests and device forecasts
+
+Use the same local checkpoint and explicitly name the backend to run two load, reuse and unload cycles.
+
+```powershell
+dotnet run -c Release --project tools/MemoryCampaign -- warm <local.gguf> cpu
+dotnet run -c Release --project tools/MemoryCampaign -- preview <paths.csv> <results.jsonl> <model-root> cuda
+```
+
+The warm check compares the planned and loaded device and mode, requires a stable greedy output digest, and checks that no placement remains after unloading. Per-request memory samples are taken at completion. They are distinct from the process peaks reported by the separate case runner. The backend argument to preview defaults to CPU.
+
+See [local verification](VERIFICATION.md), [CUDA evidence](CUDA.md) and the [Auto placement review](AUTO_PLACEMENT.md) for coverage and omissions.
+
+[COVERAGE.csv](COVERAGE.csv) lists the 324 catalog keys from the December 26 local scan, grouped by modality, model ID and variant. Missing counts are for the best catalog root. A CUDA forecast is included only for a matching key and local candidate path. A blank field means no matching observation. The CUDA sweep also included standalone headers and duplicate fixtures, so its 136 cases do not correspond one-to-one with catalog rows. It returned 62 resident, 13 streamed, 19 infeasible and two unknown forecasts. Another 38 only resolved a path. Two old build-tree fixtures disappeared between inventory and assessment.
+
+The same 136 inputs ran again on the shared machine with engine commit `6c87a4197`. The CUDA probe reported about 3.93 GiB free. The later CUDA results were 25 resident, nine streamed, 60 infeasible and two unknown. CPU reported nine resident, four infeasible and 83 unknown. Each backend had 38 resolution-only checks and the same two missing files. `CudaSharedPreview` and `CpuSharedPreview` record those later forecasts where the selected path matched. The two CUDA snapshots used different free budgets and builds. They demonstrate how decisions vary under pressure. Neither snapshot certifies execution.
+
+Of the 324 distinct catalog keys, 48 had CLI attempts. There were 34 completed across nine modalities, 12 timeouts, one pressure stop and one dispatch failure. The two Nanbeige completions confirm execution only. Of 276 keys without CLI attempts, 213 were unresolved, 45 had catalog paths, 13 had explicit candidate paths only and five had incomplete catalog paths. These are catalog keys, not a count of unique runnable models on disk. Checkpoint-level coverage is incomplete.

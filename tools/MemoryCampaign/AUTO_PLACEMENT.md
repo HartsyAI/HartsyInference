@@ -1,0 +1,81 @@
+# Auto placement review
+
+This work started at HartsyInference `639a1ceb65838de620b1c5d957a6f315b8f861b7`. See the [client controls](../../docs/MULTI_GPU.md), [offline campaign](README.md), [CPU evidence](VERIFICATION.md) and [CUDA results](CUDA.md). An accepted memory forecast is specific to the request, backend and current free readings.
+
+## Reference implementations
+
+| Pinned source | Behavior examined | Hartsy implementation |
+|---|---|---|
+| llama.cpp [fit.cpp](https://github.com/ggml-org/llama.cpp/blob/3bc92c8914db251f1eab3c01feddd2162ec3a71c/common/fit.cpp) and [multi-GPU guide](https://github.com/ggml-org/llama.cpp/blob/3bc92c8914db251f1eab3c01feddd2162ec3a71c/docs/multi-gpu.md) | Project model and context buffers per device, allow per-device margins and adjust automatic settings within constraints. Separate layer distribution from tensor splitting and expert overrides. | Hartsy already had a GGUF demand reader, a split planner and Qwen4 expert stages. The ordinary transformer loader now accepts the planner's byte-weighted stage boundaries. Qwen35 hybrid execution remains single-device. RAM and Windows commit are additional checks. |
+| ComfyUI [model management](https://github.com/Comfy-Org/ComfyUI/blob/3640a9fa3db75e9cfc47a5f6f80e20f0ed6008ed/comfy/model_management.py) and [model patcher](https://github.com/Comfy-Org/ComfyUI/blob/3640a9fa3db75e9cfc47a5f6f80e20f0ed6008ed/comfy/model_patcher.py) | Inference headroom, reuse loaded models, partial loading and unloading, pinned buffers. | Hartsy already had a residency ledger, phase unloading and block streaming. The new process-wide reservations cover pending allocations for participating loaders. Image and video use the requested geometry for activation admission. Warm hybrid text forecasts account for the retained cache separately from the cost of growth. |
+| Strata [GPU placement](https://github.com/Niko1221/Strata/blob/464a7bde8c67caf98a65a971fa8bc9856720941c/engine/include/strata/mgpu/placement.hpp) and [RAM copies](https://github.com/Niko1221/Strata/blob/464a7bde8c67caf98a65a971fa8bc9856720941c/engine/include/strata/core/resident_ram_copy.hpp) | Keep useful experts near execution, limit owned host copies and distinguish GPU and host execution. | Hartsy reuses the CUDA expert cache and file-backed GGUF weights. Qwen35 MoE can use a bounded GPU cache, limited pinned copies and mapped misses. Disabling CPU expert computation selects GPU uploads for misses. This is a separate C# implementation. |
+
+These are source comparisons. No upstream timing measurements were made on matched hardware.
+
+## Qwen regression
+
+The [public header](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/a483e9e6cbd595906af30beda3187c2663a1118c) for UD-Q4_K_XL describes `qwen35moe`, 40 blocks, 256 routed experts per layer and top 8 routing. The 22,360,456,160 byte file rounds to 20.8 GiB. The earlier 2.5 multiplier predicts 52.1 GiB. This is a representative file. The original reporter's exact file and GPU configuration remain unknown.
+
+`HybridMemoryTests` reconstructs 733 tensor descriptors, including Q4_K, Q5_K, Q6_K, Q8_0 and F32. Its 11 GiB GPU and 36.4 GiB RAM readings are synthetic. The CPU route widens quantized projections. A packed backend retains supported blocks. The loader and profile share the promotion rules for projections, host vectors, convolutions and embedding gathers. The host check compares conversion with execution, charging copied untiled projections, widening scratch, recurrent state, KV and optional projector copies. An offloaded plan also accounts for missed expert layers and pinned copies. A storage-disabled plan reserves space for the mapped weights. On Windows, commit is checked independently. File-backed reads may fault and the OS still controls page residency.
+
+## Preview and model replacement
+
+Placement probes can reuse parsed GGUF headers through a bounded weak cache. Each open checks the raw header digest of every shard it reads. A cached entry contains no mapped handle, tensor data, user prompt or memory reading. The Qwen3.5 image path shares the generator’s template tail, splice layout and encoder resize. Text-only transformer forecasts use the embedded tokenizer when present. Other paths flag assumed context.
+
+For Windows GPUs the inventory reads [NVML device memory](https://docs.nvidia.com/deploy/nvml-api/latest/api/group__nvmlDeviceQueries.html) by CUDA UUID where available. It uses the smaller of free physical memory and the CUDA budget. If NVML is missing the physical reading is null and CUDA still supplies its allocation budget. During hybrid rechecks the backend can reclaim its own unused pool pages. Zero free bytes remains a valid reading.
+
+On a single CUDA slot, the provisional replacement budget includes only weight bytes reported by that slot’s own backend while idle. The engine replans from live readings after release. It does not credit other models’ host allocations, split stages or a global GPU pool. A warm expert request reserves capacity for cache growth after subtracting actual device occupancy and owned pinned copies. A Windows commit shortage can select a smaller automatic GPU expert cache while leaving explicit GPU-only placement intact.
+
+## Executor and coverage limits
+
+| Route | Admission and execution | Evidence still needed |
+|---|---|---|
+| Qwen35 dense and MoE GGUF | Single CUDA device, profiled CPU expansion, resident Vulkan with the backend's packed format list. Auto can choose an allowed GPU and can fall back to CPU on an unpinned Auto backend. A typed upload OOM can reduce an automatic expert cache once before generation. | Real 35B and other mixed-quant MoE loads, cache hit ratios, storage bandwidth, sustained concurrent traffic, F16 KV growth and large media prompts. No recurrent multi-device split. |
+| Ordinary CUDA transformers | Single, supported MoE CPU offload and contiguous byte-weighted layer splits. Exact profiles charge the final head, KV and a full prefill per stage. Forced devices and ratios constrain selection. | Live multi-GPU timing and memory traces, shared memory, peer-link scoring, independent tensor-parallel forecasts. Conservative packed host guard retained. |
+| Qwen4 | Existing per-layer expert, attention and recurrent-state calculations used for CUDA stages. Unsupported per-stage cache overrides or ratios produce a diagnostic. | Multi-GPU execution with this patch, cold image tower and storage traces. |
+| Image and video | Existing recipe profiles and streaming floors, phase claims under device gates, explicit retention, host and GPU budgets. | Profiles for header-only recipes, per-device caps on sharded recipes, allocator enforcement and eviction under sustained concurrency. |
+| Audio and other services | Known audio runner sizes participate in admission. Existing specialized profiles and fallback paths remain. Unsupported restrictions on participating paths are rejected. | Dedicated profiles and executor integration for the rest of the catalog, real runs per checkpoint and all backends. |
+
+The policy expresses admission limits. It cannot force a driver allocation limit, guarantee that a mapped page stays resident, or make another process release memory. Candidate preference is deterministic and favors resident execution. A calibrated latency model, storage prefetch tuning, automatic context reduction and general allocator recovery remain open. The planner does not intentionally cut a requested prompt or response to fit. The supported projections still depend on backend workspace estimates and incomplete media-token information outside the single-image Qwen35 path.
+
+## Test evidence
+
+Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 without diagnostics. Each test project is counted once per filter using the latest completed run for that project. The CPU lane excludes synthetic smoke, integration, GPU integration, GPU benchmarks, GPU reproductions, slow tests and real network access. The CUDA lane selects GPU integration without real network access. The runs span development builds of this branch. In particular the first CUDA runs preceded later cache, image and switch accounting edits. Skips include unavailable models, GPUs and optional fixtures.
+
+| CPU lane | Passed | Skipped |
+|---|---:|---:|
+| Core | 1,189 | 2 |
+| ModelAssets | 646 | 4 |
+| LLM | 2,037 | 14 |
+| Engine | 3,250 | 33 |
+| API | 320 | 10 |
+| CLI | 257 | 9 |
+| Diffusion | 1,788 | 20 |
+| Audio | 1,179 | 21 |
+| ThreeD | 1,457 | 1 |
+| Vision | 217 | 1 |
+| Vision.Dinov3 | 55 | 0 |
+| Voice | 63 | 0 |
+| World | 89 | 0 |
+| WorldViewer | 34 | 0 |
+| WorldViewer.Avalonia | 3 | 0 |
+| **Total** | **12,584** | **115** |
+
+The model-free checks include the packed and expanded forecasts, tied Q8 embedding execution with a partial kernel set, replacement of a GGUF shard under the same timestamp, device selection, exact split cuts, warm cache growth, missing telemetry, atomic admission, release, retry selection and retention. The small Q8 file caught a hidden-state path that tried to read a packed table directly. It now uses the same gather as generation. A fake runner retention test originally depended on available host RAM during concurrent jobs. It now injects the ample host reading the test requires. The CPU totals exclude the separate live generation, component and reference checks.
+
+The last engine run used serial collections after one parallel run failed the wall-clock assertion in `DuplexVoiceSessionTests.ASlowFrame_IsLateForNoLead_AndOnTimeWithEnoughLead`. It passed without changes to the assertion. The CPU totals above use the completed serial run.
+
+| GPU integration lane | Passed | Skipped | Failed | Interrupted |
+|---|---:|---:|---:|---:|
+| Core | 210 | 3 | 0 | 0 |
+| LLM | 703 | 36 | 0 | 0 |
+| Engine | 59 | 88 | 0 | 0 |
+| Vision | 14 | 0 | 0 | 0 |
+| ThreeD | 32 | 7 | 0 | 0 |
+| Diffusion | 188 | 61 | 1 | 1 |
+| Audio | 51 | 13 | 0 | 1 |
+| **Total** | **1,257** | **208** | **1** | **2** |
+
+The GPU integration filter includes both CUDA and Vulkan tests. The first parallel diffusion attempt was excluded. The serial diffusion and audio runs hit inactivity limits during `WanActivationPeakGpuTests.TheForwardsActivationsFitTheirReserve` and the real-checkpoint YuE2 LoRA swap. The remaining cases ran separately with the earlier test sequences excluded. Neither interrupted test has a verdict. The integration counts exclude separate CLI checks, the two-card reference and diagnostic reruns.
+
+The GPU failure is `MovieRollVaeGpuTests.Cuda_PipelineDecode_ReadsNothingBackAndPrintsTheMaxErrorAgainstCpu`. Rerunning the same test assembly and tiny fixtures against both the base and the revised runtime produced the same maximum absolute error of 0.003169 at element 92187 of 96768. Both measured 0.124251232 on CPU and 0.12742044 on CUDA. The test threshold remains 0.0025. The numerical discrepancy is unresolved.
