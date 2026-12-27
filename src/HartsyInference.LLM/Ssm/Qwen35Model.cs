@@ -120,7 +120,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private readonly bool[] _stateOnDevice;
     // Regular-attention layers' KV cache (unused slots for linear-attn layers are simply never touched).
     // ISsmModel has no "expected max length" input, so this is a practical fixed cap, not a general solution.
-    private const int MaxAttnSeqLen = 8192;
+    internal const int MaxAttnSeqLen = 8192;
     private FixedKvCache _kvCache;
     private readonly int _baseContext;   // the capacity the model was built with: a reservation never goes below it, so a request that fits it runs on the cache it always had
     private readonly AttentionLayer? _attn;   // the attention operator and KV stage of every full-attention layer; null when there are none
@@ -402,7 +402,24 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     /// <param name="maxSequenceLength">Tokens the full-attention KV caches hold; the default is the fixed 8192 every earlier caller got.</param>
     /// <param name="dequantizeToF32">Expands every quantized weight to F32 at load, for a backend that cannot multiply by quantized weights (the CPU).
     /// The expansion is the whole model in F32, so it is for a backend that can hold that; the engine checks the host RAM first.</param>
-    public static Qwen35Model Load(string ggufPath, int maxSequenceLength = MaxAttnSeqLen, bool dequantizeToF32 = false)
+    public static Qwen35Model Load(string ggufPath, int maxSequenceLength = MaxAttnSeqLen, bool dequantizeToF32 = false) =>
+        Load(ggufPath, maxSequenceLength, dequantizeToF32, null);
+
+    /// <summary>Whether the backend needs this stored projection widened at load.</summary>
+    public static bool ExpandProjection(DType type, bool expandAll, IReadOnlySet<DType>? supported) =>
+        type.IsQuantized && (expandAll || (supported is not null && !supported.Contains(type)));
+
+    /// <summary>Host math reads vectors and convolution kernels as single precision.</summary>
+    public static bool NeedsHostFloat(string name, int rank) =>
+        name.Contains("ssm_conv1d", StringComparison.Ordinal)
+        || (rank != 2 && !name.Contains("_exps", StringComparison.Ordinal));
+
+    /// <summary>Whether the embedding gather needs a second, host-side table.</summary>
+    public static bool NeedsEmbeddingCopy(DType type, bool loop) =>
+        type != DType.F32 && type != DType.F16 && type != DType.BF16 && !(type.IsQuantized && loop);
+
+    /// <summary>Loads with the device's exact packed format set.</summary>
+    internal static Qwen35Model Load(string ggufPath, int maxSequenceLength, bool dequantizeToF32, IReadOnlySet<DType>? supported)
     {
         // QUANT-RESIDENT load (2026-07-24): weights stay in their GGUF quantization so every
         // backend.Linear dispatches the fused quant GEMV / dp4a decode paths — the previous
@@ -416,11 +433,11 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         try
         {
             Dictionary<string, Tensor> w = GgufModelLoader.RelabelRank2ToPyTorchOrder(handle.Weights);
-            if (dequantizeToF32)
+            if (dequantizeToF32 || supported is not null)
             {
                 foreach (string key in w.Keys.ToList())
                 {
-                    if (!w[key].DType.IsQuantized) continue;
+                    if (!ExpandProjection(w[key].DType, dequantizeToF32, supported)) continue;
                     Tensor f32 = GgufDequantizer.Dequantize(w[key], DType.F32);
                     expanded.Add(f32);
                     w[key] = f32;
@@ -436,20 +453,22 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             //    which the conv indexing comments assume — taken from the pre-relabel dict).
             foreach (string key in w.Keys.ToList())
             {
-                if (key.Contains("ssm_conv1d"))
+                if (key.Contains("ssm_conv1d", StringComparison.Ordinal))
                 {
                     Tensor conv = handle.Weights[key];
                     w[key] = conv.DType == DType.F32 ? conv
                         : conv.DType.IsQuantized ? GgufDequantizer.Dequantize(conv, DType.F32)
                         : conv.CastTo(DType.F32);
+                    if (!ReferenceEquals(w[key], conv)) converted.Add(w[key]);
                 }
-                else if (w[key].Shape.Rank != 2 && w[key].DType != DType.F32 && !key.Contains("_exps", StringComparison.Ordinal))
+                else if (NeedsHostFloat(key, w[key].Shape.Rank) && w[key].DType != DType.F32)
                 {
                     // Stacked MoE expert tensors (`ffn_*_exps`, rank-3) are the ONE exception: they stay quantized so
                     // the per-expert Linears keep the dp4a path — dequantizing 256 experts to F32 would be ruinous
                     // (35B → ~140GB). They are split into per-expert quant views below (quant-safe byte-range slices).
                     Tensor t = w[key];
                     w[key] = t.DType.IsQuantized ? GgufDequantizer.Dequantize(t, DType.F32) : t.CastTo(DType.F32);
+                    converted.Add(w[key]);
                 }
             }
             // Embedding gather runs host-side over F32 rows: keep a dedicated F32 copy; the dict
@@ -457,15 +476,13 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             // A SenseNova-Loop model never graph-decodes (its mHC runs on the host), so nothing else needs the whole table in F32 and a gather
             // dequantizes just the rows it reads: 4 GB of host memory the 9B file does not take.
             Tensor embQ = w["token_embd.weight"];
-            bool gatherQuantizedRows = embQ.DType.IsQuantized
-                && string.Equals(handle.Metadata.GetString("general.architecture"), SenseNovaLoopArchitecture, StringComparison.OrdinalIgnoreCase);
-            // An F16 or BF16 table is read row by row as it is, as on the Hugging Face route: no F32 copy (2.8 GiB for a 248 K-token, 3072-wide table).
-            bool gatherStoredRows = embQ.DType == DType.F16 || embQ.DType == DType.BF16;
-            if (!gatherQuantizedRows && !gatherStoredRows)
+            bool loopGather = string.Equals(handle.Metadata.GetString("general.architecture"), SenseNovaLoopArchitecture,
+                StringComparison.OrdinalIgnoreCase);
+            if (embQ.DType == DType.F32) w["__embed_f32"] = embQ;
+            else if (NeedsEmbeddingCopy(embQ.DType, loopGather))
             {
-                Tensor embF32 = embQ.DType == DType.F32 ? embQ
-                    : embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32)
-                    : embQ.CastTo(DType.F32);
+                Tensor embF32 = embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32) : embQ.CastTo(DType.F32);
+                converted.Add(embF32);
                 w["__embed_f32"] = embF32;
             }
             GgufMetadata m = handle.Metadata;
@@ -1320,6 +1337,10 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _kvCache.Dispose();
         foreach (Tensor t in _mhcDeviceTensors) t.Dispose();
+        foreach (Tensor? tensor in _convHistT) tensor?.Dispose();
+        foreach (Tensor? tensor in _deltaStateT) tensor?.Dispose();
+        _graphCos?.Dispose();
+        _graphSin?.Dispose();
         _handle?.Dispose();
         foreach (Tensor t in _ownedTensors) t.Dispose();
     }

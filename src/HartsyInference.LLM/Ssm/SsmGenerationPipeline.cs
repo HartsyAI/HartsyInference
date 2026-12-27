@@ -22,12 +22,19 @@ public sealed class SsmGenerationPipeline
     private bool _graphTablesRefused;   // the device would not keep the graph-decode tables resident: this pipeline decodes eagerly
 
     public SsmGenerationPipeline(ISsmModel model, ILlmTokenizer tokenizer, IBackend backend, IChatTemplate? template = null)
+        : this(model, tokenizer, backend, template, preload: true)
+    {
+    }
+
+    /// <summary>Skips opportunistic preloading when the placement already owns device residency.</summary>
+    public SsmGenerationPipeline(ISsmModel model, ILlmTokenizer tokenizer, IBackend backend, IChatTemplate? template, bool preload)
     {
         _model = model;
         _tokenizer = tokenizer;
         _backend = backend;
         _template = template ?? new ChatMlTemplate();
         _stopIds = [.. tokenizer.StopIds];
+        if (!preload) return;
         // Headroom-guarded weight preload (same as TextGenerationPipeline): the SSM decode loop otherwise
         // re-uploads weights every step — 10.4 s of PCIe churn in a 32-token qwen3.5 run.
         try

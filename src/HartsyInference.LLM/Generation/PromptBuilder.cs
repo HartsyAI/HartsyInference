@@ -4,7 +4,7 @@ using HartsyInference.ModelAssets.Tokenizers;
 namespace HartsyInference.LLM.Generation;
 
 /// <summary>Shared prompt-id construction for the token-in generation pipelines (transformer + SSM): raw ids pass through, messages go through the chat template (with the request's system prompt prepended when they lack a leading system turn), and a bare prompt is wrapped into a one-turn user (+ optional system) message before templating.</summary>
-internal static class PromptBuilder
+public static class PromptBuilder
 {
     public static int[] BuildPromptIds(GenerationRequest request, ILlmTokenizer tokenizer, IChatTemplate template)
     {

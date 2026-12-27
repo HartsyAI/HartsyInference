@@ -143,7 +143,7 @@ public sealed class GgufLanguageModel : IDisposable
     };
 
     /// <summary>Compiles the model's own Jinja <c>chat_template</c> when present, but stays tolerant: some models ship templates using constructs the engine doesn't support (Python slicing), so falls back to ChatML (when the tokenizer has <c>&lt;|im_start|&gt;</c>/<c>&lt;|im_end|&gt;</c>) or <see cref="RawCompletionTemplate"/> rather than failing the whole load — a bare <see cref="GenerationRequest.Prompt"/> should never crash regardless of what turn format the model natively wants.</summary>
-    internal static IChatTemplate BuildTemplate(GgufMetadata meta, ILlmTokenizer tokenizer)
+    public static IChatTemplate BuildTemplate(GgufMetadata meta, ILlmTokenizer tokenizer)
     {
         IChatTemplate ChatMlOrRaw() =>
             tokenizer.SpecialId("<|im_start|>") is not null && tokenizer.SpecialId("<|im_end|>") is not null

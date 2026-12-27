@@ -100,7 +100,7 @@ public static class CudaMoeOffload
         if (offload.CacheBase is not CudaExpertCache cache) return 0;
         if (cache.AutoHostCopyExpertBytes <= 0) return cache.HostCopyCapBytes;
         long available = SpareHostBytes(HostMemoryInfo.AvailableBytes() ?? 0, cache.HostCopyBytesHeld);
-        long cap = AutoHostCopyCap(cache.AutoHostCopyExpertBytes, cache.BudgetBytes, available);
+        long cap = Math.Min(cache.HostCopyLimitBytes, AutoHostCopyCap(cache.AutoHostCopyExpertBytes, cache.BudgetBytes, available));
         long before = cache.HostCopyCapBytes;
         if (cap != before)
         {

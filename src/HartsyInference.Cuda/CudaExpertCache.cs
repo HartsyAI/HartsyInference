@@ -52,6 +52,17 @@ public sealed class CudaExpertCache : ExpertCacheBase
     /// <summary>Host bytes the cache's owned miss copies hold now (what a change to <see cref="HostCopyCapBytes"/> frees).</summary>
     internal long HostCopyBytesHeld => _streaming.HostCopyBytesHeld;
 
+    /// <summary>Limits miss copies for the lifetime of this placement, including after cache rebalancing.</summary>
+    public void LimitHostCopies(long bytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(bytes);
+        HostCopyLimitBytes = Math.Min(HostCopyLimitBytes, bytes);
+        HostCopyCapBytes = Math.Min(HostCopyCapBytes, HostCopyLimitBytes);
+    }
+
+    /// <summary>Maximum allowed by this placement even when later device budget changes free more RAM.</summary>
+    internal long HostCopyLimitBytes { get; private set; } = long.MaxValue;
+
     /// <summary>The expert bytes the automatic miss host-copy cap is sized from (set by <c>CudaMoeOffload.EnableMissHostCopies</c>); 0 when the cap
     /// is fixed by a knob or not set, so it is not recomputed when the budget changes.</summary>
     internal long AutoHostCopyExpertBytes { get; set; }
