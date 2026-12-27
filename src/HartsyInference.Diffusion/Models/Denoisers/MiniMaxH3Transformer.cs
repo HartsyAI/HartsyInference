@@ -738,7 +738,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
     /// <paramref name="duoAdalnTableRows"/> (Duo forwards only) reads the block's modulation from its precomputed table; see <see cref="Adaln"/>.</summary>
     private void ForwardNamedBlock(IBackend backend, ref Tensor h, Tensor tEmb, Tensor modIndex,
         Tensor cos, Tensor sin, string p, int chunkRows, BlockAttention attention = default, int[]? duoAdalnTableRows = null,
-        Tensor? projected = null)
+        Tensor? projected = null, AttentionLayer? tiledAttention = null)
     {
         int seq = (int)h.Shape[0];
         // A bias must run on the route it was built for. A dense bias on the chunked route, or a tile builder on the dense
@@ -770,7 +770,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             branch = attention.Run is not null ? attention.Run(modulated)
                 : attention.SparseSession is not null
                 ? AttentionSparse(backend, modulated, $"{p}.attn", cos, sin, attention.SparseSession)
-                : chunkedRoute ? AttentionChunked(backend, modulated, $"{p}.attn", cos, sin, chunkRows, attention.TiledBias)
+                : chunkedRoute ? AttentionChunked(backend, modulated, $"{p}.attn", cos, sin, chunkRows, attention.TiledBias, tiledAttention ?? _attention)
                     : Attention(backend, modulated, $"{p}.attn", cos, sin, attention.DenseBias);
             modulated.Dispose();
             modulated = null;
@@ -1149,7 +1149,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
     /// <see cref="Attention"/> path so small/legacy-path calls stay bit-identical (chunked GEMMs pick different
     /// cuBLASLt algorithms and are not bitwise equal to a single full-width GEMM).</summary>
     private Tensor AttentionChunked(IBackend backend, Tensor x, string prefix, Tensor? cos, Tensor? sin, int chunkRows,
-        Func<int, int, Tensor>? biasTile = null)
+        Func<int, int, Tensor>? biasTile, AttentionLayer layer)
     {
         int seq = (int)x.Shape[0];
         int heads = _config.NumAttentionHeads, hd = _config.AttentionHeadDim, inner = heads * hd;
@@ -1232,7 +1232,7 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
                     Tensor? tileMask = biasTile?.Invoke(r0, c);
                     // Through the layer, as the dense Attention goes, so its numerics, refusals and profiler scope apply here
                     // too. kFull and vFull serve every chunk, so nothing is consumed; attnChunk is written in place.
-                    _attention.AttendHeadMajorOperands(backend, qc, kFull, vFull, new AttentionCallContext { Bias = tileMask },
+                    layer.AttendHeadMajorOperands(backend, qc, kFull, vFull, new AttentionCallContext { Bias = tileMask },
                         OperandOwnership.None, output: attnChunk);
                     using Tensor merged = new Tensor(new TensorShape(c, inner), DType.F32);
                     backend.Permute0213(merged, attnChunk, heads, c, hd);

@@ -1,4 +1,6 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 
@@ -11,6 +13,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
     {
         private readonly MiniMaxH3Transformer _model;
         private readonly IBackend _backend;
+        private readonly AttentionLayer _tiledAttention;
         private readonly Layer[] _layers;
         private readonly Tensor?[] _times = new Tensor?[JitWorldSampler.Steps];
         private bool _disposed;
@@ -19,6 +22,10 @@ public sealed unsafe partial class MiniMaxH3Transformer
         {
             _model = model;
             _backend = backend;
+            // Keep the shared transformer, the text refiner and dense calls on their original contract.
+            _tiledAttention = EngineKnobs.JitWorldBf16.Value
+                ? new AttentionLayer(model.SelfAttention.Config with { AllowBf16 = true })
+                : model.SelfAttention;
             _layers = new Layer[model.Config.NumLayers];
             for (int i = 0; i < _layers.Length; i++)
             {
@@ -71,7 +78,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
                     using MappedTensorPrefetch.Batch read = staged.Count > 0 && i + 1 < _layers.Length && _layers[i + 1].Ready
                         ? MappedTensorPrefetch.Begin(_layers[i + 1].Body, 1) : default;
                     _model.ForwardNamedBlock(_backend, ref stream, time, indices, cos, sin, layer.Prefix,
-                        route.ChunkRows, attention, projected: layer.Rows[step]);
+                        route.ChunkRows, attention, projected: layer.Rows[step], tiledAttention: _tiledAttention);
                 }
                 finally
                 {

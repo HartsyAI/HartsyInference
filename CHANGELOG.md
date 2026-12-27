@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.551
+
+- JiT-World supports opt-in BF16 attention for tiled recording blocks with `numerics.jitWorldBf16`.
+
 ## alpha.550
 
 - JiT-World can reuse attention masks across layers when host and device memory allow.
