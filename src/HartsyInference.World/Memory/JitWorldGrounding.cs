@@ -1,5 +1,9 @@
 using System.Numerics;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Numerics;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Vae;
 
 namespace HartsyInference.World.Memory;
 
@@ -71,6 +75,39 @@ public sealed record JitWorldGrounding(byte[] Rgb, bool[] Regions)
             }
         }
         return new JitWorldGrounding(rgb, regions);
+    }
+
+    /// <summary>Pack a recording's 17-frame box control as 1,950 H3 rows. The upstream VAE sees a
+    /// 22-frame sequence after tail padding, so the seeded noise has seven time positions per channel.</summary>
+    public Tensor EncodeBoxRows(IBackend backend, MiniMaxH3VideoVaeEncoder encoder, CancellationToken cancel = default)
+    {
+        if (Rgb is null || Rgb.Length != FrameBytes * JitWorldHistorySelector.FramesPerBlock)
+            throw new InvalidOperationException("Expected 17 RGB control frames.");
+        return EncodeRows(backend, encoder, Rgb, 7, Groups, cancel);
+    }
+
+    /// <summary>Pack the first frame as 390 H3 rows. The reference repeats this image for 124 frames before
+    /// taking position zero, so retain the 37-position noise stride without encoding seven unused chunks.</summary>
+    public static Tensor EncodeReferenceRows(IBackend backend, MiniMaxH3VideoVaeEncoder encoder,
+        ReadOnlySpan<byte> rgb, CancellationToken cancel = default)
+    {
+        if (rgb.Length != FrameBytes) throw new ArgumentException("Expected a single 832 by 480 RGB frame.", nameof(rgb));
+        return EncodeRows(backend, encoder, rgb, 37, 1, cancel);
+    }
+
+    private static Tensor EncodeRows(IBackend backend, MiniMaxH3VideoVaeEncoder encoder, ReadOnlySpan<byte> rgb,
+        int positions, int tokens, CancellationToken cancel)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(encoder);
+        cancel.ThrowIfCancellationRequested();
+        MiniMaxH3VideoVaeConfig config = encoder.Config;
+        if (config.ClipLength != 17 || config.TokenDrop != 3 || config.TokensChunkSize != Groups
+            || config.VaeRatio != 16 || config.LatentChannels != 24)
+            throw new ArgumentException("Expected the H3 Ref2VA video encoder.", nameof(encoder));
+        using Tensor noise = TorchCompatibleNoise.Randn(new TensorShape([1L, 24, positions, Height / 16, Width / 16]), 42);
+        using Tensor latent = encoder.EncodeSampledPrefix(backend, rgb, Width, Height, noise, tokens, cancel);
+        return MiniMaxH3Latents.PackVideo(latent, new MiniMaxH3Config());
     }
 
     private static void Draw(Span<byte> image, JitWorldBox box, (byte R, byte G, byte B) color)
