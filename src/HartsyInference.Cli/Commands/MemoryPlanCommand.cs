@@ -39,6 +39,10 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         [Description("Built-in speech voice, as for speak. Omit to use the selected model's default.")]
         public string? Voice { get; init; }
 
+        [CommandOption("--vision-mode")]
+        [Description("BiRefNet operation, matting (default) or removebg. The latter also creates an RGB composite.")]
+        public string? VisionMode { get; init; }
+
         [CommandOption("--confidence")]
         [Description("SAM 3 score threshold for matching a cached runner. Defaults to 0.25.")]
         public double? Threshold { get; init; }
@@ -127,6 +131,10 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
                 throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
             if (Voice is not null && Modality != Modality.Speech)
                 throw new ArgumentException("--voice requires a speech preview.");
+            Engine.Requests.VisionMode? vision = VisionMode is null ? null : GenerationDispatch.ParseVisionMode(VisionMode);
+            if (vision is not null && (Modality != Modality.Vision ||
+                vision is not (Engine.Requests.VisionMode.Matting or Engine.Requests.VisionMode.BackgroundRemoval)))
+                throw new ArgumentException("--vision-mode requires a BiRefNet vision preview with matting or removebg.");
             if (Modality == Modality.Speech && ModelPath is not null)
                 throw new ArgumentException("Speech previews use a catalog selector. Omit --model-path.");
             if (Modality == Modality.Transcribe && ModelPath is not null)
@@ -172,6 +180,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
                 Text = text,
                 Memory = policy,
                 Voice = Voice,
+                VisionMode = vision,
                 Threshold = Threshold,
                 Duration = Duration,
                 CfgScale = CfgScale,

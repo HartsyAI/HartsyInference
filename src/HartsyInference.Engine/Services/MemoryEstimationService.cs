@@ -48,6 +48,9 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             if (!VisionService.IsSam3(spec)) throw new ArgumentException("A score threshold requires a SAM 3 preview.");
             VisionRequestValidator.CheckThreshold(threshold);
         }
+        if (request.VisionMode is { } operation && (spec.Modality != Modality.Vision || !VisionService.IsBiRefNet(spec)
+            || operation is not (VisionMode.Matting or VisionMode.BackgroundRemoval)))
+            throw new ArgumentException("A vision mode requires a BiRefNet matting or background removal preview.");
         if (request.VideoInput is not null && spec.Modality != Modality.Video)
             throw new ArgumentException("Initial image dimensions require a video preview.");
         if (spec.Modality != Modality.Vision) return (spec, request);
@@ -67,6 +70,16 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             : Fibo2EditImages.TrainedSize(request.Width, request.Height);
         ModelSpec image = ovb ? OvbPerception.ImageSpecFor(spec) : spec with { Modality = Modality.Image };
         return (image, request with { Width = width, Height = height });
+    }
+
+    /// <summary>Use the same checkpoint selection, request geometry and cache state for both preview calls.</summary>
+    private MemoryFit? VisionPreview(ModelSpec spec, MemoryEstimateRequest request, CancellationToken cancel)
+    {
+        if (spec.Modality != Modality.Vision) return null;
+        if (VisionService.IsSam3(spec))
+            return _engine.VisionInternal.AssessSam3(spec, request, PreviewTier(request.Vram));
+        return _engine.VisionInternal.AssessBiRefNet(spec, request, cancel)
+            ?? _engine.VisionInternal.AssessDa3(spec, request, cancel);
     }
 
     /// <inheritdoc/>
@@ -89,10 +102,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 Phases = [new MemoryPhase(MemoryComponent.Stage, weights.DeviceWeightBytes, weights.DecodeCacheBytes, 0, false)],
             });
         }
-        if (VisionService.IsSam3(spec))
-            return Task.FromResult(_engine.VisionInternal.AssessSam3(spec, request, PreviewTier(request.Vram)).Estimate!);
-        if (spec.Modality == Modality.Vision && _engine.VisionInternal.AssessDa3(spec, request, cancel) is { } da3)
-            return Task.FromResult(da3.Estimate!);
+        if (VisionPreview(spec, request, cancel) is { } vision)
+            return Task.FromResult(vision.Estimate ?? throw new NotSupportedException(vision.Reason));
         if (spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request))
         {
             PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true, vram: request.Vram, profiledCpu: true);
@@ -136,10 +147,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (spec.Modality == Modality.Transcribe) return Task.FromResult(AssessTranscription(spec, request));
         if (spec.Modality is Modality.Vision or Modality.Embedding)
         {
-            if (VisionService.IsSam3(spec))
-                return Task.FromResult(_engine.VisionInternal.AssessSam3(spec, request, PreviewTier(request.Vram)));
-            if (spec.Modality == Modality.Vision && _engine.VisionInternal.AssessDa3(spec, request, cancel) is { } da3)
-                return Task.FromResult(da3);
+            if (VisionPreview(spec, request, cancel) is { } vision)
+                return Task.FromResult(vision);
             bool profiled = spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request);
             PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true,
                 vram: request.Vram, profiledCpu: profiled);

@@ -1,6 +1,7 @@
 using System.Net;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using HartsyInference.API.Endpoints;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Placement;
@@ -19,6 +20,31 @@ namespace HartsyInference.API.Tests;
 /// <summary>Transport checks for per-request memory limits and the preview response.</summary>
 public sealed class MemoryEndpointTests
 {
+    [Theory]
+    [InlineData("matting", VisionMode.Matting)]
+    [InlineData("backgroundRemoval", VisionMode.BackgroundRemoval)]
+    public void BiRefNetMemoryPreviewForwardsVisionModeAndSourceSize(string mode, VisionMode expected)
+    {
+        JsonSerializerOptions web = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
+        MemoryPlanRequest preview = JsonSerializer.Deserialize<MemoryPlanRequest>(
+            $$"""{"model":"birefnet-512","modality":"vision","width":12000,"height":8000,"visionMode":"{{mode}}"}""", web)!;
+        MemoryEstimateRequest estimate = preview.ToEstimate();
+        Assert.Equal(expected, estimate.VisionMode);
+        Assert.Equal((12000, 8000), (estimate.Width, estimate.Height));
+    }
+
+    [Fact]
+    public void BiRefNetMemoryPreviewPreservesOmissionAndRejectsUnsupportedModes()
+    {
+        Assert.Null(new MemoryPlanRequest { Model = "birefnet", Modality = Modality.Vision, Width = 2, Height = 1 }.ToEstimate().VisionMode);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanRequest { Model = "text", VisionMode = VisionMode.Matting }.ToEstimate());
+        foreach (VisionMode mode in new[] { VisionMode.Depth, (VisionMode)999 })
+            Assert.Throws<ArgumentException>(() => new MemoryPlanRequest
+            {
+                Modality = Modality.Vision, Width = 2, Height = 1, Model = "birefnet", VisionMode = mode,
+            }.ToEstimate());
+    }
+
     [Fact]
     public void Sam3PreviewCarriesTheThresholdThatSelectsTheRunner()
     {

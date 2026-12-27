@@ -3,6 +3,7 @@ using HartsyInference.Cli.Commands;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
 using Spectre.Console.Cli;
 using Xunit;
 
@@ -10,6 +11,38 @@ namespace HartsyInference.Cli.Tests;
 
 public sealed class VisionMemoryCliTests
 {
+    [Theory]
+    [InlineData("matting", VisionMode.Matting)]
+    [InlineData("removebg", VisionMode.BackgroundRemoval)]
+    public void BiRefNetPreviewUsesTheVisionCommandOperations(string mode, VisionMode expected)
+    {
+        MemoryPlanCommand.Settings? parsed = null;
+        CommandApp app = new();
+        app.Configure(config =>
+        {
+            config.Settings.StrictParsing = true;
+            config.AddDelegate<MemoryPlanCommand.Settings>("plan", (_, settings) => { parsed = settings; return 0; });
+        });
+        Assert.Equal(0, app.Run(["plan", "--model", "birefnet-512", "--modality", "vision", "--vision-mode", mode,
+            "--width", "12000", "--height", "8000"]));
+        Assert.NotNull(parsed);
+        MemoryEstimateRequest estimate = parsed.Estimate();
+        Assert.Equal(expected, estimate.VisionMode);
+        Assert.Equal((12000, 8000), (estimate.Width, estimate.Height));
+    }
+
+    [Fact]
+    public void BiRefNetPreviewPreservesOmissionAndRejectsUnsupportedModes()
+    {
+        Assert.Null(new MemoryPlanCommand.Settings { Modality = Modality.Vision, Width = 2, Height = 1 }.Estimate().VisionMode);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { VisionMode = "matting" }.Estimate());
+        foreach (string mode in new[] { "detect", "invalid" })
+            Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings
+            {
+                Modality = Modality.Vision, Width = 2, Height = 1, Model = "birefnet", VisionMode = mode,
+            }.Estimate());
+    }
+
     [Fact]
     public void Sam3ConfidenceMatchesTheRunnerThreshold()
     {

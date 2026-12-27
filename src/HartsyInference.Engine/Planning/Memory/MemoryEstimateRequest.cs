@@ -13,6 +13,9 @@ namespace HartsyInference.Engine.Planning.Memory;
 public readonly record struct MemoryEstimateRequest(int Width, int Height, int? Frames = null, int Batch = 1,
     VramOverrides? Vram = null)
 {
+    /// <summary>Vision operation to estimate. A BiRefNet preview assumes matting when omitted.</summary>
+    public Requests.VisionMode? VisionMode { get; init; }
+
     /// <summary>Requested music duration in seconds. Null uses the recipe default.</summary>
     public double? Duration { get; init; }
 

@@ -20,7 +20,12 @@ internal sealed class BiRefNetV2Conv(bool gelu = false, int dilation = 1, float 
     {
         Tensor weight = w[$"{conv}.weight"];
         // The linear layers are the feed-forward ones of the context branches, a few KB each, so their reshaped copy costs nothing.
-        _weight = weight.Shape.Rank == 2 ? weights.Own(weight.CastTo(DType.F32).IntoShape(new TensorShape(weight.Shape[0], weight.Shape[1], 1, 1))) : weights.Take(weight);
+        if (weight.Shape.Rank == 2)
+        {
+            TensorShape shape = new(weight.Shape[0], weight.Shape[1], 1, 1);
+            _weight = weights.Transform(weight, shape, t => t.CastTo(DType.F32).IntoShape(shape));
+        }
+        else _weight = weights.Take(weight);
         _bias = w.TryGetValue($"{conv}.bias", out Tensor? bias) ? weights.Take(bias) : null;
         if (norm is null) return this;
         _normW = weights.Take(w[$"{norm}.weight"]);

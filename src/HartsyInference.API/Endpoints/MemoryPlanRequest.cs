@@ -20,6 +20,9 @@ public sealed class MemoryPlanRequest
     /// <summary>Built-in speech voice. Omit for the selected model's default.</summary>
     public string? Voice { get; init; }
 
+    /// <summary>BiRefNet operation, Matting or BackgroundRemoval. Omit for the default matte.</summary>
+    public VisionMode? VisionMode { get; init; }
+
     /// <summary>SAM 3 score threshold for matching a cached runner.</summary>
     public double? Threshold { get; init; }
 
@@ -75,6 +78,9 @@ public sealed class MemoryPlanRequest
             throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
         if (Voice is not null && Modality != Modality.Speech)
             throw new ArgumentException("Voice requires a speech preview.");
+        if (VisionMode is { } mode && (Modality != Modality.Vision ||
+            mode is not (Engine.Requests.VisionMode.Matting or Engine.Requests.VisionMode.BackgroundRemoval)))
+            throw new ArgumentException("visionMode requires a BiRefNet vision preview with Matting or BackgroundRemoval.");
         if (Modality == Modality.Speech && ModelPath is not null)
             throw new ArgumentException("Speech previews use a catalog selector. Omit the checkpoint path.");
         if (Modality != Modality.Text && Request is not null)
@@ -101,6 +107,7 @@ public sealed class MemoryPlanRequest
             Text = text,
             Memory = text?.Memory ?? Memory,
             Voice = Voice,
+            VisionMode = VisionMode,
             Threshold = Threshold,
             GridResolution = GridResolution ?? 0,
             VideoSwapModel = VideoSwapModel,

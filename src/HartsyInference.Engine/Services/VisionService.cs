@@ -1,6 +1,7 @@
 using HartsyInference.Core.Imaging;
 using System.Linq;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
 using System.Threading.Channels;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
@@ -102,6 +103,12 @@ public sealed partial class VisionService : IVisionService, IDisposable
             return Rmbg3(spec, request, cancel);
         }
         bool dinov3 = request.Mode == VisionMode.Embed && IsDinov3Embedding(spec);
+        if (request.Mode is (VisionMode.Matting or VisionMode.BackgroundRemoval) && IsBiRefNet(spec)
+            && StandaloneRunsOnCpu(request.Memory, request.Vram) && Backend is CpuBackend)
+        {
+            PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory, vram: request.Vram, profiledCpu: true);
+            return Task.Run(() => RunBiRefNetCpu(spec, request, cancel), cancel);
+        }
         bool da3 = request.Mode == VisionMode.Depth && (IsDepthAnything3(spec) || IsDepthAnything3SingleView(spec))
             || request.Mode == VisionMode.MetricDepth && !IsDepthPro2(spec) && IsDepthAnything3SingleView(spec);
         bool profiled = (dinov3 || da3) && StandaloneRunsOnCpu(request.Memory, request.Vram);
@@ -816,6 +823,11 @@ public sealed partial class VisionService : IVisionService, IDisposable
     {
         ImageData image = request.Image;
         float[] alpha = IsBiRefNet(spec) ? BiRefNetAlpha(spec, image) : RmbgAlpha(spec, image);
+        return BackgroundResult(image, alpha);
+    }
+
+    private static VisionResult BackgroundResult(ImageData image, float[] alpha)
+    {
         byte[] cutout = RmbgBackgroundRemover.CompositeOnGray(alpha, image.Rgb, image.Width, image.Height);
         return new VisionResult
         {
@@ -861,8 +873,11 @@ public sealed partial class VisionService : IVisionService, IDisposable
     {
         if (!IsBiRefNet(spec))
             throw NoModelFor(request.Mode, spec);
-        ImageData image = request.Image;
-        float[] matte = BiRefNetAlpha(spec, image);
+        return MattingResult(request.Image, BiRefNetAlpha(spec, request.Image));
+    }
+
+    private static VisionResult MattingResult(ImageData image, float[] matte)
+    {
         return new VisionResult
         {
             Image = new ImageData
@@ -877,7 +892,7 @@ public sealed partial class VisionService : IVisionService, IDisposable
     }
 
     /// <summary>True when <paramref name="spec"/> names a BiRefNet catalog row.</summary>
-    private static bool IsBiRefNet(ModelSpec spec) =>
+    internal static bool IsBiRefNet(ModelSpec spec) =>
         spec.Catalog?.Id is { } id && BiRefNetCatalog.Ids.Contains(id, StringComparer.Ordinal);
 
     /// <summary>Loads (or reuses) the BiRefNet checkpoint of <paramref name="spec"/> and runs it: the [0,1] foreground matte at the image's own resolution.</summary>
@@ -1244,6 +1259,7 @@ public sealed partial class VisionService : IVisionService, IDisposable
         _clipSeg.Dispose();
         _sam2.Dispose();
         lock (_sam3Lock) ReleaseSam3();
+        ReleaseBiRefNetCpu();
         _da3Gate.Wait();
         try
         {
@@ -1289,7 +1305,10 @@ public sealed partial class VisionService : IVisionService, IDisposable
     {
         get
         {
-            int depthModels, segmenters;
+            int depthModels, segmenters, matters;
+            _biRefNetGate.Wait();
+            try { matters = _biRefNetCpu.Count; }
+            finally { _biRefNetGate.Release(); }
             lock (_sam3Lock) segmenters = _sam3 is null ? 0 : 1;
             _da3Gate.Wait();
             try { depthModels = _da3Cache.Count; }
@@ -1298,7 +1317,7 @@ public sealed partial class VisionService : IVisionService, IDisposable
             {
                 return depthModels + _clipCache.Count + _siglipCache.Count + _dinov2Cache.Count + _dinov3Cache.Count + _depthCache.Count + _hedCache.Count + _lineartCache.Count + _normalBaeCache.Count
                     + _upernetCache.Count + _rmbgCache.Count + _birefnetCache.Count + _upscaleCache.Count + _depthPro2Cache.Count + _depthPro2FocalCache.Count
-                    + _embedLoaders.Count + _annotatorLoaders.Count + segmenters;
+                    + _embedLoaders.Count + _annotatorLoaders.Count + segmenters + matters;
             }
         }
     }
