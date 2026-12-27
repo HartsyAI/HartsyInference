@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.541
+
+- Added region-aware H3 denoising for the first JiT-World block.
+
 ## alpha.540
 
 - Added JiT-World box controls, regional attention masks and sampled H3 video conditioning.
