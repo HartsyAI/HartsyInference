@@ -31,12 +31,36 @@ internal static class MeshMemoryProfile
     /// <summary>Whether the request makes the engine matte its image: TRELLIS.2 and Pixal3D always matte an image without a usable alpha plane, and the models whose input the engine prepares do under <see cref="MeshPreprocess.Auto"/>.</summary>
     internal static bool Mattes(string id, MeshRequest request) =>
         request.Image is { } image && !MeshPreparationService.HasUsableAlpha(image)
-        && (id == MeshModelIds.Trellis2 || id == MeshModelIds.Pixal3D || MeshModelIds.IsIdol(id) || (request.Preprocess == MeshPreprocess.Auto && MeshPreparationService.UsesPreparation(id)));
+        && UsesMatter(id, request);
 
-    internal static void ValidatePolicy(MemoryPolicy limits)
+    private static bool UsesMatter(string id, MeshRequest request) =>
+        id == MeshModelIds.Trellis2 || id == MeshModelIds.Pixal3D || MeshModelIds.IsIdol(id)
+        || (request.Preprocess == MeshPreprocess.Auto && MeshPreparationService.UsesPreparation(id));
+
+    /// <summary>A generic mesh preview has no pixels. Do not promise a fit if the required
+    /// matting model can change that verdict. A native mesh plan has the actual image.</summary>
+    internal static MemoryFit WithInputAssumptions(string id, MeshRequest request, MemoryFit fit)
+    {
+        if (request.Image is not null || !UsesMatter(id, request) || fit.Estimate is not { } estimate) return fit;
+        long withMatte = checked(estimate.PeakResidentBytes + MatterWeightBytes);
+        if (fit.Verdict == MemoryFitVerdict.Resident && withMatte > fit.CapacityBytes)
+            return fit with
+            {
+                Verdict = MemoryFitVerdict.Unknown,
+                Reason = $"The input alpha is unknown. Without matting the recorded peak is {MemoryReservation.Size(estimate.PeakResidentBytes)}."
+                    + $" Matting raises it to {MemoryReservation.Size(withMatte)}, above the {MemoryReservation.Size(fit.CapacityBytes)} GPU budget."
+                    + " Plan with the input image to check whether matting is needed.",
+            };
+        return fit with
+        {
+            Reason = fit.Reason + $" This preview assumes usable alpha. Matting raises the recorded peak to {MemoryReservation.Size(withMatte)}.",
+        };
+    }
+
+    internal static void ValidatePolicy(MemoryPolicy limits, bool hostLoad = false)
     {
         if (limits.Mode is "offload" or "split" || limits.SplitMode is not null || limits.SplitRatios is not null
-            || limits.RamLimitBytes.HasValue || limits.RamReserveBytes.HasValue || limits.PinnedRamLimitBytes.HasValue
+            || (!hostLoad && (limits.RamLimitBytes.HasValue || limits.RamReserveBytes.HasValue)) || limits.PinnedRamLimitBytes.HasValue
             || !limits.AllowsStorage || !limits.AllowsCpuOffload || limits.Retention is not null)
             throw new NotSupportedException("The 3D loader supports device limits on models with a recorded peak. It cannot enforce the requested host, split, offload or retention restrictions.");
     }

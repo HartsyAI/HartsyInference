@@ -2,8 +2,7 @@ using HartsyInference.Core.Memory.Vram;
 
 namespace HartsyInference.Engine.Planning.Memory;
 
-/// <summary>The geometry and memory overrides a VRAM estimate is taken for — the subset of an image or video request
-/// that moves the memory peak, so a host can ask before it builds (or routes) the real request.</summary>
+/// <summary>Workload geometry and memory overrides for estimating a request before generation.</summary>
 /// <param name="Width">Output width in pixels.</param>
 /// <param name="Height">Output height in pixels.</param>
 /// <param name="Frames">Output frame count; null takes the video family's own default (and 1 for a still image), so
@@ -16,6 +15,9 @@ public readonly record struct MemoryEstimateRequest(int Width, int Height, int? 
 {
     /// <summary>Whether transcription also runs the speaker encoder.</summary>
     public bool Diarization { get; init; }
+
+    /// <summary>Mesh grid resolution. Zero uses the model default, as in <see cref="Requests.MeshRequest.GridResolution"/>.</summary>
+    public int GridResolution { get; init; }
 
     /// <summary>Text work to size. A missing request uses assumed defaults.</summary>
     public Requests.TextRequest? Text { get; init; }

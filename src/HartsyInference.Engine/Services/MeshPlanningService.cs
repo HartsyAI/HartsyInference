@@ -69,10 +69,26 @@ public sealed class MeshPlanningService : IMeshPlanningService
         AddIgnoredFieldWarnings(request, descriptor, issues);
         MeshAssetStatus assets = _assets.GetStatus(spec);
         AddAssetIssues(spec, assets, issues);
-        MemoryFit memory = _memory.AssessMesh(id, resolved, request.Vram);
-        if (memory.Verdict == MemoryFitVerdict.Infeasible)
+        MemoryFit memory;
+        try
         {
-            issues.Add(new MeshPlanIssue { Code = "mesh.memory.infeasible", Severity = MeshPlanIssueSeverity.Error, Message = memory.Reason });
+            memory = _memory.AssessMesh(spec, resolved, request.Vram);
+            if (memory.Verdict == MemoryFitVerdict.Infeasible)
+                issues.Add(new MeshPlanIssue { Code = "mesh.memory.infeasible", Severity = MeshPlanIssueSeverity.Error, Message = memory.Reason });
+            else if (memory.Verdict == MemoryFitVerdict.Unknown && _memory.RequiresMeshFit(resolved.Memory))
+                issues.Add(UnsupportedMemory(memory.Reason));
+        }
+        catch (ArgumentOutOfRangeException ex) when (ex.ParamName == "grid")
+        {
+            // The request validator may have stopped at a missing input before it reached the grid.
+            if (!issues.Any(issue => issue.Field == nameof(MeshRequest.GridResolution)))
+                issues.Add(Rejection(ex.ForField(nameof(MeshRequest.GridResolution)), descriptor));
+            memory = new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = Core.Memory.Vram.VramTier.Auto, Reason = ex.Message };
+        }
+        catch (NotSupportedException ex)
+        {
+            memory = new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = Core.Memory.Vram.VramTier.Auto, Reason = ex.Message };
+            issues.Add(UnsupportedMemory(ex.Message));
         }
         return Task.FromResult(new MeshPlan
         {
@@ -84,6 +100,9 @@ public sealed class MeshPlanningService : IMeshPlanningService
             Memory = memory,
         });
     }
+
+    private static MeshPlanIssue UnsupportedMemory(string reason) =>
+        new() { Code = "mesh.memory.unsupported", Severity = MeshPlanIssueSeverity.Error, Message = reason };
 
     private static string[] GatedRepos(CatalogEntry? catalog) =>
         catalog is null ? [] : [.. catalog.Assets.Where(MeshAssetService.IsGated).Select(asset => asset.Repo).Distinct()];

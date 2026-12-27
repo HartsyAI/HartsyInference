@@ -14,6 +14,7 @@ namespace HartsyInference.ThreeD.Models.Hunyuan3D.Paint;
 /// UV atlas and inpaints what no view saw. Version 2.0 yields an albedo; 2.1 yields albedo, metallic and roughness.</summary>
 public sealed class HunyuanPaintPipeline
 {
+    internal const int MinTextureSize = 16;
     private const int FixedViews = 6;
 
     private readonly IBackend _backend;
@@ -191,8 +192,8 @@ public sealed class HunyuanPaintPipeline
             throw new ArgumentException("MaxViews must be between 6 and 12.", nameof(options));
         if (options.RenderResolution < options.ViewResolution)
             throw new ArgumentException("Render resolution must be at least the view resolution.", nameof(options));
-        if (options.TextureSize < 16)
-            throw new ArgumentException("Texture size must be at least 16.", nameof(options));
+        if (options.TextureSize < MinTextureSize)
+            throw new ArgumentException($"Texture size must be at least {MinTextureSize}.", nameof(options));
     }
 
     private (byte[][] Normal, byte[][] Position) RenderConditions(PaintViewRenderer renderer, IReadOnlyList<PaintViewCandidate> views, HunyuanPaintOptions o,

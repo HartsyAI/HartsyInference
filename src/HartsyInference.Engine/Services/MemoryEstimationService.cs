@@ -83,7 +83,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (spec.Modality == Modality.Mesh)
         {
             string id = MeshService.IdOf(spec);
-            return Task.FromResult(MeshMemoryProfile.Estimate(id, new MeshRequest())
+            return Task.FromResult(MeshMemoryProfile.Estimate(id, MeshEstimate(id, request))
                 ?? throw new NotSupportedException($"No device-memory peak is recorded for 3D model '{id}', so there is no estimate."));
         }
         if (spec.Modality == Modality.Text && TextMemoryProfile.Handles(spec.LocalPath))
@@ -153,7 +153,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             return Task.FromResult(GgufTextFit(path, request));
 
         if (spec.Modality == Modality.Mesh)
-            return Task.FromResult(AssessMesh(MeshService.IdOf(spec), new MeshRequest { Memory = request.Memory }, request.Vram));
+            return Task.FromResult(AssessMesh(spec, MeshEstimate(MeshService.IdOf(spec), request), request.Vram));
         MemoryPolicy memory = _engine.ResolvePrimaryMemory(request.Memory);
         IBackend backend = _engine.Backend;
         VramPolicy policy = VramPolicyRegistry.Resolve(backend, request.Vram);
@@ -447,17 +447,35 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             ? device with { Verdict = MemoryFitVerdict.Infeasible, Reason = host.Reason, Host = host }
             : device with { Host = host };
 
-    /// <summary>Whether a 3D request fits this engine's device by the peak recorded for it: <see cref="MemoryFitVerdict.Unknown"/> when the model has no recorded peak or the device reports no memory.</summary>
-    internal MemoryFit AssessMesh(string id, MeshRequest request, VramOverrides? vram = null)
+    private static MeshRequest MeshEstimate(string id, MemoryEstimateRequest request)
     {
+        MeshRequestValidator.ValidateGrid(id, request.GridResolution);
+        return new MeshRequest { Memory = request.Memory, GridResolution = request.GridResolution };
+    }
+
+    internal bool RequiresMeshFit(MemoryPolicy? request)
+    {
+        MemoryPolicy limits = MemoryPolicy.Resolve(_engine.MemoryPolicy, request);
+        return limits.VramLimitBytes.HasValue || limits.VramReserveBytes.HasValue || RecipeMemoryAdmission.HostBound(limits);
+    }
+
+    /// <summary>Whether a 3D request fits this engine's device by the peak recorded for it: <see cref="MemoryFitVerdict.Unknown"/> when the model has no recorded peak or the device reports no memory.</summary>
+    internal MemoryFit AssessMesh(ModelSpec spec, MeshRequest request, VramOverrides? vram = null)
+    {
+        string id = MeshService.IdOf(spec);
         MemoryPolicy limits = _engine.ResolvePrimaryMemory(request.Memory);
         IBackend backend = _engine.Backend;
         VramTier tier = VramPolicyRegistry.Resolve(backend, vram).Tier;
-        if (request.Memory is not null || _engine.MemoryPolicy is not null)
+        bool constrained = request.Memory is not null || _engine.MemoryPolicy is not null;
+        if (constrained) MemoryDevices.ValidatePlacement(limits, _engine.PlacementSelector, _engine.Placement);
+        if (MeshModelIds.Hunyuan3D.Contains(id)
+            && ((MeshService)_engine.Mesh).ShapeLoad(spec) is { } shape)
         {
-            MemoryDevices.ValidatePlacement(limits, _engine.PlacementSelector, _engine.Placement);
-            MeshMemoryProfile.ValidatePolicy(limits);
+            if (constrained) MeshMemoryProfile.ValidatePolicy(limits, hostLoad: true);
+            return shape.Profile.Preview(_engine.HostMemoryProbe(), limits, tier, shape.Cached,
+                shape.Profile.Workspace(request.GridResolution, backend.Device.IsCpu, EngineKnobs.Hy3dVaeChunk.Value, shape.Cached));
         }
+        if (constrained) MeshMemoryProfile.ValidatePolicy(limits);
         MemoryEstimate? estimate = MeshMemoryProfile.Estimate(id, request);
         if (estimate is null)
         {
@@ -474,10 +492,11 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 Reason = $"{backend.Capabilities.Name} does not report its memory.",
             };
         }
-        if (limits.VramLimitBytes is null && limits.VramReserveBytes is null)
-            return MeshMemoryProfile.Judge(estimate, totalBytes, tier);
-        long? room = RecipeMemoryAdmission.DeviceRoom(backend, limits, idleBytes: 0);
-        return MeshMemoryProfile.BoundedFit(estimate, totalBytes, tier, limits, MemoryReservation.Available(backend.DeviceKey, room));
+        MemoryFit fit = limits.VramLimitBytes is null && limits.VramReserveBytes is null
+            ? MeshMemoryProfile.Judge(estimate, totalBytes, tier)
+            : MeshMemoryProfile.BoundedFit(estimate, totalBytes, tier, limits,
+                MemoryReservation.Available(backend.DeviceKey, RecipeMemoryAdmission.DeviceRoom(backend, limits, idleBytes: 0)));
+        return MeshMemoryProfile.WithInputAssumptions(id, request, fit);
     }
 
     /// <summary>A language model's fit: its checkpoint's residency plan against free host RAM, read from headers before anything is mapped.</summary>

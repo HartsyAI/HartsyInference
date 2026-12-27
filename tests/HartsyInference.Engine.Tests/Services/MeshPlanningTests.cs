@@ -824,11 +824,44 @@ public sealed class MeshPlanningTests
         Assert.Equal(MemoryFitVerdict.Unknown, fit.Verdict);
     }
 
+    [Fact]
+    public void PreviewDoesNotPromiseAResidentFitWhenMattingCanExceedTheBudget()
+    {
+        MeshRequest request = new() { GridResolution = 512 };
+        MemoryEstimate estimate = MeshMemoryProfile.Estimate("trellis2", request)!;
+        long boundary = estimate.PeakResidentBytes + MeshMemoryProfile.MatterWeightBytes;
+        MemoryFit close = MeshMemoryProfile.Judge(estimate, boundary - 1, VramTier.Auto, windows: false);
+        Assert.Equal(MemoryFitVerdict.Resident, close.Verdict);
+        MemoryFit uncertain = MeshMemoryProfile.WithInputAssumptions("trellis2", request, close);
+        Assert.Equal(MemoryFitVerdict.Unknown, uncertain.Verdict);
+        Assert.Contains("alpha", uncertain.Reason);
+        Assert.Same(close, MeshMemoryProfile.WithInputAssumptions("trellis2", request with { Image = Image() }, close));
+        MemoryFit room = MeshMemoryProfile.Judge(estimate, boundary, VramTier.Auto, windows: false);
+        Assert.Equal(MemoryFitVerdict.Resident, MeshMemoryProfile.WithInputAssumptions("trellis2", request, room).Verdict);
+    }
+
+    [Fact]
+    public async Task HardBudgetOnAnUnprofiledShapeIsABlockingIssueEvenWhenTheFilesAreMissing()
+    {
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = Spec("hunyuan3d-mini") with { LocalPath = null };
+        MeshRequest request = Valid("hunyuan3d-mini");
+        MeshPlan auto = await engine.MeshPlanning.PlanAsync(spec, request);
+        Assert.DoesNotContain(auto.Issues, issue => issue.Code.StartsWith("mesh.memory.", StringComparison.Ordinal));
+        MeshRequest bounded = request with { Memory = new MemoryPolicy { RamLimit = "20GiB" } };
+        MeshPlan plan = await engine.MeshPlanning.PlanAsync(spec, bounded);
+        Assert.False(plan.IsValid);
+        Assert.Equal(MemoryFitVerdict.Unknown, plan.Memory.Verdict);
+        MeshPlanIssue issue = Assert.Single(plan.Issues, issue => issue.Code == "mesh.memory.unsupported");
+        NotSupportedException refusal = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Mesh.GenerateAsync(spec, bounded));
+        Assert.Equal(refusal.Message, issue.Message);
+    }
+
     private static ModelSpec Spec(string id) => new()
     {
         Requested = id,
         Modality = Modality.Mesh,
         Catalog = HartsyInference.Engine.Registry.ModelCatalog.Find(id),
-        LocalPath = Path.GetTempPath(),
+        LocalPath = MeshModelIds.Hunyuan3D.Contains(id) ? null : Path.GetTempPath(),
     };
 }
