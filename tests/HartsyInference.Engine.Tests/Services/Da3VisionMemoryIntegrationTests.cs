@@ -99,7 +99,7 @@ public sealed class Da3VisionMemoryIntegrationTests(ITestOutputHelper output)
             Assert.Equal(initialNative, NativeBuffer.LiveBytes);
             Assert.Equal(initialMapped, MmapHandle.LiveMappedBytes);
 
-            PeakProbe probe = new(initialNative, initialMapped);
+            VisionStorageProbe probe = new(initialNative, initialMapped);
             VisionResult result;
             Assert.Null(Tensor.LifetimeProbe);
             Tensor.LifetimeProbe = probe;
@@ -150,35 +150,5 @@ public sealed class Da3VisionMemoryIntegrationTests(ITestOutputHelper output)
         for (int i = 0; i < rgb.Length; i++)
             rgb[i] = (byte)((i / 3 % Width + i / (3 * Width) * 23 + i % 3 * 47 + shift) % 256);
         return new ImageData { Width = Width, Height = height, Rgb = rgb };
-    }
-
-    // The service schedules work on a pool thread. Follow its execution context across awaits.
-    // Dispose is observed before release. im2col is outside NativeBuffer and only lives for one convolution.
-    private sealed class PeakProbe(long native, long mapped) : TensorLifetimeProbe
-    {
-        private readonly AsyncLocal<bool> _active = new() { Value = true };
-        private readonly object _gate = new();
-        internal long Native { get; private set; }
-        internal long Scratch { get; private set; }
-        internal long WithScratch { get; private set; }
-        internal long Mapped { get; private set; }
-
-        public override void OnCreated(Tensor tensor) => Sample(0);
-        public override void OnMaterializing(Tensor tensor) => Sample(0);
-        public override void OnDisposed(Tensor tensor, bool alreadyDisposed) => Sample(0);
-        public override void OnCpuScratch(long bytes) => Sample(bytes);
-
-        private void Sample(long scratch)
-        {
-            if (!_active.Value) return;
-            long bytes = NativeBuffer.LiveBytes - native;
-            lock (_gate)
-            {
-                Native = Math.Max(Native, bytes);
-                Scratch = Math.Max(Scratch, scratch);
-                WithScratch = Math.Max(WithScratch, bytes + scratch);
-                Mapped = Math.Max(Mapped, MmapHandle.LiveMappedBytes - mapped);
-            }
-        }
     }
 }

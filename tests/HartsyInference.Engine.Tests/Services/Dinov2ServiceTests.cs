@@ -1,0 +1,222 @@
+using System.Reflection;
+using System.Text.Json;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Registry;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+using HartsyInference.Engine.Tests.MemoryAdmission;
+using HartsyInference.Vision.Dinov2;
+
+namespace HartsyInference.Engine.Tests.Services;
+
+/// <summary>Exercise standalone DINOv2 admission with a complete header and a backend that cannot run inference.</summary>
+public sealed class Dinov2ServiceTests : IDisposable
+{
+    private const string LastBias = "encoder.layer.11.mlp.fc2.bias";
+    private static readonly VisionRequest Image = new()
+    {
+        Mode = VisionMode.Embed, Image = new ImageData { Width = 2, Height = 1, Rgb = [1, 2, 3, 4, 5, 6] },
+    };
+
+    private readonly string _path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.safetensors");
+
+    [Theory]
+    [InlineData("dinov2", false)]
+    [InlineData("clip", true)]
+    [InlineData("", false)]
+    public async Task CpuRamLimitRefusesTheSameEmbeddingBeforeAnyWeightLoad(string selector, bool serverLimit)
+    {
+        long mapped = WriteSmall();
+        MemoryPolicy limit = new() { RamLimit = "1MiB" };
+        using InferenceEngine engine = HeaderOnlyEngine(serverLimit ? limit : null);
+        ModelSpec spec = ModelResolver.Resolve(selector, _path, Modality.Vision);
+        MemoryPolicy request = new() { RamLimit = serverLimit ? "1GiB" : limit.RamLimit, Retention = "unload" };
+        MemoryEstimateRequest work = new(2, 1) { Memory = request };
+        MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Infeasible, fit.Verdict);
+        Assert.Contains("DINOv2", fit.Reason);
+        Assert.Contains("RAM limit", fit.Reason);
+        Assert.Equal(mapped, fit.Host!.Estimate.MappedBytes);
+        Assert.Equal("dinov2-small", fit.Estimate!.FamilyId);
+        Assert.True(fit.Estimate.PeakResidentBytes > mapped);
+        MemoryEstimate resized = await engine.MemoryEstimation.EstimateAsync(spec, work with { Width = 1040, Height = 520 });
+        Assert.Equal(fit.Estimate.PeakResidentBytes, resized.PeakResidentBytes);
+        HartsyInferenceException error = await Assert.ThrowsAsync<HartsyInferenceException>(() =>
+            engine.Vision.RunAsync(spec, Image with { Memory = request }));
+        Assert.Equal(fit.Reason, error.Message);
+        Assert.Equal(0, engine.VisionInternal.CachedModelCount);
+        using FileStream released = File.Open(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+    }
+
+    [Fact]
+    public async Task ImpossibleBatchIsRejectedBeforeGpuInitializationOrFileAccess()
+    {
+        using InferenceEngine engine = new("cuda:61484");
+        ModelSpec spec = new() { Requested = "dinov2", Modality = Modality.Vision, LocalPath = "missing.safetensors" };
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(1, 1, Batch: 2)));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(VisionRequestValidator.MaxSide + 1, 1)));
+    }
+
+    [Fact]
+    public async Task PreviewValidatesTheSourceImageEvenThoughTheEncoderUsesAFixedGrid()
+    {
+        WriteSmall();
+        using InferenceEngine engine = HeaderOnlyEngine();
+        ModelSpec spec = ModelResolver.Resolve("dinov2", _path, Modality.Vision);
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(2, 1, Batch: 2)));
+        await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(2, 1, Frames: 2)));
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(VisionRequestValidator.MaxSide + 1, 1)));
+        Assert.Equal(0, engine.VisionInternal.CachedModelCount);
+    }
+
+    [Fact]
+    public async Task MalformedLateProjectionFailsBothChecksWithoutPublishingTheMapping()
+    {
+        WriteSmall(malformed: true);
+        using InferenceEngine engine = HeaderOnlyEngine();
+        ModelSpec spec = ModelResolver.Resolve(_path, null, Modality.Vision);
+        InvalidDataException preview = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(2, 1)));
+        InvalidDataException run = await Assert.ThrowsAsync<InvalidDataException>(() => engine.Vision.RunAsync(spec, Image));
+        Assert.Contains(LastBias, preview.Message);
+        Assert.Equal(preview.Message, run.Message);
+        Assert.Equal(0, engine.VisionInternal.CachedModelCount);
+        using FileStream released = File.Open(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+    }
+
+    [Theory]
+    [InlineData(2)] // before conversion
+    [InlineData(3)] // before forward
+    public async Task CancellationDuringCpuRecheckReleasesTheColdEntryBeforeEncoding(int cancelAt)
+    {
+        WriteSmall();
+        using InferenceEngine engine = HeaderOnlyEngine();
+        ModelSpec spec = ModelResolver.Resolve("dinov2", _path, Modality.Vision);
+        using CancellationTokenSource stop = new();
+        int probes = 0;
+        engine.HostMemoryProbe = () =>
+        {
+            if (++probes == cancelAt) stop.Cancel();
+            return new HostMemoryReading(16L << 30, 8L << 30, 8L << 30);
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.Vision.RunAsync(spec, Image, stop.Token));
+        Assert.Equal(cancelAt, probes);
+        Assert.Equal(0, engine.VisionInternal.CachedModelCount);
+        using FileStream released = File.Open(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+    }
+
+    [Fact]
+    public async Task ColdGpuCancellationReleasesTheMappingWithoutRejoiningTheBusyGate()
+    {
+        WriteSmall();
+        using IDisposable settings = KnobProfileScope.Push(KnobProfile.Create("dino").With(EngineKnobs.SameGpuConcurrent, false));
+        IBackend backend = DispatchProxy.Create<IBackend, QueuedDevice>();
+        QueuedDevice device = (QueuedDevice)backend;
+        device.Device = DeviceKind.Cuda(61483);
+        using InferenceEngine engine = new(backend, device.Device.ToString());
+        ModelSpec spec = ModelResolver.Resolve("dinov2", _path, Modality.Vision);
+        using CancellationTokenSource stop = new();
+        TimeSpan deadline = TimeSpan.FromSeconds(10);
+        using (DeviceGate.Acquire(backend))
+        {
+            device.WatchColdRequest();
+            Task pending = engine.Vision.RunAsync(spec, Image, stop.Token);
+            await device.AtGate.Task.WaitAsync(deadline);
+            Assert.False(pending.IsCompleted);
+            stop.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(deadline));
+            using FileStream released = File.Open(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        }
+        Assert.Equal(0, engine.VisionInternal.CachedModelCount);
+    }
+
+    [Fact]
+    public async Task StandaloneImageEncoderRefusesDetectionPromptsAndTextEmbeddings()
+    {
+        using InferenceEngine engine = HeaderOnlyEngine();
+        ModelSpec spec = new() { Requested = "dinov2", Modality = Modality.Vision, Catalog = ModelCatalog.Find("dinov2") };
+        ArgumentException detect = await Assert.ThrowsAsync<ArgumentException>(() =>
+            engine.Vision.RunAsync(spec, Image with { Mode = VisionMode.Detect }));
+        ArgumentException prompt = await Assert.ThrowsAsync<ArgumentException>(() =>
+            engine.Vision.RunAsync(spec, Image with { Prompt = "query" }));
+        ArgumentException text = await Assert.ThrowsAsync<ArgumentException>(() =>
+            engine.Embeddings.GenerateAsync(spec with { Modality = Modality.Embedding }, new EmbeddingRequest { Input = ["query"] }));
+        foreach (ArgumentException error in new[] { detect, prompt, text })
+            Assert.Contains("DINOv2 embeds images only", error.Message);
+        Assert.Equal(0, engine.VisionInternal.CachedModelCount);
+    }
+
+    private static InferenceEngine HeaderOnlyEngine(MemoryPolicy? policy = null)
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, Dinov3ImageEmbeddingTests.HeaderOnlyDevice>();
+        ((Dinov3ImageEmbeddingTests.HeaderOnlyDevice)backend).Device = DeviceKind.Cpu;
+        return new InferenceEngine(backend, "cpu", new EngineOptions { Memory = policy })
+        {
+            HostMemoryProbe = static () => new HostMemoryReading(16L << 30, 8L << 30, 8L << 30),
+        };
+    }
+
+    private long WriteSmall(bool malformed = false)
+    {
+        Dictionary<string, TensorShape> shapes = Dinov2InventoryTests.Shapes(Dinov2Preset.Small);
+        if (malformed) shapes[LastBias] = new TensorShape(1);
+        long offset = 0;
+        using FileStream file = File.Create(_path);
+        file.Position = sizeof(long);
+        using (Utf8JsonWriter header = new(file))
+        {
+            header.WriteStartObject();
+            foreach ((string key, TensorShape shape) in shapes)
+            {
+                header.WriteStartObject(key);
+                header.WriteString("dtype", "F32");
+                header.WriteStartArray("shape");
+                for (int i = 0; i < shape.Rank; i++) header.WriteNumberValue(shape[i]);
+                header.WriteEndArray();
+                header.WriteStartArray("data_offsets");
+                header.WriteNumberValue(offset);
+                offset += Tensor.ComputeByteSize(shape, DType.F32);
+                header.WriteNumberValue(offset);
+                header.WriteEndArray();
+                header.WriteEndObject();
+            }
+            header.WriteEndObject();
+        }
+        while (file.Position % 8 != 0) file.WriteByte((byte)' ');
+        long size = file.Position;
+        file.SetLength(size + offset);
+        file.Position = 0;
+        using BinaryWriter writer = new(file);
+        writer.Write(size - sizeof(long));
+        return offset;
+    }
+
+    public void Dispose() => File.Delete(_path);
+
+    /// <summary>Signals when the request looks up the gate ordinal, without scheduling delays or a live driver.</summary>
+    public class QueuedDevice : Dinov3ImageEmbeddingTests.HeaderOnlyDevice
+    {
+        private int _remaining;
+        internal TaskCompletionSource AtGate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Two CPU checks in EmbedDino, followed by DeviceGate's GPU check and ordinal lookup.
+        internal void WatchColdRequest() => _remaining = 4;
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == "get_Device" && Interlocked.Decrement(ref _remaining) == 0)
+                AtGate.TrySetResult();
+            return base.Invoke(targetMethod, args);
+        }
+    }
+}

@@ -79,7 +79,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (VisionService.IsSam3(spec))
             return _engine.VisionInternal.AssessSam3(spec, request, PreviewTier(request.Vram));
         return _engine.VisionInternal.AssessBiRefNet(spec, request, cancel)
-            ?? _engine.VisionInternal.AssessDa3(spec, request, cancel);
+            ?? _engine.VisionInternal.AssessDa3(spec, request, cancel)
+            ?? _engine.VisionInternal.AssessDino(spec, request, cancel);
     }
 
     /// <inheritdoc/>
@@ -104,11 +105,6 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         }
         if (VisionPreview(spec, request, cancel) is { } vision)
             return Task.FromResult(vision.Estimate ?? throw new NotSupportedException(vision.Reason));
-        if (spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request))
-        {
-            PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true, vram: request.Vram, profiledCpu: true);
-            return Task.FromResult(_engine.VisionInternal.Dinov3Estimate(spec));
-        }
         if (spec.Modality is Modality.Vision or Modality.Embedding)
             throw new NotSupportedException(PrimaryModelAdmission.MissingProfile(spec.Modality));
         if (spec.Modality == Modality.Mesh)
@@ -153,12 +149,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         {
             if (VisionPreview(spec, request, cancel) is { } vision)
                 return Task.FromResult(vision);
-            bool profiled = spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request);
-            PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true,
-                vram: request.Vram, profiledCpu: profiled);
-            if (profiled)
-                return Task.FromResult(_engine.VisionInternal.AssessDinov3(spec,
-                    MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory), cancel));
+            PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true, vram: request.Vram);
             return Task.FromResult(new MemoryFit
             {
                 Verdict = MemoryFitVerdict.Unknown, Reason = PrimaryModelAdmission.MissingProfile(spec.Modality),

@@ -24,6 +24,9 @@ public sealed record HostMemoryFit
     /// <summary>Known CPU allocations during a standalone vision request.</summary>
     public VisionWorkspaceBudget? Vision { get; init; }
 
+    /// <summary>CPU memory for a standalone image embedding, including mapped weights and conversion.</summary>
+    public ImageEmbeddingBudget? ImageEmbedding { get; init; }
+
     /// <summary>Known CPU allocations during music generation, including the effective decoder batch.</summary>
     public MusicWorkspaceBudget? Music { get; init; }
 

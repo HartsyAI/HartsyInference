@@ -24,7 +24,6 @@ using HartsyInference.Vision.Codec;
 using HartsyInference.Vision.DepthAnything;
 using HartsyInference.Vision.DepthAnything3;
 using HartsyInference.Vision.DepthPro2;
-using HartsyInference.Vision.Dinov2;
 using HartsyInference.Vision.Embeddings;
 using HartsyInference.Vision.Matting.BiRefNet;
 using HartsyInference.Vision.Rmbg;
@@ -60,10 +59,7 @@ public sealed partial class VisionService : IVisionService, IDisposable
 
     private readonly Dictionary<string, ClipModelLoader> _clipCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SiglipVisionEncoder> _siglipCache = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Dinov2VisionEncoder> _dinov2Cache = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Dinov3Entry> _dinov3Cache = new(StringComparer.Ordinal);
-    private readonly object _dinov3Lock = new();
-    // SigLIP/DINOv2 weights are mmap-backed non-owning views (F32(t) returns the source tensor unchanged when
+    // SigLIP weights are mmap-backed non-owning views (F32(t) returns the source tensor unchanged when
     // it's already F32) — the loader must stay open for as long as the cached encoder is used, same lifecycle
     // ClipModelLoader keeps internally for its own mmap.
     private readonly List<SafeTensorsLoader> _embedLoaders = new();
@@ -102,7 +98,9 @@ public sealed partial class VisionService : IVisionService, IDisposable
                 throw new NotSupportedException($"RMBG 3.0 ('{spec.Requested}') only does background removal and matting, not {request.Mode}.");
             return Rmbg3(spec, request, cancel);
         }
-        bool dinov3 = request.Mode == VisionMode.Embed && IsDinov3Embedding(spec);
+        string? dino = DinoEmbedding(spec);
+        if (dino is not null && request.Mode != VisionMode.Embed)
+            throw new ArgumentException($"{dino} embeds images only. Select Embed mode.");
         if (request.Mode is (VisionMode.Matting or VisionMode.BackgroundRemoval) && IsBiRefNet(spec)
             && StandaloneRunsOnCpu(request.Memory, request.Vram) && Backend is CpuBackend)
         {
@@ -111,17 +109,15 @@ public sealed partial class VisionService : IVisionService, IDisposable
         }
         bool da3 = request.Mode == VisionMode.Depth && (IsDepthAnything3(spec) || IsDepthAnything3SingleView(spec))
             || request.Mode == VisionMode.MetricDepth && !IsDepthPro2(spec) && IsDepthAnything3SingleView(spec);
-        bool profiled = (dinov3 || da3) && StandaloneRunsOnCpu(request.Memory, request.Vram);
+        bool profiled = (dino is not null || da3) && StandaloneRunsOnCpu(request.Memory, request.Vram);
         PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory, vram: request.Vram, profiledCpu: profiled);
-        if (request.Mode != VisionMode.Embed && string.Equals(spec.Catalog?.Id ?? spec.Requested, Dinov3Id, StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("DINOv3 embeds images only. Select Embed mode.");
         return Task.Run(
             () =>
             {
                 cancel.ThrowIfCancellationRequested();
                 return request.Mode switch
                 {
-                    VisionMode.Embed => Embed(spec, request, dinov3, cancel),
+                    VisionMode.Embed => Embed(spec, request, dino, cancel),
                     VisionMode.Detect => Detect(spec, request, cancel),
                     VisionMode.Segment => Segment(spec, request, cancel),
                     VisionMode.Depth => Depth(spec, request, cancel),
@@ -225,33 +221,50 @@ public sealed partial class VisionService : IVisionService, IDisposable
     private static NotSupportedException NoModelFor(VisionMode mode, ModelSpec spec, string qualifier = "") =>
         new NotSupportedException($"No {qualifier}{mode} model is implemented for '{spec.Requested}' in this build.");
 
-    /// <summary>A path supplied without a model id keeps the CLI's CLIP default. Recognize the standalone HF DINOv3
-    /// tower by its own keys, which exclude the prefixed backbones used by depth and matting models.</summary>
-    internal static bool IsDinov3Embedding(ModelSpec spec)
+    /// <summary>Whether this selector or local checkpoint is a standalone DINO image encoder. This does not
+    /// validate the complete tensor inventory or imply that the selected device has enough memory.</summary>
+    public static bool IsDinoImageEncoder(ModelSpec spec)
     {
-        string id = spec.Catalog?.Id ?? spec.Requested;
-        if (string.Equals(id, Dinov3Id, StringComparison.OrdinalIgnoreCase)) return true;
-        if (spec.Catalog is not null && !string.Equals(id, "clip", StringComparison.OrdinalIgnoreCase)) return false;
-        string? path = spec.LocalPath;
-        return File.Exists(path) && string.Equals(Path.GetExtension(path), ".safetensors", StringComparison.OrdinalIgnoreCase)
-            && CheckpointProbe.Read(path).HasAllKeys(["embeddings.cls_token", "embeddings.register_tokens",
-                "embeddings.patch_embeddings.weight", "layer.0.mlp.up_proj.weight"]);
+        ArgumentNullException.ThrowIfNull(spec);
+        return DinoEmbedding(spec) is not null;
     }
 
-    private VisionResult Embed(ModelSpec spec, VisionRequest request, bool dinov3, CancellationToken cancel)
+    /// <summary>Identify standalone DINO image encoders by selector or unprefixed keys, including the CLI's default CLIP selector.</summary>
+    internal static string? DinoEmbedding(ModelSpec spec)
+    {
+        string id = spec.Catalog?.Id ?? spec.Requested;
+        if (string.Equals(id, "dinov2", StringComparison.OrdinalIgnoreCase)) return "DINOv2";
+        if (string.Equals(id, Dinov3Id, StringComparison.OrdinalIgnoreCase)) return "DINOv3";
+        if (spec.Catalog is not null && !string.Equals(id, "clip", StringComparison.OrdinalIgnoreCase)) return null;
+        string? path = spec.LocalPath;
+        if (!File.Exists(path) || !string.Equals(Path.GetExtension(path), ".safetensors", StringComparison.OrdinalIgnoreCase))
+            return null;
+        CheckpointProbe probe = CheckpointProbe.Read(path);
+        if (probe.HasAllKeys(["embeddings.cls_token", "embeddings.patch_embeddings.projection.weight",
+            "embeddings.position_embeddings", "encoder.layer.0.norm1.weight", "encoder.layer.0.attention.attention.query.weight"])
+            || probe.HasAllKeys(["patch_embed.proj.weight", "cls_token", "pos_embed", "register_tokens", "blocks.0.attn.qkv.weight",
+                "blocks.0.ls1.gamma", "blocks.23.norm2.weight"]))
+            return "DINOv2";
+        return probe.HasAllKeys(["embeddings.cls_token", "embeddings.register_tokens",
+            "embeddings.patch_embeddings.weight", "layer.0.mlp.up_proj.weight"]) ? "DINOv3" : null;
+    }
+
+    /// <summary>Whether a model selects the standalone DINOv3 image encoder.</summary>
+    internal static bool IsDinov3Embedding(ModelSpec spec) => DinoEmbedding(spec) == "DINOv3";
+
+    private VisionResult Embed(ModelSpec spec, VisionRequest request, string? dino, CancellationToken cancel)
     {
         string id = (spec.Catalog?.Id ?? spec.Requested ?? "").ToLowerInvariant();
-        if (dinov3 && !string.IsNullOrWhiteSpace(request.Prompt))
-            throw new ArgumentException("DINOv3 embeds images only. Omit the text prompt.");
+        if (dino is not null && !string.IsNullOrWhiteSpace(request.Prompt))
+            throw new ArgumentException($"{dino} embeds images only. Omit the text prompt.");
         string path = spec.LocalPath
             ?? throw new FileNotFoundException(
                 $"No checkpoint found for model '{id}'. Supply its local path, or select a catalog id with "
                 + "auto-download assets.");
-        if (dinov3) return new VisionResult { Embedding = EmbedDinov3(spec, request, cancel) };
+        if (dino is not null) return new VisionResult { Embedding = EmbedDino(spec, request, cancel, v3: dino == "DINOv3") };
         return id switch
         {
             "siglip" => new VisionResult { Embedding = EmbedSiglip(path, request) },
-            "dinov2" => new VisionResult { Embedding = EmbedDinov2(path, request) },
             _ => new VisionResult { Embedding = EmbedClip(path, request) },
         };
     }
@@ -302,39 +315,6 @@ public sealed partial class VisionService : IVisionService, IDisposable
             finally
             {
                 raw.Dispose();
-            }
-        }
-        finally
-        {
-            pixels.Dispose();
-        }
-    }
-
-    /// <summary>DINOv2 embed: the CLS token (index 0 of the sequence) — DINOv2 has no contrastive projection head, so the CLS token is the natural pooled representation for downstream cosine comparison.</summary>
-    private float[] EmbedDinov2(string path, VisionRequest request)
-    {
-        Dinov2VisionEncoder encoder = GetOrLoad(_dinov2Cache, path, () =>
-        {
-            SafeTensorsLoader loader = new SafeTensorsLoader();
-            loader.Load(path);
-            _embedLoaders.Add(loader);
-            IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
-            Dinov2VisionEncoder e = new Dinov2VisionEncoder(Dinov2Preset.FromWeights(weights));
-            e.LoadWeights(weights);
-            return e;
-        });
-        Dinov2ImagePreprocessor preprocessor = new Dinov2ImagePreprocessor(encoder.Preset.ImageSize);
-        Tensor pixels = preprocessor.Preprocess(request.Image.Rgb, request.Image.Width, request.Image.Height);
-        try
-        {
-            Tensor hidden = encoder.Encode(Backend, pixels);
-            try
-            {
-                return PoolImageCls(hidden);
-            }
-            finally
-            {
-                hidden.Dispose();
             }
         }
         finally
@@ -1271,10 +1251,19 @@ public sealed partial class VisionService : IVisionService, IDisposable
             _da3Cache.Clear();
         }
         finally { _da3Gate.Release(); }
-        lock (_dinov3Lock)
+        _dinoGate.Wait();
+        try
+        {
+            foreach (DinoEntry entry in _dinoCache.Values)
+            {
+                try { entry.Dispose(); }
+                catch (Exception ex) { Logs.Warning($"[Vision] Failed to release DINO weights: {ex.Message}"); }
+            }
+            lock (_embedLock) _dinoCache.Clear();
+        }
+        finally { _dinoGate.Release(); }
         lock (_embedLock)
         {
-            foreach (Dinov3Entry entry in _dinov3Cache.Values) entry.Dispose();
             foreach (BiRefNetMatter matter in _birefnetCache.Values) matter.Dispose();
             foreach (DepthPro2Model model in _depthPro2Cache.Values) model.Dispose();
             foreach (DepthPro2FocalEstimator estimator in _depthPro2FocalCache.Values) estimator.Dispose();
@@ -1283,8 +1272,6 @@ public sealed partial class VisionService : IVisionService, IDisposable
             foreach (PytorchPickleLoader loader in _annotatorLoaders) loader.Dispose();
             _clipCache.Clear();
             _siglipCache.Clear();
-            _dinov2Cache.Clear();
-            _dinov3Cache.Clear();
             _depthCache.Clear();
             _hedCache.Clear();
             _lineartCache.Clear();
@@ -1315,7 +1302,7 @@ public sealed partial class VisionService : IVisionService, IDisposable
             finally { _da3Gate.Release(); }
             lock (_embedLock)
             {
-                return depthModels + _clipCache.Count + _siglipCache.Count + _dinov2Cache.Count + _dinov3Cache.Count + _depthCache.Count + _hedCache.Count + _lineartCache.Count + _normalBaeCache.Count
+                return depthModels + _clipCache.Count + _siglipCache.Count + _dinoCache.Count + _depthCache.Count + _hedCache.Count + _lineartCache.Count + _normalBaeCache.Count
                     + _upernetCache.Count + _rmbgCache.Count + _birefnetCache.Count + _upscaleCache.Count + _depthPro2Cache.Count + _depthPro2FocalCache.Count
                     + _embedLoaders.Count + _annotatorLoaders.Count + segmenters + matters;
             }

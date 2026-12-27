@@ -7,30 +7,25 @@ using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Vision.Dinov2;
-using HartsyInference.Vision.Dinov3;
 
 namespace HartsyInference.Engine.Services;
 
 public sealed partial class VisionService
 {
+    private readonly SemaphoreSlim _dinoGate = new(1, 1);
+    private readonly Dictionary<string, DinoEntry> _dinoCache = new(StringComparer.Ordinal);
+
     /// <summary>F32 views borrow the mapping until all encoder storage has been released.</summary>
-    private sealed record Dinov3Entry(Dinov3VisionEncoder Encoder, SafeTensorsLoader Mapping, Dinov3MemoryProfile Profile,
+    private sealed record DinoEntry(IDinoVisionEncoder Encoder, SafeTensorsLoader Mapping, DinoMemoryProfile Profile,
         (long Length, DateTime Written) Stamp) : IDisposable
     {
+        // Engine teardown releases promoted device copies in its own bounded sweep. Never queue
+        // behind a sibling job to drop a mapping, especially after cancellation in the device queue.
         public void Dispose()
         {
             try { Encoder.Dispose(); }
             finally { Mapping.Dispose(); }
         }
-    }
-
-    internal bool HasDinov3Profile(ModelSpec spec, MemoryEstimateRequest request)
-    {
-        if (!IsDinov3Embedding(spec) || !StandaloneRunsOnCpu(request.Memory, request.Vram) || !File.Exists(spec.LocalPath))
-            return false;
-        if (request.Batch != 1 || request.Frames is > 1)
-            throw new NotSupportedException("DINOv3 embeds a single image per request.");
-        return true;
     }
 
     /// <summary>Validate the selector and policy before opening any lazy backend. Only the CPU path
@@ -41,7 +36,7 @@ public sealed partial class VisionService
         return BackendFactory.Kind(_engine.BackendSelector) is not ("cuda" or "vulkan") && Backend.Device.IsCpu;
     }
 
-    private static (long Length, DateTime Written) Dinov3Stamp(string path)
+    private static (long Length, DateTime Written) DinoStamp(string path)
     {
         FileInfo file = new(path);
         return (file.Length, file.LastWriteTimeUtc);
@@ -49,7 +44,7 @@ public sealed partial class VisionService
 
     /// <summary>A path detected as DINOv3 can supply a smaller encoder, even under the CLI's default clip selector.
     /// A request for the catalog ViT-L/16 must still match it, including on a warm hit.</summary>
-    internal static Dinov3MemoryProfile SelectDinov3(ModelSpec spec, Dinov3MemoryProfile profile)
+    internal static DinoMemoryProfile SelectDinov3(ModelSpec spec, DinoMemoryProfile profile)
     {
         if (string.Equals(spec.Catalog?.Id ?? spec.Requested, Dinov3Id, StringComparison.OrdinalIgnoreCase)
             && profile.Preset != Dinov2Preset.V3Large16)
@@ -57,34 +52,32 @@ public sealed partial class VisionService
         return profile;
     }
 
-    private (Dinov3MemoryProfile Profile, bool Cached) PreviewDinov3(ModelSpec spec)
+    /// <summary>Source dimensions are validated before the native-size resize. No input-size tensor is allocated.</summary>
+    internal MemoryFit? AssessDino(ModelSpec spec, MemoryEstimateRequest request, CancellationToken cancel)
     {
-        string path = spec.LocalPath!;
-        Dinov3Entry? loaded = _dinov3Cache.GetValueOrDefault(path);
-        if (loaded is not null && loaded.Stamp != Dinov3Stamp(path)) loaded = null;
-        return (SelectDinov3(spec, loaded?.Profile ?? Dinov3MemoryProfile.Read(path)), loaded is not null);
-    }
-
-    internal MemoryEstimate Dinov3Estimate(ModelSpec spec)
-    {
-        lock (_dinov3Lock)
+        if (DinoEmbedding(spec) is not { } family) return null;
+        if (request.Batch != 1 || request.Frames is > 1)
+            throw new NotSupportedException($"{family} embeds a single image per request.");
+        if (request.Width is < 1 or > VisionRequestValidator.MaxSide || request.Height is < 1 or > VisionRequestValidator.MaxSide)
+            throw new ArgumentException($"Each image side must be 1 to {VisionRequestValidator.MaxSide} pixels.");
+        if (!StandaloneRunsOnCpu(request.Memory, request.Vram) || !File.Exists(spec.LocalPath)) return null;
+        PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory, preview: true, vram: request.Vram, profiledCpu: true);
+        MemoryPolicy policy = MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory);
+        _dinoGate.Wait(cancel);
+        try
         {
-            (Dinov3MemoryProfile profile, bool cached) = PreviewDinov3(spec);
-            return profile.EstimateFor(cached);
+            string path = spec.LocalPath;
+            bool v3 = family == "DINOv3";
+            DinoEntry? loaded = _dinoCache.GetValueOrDefault(path);
+            if (loaded is not null && (loaded.Stamp != DinoStamp(path) || loaded.Profile.Preset.UsesRotaryPositionEmbedding != v3))
+                loaded = null;
+            DinoMemoryProfile profile = loaded?.Profile ?? DinoMemoryProfile.Read(SafeTensorHeaderReader.Read(path).Tensors, v3);
+            return Assess(SelectDinov3(spec, profile), policy, loaded is not null, _engine.HostMemoryProbe());
         }
+        finally { _dinoGate.Release(); }
     }
 
-    internal MemoryFit AssessDinov3(ModelSpec spec, MemoryPolicy policy, CancellationToken cancel)
-    {
-        lock (_dinov3Lock)
-        {
-            cancel.ThrowIfCancellationRequested();
-            (Dinov3MemoryProfile profile, bool cached) = PreviewDinov3(spec);
-            return Assess(profile, policy, cached, _engine.HostMemoryProbe());
-        }
-    }
-
-    private MemoryFit Assess(Dinov3MemoryProfile profile, MemoryPolicy policy, bool cached, HostMemoryReading raw)
+    private MemoryFit Assess(DinoMemoryProfile profile, MemoryPolicy policy, bool cached, HostMemoryReading raw)
     {
         HostMemoryReading available = raw with
         {
@@ -97,18 +90,20 @@ public sealed partial class VisionService
 
     /// <summary>Use one open mapping for the CPU header check and the actual weights. Keep the per-model
     /// lock across the forward pass, without holding the shared vision cache lock at the device gate.</summary>
-    private float[] EmbedDinov3(ModelSpec spec, VisionRequest request, CancellationToken cancel)
+    private float[] EmbedDino(ModelSpec spec, VisionRequest request, CancellationToken cancel, bool v3)
     {
-        lock (_dinov3Lock)
+        _dinoGate.Wait(cancel);
+        try
         {
             cancel.ThrowIfCancellationRequested();
             IBackend backend = Backend;
             PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory, vram: request.Vram, profiledCpu: backend.Device.IsCpu);
             MemoryPolicy policy = MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory);
             string path = spec.LocalPath!;
-            (long Length, DateTime Written) stamp = Dinov3Stamp(path);
-            Dinov3Entry? entry = _dinov3Cache.GetValueOrDefault(path);
-            Dinov3Entry? stale = entry is not null && entry.Stamp != stamp ? entry : null;
+            (long Length, DateTime Written) stamp = DinoStamp(path);
+            DinoEntry? entry = _dinoCache.GetValueOrDefault(path);
+            DinoEntry? stale = entry is not null && (entry.Stamp != stamp || entry.Profile.Preset.UsesRotaryPositionEmbedding != v3)
+                ? entry : null;
             if (stale is not null) entry = null;
             bool cached = entry is not null;
             bool completed = false;
@@ -120,11 +115,11 @@ public sealed partial class VisionService
                 {
                     mapping = new SafeTensorsLoader();
                     mapping.Load(path);
-                    if (stamp != Dinov3Stamp(path))
-                        throw new HartsyInferenceException("The DINOv3 checkpoint changed while opening it. Retry with the completed file.");
+                    if (stamp != DinoStamp(path))
+                        throw new HartsyInferenceException("The DINO checkpoint changed while opening it. Retry with the completed file.");
                 }
                 // GPU execution also widens mapped tensors on the host. Validate their spans before taking any views.
-                Dinov3MemoryProfile profile = SelectDinov3(spec, entry?.Profile ?? Dinov3MemoryProfile.Read(mapping!));
+                DinoMemoryProfile profile = SelectDinov3(spec, entry?.Profile ?? DinoMemoryProfile.Read(mapping!.Descriptors, v3));
                 if (backend.Device.IsCpu)
                 {
                     HostMemoryReading raw = _engine.HostMemoryProbe();
@@ -136,7 +131,9 @@ public sealed partial class VisionService
                 if (entry is null)
                 {
                     cancel.ThrowIfCancellationRequested();
-                    entry = LoadDinov3(mapping!, profile, stamp);
+                    if (lease is not null)
+                        profile.Recheck(lease, _engine.HostMemoryProbe, policy, OperatingSystem.IsWindows(), cancel);
+                    entry = LoadDino(mapping!, profile, stamp);
                     mapping = null;
                     if (lease is not null)
                     {
@@ -151,18 +148,31 @@ public sealed partial class VisionService
                 using (DeviceGate.Acquire(backend, cancel))
                 {
                     if (lease is not null)
-                        profile.RecheckForward(lease, _engine.HostMemoryProbe(), policy, OperatingSystem.IsWindows());
-                    result = EncodeDinov3(backend, entry.Encoder, request.Image, cancel);
-                    if (stale is not null && backend.Device.IsGpu) backend.FreeWeights(stale.Encoder.EnumerateWeights());
+                        profile.Recheck(lease, _engine.HostMemoryProbe, policy, OperatingSystem.IsWindows(), cancel);
+                    cancel.ThrowIfCancellationRequested();
+                    try
+                    {
+                        result = EncodeDino(backend, entry.Encoder, request.Image, cancel);
+                        if (stale is not null && backend.Device.IsGpu)
+                            backend.FreeWeights(stale.Encoder.EnumerateWeights());
+                    }
+                    catch
+                    {
+                        // A cold failure never enters the cache. Release any promoted weights under
+                        // this gate, before the host owner closes the file and frees its conversions.
+                        if (!cached && backend.Device.IsGpu)
+                            backend.FreeWeights(entry.Encoder.EnumerateWeights());
+                        throw;
+                    }
                 }
                 if (stale is not null)
                 {
-                    lock (_embedLock) _dinov3Cache.Remove(path);
+                    lock (_embedLock) _dinoCache.Remove(path);
                     stale.Dispose();
                 }
                 if (!cached && policy.Retention != "unload")
                 {
-                    lock (_embedLock) _dinov3Cache.Add(path, entry);
+                    lock (_embedLock) _dinoCache.Add(path, entry);
                 }
                 completed = true;
                 return result;
@@ -176,7 +186,7 @@ public sealed partial class VisionService
                     {
                         if (cached)
                         {
-                            lock (_embedLock) _dinov3Cache.Remove(path);
+                            lock (_embedLock) _dinoCache.Remove(path);
                         }
                         entry?.Dispose();
                     }
@@ -184,26 +194,31 @@ public sealed partial class VisionService
                 finally { lease?.Dispose(); }
             }
         }
+        finally { _dinoGate.Release(); }
     }
 
-    private static float[] EncodeDinov3(IBackend backend, Dinov3VisionEncoder encoder, ImageData image, CancellationToken cancel)
+    private static float[] EncodeDino(IBackend backend, IDinoVisionEncoder encoder, ImageData image, CancellationToken cancel)
     {
         Dinov2ImagePreprocessor preprocessor = new(encoder.Preset.ImageSize);
         using Tensor pixels = preprocessor.Preprocess(image.Rgb, image.Width, image.Height);
+        cancel.ThrowIfCancellationRequested();
         using Tensor hidden = encoder.Encode(backend, pixels);
         backend.Sync();
         cancel.ThrowIfCancellationRequested();
         return PoolImageCls(hidden);
     }
 
-    private static Dinov3Entry LoadDinov3(SafeTensorsLoader loader, Dinov3MemoryProfile profile, (long Length, DateTime Written) stamp)
+    private static DinoEntry LoadDino(SafeTensorsLoader loader, DinoMemoryProfile profile,
+        (long Length, DateTime Written) stamp)
     {
         IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
-        Dinov3VisionEncoder encoder = new(profile.Preset);
+        if (profile.HubLayout)
+            weights = Dinov2HubKeys.Remap(weights, "", profile.Preset, requireF32: true);
+        IDinoVisionEncoder encoder = profile.CreateEncoder();
         try
         {
             encoder.LoadWeights(weights);
-            return new Dinov3Entry(encoder, loader, profile, stamp);
+            return new DinoEntry(encoder, loader, profile, stamp);
         }
         catch
         {

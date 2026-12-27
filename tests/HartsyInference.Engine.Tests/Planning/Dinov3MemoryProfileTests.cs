@@ -20,7 +20,7 @@ public sealed class Dinov3MemoryProfileTests
     [Fact]
     public void F32BorrowsConsumedWeightsAndCommitsOnlyTheForwardWorkspace()
     {
-        Dinov3MemoryProfile profile = Dinov3MemoryProfile.Read(Header(DType.F32));
+        DinoMemoryProfile profile = Read(Header(DType.F32));
         Assert.Equal(F32Weights, profile.MappedBytes);
         Assert.Equal(0, profile.OwnedBytes);
         Assert.Equal(Workspace, profile.WorkingBytes);
@@ -46,7 +46,7 @@ public sealed class Dinov3MemoryProfileTests
         Replace(header, "layer.0.mlp.up_proj.weight", DType.F16, 4096, 1024);
         Replace(header, "layer.1.mlp.down_proj.weight", DType.BF16, 1024, 4096);
         Replace(header, "embeddings.mask_token", DType.F16, 1, 1, 1024);
-        Dinov3MemoryProfile profile = Dinov3MemoryProfile.Read(header);
+        DinoMemoryProfile profile = Read(header);
         const long converted = 32L << 20;
         const long borrowed = F32Weights - converted;
         Assert.Equal(converted, profile.OwnedBytes);
@@ -83,7 +83,7 @@ public sealed class Dinov3MemoryProfileTests
     [Fact]
     public void Bf16NeedsCommitForEveryWidenedCopyEvenIfPhysicalRoomIsPlentiful()
     {
-        Dinov3MemoryProfile profile = Dinov3MemoryProfile.Read(Header(DType.BF16));
+        DinoMemoryProfile profile = Read(Header(DType.BF16));
         Assert.Equal(F32Weights / 2, profile.MappedBytes);
         Assert.Equal(F32Weights, profile.OwnedBytes);
         HostMemoryReading machine = new(null, 3L << 30, F32Weights + Workspace - 1);
@@ -101,7 +101,7 @@ public sealed class Dinov3MemoryProfileTests
         Dictionary<string, SafeTensorDescriptor> header = Header(DType.F32);
         Replace(header, "layer.0.mlp.up_proj.weight", DType.F8E4M3, 4096, 1024);
         Replace(header, "layer.0.mlp.down_proj.weight", DType.F64, 1024, 4096);
-        Dinov3MemoryProfile profile = Dinov3MemoryProfile.Read(header);
+        DinoMemoryProfile profile = Read(header);
         const long elements = 4096L * 1024;
         Assert.Equal(2 * elements * sizeof(float), profile.OwnedBytes);
         Assert.Equal(F32Weights - profile.OwnedBytes + elements * (1 + sizeof(double)), profile.MappedBytes);
@@ -111,7 +111,7 @@ public sealed class Dinov3MemoryProfileTests
     [Fact]
     public void MissingTelemetryAndExhaustionAreDistinctAndCommitCanBeInapplicable()
     {
-        Dinov3MemoryProfile profile = Dinov3MemoryProfile.Read(Header(DType.F32));
+        DinoMemoryProfile profile = Read(Header(DType.F32));
         HostMemoryReading machine = new(null, profile.PeakBytes, null);
         MemoryFit Fit(HostMemoryReading reading, bool requireCommit = true) =>
             profile.Assess(reading, new(), VramTier.Auto, cached: false, requireCommit);
@@ -119,7 +119,7 @@ public sealed class Dinov3MemoryProfileTests
         Assert.Equal(MemoryFitVerdict.Unknown, Fit(machine).Verdict);
         Assert.Contains("commit", Fit(machine).Reason);
         Assert.Equal(MemoryFitVerdict.Resident, Fit(machine, requireCommit: false).Verdict);
-        Assert.Single(profile.Claims(machine, new(), cached: false));
+        Assert.Null(profile.Claims(machine, new(), cached: false)[1].AvailableBytes);
         Assert.Equal(MemoryFitVerdict.Infeasible, Fit(machine with { AvailableCommitBytes = 0 }).Verdict);
         Assert.Equal(MemoryFitVerdict.Infeasible, Fit(machine with { AvailableBytes = 0 }).Verdict);
         Assert.Equal(MemoryFitVerdict.Unknown, Fit(machine with { AvailableBytes = null }, false).Verdict);
@@ -128,31 +128,31 @@ public sealed class Dinov3MemoryProfileTests
     [Fact]
     public void ForwardAbortsIfRequiredTelemetryIsLostAfterConversion()
     {
-        Dinov3MemoryProfile profile = Dinov3MemoryProfile.Read(Header(DType.BF16));
+        DinoMemoryProfile profile = Read(Header(DType.BF16));
         HostMemoryReading machine = new(null, long.MaxValue, long.MaxValue);
         using MemoryReservation lease = MemoryReservation.Acquire(profile.Claims(machine, new(), cached: true));
         HostMemoryReading unknown = machine with { AvailableCommitBytes = null };
         Assert.Contains("commit", Assert.Throws<HartsyInferenceException>(() =>
-            profile.RecheckForward(lease, unknown, new(), requireCommit: true)).Message);
+            profile.Recheck(lease, () => unknown, new(), requireCommit: true)).Message);
         Assert.Contains("physical RAM", Assert.Throws<HartsyInferenceException>(() =>
-            profile.RecheckForward(lease, machine with { AvailableBytes = null }, new(), requireCommit: false)).Message);
-        profile.RecheckForward(lease, unknown, new(), requireCommit: false);
+            profile.Recheck(lease, () => machine with { AvailableBytes = null }, new(), requireCommit: false)).Message);
+        profile.Recheck(lease, () => unknown, new(), requireCommit: false);
     }
 
     [Fact]
     public void ReserveIsAppliedOnceToTheSamePhysicalReadingForFitAndClaims()
     {
-        Dinov3MemoryProfile profile = Dinov3MemoryProfile.Read(Header(DType.F32));
+        DinoMemoryProfile profile = Read(Header(DType.F32));
         HostMemoryReading machine = new(null, profile.PeakBytes, null) { AnonymousRoomBytes = profile.PeakBytes + 1024 };
         MemoryPolicy limits = new() { RamReserve = "1 KiB" };
         Assert.Equal(MemoryFitVerdict.Resident, profile.Assess(machine, limits, VramTier.Auto, false, false).Verdict);
-        Assert.Equal(profile.PeakBytes, Assert.Single(profile.Claims(machine, limits, false)).AvailableBytes);
+        Assert.Equal(profile.PeakBytes, profile.Claims(machine, limits, false)[0].AvailableBytes);
 
         MemoryPolicy noStorage = limits with { StorageOffload = "off" };
         MemoryFit fit = profile.Assess(machine, noStorage, VramTier.Auto, cached: false, requireCommit: false);
         Assert.Equal(MemoryFitVerdict.Infeasible, fit.Verdict);
         Assert.Contains("physical RAM", fit.Reason);
-        Assert.Equal(profile.PeakBytes - 1024, Assert.Single(profile.Claims(machine, noStorage, false)).AvailableBytes);
+        Assert.Equal(profile.PeakBytes - 1024, profile.Claims(machine, noStorage, false)[0].AvailableBytes);
     }
 
     [Fact]
@@ -164,11 +164,11 @@ public sealed class Dinov3MemoryProfileTests
         {
             Name = key, DType = DType.F16, Shape = new TensorShape(4096, 1024), DataOffset = 0, ByteLength = 0,
         };
-        Assert.Contains(key, Assert.Throws<InvalidDataException>(() => Dinov3MemoryProfile.Read(header)).Message);
+        Assert.Contains(key, Assert.Throws<InvalidDataException>(() => Read(header)).Message);
         Replace(header, key, DType.F16, 1024, 4096);
-        Assert.Contains(key, Assert.Throws<InvalidDataException>(() => Dinov3MemoryProfile.Read(header)).Message);
+        Assert.Contains(key, Assert.Throws<InvalidDataException>(() => Read(header)).Message);
         Replace(header, key, DType.I8, 4096, 1024);
-        Assert.Contains(key, Assert.Throws<NotSupportedException>(() => Dinov3MemoryProfile.Read(header)).Message);
+        Assert.Contains(key, Assert.Throws<NotSupportedException>(() => Read(header)).Message);
     }
 
     [Theory]
@@ -177,7 +177,7 @@ public sealed class Dinov3MemoryProfileTests
     public void LocalPlainTowersUseTheirOwnPresetAndCannotSatisfyTheNamedLargeModel(int width, string id)
     {
         Dictionary<string, SafeTensorDescriptor> header = Header(DType.F32, width, 12);
-        Dinov3MemoryProfile profile = Dinov3MemoryProfile.Read(header);
+        DinoMemoryProfile profile = Read(header);
         ModelSpec local = new() { Requested = "clip", Modality = Modality.Vision, LocalPath = "local.safetensors" };
         Assert.Same(profile, VisionService.SelectDinov3(local, profile));
         ModelSpec large = local with { Requested = "dinov3-vitl16" };
@@ -197,7 +197,7 @@ public sealed class Dinov3MemoryProfileTests
             Assert.Equal(width, encoder.HiddenSize);
             Assert.Equal(201, encoder.SequenceLength);
             Assert.Equal(encoder.EnumerateWeights().Sum(w => w.ElementCount * sizeof(float)), profile.MappedBytes);
-            Dinov3MemoryProfile half = Dinov3MemoryProfile.Read(Header(DType.F16, width, 12));
+            DinoMemoryProfile half = Read(Header(DType.F16, width, 12));
             Assert.Equal(profile.MappedBytes, half.OwnedBytes);
             Assert.Equal(profile.MappedBytes / 2, half.MappedBytes);
             HostMemoryReading room = new(4L << 30, half.PeakBytes, half.OwnedBytes + half.WorkingBytes);
@@ -211,13 +211,16 @@ public sealed class Dinov3MemoryProfileTests
         }
 
         Replace(header, "layer.0.attention.k_proj.bias", DType.F32, width);
-        Assert.Throws<NotSupportedException>(() => Dinov3MemoryProfile.Read(header));
+        Assert.Throws<NotSupportedException>(() => Read(header));
         header.Remove("layer.0.attention.k_proj.bias");
         Replace(header, "layer.11.mlp.up_proj.weight", DType.F8E4M3, 4 * width, width);
-        Assert.Throws<NotSupportedException>(() => Dinov3MemoryProfile.Read(header));
+        Assert.Throws<NotSupportedException>(() => Read(header));
         Replace(header, "layer.11.mlp.up_proj.weight", DType.F16, width, 4 * width);
-        Assert.Throws<InvalidDataException>(() => Dinov3MemoryProfile.Read(header));
+        Assert.Throws<InvalidDataException>(() => Read(header));
     }
+
+    private static DinoMemoryProfile Read(Dictionary<string, SafeTensorDescriptor> header) =>
+        DinoMemoryProfile.Read(header, v3: true);
 
     private static Dictionary<string, SafeTensorDescriptor> Header(DType dtype, int width = 1024, int layers = 24)
     {

@@ -42,8 +42,8 @@ public sealed class EmbeddingService : IEmbeddingService, IDisposable
         {
             cancel.ThrowIfCancellationRequested();
             PrimaryModelAdmission.Validate(_engine, Modality.Embedding, memory);
-            if (VisionService.IsDinov3Embedding(spec))
-                throw new ArgumentException("DINOv3 embeds images only. Use hartsy vision with --mode embed or /v1/native/vision with mode Embed.");
+            if (VisionService.DinoEmbedding(spec) is string dino)
+                throw new ArgumentException($"{dino} embeds images only. Use hartsy vision with --mode embed or /v1/native/vision with mode Embed.");
             string? path = spec.LocalPath;
             if (string.IsNullOrEmpty(path))
             {

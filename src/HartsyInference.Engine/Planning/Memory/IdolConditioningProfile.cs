@@ -46,7 +46,7 @@ internal readonly record struct IdolConditioningProfile(long DinoOwnedBytes, lon
         long owned;
         try
         {
-            owned = Dinov3MemoryProfile.ReadWeights(dino.Tensors, preset, "idol", "ViT-H+/16").Owned;
+            owned = DinoMemoryProfile.ReadWeights(dino.Tensors, preset, "idol", "ViT-H+/16").Owned;
         }
         catch (Exception ex) when (ex is NotSupportedException or UnsupportedModelException or KeyNotFoundException or InvalidDataException)
         {
