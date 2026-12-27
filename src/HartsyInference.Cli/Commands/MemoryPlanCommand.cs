@@ -302,6 +302,15 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
     /// <summary>Load and generation are separate phases. The requested minimum already includes any cold copies.</summary>
     internal static IEnumerable<string> DescribeVision(HostMemoryFit host)
     {
+        if (host.ImageEmbedding is { } image)
+        {
+            string source = image.Cached ? "Cache reuse" : "Cold load";
+            yield return $"{source} processes one {image.ImageSize} × {image.ImageSize} image with {image.Tokens} tokens.";
+            yield return $"Peak {image.PeakPhase} requires {Size(image.RequiredBytes)} additional RAM. "
+                + $"Available RAM is {Size(image.AvailableBytes)} after a {Size(image.ReserveBytes)} reserve.";
+            yield return $"Embedding requires {Size(image.CommitBytes)} additional commit. Available commit is {Size(image.CommitAvailableBytes)}.";
+            yield break;
+        }
         if (host.Vision is not { } work) yield break;
         yield return $"Vision processes {work.Views} {(work.Views == 1 ? "view" : "views")} at {work.ProcessedWidth} × {work.ProcessedHeight} pixels each.";
         if (host.Load is { } load)

@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Globalization;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Vision;
 using HartsyInference.ModelAssets.Checkpoints;
 using Spectre.Console;
@@ -60,7 +61,11 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         /// <summary>Model id for the requested vision operation.</summary>
         [CommandOption("-m|--model")]
-        [Description("Model id: clip (embed), dinov3-vitl16 (image-only embed), yolo8 / yolo11 (detect), depthpro2-s / -b / -l / -h (metric depth; research-only weights), da3-s / da3-b (Depth Anything 3 relative depth and camera pose; a folder of images is one scene), da3-mono-l / da3-metric-l (Depth Anything 3 single-image depth with a sky mask; the metric one needs --focal-px for metres), or birefnet and its other checkpoints, such as birefnet-matting, birefnet-lite and birefnet-v2-dis5k (foreground matte).")]
+        [Description("Model id: clip (embed), dinov2 / dinov3-vitl16 (image-only embed), yolo8 / yolo11 (detect), "
+            + "depthpro2-s / -b / -l / -h (metric depth; research-only weights), da3-s / da3-b "
+            + "(Depth Anything 3 relative depth and camera pose; a folder of images is one scene), da3-mono-l / da3-metric-l "
+            + "(Depth Anything 3 single-image depth with a sky mask; the metric one needs --focal-px for metres), "
+            + "or birefnet and its other checkpoints, such as birefnet-matting, birefnet-lite and birefnet-v2-dis5k (foreground matte).")]
         public string Model { get; init; } = "clip";
 
         /// <summary>Path to the model .safetensors.</summary>
@@ -172,12 +177,13 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
             && IsDepthAnything3File(settings.ModelPath);
         if (da3File && string.Equals(model, "clip", StringComparison.OrdinalIgnoreCase))
             model = settings.ModelPath!;
+        ModelSpec spec = ModelResolver.Resolve(model, settings.ModelPath, Modality.Vision);
         ParamState parameters = new(Modality.Vision)
         {
             Backend = settings.Backend, Model = model, OutputDir = settings.Output, Memory = settings.Policy(),
         };
         parameters.Put("confidence", settings.Confidence.ToString(CultureInfo.InvariantCulture));
-        parameters.Put("mode", settings.Mode ?? (depthPro2File ? "metric-depth" : da3File ? "depth" : InferMode(model)));
+        parameters.Put("mode", settings.Mode ?? (depthPro2File ? "metric-depth" : da3File ? "depth" : InferMode(model, spec)));
         if (!string.IsNullOrWhiteSpace(settings.Prompt))
         {
             parameters.Put("query", settings.Prompt);
@@ -220,7 +226,6 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
             parameters.Put("unbuffered", "true");
         }
 
-        ModelSpec spec = ModelResolver.Resolve(model, settings.ModelPath, Modality.Vision);
         string label = CommandRunner.ResolveLabel(spec, model);
 
         return CommandRunner.Run(Modality.Vision, spec, settings.Image, parameters, settings.Backend, settings.Quiet,
@@ -241,8 +246,10 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
     }
 
     /// <summary>Picks the operation a model id implies: detect, segment, embed, or one of the single-image annotator modes.</summary>
-    internal static string InferMode(string model)
+    internal static string InferMode(string model, ModelSpec? spec = null)
     {
+        // An unlabelled local path can contain a detector name, e.g. Paint's standalone dino/model.safetensors.
+        if (spec is { Catalog: null } && VisionService.IsDinoImageEncoder(spec)) return "embed";
         string id = model.ToLowerInvariant();
         if (id.Contains("depthpro2") || id.Contains("depth-pro-2"))
         {
@@ -260,12 +267,16 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         {
             return "segment";
         }
+        if (id.Contains("dinov2") || id.Contains("dinov3"))
+        {
+            return "embed";
+        }
         if (id.Contains("clipseg") || id.Contains("sam"))
         {
             return "segment";
         }
         if (id.Contains("yolo") || id.Contains("rtdetr") || id.Contains("rt-detr")
-            || (id.Contains("dino") && !id.StartsWith("dinov", StringComparison.Ordinal) && !id.Contains("dinov3")))
+            || (id.Contains("dino") && !id.StartsWith("dinov", StringComparison.Ordinal)))
         {
             return "detect";
         }

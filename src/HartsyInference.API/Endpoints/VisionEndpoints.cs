@@ -18,12 +18,17 @@ public static class VisionEndpoints
     {
         app.MapPost("/v1/native/vision", async (NativeVisionRequest req, IInferenceEngine engine, InferenceQueue queue, CancellationToken ct) =>
         {
+            ModelSpec? spec = null;
             try
             {
                 VisionRequestValidator.Validate(req.Request);
-                ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Vision);
+                spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Vision);
                 VisionResult result = await queue.EnqueueAsync(() => engine.Vision.RunAsync(spec, req.Request, ct), ct);
                 return Results.Ok(VisionWire.Result(result));
+            }
+            catch (InvalidDataException) when (spec is not null && req.Request.Mode == VisionMode.Embed && VisionService.IsDinoImageEncoder(spec))
+            {
+                return InvalidDinoCheckpoint();
             }
             catch (Exception ex)
             {
@@ -81,4 +86,9 @@ public static class VisionEndpoints
         })
             .Produces(StatusCodes.Status200OK, contentType: "text/event-stream");
     }
+
+    /// <summary>Keep local paths and untrusted tensor names out of DINO checkpoint validation errors.</summary>
+    internal static IResult InvalidDinoCheckpoint() => HartsyInferenceServiceExtensions.Problem(
+        StatusCodes.Status400BadRequest, "Invalid DINO image encoder checkpoint. Check the tensor layout and file integrity.",
+        "invalid_request_error");
 }

@@ -372,6 +372,124 @@ public sealed class PrimaryModelMemoryEndpointTests
         Assert.False(released.GetProperty("host").GetProperty("load").GetProperty("blockedByReservation").GetBoolean());
     }
 
+    [Fact]
+    public async Task Dinov2PreviewReportsTheNativeImageBudgetAndMatchesServerLimitRefusal()
+    {
+        string modelPath = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.safetensors");
+        try
+        {
+            long weights = WriteDinoHeader(modelPath);
+            await using WebApplication app = CreateServer(new MemoryPolicy { RamLimit = "1MiB" });
+            using HttpClient http = await ConnectAsync(app);
+            InferenceEngine engine = Assert.IsType<InferenceEngine>(app.Services.GetRequiredService<IInferenceEngine>());
+            engine.HostMemoryProbe = () => new HostMemoryReading(16L << 30, 8L << 30, 8L << 30);
+            object memory = new { ramLimit = "2GiB", ramReserve = "128MiB", retention = "unload" };
+            using HttpResponseMessage preview = await http.PostAsJsonAsync("/v1/native/memory/plan",
+                new { model = "clip", modelPath, modality = "Vision", width = 2, height = 1, memory });
+            Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+            JsonElement fit = await preview.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("Infeasible", fit.GetProperty("verdict").GetString());
+            string reason = fit.GetProperty("reason").GetString()!;
+            Assert.Contains("DINOv2", reason);
+            Assert.Contains("RAM limit", reason);
+            JsonElement budget = fit.GetProperty("host").GetProperty("imageEmbedding");
+            Assert.False(budget.GetProperty("cached").GetBoolean());
+            Assert.Equal(518, budget.GetProperty("imageSize").GetInt32());
+            Assert.Equal(1370, budget.GetProperty("tokens").GetInt32());
+            Assert.Equal("embedding", budget.GetProperty("peakPhase").GetString());
+            Assert.Equal(128L << 20, budget.GetProperty("reserveBytes").GetInt64());
+            Assert.Equal(0, budget.GetProperty("weightCopyBytes").GetInt64());
+            long workspace = budget.GetProperty("workspaceBytes").GetInt64();
+            Assert.True(workspace > 0);
+            Assert.Equal(workspace, budget.GetProperty("commitBytes").GetInt64());
+            Assert.Equal(weights + workspace, budget.GetProperty("requiredBytes").GetInt64());
+
+            object image = new { width = 2, height = 1, rgb = new byte[6] };
+            using HttpResponseMessage response = await http.PostAsJsonAsync("/v1/native/vision",
+                new { model = "clip", modelPath, request = new { mode = "Embed", image, memory } });
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            JsonElement error = (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error");
+            Assert.Equal(reason, error.GetProperty("message").GetString());
+            Assert.Equal(0, engine.VisionInternal.CachedModelCount);
+        }
+        finally { File.Delete(modelPath); }
+    }
+
+    [Theory]
+    [InlineData("dinov2")]
+    [InlineData("dinov3-vitl16")]
+    [InlineData("clip")]
+    public async Task MalformedDinoCheckpointReturnsTheSameSanitizedClientError(string model)
+    {
+        string modelPath = Path.Combine(Path.GetTempPath(), $"private-{Guid.NewGuid():N}.safetensors");
+        try
+        {
+            WriteDinoHeader(modelPath, malformed: true);
+            await using WebApplication app = CreateServer();
+            using HttpClient http = await ConnectAsync(app);
+            using HttpResponseMessage preview = await http.PostAsJsonAsync("/v1/native/memory/plan",
+                new { model, modelPath, modality = "Vision", width = 1, height = 1 });
+            object image = new { width = 1, height = 1, rgb = "AQID" };
+            using HttpResponseMessage run = await http.PostAsJsonAsync("/v1/native/vision",
+                new { model, modelPath, request = new { mode = "Embed", image } });
+            Assert.Equal(HttpStatusCode.BadRequest, preview.StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, run.StatusCode);
+            JsonElement error = (await preview.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error");
+            Assert.Equal("invalid_request_error", error.GetProperty("type").GetString());
+            string message = error.GetProperty("message").GetString()!;
+            Assert.Contains("DINO", message);
+            Assert.DoesNotContain(Path.GetFileName(modelPath), message);
+            Assert.DoesNotContain("embeddings.cls_token", message);
+            JsonElement failure = (await run.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error");
+            Assert.Equal(message, failure.GetProperty("message").GetString());
+        }
+        finally { File.Delete(modelPath); }
+    }
+
+    // Leave the payload unpopulated. Even the valid inventory is refused before any model execution.
+    private static long WriteDinoHeader(string path, bool malformed = false)
+    {
+        Dictionary<string, object> tensors = [];
+        long offset = 0;
+        void Add(string key, params int[] shape)
+        {
+            long start = offset;
+            offset += shape.Aggregate(4L, (size, dimension) => size * dimension);
+            tensors.Add(key, new { dtype = "F32", shape, data_offsets = new[] { start, offset } });
+        }
+        void Linear(string key, int output, int input)
+        {
+            Add(key + ".weight", output, input);
+            Add(key + ".bias", output);
+        }
+        const int width = 384;
+        // A scalar class token is valid safetensors data but cannot identify a DINO preset.
+        if (malformed) Add("embeddings.cls_token");
+        else Add("embeddings.cls_token", 1, 1, width);
+        Add("embeddings.position_embeddings", 1, 1370, width);
+        Add("embeddings.patch_embeddings.projection.weight", width, 3, 14, 14);
+        Add("embeddings.patch_embeddings.projection.bias", width);
+        Add("layernorm.weight", width);
+        Add("layernorm.bias", width);
+        for (int i = 0; i < 12; i++)
+        {
+            string p = $"encoder.layer.{i}.";
+            foreach (string key in new[] { "norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias" }) Add(p + key, width);
+            foreach (string key in new[] { "attention.query", "attention.key", "attention.value", "output.dense" })
+                Linear(p + "attention." + key, width, width);
+            Linear(p + "mlp.fc1", 4 * width, width);
+            Linear(p + "mlp.fc2", width, 4 * width);
+        }
+        byte[] header = JsonSerializer.SerializeToUtf8Bytes(tensors);
+        using BinaryWriter writer = new(File.Create(path));
+        int pad = (8 - header.Length % 8) % 8;
+        writer.Write((long)header.Length + pad);
+        writer.Write(header);
+        for (int i = 0; i < pad; i++) writer.Write((byte)' ');
+        writer.BaseStream.SetLength(writer.BaseStream.Position + offset);
+        return offset;
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(2)]

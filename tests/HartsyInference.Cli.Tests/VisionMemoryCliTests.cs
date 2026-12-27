@@ -1,9 +1,14 @@
 using System.Text.Json;
 using HartsyInference.Cli.Commands;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine;
+using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+using HartsyInference.ModelAssets.SafeTensors;
 using Spectre.Console.Cli;
 using Xunit;
 
@@ -50,12 +55,48 @@ public sealed class VisionMemoryCliTests
         Assert.Equal(0.625, plan.Estimate().Threshold);
     }
 
-    [Fact]
-    public void Dinov3IsAnImageEncoderIncludingWhenNamedByPath()
+    [Theory]
+    [InlineData("dinov2", "embed")]
+    [InlineData("Vision/Dinov2/model.safetensors", "embed")]
+    [InlineData(@"C:\Samples\facebook\dinov2-base\model.safetensors", "embed")]
+    [InlineData("dinov3-vitl16", "embed")]
+    [InlineData("Vision/Dinov3/model.safetensors", "embed")]
+    [InlineData("grounding-dino", "detect")]
+    [InlineData("Vision/Grounding-DINO/model.safetensors", "detect")]
+    public void DinoEmbeddersAndDetectorsSelectDifferentOperations(string model, string expected)
+        => Assert.Equal(expected, VisionCommand.InferMode(model));
+
+    [Theory]
+    [InlineData("", "DINOv2")]
+    [InlineData("pretrained.", null)]
+    public void VisionAndMemoryPlanRecognizeOnlyAStandaloneDinov2Path(string prefix, string? family)
     {
-        Assert.Equal("embed", VisionCommand.InferMode("dinov3-vitl16"));
-        Assert.Equal("embed", VisionCommand.InferMode("Vision/Dinov3/model.safetensors"));
-        Assert.Equal("detect", VisionCommand.InferMode("grounding-dino"));
+        string path = Path.Combine(Path.GetTempPath(), "paint-dino-" + Guid.NewGuid().ToString("N") + ".safetensors");
+        try
+        {
+            using Tensor marker = new(new TensorShape(1), DType.F32);
+            SafeTensorsWriter.Save(path, new Dictionary<string, Tensor>
+            {
+                [prefix + "embeddings.cls_token"] = marker,
+                [prefix + "embeddings.position_embeddings"] = marker,
+                [prefix + "embeddings.patch_embeddings.projection.weight"] = marker,
+                [prefix + "encoder.layer.0.norm1.weight"] = marker,
+                [prefix + "encoder.layer.0.attention.attention.query.weight"] = marker,
+            });
+            VisionCommand.Settings vision = new() { ModelPath = path };
+            MemoryPlanCommand.Settings preview = new() { Modality = Modality.Vision, ModelPath = path, Width = 4, Height = 2 };
+            Assert.Equal("embed", VisionCommand.InferMode(vision.Model));
+            Assert.Equal(family, VisionService.DinoEmbedding(ModelResolver.Resolve(vision.Model, path, Modality.Vision)));
+            Assert.Equal(family, VisionService.DinoEmbedding(ModelResolver.Resolve(preview.Model, path, preview.Modality)));
+            ModelSpec local = ModelResolver.Resolve(path, null, Modality.Vision);
+            Assert.Equal(family, VisionService.DinoEmbedding(local));
+            Assert.Equal(family is null ? "detect" : "embed", VisionCommand.InferMode(path, local));
+            Assert.Null(VisionService.DinoEmbedding(ModelResolver.Resolve("siglip", path, Modality.Vision)));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     [Fact]
@@ -136,6 +177,28 @@ public sealed class VisionMemoryCliTests
         Assert.Equal("unload", estimate.Memory!.Retention);
         Assert.Equal("512MiB", estimate.Memory.RamReserve);
         Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { Modality = Modality.Vision, Width = 144 }.Estimate());
+    }
+
+    [Fact]
+    public void ImageEmbeddingReportsIndependentRamAndCommitPeaks()
+    {
+        HostMemoryFit host = new()
+        {
+            Verdict = HostMemoryVerdict.Infeasible, Reason = "test",
+            Estimate = new() { Declared = true, MappedBytes = 288, OwnedBytes = 512, Parts = [] },
+            ImageEmbedding = new ImageEmbeddingBudget(false, 518, 1374, "conversion", 800, 0, 128, 600, null, 512, 88),
+        };
+        string lines = string.Join("\n", MemoryPlanCommand.DescribeVision(host));
+        Assert.Contains("518 × 518 image with 1374 tokens", lines);
+        Assert.Contains("conversion requires 800 B", lines);
+        Assert.Contains("Available RAM is 0 B", lines);
+        Assert.Contains("Available commit is unknown", lines);
+        MemoryFit fit = new() { Verdict = MemoryFitVerdict.Infeasible, Reason = host.Reason, EffectiveTier = VramTier.Auto, Host = host };
+        JsonElement image = JsonSerializer.SerializeToElement(fit, MemoryJsonContext.Default.MemoryFit)
+            .GetProperty("host").GetProperty("imageEmbedding");
+        Assert.Equal(0, image.GetProperty("availableBytes").GetInt64());
+        Assert.Equal(600, image.GetProperty("commitBytes").GetInt64());
+        Assert.Equal(128, image.GetProperty("reserveBytes").GetInt64());
     }
 
     [Theory]

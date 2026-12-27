@@ -23,14 +23,19 @@ internal static class MemoryEndpoints
         app.MapPost("/v1/native/memory/plan", async (MemoryPlanRequest req, IInferenceEngine engine,
             InferenceQueue queue, CancellationToken ct) =>
         {
+            ModelSpec? spec = null;
             try
             {
                 MemoryEstimateRequest estimate = req.ToEstimate();
-                ModelSpec spec = req.Modality == Modality.Mesh
+                spec = req.Modality == Modality.Mesh
                     ? MeshEndpoints.ResolveMesh(req.Model, req.ModelPath)
                     : ModelResolver.Resolve(req.Model, req.ModelPath, req.Modality);
                 MemoryFit fit = await queue.EnqueueAsync(() => engine.MemoryEstimation.AssessAsync(spec, estimate, ct), ct);
                 return Results.Json(fit, MemoryJsonContext.Default.MemoryFit);
+            }
+            catch (InvalidDataException) when (spec is { Modality: Modality.Vision } && VisionService.IsDinoImageEncoder(spec))
+            {
+                return VisionEndpoints.InvalidDinoCheckpoint();
             }
             catch (Exception ex)
             {
