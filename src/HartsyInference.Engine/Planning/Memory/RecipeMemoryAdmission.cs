@@ -286,7 +286,8 @@ internal static class RecipeMemoryAdmission
         MemoryDevices.ValidateBackend(backend, memory);
         bool limits = RequiresProfile(memory);
         if (cached && !limits) return null;
-        if (backend.Device.IsCpu && placement.IsSingle && CheckpointMemoryProfile.ForCpu(spec)?.Sd15Cpu is { } minimum)
+        if (backend.Device.IsCpu && placement.IsSingle && spec.Modality == Modality.Image
+            && CheckpointMemoryProfile.ForCpu(spec)?.Sd15Cpu is { } minimum)
             return minimum.Admit(machine, memory, cached, cancel);
         long? rawRoom = cached ? null : DeviceRoom(backend, memory, idleBytes);
         if (!cached && DeviceBound(memory) && backend.Device.IsGpu && rawRoom is null)
@@ -434,6 +435,35 @@ internal static class RecipeMemoryAdmission
         return resident;
     }
 
+    /// <summary>Fitting the minimum cannot establish a fit for generation.</summary>
+    internal static MemoryFit PreviewCpuLoad(HostMemoryReading machine, MemoryPolicy memory, VramTier tier,
+        HostMemoryEstimate estimate, string reason)
+    {
+        bool refused = false;
+        try
+        {
+            ValidateClaims(HostClaims(machine, memory, cached: false, estimate, streamed: false));
+        }
+        catch (Exception failure) when (failure is OutOfHostMemoryException or NotSupportedException)
+        {
+            reason = failure.Message;
+            refused = failure is OutOfHostMemoryException;
+        }
+        return new MemoryFit
+        {
+            Verdict = refused ? MemoryFitVerdict.Infeasible : MemoryFitVerdict.Unknown,
+            EffectiveTier = tier,
+            Reason = reason,
+            Host = new HostMemoryFit
+            {
+                Verdict = refused ? HostMemoryVerdict.Infeasible : HostMemoryVerdict.Unknown,
+                Estimate = estimate,
+                TotalBytes = machine.TotalBytes,
+                Reason = reason,
+            },
+        };
+    }
+
     /// <summary>Check retained allocations against warm caps without reserving their bytes again.</summary>
     internal static long CheckHostLimit(HostMemoryEstimate estimate, MemoryPolicy memory, bool streamed, bool cached)
     {
@@ -442,7 +472,7 @@ internal static class RecipeMemoryAdmission
         if (cached) hostBytes -= estimate.ConversionScratchBytes;
         if (!memory.AllowsStorage) hostBytes = checked(hostBytes + estimate.AdditionalMappedBytes(cached));
         if (memory.RamLimitBytes is long ramLimit && hostBytes > ramLimit)
-            throw new OutOfHostMemoryException(MemoryReservation.LimitReason("Host RAM", hostBytes, ramLimit),
+            throw new OutOfHostMemoryException(MemoryReservation.LimitReason("Host RAM", hostBytes, ramLimit, loadOnly: !estimate.Declared),
                 hostBytes, ramLimit, ramLimit);
         return hostBytes;
     }

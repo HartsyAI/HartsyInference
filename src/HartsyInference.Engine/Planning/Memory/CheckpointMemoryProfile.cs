@@ -107,14 +107,13 @@ internal sealed class CheckpointMemoryProfile
     internal static CheckpointMemoryProfile? ForStagedCpu(ModelSpec spec) =>
         ForCpu(spec) is { StagesAllWeights: true } profile ? profile : null;
 
-    /// <summary>Return a complete CPU profile or a verified load minimum.</summary>
+    /// <summary>Read the CPU recipe header. Only selected recipes have complete CPU projections.</summary>
     internal static CheckpointMemoryProfile? ForCpu(ModelSpec spec)
     {
-        if (spec.Modality != Modality.Image || string.IsNullOrEmpty(spec.LocalPath)) return null;
+        if (spec.Modality is not (Modality.Image or Modality.Video) || string.IsNullOrEmpty(spec.LocalPath)) return null;
         try
         {
-            CheckpointMemoryProfile profile = For(HostMemoryPreflight.ShardSetSpec(spec));
-            return profile.StagesAllWeights || profile.Sd15Cpu is not null ? profile : null;
+            return For(HostMemoryPreflight.ShardSetSpec(spec));
         }
         catch (Exception unreadable) when (unreadable is not (OperationCanceledException or OutOfMemoryException))
         {

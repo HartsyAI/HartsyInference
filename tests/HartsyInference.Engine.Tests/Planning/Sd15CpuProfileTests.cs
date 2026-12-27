@@ -99,6 +99,7 @@ public sealed class Sd15CpuProfileTests : IDisposable
         OutOfHostMemoryException error = Assert.Throws<OutOfHostMemoryException>(() => Admit(engine, policy, machine));
         Assert.Equal(minimum, error.RequiredBytes);
         Assert.Equal(error.Message, denied.Reason);
+        Assert.Contains("full generation peak is unknown", denied.Reason);
 
         policy = policy with { RamLimit = "2GiB" };
         MemoryFit unknown = await engine.MemoryEstimation.AssessAsync(_spec, new(512, 512) { Memory = policy });

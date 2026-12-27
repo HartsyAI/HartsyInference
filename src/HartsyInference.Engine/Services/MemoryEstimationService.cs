@@ -150,12 +150,19 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 engineSelector: _engine.BackendSelector, pinSecondaries: _engine.MemoryPolicy is not null);
             policy = VramPolicyRegistry.Resolve(backend, RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, request.Memory, request.Vram));
         }
-        if (backend.Device.IsCpu && CheckpointMemoryProfile.ForCpu(spec) is { } cpuProfile)
+        if (backend.Device.IsCpu && spec.Modality is Modality.Image or Modality.Video)
         {
+            if (CheckpointMemoryProfile.ForCpu(spec) is not { } cpuProfile)
+                return Task.FromResult(new MemoryFit
+                {
+                    Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier,
+                    Reason = $"A CPU memory profile could not be read for {spec.Requested}. Check the local checkpoint and its components.",
+                });
             if (placement.IsSingle && cpuProfile.Sd15Cpu is { } minimum)
                 return Task.FromResult(minimum.Preview(_engine.HostMemoryProbe(), memory, policy.Tier));
             if (cpuProfile.StagesAllWeights)
                 return Task.FromResult(AssessStagedCpu(cpuProfile, request, backend, policy, memory, placement));
+            return Task.FromResult(AssessCpuLoad(spec, cpuProfile, request, backend, policy, memory, placement));
         }
         long totalBytes = TotalBytes(backend);
         if (totalBytes <= 0)
@@ -245,6 +252,34 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             }
         }
         return Task.FromResult(WithHost(onDevice, host));
+    }
+
+    /// <summary>CPU recipes without a generation profile can still reject the same host load as construction.
+    /// An accepted load alone says nothing about the peak of the subsequent forward pass.</summary>
+    private MemoryFit AssessCpuLoad(ModelSpec spec, CheckpointMemoryProfile profile, MemoryEstimateRequest request,
+        IBackend backend, VramPolicy policy, MemoryPolicy memory, PlacementConfig placement)
+    {
+        MemoryFit unknown = new()
+        {
+            Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier,
+            Reason = $"The CPU generation peak for {profile.FamilyId} is unprofiled.",
+        };
+        if (spec.Modality == Modality.Video && VideoRecipeRegistry.Resolve(profile.FamilyId) is { } recipe
+            && recipe is WanVideoRecipe or BerniniRecipe)
+        {
+            request = WanExpertPair.Preview(spec, recipe, request);
+            if (request.WanExperts?.Unavailable(profile, cpu: true, placement) is string unsupported)
+                return unknown with { Reason = unsupported };
+        }
+        HostMemoryReading machine = _engine.HostMemoryProbe();
+        HostMemoryDevice cpu = HostMemoryDevice.Of(backend, 0, policy) with { Placement = placement, Primary = "cpu" };
+        HostMemoryFit? host = HostFit(profile, cpu, machine, request);
+        if (host is null) return unknown;
+        if (host.Verdict == HostMemoryVerdict.Infeasible) return WithHost(unknown, host);
+        long? free = MemoryReservation.Available("host", machine.LoadRoom(memory.AllowsStorage));
+        string reading = free.HasValue ? $"{MemoryReservation.Size(free.Value)} of host RAM available." : "Available host RAM is unknown.";
+        return RecipeMemoryAdmission.PreviewCpuLoad(machine, memory, policy.Tier, host.Estimate,
+            $"{unknown.Reason} {reading} The host estimate covers loading only.");
     }
 
     private MemoryFit AssessStagedCpu(CheckpointMemoryProfile profile, MemoryEstimateRequest request, IBackend backend,

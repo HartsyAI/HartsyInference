@@ -1,4 +1,3 @@
-using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Models;
 using HartsyInference.Core.Tensors;
@@ -48,33 +47,8 @@ internal sealed class Sd15CpuProfile
     }
 
     /// <summary>Fitting the minimum cannot establish a fit for generation.</summary>
-    internal MemoryFit Preview(HostMemoryReading machine, MemoryPolicy memory, VramTier tier)
-    {
-        string reason = UnknownReason(memory);
-        bool refused = false;
-        try
-        {
-            RecipeMemoryAdmission.ValidateClaims(RecipeMemoryAdmission.HostClaims(machine, memory, false, Estimate, false));
-        }
-        catch (Exception failure) when (failure is OutOfHostMemoryException or NotSupportedException)
-        {
-            reason = failure.Message;
-            refused = failure is OutOfHostMemoryException;
-        }
-        return new MemoryFit
-        {
-            Verdict = refused ? MemoryFitVerdict.Infeasible : MemoryFitVerdict.Unknown,
-            EffectiveTier = tier,
-            Reason = reason,
-            Host = new HostMemoryFit
-            {
-                Verdict = refused ? HostMemoryVerdict.Infeasible : HostMemoryVerdict.Unknown,
-                Estimate = Estimate,
-                TotalBytes = machine.TotalBytes,
-                Reason = reason,
-            },
-        };
-    }
+    internal MemoryFit Preview(HostMemoryReading machine, MemoryPolicy memory, VramTier tier) =>
+        RecipeMemoryAdmission.PreviewCpuLoad(machine, memory, tier, Estimate, UnknownReason(memory));
 
     /// <summary>Reserve only cold load copies. A hard budget also requires bounds on the generation work.</summary>
     internal MemoryReservation? Admit(HostMemoryReading machine, MemoryPolicy memory, bool cached, CancellationToken cancel)

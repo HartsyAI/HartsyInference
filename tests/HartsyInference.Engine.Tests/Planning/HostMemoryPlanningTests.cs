@@ -196,15 +196,38 @@ public sealed class HostMemoryPlanningTests : IDisposable
     }
 
     [Fact]
-    public void ExplicitHostLimitIsCheckedEvenForResidentConstruction()
+    public async Task CpuRecipePreviewReportsPartialLoadWithoutClaimingAGenerationFit()
+    {
+        using InferenceEngine engine = new("cpu");
+        engine.HostMemoryProbe = () => new HostMemoryReading(64 * GiB, 32 * GiB, 64 * GiB);
+        ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
+        MemoryEstimateRequest work = new(512, 512);
+        MemoryFit preview = await engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+        Assert.Contains("generation peak", preview.Reason);
+        Assert.Contains("host RAM available", preview.Reason);
+        Assert.NotNull(preview.Host);
+        Assert.NotEqual(0, preview.Host.Estimate.OwnedBytes);
+
+        engine.HostMemoryProbe = () => new HostMemoryReading(64 * GiB, null, null);
+        MemoryFit missing = await engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Unknown, missing.Verdict);
+        Assert.Contains("Available host RAM is unknown", missing.Reason);
+    }
+
+    [Fact]
+    public async Task ExplicitHostLimitIsCheckedEvenForResidentConstruction()
     {
         using InferenceEngine engine = new("cpu", new EngineOptions { Memory = new MemoryPolicy { RamLimit = "1MiB" } });
         engine.HostMemoryProbe = () => new HostMemoryReading(64 * GiB, 32 * GiB, 64 * GiB);
         engine.HostDeviceProbe = (_, _) => Resident;
         ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
 
+        MemoryFit preview = await engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(512, 512));
         OutOfHostMemoryException error = Assert.Throws<OutOfHostMemoryException>(() => engine.GetOrConstructRecipe(spec));
 
+        Assert.Equal(MemoryFitVerdict.Infeasible, preview.Verdict);
+        Assert.Equal(error.Message, preview.Reason);
         Assert.Equal(1L << 20, error.TotalBytes);
         Assert.Empty(engine.LoadedPipelineKeys);
     }
