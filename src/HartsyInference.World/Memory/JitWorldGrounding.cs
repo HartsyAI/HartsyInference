@@ -64,11 +64,11 @@ public sealed record JitWorldGrounding(byte[] Rgb, bool[] Regions)
                 for (int row = 0; row < Rows; row++)
                 {
                     double y = (double)row / Rows;
-                    if (y >= box.Bottom || y + 1d / Rows <= box.Top) continue;
+                    if (y >= box.Bottom || (double)(row + 1) / Rows <= box.Top) continue;
                     for (int col = 0; col < Columns; col++)
                     {
                         double x = (double)col / Columns;
-                        if (x < box.Right && x + 1d / Columns > box.Left)
+                        if (x < box.Right && (double)(col + 1) / Columns > box.Left)
                             regions[((group * Rows + row) * Columns + col) * count + track] = true;
                     }
                 }

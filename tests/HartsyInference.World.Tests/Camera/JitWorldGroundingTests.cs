@@ -39,6 +39,16 @@ public sealed class JitWorldGroundingTests
     }
 
     [Fact]
+    public void GridAlignedBoxesSelectOnlyTheirOwnCell()
+    {
+        JitWorldBox[][] frames = EmptyFrames();
+        frames[0] = [new("a", 7d / 26, 6d / 15, 8d / 26, 7d / 15)];
+        JitWorldGrounding result = JitWorldGrounding.Encode(["a"], frames);
+        Assert.True(result.Regions[6 * 26 + 7]);
+        Assert.Single(result.Regions, selected => selected);
+    }
+
+    [Fact]
     public void InvalidFramesAndUnknownOrDuplicateTracksAreRejected()
     {
         JitWorldBox[][] frames = EmptyFrames();
