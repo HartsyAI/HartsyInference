@@ -631,6 +631,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             bool outputStage = kv.Key == "lm_head.weight" || kv.Key.StartsWith(Prefix + "hyper_connection_mixer.", StringComparison.Ordinal);
             bool mine = outputStage ? last : layer >= start && layer < end;
             if (!mine || (!includeExperts && IsExpertWeight(kv.Key))) continue;
+            // A stage without the packed gated-read kernel built an F32 parameter instead. Upload only the representation it reads.
+            if (kv.Key.EndsWith(PackedSuffix, StringComparison.Ordinal)
+                && _tensors.ContainsKey(kv.Key[..^PackedSuffix.Length] + ".weight")) continue;
             matrices.Add(kv);
         }
         return matrices;

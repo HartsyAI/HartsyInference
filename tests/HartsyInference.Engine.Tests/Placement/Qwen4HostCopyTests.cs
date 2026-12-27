@@ -1,3 +1,5 @@
+using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Services;
@@ -36,6 +38,47 @@ public sealed class Qwen4HostCopyTests
         Assert.True(resident.Feasible);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(256)]
+    public void HostCapableExecutorCanUseSmallOrEmptyCachesWithoutRelaxingOtherRoutes(int mib)
+    {
+        TextPlacementDemand demand = new(128 * MiB, GiB, 1, 0, 8192) { ExpertsHostRunnable = true, ExpertLimit = mib * MiB };
+        TextPlacementDevice device = new("cuda:0", 3 * GiB) { TotalBytes = 8 * GiB };
+        TextPlacementDemand host = Qwen4StagePlacement.ForResidentLoader(demand, device);
+        TextPlacement Plan(TextPlacementDemand input, long free) =>
+            TextPlacementPlanner.Plan(input, [device with { FreeBytes = free }], 16 * GiB, TextPlacementMode.Auto);
+        TextPlacement auto = Plan(host, device.FreeBytes);
+        Assert.True(auto.Feasible, auto.Reason);
+        Assert.Equal(TextPlacementMode.Offload, auto.Mode);
+        Assert.Equal(mib * MiB, auto.ExpertBudgetBytes);
+        Assert.False(Plan(host with { SupportsEmptyExpertCache = false }, device.FreeBytes).Feasible);
+        Assert.False(Plan(host with { ExpertsHostRunnable = false }, device.FreeBytes).Feasible);
+        long minimum = demand.DenseBytes + TextPlacementPlanner.ReserveBytes;
+        Assert.True(Plan(host, minimum).Feasible);
+        Assert.False(Plan(host, minimum - 1).Feasible);
+    }
+
+    [Fact]
+    public void SplitEnforcesPhysicalAndPrefillMarginsAtTheirOwnPeaks()
+    {
+        TextPlacementDevice device = new("cuda:0", 12 * GiB) { TotalBytes = 12 * GiB };
+        long Usable(MemoryPolicy memory) => Qwen4StagePlacement.Budget(device, memory, 2 * GiB) - TextService.Qwen4PlanSlackBytes;
+        Assert.Equal(8 * GiB, Usable(new()));
+        Assert.Equal(7 * GiB, Usable(new() { VramReserve = "3GiB" }));
+        Assert.Equal(6 * GiB, Usable(new() { VramLimit = "9GiB", VramReserve = "1GiB" }));
+        Assert.Equal(0, Qwen4StagePlacement.Budget(device, new() { VramLimit = "2GiB" }, 2 * GiB));
+    }
+
+    [Fact]
+    public void CudaTableLayoutCanBeCheckedWithoutOpeningTheDevice()
+    {
+        Assert.False(CudaBackend.SupportsEmbedRowLayout(DType.Q4_K, 2048));
+        Assert.False(CudaBackend.SupportsEmbedRowLayout(DType.Q8_0, 2047));
+        Assert.True(CudaBackend.SupportsEmbedRowLayout(DType.Q8_0, 2048));
+        Assert.True(CudaBackend.SupportsEmbedRowLayout(DType.BF16, 2048));
+    }
+
     [Fact]
     public void OptionalDeviceEmbeddingUsesOnlyTheFirstStagesRemainingBudgetAndCommit()
     {
@@ -45,14 +88,16 @@ public sealed class Qwen4HostCopyTests
             DeviceBudgets = [new("cuda:0", 10 * GiB, 12 * GiB, GiB)],
         };
         long bytes = 2 * GiB - sizeof(int);
-        TextPlacement promoted = Qwen4StagePlacement.WithDeviceEmbedding(resident, bytes, 2 * GiB);
+        TextPlacementDevice device = new("cuda:0", 16 * GiB) { TotalBytes = 16 * GiB };
+        TextPlacement promoted = Qwen4StagePlacement.WithDeviceEmbedding(resident, bytes, 2 * GiB, device);
+        Assert.Same(resident, Qwen4StagePlacement.WithDeviceEmbedding(resident, bytes, null, device with { FreeBytes = 12 * GiB }));
         Assert.True(promoted.AllowQwen4DeviceEmbedding);
         Assert.Equal(12 * GiB, promoted.RequiredBytes);
         Assert.Equal(12 * GiB, promoted.DeviceBudgets![0].RequiredBytes);
         Assert.Equal(10 * GiB, resident.DeviceBudgets![0].RequiredBytes);
-        Assert.Same(resident, Qwen4StagePlacement.WithDeviceEmbedding(resident, bytes, 2 * GiB - 1));
-        Assert.Same(resident, Qwen4StagePlacement.WithDeviceEmbedding(resident, bytes + 1, null));
-        Assert.False(Qwen4StagePlacement.WithDeviceEmbedding(Single, bytes, null).AllowQwen4DeviceEmbedding);
+        Assert.Same(resident, Qwen4StagePlacement.WithDeviceEmbedding(resident, bytes, 2 * GiB - 1, device));
+        Assert.Same(resident, Qwen4StagePlacement.WithDeviceEmbedding(resident, bytes + 1, null, device));
+        Assert.False(Qwen4StagePlacement.WithDeviceEmbedding(Single, bytes, null, device).AllowQwen4DeviceEmbedding);
     }
 
     [Fact]

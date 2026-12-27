@@ -168,7 +168,7 @@ public sealed partial class TextService
             if (run.Qwen4Stages?.Offloaded[i] ?? (run.Mode == TextPlacementMode.Offload))
             {
                 ExpertCacheBase cache = slot.ExpertOffloads[offload++].CacheBase;
-                growth = Math.Max(0, cache.BudgetBytes - cache.ResidentBytes);
+                if (cache.BudgetBytes > HostOnlyExpertCacheBytes) growth = Math.Max(0, cache.BudgetBytes - cache.ResidentBytes);
             }
             stages.Add(new(required, held, growth, MemoryReservation.Available(run.Devices[i], room[i]),
                 model.Trunk.PendingParameterBytes(first, end)));

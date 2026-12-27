@@ -257,7 +257,7 @@ public static class TextPlacementProbe
             {
                 IEnumerable<GgufTensorDescriptor> tensors = TextService.Qwen4TrunkDescriptors(probe.Descriptors.Values,
                     Qwen4MtpLayout.TrunkLayers(probe.Metadata));
-                residentHost = checked((long)Math.Ceiling(TextService.Qwen4HostRamBytes(tensors, out _, out double expanded)));
+                residentHost = checked((long)Math.Ceiling(TextService.Qwen4HostRamBytes(tensors, out _, out double expanded, probe.Metadata)));
                 expandedHost = checked((long)expanded);
             }
             else
@@ -285,9 +285,10 @@ public static class TextPlacementProbe
             if (arch == SsmLanguageModel.Qwen4GgufArchitecture)
             {
                 result = result with { Qwen4PrefillBytes = demand.PrefillBytes };
-                if (probe.Descriptors.ContainsKey("output.weight") && probe.Descriptors.TryGetValue("token_embd.weight", out GgufTensorDescriptor? table))
+                if (probe.Descriptors.ContainsKey("output.weight") && probe.Descriptors.TryGetValue("token_embd.weight", out GgufTensorDescriptor? table)
+                    && CudaBackend.SupportsEmbedRowLayout(table.DType, probe.Metadata.GetInteger($"{arch}.embedding_length")))
                     result = Qwen4StagePlacement.WithDeviceEmbedding(result, Tensor.ComputeByteSize(table.Shape, table.DType),
-                        commit - expandedHost - GraphicsCommit(result, commit));
+                        commit - expandedHost - GraphicsCommit(result, commit), devices[0]);
                 if (cappedQwen4)
                 {
                     result = result with { ContextTokens = contextTokens, AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = reply };

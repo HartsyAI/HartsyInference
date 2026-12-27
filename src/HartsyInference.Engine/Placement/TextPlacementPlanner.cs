@@ -111,6 +111,9 @@ public readonly record struct TextPlacementDemand(long DenseBytes, long ExpertBy
     /// <summary>Only enabled for a loader with validated mapped expert reads.</summary>
     internal bool MappedExperts { get; init; }
 
+    /// <summary>The offload executor can run every cold expert on the host, even with an empty GPU cache.</summary>
+    internal bool SupportsEmptyExpertCache { get; init; }
+
     /// <summary>Physical room required by an eager resident loader, independent of a smaller user limit.</summary>
     internal (long Required, long Available)? ResidentAdmission { get; init; }
 
@@ -609,9 +612,17 @@ public static class TextPlacementPlanner
         };
         long cacheRoom = window.CacheRoom(room, demand.ExpertBytes);
         long budget = demand.FixedExpertCache ?? Math.Min(cacheRoom, Math.Min(demand.ExpertBytes, demand.ExpertLimit ?? long.MaxValue));
-        if (!demand.FixedExpertCache.HasValue && budget < MinExpertBudgetBytes)
+        long minimum = demand.SupportsEmptyExpertCache && demand.ExpertsHostRunnable ? 0 : MinExpertBudgetBytes;
+        if (!demand.FixedExpertCache.HasValue && budget < minimum)
         {
-            long uploads = window.Peak(Math.Max(0, demand.ExpertBytes - MinExpertBudgetBytes));
+            long uploads = window.Peak(Math.Max(0, demand.ExpertBytes - minimum));
+            if (minimum == 0)
+            {
+                long hostOnly = checked(fixedNeed + uploads);
+                return new TextPlacement(TextPlacementMode.Offload, false, [device.Device], 0, hostOnly, device.FreeBytes,
+                    $"Offload on {device.Device} needs {Gb(hostOnly)} even with all experts on the CPU. "
+                        + $"{Gb(device.FreeBytes)} available. Free {Gb(hostOnly - device.FreeBytes)}.") { ExpertUploadBytes = uploads };
+            }
             long required = checked(fixedNeed + MinExpertBudgetBytes + uploads);
             string reason = demand.ExpertLimit < MinExpertBudgetBytes
                 ? $"Expert cache limit is below the {Gb(MinExpertBudgetBytes)} minimum."

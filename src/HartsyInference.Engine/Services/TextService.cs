@@ -813,15 +813,16 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>The device bytes of a qwen4exp checkpoint, split into each layer's dense weights, each layer's routed experts and lm_head. Skips what never
     /// goes to a device (the token embedding, read by row, and the per-layer table). The gated-residual tensors (<c>hc_*</c>, <c>output_hc_*</c>) are
     /// counted at F32, the width the trunk widens them to before they upload; <c>output_hc_*</c> belongs to the last stage with lm_head.</summary>
-    internal static (long[] Dense, long[] Expert, long Head) Qwen4ByteSplit(IEnumerable<GgufTensorDescriptor> descriptors, int layers)
+    internal static (long[] Dense, long[] Expert, long Head) Qwen4ByteSplit(IEnumerable<GgufTensorDescriptor> descriptors, int layers,
+        GgufMetadata? metadata = null)
     {
+        Qwen4TensorLayout layout = Qwen4TensorLayout.FromMetadata(metadata);
         long[] dense = new long[layers], expert = new long[layers];
         long head = 0;
         foreach (GgufTensorDescriptor d in descriptors)
         {
             if (d.Name is "token_embd.weight" or "per_layer_token_embd.weight") continue;
-            bool gatedResidual = d.Name.StartsWith("output_hc_", StringComparison.Ordinal) || d.Name.Contains(".hc_", StringComparison.Ordinal);
-            long bytes = Tensor.ComputeByteSize(d.Shape, gatedResidual ? DType.F32 : d.DType);
+            long bytes = layout.Measure(d).Device;
             if (d.Name == "output.weight" || d.Name.StartsWith("output_hc_", StringComparison.Ordinal))
             {
                 head += bytes;
@@ -900,7 +901,7 @@ public sealed partial class TextService : ITextService, IDisposable
         long HeadBytes) PlanQwen4SplitFor(GgufLoader header, int layers, IReadOnlyList<string> devices, IReadOnlyList<long> budgets, int contextTokens,
         long? attentionBytes = null)
     {
-        (long[] perLayerDense, long[] perLayerExpert, long headBytes) = Qwen4ByteSplit(header.Descriptors.Values, layers);
+        (long[] perLayerDense, long[] perLayerExpert, long headBytes) = Qwen4ByteSplit(header.Descriptors.Values, layers, header.Metadata);
         long[] perLayerKv = Qwen4KvSplit(header.Descriptors.Values, layers, attentionBytes ?? Qwen4AttentionReserveBytes(header.Metadata, contextTokens),
             Qwen4StateMarkBytes(header.Metadata));
         long[] perLayerResident = [.. perLayerDense.Select((d, l) => d + perLayerKv[l])];
@@ -1596,7 +1597,7 @@ public sealed partial class TextService : ITextService, IDisposable
         DisposeStageBackends(slot);
         using GgufLoader header = new();
         header.Load(path);
-        EnsureRamHeadroomForQwen4(Qwen4TrunkDescriptors(header.Descriptors.Values, Qwen4MtpLayout.TrunkLayers(header.Metadata)), path);
+        EnsureRamHeadroomForQwen4(Qwen4TrunkDescriptors(header.Descriptors.Values, Qwen4MtpLayout.TrunkLayers(header.Metadata)), path, header.Metadata);
         int layers = Qwen4MtpLayout.TrunkLayers(header.Metadata);
         if (layers < shardDevices.Length)
             throw new NotSupportedException($"A Qwen4 split over {shardDevices.Length} devices needs at least that many layers; the checkpoint has {layers}.");
@@ -3477,17 +3478,25 @@ public sealed partial class TextService : ITextService, IDisposable
         RequireHostRam(availableBytes, requiredBytes, fileBytes, expandedBytes, path, dequantizesEverything, expandQuantizedToF32);
     }
 
-    /// <summary>The host RAM a qwen4exp load on a CUDA device needs, over every shard of the checkpoint: the packed tensors at the resident headroom, plus
-    /// the F32 copy of the token embedding, which the trunk widens. The per-layer PLE table stays packed on the host, so it is not counted as expanded.</summary>
-    internal static double Qwen4HostRamBytes(IEnumerable<GgufTensorDescriptor> tensors, out double packedBytes, out double expandedBytes)
+    /// <summary>Mapped trunk weights across all shards plus the larger of conversion and assembled storage. The token and PLE tables
+    /// decode by row. A descriptor-only estimate without the GGUF metadata retains the older conservative embedding allowance.</summary>
+    internal static double Qwen4HostRamBytes(IEnumerable<GgufTensorDescriptor> tensors, out double packedBytes, out double expandedBytes,
+        GgufMetadata? metadata = null)
     {
+        Qwen4TensorLayout layout = Qwen4TensorLayout.FromMetadata(metadata);
         packedBytes = 0;
-        expandedBytes = 0;
+        long converted = 0, parameters = 0, temporary = 0;
         foreach (GgufTensorDescriptor tensor in tensors)
         {
             packedBytes += Tensor.ComputeByteSize(tensor.Shape, tensor.DType);
-            if (tensor.Name == "token_embd.weight" && tensor.DType != DType.F32) expandedBytes += tensor.Shape.ElementCount * 4.0;
+            Qwen4TensorStorage storage = layout.Measure(tensor);
+            converted = checked(converted + storage.Converted);
+            parameters = checked(parameters + storage.Parameters);
+            temporary = Math.Max(temporary, storage.Temporary);
+            if (metadata is null && tensor.Name == "token_embd.weight" && tensor.DType != DType.F32)
+                converted = checked(converted + tensor.Shape.ElementCount * sizeof(float));
         }
+        expandedBytes = checked(converted + Math.Max(parameters, temporary));
         return packedBytes * QuantizedResidentHeadroomMultiplier + expandedBytes;
     }
 
@@ -3510,16 +3519,20 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         using GgufLoader header = new();
         header.Load(path);
-        EnsureRamHeadroomForQwen4(Qwen4TrunkDescriptors(header.Descriptors.Values, Qwen4MtpLayout.TrunkLayers(header.Metadata)), path);
+        EnsureRamHeadroomForQwen4(Qwen4TrunkDescriptors(header.Descriptors.Values, Qwen4MtpLayout.TrunkLayers(header.Metadata)), path, header.Metadata);
     }
 
     /// <summary><see cref="EnsureRamHeadroomForQwen4(string)"/> over an already-read header, so a caller that parsed one does not read it twice.</summary>
-    private static void EnsureRamHeadroomForQwen4(IEnumerable<GgufTensorDescriptor> tensors, string path)
+    private static void EnsureRamHeadroomForQwen4(IEnumerable<GgufTensorDescriptor> tensors, string path, GgufMetadata metadata)
     {
         long availableKb = ReadAvailableMemoryKb();
         if (availableKb < 0) return;
-        double required = Qwen4HostRamBytes(tensors, out double packed, out double expanded);
-        RequireHostRam(availableKb * 1024.0, required, (long)packed, expanded, path, dequantizesEverything: false, expandQuantizedToF32: false);
+        long required = checked((long)Math.Ceiling(Qwen4HostRamBytes(tensors, out _, out double expanded, metadata)));
+        long available = checked(availableKb * 1024);
+        if (required > available)
+            throw new HartsyInferenceException($"Qwen4 load of '{Path.GetFileName(path)}' needs {MemoryReservation.Size(required)} host RAM "
+                + $"including {MemoryReservation.Size((long)expanded)} for conversions and retained copies. "
+                + $"{MemoryReservation.Size(available)} available. Free {MemoryReservation.Size(required - available)}.");
     }
 
     /// <summary>The host bytes of an SSM load that expands every quantized weight to F32 on the CPU: the packed file, which stays mapped, plus each

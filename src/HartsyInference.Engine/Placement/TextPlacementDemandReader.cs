@@ -115,6 +115,7 @@ public static class TextPlacementDemandReader
         // A qwen4exp file's draft (MTP) blocks are not run, uploaded or planned: llama.cpp's trunk is block_count - nextn_predict_layers.
         bool qwen4 = string.Equals(architecture, SsmLanguageModel.Qwen4GgufArchitecture, StringComparison.Ordinal)
             || archValue("hyper_connection.count") is not null;
+        Qwen4TensorLayout qwen4Layout = qwen4 ? Qwen4TensorLayout.FromHeader(archValue) : default;
         bool generic = architecture is not null && !qwen4 && !SsmLanguageModel.IsSsmArchitecture(architecture);
         int draft = qwen4 ? (int)Math.Max(0, archValue("nextn_predict_layers") ?? 0) : 0;
         int trunkLayers = (int)(archValue("block_count") ?? 0) - draft;
@@ -136,8 +137,8 @@ public static class TextPlacementDemandReader
             // left after its planned weights (Qwen4Model.PlaceResidentStages), so it is not charged here: charging it shrank the expert cache.
             if (t.Name is "per_layer_token_embd.weight" || (separateHead && t.Name == "token_embd.weight")
                 || (generic && t.Name == "position_embd.weight")) continue;
-            DType type = generic ? TransformerType(t) : DeviceType(t);
-            long bytes = TransformerBytes(t, type);
+            DType type = generic ? TransformerType(t) : qwen4 ? t.DType : DeviceType(t);
+            long bytes = qwen4 ? qwen4Layout.Measure(t).Device : TransformerBytes(t, type);
             bool expert = t.Name.Contains("_exps.", StringComparison.Ordinal);
             casts?.Add(t.Name, type, t.Elements, expert ? expertCount : 0);
             if (expert)
@@ -159,7 +160,7 @@ public static class TextPlacementDemandReader
                 if (IsFusedSource(t.Name) || t.Name.Contains(".attn_qkv.", StringComparison.Ordinal)
                     || t.Name.EndsWith(".bias", StringComparison.Ordinal)) projections[t.Name] = t;
             }
-            else if (includeRedundantSplits && IsFusedSource(t.Name)) dense = checked(dense + bytes);
+            else if (!qwen4 && includeRedundantSplits && IsFusedSource(t.Name)) dense = checked(dense + bytes);
         }
         foreach (TextTensorInfo projection in projections.Values)
         {
@@ -387,4 +388,71 @@ public static class TextPlacementDemandReader
                 _ => null,
             }
             : null;
+}
+
+/// <summary>Storage used by the Qwen4 GGUF trunk. Conversion retains a host array or an untiled matrix beside the mapping.
+/// Backend parameters are built from those arrays after conversion. Temporary bytes are released before building the parameters.</summary>
+internal readonly record struct Qwen4TensorStorage(long Device, long Converted = 0, long Parameters = 0, long Temporary = 0);
+
+/// <summary>Shared by resident, sharded and host admission. The GGUF converter splits rows of packed matrices as views,
+/// except where the layout requires untiled copies. It never fuses the three attention projections.</summary>
+internal readonly record struct Qwen4TensorLayout(long Hidden, long Inner, long KeyHeads, long ValueHeads, bool KeepQ8)
+{
+    internal static Qwen4TensorLayout FromHeader(Func<string, long?> value) =>
+        new(value("embedding_length") ?? 0, value("ssm.inner_size") ?? 0, value("ssm.group_count") ?? 0,
+            value("ssm.time_step_rank") ?? 0, EngineKnobs.Qwen4SsmOutQ8.Value);
+
+    internal static Qwen4TensorLayout FromMetadata(GgufMetadata? metadata) => metadata is null ? default
+        : FromHeader(key => metadata.GetInteger($"{SsmLanguageModel.Qwen4GgufArchitecture}.{key}"));
+
+    internal Qwen4TensorStorage Measure(GgufTensorDescriptor tensor) =>
+        Measure(new TextTensorInfo(tensor.Name, tensor.DType, tensor.Shape.ElementCount));
+
+    internal Qwen4TensorStorage Measure(TextTensorInfo tensor)
+    {
+        string key = tensor.Name;
+        int dot = key.StartsWith("blk.", StringComparison.Ordinal) ? key.IndexOf('.', 4) : -1;
+        if (dot > 4) key = key[(dot + 1)..];
+        DType type = tensor.DType;
+        long stored = type.ComputeByteCount(tensor.Elements);
+        bool identity = KeyHeads > 0 && KeyHeads == ValueHeads;
+        checked
+        {
+            long wide = tensor.Elements * sizeof(float);
+            if (key == "attn_qkv_gate.weight" && !identity)
+            {
+                // Q/K stay views of the mapping. Only V and Z get new whole-row copies.
+                long rows = Hidden > 0 && Inner > 0 ? Math.Min(tensor.Elements, 2 * Hidden * Inner) : tensor.Elements;
+                return new(stored, type.ComputeByteCount(rows));
+            }
+            if (key == "ssm_out.weight" && !identity)
+            {
+                bool packed = KeepQ8 && type == DType.Q8_0 && ValueHeads > 0 && Inner > 0
+                    && Inner % ValueHeads == 0 && (Inner / ValueHeads) % type.BlockElementCount == 0;
+                if (!type.IsQuantized || packed) return new(stored, stored);
+                // UntileColumns holds the decoded source and reordered destination until the F16 cast finishes.
+                long narrow = tensor.Elements * sizeof(ushort);
+                return new(narrow, narrow, Temporary: 2 * wide);
+            }
+            if (key == "ssm_beta_alpha.weight")
+                return new(wide, wide, Temporary: 2 * wide); // source, slice and untiled rows while building the two F32 matrices
+
+            if (key is "ple_conv1d.weight" or "ple_norm_key.weight" or "ple_norm_query.weight" or "ple_norm_conv.weight")
+            {
+                // Separate step and many-row parameters. The latter also owns one hidden-width ones vector per PLE layer.
+                long parameters = 2 * wide + (key == "ple_norm_key.weight" ? Hidden * sizeof(float) : 0);
+                return new(parameters, key == "ple_conv1d.weight" ? 2 * wide : wide, parameters, wide);
+            }
+            if (key.StartsWith("hc_", StringComparison.Ordinal) || key.StartsWith("output_hc_", StringComparison.Ordinal)
+                || key.StartsWith("indexer.", StringComparison.Ordinal)
+                || key is "ssm_a" or "ssm_conv1d.weight" or "ssm_dt.bias" or "ssm_norm.weight" or "attn_q_norm.weight"
+                    or "attn_k_norm.weight" or "ple_key.weight" or "ple_value.weight")
+            {
+                // Both the host reference arrays and backend tensors survive. Bound gated residuals at their F32 fallback
+                // width because the Q8_0 kernel may be unavailable when the stage opens.
+                return new(wide, wide, wide, key == "ssm_conv1d.weight" ? 2 * wide : wide);
+            }
+            return new(stored);
+        }
+    }
 }

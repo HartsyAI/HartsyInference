@@ -16,18 +16,20 @@ internal sealed record Qwen4StagePlacement(IReadOnlyList<LlmStagePlan> Ranges, b
     {
         long physical = checked(demand.DenseBytes + demand.ExpertBytes + demand.KvBytes
             + LlmPlacement.DeviceHeadroom(device.TotalBytes, allWeights: true));
-        return demand with { ResidentAdmission = (physical, device.FreeBytes) };
+        return demand with { ResidentAdmission = (physical, device.FreeBytes), SupportsEmptyExpertCache = true };
     }
 
     /// <summary>Promoting a separate token table is optional. Charge the complete allocation before
     /// allowing the loader to try it, while leaving the same workspace and reserve available.</summary>
-    internal static TextPlacement WithDeviceEmbedding(TextPlacement plan, long table, long? commit)
+    internal static TextPlacement WithDeviceEmbedding(TextPlacement plan, long table, long? commit, TextPlacementDevice device)
     {
         if (!plan.Feasible || table <= 0 || plan.Mode is not (TextPlacementMode.Gpu or TextPlacementMode.Split)
             || plan.Qwen4Stages?.Offloaded[0] == true || plan.DeviceBudgets is not { Count: > 0 } stages) return plan;
         TextDeviceBudget first = stages[0];
         long bytes = checked(table + sizeof(int));
-        if (first.AvailableBytes - first.RequiredBytes < bytes || commit < bytes) return plan;
+        long upload = LlmPlacement.DeviceBudget(device.FreeBytes, device.TotalBytes, allWeights: true);
+        long resident = Math.Max(0, first.RequiredBytes - first.ReserveBytes - plan.Qwen4PrefillBytes);
+        if (first.AvailableBytes - first.RequiredBytes < bytes || commit < bytes || upload - resident < bytes) return plan;
         TextDeviceBudget[] charged = [.. stages];
         charged[0] = first with { RequiredBytes = checked(first.RequiredBytes + bytes) };
         return plan with
@@ -53,7 +55,7 @@ internal sealed record Qwen4StagePlacement(IReadOnlyList<LlmStagePlan> Ranges, b
             // Different passes can run concurrently on different stages. Keep workspace on each
             // before the layer cuts and expert cache sizes are chosen.
             long scratch = demand.PrefillBytes;
-            long[] budgets = [.. devices.Select(d => Budget(d, policy) - scratch)];
+            long[] budgets = [.. devices.Select(d => Budget(d, policy, scratch))];
             if (budgets.Any(static b => b <= 0))
                 throw new NotSupportedException("A Qwen4 stage has no VRAM left after the device reserve.");
             long attention = TextService.Qwen4AttentionReserveBytes(header.Metadata, demand.ContextTokens);
@@ -72,9 +74,9 @@ internal sealed record Qwen4StagePlacement(IReadOnlyList<LlmStagePlan> Ranges, b
                 LlmStagePlan stage = ranges[i];
                 // Space outside the policy limit is unavailable, not a reservation of this model.
                 long capacity = Math.Min(devices[i].FreeBytes, policy.VramLimitBytes ?? long.MaxValue);
-                long reserve = capacity - budgets[i] - scratch + TextService.Qwen4PlanSlackBytes;
+                long reserve = Math.Max(TextService.Qwen4PlanSlackBytes, policy.VramReserveBytes ?? 0);
                 long bytes = checked(reserve + scratch + (i == ranges.Count - 1 ? head : 0));
-                if (offloaded[i]) bytes += Math.Max(1, TextService.StableExpertBudget(cache[i]));
+                if (offloaded[i]) bytes += TextService.StableExpertBudget(cache[i]);
                 for (int l = stage.StartLayer; l < stage.EndLayer; l++)
                     bytes = checked(bytes + kv[l] + dense[l] + (offloaded[i] ? 0 : experts[l]));
                 if (bytes > capacity)
@@ -96,11 +98,14 @@ internal sealed record Qwen4StagePlacement(IReadOnlyList<LlmStagePlan> Ranges, b
         }
     }
 
-    private static long Budget(TextPlacementDevice device, MemoryPolicy policy)
+    /// <summary>Resident upload headroom and prefill workspace overlap. Enforce each constraint on
+    /// the same weights. PlanQwen4Residency subtracts its fixed slack from the returned amount.</summary>
+    internal static long Budget(TextPlacementDevice device, MemoryPolicy policy, long scratch)
     {
-        long free = Math.Min(device.FreeBytes, policy.VramLimitBytes ?? long.MaxValue);
-        long usable = LlmPlacement.DeviceBudget(device.FreeBytes, device.TotalBytes, allWeights: true);
-        long reserve = Math.Max(0, (policy.VramReserveBytes ?? 0) - TextService.Qwen4PlanSlackBytes);
-        return Math.Min(usable, Math.Max(0, free - reserve));
+        long capacity = Math.Min(device.FreeBytes, policy.VramLimitBytes ?? long.MaxValue);
+        long upload = LlmPlacement.DeviceBudget(device.FreeBytes, device.TotalBytes, allWeights: true);
+        long reserve = Math.Max(policy.VramReserveBytes ?? 0, TextService.Qwen4PlanSlackBytes);
+        if (reserve >= capacity || scratch >= capacity - reserve || upload <= 0) return 0;
+        return checked(Math.Min(upload, capacity - reserve - scratch) + TextService.Qwen4PlanSlackBytes);
     }
 }
