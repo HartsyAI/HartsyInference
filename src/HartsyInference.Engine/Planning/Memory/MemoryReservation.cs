@@ -123,7 +123,7 @@ internal sealed class MemoryReservation : IDisposable
     /// <summary>Distinguish a policy limit from live pressure. Increasing a limit does not create physical memory.</summary>
     internal static string LimitReason(string resource, long required, long limit, bool loadOnly = false) =>
         $"{resource} needs {Size(required)}. The configured limit is {Size(limit)}, short by {Size(required - limit)}. "
-        + (loadOnly ? $"The load alone requires {required:N0} bytes. The full generation peak is unknown."
+        + (loadOnly ? $"Known allocations require at least {required:N0} bytes. The full generation peak is unknown."
             : $"Raise the limit to at least {required:N0} bytes and preview again.");
 
     internal static string Size(long bytes) => bytes >= 1L << 30 ? $"{bytes / (double)(1L << 30):N2} GiB"

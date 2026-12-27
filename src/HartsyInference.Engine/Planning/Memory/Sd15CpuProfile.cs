@@ -48,7 +48,7 @@ internal sealed class Sd15CpuProfile
 
     /// <summary>Fitting the minimum cannot establish a fit for generation.</summary>
     internal MemoryFit Preview(HostMemoryReading machine, MemoryPolicy memory, VramTier tier) =>
-        RecipeMemoryAdmission.PreviewCpuLoad(machine, memory, tier, Estimate, UnknownReason(memory));
+        RecipeMemoryAdmission.PreviewHostLoad(machine, memory, tier, Estimate, UnknownReason(memory));
 
     /// <summary>Reserve only cold load copies. A hard budget also requires bounds on the generation work.</summary>
     internal MemoryReservation? Admit(HostMemoryReading machine, MemoryPolicy memory, bool cached, CancellationToken cancel)

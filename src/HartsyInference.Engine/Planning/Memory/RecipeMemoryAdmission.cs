@@ -290,6 +290,8 @@ internal static class RecipeMemoryAdmission
         MemoryDevices.ValidateBackend(backend, memory);
         bool limits = RequiresProfile(memory);
         if (cached && !limits) return null;
+        if (FastFramesLoadProfile.RecipeFor(spec) is not null)
+            return FastFramesLoadProfile.Read(spec.LocalPath!, backend.Device.IsCpu).Admit(machine, memory, cached, cancel);
         if (backend.Device.IsCpu && placement.IsSingle && spec.Modality == Modality.Image
             && CheckpointMemoryProfile.ForCpu(spec)?.Sd15Cpu is { } minimum)
             return minimum.Admit(machine, memory, cached, cancel);
@@ -449,7 +451,7 @@ internal static class RecipeMemoryAdmission
     }
 
     /// <summary>Fitting the minimum cannot establish a fit for generation.</summary>
-    internal static MemoryFit PreviewCpuLoad(HostMemoryReading machine, MemoryPolicy memory, VramTier tier,
+    internal static MemoryFit PreviewHostLoad(HostMemoryReading machine, MemoryPolicy memory, VramTier tier,
         HostMemoryEstimate estimate, string reason)
     {
         bool refused = false;
@@ -485,8 +487,11 @@ internal static class RecipeMemoryAdmission
         if (cached) hostBytes -= estimate.ConversionScratchBytes;
         if (!memory.AllowsStorage) hostBytes = checked(hostBytes + estimate.AdditionalMappedBytes(cached));
         if (memory.RamLimitBytes is long ramLimit && hostBytes > ramLimit)
-            throw new OutOfHostMemoryException(MemoryReservation.LimitReason("Host RAM", hostBytes, ramLimit, loadOnly: !estimate.Declared),
+        {
+            string resource = estimate.FirstPromptBytes > 0 ? "Host RAM through the first prompt" : "Host RAM";
+            throw new OutOfHostMemoryException(MemoryReservation.LimitReason(resource, hostBytes, ramLimit, loadOnly: !estimate.Declared),
                 hostBytes, ramLimit, ramLimit);
+        }
         return hostBytes;
     }
 

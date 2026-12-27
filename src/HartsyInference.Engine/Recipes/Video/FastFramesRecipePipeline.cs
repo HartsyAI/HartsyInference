@@ -5,6 +5,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Prompting;
 using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -52,7 +53,7 @@ public sealed class FastFramesRecipePipeline : IVideoRecipePipeline
         int seed = (int)(settings.Seed & 0x7FFF_FFFF);
         IFastFramesNoise noise = new FastFramesSeededNoise(seed, _config);
 
-        Tensor promptEmbeds = EncodePrompt(request.Prompt);
+        Tensor promptEmbeds = EncodePrompt(request.Prompt, cancel);
         try
         {
             // Progress counts latent frames done out of latentFrames, not denoising steps.
@@ -102,10 +103,14 @@ public sealed class FastFramesRecipePipeline : IVideoRecipePipeline
     }
 
     /// <summary>The umT5 embedding of <paramref name="prompt"/>, zero-padded to 512 rows as upstream's <c>embed_text</c> does.</summary>
-    private Tensor EncodePrompt(string prompt)
+    private Tensor EncodePrompt(string prompt, CancellationToken cancel)
     {
         // Upstream cleans the prompt (ftfy, HTML unescape, whitespace) before tokenizing.
         int[] tokens = _tokenizer.Encode(PythonTextClean.PromptClean(PromptTagFlattening.Flatten(prompt)));
+        // Construction released its reservation. Only missing bias tensors need additional RAM on this prompt.
+        long missing = FastFramesEncoder.MissingPromptBytes(_umt5);
+        using MemoryReservation? reservation = missing > 0
+            ? FastFramesLoadProfile.ReservePrompt(HostMemoryReading.Read(), missing, cancel) : null;
         _textBackend.PreloadWeights(_umt5.EnumerateWeights());
         Tensor[] embeds = VideoRecipeUtils.EncodeWanPromptBatch(_textBackend, _umt5, FastFramesRecipe.TextDim, tokens);
         return embeds[0];

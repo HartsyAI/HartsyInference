@@ -1,4 +1,3 @@
-using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -51,6 +50,18 @@ public sealed class FastFramesRecipe : IVideoRecipe
     internal const string DecoderFile = "pixel_decoder.safetensors";
 
     private const string FamilyId = "fastframes";
+    private const string GeneratorEnvelope = "generator_ema";
+    private const string GeneratorPrefix = "model._fsdp_wrapped_module.";
+    internal const string GeneratorKeyPrefix = GeneratorEnvelope + "." + GeneratorPrefix;
+
+    /// <summary>Use the same checkpoint dispatch and conversion precision for header inspection and loading.</summary>
+    internal static bool IsTrainingCheckpoint(string path) =>
+        path.EndsWith(".pt", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".pth", StringComparison.OrdinalIgnoreCase);
+
+    internal static DType GeneratorType(bool cpu) => cpu ? DType.F32 : DType.F16;
+
+    internal static IReadOnlyList<PytorchTensorDescriptor> InspectGenerator(string path) =>
+        PytorchEnvelopeReader.Inspect(path, GeneratorEnvelope, GeneratorPrefix);
 
     /// <inheritdoc/>
     public string Name => FamilyId;
@@ -99,21 +110,15 @@ public sealed class FastFramesRecipe : IVideoRecipe
     public IVideoRecipePipeline Construct(RecipeContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
-        string directory = Path.GetDirectoryName(Path.GetFullPath(context.CheckpointPath))
-            ?? throw new ArgumentException($"FastFrames generator path '{context.CheckpointPath}' has no folder.", nameof(context));
-        string refinerPath = Path.Combine(directory, RefinerFile);
-        string decoderPath = Path.Combine(directory, DecoderFile);
-        // Checked before the text encoder is resolved, so a folder missing a companion fails in a second, not after a download.
-        RequireCompanion(refinerPath);
-        RequireCompanion(decoderPath);
+        (string refinerPath, string decoderPath) = Companions(context.CheckpointPath);
 
         string umt5Path = ModelDownloader.EnsureSideModelAsync(SideModels.Umt5Xxl, onProgress: null, context.Cancel).GetAwaiter().GetResult();
         List<IDisposable> loaders = new List<IDisposable>();
         try
         {
             // F32 on CPU, where the kernels do not cast a half-precision bias; F16 on a GPU backend.
-            bool castForCpu = context.Backend is CpuBackend;
-            DType pickleDType = castForCpu ? DType.F32 : DType.F16;
+            bool castForCpu = context.Backend.Device.IsCpu;
+            DType pickleDType = GeneratorType(castForCpu);
             Dictionary<string, Tensor> transformerWeights = LoadTransformer(context.CheckpointPath, pickleDType, castForCpu, loaders);
             WanVideoConfig wan = WanConfigDetector.Detect(transformerWeights);
             FastFramesConfig config = ConfigFor(wan.InnerDim);
@@ -160,6 +165,18 @@ public sealed class FastFramesRecipe : IVideoRecipe
         _ => throw new NotSupportedException(
             $"A FastFrames generator is 1536 or 5120 wide; this one is {innerDim}. It is not a released FastFrames checkpoint."),
     };
+
+    /// <summary>Check both local files before resolving a text encoder or opening the training archive.</summary>
+    internal static (string Refiner, string Decoder) Companions(string path)
+    {
+        string directory = Path.GetDirectoryName(Path.GetFullPath(path))
+            ?? throw new ArgumentException($"FastFrames generator path '{path}' has no folder.", nameof(path));
+        string refiner = Path.Combine(directory, RefinerFile);
+        string decoder = Path.Combine(directory, DecoderFile);
+        RequireCompanion(refiner);
+        RequireCompanion(decoder);
+        return (refiner, decoder);
+    }
 
     private static void RequireCompanion(string path)
     {
@@ -213,7 +230,7 @@ public sealed class FastFramesRecipe : IVideoRecipe
     /// run of L would cast about 28.6 GB of BF16 to about 57 GB of F32 in host RAM, so CPU is not a supported path for L.</summary>
     internal static Dictionary<string, Tensor> ReadGenerator(string path, DType dtype, bool castForCpu, List<IDisposable> loaders)
     {
-        if (!path.EndsWith(".pt", StringComparison.OrdinalIgnoreCase) && !path.EndsWith(".pth", StringComparison.OrdinalIgnoreCase))
+        if (!IsTrainingCheckpoint(path))
         {
             CheckpointSource source = CheckpointSource.Open(path);
             loaders.Add(source);
@@ -227,7 +244,7 @@ public sealed class FastFramesRecipe : IVideoRecipe
 
         // The owner is registered before anything else touches the tensors, so every later failure frees them.
         (Dictionary<string, Tensor> weights, IDisposable owner) = PytorchEnvelopeReader.Read(
-            path, "generator_ema", "model._fsdp_wrapped_module.", dtype);
+            path, GeneratorEnvelope, GeneratorPrefix, dtype);
         loaders.Add(owner);
         return weights;
     }

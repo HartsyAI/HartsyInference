@@ -27,6 +27,12 @@ public sealed record HostMemoryEstimate
     /// <summary>Temporary conversion storage included in the load peak but released before warm reuse.</summary>
     internal long ConversionScratchBytes { get; init; }
 
+    /// <summary>Largest coexisting owned and mapped allocation for a loader that opens its files in stages.</summary>
+    internal long? LoadPeakWithMappings { get; init; }
+
+    /// <summary>Additional persistent allocations made on the first prompt and included in the peak.</summary>
+    internal long FirstPromptBytes { get; init; }
+
     /// <summary>CPU generation workspace after closing the file that supplied the owned tensors.</summary>
     internal long CpuWorkspaceBytes { get; init; }
 
@@ -38,7 +44,7 @@ public sealed record HostMemoryEstimate
     /// live even if the loader also widened some tensors into owned storage.</summary>
     internal long AdditionalMappedBytes(bool cached) => ClosesMappingsAfterLoad
         ? cached ? 0 : Math.Max(0, MappedBytes - CpuWorkspaceBytes)
-        : MappedBytes;
+        : !cached && LoadPeakWithMappings is long combined ? combined - OwnedBytes : MappedBytes;
 
     /// <summary>Peak across load and generation, including the file pages.</summary>
     public long TotalBytes => checked(OwnedBytes + AdditionalMappedBytes(cached: false));

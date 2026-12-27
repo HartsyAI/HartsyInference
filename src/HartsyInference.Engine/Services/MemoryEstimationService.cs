@@ -90,6 +90,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         {
             return Task.FromResult(TextMemoryProfile.Estimate(spec.LocalPath!));
         }
+        if (FastFramesLoadProfile.RecipeFor(spec) is not null)
+            throw new NotSupportedException("FastFrames training checkpoints have a host load profile only. Use AssessAsync to inspect it.");
         CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec));
         if (spec.Modality == Modality.Video && VideoRecipeRegistry.Resolve(profile.FamilyId) is { } recipe
             && recipe is WanVideoRecipe or BerniniRecipe)
@@ -163,6 +165,13 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             placement = RecipeMemoryAdmission.ValidatePlacement(memory, _engine.PlacementSelector, placement,
                 engineSelector: _engine.BackendSelector, pinSecondaries: _engine.MemoryPolicy is not null);
             policy = VramPolicyRegistry.Resolve(backend, RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, request.Memory, request.Vram));
+        }
+        if (FastFramesLoadProfile.RecipeFor(spec) is { } fastFrames)
+        {
+            if (memory.Mode == "split" || memory.SplitMode is not null)
+                RecipeMemoryAdmission.ValidateSplit(memory, _engine.PlacementSelector, placement, fastFrames.MemorySupports, nWay: false);
+            FastFramesLoadProfile generator = FastFramesLoadProfile.Read(spec.LocalPath!, backend.Device.IsCpu);
+            return Task.FromResult(generator.Preview(_engine.HostMemoryProbe(), memory, policy.Tier));
         }
         if (backend.Device.IsCpu && spec.Modality is Modality.Image or Modality.Video)
         {
@@ -373,7 +382,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         string reason = RecipeMemoryAdmission.HostBound(memory)
             ? RecipeMemoryAdmission.UnprofiledCpuGeneration(profile.FamilyId)
             : $"{unknown.Reason} {reading} The host estimate covers loading only.";
-        return RecipeMemoryAdmission.PreviewCpuLoad(machine, memory, policy.Tier, host.Estimate, reason);
+        return RecipeMemoryAdmission.PreviewHostLoad(machine, memory, policy.Tier, host.Estimate, reason);
     }
 
     private MemoryFit AssessStagedCpu(CheckpointMemoryProfile profile, MemoryEstimateRequest request, IBackend backend,
