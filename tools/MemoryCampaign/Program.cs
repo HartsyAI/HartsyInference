@@ -29,6 +29,8 @@ internal static class Program
     {
         if (args is ["warm-asr", string selector, string audioRoot, string audio, string device])
             return await WarmTranscriptionAsync(selector, audioRoot, audio, device);
+        if (args is ["switch-cpu", string first, string second])
+            return await WarmAsync(first, "cpu", stream: true, replacement: second);
         if (args is ["warm" or "warm-stream", string checkpoint, string backend])
             return await WarmAsync(checkpoint, backend, args[0] == "warm-stream");
         if (args is ["run", string executable, string manifest, string output])
@@ -49,12 +51,13 @@ internal static class Program
                 return 130;
             }
         }
-        if (args.Length < 3 || args[0] is "run" or "warm" or "warm-stream" or "warm-asr" ||
+        if (args.Length < 3 || args[0] is "run" or "warm" or "warm-stream" or "warm-asr" or "switch-cpu" ||
             (args[0] == "preview" && args.Length is not (4 or 5)))
         {
             Console.Error.WriteLine("usage: MemoryCampaign <inventory.csv> <results-dir> <model-root> [model-root ...]");
             Console.Error.WriteLine("       MemoryCampaign preview <paths.csv> <output.jsonl> <model-root> [backend]");
             Console.Error.WriteLine("       MemoryCampaign warm|warm-stream <local.gguf> <backend>");
+            Console.Error.WriteLine("       MemoryCampaign switch-cpu <first.gguf> <second.gguf>");
             Console.Error.WriteLine("       MemoryCampaign warm-asr <selector> <model-root> <audio> <backend>");
             Console.Error.WriteLine("       MemoryCampaign run <cli> <cases.json> <results-dir>");
             return 2;
@@ -120,24 +123,30 @@ internal static class Program
         return 0;
     }
 
-    private static async Task<int> WarmAsync(string checkpoint, string backend, bool stream)
+    private static async Task<int> WarmAsync(string checkpoint, string backend, bool stream, string? replacement = null)
     {
         if (!File.Exists(checkpoint)) throw new FileNotFoundException("Local GGUF required.", checkpoint);
         using IDisposable offline = KnobProfile.Create("offline").With(EngineKnobs.AllowDownloads, false).Push();
         using InferenceEngine engine = new(backend);
-        ModelSpec spec = ModelResolver.Resolve(Path.GetFileName(checkpoint), Path.GetFullPath(checkpoint), Modality.Text);
+        ModelSpec Resolve(string path) => ModelResolver.Resolve(Path.GetFileName(path), Path.GetFullPath(path), Modality.Text);
+        ModelSpec initial = Resolve(checkpoint);
+        if (replacement is not null && !File.Exists(replacement)) throw new FileNotFoundException("Local GGUF required.", replacement);
+        ModelSpec alternate = replacement is null ? initial : Resolve(replacement);
+        if (replacement is not null && initial.LocalPath == alternate.LocalPath)
+            throw new ArgumentException("Select two distinct local models for replacement.");
         TextRequest request = new()
         {
             Messages = [new TextMessage { Role = TextRole.User, Content = "The capital of France is" }],
             MaxTokens = 12, Temperature = 0, Seed = 42, EnableThinking = false,
             Memory = new MemoryPolicy { Retention = "keep" },
         };
-        string? first = null;
-        Console.WriteLine("Cycle,Pass,Mode,Device,ForecastHost,ForecastDevice,ForecastCommit,ElapsedMs,PrefillMs,DecodeMs,Tokens,Cached,WorkingSet,PrivateBytes,Digest,FirstChunkMs,DecodeTokensPerSecond");
+        string?[] digests = new string?[2];
+        Console.WriteLine("Cycle,Pass,Mode,Device,ForecastHost,ForecastDevice,ForecastCommit,ElapsedMs,PrefillMs,DecodeMs,Tokens,Cached,WorkingSet,PrivateBytes,Digest,FirstChunkMs,DecodeTokensPerSecond,ReplaceableHostBytes");
         for (int cycle = 0; cycle < 2; cycle++)
         {
             for (int pass = 0; pass < 2; pass++)
             {
+                ModelSpec spec = pass == 0 ? initial : alternate;
                 MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(1, 1) { Text = request });
                 if (fit.Placement is not { Feasible: true } plan)
                     throw new InvalidOperationException(fit.Reason);
@@ -174,11 +183,15 @@ internal static class Program
                 if (plan.Mode != loaded.Placement.Mode || plan.DeviceKey != loaded.Placement.DeviceKey)
                     throw new InvalidOperationException("Placement disagrees with the preview.");
                 string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
-                first ??= digest;
+                if (replacement is not null && (loaded.ModelPath != spec.LocalPath || loaded.Placement.ReplaceableHostBytes != 0))
+                    throw new InvalidOperationException("The replacement did not finish on a fresh admission.");
+                int index = replacement is null ? 0 : pass;
+                digests[index] ??= digest;
                 using Process process = Process.GetCurrentProcess();
-                Console.WriteLine(FormattableString.Invariant($"{cycle},{pass},{plan.Mode},{plan.DeviceKey},{plan.HostRequiredBytes},{plan.RequiredBytes},{plan.CommitBytes},{watch.ElapsedMilliseconds},{usage.PrefillMilliseconds:F2},{usage.DecodeMilliseconds:F2},{usage.CompletionTokens},{usage.CachedPromptTokens},{process.WorkingSet64},{process.PrivateMemorySize64},{digest},{firstChunk},{usage.DecodeTokensPerSecond:F2}"));
-                if (digest != first) throw new InvalidOperationException("Repeated greedy output changed.");
+                Console.WriteLine(FormattableString.Invariant($"{cycle},{pass},{plan.Mode},{plan.DeviceKey},{plan.HostRequiredBytes},{plan.RequiredBytes},{plan.CommitBytes},{watch.ElapsedMilliseconds},{usage.PrefillMilliseconds:F2},{usage.DecodeMilliseconds:F2},{usage.CompletionTokens},{usage.CachedPromptTokens},{process.WorkingSet64},{process.PrivateMemorySize64},{digest},{firstChunk},{usage.DecodeTokensPerSecond:F2},{plan.ReplaceableHostBytes}"));
+                if (digest != digests[index]) throw new InvalidOperationException("Repeated greedy output changed.");
             }
+            if (replacement is not null && cycle == 0) continue;
             if (!engine.Text.Unload() || engine.Text.LoadedPlacements.Count != 0)
                 throw new InvalidOperationException("The model is still listed after unload.");
         }

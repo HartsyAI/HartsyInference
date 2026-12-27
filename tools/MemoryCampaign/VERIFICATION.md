@@ -141,6 +141,12 @@ The text cases used greedy sampling, seed 42 and an eight-token output limit. Qw
 
 The DA3 Mono Large Comfy checkpoint has 502 tensors with separate Q, K and V projections. A CPU CLI run finished in 84,849 ms and returned two 256 × 256 PNGs. It started with 12,159,606,784 bytes of physical RAM available. The process reached 2,759,688,192 working-set and 1,389,584,384 sampled private bytes. This checks execution and output dimensions. No reference depth map was compared.
 
+The 27-layer Qwen4-35B-A3B Q8_0 image projector encoded a 256 × 256 input into 64 rows of width 2,048. The CPU comparison with the safetensors tower gave minimum cosine similarity 0.99928 and mean 0.99984 over those rows. This exercised the vision encoder without loading a 35B text trunk.
+
+A Bernini-R 1.3B CPU forward pass compared 30 hidden blocks and the final velocity with the saved upstream reference. The worst relative block error was 2.89 × 10⁻⁶ against a 2 × 10⁻⁵ limit. The velocity error was 9.06 × 10⁻⁷. The guarded process took 104.7 seconds. This was one denoiser forward pass.
+
+For Duo 1.0, six real Intent tokenizer checks and the adapter manifest test passed. The causal-base and distilled realization checkpoint tables both passed the three release checks against the causal-base backbone, covering all 317 LoRA mappings in each. This covers the adapter shapes and protocol. Full video generation remains unverified here.
+
 The MovieRoll distilled T2V loader found 1,353 F32 tensors. All blocks matched the layout of block zero. The converter accepted the top-level tensors and first block, yielding all 89 expected tensors. The other blocks were checked by header. This did not execute denoising.
 
 Six local image checks passed. They distinguished Ming-Image 0.2 Design INT8 from Z-Image Turbo INT8, converted the Ming embedder and head, and recognized MiniMax H3 Image BF16, INT8 ConvRot and W4A8. These checks cover identification and selected conversions only.
@@ -247,6 +253,8 @@ A separate offline CPU sweep of 56 text candidates used the model-only context d
 
 All 120 distinct GGUF files in the separate header pass parsed. Only 45 contained a tokenizer token table. Of the 40 unknown forecasts, 27 identify a source checkpoint via `hartsy.cache.source` (20 MOSS-VL, five Haru and two Qwen3.5). These are partial weight caches. Two sparse files in the inventory were Haru header fixtures.
 
+Two SenseNova Loop 9B files (Q4_K_M and Q8_0) rendered the embedded Jinja template and produced the same 95 IDs as the saved F32 reference. This verifies tokenization only. The CPU generation forecast remains unknown for both.
+
 The Granite MoE 1B Q4_K_M checkpoint declares 4,096 tokens. After validating intermediate widths against the actual expert stacks, a separate model-only comparison changed the default forecast from 8,472,284,192 bytes at 8,192 rows to 7,683,947,552 bytes at 4,097 rows. The last row is fixed-cache padding. Explicit context, prompt, generation and retention requests keep their own admission checks. This change affects model-only estimates.
 
 The local MOSS-VL-Realtime Q4_K file produces at least 60,142,125,056 bytes of decoder copies on CPU. That covers 42,022,731,776 bytes of F32 conversions and 18,119,393,280 bytes of additional fusions. With 11.73 GiB available, the minimum alone was 44.28 GiB over budget. A separate 1 GiB cap produced the same 56.01 GiB minimum and 55.01 GiB shortfall in the CLI preview and actual admission. The model-free test opens a tiny decoder and compares retained matrix sizes with the projected lower bound. These figures exclude the vision tower, nonquantized weights and runtime buffers.
@@ -283,11 +291,17 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 
 Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
 
+### Kim Vocal 2 on December 27
+
+The CPU separator matched the saved ONNX Runtime 1.32.0 reference for the local checkpoint. The 44.1 kHz normalized stereo stem had relative RMS errors of 8.064 × 10⁻⁷ on the left and 8.010 × 10⁻⁷ on the right. The guarded test took 258.2 seconds and available RAM stayed above 7,618,200 KiB. This stand-in reference covers the network and stem. The official audio-separator wrapper and soxr high-quality resampling remain unverified.
+
 ### Cohere Transcribe on December 27
 
 The full Cohere Transcribe 2 checkpoint completed an offline English CLI request in 73,371 ms, with 12,542,918,656 bytes of RAM and 30,649,806,848 bytes of commit available at launch. Peak working set was 5,382,221,824 bytes and sampled private bytes reached 1,098,727,424. The original 21 GiB campaign launch threshold had prevented this run. The retry used an 11,900 MiB start threshold and stopped the worker if free physical RAM went below 6 GiB. The output was checked for presence. There was no reference transcript for this input.
 
 The same batch started Bark with 13,103,706,112 available bytes. After 59,097 ms the harness stopped the process as free RAM dropped below the 6 GiB safety threshold. Peak working set was 6,165,184,512 bytes and sampled private bytes reached 3,095,724,032. This attempt did not establish whether Bark can finish.
+
+The converted Bark package stores a 4,516,754,656-byte safetensors file under the PyTorch filename. In a separate test the actual three-stage GPT and EnCodec runner loaded twice, using the local file and BERT vocabulary explicitly. Each time the live mapping counter rose by exactly the file length and returned to baseline on disposal. The checkpoint reader now borrows the mapped tensors for the runner lifetime, avoiding a private copy of 4,516,658,184 payload bytes. This does not establish a peak for synthesis.
 
 Separately, the Nano checkpoint matched the CPU reference at every compared decoding position. Arabic, English and Japanese had zero argmax differences over 58, 36 and 31 positions. The worst relative encoder output difference was 6.282 × 10⁻⁶. Four alignment tokenizer tests passed, including all 56 transcript word lists (1,883 words). This comparison used saved reference dumps with local weights.
 

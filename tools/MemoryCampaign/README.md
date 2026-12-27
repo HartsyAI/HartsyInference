@@ -47,6 +47,10 @@ The command disables model downloads. Each of two cycles keeps a cold runner, tr
 writing them. The CSV records working set and private bytes after each request. The process peak is cumulative.
 A partial memory estimate can be unknown. Run this check with separate host and device safeguards on shared machines.
 
+## Bark checkpoint lifecycle
+
+For a converted Bark package, set `HARTSY_BARK_STANDIN_BIN` to its local `pytorch_model.bin` with a safetensors header and `HARTSY_BARK_VOCAB` to the matching BERT `vocab.txt`. Run the engine test `AudioCheckpointMappingTests.InstalledBarkRunnerReleasesItsConvertedCheckpointAfterEachLoad`. It opens both files directly and verifies the runner releases the mapping twice. It does not generate speech.
+
 ## FastFrames-S component tests
 
 The engine integration tests accept three optional paths. Set `FF_REAL_CONVERSION_PT` to the local `framewise-2step.pt` training checkpoint to check F16 staging and F32 loading sequentially. Set `FF_REAL_COMPANIONS` to that same path to compare the loaded refiner and pixel decoder against their headers. Set `FF_REAL_UMT5` to the local scaled FP8 umT5-XXL safetensors file to test the shared video encoder loader and its disposal.
@@ -121,8 +125,11 @@ Use the same local checkpoint and explicitly name the backend to run two load, r
 ```powershell
 dotnet run -c Release --project tools/MemoryCampaign -- warm <local.gguf> cpu
 dotnet run -c Release --project tools/MemoryCampaign -- warm-stream <local.gguf> cpu
+dotnet run -c Release --project tools/MemoryCampaign -- switch-cpu <first.gguf> <second.gguf>
 dotnet run -c Release --project tools/MemoryCampaign -- preview <paths.csv> <results.jsonl> <model-root> cuda
 ```
+
+The switch test alternates two local checkpoints in one CPU slot without unloading between requests. Pass zero selects the first file and pass one the second. Each file must reproduce its own completion digest in the next cycle. The preview may include provisional `ReplaceableHostBytes`. The loaded placement must use a fresh reading with no provisional credit. The last unload must empty the slot list.
 
 The streaming variant records elapsed milliseconds to the first nonempty visible text chunk from the engine. This includes prompt setup and any model load after preview. It excludes preview and client transport. The model may sample a token before the first visible chunk. Missing chunks leave the field blank. Decode throughput uses the engine timing for tokens after the first. The warm check compares the planned and loaded device and mode, requires a stable greedy output digest, and checks that no placement remains after unloading. Per-request memory samples are taken at completion. They are distinct from the process peaks reported by the separate case runner. The backend argument to preview defaults to CPU.
 
