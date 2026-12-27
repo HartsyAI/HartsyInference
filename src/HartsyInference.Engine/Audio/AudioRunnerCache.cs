@@ -42,7 +42,7 @@ internal sealed class AudioRunnerCache<TRunner>(string category) : IAudioRunnerC
     internal TRunner? Resident(string key) => _entries.GetValueOrDefault(key);
 
     /// <summary>Keys of every resident runner, in no particular order. Diagnostics and test seam.</summary>
-    internal IReadOnlyCollection<string> ResidentKeys => [.. _entries.Keys];
+    public IReadOnlyCollection<string> ResidentKeys => [.. _entries.Keys];
 
     /// <inheritdoc/>
     public IDisposable Pin(string key)

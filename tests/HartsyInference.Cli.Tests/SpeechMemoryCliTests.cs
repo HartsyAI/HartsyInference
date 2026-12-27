@@ -50,12 +50,13 @@ public sealed class SpeechMemoryCliTests
     {
         AudioMemoryPlan audio = new("cpu", false, 1000, 200, 100, 500, 500, 500, 0, null, 0, null, 0)
         {
-            VoiceBytes = 64, LoadScratchBytes = 300, SpeechFrames = 41,
+            VoiceBytes = 64, LoadScratchBytes = 300, SpeechFrames = 41, ReclaimableHostBytes = 58,
         };
         string cold = string.Join('\n', MemoryPlanCommand.DescribeAudio(audio));
         Assert.Contains("300 B of scratch", cold);
         Assert.Contains("64 B of additional RAM", cold);
         Assert.Contains("41 frames", cold);
+        Assert.Contains("58 B of private RAM, excluded from free memory", cold);
         string warm = string.Join('\n', MemoryPlanCommand.DescribeAudio(audio with { Cached = true, RequiredHostBytes = 100, VoiceBytes = 0 }));
         Assert.DoesNotContain("scratch", warm);
         Assert.DoesNotContain("selected voice", warm);

@@ -243,6 +243,8 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             + $"The temporary source buffer uses {Size(audio.SourceBufferBytes)}.";
         if (!audio.Cached && audio.LoadScratchBytes > 0)
             yield return $"Weight conversion uses {Size(audio.LoadScratchBytes)} of scratch space before decoding.";
+        if (audio.ReclaimableHostBytes > 0)
+            yield return $"Idle audio models hold an estimated {Size(audio.ReclaimableHostBytes)} of private RAM, excluded from free memory.";
         if (audio.VoiceBytes > 0) yield return $"The selected voice needs {Size(audio.VoiceBytes)} of additional RAM.";
         if (audio.SpeechFrames is int frames) yield return $"The speech schedule allows up to {frames} frames.";
         if (audio.DecodeCacheBytes > 0) yield return $"One decode window uses {Size(audio.DecodeCacheBytes)}.";

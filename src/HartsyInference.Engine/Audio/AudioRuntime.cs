@@ -13,7 +13,7 @@ using HartsyInference.Engine.Planning.Memory;
 namespace HartsyInference.Engine.Audio;
 
 /// <summary>Device management for audio inference on ONE engine's backend: one generation at a time on that engine, other models evicted when a switch would not fit, one retry after evicting them when a run still runs out of VRAM, and activations plus the memory pool trimmed after every run. One instance per <see cref="InferenceEngine"/> — the caches and the generation lock used to be process-wide statics, which serialized audio across every GPU and handed engine B a runner whose weights lived on engine A's device.</summary>
-internal sealed class AudioRuntime
+internal sealed partial class AudioRuntime
 {
     /// <summary>A switch asks for the incoming weights plus this fraction of them again (a fifth: 1.2×) for activations.</summary>
     private const long ActivationShareDivisor = 5;
@@ -380,6 +380,7 @@ internal sealed class AudioRuntime
         }
         _residentWeights.Clear();
         _residentProfiles.Clear();
+        _retained.Clear();
         _lastKey = null;
     }
 
@@ -547,14 +548,23 @@ internal sealed class AudioRuntime
         }
     }
 
-    internal (bool Cached, long ForecastBytes, long? HeldBytes)? PreviewWeights(AudioJob job, out AudioLoadProfile? profile)
+    internal (bool Cached, long ForecastBytes, long? HeldBytes)? PreviewWeights(AudioJob job, out AudioLoadProfile? profile) =>
+        PreviewWeights(job, out profile, out _);
+
+    internal (bool Cached, long ForecastBytes, long? HeldBytes)? PreviewWeights(AudioJob job, out AudioLoadProfile? profile,
+        out long reclaimable)
     {
         profile = null;
+        reclaimable = 0;
         if (!_genLock.Wait(0)) return null;
         try
         {
             profile = ProfileFor(job);
-            if (job.HostWindow is { } window) profile = window.Project(profile);
+            if (job.HostWindow is { } window)
+            {
+                profile = window.Project(profile);
+                if (profile is not null) reclaimable = IdleHostWeights(job).Sum(static item => item.Bytes);
+            }
             // A local preview must never ask the cache to create a missing repository or refresh stand-ins.
             if (profile is null && job.ReadProfile is not null) return (job.Cache.IsResident(job.Key), 0, null);
             return WeightsFor(job, profile);
@@ -620,6 +630,7 @@ internal sealed class AudioRuntime
                 + (resident ? " Unload and reopen the model to refresh its inventory." : ""));
         if (!resident)
         {
+            _retained.Remove(job.ModelKey);
             if (profile is null) _residentProfiles.Remove(job.ModelKey);
             else _residentProfiles[job.ModelKey] = profile;
         }
@@ -642,8 +653,9 @@ internal sealed class AudioRuntime
         if (job.HostWindow is { } window)
         {
             if (!backend.Device.IsCpu) throw new InvalidOperationException("CPU audio phases require the CPU backend.");
-            window.Begin(profile, resident, actual => _residentProfiles[job.ModelKey] = actual, cancel);
-            EvictOthersUnderMemoryPressure(backend, job, 0);
+            BeginHostWindow(window, job, profile, resident, cancel);
+            if (profile is null) EvictOthersUnderMemoryPressure(backend, job, 0);
+            else _lastKey = job.ModelKey;
             return null;
         }
         if (!backend.Device.IsGpu)
@@ -847,8 +859,10 @@ internal sealed class AudioRuntime
         {
             _residentWeights.Remove(job.ModelKey);
             _residentProfiles.Remove(job.ModelKey);
+            _retained.Remove(job.ModelKey);
             return;
         }
+        if (succeeded && job.Memory?.Retention == "keep") _retained.Add(job.ModelKey);
         if (!probe.Loads && !MeasureWarm(backend, job)) return;
         if (!_residentWeights.TryGetValue(job.ModelKey, out (long ForecastBytes, long? HeldBytes) resident)) return;
         // A failed load or a stopped stream can still leave a runner in the cache. Keep its own

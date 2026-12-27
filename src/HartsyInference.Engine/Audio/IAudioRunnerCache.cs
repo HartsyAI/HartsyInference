@@ -12,6 +12,9 @@ internal interface IAudioRunnerCache
     /// <summary>Releases one runner after generation, preserving any explicit pins or user leases.</summary>
     bool UnloadIfUnpinned(string key);
 
+    /// <summary>Snapshot of the bare keys available for an idle-runner switch under the generation lock.</summary>
+    IReadOnlyCollection<string> ResidentKeys { get; }
+
     /// <summary>Whether no runner is resident.</summary>
     bool IsEmpty { get; }
 

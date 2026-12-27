@@ -101,9 +101,10 @@ public sealed partial class SpeechService
         if (runtime.SpeechUnloadConflict(job) is string conflict) return Unknown(conflict);
         AudioLoadProfile? profile;
         bool cached;
+        long reclaimable;
         try
         {
-            if (runtime.PreviewWeights(job, out profile) is not { } state)
+            if (runtime.PreviewWeights(job, out profile, out reclaimable) is not { } state)
                 return Unknown("Audio is busy. Preview again after the current request finishes.");
             cached = state.Cached;
         }
@@ -129,6 +130,7 @@ public sealed partial class SpeechService
             LoadScratchBytes = cached ? 0 : profile.LoadScratchBytes,
             VoiceBytes = profile.VoiceBytes,
             SpeechFrames = kyutai?.Frames,
+            ReclaimableHostBytes = reclaimable,
         };
         string source = cached ? "Cached" : "Cold";
         string reason = $"{source} Piper on CPU needs {MemoryReservation.Size(required)} additional private memory for the voice weights. "
@@ -165,6 +167,10 @@ public sealed partial class SpeechService
         }
         catch (OutOfHostMemoryException refused)
         {
+            long deficit = AudioRuntime.HostDeficit(required, room, commit, (pending, pendingCommit));
+            if (selection.Memory?.RamLimitBytes is null && deficit > 0 && reclaimable >= deficit)
+                return fit with { Reason = $"Unloading idle audio models could release up to {MemoryReservation.Size(reclaimable)}. "
+                    + "The engine will recheck RAM and commit before loading. " + reason };
             return fit with { Verdict = MemoryFitVerdict.Infeasible, Reason = refused.Message };
         }
     }
