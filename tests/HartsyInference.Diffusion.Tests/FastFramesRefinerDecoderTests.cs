@@ -71,6 +71,7 @@ public sealed class FastFramesRefinerDecoderTests
 
         FastFramesKvRefinerConfig detected = FastFramesKvRefiner.DetectConfig(weights, heads: c.Heads);
 
+        Assert.Equal(detected, FastFramesKvRefiner.DetectConfigFromShapes(weights.ToDictionary(p => p.Key, p => p.Value.Shape), c.Heads));
         Assert.Equal(c.Dim, detected.Dim);
         Assert.Equal(c.Layers, detected.Layers);
         Assert.Equal(c.AdapterDim, detected.AdapterDim);
@@ -229,15 +230,8 @@ public sealed class FastFramesRefinerDecoderTests
 
         Assert.All(released.Values, v => Assert.Equal("BF16", v.Dtype));
         AssertShapes(FastFramesKvRefiner.ExpectedShapes(expected), released);
-        using Tensor stemIn = new(new TensorShape(released["stem_in.weight"].Shape), DType.F32);
-        using Tensor dK = new(new TensorShape(released["heads_grouped.gemms.0.dK_w"].Shape), DType.F32);
-        Dictionary<string, Tensor> shapesOnly = new() { ["stem_in.weight"] = stemIn, ["heads_grouped.gemms.0.dK_w"] = dK };
-        shapesOnly["stem_blocks.0.qkv.weight"] = stemIn;
-        shapesOnly["stem_blocks.1.qkv.weight"] = stemIn;
-        shapesOnly["stem_blocks.2.qkv.weight"] = stemIn;
-        shapesOnly["stem_blocks.3.qkv.weight"] = stemIn;
-        FastFramesKvRefinerConfig detected = FastFramesKvRefiner.DetectConfig(shapesOnly, heads);
-        Assert.Equal(expected with { StemBlocks = 4 }, detected);
+        Dictionary<string, TensorShape> shapes = released.ToDictionary(p => p.Key, p => new TensorShape(p.Value.Shape));
+        Assert.Equal(expected, FastFramesKvRefiner.DetectConfigFromShapes(shapes, heads));
     }
 
     [Theory]
@@ -250,6 +244,23 @@ public sealed class FastFramesRefinerDecoderTests
 
         Assert.All(released.Values, v => Assert.Equal("F32", v.Dtype));
         AssertShapes(FastFramesPixelDecoder.ExpectedShapes(expected, prefixed), released);
+        Dictionary<string, TensorShape> shapes = released.ToDictionary(p => p.Key, p => new TensorShape(p.Value.Shape));
+        Assert.Equal(expected, FastFramesPixelDecoder.DetectConfigFromShapes(shapes));
+    }
+
+    [Fact]
+    public void HeaderDetectionReportsMissingKeysAndRejectsUnsupportedPixelLayouts()
+    {
+        Dictionary<string, TensorShape> shapes = [];
+        Assert.Contains("stem_in.weight", Assert.Throws<KeyNotFoundException>(() =>
+            FastFramesKvRefiner.DetectConfigFromShapes(shapes, 12)).Message);
+        shapes["pixel_head.modulation"] = new TensorShape(1, 2);
+        Assert.Contains("pixel_head.modulation", Assert.Throws<InvalidDataException>(() =>
+            FastFramesPixelDecoder.DetectConfigFromShapes(shapes)).Message);
+        shapes["pixel_head.modulation"] = new TensorShape(1, 2, 8);
+        shapes["pixel_head.conv_low.0.pw1.weight"] = new TensorShape([32, 8, 1, 1, 1]);
+        shapes["pixel_head.fc_out.weight"] = new TensorShape(16, 8);
+        Assert.Throws<NotSupportedException>(() => FastFramesPixelDecoder.DetectConfigFromShapes(shapes));
     }
 
     private static void AssertShapes(IReadOnlyDictionary<string, long[]> expected, Dictionary<string, (string Dtype, long[] Shape)> released)
@@ -288,6 +299,7 @@ public sealed class FastFramesRefinerDecoderTests
         double[][][][] expected = DecoderReference(c, weights, hidden, temb, grid, gridW, bridged ? "pixel_head." : "");   // [frame][p][c] flattened HxW
 
         FastFramesPixelDecoderConfig detected = FastFramesPixelDecoder.DetectConfig(weights);
+        Assert.Equal(detected, FastFramesPixelDecoder.DetectConfigFromShapes(weights.ToDictionary(p => p.Key, p => p.Value.Shape)));
         Assert.Equal(c.Dim, detected.Dim);
         Assert.Equal(c.InputDim, detected.InputDim);
         Assert.Equal(c.LowBlocks, detected.LowBlocks);
