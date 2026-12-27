@@ -26,6 +26,8 @@ For Windows GPUs the inventory reads [NVML device memory](https://docs.nvidia.co
 
 For an idle profiled CPU transformer, a switch can count already allocated F32 tensors that the old slot owns outright. The plan reports this conditional credit as `ReplaceableHostBytes`. Borrowed mappings, unallocated tensors, offloaded experts, scheduler slots and active requests get no credit. Tied weights count once. After teardown, the engine checks live host and commit readings again with zero credit before the new allocation. These bytes never raise the configured RAM limit.
 
+The credit follows the loaded GGUF profile even if the file has a different extension. Freeing memory preserves the per-device slot lock. If a lease has yet to drain, the slot remains visible until the next successful unload. A model-free test exercises a timed-out unload, a subsequent release and reuse of the same lock. The full-size Granite and Qwen3.5 alternating switch did not launch at the required 12,900 MiB test threshold.
+
 On a single CUDA slot, the provisional replacement budget includes only weight bytes reported by that slot’s own backend while idle. The engine replans from live readings after release. It does not credit other models’ host allocations, split stages or a global GPU pool. A warm expert request reserves capacity for cache growth after subtracting actual device occupancy and owned pinned copies. A Windows commit shortage can select a smaller automatic GPU expert cache while leaving explicit GPU-only placement intact.
 
 On profiled CUDA text paths a cold Auto plan first selects a route with temporary casts. The engine then checks whether each participating device can retain its converted projections, including the final head on the logits stage. An explicit cache request includes widened weights during split selection. Expert offload uses temporary conversions. On a warm request the CUDA accounting separates live casts from other weights. It reserves the unfilled portion and can stop further automatic cache growth under pressure. Existing casts remain charged. Whole-stack grouped expert calls use the per-expert fallback when their additional temporary scratch would exceed half the standard workspace reserve.
@@ -67,11 +69,11 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | Core | 1,194 | 2 |
 | ModelAssets | 663 | 4 |
 | LLM | 2,047 | 15 |
-| Engine | 3,749 | 33 |
+| Engine | 3,780 | 33 |
 | API | 348 | 10 |
 | CLI | 283 | 9 |
-| Diffusion | 1,819 | 19 |
-| Audio | 1,179 | 21 |
+| Diffusion | 1,832 | 19 |
+| Audio | 1,190 | 21 |
 | ThreeD | 1,457 | 1 |
 | Vision | 217 | 1 |
 | Vision.Dinov3 | 55 | 0 |
@@ -79,7 +81,7 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | World | 93 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **13,204** | **115** |
+| **Total** | **13,259** | **115** |
 
 With continuous batching enabled, a request with a memory budget uses the fixed pipeline after scheduled work drains. The warm forecast counts both retained prefixes and allocated scheduler buffers against the limit. Freeing the page indices leaves those buffers allocated. A regression grows two unequal layers, returns every page, and checks admission at the exact limit and one byte below it. Host-only directory executors validate the resolved policy before switching models.
 

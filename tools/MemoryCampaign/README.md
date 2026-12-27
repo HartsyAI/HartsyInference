@@ -141,6 +141,8 @@ The same 136 inputs ran again on the shared machine with engine commit `6c87a419
 
 The CPU replay at `5e619d27d` also assessed vision and embedding requests. The same 136 paths produced 11 resident, 11 infeasible and 103 unknown forecasts, nine resolution-only checks and two errors for missing tiny Qwen4 test fixtures. See the [primary checkpoint audit](VERIFICATION.md#guarded-cpu-follow-up-on-december-27) for a second grouping by checkpoint rather than catalog key.
 
+With the `21686053a` engine, the same 136 CPU inputs returned nine resident forecasts, 17 refusals, 99 unknowns and nine resolutions without a forecast. The same two missing Qwen4 fixture paths caused a nonzero exit. The nine resident forecasts include five paths to small Haru test files, the DINOv3 ViT-L/16 encoder and three other GGUF paths. These are path counts. They include test fixtures and do not establish checkpoint completeness, output correctness or the number of distinct models.
+
 Of the 324 distinct catalog keys, 48 had CLI attempts. There were 34 completed across nine modalities, 12 timeouts, one pressure stop and one dispatch failure. The two Nanbeige completions confirm execution only. Of 276 keys without CLI attempts, 213 were unresolved, 45 had catalog paths, 13 had explicit candidate paths only and five had incomplete catalog paths. These are catalog keys, not a count of unique runnable models on disk. Checkpoint-level coverage is incomplete.
 
 ## Follow-up executions
@@ -149,7 +151,7 @@ Of the 324 distinct catalog keys, 48 had CLI attempts. There were 34 completed a
 
 The additional, streaming, guarded and retry batches used the CLI at `0e1d61922` with the guard from `43ecbdcf2`. Use the case-level results for execution coverage. The DINOv3 batch used `71a514169`. The idle batch and speaker packs used `1032b151e`. Later changes need separate checks against the revised binaries.
 
-The `ab9u-branch` rows are the two worktree passes from the [alternating CPU comparison](VERIFICATION.md#alternating-windows-cpu-comparison-on-december-27). The speech and vision retries include the full Cohere run, Bark pressure checks and DA3 Mono Large. Both sets of [Nova HD replays](VERIFICATION.md#rvc-v2-pitch-alignment-and-format-replay) produced output. Only the `rvc11d` runs have the pitch alignment correction. Completion alone cannot establish numerical agreement.
+The `ab9u-branch` rows are the two worktree passes from the [alternating CPU comparison](VERIFICATION.md#alternating-windows-cpu-comparison-on-december-27). The speech and vision retries include the full Cohere run, Bark pressure checks and DA3 Mono Large. The [Nova HD replays](VERIFICATION.md#rvc-v2-pitch-alignment-and-format-replay) produced output before and after the fix. The `rvc11d` and `rvc11d2` batches isolate the pitch alignment correction and `rvc11g` uses the rebuilt CLI. Completion alone cannot establish numerical agreement.
 
 ## Speaker and visual manifests
 

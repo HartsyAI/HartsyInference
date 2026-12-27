@@ -243,6 +243,10 @@ The 12 errors include four empty files, three 3-byte test files, two truncated b
 
 Across three roots the catalog returned 877 unresolved entries, 8 with incomplete assets, 35 resolved without an estimate, 30 estimates and 25 unavailable estimates. Twenty-three unavailable estimates were for mesh models. Bernini lacked a profile for conditioning and merged adapters. FastFrames-S used an archive that the generic weight estimator could not read. The later host load check below uses its actual generator loader.
 
+### BiRefNet Lite on CPU
+
+A separate attempt to compare all 14 stages of the local Swin Tiny checkpoint to the saved upstream tensors reached the RAM stop at 74.89 seconds. Remaining physical memory sampled at 5,885,928 KiB on the shared host. The harness stopped its worker before a parity result. This is neither a failed numerical comparison nor a measured peak for the model.
+
 ### Refreshed CPU previews for the grouped checkpoints
 
 With the December 27 CPU profiles, the 71 explicit paths produced 67 assessments and four speech resolutions. All 41 images and eight LongCat Avatar video paths reported a load estimate for host-owned bytes. The SDXL load alone required 17,901,883,620 bytes and was declined. The other 48 lacked a full CPU generation peak and remained unknown. These paths can include separate components of one pipeline.
@@ -273,7 +277,7 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 189 recorded attempts. Of those, 88 finished with an output, 95 could not start under host pressure, four stopped when available RAM dropped during a run, and two timed out. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 40 distinct catalog keys, including 24 without a completed CLI run in the original snapshot. Combined coverage is 58 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 191 recorded attempts. Of those, 90 finished with an output, 95 could not start under host pressure, four stopped when available RAM dropped during a run, and two timed out. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 40 distinct catalog keys, including 24 without a completed CLI run in the original snapshot. Combined coverage is 58 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
 The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 245 untried keys, the original scanner found 39 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
@@ -414,6 +418,8 @@ Following [RMVPE mel2hidden](https://github.com/RVC-Project/Retrieval-based-Voic
 |---|---:|---:|---:|
 | Converted safetensors | 18,163 and 12,116 | 1,205,374,976 | 551,178,240 |
 | Native PyTorch | 11,109 and 13,853 | 1,211,473,920 | 614,379,520 |
+
+The full release-mode CLI rebuilt at `21686053a` emitted the same hash for both files. The converted checkpoint took 15,762 ms with a 1,205,313,536-byte peak working set and 550,154,240 sampled private bytes. Native PyTorch took 8,216 ms with 1,208,524,800 and 610,476,032 bytes respectively. These timings include startup and competing host work.
 
 ### Other audio
 
