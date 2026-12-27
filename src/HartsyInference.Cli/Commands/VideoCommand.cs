@@ -15,7 +15,7 @@ namespace HartsyInference.Cli.Commands;
 public sealed class VideoCommand : Command<VideoCommand.Settings>
 {
     /// <summary>Options for <c>hartsy video</c>.</summary>
-    public sealed class Settings : PlacementCliSettings
+    public sealed class Settings : MemoryPlacementCliSettings
     {
         /// <summary>The video description.</summary>
         [CommandArgument(0, "[prompt]")]

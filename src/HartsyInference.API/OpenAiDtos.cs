@@ -6,6 +6,9 @@ namespace HartsyInference.API;
 /// <summary>OpenAI-compatible request/response DTOs. Field names use snake_case via attributes to match the OpenAI Images / error wire format so the official client SDKs interoperate.</summary>
 public sealed class ImageGenerationRequest
 {
+    /// <summary>Optional engine controls for this request.</summary>
+    [JsonPropertyName("hartsy")] public HartsyRequestOptions? Hartsy { get; set; }
+
     /// <summary>Text prompt.</summary>
     [JsonPropertyName("prompt")] public string Prompt { get; set; } = "";
 
@@ -135,6 +138,9 @@ public sealed class ChatToolCallFunctionDto
 /// <summary>OpenAI chat-completions request. Sampling fields beyond temperature/top_p/max_tokens are HartsyInference extensions (top_k, min_p, repetition_penalty, seed), matching what <c>SamplingOptions</c> supports.</summary>
 public sealed class ChatCompletionRequest
 {
+    /// <summary>Optional engine controls for this request.</summary>
+    [JsonPropertyName("hartsy")] public HartsyRequestOptions? Hartsy { get; set; }
+
     [JsonPropertyName("model")] public string? Model { get; set; }
     [JsonPropertyName("messages")] public List<ChatMessageDto> Messages { get; set; } = [];
     [JsonPropertyName("stream")] public bool Stream { get; set; }

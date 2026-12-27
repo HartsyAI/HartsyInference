@@ -11,7 +11,7 @@ namespace HartsyInference.Cli.Commands;
 public sealed class TextCommand : Command<TextCommand.Settings>
 {
     /// <summary>Options for <c>hartsy text</c>.</summary>
-    public sealed class Settings : CommandSettings
+    public sealed class Settings : MemoryCliSettings
     {
         /// <summary>The prompt to complete; with <see cref="MessagesFile"/> it is the next user turn, and may be left out.</summary>
         [CommandArgument(0, "[prompt]")]
@@ -277,6 +277,11 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         if (!settings.Realtime && settings.MessagesFile is not { Length: > 0 } && settings.Image.Length == 0 && !CommandRunner.RequireNonEmpty(prompt,
             "A prompt is required.", out exitCode))
             return exitCode;
+        if (settings.AlwaysFreeMemory && string.Equals(settings.Retention?.Trim(), "keep", StringComparison.OrdinalIgnoreCase))
+        {
+            AnsiConsole.MarkupLine("[red]--always-free-memory conflicts with --retention keep.[/]");
+            return 1;
+        }
         if (settings.Realtime && settings.Video is null && settings.FramesDir is null)
         {
             AnsiConsole.MarkupLine("[red]--realtime needs --video or --frames-dir to replay.[/]");
@@ -339,7 +344,13 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             temperature = 0f;
         }
 
-        ParamState parameters = new ParamState(Modality.Text) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
+        ParamState parameters = new(Modality.Text)
+        {
+            Backend = settings.Backend,
+            Model = settings.Model,
+            OutputDir = settings.Output,
+            Memory = settings.Policy(),
+        };
         if (settings.MessagesFile is { Length: > 0 } messagesFile) parameters.Put("messages-file", messagesFile);
         if (settings.Device is { Length: > 0 } device) parameters.Put("device", device);
         parameters.PutIfSet("max-tokens", settings.MaxTokens);
@@ -412,6 +423,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         string label = CommandRunner.ResolveLabel(spec, settings.Model, settings.ModelPath);
 
         return CommandRunner.Run(Modality.Text, spec, prompt, parameters, settings.Backend, settings.Quiet,
-            settings.Output, label, showResponseRule: true);
+            settings.Output, label, showResponseRule: true,
+            engineOptions: parameters.Memory is null ? null : new EngineOptions { Memory = parameters.Memory });
     }
 }

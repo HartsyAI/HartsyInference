@@ -26,11 +26,11 @@ public static class CommandRunner
     {
         using CancellationTokenSource cts = new CancellationTokenSource();
         using IDisposable cancelBinding = BindCancelKey(cts);
-        using InferenceEngine engine = gpuOrdinal.HasValue || engineOptions is not null
-            ? new InferenceEngine(backendSelector, gpuOrdinal ?? 0, engineOptions)
-            : new InferenceEngine(backendSelector);
         try
         {
+            using InferenceEngine engine = gpuOrdinal is int ordinal
+                ? new InferenceEngine(backendSelector, ordinal, engineOptions)
+                : new InferenceEngine(backendSelector, engineOptions);
             // Before the fetch: a request the model cannot run must not cost a download.
             GenerationDispatch.Validate(engine, spec, prompt, parameters);
             using AcquiredModel acquired = ModelAcquisition.EnsurePresent(spec);

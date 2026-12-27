@@ -12,6 +12,9 @@ public sealed record MemoryStatsResponse
 
     [JsonPropertyName("models")] public required IReadOnlyList<LoadedModelMemoryDto> Models { get; init; }
 
+    /// <summary>Current image and video pipeline cache keys.</summary>
+    [JsonPropertyName("loaded_pipeline_keys")] public IReadOnlyCollection<string> LoadedPipelineKeys { get; init; } = [];
+
     /// <summary>Where each loaded GGUF text model was placed: one GPU, a layer split, or expert offload.</summary>
     [JsonPropertyName("placements")] public IReadOnlyList<LoadedModelPlacementDto> Placements { get; init; } = [];
 }
@@ -38,6 +41,20 @@ public sealed record LoadedModelPlacementDto
 
     [JsonPropertyName("reason")] public required string Reason { get; init; }
 
+    [JsonPropertyName("stages")] public IReadOnlyList<LlmStagePlan>? Stages { get; init; }
+    [JsonPropertyName("device_budgets")] public IReadOnlyList<TextDeviceBudget>? DeviceBudgets { get; init; }
+    [JsonPropertyName("telemetry_missing")] public bool TelemetryMissing { get; init; }
+    [JsonPropertyName("expert_host_budget_bytes")] public long? ExpertHostBudgetBytes { get; init; }
+    [JsonPropertyName("commit_bytes")] public long CommitBytes { get; init; }
+    [JsonPropertyName("commit_available_bytes")] public long? CommitAvailableBytes { get; init; }
+    [JsonPropertyName("host_required_bytes")] public long? HostRequiredBytes { get; init; }
+    [JsonPropertyName("host_available_bytes")] public long? HostAvailableBytes { get; init; }
+    [JsonPropertyName("host_peak_phase")] public string? HostPeakPhase { get; init; }
+    [JsonPropertyName("context_tokens")] public int? ContextTokens { get; init; }
+    [JsonPropertyName("storage_backed")] public bool StorageBacked { get; init; }
+    [JsonPropertyName("cpu_experts")] public bool CpuExperts { get; init; }
+    [JsonPropertyName("assumed_context")] public bool AssumedContext { get; init; }
+
     internal static LoadedModelPlacementDto For(LoadedModelPlacement loaded) => new()
     {
         DeviceKey = loaded.DeviceKey,
@@ -48,6 +65,19 @@ public sealed record LoadedModelPlacementDto
         RequiredBytes = loaded.Placement.RequiredBytes,
         AvailableBytes = loaded.Placement.AvailableBytes,
         Reason = loaded.Placement.Reason,
+        Stages = loaded.Placement.Stages,
+        DeviceBudgets = loaded.Placement.DeviceBudgets,
+        TelemetryMissing = loaded.Placement.TelemetryMissing,
+        ExpertHostBudgetBytes = loaded.Placement.ExpertHostBudgetBytes,
+        CommitBytes = loaded.Placement.CommitBytes,
+        CommitAvailableBytes = loaded.Placement.CommitAvailableBytes,
+        HostRequiredBytes = loaded.Placement.HostRequiredBytes,
+        HostAvailableBytes = loaded.Placement.HostAvailableBytes,
+        HostPeakPhase = loaded.Placement.HostPeakPhase,
+        ContextTokens = loaded.Placement.ContextTokens,
+        StorageBacked = loaded.Placement.StorageBacked,
+        CpuExperts = loaded.Placement.CpuExperts,
+        AssumedContext = loaded.Placement.AssumedContext,
     };
 }
 

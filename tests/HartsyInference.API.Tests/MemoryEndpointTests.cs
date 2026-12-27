@@ -1,0 +1,203 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using HartsyInference.API.Endpoints;
+using HartsyInference.Engine;
+using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace HartsyInference.API.Tests;
+
+/// <summary>Transport checks for per-request memory limits and the preview response.</summary>
+public sealed class MemoryEndpointTests
+{
+    private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
+
+    [Fact]
+    public void NativeAndChatSendTheSamePolicy()
+    {
+        const string policy = """
+            {"devices":["cuda:1","cuda:3"],"splitRatios":[2,1],"cpuOffload":"on","cpuCompute":"off",
+             "storageOffload":"on","expertCacheVram":"6GiB","expertCacheRam":"12GiB"}
+            """;
+        ChatCompletionRequest chat = JsonSerializer.Deserialize<ChatCompletionRequest>(
+            $$$"""{"model":"a","messages":[{"role":"user","content":"test"}],"hartsy":{"memory":{{{policy}}}}}""", Web)!;
+        NativeTextRequest native = JsonSerializer.Deserialize<NativeTextRequest>(
+            $$$"""{"model":"a","request":{"messages":[],"memory":{{{policy}}}}}""", Web)!;
+        MemoryPolicy? mapped = CompatEndpoints.ToTextRequest(chat).Memory;
+        Assert.NotNull(mapped);
+        Assert.Equal(new[] { "cuda:1", "cuda:3" }, mapped.Devices);
+        Assert.Equal(new[] { 2f, 1f }, mapped.SplitRatios);
+        Assert.Equal("off", mapped.CpuCompute);
+        Assert.Equal("on", mapped.StorageOffload);
+        Assert.Equal("12GiB", mapped.ExpertCacheRam);
+        Assert.Equal(JsonSerializer.Serialize(mapped, Web), JsonSerializer.Serialize(native.Request.Memory, Web));
+        Assert.Null(CompatEndpoints.ToTextRequest(new ChatCompletionRequest { Model = "a", Messages = [] }).Memory);
+    }
+
+    [Fact]
+    public void ImageAndDeploymentReceiveMemoryPolicy()
+    {
+        ImageGenerationRequest image = JsonSerializer.Deserialize<ImageGenerationRequest>(
+            """{"model":"a","prompt":"test","hartsy":{"memory":{"ramLimit":"8GiB","cpuOffload":"off"}}}""", Web)!;
+        ImageRequest mapped = CompatEndpoints.ToImageRequest(image);
+        Assert.Equal("8GiB", mapped.Memory!.RamLimit);
+        Assert.Equal("off", mapped.Memory.CpuOffload);
+        DeployRequest deployment = JsonSerializer.Deserialize<DeployRequest>(
+            """{"model":"a","memory":{"devices":["cuda:1"],"vramReserve":"1GiB"}}""", Web)!;
+        Assert.Equal("1GiB", deployment.Memory!.VramReserve);
+        Assert.Equal("cuda:1", Assert.Single(deployment.Memory.Devices!));
+    }
+
+    [Fact]
+    public void MisspelledBudgetIsNotSilentlyDropped()
+    {
+        const string chat = """{"model":"a","messages":[],"hartsy":{"memory":{"vramLimt":"1GiB"}}}""";
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<ChatCompletionRequest>(chat, Web));
+    }
+
+    [Theory]
+    [InlineData("RamLmit", "2GiB")]
+    [InlineData("Devices", "cuda:0,cuda:1")]
+    public void InvalidStartupRestrictionsAreNotIgnored(string key, string value)
+    {
+        IConfigurationRoot config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            [$"HartsyInference:Memory:{key}"] = value,
+        }).Build();
+        HartsyInferenceServerOptions options = new();
+        Assert.Throws<InvalidOperationException>(() => options.BindConfiguration(config.GetSection("HartsyInference")));
+    }
+
+    [Fact]
+    public void ServerRejectsContradictoryRestrictionsAtRegistration()
+    {
+        ServiceCollection services = new();
+        Assert.Throws<ArgumentException>(() => services.AddHartsyInference(options =>
+            options.Memory = new MemoryPolicy { Mode = "gpu", SplitMode = "layer" }));
+    }
+
+    [Fact]
+    public void AutoAndRequestOverridesCannotClearServerChoices()
+    {
+        MemoryPolicy server = new()
+        {
+            Devices = ["cuda:0", "cuda:1"], PrimaryDevice = "cuda:00", Mode = "gpu",
+            Retention = "unload", AllowFallback = false, CpuOffload = "off", VramReserve = "1GiB",
+        };
+        MemoryPolicy inherited = MemoryPolicy.Resolve(server, new MemoryPolicy
+        {
+            Mode = "auto", Retention = "auto", CpuOffload = "auto", VramReserve = "auto", AllowFallback = true,
+        });
+        Assert.Equal("gpu", inherited.Mode);
+        Assert.Equal("unload", inherited.Retention);
+        Assert.Equal("cuda:0", inherited.PrimaryDevice);
+        Assert.False(inherited.AllowsCpuOffload);
+        Assert.False(inherited.AllowsCpuFallback);
+        Assert.Equal(1L << 30, inherited.VramReserveBytes);
+        Assert.Throws<ArgumentException>(() => MemoryPolicy.Resolve(server, new MemoryPolicy { Mode = "offload" }));
+        Assert.Throws<ArgumentException>(() => MemoryPolicy.Resolve(server, new MemoryPolicy { Retention = "keep" }));
+        Assert.Throws<ArgumentException>(() => MemoryPolicy.Resolve(server, new MemoryPolicy { PrimaryDevice = "cuda:1" }));
+        Assert.Throws<ArgumentException>(() => MemoryPolicy.Resolve(server, new MemoryPolicy { SplitMode = "layer" }));
+        Assert.Throws<ArgumentException>(() => MemoryPolicy.Resolve(server, new MemoryPolicy { SplitRatios = [1, 1] }));
+    }
+
+    [Fact]
+    public void SplitWeightsStayPairedWithDevicesThroughRepeatedResolution()
+    {
+        string[] devices = ["cuda:0", "cuda:1", "cuda:2"];
+        float[] ratios = [1, 3, 2];
+        MemoryPolicy policy = new MemoryPolicy
+        {
+            Devices = devices, PrimaryDevice = "cuda:2", SplitRatios = ratios, SplitMode = "layer",
+        }.Snapshot();
+        devices[2] = "cuda:4";
+        ratios[2] = 10;
+        MemoryPolicy server = MemoryPolicy.Resolve(policy, null);
+        MemoryPolicy effective = MemoryPolicy.Resolve(server, policy);
+        Assert.Equal(new[] { "cuda:2", "cuda:0", "cuda:1" }, effective.Devices);
+        Assert.Equal(new float[] { 2, 1, 3 }, effective.SplitRatios);
+        Assert.Equal("layer", MemoryPolicy.Resolve(server, new MemoryPolicy { SplitMode = "auto" }).SplitMode);
+        Assert.Throws<ArgumentException>(() => MemoryPolicy.Resolve(server, new MemoryPolicy { SplitMode = "component" }));
+        Assert.Throws<ArgumentException>(() => MemoryPolicy.Resolve(server, new MemoryPolicy { SplitRatios = [3, 1, 2] }));
+        Assert.Throws<ArgumentException>(() => MemoryPolicy.Resolve(server, new MemoryPolicy { Devices = ["cuda:2", "cuda:1", "cuda:0"] }));
+    }
+
+    [Fact]
+    public void PlanPreservesTheNativeRequestAndRejectsDuplicatePolicy()
+    {
+        MemoryPolicy memory = new() { RamLimit = "12GiB" };
+        TextRequest request = new() { Messages = [], MaxTokens = 119, Memory = memory };
+        MemoryEstimateRequest estimate = new MemoryPlanRequest { Model = "a", Request = request }.ToEstimate();
+        Assert.Same(memory, estimate.Text!.Memory);
+        Assert.Equal(119, estimate.Text.MaxTokens);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanRequest { Model = "a", Request = request, Memory = memory }.ToEstimate());
+    }
+
+    [Fact]
+    public void LoadedPlacementReportsActualStagesAndHostBudget()
+    {
+        TextPlacement placement = new(TextPlacementMode.Split, true, ["cuda:1", "cuda:2"], 6, 12, 30, "ready")
+        {
+            Stages = [new LlmStagePlan("cuda:1", 0, 7), new LlmStagePlan("cuda:2", 7, 10)],
+            ExpertHostBudgetBytes = 8,
+            HostRequiredBytes = 15,
+            HostAvailableBytes = 21,
+            HostPeakPhase = "load",
+            ContextTokens = 12288,
+            StorageBacked = true,
+        };
+        LoadedModelPlacementDto dto = LoadedModelPlacementDto.For(new LoadedModelPlacement(placement.DeviceKey, "model", placement));
+        Assert.Equal(7, dto.Stages![1].StartLayer);
+        Assert.Equal(8, dto.ExpertHostBudgetBytes);
+        Assert.Equal(15, dto.HostRequiredBytes);
+        Assert.Equal(21, dto.HostAvailableBytes);
+        Assert.Equal("load", dto.HostPeakPhase);
+        Assert.True(dto.StorageBacked);
+        Assert.Equal(12288, dto.ContextTokens);
+    }
+
+    [Fact]
+    public async Task ServerPolicyBindsAndValidationRunsBeforePreview()
+    {
+        WebApplicationBuilder builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Configuration.AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["HartsyInference:Backend"] = "cpu",
+            ["HartsyInference:Memory:RamLimit"] = "6GiB",
+            ["HartsyInference:Memory:Devices:0"] = "vulkan:1",
+        });
+        builder.Services.AddHartsyInference(options => options.BindConfiguration(builder.Configuration.GetSection("HartsyInference")));
+        await using WebApplication app = builder.Build();
+        app.MapHartsyInferenceEndpoints();
+        // A later mutable options update must not change either the lazy engine or what clients see.
+        app.Services.GetRequiredService<HartsyInferenceServerOptions>().Memory = null;
+        await app.StartAsync();
+        string address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
+        using HttpClient http = new() { BaseAddress = new Uri(address) };
+        string body = await http.GetStringAsync("/admin/memory/policy");
+        MemoryPolicy parsed = JsonSerializer.Deserialize<MemoryPolicy>(body, Web)!;
+        Assert.Equal("6GiB", parsed.RamLimit);
+        Assert.Equal("vulkan:1", Assert.Single(parsed.Devices!));
+        using JsonDocument inventory = JsonDocument.Parse(await http.GetStringAsync("/admin/memory/devices"));
+        Assert.Equal(0, inventory.RootElement.GetProperty("cudaDevices").GetArrayLength());
+        using StringContent forbiddenDevice = new("""{"backend":"cuda:2"}""", Encoding.UTF8, "application/json");
+        using HttpResponseMessage rejected = await http.PostAsync("/admin/backend", forbiddenDevice);
+        Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+        Assert.Equal("cpu", app.Services.GetRequiredService<IInferenceEngine>().BackendSelector);
+        Assert.Equal(body, await http.GetStringAsync("/admin/memory/policy"));
+        using StringContent invalid = new("""{"model":"a","modality":"video","width":10}""", Encoding.UTF8, "application/json");
+        using HttpResponseMessage refused = await http.PostAsync("/v1/native/memory/plan", invalid);
+        Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        Assert.Contains("height", await refused.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+    }
+}

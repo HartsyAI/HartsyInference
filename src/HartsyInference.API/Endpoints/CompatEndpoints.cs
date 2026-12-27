@@ -359,11 +359,12 @@ public static class CompatEndpoints
 
     // Adapter: OpenAI image DTO → the engine's native ImageRequest (carries only the fields OpenAI's schema
     // expresses; LoRA/ControlNet/etc. are native-route-only, per this file's class doc).
-    private static ImageRequest ToImageRequest(ImageGenerationRequest req)
+    internal static ImageRequest ToImageRequest(ImageGenerationRequest req)
     {
         (int? width, int? height) = ParseSize(req.Size);
         return new ImageRequest
         {
+            Memory = req.Hartsy?.Memory,
             Prompt = req.Prompt,
             NegativePrompt = req.NegativePrompt,
             Width = width,
@@ -426,6 +427,7 @@ public static class CompatEndpoints
         ImageBudget imageBudget = new();
         TextRequest request = new TextRequest
         {
+            Memory = req.Hartsy?.Memory,
             Messages = [.. req.Messages.Select(m => ToTextMessage(m, imageBudget))],
             Temperature = req.Temperature,
             TopP = req.TopP,

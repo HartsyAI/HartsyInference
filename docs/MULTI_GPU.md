@@ -14,9 +14,103 @@ Choose placement by purpose and measure on the actual topology. Engine Placement
 
 DiT sharding, CFG parallelism and context parallelism are mutually exclusive. Explicit settings take priority over ParallelPlanner suggestions (--parallel auto); inspect the logged decision. Confirm ordinal-to-physical-GPU mapping; CUDA_DEVICE_ORDER=PCI_BUS_ID makes it explicit.
 
+## Memory planning in the CLI and API
+
+See the [engine support matrix](../tools/MemoryCampaign/AUTO_PLACEMENT.md) and [per-model evidence](../tools/MemoryCampaign/COVERAGE.csv).
+
+Start with `hartsy memory status` (alias `memory devices`) to see host readings and CUDA ordinals. Use `--json` for bytes. CUDA enumeration can differ from the order shown in nvidia-smi. The inventory omits Vulkan adapters. Missing host readings are null.
+
+Omit the controls to let the engine choose. A list of two GPUs permits selection from that pair. To require a layer split on a supported text model, add `--split-mode layer`. To keep a GPU free for another process, exclude it. A reserve leaves headroom at planning time and cannot guarantee exclusive access.
+
+```sh
+hartsy memory plan -m ./model.gguf "Describe the aurora" --max-tokens 256 --devices cuda:0,cuda:1 --multi-gpu on --json
+hartsy text -m ./model.gguf "Describe the aurora" --max-tokens 256 --devices cuda:0,cuda:1 --multi-gpu on
+hartsy text -m ./model.gguf "Describe the aurora" --devices cuda:1 --multi-gpu off --cpu-offload off --cpu-fallback off
+hartsy memory plan -m ./model.gguf "Describe the aurora" --devices cuda:0,cuda:1 --split-mode layer --split-ratios 2,1 --verbose
+hartsy memory plan -m ./model.gguf "Describe the shapes." --image ./shapes.png --no-thinking --max-tokens 64 --json
+hartsy memory plan -m ./video.safetensors --modality video --width 832 --height 480 --frames 25 --ram-reserve 4GiB
+```
+
+Replace the paths with local checkpoints. `memory plan` inspects the model without loading weights. Its exit codes are 0 for resident or streamed, 2 for infeasible and 3 for unknown. A model-only text preview can assume default context. Supply the actual prompt and `--max-tokens` to size the request. For a conversation, use `--messages-file`. For a Qwen3.5 image, use `--image`. The preview accepts `--system`, `--thinking` and `--no-thinking`. Inspect `assumedContext` and `promptTokens` before relying on a context projection. Other work can change available memory before generation.
+
+### Controls
+
+| CLI | JSON memory field | Effect on supported paths |
+|---|---|---|
+| `--devices cuda:0,cuda:1` | `devices` (string array) | Restrict GPU selectors. Use explicit ordinal keys such as `cuda:0` or `vulkan:1`. |
+| `--multi-gpu off` | `multiGpu` | Limit a placement to one GPU. |
+| `--cpu-offload off` | `cpuOffload` | Disallow weight offload to host memory. Ordinary host allocations are still necessary. |
+| `--storage-offload off` | `storageOffload` | Disallow plans that rely on rereading cold weights. Checkpoints may still be memory-mapped. |
+| `--ram-reserve`, `--vram-reserve` | `ramReserve`, `vramReserve` | Leave space for the OS or other applications. |
+| `--ram-limit`, `--vram-limit` | `ramLimit`, `vramLimit` | Cap the planner's host or per-device budget. |
+| `--retention unload` | `retention` | Select `auto`, `keep` or `unload` after generation. |
+| `--primary-device cuda:1` | `primaryDevice` | Text primary within the allowed set. Image and video use `--gpu 1`. |
+| `--placement split` | `mode` | Text placement. Choose `auto`, `gpu`, `split` or `offload`. |
+| `--split-mode layer`, `--split-ratios 2,1` | `splitMode`, `splitRatios` (number array) | Require a text layer split. Give one positive relative weight per device, in device order. |
+| `--cpu-compute`, `--cpu-fallback` | `cpuCompute`, `cpuFallback` | Independently permit CPU execution and CPU-only fallback for text. |
+| `--expert-cache-vram`, `--expert-cache-ram` | `expertCacheVram`, `expertCacheRam` | Limit GPU and host copies of routed experts on supported MoE paths. |
+| `--prefetch off` | `prefetch` | Disable block lookahead on supported image and video streaming paths. |
+
+Use `auto`, `on` or `off` for permissions. `on` permits a route when the loader supports it. Sizes are strings in bytes, KiB, MiB or GiB, for example `"512MiB"`. Image and video generation accept the common flags through `--retention` in the table and `--prefetch`. Use existing component or block placement flags for those models. Explicit multi-GPU image and video recipes cannot enforce per-device VRAM caps or reserves. Automatic parallelism stays on one GPU when such a budget is supplied.
+
+For a supported routed-expert loader, place the checkpoint on fast local storage and preview a bounded cache. A file-backed route can incur repeated reads and slower token generation. Inspect `storageBacked`, `cpuExperts` and the expert cache budgets in the placement response. Measured cache hit rates are unavailable here.
+
+```sh
+hartsy memory plan -m ./moe.gguf "Hello" --cpu-offload on --storage-offload on --expert-cache-vram 4GiB --expert-cache-ram 8GiB --verbose
+```
+
+### Server policy and requests
+
+Set defaults and restrictions at startup in `appsettings.json` under `HartsyInference.Memory`. A request can narrow the GPU list, lower a ceiling or raise a reserve. A request cannot turn on a permission the server disabled. The existing engine settings endpoint changes individual runtime knobs. The application reads its memory policy once at startup.
+
+```json
+{
+  "HartsyInference": {
+    "Backend": "cuda",
+    "Memory": {
+      "Devices": ["cuda:0", "cuda:1"],
+      "CpuFallback": "off",
+      "RamReserve": "4GiB"
+    }
+  }
+}
+```
+
+Send this body to `POST /v1/native/memory/plan` to forecast and to `POST /v1/native/text` to run. `model` names a server-local checkpoint or catalog entry. The preview also accepts a top-level `memory` when `request.memory` is absent.
+
+```json
+{
+  "model": "./model.gguf",
+  "request": {
+    "messages": [{"role": "user", "content": "Describe the aurora"}],
+    "maxTokens": 256,
+    "memory": {"devices": ["cuda:1"], "multiGpu": "off", "ramLimit": "24GiB"}
+  }
+}
+```
+
+For `POST /v1/chat/completions`, use the `hartsy.memory` extension. The same extension is available on `/v1/images/generations`.
+
+```json
+{
+  "model": "./model.gguf",
+  "messages": [{"role": "user", "content": "Describe the aurora"}],
+  "max_tokens": 256,
+  "hartsy": {"memory": {"devices": ["cuda:1"], "multiGpu": "off", "ramLimit": "24GiB"}}
+}
+```
+
+Native image and video generation carry `request.memory` on `/v1/native/images` and `/v1/native/video/stream`. For a geometry preview, send this body to `POST /v1/native/memory/plan`.
+
+```json
+{"model":"./video.safetensors","modality":"video","width":832,"height":480,"frames":25,"batch":1,"memory":{"ramReserve":"4GiB"}}
+```
+
+Use `memory` at the top level of `POST /admin/deployments`. Inspect the startup policy at `GET /admin/memory/policy`, allowed CUDA inventory and host readings at `GET /admin/memory/devices`, and loaded model placements at `GET /admin/memory/models` (alias `/admin/memory`). Loaded-model fields retain their existing snake_case names. For example, `host_required_bytes` and `host_peak_phase` describe the forecast made at load time.
+
 ## Routing requests across cards
 
-`IInferenceEngine.MemoryEstimation` answers, without loading weights, whether a request fits this engine's card: `AssessAsync(spec, new MemoryEstimateRequest(width, height, frames, Vram: overrides))` returns `Resident`, `Streamed`, `Infeasible` or `Unknown` under the effective VRAM policy, placement and the levers the model wires. Headers are read once per checkpoint per process, so a host can ask every engine about every queued request. Capacity is total VRAM less a 2 GB reserve, not free VRAM. Families that implement `DescribeMemory` (Wan today) are sized with their pipeline's own activation formulas; the rest report `HeaderOnly` accuracy, so route on them but let the engine's pre-flight have the final word. The SwarmUI extension's fit gate is the reference consumer.
+`IInferenceEngine.MemoryEstimation.AssessAsync` returns `Resident`, `Streamed`, `Infeasible` or `Unknown`. Pass a `MemoryEstimateRequest` with the text request or generation geometry. CUDA GGUF can report request-aware text placement. Header-only estimates, default mesh workloads and specialized host paths have different coverage. A forecast cannot confirm CPU fallback, streaming support or split execution for every family. The loader rechecks admission where supported. These controls govern planning and do not impose an operating-system allocation limit.
 
 ## Contracts and limits
 

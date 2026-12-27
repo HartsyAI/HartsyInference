@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
 using Spectre.Console.Cli;
 
 namespace HartsyInference.Cli.Infra;
@@ -67,7 +68,8 @@ public static class PlacementCli
     public static (int? Gpu, EngineOptions? Options) Build(PlacementCliSettings settings, string backendSelector,
         HartsyInference.Engine.Modality? modality = null, long modelBytes = 0)
     {
-        int primary = settings.Gpu ?? 0;
+        MemoryPolicy? memory = (settings as MemoryPlacementCliSettings)?.Policy();
+        int primary = settings.Gpu ?? MemoryDeviceInventory.PrimaryOrdinal(backendSelector, memory);
         bool autoRequested = string.Equals(settings.Parallel, "auto", StringComparison.OrdinalIgnoreCase);
         if (settings.Parallel is not null && !autoRequested)
         {
@@ -97,22 +99,13 @@ public static class PlacementCli
         {
             if (autoRequested && modality is HartsyInference.Engine.Modality m)
             {
-                // The planner probes fastest-first and builds its own device list; --gpu is not consulted in
-                // auto mode (pass explicit flags to pin devices). Suggest() logs the [ParallelPlan] decision.
-                HartsyInference.Engine.Placement.ParallelPlan plan = HartsyInference.Engine.Placement.ParallelPlanner.Suggest(
-                    new HartsyInference.Engine.Placement.ParallelPlanRequest
-                    {
-                        Modality = m,
-                        ModelBytes = modelBytes,
-                        Gpus = HartsyInference.Cuda.CudaTopology.Probe(),
-                        Links = HartsyInference.Cuda.CudaTopology.ProbeLinks(),
-                    });
+                ParallelPlan plan = MemoryDeviceInventory.SuggestParallel(m, modelBytes, memory);
                 if (!plan.Placement.IsSingle)
                 {
-                    return (settings.Gpu, new EngineOptions { Placement = plan.Placement });
+                    return (settings.Gpu, new EngineOptions { Placement = plan.Placement, Memory = memory });
                 }
             }
-            return (settings.Gpu, null);
+            return (settings.Gpu, memory is null ? null : new EngineOptions { Memory = memory });
         }
 
         PlacementConfig placement = new PlacementConfig
@@ -137,7 +130,7 @@ public static class PlacementCli
         // Combination errors (--cp-gpu with --cfg-parallel-gpu / --dit-shard-gpu) fail here at startup too,
         // with the planner's explanatory message, instead of after the engine spins up.
         PlacementPlanner.ValidatePlacement(placement);
-        return (primary, new EngineOptions { Placement = placement });
+        return (primary, new EngineOptions { Placement = placement, Memory = memory });
     }
 
     /// <summary>Best-effort model size for the auto planner: the file's length when <paramref name="model"/> is an on-disk path, else 0 (the safe "assume it fits" direction).</summary>

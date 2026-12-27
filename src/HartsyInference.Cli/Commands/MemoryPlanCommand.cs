@@ -1,0 +1,196 @@
+using System.ComponentModel;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using HartsyInference.Cli.Dispatch;
+using HartsyInference.Cli.Infra;
+using HartsyInference.Engine.Services;
+using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
+using Spectre.Console.Cli;
+
+namespace HartsyInference.Cli.Commands;
+
+/// <summary>Ask the engine for a generation plan without acquiring weights.</summary>
+public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
+{
+    /// <summary>Arguments for hartsy memory plan.</summary>
+    public sealed class Settings : MemoryCliSettings
+    {
+        [CommandArgument(0, "[prompt]")]
+        [Description("Text to include in the context estimate.")]
+        public string? Prompt { get; init; }
+
+        [CommandOption("-m|--model")]
+        [Description("Catalog id or local path.")]
+        public string Model { get; init; } = "";
+
+        [CommandOption("--model-path")]
+        [Description("Checkpoint file or folder on this machine.")]
+        public string? ModelPath { get; init; }
+
+        [CommandOption("-b|--backend")]
+        public string Backend { get; init; } = "auto";
+
+        [CommandOption("--modality")]
+        [Description("Text (default), image, video or mesh.")]
+        public Modality Modality { get; init; } = Modality.Text;
+
+        [CommandOption("--device")]
+        public string? Device { get; init; }
+
+        [CommandOption("--placement")]
+        public string? Placement { get; init; }
+
+        [CommandOption("--max-tokens")]
+        public int? MaxTokens { get; init; }
+
+        [CommandOption("--image")]
+        [Description("Image to attach to the text prompt for multimodal planning.")]
+        public string[] Image { get; init; } = [];
+
+        [CommandOption("--messages-file")]
+        public string? MessagesFile { get; init; }
+
+        [CommandOption("--system")]
+        public string? SystemPrompt { get; init; }
+
+        [CommandOption("--thinking")]
+        public bool? Thinking { get; init; }
+
+        [CommandOption("--no-thinking")]
+        public bool NoThinking { get; init; }
+
+        [CommandOption("--width")]
+        public int? Width { get; init; }
+
+        [CommandOption("--height")]
+        public int? Height { get; init; }
+
+        [CommandOption("--frames")]
+        public int? Frames { get; init; }
+
+        [CommandOption("--batch")]
+        public int Batch { get; init; } = 1;
+
+        [CommandOption("--prefetch")]
+        [Description("Image and video block streaming prefetch (auto or off).")]
+        public string? Prefetch { get; init; }
+
+        [CommandOption("--verbose")]
+        [Description("Show per-device ranges and planned host and expert memory.")]
+        public bool Verbose { get; init; }
+
+        [CommandOption("--json")]
+        [Description("Emit all planner fields as JSON.")]
+        public bool Json { get; init; }
+
+        /// <summary>Build the same request shape used by generation, preserving unknown context when no prompt is supplied.</summary>
+        internal MemoryEstimateRequest Estimate(bool returnsSvg = false)
+        {
+            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh))
+                throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
+            if (Modality is Modality.Image or Modality.Video && (Width is null || Height is null))
+                throw new ArgumentException("Image and video previews require --width and --height.");
+            if (Width is <= 0 || Height is <= 0 || Frames is <= 0 || Batch <= 0)
+                throw new ArgumentException("Preview dimensions and batch must be positive.");
+            MemoryPolicy? policy = Policy();
+            if (Prefetch is not null)
+            {
+                if (Modality is not (Modality.Image or Modality.Video))
+                    throw new ArgumentException("Only image and video support --prefetch.");
+                policy = (policy ?? new MemoryPolicy()) with { Prefetch = Prefetch };
+            }
+            TextRequest? text = null;
+            bool hasInput = Prompt is not null || Image.Length > 0 || MessagesFile is not null;
+            if (hasInput || MaxTokens is not null || Device is not null || Placement is not null
+                || Thinking is not null || NoThinking || SystemPrompt is not null)
+            {
+                if (Modality != Modality.Text) throw new ArgumentException("Only text accepts conversation and text placement options.");
+                if (NoThinking && Thinking.HasValue) throw new ArgumentException("Choose either --thinking or --no-thinking.");
+                if (Image.Length > 0 && MessagesFile is not null) throw new ArgumentException("Use --image or --messages-file separately.");
+                ParamState parameters = new(Modality.Text) { Memory = policy };
+                if (Image.Length > 0) parameters.Put("image", string.Join('\n', Image));
+                if (Device is not null) parameters.Put("device", Device);
+                if (Placement is not null) parameters.Put("placement", Placement);
+                if (SystemPrompt is not null) parameters.Put("system", SystemPrompt);
+                if (MessagesFile is not null) parameters.Put("messages-file", MessagesFile);
+                if (NoThinking || Thinking.HasValue) parameters.Put("thinking", (Thinking ?? false).ToString());
+                if (MaxTokens is int count)
+                {
+                    ArgumentOutOfRangeException.ThrowIfNegativeOrZero(count);
+                    parameters.Put("max-tokens", count.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                }
+                text = GenerationDispatch.BuildTextRequest(parameters, Prompt ?? "", returnsSvg);
+                if (!hasInput) text = text with { Messages = [] };
+            }
+            return new MemoryEstimateRequest(Width ?? 1, Height ?? 1, Frames, Batch)
+            {
+                Text = text,
+                Memory = policy,
+            };
+        }
+    }
+
+    /// <inheritdoc/>
+    public override int Execute(CommandContext context, Settings settings)
+    {
+        if (!CommandRunner.RequireModelOrPath(settings.Model, settings.ModelPath, "--model", "--model-path", out int exitCode))
+            return exitCode;
+        using CancellationTokenSource cancel = new();
+        using IDisposable binding = CommandRunner.BindCancelKey(cancel);
+        try
+        {
+            ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, settings.Modality);
+            MemoryEstimateRequest request = settings.Estimate(settings.Modality == Modality.Text && TextService.ReturnsSvg(spec.LocalPath));
+            MemoryPolicy? policy = request.Text?.Memory ?? request.Memory;
+            using InferenceEngine engine = new(settings.Backend, policy is null ? null : new EngineOptions { Memory = policy });
+            MemoryFit fit = engine.MemoryEstimation.AssessAsync(spec, request, cancel.Token).GetAwaiter().GetResult();
+            Console.WriteLine(settings.Json ? JsonSerializer.Serialize(fit, MemoryJsonContext.Default.MemoryFit) : $"{fit.Verdict}: {fit.Reason}");
+            if (settings.Verbose && !settings.Json && fit.Placement is TextPlacement placement)
+                Describe(placement);
+            return fit.Verdict switch
+            {
+                MemoryFitVerdict.Infeasible => 2,
+                MemoryFitVerdict.Unknown => 3,
+                _ => 0,
+            };
+        }
+        catch (OperationCanceledException)
+        {
+            return 130;
+        }
+        catch (Exception ex)
+        {
+            return CliErrors.Report(ex, settings.Modality);
+        }
+    }
+
+    private static void Describe(TextPlacement plan)
+    {
+        Console.WriteLine($"Placement: {plan.Mode} on {plan.DeviceKey}");
+        foreach (TextDeviceBudget budget in plan.DeviceBudgets ?? [])
+            Console.WriteLine($"{budget.Device} needs {Size(budget.RequiredBytes)} including {Size(budget.ReserveBytes)} reserve, {Size(budget.AvailableBytes)} available");
+        if (plan.ContextTokens is int tokens)
+            Console.WriteLine($"Context: {tokens} tokens{(plan.AssumedContext ? " (assumed)" : "")}");
+        if (plan.CommitAvailableBytes is long commit)
+            Console.WriteLine($"System commit needs {Size(plan.CommitBytes)}, {Size(commit)} available");
+        if (plan.HostRequiredBytes is long bytes)
+            Console.WriteLine($"Host peak: {Size(bytes)} during {plan.HostPeakPhase}, {Size(plan.HostAvailableBytes)} available");
+        if (plan.ExpertBudgetBytes > 0 || plan.ExpertHostBudgetBytes > 0)
+        {
+            Console.WriteLine($"Expert cache: {Size(plan.ExpertBudgetBytes)} VRAM and {Size(plan.ExpertHostBudgetBytes)} RAM");
+            Console.WriteLine($"CPU experts: {plan.CpuExperts}, storage-backed: {plan.StorageBacked}");
+        }
+        foreach (LlmStagePlan stage in plan.Stages ?? [])
+            Console.WriteLine($"{stage.Device}: layers [{stage.StartLayer}, {stage.EndLayer})");
+    }
+
+    /// <summary>Host and device availability use the same binary units.</summary>
+    internal static string Size(long? bytes) => bytes is long value ? $"{value / (double)(1L << 30):F2} GiB" : "unknown";
+}
+
+/// <summary>Wire shape for memory diagnostics.</summary>
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, UseStringEnumConverter = true, WriteIndented = true)]
+[JsonSerializable(typeof(MemoryFit))]
+[JsonSerializable(typeof(MemoryDeviceInventory))]
+internal sealed partial class MemoryJsonContext : JsonSerializerContext;

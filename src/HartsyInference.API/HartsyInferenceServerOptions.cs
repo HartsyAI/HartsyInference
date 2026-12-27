@@ -1,10 +1,28 @@
+using HartsyInference.Engine.Planning.Memory;
+
 namespace HartsyInference.API;
 
 /// <summary>Configuration for the HartsyInference server. Bound from configuration in <see cref="HartsyInferenceServiceExtensions.AddHartsyInference"/>.</summary>
 public sealed class HartsyInferenceServerOptions
 {
+    /// <summary>Bind the server section. Misspelled memory restrictions must fail before serving requests.</summary>
+    internal void BindConfiguration(IConfigurationSection section)
+    {
+        section.Bind(this);
+        IConfigurationSection memory = section.GetSection(nameof(Memory));
+        if (!memory.Exists()) return;
+        if (memory.Value is not null || memory[nameof(MemoryPolicy.Devices)] is not null
+            || memory[nameof(MemoryPolicy.SplitRatios)] is not null)
+            throw new InvalidOperationException("Memory requires an object with devices and split ratios supplied as arrays.");
+        // Keep the legacy server section permissive. Only the new policy has a strict schema.
+        Memory = memory.Get<MemoryPolicy>(binder => binder.ErrorOnUnknownConfiguration = true);
+    }
+
     /// <summary>Compute backend selector passed straight through to <c>InferenceEngine</c>/<c>BackendFactory</c> — same tokens as the CLI's <c>--backend</c> (<c>auto</c>/<c>cpu</c>/<c>cuda</c>/<c>vulkan</c>). <c>auto</c> picks CUDA when a device is present, else CPU.</summary>
     public string Backend { get; set; } = "auto";
+
+    /// <summary>Deployment-wide memory restrictions inherited by requests on this server.</summary>
+    public MemoryPolicy? Memory { get; set; }
 
     /// <summary>Explicit PTX/SPIR-V kernel directory override, for hosts that deploy compiled kernels somewhere other than beside the engine assemblies. Applied to <c>BackendFactory.KernelDirOverride</c> at startup; leave null to use the default assembly-relative resolution.</summary>
     public string? KernelDirectory { get; set; }

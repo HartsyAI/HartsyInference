@@ -274,13 +274,9 @@ public static class GenerationDispatch
         if (stop == StopReason.Cancelled) throw new OperationCanceledException();
     }
 
-    /// <summary>Chat completion through <see cref="ITextService"/>; streams live unless <c>--quiet</c> takes the one-shot path. A streamed reply prints the
-    /// model's reasoning dimmed under a <c>thinking</c> rule, then the answer under an <c>answer</c> rule; <c>--hide-thinking</c> prints the answer only.</summary>
-    private static async Task<GeneratedArtifact> TextAsync(
-        IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
+    /// <summary>Resolve the same conversation, images, template switches and completion budget for planning and generation.</summary>
+    internal static TextRequest BuildTextRequest(ParamState parameters, string prompt, bool returnsSvg)
     {
-        if (parameters.GetBool("realtime", false))
-            return await RealtimeDispatch.RunAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false);
         double? temperature = parameters.GetDoubleOrNull("temperature");
         List<ImageData> images = [];
         if (parameters.GetStringOrNull("image") is { Length: > 0 } imagePaths)
@@ -343,13 +339,25 @@ public static class GenerationDispatch
             WeightPrecision = parameters.GetStringOrNull("precision"),
             AlwaysFreeMemory = parameters.GetBool("always-free-memory", false) ? true : null,
             Placement = parameters.GetStringOrNull("placement"),
+            Memory = parameters.Memory,
         };
         // A model that writes long replies by nature (image to SVG) fills in its own limit when none is given.
-        bool returnsSvg = TextService.ReturnsSvg(spec.LocalPath);
         int? requestedLimit = RequestedLimit(parameters, forced?.Count ?? 0, returnsSvg);
         if (requestedLimit is int limit)
             request = request with { MaxTokens = limit };
+        return request;
+    }
 
+    /// <summary>Chat completion through <see cref="ITextService"/>; streams live unless <c>--quiet</c> takes the one-shot path. A streamed reply prints the
+    /// model's reasoning dimmed under a <c>thinking</c> rule, then the answer under an <c>answer</c> rule; <c>--hide-thinking</c> prints the answer only.</summary>
+    private static async Task<GeneratedArtifact> TextAsync(
+        IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
+    {
+        if (parameters.GetBool("realtime", false))
+            return await RealtimeDispatch.RunAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false);
+        bool returnsSvg = TextService.ReturnsSvg(spec.LocalPath);
+        TextRequest request = BuildTextRequest(parameters, prompt, returnsSvg);
+        string? scoresOut = parameters.GetStringOrNull("scores-out");
         IReadOnlyList<string>? removed = null;
         string? rawText = null;
         StringBuilder text = new StringBuilder();
@@ -428,7 +436,7 @@ public static class GenerationDispatch
             Streamed = !quiet,
             // The reply as the model wrote it goes beside a cleaned one, as <name>.raw.txt.
             Companions = rawText is null ? [] : [("raw.txt", new System.Text.UTF8Encoding(false).GetBytes(rawText))],
-            SlugHint = conversation is not null && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
+            SlugHint = parameters.GetStringOrNull("messages-file") is { Length: > 0 } && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
         };
         artifact.Meta["stopped_on"] = stop.ToString().ToLowerInvariant();
         if (removed is { Count: > 0 })

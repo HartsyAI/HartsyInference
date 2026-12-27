@@ -1,0 +1,63 @@
+using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Engine;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
+
+namespace HartsyInference.API.Endpoints;
+
+/// <summary>Preview a local checkpoint using the native text request or image and video generation dimensions.</summary>
+public sealed class MemoryPlanRequest
+{
+    /// <summary>Local model path or catalog id.</summary>
+    public required string Model { get; init; }
+
+    /// <summary>Explicit checkpoint location on the server.</summary>
+    public string? ModelPath { get; init; }
+
+    /// <summary>Workload type, defaulting to text.</summary>
+    public Modality Modality { get; init; } = Modality.Text;
+
+    /// <summary>Text request including optional device, context and memory controls.</summary>
+    public TextRequest? Request { get; init; }
+
+    /// <summary>Memory policy when the nested request has none.</summary>
+    public MemoryPolicy? Memory { get; init; }
+
+    /// <summary>Image and video generation overrides.</summary>
+    public VramOverrides? Vram { get; init; }
+
+    /// <summary>Generated width for image and video requests.</summary>
+    public int? Width { get; init; }
+
+    /// <summary>Generated height for image and video requests.</summary>
+    public int? Height { get; init; }
+
+    /// <summary>Frame count or the model default.</summary>
+    public int? Frames { get; init; }
+
+    /// <summary>Batch size.</summary>
+    public int Batch { get; init; } = 1;
+
+    /// <summary>Convert the HTTP envelope to the engine's estimate input without guessing missing geometry.</summary>
+    internal MemoryEstimateRequest ToEstimate()
+    {
+        if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh))
+            throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
+        if (Modality != Modality.Text && Request is not null)
+            throw new ArgumentException("Only a text preview accepts request.");
+        if (Request?.Memory is not null && Memory is not null)
+            throw new ArgumentException("Specify memory once, either in request or at the top level.");
+        if (Request?.Vram is not null && Vram is not null)
+            throw new ArgumentException("Specify vram once, either in request or at the top level.");
+        if (Modality is Modality.Image or Modality.Video && (Width is null || Height is null))
+            throw new ArgumentException("Image and video previews require width and height.");
+        if (Width is <= 0 || Height is <= 0 || Frames is <= 0 || Batch <= 0)
+            throw new ArgumentException("Preview dimensions and batch must be positive.");
+        TextRequest? text = Request is null ? null : Request with { Memory = Request.Memory ?? Memory, Vram = Request.Vram ?? Vram };
+        return new MemoryEstimateRequest(Width ?? 1, Height ?? 1, Frames, Batch, text?.Vram ?? Vram)
+        {
+            Text = text,
+            Memory = text?.Memory ?? Memory,
+        };
+    }
+}
