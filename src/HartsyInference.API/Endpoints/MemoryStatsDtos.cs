@@ -54,6 +54,7 @@ public sealed record LoadedModelPlacementDto
     [JsonPropertyName("expert_host_budget_bytes")] public long? ExpertHostBudgetBytes { get; init; }
     [JsonPropertyName("commit_bytes")] public long CommitBytes { get; init; }
     [JsonPropertyName("commit_available_bytes")] public long? CommitAvailableBytes { get; init; }
+    [JsonPropertyName("shares_host_memory")] public bool SharesHostMemory { get; init; }
     [JsonPropertyName("host_required_bytes")] public long? HostRequiredBytes { get; init; }
     [JsonPropertyName("host_available_bytes")] public long? HostAvailableBytes { get; init; }
     [JsonPropertyName("host_peak_phase")] public string? HostPeakPhase { get; init; }
@@ -85,6 +86,7 @@ public sealed record LoadedModelPlacementDto
         ExpertHostBudgetBytes = loaded.Placement.ExpertHostBudgetBytes,
         CommitBytes = loaded.Placement.CommitBytes,
         CommitAvailableBytes = loaded.Placement.CommitAvailableBytes,
+        SharesHostMemory = loaded.Placement.SharesHostMemory,
         HostRequiredBytes = loaded.Placement.HostRequiredBytes,
         HostAvailableBytes = loaded.Placement.HostAvailableBytes,
         HostPeakPhase = loaded.Placement.HostPeakPhase,

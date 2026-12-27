@@ -41,7 +41,7 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
     /// <summary>All trunk layers have the three gated expert projections as device-readable GGUF slices.</summary>
     internal bool DeviceExpertMisses { get; init; }
 
-    /// <summary>CUDA casts of the projections used by the trunk after untile and expansion.</summary>
+    /// <summary>GPU casts of the projections used by the trunk after untile and expansion.</summary>
     internal WeightCastProfile? WeightCasts { get; init; }
 
     private long LargestStack { get; init; }
@@ -63,7 +63,8 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
     internal static bool Handles(string architecture) => architecture is "qwen35" or "qwen35moe";
 
     /// <summary>Profiles an already parsed shard set, including the eager projector if present.</summary>
-    internal static HybridMemoryProfile Read(GgufLoader loader, BackendCapabilities backend, int context, Projector? projector, ImageData? image)
+    internal static HybridMemoryProfile Read(GgufLoader loader, BackendCapabilities backend, int context, Projector? projector, ImageData? image,
+        bool? vulkanF16Gemm = null)
     {
         GgufMetadata m = loader.Metadata;
         string arch = m.GetString("general.architecture")!;
@@ -78,13 +79,20 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
             throw new InvalidDataException("Invalid hybrid attention dimensions in the GGUF header.");
         long attention = blocks / interval;
         bool[]? recurrent = m.GetBoolArray($"{arch}.attention.recurrent_layers");
-        if (recurrent is { Length: > 0 }) attention = recurrent.Take(checked((int)blocks)).LongCount(static x => !x);
+        if (recurrent is { Length: > 0 })
+        {
+            if (recurrent.Length < blocks) throw new InvalidDataException("The recurrent layer mask is shorter than the hybrid trunk.");
+            attention = recurrent.Take(checked((int)blocks)).LongCount(static x => !x);
+        }
         long state = checked((blocks - attention) * sizeof(float) * (inner * (inner / heads)
             + (Get("ssm.conv_kernel") - 1) * (inner + 2 * groups * Get("ssm.state_size"))));
         long kv = checked(2 * width * kvHeads * sizeof(float));
         if (blocks > 65536) throw new InvalidDataException("Invalid hybrid layer count in the GGUF header.");
+        // FixedKvCache creates lazy descriptors for every layer. Only full attention ever writes K/V.
+        // Keep room for a host mirror for those layers even when device-only append can avoid it.
+        long attentionRow = checked(attention * kv);
         HybridMemoryProfile profile = Measure(loader.Descriptors.Values, backend, heads != groups, state,
-            checked(blocks * kv), checked(attention * kv), context, Core.Configuration.EngineKnobs.SsmGraph.Value, checked((int)blocks))
+            attentionRow, attentionRow, context, Core.Configuration.EngineKnobs.SsmGraph.Value, checked((int)blocks), vulkanF16Gemm)
             with
             {
                 Routing = (Get("expert_count"), Get("expert_used_count", 8)),
@@ -92,9 +100,11 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                 DeviceExpertMisses = CanUploadExperts(loader.Descriptors, checked((int)blocks), Get("expert_count"), backend),
             };
         if (projector is not { } tower) return profile;
+        long projectorLoad = checked(profile.Execution - state - attentionRow * context + tower.Owned + tower.Temporary);
         return profile with
         {
-            Conversion = Math.Max(profile.Conversion, checked(profile.Execution + tower.Owned + tower.Temporary)),
+            Conversion = Math.Max(profile.Conversion, projectorLoad),
+            ProjectorLoad = projectorLoad,
             Execution = checked(profile.Execution + tower.Owned),
             Vision = tower.Memory,
             TowerDevice = image is null ? 0 : tower.Memory.Weights,
@@ -129,6 +139,9 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
 
     internal readonly record struct Projector(Qwen3VlMemory Memory, long Owned, long Temporary);
 
+    /// <summary>Host peak while splitting the eager tower. The trunk has been uploaded but the lazy
+    /// recurrent mirrors, attention cache and optional weight casts have not been populated yet.</summary>
+    internal long ProjectorLoad { get; init; }
     internal Qwen3VlMemory? Vision { get; init; }
     internal long TowerWorkspace { get; init; }
 
@@ -155,7 +168,8 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
 
     /// <summary>Views borrow their source. A column permutation temporarily holds two F32 buffers beside its F16 result.</summary>
     internal static HybridMemoryProfile Measure(IEnumerable<GgufTensorDescriptor> descriptors, BackendCapabilities backend,
-        bool untile, long recurrent, long hostKv, long attentionKv, int context, bool graph = false, int trunkLayers = int.MaxValue)
+        bool untile, long recurrent, long hostKv, long attentionKv, int context, bool graph = false, int trunkLayers = int.MaxValue,
+        bool? vulkanF16Gemm = null)
     {
         checked
         {
@@ -163,6 +177,11 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
             long embedding = 0, graphEmbedding = 0, largestStack = 0;
             WeightCastProfile.Builder? casts = backend.SupportsQuantized && backend.Name.StartsWith("cuda", StringComparison.OrdinalIgnoreCase)
                 ? new(trunkLayers, fuse: false, grouped: true) : null;
+            if (backend.Name.StartsWith("vulkan", StringComparison.OrdinalIgnoreCase))
+                casts = new(trunkLayers, fuse: false, grouped: false)
+                {
+                    VulkanF16Gemm = backend.SupportsF16 && (vulkanF16Gemm ?? Core.Configuration.EngineKnobs.VkF16Gemm.Value),
+                };
             DType embeddingType = DType.F32;
             long embeddingElements = 0;
             bool separateHead = false;

@@ -140,6 +140,9 @@ public readonly record struct TextPlacementDemand(long DenseBytes, long ExpertBy
 /// <summary>One candidate device: its selector (<c>cuda:0</c>) and the bytes it has free now.</summary>
 public readonly record struct TextPlacementDevice(string Device, long FreeBytes)
 {
+    /// <summary>Device-local allocations consume the host RAM budget on this device.</summary>
+    internal bool SharesHostMemory { get; init; }
+
     /// <summary>Physical capacity for backends with a proportional workspace reserve.</summary>
     internal long TotalBytes { get; init; }
 }
@@ -196,6 +199,9 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
 
     /// <summary>Use separate projections instead of creating additional fused weights during load.</summary>
     public bool SkipProjectionFusion => ProjectionCopyBytesAvoided > 0;
+
+    /// <summary>True when the host requirement includes the GPU allocations that use the same physical RAM.</summary>
+    public bool SharesHostMemory { get; init; }
 
     /// <summary>Peak additional non-reclaimable host memory including headroom.</summary>
     public long? HostRequiredBytes { get; init; }

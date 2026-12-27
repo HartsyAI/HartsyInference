@@ -2241,7 +2241,7 @@ public sealed partial class TextService : ITextService, IDisposable
         ExpertOffloadSetup.CheckPrefetch(loaded, policy);
         TextPlacementMode mode = TextPlacementModes.Parse(request.Placement ?? policy.Mode ?? EngineKnobs.TextPlacement.Value);
         if (request.CacheWeightCasts is bool requested && loaded.CacheWeightCasts is bool retaining && requested != retaining)
-            throw new HartsyInferenceException("The loaded model has a different CUDA weight cast policy. Unload it before changing CacheWeightCasts.");
+            throw new HartsyInferenceException("The loaded model has a different GPU weight cast policy. Unload it before changing CacheWeightCasts.");
         MemoryPolicy previous = loaded.AdmissionPolicy ?? new MemoryPolicy();
         bool offload = loaded.Mode == TextPlacementMode.Offload || loaded.CpuExperts;
         bool split = loaded.Mode == TextPlacementMode.Split;
@@ -2260,7 +2260,7 @@ public sealed partial class TextService : ITextService, IDisposable
         long fixedReserve = loaded.Qwen4Stages is null ? TextPlacementPlanner.ReserveBytes : Qwen4PlanSlackBytes;
         long requestedReserve = loaded.Mode == TextPlacementMode.Cpu ? 0 : policy.VramReserveBytes ?? 0;
         long admittedReserve = Math.Max(fixedReserve, previous.VramReserveBytes ?? 0);
-        long extra = loaded.Qwen4Stages is null ? AdditionalReserve(policy) : 0;
+        long extra = loaded.Qwen4Stages is null ? UnpricedReserve(loaded, policy) : 0;
         bool exceedsDevice = policy.VramLimitBytes is long cap && loaded.Mode != TextPlacementMode.Cpu
             && (loaded.DeviceBudgets is { } budgets ? budgets.Any(b => b.RequiredBytes > cap - extra) : loaded.RequiredBytes > cap - extra);
         long copies = loaded.ExpertHostBudgetBytes ?? (offload ? long.MaxValue : 0);
@@ -2795,11 +2795,15 @@ public sealed partial class TextService : ITextService, IDisposable
         return UsableDeviceBytes(usage with { FreeBytes = MemoryDeviceInventory.ConstrainFree(backend, usage.FreeBytes) });
     }
 
+    private static long UnpricedReserve(TextPlacement plan, MemoryPolicy policy) =>
+        plan.DeviceBudgets is [var stage] && stage.ReserveBytes > TextPlacementPlanner.ReserveBytes
+            ? Math.Max(0, (policy.VramReserveBytes ?? 0) - stage.ReserveBytes) : AdditionalReserve(policy);
+
     private static MemoryReservation ReserveSingle(TextPlacement plan, MemoryPolicy policy, IBackend backend, CancellationToken cancel) =>
         MemoryReservation.Acquire([
             new MemoryClaim("host", plan.HostRequiredBytes ?? 0, HostMemoryInfo.LoadRoomBytes()),
             new MemoryClaim("commit", OperatingSystem.IsWindows() ? plan.CommitBytes : 0, HostMemoryInfo.AvailableCommitBytes()),
-            new MemoryClaim(backend.DeviceKey, backend.Device.IsCpu ? 0 : checked(plan.RequiredBytes + AdditionalReserve(policy)), AdmissionRoom(backend, plan)),
+            new MemoryClaim(backend.DeviceKey, backend.Device.IsCpu ? 0 : checked(plan.RequiredBytes + UnpricedReserve(plan, policy)), AdmissionRoom(backend, plan)),
         ], cancel);
 
     private static MoeExpertOffload AttachPlannedExperts(IBackend backend, IExpertOffloadTarget target,

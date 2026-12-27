@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
@@ -22,6 +23,29 @@ public sealed class HybridCpuReplacementTests
     private static IDisposable Settings() => KnobProfile.Create("hybrid-cpu-switch")
         .With(EngineKnobs.ContinuousBatching, false).With(EngineKnobs.TextContextTokens, 0)
         .With(EngineKnobs.AllowDownloads, false).Push();
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyTheFullAttentionLayerMaterializesHostKv(bool moe)
+    {
+        using IDisposable settings = Settings();
+        using Fixture fixture = new(moe, untile: false);
+        using CpuBackend cpu = new();
+        using GgufLoader header = new();
+        header.Load(fixture.Path);
+        HybridMemoryProfile profile = HybridMemoryProfile.Read(header, cpu.Capabilities, 32, null, null);
+        Assert.Equal(2 * 2 * 8 * sizeof(float), profile.HostKvPerToken);
+        using Qwen35Model model = Qwen35Model.Load(fixture.Path, 32, dequantizeToF32: true);
+        Assert.Equal(0, TextService.OwnedKvHostBytes(model.ContextCache));
+        Assert.Equal(0, model.RecurrentMirrors().Sum(static tensor => tensor.OwnedHostBytes));
+        model.ForwardLastLogits(cpu, [1, 2]);
+        Assert.True(profile.Recurrent > 0);
+        Assert.Equal(profile.Recurrent, model.RecurrentMirrors().Sum(static tensor => tensor.OwnedHostBytes));
+        Assert.Equal(32 * profile.HostKvPerToken, TextService.OwnedKvHostBytes(model.ContextCache));
+        Assert.Equal(0, model.ContextCache.KeyPrefix(0).OwnedHostBytes);
+        Assert.Equal(0, model.ContextCache.ValuePrefix(0).OwnedHostBytes);
+    }
 
     [Theory]
     [InlineData(false, false)]

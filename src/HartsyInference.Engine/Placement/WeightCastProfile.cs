@@ -4,7 +4,7 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Engine.Placement;
 
-/// <summary>CUDA casts by physical layer and logits stage, and the largest single transient cast.</summary>
+/// <summary>GPU casts by physical layer and logits stage, and the largest single transient cast.</summary>
 internal sealed record WeightCastProfile(long[] Layers, long Head, long Largest)
 {
     /// <summary>Potential retained bytes when every resident projection has been exercised.</summary>
@@ -33,9 +33,17 @@ internal sealed record WeightCastProfile(long[] Layers, long Head, long Largest)
         /// <summary>Matches the high-precision GEMM setting captured at backend construction.</summary>
         internal bool HighPrecisionGemm { get; init; } = EngineKnobs.HighPrecisionGemm.Value;
 
+        /// <summary>When set, profile the resident Vulkan hybrid route with its actual GEMM setting.</summary>
+        internal bool? VulkanF16Gemm { get; init; }
+
         /// <summary>Accounts for an ordinary matrix or a stack of independently castable expert views.</summary>
         internal void Add(string name, DType type, long elements, long experts = 0)
         {
+            if (VulkanF16Gemm is bool f16)
+            {
+                AddVulkan(name, type, elements, experts, f16);
+                return;
+            }
             if (name.EndsWith(".exp_probs_b.bias", StringComparison.Ordinal)) _biasedRouter = true;
             // CublasGemmPlan.ResolveGemmDtype uses F32 inputs here. High-precision BF16 upcasts are transient.
             bool transient = type == DType.BF16 && HighPrecisionGemm;
@@ -74,6 +82,25 @@ internal sealed record WeightCastProfile(long[] Layers, long Head, long Largest)
                 case "attn_v.weight": block.V = (type, bytes); break;
                 case "ffn_gate.weight": block.Gate = (type, bytes); break;
                 case "ffn_up.weight": block.Up = (type, bytes); break;
+            }
+        }
+
+        // Qwen35 uses F32 activations and outputs. Vulkan casts BF16 through F32 to reach F16.
+        // Packed GGUF projections widen per call, even with retention enabled. The two-pass path
+        // holds the F16 dequantization and F32 destination together. Expert views run one at a time.
+        private void AddVulkan(string name, DType type, long elements, long experts, bool f16)
+        {
+            checked
+            {
+                int width = type.IsQuantized || type.IsFp8 ? (f16 ? 2 : 6)
+                    : type == DType.BF16 ? (f16 ? 6 : 4) : type == DType.F16 && !f16 ? 4 : 0;
+                if (width == 0 || elements == 0) return;
+                long views = experts > 0 && name.EndsWith(".ffn_gate_up_exps.weight", StringComparison.Ordinal)
+                    ? experts * 2 : Math.Max(1, experts);
+                long projection = ((elements - 1) / views + 1) * width;
+                _largest = Math.Max(_largest, projection);
+                if (type.IsQuantized) _alwaysTransient = Math.Max(_alwaysTransient, projection);
+                else _head += elements * width; // Vulkan currently has a single stage.
             }
         }
 

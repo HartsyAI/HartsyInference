@@ -166,12 +166,19 @@ public sealed class HybridRunMemoryTests
         Assert.Contains("VRAM limit", Plan("3GiB", "21GiB").Reason);
     }
 
-    [Fact]
-    public void FirstUseNeedsTheLazyDeviceStateAndKvButNoSecondHostCache()
+    [Theory]
+    [InlineData(0)]         // Newly constructed cache with lazy descriptors.
+    [InlineData(8192 * 32)] // Reset cache whose host tensors are already materialized.
+    public void FirstUseReservesDeviceStateAndOnlyMissingHostRows(long liveHost)
     {
-        TextPlacement first = Forecast(prompt: 128, reply: 32, populated: false);
+        TextPlacement first = TextService.ForecastHybridRun(Loaded, new MemoryPolicy { RamReserve = "0" }, 128, 32,
+            8192, 32768, 8192, false, false, false, GiB, GiB, 2 * GiB, ownedKvHostBytes: liveHost);
         Assert.Equal(Reserve + 128 * 16 + 65536 + 8192 * 8, first.RequiredBytes);
-        Assert.Equal(128L * 16, first.HostRequiredBytes);
+        Assert.Equal(65536 + 128L * 16 + 8192 * 32 - liveHost, first.HostRequiredBytes);
+        Assert.Equal(first.HostRequiredBytes + first.RequiredBytes - Reserve, first.CommitBytes);
+        TextPlacement reset = TextService.ForecastHybridRun(Loaded, new MemoryPolicy { RamReserve = "0" }, 128, 32,
+            8192, 32768, 8192, false, false, false, GiB, GiB, 2 * GiB, ownedKvHostBytes: liveHost, ownedRecurrentHostBytes: 65536);
+        Assert.Equal(first.HostRequiredBytes - 65536, reset.HostRequiredBytes);
     }
 
     [Fact]
@@ -200,6 +207,21 @@ public sealed class HybridRunMemoryTests
         Assert.Equal(9216, fit.ContextTokens);
         Assert.Equal(Reserve + 9000 * 16 + 9216 * 4 - 8192 * 8, fit.RequiredBytes);
         Assert.Equal(9000L * 16 + 9216 * 16 - 8192 * 32, fit.HostRequiredBytes);
+    }
+
+    [Fact]
+    public void CpuStorageBanReservesTheMappingAgainWithoutChargingCommit()
+    {
+        TextPlacement cpu = Loaded with { Mode = TextPlacementMode.Cpu, Devices = ["cpu"] };
+        long scratch = 128 * 16;
+        long required = cpu.Hybrid!.Value.Mapped + scratch;
+        TextPlacement Run(long free) => TextService.ForecastHybridRun(cpu, new() { StorageOffload = "off", RamReserve = "0" },
+            128, 32, 8192, 32768, 8192, false, true, false, free, scratch, null);
+        TextPlacement fit = Run(required);
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.Equal(required, fit.HostRequiredBytes);
+        Assert.Equal(scratch, fit.CommitBytes);
+        Assert.Contains("host RAM", Run(required - 1).Reason);
     }
 
     [Fact]

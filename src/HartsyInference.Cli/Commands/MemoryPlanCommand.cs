@@ -255,6 +255,8 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             Console.WriteLine($"Context: {tokens} tokens{(plan.AssumedContext ? " (assumed)" : "")}");
         if (plan.CommitAvailableBytes is long commit)
             Console.WriteLine($"System commit needs {Size(plan.CommitBytes)}, {Size(commit)} available");
+        if (plan.SharesHostMemory)
+            Console.WriteLine("The GPU uses shared RAM. The host peak includes device allocations.");
         if (plan.HostRequiredBytes is long bytes)
             Console.WriteLine($"Host peak: {Size(bytes)} during {plan.HostPeakPhase}, {Size(plan.HostAvailableBytes)} available");
         if (plan.ExpertBudgetBytes > 0 || plan.ExpertHostBudgetBytes > 0)

@@ -15,6 +15,7 @@ using HartsyInference.LLM.Multimodal;
 using HartsyInference.ModelAssets.Tokenizers;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Transformer;
 
 namespace HartsyInference.Engine.Services;
 
@@ -168,7 +169,7 @@ public sealed partial class TextService
             CacheWeightCasts = false, AutoCastWorkspace = null, DeviceBudgets = stages,
             RequiredBytes = worst.RequiredBytes, AvailableBytes = worst.AvailableBytes,
             CommitBytes = loaded.CommitAvailableBytes is null ? loaded.CommitBytes : Math.Max(conversion, checked(loaded.CommitBytes - saved)),
-            Reason = "Memory is tight. Keep existing CUDA weight copies and convert new projections on demand. Prefill may be slower.",
+            Reason = "Memory is tight. Keep existing GPU weight copies and convert new projections on demand. Prefill may be slower.",
         };
     }
 
@@ -187,6 +188,15 @@ public sealed partial class TextService
     /// <summary>Idle pool pages are immediately reusable on this device. Never count the pages already in use.</summary>
     internal static long? UsableDeviceBytes(DeviceMemoryUsage usage) =>
         usage.AvailableBytes < 0 ? null : Math.Min(usage.AvailableBytes, usage.TotalBytes);
+
+    /// <summary>Count only materialized K/V storage. A lazy cache or a device-only resize owns no host rows.</summary>
+    internal static long OwnedKvHostBytes(FixedKvCache cache)
+    {
+        long bytes = 0;
+        for (int i = 0; i < cache.NumLayers; i++)
+            bytes = checked(bytes + cache.KeyPrefix(i).OwnedHostBytes + cache.ValuePrefix(i).OwnedHostBytes);
+        return bytes;
+    }
 
     private static TextPlacement? HybridRunPlan(TextDeviceSlot slot, TextRequest request)
     {
@@ -238,7 +248,8 @@ public sealed partial class TextService
         TextPlacement forecast = ForecastHybridRun(loaded, request.Memory ?? new MemoryPolicy(), prompt, request.MaxTokens,
             model.BuiltContext, limit, model.ContextCapacity, model.KvStorageDType == DType.F16, model.CurrentPosition > 0, f16,
             MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()),
-            MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), free, experts, castsHeld, request.CacheWeightCasts);
+            MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), free, experts, castsHeld, request.CacheWeightCasts,
+            OwnedKvHostBytes(model.ContextCache), model.RecurrentMirrors().Sum(static tensor => tensor.OwnedHostBytes));
         return assumed ? forecast with { AssumedContext = true, PromptTokens = null, Reason = $"{forecast.Reason} Prompt length is unknown." } : forecast;
     }
 
@@ -249,7 +260,8 @@ public sealed partial class TextService
     /// Decode growth instead copies live rows before releasing the old allocation. Prefill scratch does not survive into that copy.</summary>
     internal static TextPlacement ForecastHybridRun(TextPlacement loaded, MemoryPolicy policy, int prompt, int reply,
         int built, int limit, int current, bool currentF16, bool populated, bool nextF16, long? host, long? commit, long? device,
-        HybridExpertUsage? experts = null, long castsHeld = 0, bool? cacheWeightCasts = null)
+        HybridExpertUsage? experts = null, long castsHeld = 0, bool? cacheWeightCasts = null, long? ownedKvHostBytes = null,
+        long? ownedRecurrentHostBytes = null)
     {
         HybridMemoryProfile facts = loaded.Hybrid ?? throw new ArgumentException("Missing hybrid profile.", nameof(loaded));
         checked
@@ -284,47 +296,65 @@ public sealed partial class TextService
             long workspace = loaded.DeviceKey.StartsWith("cuda:", StringComparison.Ordinal) ? facts.ExpertWindow.GroupedWorkspace(rows) : 0;
             long upload = routed.UploadBytes(rows, loaded.CpuExperts, usage.DeviceLimit);
             long decodeUpload = routed.UploadBytes(1, loaded.CpuExperts, usage.DeviceLimit);
-            (long hostDelta, long hostTotal, string phase) = Peak(facts.HostKvPerToken, current, cpu, copyGrowth, window, decodeWindow);
-            (long gpuDelta, long gpuTotal, string gpuPhase) = Peak(facts.AttentionKvPerToken, populated ? current : 0, !cpu,
+            long liveHost = ownedKvHostBytes ?? (populated ? (currentF16 ? facts.HostKvPerToken / 2 : facts.HostKvPerToken) * current : 0);
+            long stateGrowth = Math.Max(0, facts.Recurrent - (ownedRecurrentHostBytes ?? (populated ? facts.Recurrent : 0)));
+            long liveDevice = populated ? (currentF16 ? facts.AttentionKvPerToken / 2 : facts.AttentionKvPerToken) * current : 0;
+            (long hostDelta, long hostTotal, string phase) = Peak(facts.HostKvPerToken, liveHost, cpu, copyGrowth, window, decodeWindow);
+            (long gpuDelta, long gpuTotal, string gpuPhase) = Peak(facts.AttentionKvPerToken, liveDevice, !cpu,
                 gpuGrowth, workspace + upload, decodeUpload);
-            long uploadPeak = upload == 0 ? 0 : gpuTotal - Peak(facts.AttentionKvPerToken, populated ? current : 0, !cpu, gpuGrowth, workspace).Total;
+            long uploadPeak = upload == 0 ? 0 : gpuTotal - Peak(facts.AttentionKvPerToken, liveDevice, !cpu, gpuGrowth, workspace).Total;
             gpuDelta += facts.TowerDevice;
             gpuTotal += facts.TowerDevice;
             if (!populated) gpuDelta += facts.Recurrent;
             long ramReserve = policy.RamReserveBytes ?? (512L << 20);
             long vramReserve = Math.Max(policy.VramReserveBytes ?? 0, TextPlacementPlanner.ReserveBytes);
-            long committedHost = window == 0 ? hostDelta : Peak(facts.HostKvPerToken, current, cpu, copyGrowth).Incremental;
-            long commitDelta = committedHost + (cpu || commit is null ? 0 : gpuDelta);
+            long committedHost = window == 0 ? hostDelta : Peak(facts.HostKvPerToken, liveHost, cpu, copyGrowth).Incremental;
+            hostDelta += stateGrowth;
+            long commitDelta = stateGrowth + committedHost + (cpu || commit is null ? 0 : gpuDelta);
             string commitPhase = phase;
             if (offload && commit is not null && facts.TowerWorkspace > 0)
             {
                 // The vision workspace is gone when the first expert miss allocates a host copy.
-                long textGpu = Peak(facts.AttentionKvPerToken, populated ? current : 0, false, gpuGrowth, workspace + upload, decodeUpload).Incremental
+                long textGpu = Peak(facts.AttentionKvPerToken, liveDevice, false, gpuGrowth, workspace + upload, decodeUpload).Incremental
                     + facts.TowerDevice + (populated ? 0 : facts.Recurrent);
-                commitDelta = Math.Max(gpuDelta, textGpu + committedHost);
+                commitDelta = stateGrowth + Math.Max(gpuDelta, textGpu + committedHost);
                 if (gpuDelta > textGpu + committedHost) commitPhase = gpuPhase;
             }
             // The load lease expired and reclaimable file pages count as available in LoadRoomBytes.
             // Without storage offload, keep room for the mapping instead of just a routed read window.
             // The full mapping already counts towards the policy limit below and never costs commit.
-            long mapping = offload && !policy.AllowsStorage ? facts.Mapped : 0;
+            long mapping = !policy.AllowsStorage ? facts.Mapped : 0;
             long ramNeed = hostDelta + ramReserve + mapping;
             long gpuNeed = cpu ? 0 : gpuDelta + vramReserve;
-            long residentHost = Math.Max(0, facts.Execution - facts.HostKvPerToken * (loaded.ContextTokens ?? built))
-                + (cpu || !policy.AllowsStorage ? facts.Mapped : 0) + usage.CopiesHeld;
+            long hostWeights = Math.Max(0, facts.Execution - facts.HostKvPerToken * (loaded.ContextTokens ?? built));
+            long hostLimitNeed = hostWeights + (cpu || !policy.AllowsStorage ? facts.Mapped : 0)
+                + usage.CopiesHeld + hostTotal + ramReserve;
+            string resource = "host RAM";
+            if (loaded.SharesHostMemory)
+            {
+                SharedHybridPeak peak = SharedHybridPeak.Project(facts, hostWeights, scratch, initial, copyPeak,
+                    liveHost, liveDevice, nextF16, populated, cold: false,
+                    casts: castsHeld + castGrowth, castsHeld, workspace: stage?.ExtraCastWorkspaceBytes ?? 0);
+                long reserve = Math.Max(ramReserve, vramReserve);
+                ramNeed = peak.Additional + stateGrowth + mapping + reserve;
+                hostLimitNeed = peak.Total + mapping + reserve;
+                commitDelta = peak.Additional + stateGrowth;
+                phase = commitPhase = peak.Phase;
+                resource = "shared host RAM";
+            }
             long residentDevice = facts.DeviceWeights + facts.Recurrent + castsHeld + (offload ? usage.DeviceHeld : facts.Experts);
             bool unknown = host is null || (!cpu && device is null);
             string? reason = unknown ? "Missing live RAM or device memory reading for this loaded model."
-                : Shortfall("host RAM limit", phase, residentHost + hostTotal + ramReserve, policy.RamLimitBytes)
+                : Shortfall(resource + " limit", phase, hostLimitNeed, policy.RamLimitBytes)
                 ?? (cpu ? null : Shortfall("VRAM limit", gpuPhase, residentDevice + gpuTotal + vramReserve, policy.VramLimitBytes))
                 ?? Shortfall("host commit", commitPhase, commitDelta, commit)
-                ?? Shortfall("host RAM", phase, ramNeed, host)
+                ?? Shortfall(resource, phase, ramNeed, host)
                 ?? (cpu ? null : Shortfall(loaded.DeviceKey, gpuPhase, gpuNeed, device));
             if (reason is not null && !unknown && cacheWeightCasts is null && loaded.AutoCastWorkspace.HasValue)
             {
                 TextPlacement smaller = StopCastGrowth(loaded, _ => castsHeld);
                 TextPlacement retry = ForecastHybridRun(smaller, policy, prompt, reply, built, limit, current, currentF16,
-                    populated, nextF16, host, commit, device, experts, castsHeld);
+                    populated, nextF16, host, commit, device, experts, castsHeld, ownedKvHostBytes: liveHost, ownedRecurrentHostBytes: ownedRecurrentHostBytes);
                 if (retry.Feasible) return retry with { Reason = $"{retry.Reason} {smaller.Reason}" };
             }
             return loaded with
@@ -342,11 +372,10 @@ public sealed partial class TextService
                 Reason = reason ?? $"Already loaded. Incremental request peak fits at {capacity:N0} context tokens.",
             };
 
-            (long Incremental, long Total, string Phase) Peak(long f32Row, int creditedTokens, bool runsTower, long expertGrowth,
+            (long Incremental, long Total, string Phase) Peak(long f32Row, long live, bool runsTower, long expertGrowth,
                 long prefillWindow = 0, long decodeWindow = 0)
             {
                 long row = nextF16 ? f32Row / 2 : f32Row;
-                long live = (currentF16 ? f32Row / 2 : f32Row) * creditedTokens;
                 long vision = runsTower ? facts.TowerWorkspace : 0;
                 long prefill = initial * row + scratch + prefillWindow;
                 long growth = copyPeak * row;
@@ -363,10 +392,8 @@ public sealed partial class TextService
         {
             if (room is not long available || needed <= available) return null;
             string change = resource.EndsWith("limit", StringComparison.Ordinal) ? "Raise the limit by" : "Free";
-            return $"{phase} needs {Size(needed)} of {resource}. {Size(available)} available. {change} {Size(needed - available)}.";
-
-            static string Size(long value) => value >= 1L << 30 ? $"{value / (double)(1L << 30):N2} GiB"
-                : value >= 1L << 20 ? $"{value / (double)(1L << 20):N2} MiB" : $"{value:N0} B";
+            return $"{phase} needs {TextPlacementProbe.Size(needed)} of {resource}. {TextPlacementProbe.Size(available)} available. "
+                + $"{change} {TextPlacementProbe.Size(needed - available)}.";
         }
     }
 }

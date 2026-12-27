@@ -451,7 +451,7 @@ public sealed class HybridMemoryTests
         }
         Assert.Equal(733, tensors.Count);
         BackendCapabilities caps = new() { Name = "fixture", SupportsQuantized = packed };
-        return HybridMemoryProfile.Measure(tensors, caps, true, 30 * (4096 * 128 + 3 * 8192) * 4, 40 * 4096, 10 * 4096, 8192)
+        return HybridMemoryProfile.Measure(tensors, caps, true, 30 * (4096 * 128 + 3 * 8192) * 4, 10 * 4096, 10 * 4096, 8192)
             with { Routing = (256, 8) };
     }
 }

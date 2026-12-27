@@ -85,7 +85,24 @@ public sealed class WeightCastProfileTests
         Assert.Equal(2 * matrix, casts.Head);
         Assert.Equal(2 * matrix, casts.Largest);
         Assert.Equal(14 * matrix, Read("cuda", false).WeightCasts!.Total);
-        Assert.Null(Read("Vulkan", true).WeightCasts);
+        WeightCastProfile vk = Assert.IsType<WeightCastProfile>(Read("Vulkan", true).WeightCasts);
+        Assert.Equal(16 * matrix, vk.Total); // Untiled ssm_out widened from F16 to F32.
+        Assert.Equal(6 * matrix, vk.LargestAlwaysTransient);
+    }
+
+    [Theory]
+    [InlineData(true, 6, 2)]
+    [InlineData(false, 8, 6)]
+    public void VulkanCountsBothBfloatDestinationsAndOnePackedView(bool f16, long retained, long temporary)
+    {
+        WeightCastProfile.Builder builder = new(1, false, false) { VulkanF16Gemm = f16 };
+        builder.Add("blk.0.ffn_gate.weight", DType.BF16, 256);
+        builder.Add("blk.0.ffn_up.weight", DType.F16, 256);
+        builder.Add("blk.0.ffn_gate_up_exps.weight", DType.Q4_K, 256 * 2 * 8, 8);
+        WeightCastProfile profile = builder.Build();
+        Assert.Equal(retained * 256, profile.Total);
+        Assert.Equal(temporary * 256, profile.LargestAlwaysTransient);
+        Assert.Equal(6 * 256, profile.Largest);
     }
 
     [Theory]

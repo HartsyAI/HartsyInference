@@ -13,6 +13,7 @@ using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.Vulkan;
 
 namespace HartsyInference.Engine.Placement;
 
@@ -213,7 +214,8 @@ public static class TextPlacementProbe
         (long? host, long? commit) = HostRoom();
         BackendCapabilities capabilities = singleBackend?.Capabilities
             ?? new BackendCapabilities { Name = cpu ? "cpu" : "cuda", SupportsQuantized = !cpu };
-        HybridMemoryProfile? profile = hybrid ? HybridMemoryProfile.Read(probe, capabilities, contextTokens, projector, image)
+        HybridMemoryProfile? profile = hybrid ? HybridMemoryProfile.Read(probe, capabilities, contextTokens, projector, image,
+            (singleBackend as VulkanBackend)?.EnableF16Gemm)
             with { Growth = (initial, copied) } : null;
         if (cpu && profile is { } hostModel)
         {
@@ -246,11 +248,13 @@ public static class TextPlacementProbe
                 throw new NotSupportedException("Only resident Qwen35 placement is profiled on Vulkan.");
             if (!singleBackend.Device.IsVulkan || singleBackend.Device.ToString() != deviceKey)
                 throw new NotSupportedException($"Cannot use {singleBackend.Device} telemetry to forecast {deviceKey}.");
-            long free = singleBackend.FreeMemoryBytes();
-            if (free < 0) throw new NotSupportedException("Vulkan device memory is unknown.");
-            free = MemoryReservation.Available(singleBackend.DeviceKey, free) ?? 0;
-            return PlanSnapshot(demand, profile, [new TextPlacementDevice(deviceKey, free)], TextPlacementMode.Gpu,
-                policy, host, commit, prompt, hostCopyMb) with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = request?.MaxTokens };
+            long? free = TextService.UsableDeviceBytes(singleBackend.GetDeviceMemoryUsage());
+            if (free is null) throw new NotSupportedException("Vulkan device memory is unknown.");
+            long room = MemoryReservation.Available(singleBackend.DeviceKey, free) ?? 0;
+            VkPhysicalDeviceType type = singleBackend is VulkanBackend vk ? vk.Vk.DeviceType : VkPhysicalDeviceType.Other;
+            return PlanSnapshot(demand, profile, [VulkanDevice(deviceKey, room, type)], TextPlacementMode.Gpu,
+                policy, host, commit, prompt, hostCopyMb, request?.CacheWeightCasts ?? (singleBackend.CacheWeightCasts ? null : false))
+                with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = request?.MaxTokens };
         }
         if (policy.SplitMode is "expert" or "component" or "tensor")
             throw new NotSupportedException($"This GGUF planner has no {policy.SplitMode} split executor.");
@@ -399,18 +403,23 @@ public static class TextPlacementProbe
         return PromptBuilder.BuildPromptIds(generation, tokenizer, template).Length;
     }
 
+    /// <summary>A host-visible heap alone is not evidence of shared RAM. Discrete cards may have a large BAR.</summary>
+    internal static TextPlacementDevice VulkanDevice(string key, long free, VkPhysicalDeviceType type) =>
+        new(key, free) { SharesHostMemory = type is VkPhysicalDeviceType.IntegratedGpu or VkPhysicalDeviceType.Cpu };
+
     /// <summary>Applies host and device caps to the same demand consumed by the loader.</summary>
     internal static TextPlacement PlanSnapshot(TextPlacementDemand demand, HybridMemoryProfile? hybrid,
         IReadOnlyList<TextPlacementDevice> devices, TextPlacementMode mode, MemoryPolicy policy, long? host, long? commit, int prompt, long hostCopyMb = -1,
         bool? cacheWeightCasts = null, long expandedHost = 0)
     {
-        WeightCastProfile? casts = hybrid?.WeightCasts ?? demand.WeightCasts;
-        if (casts is null || casts.Largest == 0 || devices.Count == 0 || !devices[0].Device.StartsWith("cuda:", StringComparison.Ordinal))
+        bool vulkan = hybrid is not null && devices.Count == 1 && devices[0].Device.StartsWith("vulkan:", StringComparison.Ordinal);
+        WeightCastProfile? casts = hybrid?.WeightCasts ?? (vulkan ? null : demand.WeightCasts);
+        if (casts is null || casts.Largest == 0 || devices.Count == 0 || (!vulkan && !devices[0].Device.StartsWith("cuda:", StringComparison.Ordinal)))
             return EvaluateSnapshot(demand, hybrid, devices, mode, policy, host, commit, prompt, hostCopyMb, null, false);
 
         // Select the execution route without optional copies first. Only retain the widened projections
         // if they fit on that route, including every individual stage and the Windows commit charge.
-        if (cacheWeightCasts == true)
+        if (cacheWeightCasts == true || (vulkan && casts.Total == 0 && cacheWeightCasts is null))
             return EvaluateSnapshot(demand, hybrid, devices, mode, policy, host, commit, prompt, hostCopyMb, casts, true);
         TextPlacement transient = EvaluateSnapshot(demand, hybrid, devices, mode, policy, host, commit, prompt, hostCopyMb, casts, false);
         if (!transient.Feasible || cacheWeightCasts == false || transient.Mode == TextPlacementMode.Offload)
@@ -428,10 +437,11 @@ public static class TextPlacementProbe
         long hostCopyMb, WeightCastProfile? casts, bool retain)
     {
         long extra = Math.Max(0, (policy.VramReserveBytes ?? 0) - TextPlacementPlanner.ReserveBytes);
+        bool vulkan = hybrid is not null && devices.Count == 1 && devices[0].Device.StartsWith("vulkan:", StringComparison.Ordinal);
         if (!policy.AllowsMultiGpu) devices = devices.Take(1).ToArray();
         TextPlacementDevice[] budgets = devices.Select(d => d with
         {
-            FreeBytes = Math.Max(0, Math.Min(d.FreeBytes, policy.VramLimitBytes ?? long.MaxValue) - extra),
+            FreeBytes = Math.Max(0, Math.Min(d.FreeBytes, policy.VramLimitBytes ?? long.MaxValue) - (vulkan ? 0 : extra)),
         }).ToArray();
         long? hostBudget = host is long free ? Math.Min(free, policy.RamLimitBytes ?? long.MaxValue) : policy.RamLimitBytes;
         long required = 0, conversion = 0, execution = 0, mappedWindow = 0;
@@ -505,7 +515,10 @@ public static class TextPlacementProbe
         }
         if (workspace > 0)
             demand = demand with { KvFixedBytes = checked(demand.KvFixedBytes + workspace) };
+        if (vulkan) demand = demand with { KvFixedBytes = checked(demand.KvFixedBytes + extra) };
         TextPlacement plan = TextPlacementPlanner.Plan(demand, budgets, spare, mode);
+        if (vulkan && extra > 0 && plan.DeviceBudgets is [var stage])
+            plan = plan with { DeviceBudgets = [stage with { ReserveBytes = checked(stage.ReserveBytes + extra) }] };
         // System commit can be tighter than CUDA free memory on Windows. Try the largest
         // executable expert cache under both ceilings before refusing an otherwise safe load.
         if (!retain && plan.Feasible && hybrid is { Experts: > 0 } && commit is long ceiling
@@ -568,6 +581,39 @@ public static class TextPlacementProbe
             // gone by upload, so compare the two peaks instead of adding their high-water marks.
             long retained = checked(execution + (plan.ExpertHostBudgetBytes ?? 0));
             long owned = Math.Max(conversion, checked(retained + GraphicsCommit(plan, commit)));
+            if (budgets[0].SharesHostMemory && plan.Mode == TextPlacementMode.Gpu)
+            {
+                // A heap ceiling still limits Vulkan. Its bytes and the host tensors also need to fit
+                // in one physical pool, at the same phase, with the larger of the two reserves.
+                long initial = model.Growth.Initial > 0 ? model.Growth.Initial : demand.ContextTokens;
+                long hostWeights = checked(model.Execution - model.HostKvPerToken * demand.ContextTokens);
+                long rows = prompt == 0 && model.Growth.Initial == 0 ? demand.ContextTokens : Math.Max(1, prompt);
+                SharedHybridPeak peak = SharedHybridPeak.Project(model, hostWeights, checked(rows * demand.PrefillBytesPerToken),
+                    initial, model.Growth.CopyPeak, 0, 0, nextF16: false, populated: false, cold: true,
+                    casts: retain ? casts?.Total ?? 0 : 0, castsHeld: 0, workspace: workspace);
+                long reserve = Math.Max(policy.RamReserveBytes ?? (512L << 20), TextPlacementPlanner.ReserveBytes + extra);
+                long combined = checked(peak.Total + reserve);
+                required = owned = Math.Max(conversion, combined);
+                phase = conversion > combined ? "conversion" : peak.Phase;
+                plan = plan with { SharesHostMemory = true };
+            }
+            // LoadVisionInto runs after PreloadWeightGroups. The host QKV split can overlap the
+            // resident trunk, but it finishes before image preprocessing or text cache allocation.
+            if (model.ProjectorLoad > 0 && (plan.SharesHostMemory || commit.HasValue))
+            {
+                long ram = policy.RamReserveBytes ?? (512L << 20);
+                long vram = checked(TextPlacementPlanner.ReserveBytes + extra);
+                long headroom = plan.SharesHostMemory ? Math.Max(ram, vram) : checked(ram + vram);
+                long seeded = plan.CpuExperts && policy.Prefetch != "off" ? plan.ExpertBudgetBytes : 0;
+                long uploaded = checked(model.DeviceWeights + (plan.Mode == TextPlacementMode.Offload ? seeded : model.Experts));
+                long load = checked(model.ProjectorLoad + uploaded + headroom);
+                if (plan.SharesHostMemory && load > required)
+                {
+                    required = load;
+                    phase = "vision load";
+                }
+                owned = Math.Max(owned, load);
+            }
             if (!policy.AllowsStorage) required = checked(required + model.Mapped);
             long? room = hostBudget;
             plan = plan with
@@ -576,16 +622,20 @@ public static class TextPlacementProbe
                 Hybrid = model, HybridPrefillBytesPerToken = demand.PrefillBytesPerToken,
             };
             if (plan.Feasible && commit is long availableCommit && owned > availableCommit)
-                return plan with { Feasible = false, Reason = $"Upload needs {GiB(owned)} commit, {GiB(availableCommit)} available. Free {GiB(owned - availableCommit)}." };
+                return plan with { Feasible = false, Reason = $"{(plan.SharesHostMemory ? phase : "Upload")} needs {Size(owned)} commit, "
+                    + $"{Size(availableCommit)} available. Free {Size(owned - availableCommit)}." };
             if (host is null)
                 return plan with { Feasible = false, TelemetryMissing = true, Reason = "Host RAM is unknown. Check host memory telemetry before loading." };
             if (room is long available && required > available)
             {
-                string resource = "host RAM";
+                string resource = plan.SharesHostMemory ? "shared host RAM" : "host RAM";
+                bool capped = policy.RamLimitBytes is long limit && limit < host.Value;
+                string change = capped ? $"Raise the RAM limit by {Size(required - available)}." : $"Free {Size(required - available)}.";
+                if (capped && host.Value < required) change += $" Also free {Size(required - host.Value)}.";
                 plan = plan with
                 {
                     Feasible = false,
-                    Reason = $"{phase} needs {GiB(required)} of {resource}, {GiB(available)} available. Free {GiB(required - available)}.",
+                    Reason = $"{phase} needs {GiB(required)} of {resource}, {GiB(available)} available. {change}",
                 };
             }
         }
@@ -600,6 +650,9 @@ public static class TextPlacementProbe
             sum -= StageRetention.DisjointBytes(plan, profile.Layers, profile.PlannedPrefill, profile.PlannedRetentionCopyBytes);
         return sum;
     }
+
+    internal static string Size(long bytes) => bytes >= 1L << 30 ? GiB(bytes)
+        : bytes >= 1L << 20 ? FormattableString.Invariant($"{bytes / 1048576.0:0.00} MiB") : $"{bytes:N0} B";
 
     private static string GiB(long bytes) => FormattableString.Invariant($"{bytes / (double)(1L << 30):0.00} GiB");
 }

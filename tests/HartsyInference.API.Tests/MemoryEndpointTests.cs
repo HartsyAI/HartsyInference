@@ -295,6 +295,18 @@ public sealed class MemoryEndpointTests
     }
 
     [Fact]
+    public void SharedHostAccountingIsVisibleInTheAdminReport()
+    {
+        TextPlacement plan = new(TextPlacementMode.Gpu, true, ["vulkan:1"], 0, 100, 1000, "Shared RAM.")
+        {
+            SharesHostMemory = true, HostRequiredBytes = 200,
+        };
+        LoadedModelPlacementDto dto = LoadedModelPlacementDto.For(new LoadedModelPlacement(plan.DeviceKey, "model", plan));
+        Assert.True(dto.SharesHostMemory);
+        Assert.Equal(200, dto.HostRequiredBytes);
+    }
+
+    [Fact]
     public void LoadedCpuProjectionChoiceIsVisibleInTheAdminReport()
     {
         TextPlacement plan = new(TextPlacementMode.Cpu, true, ["cpu"], 0, 8192, 12288, "Separate CPU projections.")
