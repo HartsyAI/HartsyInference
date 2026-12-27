@@ -20,6 +20,34 @@ public sealed class MersenneTwister19937
         }
     }
 
+    /// <summary>Seed using the reference init_by_array algorithm with a single 32-bit word.
+    /// This is the state used by Python random.Random for a nonnegative 32-bit integer.</summary>
+    public static MersenneTwister19937 FromSingleWordKey(uint key)
+    {
+        MersenneTwister19937 generator = new(19650218);
+        uint[] state = generator._state;
+        int index = 1;
+        Mix(StateSize, 1664525, true);
+        Mix(StateSize - 1, 1566083941, false);
+        state[0] = 0x80000000u;
+        return generator;
+
+        void Mix(int count, uint multiplier, bool addKey)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                uint last = state[index - 1];
+                uint delta = addKey ? key : unchecked(0u - (uint)index);
+                state[index] = unchecked((state[index] ^ (last ^ (last >> 30)) * multiplier) + delta);
+                if (++index == StateSize)
+                {
+                    state[0] = state[^1];
+                    index = 1;
+                }
+            }
+        }
+    }
+
     /// <summary>The next tempered 32-bit output (<c>genrand_int32</c>).</summary>
     public uint Next()
     {
