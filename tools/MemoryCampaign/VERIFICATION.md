@@ -454,7 +454,7 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 210 recorded attempts. Of those, 106 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, three timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 50 distinct catalog keys, including 34 without a completed CLI run in the original snapshot. Combined coverage is 68 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 211 recorded attempts. Of those, 106 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, four timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 50 distinct catalog keys, including 34 without a completed CLI run in the original snapshot. Combined coverage is 68 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
 The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 241 untried keys, the original scanner found 37 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 188 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
@@ -563,6 +563,8 @@ Both unversioned catalog keys were unresolved in the frozen snapshot. The Window
 | Stable Audio Open Small | 208.505 | 3,834,503,168 | 1,469,788,160 | 961 | 298 | 44,100 stereo at 44.1 kHz |
 
 The PCM payload hashes were `38331dd38135a94224751c094b84a70f854713b1e0abdde441d283fe2a9ac3c8` and `00d31b0e3be77d340c04daad6841c0729155135b16387184131dea8a9df03de5` respectively. The separate launch readings are in [FOLLOWUP.csv](FOLLOWUP.csv). The large difference between working set and private memory shows why mapped checkpoint size alone cannot predict commit.
+
+A later MusicGen small replay at `988eaa1d6` added `--retention unload --multi-gpu off`. It timed out during loading after 300.157 s, with no waveform. The worker peaked at 607,727,616 bytes of working set and 132,808,704 sampled private bytes. At the stop 17,792,454,656 bytes of RAM and 37,026,185,216 bytes of commit remained available. The deadline fired before the host guard. This attempt establishes neither an allocation failure nor output parity with the earlier successful Auto call. Compare both policies under the same storage load before attributing the timeout.
 
 ### Additional speech checkpoints
 

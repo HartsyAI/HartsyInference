@@ -28,6 +28,7 @@ part16p,case-EB49B94E471E457B,Mesh,hunyuan3d-part,,,unexecuted,completed,3641164
 additional,case-FD9EB05CA41D10BE,Mesh,hunyuan3d-turbo,,,unexecuted,host-unavailable,,,7709921280,31034900480
 idle,case-C4DD72EDED0FCCBD,Mesh,hunyuan3d-turbo,,,unexecuted,host-unavailable,,,12904681472,32264425472
 sound180,case-E17760573C9305EE,Music,musicgen,,,unexecuted,completed,38806,2350657536,19152072704,45414891520
+sound183,case-D6F15141E0747AC8,Music,musicgen,,,unexecuted,timeout,300157,607727616,17757949952,36853637120
 sound181,case-B2272FC93F9A4729,Music,stableaudio,,,unexecuted,completed,208505,3834503168,18766188544,45002080256
 ab9u-branch1,case-63483FA35F3B4CC9,Signal,universal-brain-base,,,completed,completed,1511,562778112,14739984384,32835227648
 ab9u-branch2,case-63483FA35F3B4CC9,Signal,universal-brain-base,,,completed,completed,1074,509034496,14773338112,33129562112
