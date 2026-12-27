@@ -19,7 +19,7 @@ public sealed partial class TextService
     {
         if (slot.ExtraStageBackends is not null)
             DisposeStageBackends(slot);
-        string buildSelector = string.IsNullOrWhiteSpace(request.Device) ? PrimaryDeviceKey() : request.Device.Trim().ToLowerInvariant();
+        string buildSelector = deviceKey;
         string[] shardDevices = ResolveShardDevices(deviceKey);
         if (shardDevices.Length >= 2)
         {
@@ -29,7 +29,6 @@ public sealed partial class TextService
             buildSelector = shardDevices[0];
         }
 
-        if (request.Memory is { Devices: not null } or { PrimaryDevice: not null }) buildSelector = deviceKey;
         IBackend backend = slot.Backend ??= CreateBackendFor(buildSelector);
         if (request.Memory is { } memory) MemoryDevices.ValidateBackend(backend, memory);
         ApplyCacheWeightCastsOverride(slot, request, [backend]);

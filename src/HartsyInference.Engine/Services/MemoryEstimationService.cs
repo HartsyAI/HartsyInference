@@ -273,7 +273,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     private string? GgufPlacementDevice(string? path)
     {
         if (path is null || !path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return null;
-        return BackendFactory.CanonicalDeviceKey(_engine.BackendSelector);
+        return ((TextService)_engine.Text).NormalizeDeviceKey(null);
     }
 
     /// <summary>A GGUF language model's fit: the placement planner's answer for the engine's device, with the setting's mode and
@@ -308,7 +308,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 string.Equals(Path.GetFullPath(loaded.ModelPath), Path.GetFullPath(path), StringComparison.Ordinal))
             {
                 TextService.ValidateReuse(loaded.Placement, input.Memory ?? new MemoryPolicy(), input);
-                return FitFromPlacement(((TextService)_engine.Text).PreviewLoaded(loaded, input), policy.Tier);
+                return FitFromPlacement(TextPlacementProbe.IncludeCpuRejection(service.PreviewLoaded(loaded, input), input.CpuRejection), policy.Tier);
             }
         }
         try

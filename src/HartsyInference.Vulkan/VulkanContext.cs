@@ -7,6 +7,20 @@ public static class VulkanContext
 {
     private static readonly object _lock = new();
     private static int? _deviceCount;
+    private static int? _ranked;
+
+    /// <summary>The physical device index a bare Vulkan selector chooses. Used for slot identity and
+    /// scheduling before a logical device exists. Device ordering is stable for the life of the process.</summary>
+    public static int RankedOrdinal()
+    {
+        lock (_lock)
+        {
+            if (_ranked is int ordinal) return ordinal;
+            using VulkanInstance instance = new();
+            _ranked = VulkanDevice.RankedOrdinal(instance);
+            return _ranked.Value;
+        }
+    }
 
     /// <summary>Why <see cref="IsAvailable"/> last answered false; <c>null</c> when a device was found.</summary>
     public static string? LastUnavailableReason { get; private set; }

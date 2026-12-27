@@ -22,18 +22,37 @@ internal static class GgufRouteAdmission
         TextPlacementMode mode = TextPlacementModes.Parse(policy.Mode ?? request.Placement ?? EngineKnobs.TextPlacement.Value);
         bool moss = architecture == MossVlConfig.ModelType;
         if (!moss) TextService.RequireNoVideo(request);
-        bool image = TextService.LastImage(request) is not null;
+        bool image = request.Messages.Any(static message => message.Images is { Count: > 0 });
         bool hybrid = HybridMemoryProfile.Handles(architecture);
         bool cpu = device == "cpu";
         bool multi = stages.Count >= 2;
+        bool composite = device.Contains('+');
+        // ResolveShardDevices removes empty entries. Reject a missing rank before a malformed
+        // composite can become a one-device selector or a shorter split.
+        if (composite && (!multi || device.Split('+').Length != stages.Count))
+            throw new ArgumentException("A GGUF composite needs a CUDA device on each side of every '+'.");
+        if (multi && (cpu || stages.Any(static key => !BackendFactory.IsValidSelector(key) || BackendFactory.Kind(key) != "cuda")))
+            throw new ArgumentException("A GGUF split requires CUDA devices. Select CPU without a split for CPU execution.");
         if (multi && !policy.AllowsMultiGpu)
             throw new ArgumentException("The requested placement uses multiple devices while multi-GPU is disabled.");
+        if (multi && stages.Select(BackendFactory.CanonicalDeviceKey).Distinct().Count() != stages.Count)
+            throw new ArgumentException("A GGUF split needs distinct devices.");
         foreach (string stage in stages)
             MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(stage), policy);
         if (multi && policy.PrimaryDevice is string primary && BackendFactory.CanonicalDeviceKey(stages[0]) != primary)
             throw new ArgumentException($"The first GGUF stage must run on {primary}.");
-        if (warm is not null && warm.PlannedPlacement is null)
-            ValidateLegacySlot(warm, policy);
+        // Engine-wide layer placement may be best-effort for a one-device loader. A composite
+        // explicitly requests every stage, and configured TP ranks must never turn into layers.
+        bool singleOnly = TextService.SingleDeviceOnly(architecture) || moss;
+        bool tp = multi && tensorParallelDegree > 1;
+        if (tp && (composite || stages.Count != tensorParallelDegree))
+            throw new NotSupportedException($"Tensor parallelism requires {tensorParallelDegree} configured ranks. Omit the composite selector or disable tensor parallelism for a layer split.");
+        if (tp && (singleOnly || SsmLanguageModel.IsSsmArchitecture(architecture)))
+            throw new NotSupportedException($"The {architecture} GGUF loader does not support tensor parallelism. Set TensorParallelDegree to 1.");
+        if (multi && singleOnly && (composite || hybrid || policy.AllowFallback == false))
+            throw new NotSupportedException($"The {architecture} GGUF loader has no layer split. Select a single device.");
+        if (warm is not null)
+            ValidateWarmDevices(warm, policy);
 
         if (cpu)
         {
@@ -49,18 +68,15 @@ internal static class GgufRouteAdmission
             return $"No CPU memory forecast for this {architecture} GGUF layout or its sidecar.";
         }
 
-        bool singleOnly = TextService.SingleDeviceOnly(architecture);
-        bool tp = tensorParallelDegree > 1 && !device.Contains('+') && stages.Count == tensorParallelDegree
-            && !singleOnly && !moss && !SsmLanguageModel.IsSsmArchitecture(architecture);
         if (tp && image)
             throw new NotSupportedException("Tensor-parallel GGUF generation is text-only. The image projector is not loaded.");
-        bool cuda = multi ? stages.All(static key => BackendFactory.Kind(key) == "cuda") : BackendFactory.Kind(device) == "cuda";
+        bool cuda = multi || BackendFactory.Kind(device) == "cuda";
         bool planned = warm is not null ? warm.PlannedPlacement is not null
             : hybrid ? !multi && tensorParallelDegree <= 1
-            : cuda && !singleOnly && !moss && tensorParallelDegree <= 1;
-        bool eagerTower = !hybrid && !moss && !tp && architecture != SsmLanguageModel.Qwen4GgufArchitecture
+            : cuda && !singleOnly && tensorParallelDegree <= 1;
+        bool eagerTower = planned && !hybrid && architecture != SsmLanguageModel.Qwen4GgufArchitecture
             && (warm is null ? TextService.FindMmproj(path) : warm.VisionPath) is not null;
-        bool media = eagerTower || image && !hybrid;
+        bool media = eagerTower || (image && !hybrid) || warm?.Qwen4Tower?.Loaded == true;
         if (planned && !media) return null;
 
         string route = tp ? "tensor parallelism" : media ? "the vision tower" : $"{device} execution";
@@ -74,18 +90,23 @@ internal static class GgufRouteAdmission
             throw new NotSupportedException($"{reason} The requested expert cache limits cannot be verified.");
         if (!policy.AllowsStorage)
             throw new NotSupportedException($"{reason} Storage offload is disabled and mapped weight residency cannot be verified.");
+        if (!policy.AllowsCpuOffload || mode == TextPlacementMode.Gpu)
+            throw new NotSupportedException($"{reason} Full GPU residency cannot be verified.");
         if (mode == TextPlacementMode.Offload || policy.SplitRatios is not null || policy.SplitMode is "layer" or "expert" or "component"
-            || (policy.SplitMode == "tensor" && !tp) || (mode == TextPlacementMode.Split && !tp)
-            || (mode == TextPlacementMode.Gpu && multi))
+            || (policy.SplitMode == "tensor" && !tp) || (mode == TextPlacementMode.Split && (!tp || policy.SplitMode != "tensor")))
             throw new NotSupportedException($"{reason} This executor cannot honor the requested placement.");
         return reason;
     }
 
-    private static void ValidateLegacySlot(TextDeviceSlot slot, MemoryPolicy policy)
+    private static void ValidateWarmDevices(TextDeviceSlot slot, MemoryPolicy policy)
     {
-        if (slot.Placement?.Stages[0].Backend is { } first) MemoryDevices.ValidateBackend(first, policy);
+        // Layer splits keep the final stage in Backend. Tensor parallelism keeps rank zero there.
+        if (slot.Placement?.Stages[0].Backend is { } first)
+        {
+            MemoryDevices.ValidateBackend(first, policy);
+            if (slot.Backend is { } last) MemoryDevices.RequireAllowed(last.Device.ToString(), policy);
+        }
         else if (slot.Backend is { } primary) MemoryDevices.ValidateBackend(primary, policy);
-        if (slot.Backend is { } last) MemoryDevices.RequireAllowed(last.Device.ToString(), policy);
         if (slot.ExtraStageBackends is not { Count: > 0 } extra) return;
         if (!policy.AllowsMultiGpu || policy.Mode == "gpu")
             throw new ArgumentException("The loaded GGUF uses multiple devices. Unload it before requesting one GPU.");

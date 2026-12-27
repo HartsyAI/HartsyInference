@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Cuda;
 using HartsyInference.Engine.Placement;
@@ -13,8 +14,12 @@ public sealed partial class TextService
     /// <summary>Choose a slot before acquiring its lock. The lock holder rechecks the choice against live budgets before upload.</summary>
     internal TextRequest ResolveAuto(string? path, TextRequest input, bool preview)
     {
-        string primary = BackendFactory.CanonicalDeviceKey(PrimaryDeviceKey());
-        TextRequest request = ResolveMemory(input, _engine.MemoryPolicy, primary);
+        string primary = PrimaryDeviceKey();
+        // Resolve a ranked Vulkan selection before comparing it with the GPU allowlist.
+        TextRequest source = input.Device is { } selector && !BackendFactory.HasExplicitOrdinal(selector)
+            && BackendFactory.CanonicalDeviceKey(selector) == "vulkan:0"
+            ? input with { Device = NormalizeDeviceKey(selector) } : input;
+        TextRequest request = ResolveMemory(source, _engine.MemoryPolicy, primary);
         MemoryPolicy policy = request.Memory ?? new MemoryPolicy();
         string device = NormalizeDeviceKey(request.Device);
         ValidateCpuSelection(input.Device, _engine.RequestedBackend, device, policy);
@@ -24,7 +29,6 @@ public sealed partial class TextService
             || TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value) != TextPlacementMode.Auto
             || path is null || !path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
             return request;
-        if (_slots.TryGetValue(device, out TextDeviceSlot? current) && current.LoadedPath == path) return request;
         string architecture = PeekArchitecture(path);
         bool hybrid = HybridMemoryProfile.Handles(architecture);
         if (!hybrid && (SingleDeviceOnly(architecture) || architecture == LLM.Models.MossVl.MossVlConfig.ModelType)) return request;
@@ -32,44 +36,79 @@ public sealed partial class TextService
             && (hybrid || CpuTransformerAdmission.Supports(architecture, path, request));
         if (!cpu && policy.Devices is { Count: 1 }) return request;
 
-        // A split is useful only when no allowed card can keep the model resident by itself.
-        // Evaluate a different primary without implicitly forcing the first plan's stage list.
-        TextPlacement first = PreviewSlot(device, path, request);
-        if (first is { Feasible: true, Mode: TextPlacementMode.Gpu }) return request;
-        string selected = device;
-        TextPlacement? best = first.Feasible ? first : null;
-        IEnumerable<string> eligible = policy.Devices ?? CudaTopology.Probe().OrderByDescending(static gpu => gpu.FreeMemoryBytes)
-            .ThenBy(static gpu => gpu.Ordinal).Select(static gpu => $"cuda:{gpu.Ordinal}").ToArray();
-        foreach (string other in eligible)
+        // Check idle resident copies before opening a second copy. Only probe the full CUDA topology
+        // after cheaper warm candidates and the primary have failed to produce a resident plan.
+        IEnumerable<string> warm = _slots.Where(pair => pair.Value.LoadedPath == path && pair.Key.StartsWith("cuda:", StringComparison.Ordinal)
+            && !pair.Key.Contains('+') && (policy.Devices is null || policy.Devices.Contains(pair.Key)))
+            .Select(pair => pair.Key).OrderBy(key => key == device ? 0 : 1).ThenBy(BackendFactory.ParseOrdinal);
+        IEnumerable<string> Eligible()
         {
-            if (other == device || BackendFactory.Kind(other) != "cuda") continue;
-            if (_slots.TryGetValue(other, out TextDeviceSlot? warm) && warm.LoadedPath == path)
-                return request with { Device = other };
-            TextPlacement next = PreviewSlot(other, path, request);
-            if (!next.Feasible) continue;
-            if (next.Mode == TextPlacementMode.Gpu) return request with { Device = other };
-            if (best is null || PreferCandidate(next, best))
+            if (policy.Devices is { } allowed) return allowed.Where(key => BackendFactory.Kind(key) == "cuda");
+            return CudaTopology.Probe().OrderByDescending(static gpu => gpu.FreeMemoryBytes)
+                .ThenBy(static gpu => gpu.Ordinal).Select(static gpu => $"cuda:{gpu.Ordinal}");
+        }
+        (string selected, TextPlacement best) = SelectAutoGpu(device, warm, Eligible,
+            key => AutoCandidate(key, path, request, policy));
+        if (best.Feasible || !cpu) return selected == device ? request : request with { Device = selected };
+        try
+        {
+            TextPlacement fallback = AutoCandidate("cpu", path, request, policy);
+            if (!fallback.Feasible) return request with { CpuRejection = fallback.Reason };
+        }
+        catch (NotSupportedException unsupported)
+        {
+            return request with { CpuRejection = unsupported.Message };
+        }
+        if (!preview) Logs.Warning($"[TextService] No allowed GPU fits. Using slower CPU execution. {best.Reason}");
+        return request with { Device = "cpu", AutoFallbackReason = best.Reason };
+    }
+
+    /// <summary>A warm slot must satisfy this request's policy, context and incremental costs. A busy slot
+    /// remains queued on its current device and is checked again under the slot lock before execution.</summary>
+    private TextPlacement AutoCandidate(string key, string path, TextRequest request, MemoryPolicy policy)
+    {
+        if (!_slots.TryGetValue(key, out TextDeviceSlot? slot) || slot.LoadedPath != path || slot.PlannedPlacement is not { } loaded)
+            return PreviewSlot(key, path, request);
+        try
+        {
+            ValidateReuse(loaded, policy, request);
+        }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or HartsyInferenceException)
+        {
+            return loaded with { Feasible = false, Reason = error.Message };
+        }
+        if (slot.Scheduler is not null && ScheduledRouteAllowed(request, LastImage(request) is not null))
+            return loaded;
+        TextPlacement current = PreviewLoaded(new LoadedModelPlacement(key, path, loaded), request);
+        // An active scheduler, or a slot whose model is changing, cannot supply a stable snapshot. Avoid
+        // creating another copy for a transient busy signal. The caller still performs normal admission.
+        return current.TelemetryMissing && (slot.HasLeases || slot.Lock.CurrentCount == 0 || !ReferenceEquals(slot.PlannedPlacement, loaded))
+            ? loaded : current;
+    }
+
+    /// <summary>Visit each GPU once, preserve warm residency on ties and return the primary refusal when no GPU fits.</summary>
+    internal static (string Device, TextPlacement Plan) SelectAutoGpu(string primary, IEnumerable<string> warm,
+        Func<IEnumerable<string>> eligible, Func<string, TextPlacement> forecast)
+    {
+        IEnumerable<string> Candidates()
+        {
+            foreach (string key in warm) yield return key;
+            yield return primary;
+            foreach (string key in eligible()) yield return key;
+        }
+        string selected = primary;
+        TextPlacement? best = null;
+        foreach (string key in Candidates().Distinct(StringComparer.Ordinal))
+        {
+            TextPlacement next = forecast(key);
+            if (next.Feasible && next.Mode == TextPlacementMode.Gpu) return (key, next);
+            if (best is null || PreferCandidate(next, best) || !best.Feasible && key == primary)
             {
-                selected = other;
+                selected = key;
                 best = next;
             }
         }
-        if (best is not null) return selected == device ? request : request with { Device = selected };
-        if (!cpu) return request;
-        if (!_slots.TryGetValue("cpu", out TextDeviceSlot? host) || host.LoadedPath != path)
-        {
-            try
-            {
-                TextPlacement fallback = PlanPlacement("cpu", path, request);
-                if (!fallback.Feasible) return request with { CpuRejection = fallback.Reason };
-            }
-            catch (NotSupportedException unsupported)
-            {
-                return request with { CpuRejection = unsupported.Message };
-            }
-        }
-        if (!preview) Logs.Warning($"[TextService] No allowed GPU fits. Using slower CPU execution. {first.Reason}");
-        return request with { Device = "cpu", AutoFallbackReason = first.Reason };
+        return (selected, best!);
     }
 
     /// <summary>An explicit CPU selection is distinct from Auto resolving to CPU on a machine without an allowed GPU.</summary>

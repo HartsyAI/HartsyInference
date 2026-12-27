@@ -54,7 +54,7 @@ public sealed partial class TextService
     {
         TextPlacement? plan = HybridRunPlan(slot, request) ?? TransformerRunPlan(slot, request);
         if (plan is null) return null;
-        if (!plan.Feasible) throw new HartsyInferenceException(plan.Reason);
+        if (!plan.Feasible) throw new HartsyInferenceException(TextPlacementProbe.IncludeCpuRejection(plan, request.CpuRejection).Reason);
         // The incremental forecast already includes the full requested GPU headroom.
         cancel.ThrowIfCancellationRequested();
         MemoryReservation lease = plan.Devices.Count == 1
@@ -145,7 +145,7 @@ public sealed partial class TextService
     {
         if (slot.PlannedPlacement is not { Hybrid: not null } loaded || slot.SsmModel is not { Model: Qwen35Model model } ssm
             || slot.Backend is not IBackend backend) return null;
-        bool assumed = request.Messages.Count == 0 && request.RawTokenIds is null;
+        bool assumed = request.Messages.Count == 0 && request.RawTokenIds is null && string.IsNullOrEmpty(request.SystemPrompt);
         int prompt = request.RawTokenIds?.Count ?? 0;
         ImageData? image = LastImage(request);
         HybridMemoryProfile facts = loaded.Hybrid.Value;

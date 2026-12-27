@@ -2100,7 +2100,7 @@ public sealed partial class TextService : ITextService, IDisposable
         MemoryPolicy policy = request.Memory ?? MemoryPolicy.Resolve(_engine.MemoryPolicy, null);
         request = request with { Memory = policy };
         foreach (string key in ResolveShardDevices(deviceKey)) MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(key), policy);
-        foreach (string key in deviceKey.Split('+')) MemoryDevices.RequireAllowed(key, policy);
+        foreach (string key in deviceKey.Split('+')) MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(key), policy);
         if (!policy.AllowsMultiGpu && ResolveShardDevices(deviceKey).Length > 1)
             throw new ArgumentException("The requested placement uses multiple devices while multi-GPU is disabled.");
         if (spec.LocalPath is string location)
@@ -2150,10 +2150,12 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Resolve before choosing a slot, and use the same selection for request-aware previews.</summary>
     internal static TextRequest ResolveMemory(TextRequest request, MemoryPolicy? server, string primary)
     {
+        if (request.Device is { } selection && selection.Contains('+') && selection.Split('+').Any(string.IsNullOrWhiteSpace))
+            throw new ArgumentException("A composite needs a device on each side of every '+'.");
         if (request.Memory is null && server is null) return request;
         MemoryPolicy policy = MemoryPolicy.Resolve(server, request.Memory);
         string device = request.Device ?? policy.PrimaryDevice
-            ?? (policy.Devices is { } permitted && !permitted.Contains(BackendFactory.CanonicalDeviceKey(primary))
+            ?? (primary != "cpu" && policy.Devices is { } permitted && !permitted.Contains(BackendFactory.CanonicalDeviceKey(primary))
                 ? permitted[0] : primary);
         string[] devices = device.Split('+').Select(BackendFactory.CanonicalDeviceKey).ToArray();
         foreach (string key in devices) MemoryDevices.RequireAllowed(key, policy);
@@ -2403,11 +2405,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 return;
             }
         }
-        // Build from the selector as written, not the slot key: CanonicalDeviceKey spells a bare "vulkan" as
-        // "vulkan:0", which reads as an EXPLICIT ordinal and pins loader index 0 instead of ranking.
-        string buildSelector = string.IsNullOrWhiteSpace(request.Device)
-            ? PrimaryDeviceKey()
-            : request.Device.Trim().ToLowerInvariant();
+        // Ranking is complete before the slot and gate are chosen. Always build on that ordinal.
+        string buildSelector = deviceKey;
         if (shardDevices.Length >= 2)
         {
             // SSM recurrent state has no per-layer-crossing story, so layer-split isn't offered for it — this
@@ -2429,7 +2428,6 @@ public sealed partial class TextService : ITextService, IDisposable
         // must not reuse them.
         if (slot.ExtraStageBackends is not null)
             DisposeStageBackends(slot);
-        if (policy.Devices is not null || policy.PrimaryDevice is not null) buildSelector = deviceKey;
         IBackend backend = slot.Backend ??= CreateBackendFor(buildSelector);
         MemoryDevices.ValidateBackend(backend, policy);
         ApplyCacheWeightCastsOverride(slot, request, [backend], placement?.CacheWeightCasts.HasValue == true);
@@ -2674,7 +2672,7 @@ public sealed partial class TextService : ITextService, IDisposable
         MemoryReservation.Acquire([
             new MemoryClaim("host", plan.HostRequiredBytes ?? 0, HostMemoryInfo.LoadRoomBytes()),
             new MemoryClaim("commit", OperatingSystem.IsWindows() ? plan.CommitBytes : 0, HostMemoryInfo.AvailableCommitBytes()),
-            new MemoryClaim(plan.DeviceKey, backend.Device.IsCpu ? 0 : checked(plan.RequiredBytes + AdditionalReserve(policy)), AdmissionRoom(backend, plan)),
+            new MemoryClaim(backend.DeviceKey, backend.Device.IsCpu ? 0 : checked(plan.RequiredBytes + AdditionalReserve(policy)), AdmissionRoom(backend, plan)),
         ], cancel);
 
     private static MoeExpertOffload AttachPlannedExperts(IBackend backend, IExpertOffloadTarget target,
@@ -2763,7 +2761,7 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             return deviceKey.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         }
-        if (_engine.Placement.ShardDevices.Count >= 2 && deviceKey == PrimaryDeviceKey())
+        if (_engine.Placement.ShardDevices.Count >= 2 && deviceKey == NormalizeDeviceKey(null))
         {
             return [.. _engine.Placement.ShardDevices];
         }
@@ -3956,9 +3954,11 @@ public sealed partial class TextService : ITextService, IDisposable
     /// it shares, and would sit in a second slot beside the concrete key naming that same device.</remarks>
     internal string NormalizeDeviceKey(string? device)
     {
-        if (string.IsNullOrWhiteSpace(device))
-            return BackendFactory.CanonicalDeviceKey(PrimaryDeviceKey());
-        return BackendFactory.CanonicalDeviceKey(device);
+        if (string.IsNullOrWhiteSpace(device)) return PrimaryDeviceKey();
+        string key = BackendFactory.CanonicalDeviceKey(device);
+        if (key == "vulkan:0" && !BackendFactory.HasExplicitOrdinal(device))
+            return RankedVulkanKey();
+        return key;
     }
 
     /// <summary>This service's primary device key, derived from the engine's backend selector.</summary>
@@ -3967,12 +3967,18 @@ public sealed partial class TextService : ITextService, IDisposable
     /// instead of a generation, and on a mixed box it is a generation on the wrong backend entirely.</remarks>
     private string PrimaryDeviceKey()
     {
-        string resolved = BackendFactory.Resolve(_engine.BackendSelector);
-        // Carry the engine's ordinal through: otherwise a 'cuda:1' engine renders on GPU 1 while its LLM lands on GPU 0.
-        // Only a device kind carries one — 'auto:1' resolving to CPU on a GPU-less host must stay plain "cpu".
-        return BackendFactory.IsDeviceKind(resolved)
-            ? BackendFactory.WithOrdinal(resolved, BackendFactory.ParseOrdinal(_engine.BackendSelector))
-            : resolved;
+        string selector = _engine.BackendSelector;
+        if (!BackendFactory.HasExplicitOrdinal(selector) && BackendFactory.Resolve(selector) == "vulkan")
+            return RankedVulkanKey();
+        return BackendFactory.CanonicalDeviceKey(selector);
+    }
+
+    private string RankedVulkanKey()
+    {
+        if (!BackendFactory.HasExplicitOrdinal(_engine.BackendSelector)
+            && BackendFactory.Resolve(_engine.BackendSelector) == "vulkan")
+            return _engine.PlacementSelector;
+        return $"vulkan:{Vulkan.VulkanContext.RankedOrdinal()}";
     }
 
     /// <summary>Creates the compute backend for a device key ("cpu" / "cuda:{ordinal}" / "vulkan:{ordinal}"), carrying the engine's VRAM policy onto it.</summary>

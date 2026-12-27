@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Services;
 
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
 
@@ -12,6 +13,37 @@ public sealed class MemoryDeviceSelectorTests
     private static readonly MemoryPolicy Allowed = new() { Devices = ["vulkan:61329"], PrimaryDevice = "vulkan:61329" };
     private static readonly MemoryPolicy Excluded = new() { Devices = ["vulkan:0"] };
     private static readonly ModelSpec Image = new() { Requested = "unused", Modality = Modality.Image };
+
+    [Theory]
+    [InlineData("cuda")]
+    [InlineData("cuda:0")]
+    public void CanonicalZeroKeepsConfiguredRanks(string selector)
+    {
+        using InferenceEngine engine = new(selector, new EngineOptions
+        {
+            Placement = new() { ShardDevices = ["cuda:0", "cuda:1"], TensorParallelDegree = 2 },
+        });
+        TextService service = (TextService)engine.Text;
+        Assert.Equal("cuda:0", service.NormalizeDeviceKey(null));
+        Assert.Equal(["cuda:0", "cuda:1"], service.ResolveShardDevices(service.NormalizeDeviceKey(null)));
+        Assert.Empty(service.ResolveShardDevices("cuda:1"));
+    }
+
+    [Fact]
+    public void RankedTextAndExplicitZeroUseDifferentSlots()
+    {
+        using InferenceEngine engine = new(DispatchProxy.Create<IBackend, VulkanDevice>(), "vulkan");
+        TextService text = (TextService)engine.Text;
+        Assert.Equal("vulkan:61329", text.NormalizeDeviceKey(null));
+        Assert.Equal("vulkan:61329", text.NormalizeDeviceKey("vulkan"));
+        Assert.Equal("vulkan:0", text.NormalizeDeviceKey("vulkan:0"));
+        Requests.TextRequest request = new() { Device = "vulkan", Messages = [], Memory = Allowed };
+        Assert.Equal("vulkan:61329", text.ResolveAuto(null, request, preview: true).Device);
+        Assert.Throws<ArgumentException>(() => text.ResolveAuto(null, request with { Memory = Excluded }, preview: false));
+        Assert.NotSame(text.EnsureSlot(null), text.EnsureSlot("vulkan:0"));
+        using InferenceEngine pinned = new("vulkan:0");
+        Assert.Equal("vulkan:0", ((TextService)pinned.Text).NormalizeDeviceKey(null));
+    }
 
     [Theory]
     [InlineData("vulkan")]
