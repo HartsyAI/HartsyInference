@@ -23,6 +23,7 @@ idle,case-87AAE0E8336903B6,Speech,fishspeech,,1.4,unexecuted,completed,25647,444
 additional,case-4D34A1F0E2B83638,Speech,fishspeech,,1.5,unexecuted,host-unavailable,,,5843714048,29211942912
 additional,case-39E13E5A0B3DE139,Speech,gptsovits,,,unexecuted,completed,27054,1499287552,25240666112,45264306176
 additional,case-2FFCF879533D6BC5,Speech,indextts,,v1_5,unexecuted,host-unavailable,,,5734559744,29102051328
+idle,case-D07E45BF58E4E9DC,Speech,indextts,,v1_5,unexecuted,completed,319531,7559462912,16867135488,35597651968
 retry,case-25069B23DD15F88B,Speech,kokoro,,,completed,completed,12379,790147072,6386245632,16334213120
 retry,case-624DBCE07149D52F,Speech,kokoro,,,completed,completed,17352,786333696,6524067840,16588189696
 streaming,case-166FF5734A162E95,Speech,kokoro,,,completed,host-unavailable,,,3386671104,14983704576
@@ -33,7 +34,9 @@ streaming,case-40CFE47B85C98591,Speech,piper,,withheld,completed,completed,3115,
 retry,case-3213E6BC023DE445,Speech,pockettts,,,completed,completed,14215,685129728,5415972864,16734801920
 streaming,case-74616945DA21CC39,Speech,pockettts,,,completed,host-unavailable,,,3385987072,14983892992
 additional,case-E266C91A3F807276,Speech,qwen3tts,,0.6B-Base,unexecuted,host-unavailable,,,5795495936,29164765184
+idle,case-1DD5589926C69AE7,Speech,qwen3tts,,0.6B-Base,unexecuted,completed,497225,5231243264,15565049856,34175725568
 additional,case-F22980689A174600,Speech,qwen3tts,,0.6B-CustomVoice,unexecuted,host-unavailable,,,5765156864,29131419648
+idle,case-46902AE58EE7F227,Speech,qwen3tts,,0.6B-CustomVoice,unexecuted,completed,96029,5197959168,16185729024,34808692736
 additional,case-58CB44778F4A8EAE,Speech,qwen3tts,,1.7B-Base,unexecuted,host-unavailable,,,7554740224,30888488960
 additional,case-A7D82CC0DE053846,Speech,qwen3tts,,1.7B-CustomVoice,unexecuted,host-unavailable,,,7554682880,30889377792
 additional,case-03B9E93427E4F12C,Speech,qwen3tts,,1.7B-VoiceDesign,unexecuted,host-unavailable,,,7555072000,30887624704

@@ -20,6 +20,8 @@ See the [engine support matrix](../tools/MemoryCampaign/AUTO_PLACEMENT.md) and [
 
 Start with `hartsy memory status` (alias `memory devices`) to see host readings and CUDA ordinals. Use `--json` for bytes. CUDA enumeration can differ from the order shown in nvidia-smi. The inventory omits Vulkan adapters. Missing host readings are null.
 
+Use `memory plan --verbose` to see the CUDA primaries checked by text Auto, including warm choices. In JSON these appear under `placement.autoCandidates`. The search can stop at a resident fit. The final plan uses fresh readings under the slot lock. Loaded model statistics expose the original probes as `auto_candidates` and the retry reason as `upload_retry_reason` if a recoverable upload failed before generation.
+
 Omit the controls to let the engine choose. A list of two GPUs permits selection from that pair. To require a layer split on a supported text model, add `--split-mode layer`. To keep a GPU free for another process, exclude it. A reserve leaves headroom at planning time and cannot guarantee exclusive access.
 
 ```sh
@@ -53,7 +55,7 @@ For CUDA GGUF text, `--cache-weight-casts auto` keeps converted projections only
 | `--expert-cache-vram`, `--expert-cache-ram` | `expertCacheVram`, `expertCacheRam` | Limit GPU and host copies of routed experts on supported MoE paths. |
 | `--prefetch off` | `prefetch` | Disable block lookahead on supported image and video streaming paths. |
 
-Use `auto`, `on` or `off` for permissions. `on` permits a route when the loader supports it. Sizes are strings in bytes, KiB, MiB or GiB, for example `"512MiB"`. Image and video generation accept the common flags through `--retention` in the table and `--prefetch`. Use existing component or block placement flags for those models. Explicit multi-GPU image and video recipes cannot enforce per-device VRAM caps or reserves. Automatic parallelism stays on one GPU when such a budget is supplied.
+Use `auto`, `on` or `off` for permissions. `on` permits a route when the loader supports it. Sizes are strings in bytes, KiB, MiB or GiB, for example `"512MiB"`. Image and video generation accept the common flags through `--retention` in the table and `--prefetch`. Use existing component or block placement flags for those models. Explicit multi-GPU image and video recipes cannot enforce per-device VRAM caps or reserves. Automatic parallelism stays on one GPU when such a budget is supplied. A text-only shard list cannot satisfy a forced image or video split. Use explicit ordinals for secondary Vulkan devices when restricting the allowed list. A pooled DiT estimate checks the primary activation budget but still requires a fit check for each stage.
 
 The vision CLI accepts `--devices`, `--primary-device`, `--cpu-compute`, `--cpu-fallback`, `--ram-limit`, `--ram-reserve`, `--vram-limit` and `--vram-reserve`. For HTTP, use `request.memory` on native vision, vision sequence and embeddings requests, or `hartsy.memory` on `/v1/embeddings`. Vision and embedding models that use the engine's primary device validate that device against the request. To select a different primary backend on a running server, configure the engine before loading the model. These paths reject forced split or offload modes. Without a memory profile they return `Unknown` in a preview and refuse execution under a budget they cannot check. Open Vision Banana and RMBG 3.0 forward the budget to the image pipeline.
 
