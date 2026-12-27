@@ -1,9 +1,12 @@
 """Run python -B -m unittest discover -s tools/MemoryCampaign -p test_recipes.py."""
 
+import hashlib
+from io import StringIO
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import recipes
 
@@ -90,3 +93,89 @@ class RecipeTests(unittest.TestCase):
         self.write(primary.with_name("config.json"), json.dumps(release).encode())
         with self.assertRaisesRegex(ValueError, "Wrong PixVid"):
             recipes.visual(self.scan, recipes.PIXVID, self.root)
+
+    def shape_fixture(self, family):
+        folder = Path("3D") / family
+        shapes = recipes.SHAPE_PROJECTIONS if family in recipes.SHAPE else {"decoder.weight": [1]}
+        weights = self.header(folder / "model.fp16.safetensors", shapes)
+        config = self.write(folder / "config.yaml", family.encode())
+        release = (len(shapes), weights.stat().st_size, hashlib.sha256(config.read_bytes()).hexdigest())
+        return [weights, config], release
+
+    def test_catalog_shapes_retain_mini_command_and_all_inputs(self):
+        image = self.write("shapes 256.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (256).to_bytes(4, "big") * 2)
+        vae, flash = self.shape_fixture("hunyuan3d-vae-turbo")
+        for family in ("hunyuan3d", "hunyuan3d-fast", "hunyuan3d-mini", "hunyuan3d-mv", "hunyuan3d-turbo"):
+            files, release = self.shape_fixture(family)
+            with self.subTest(family=family), patch.dict(recipes.SHAPE, {family: release}), patch.object(recipes, "FLASH_VAE", flash):
+                job = recipes.catalog_case(self.scan, family, self.root, image)
+                self.assertEqual(job["Arguments"], ["3d", str(image), "--model-path", str(files[0]),
+                                                    "--steps", "1", "--grid", "16", "--seed", "42"])
+                self.assertEqual([job[k] for k in ("Root", "Backend", "Model", "Modality", "Extension")],
+                                 [str(self.root), "cpu", family, "Mesh", ".glb"])
+                if family == "hunyuan3d-turbo":
+                    files.extend(vae)
+                self.assertEqual(job["Files"], list(map(str, [image, *files])))
+                launch = 20480 if family == "hunyuan3d-mini" else 24576
+                self.assertEqual(job["HostGuard"], dict(LaunchRamMiB=launch, LaunchCommitMiB=launch + 4096,
+                                                        MinimumRamMiB=8192, MinimumCommitMiB=10240,
+                                                        WaitSeconds=0, MaximumProcessMiB=launch - 8192))
+
+    def test_turbo_requires_matching_configs_and_scanned_flash_decoder(self):
+        family = "hunyuan3d-turbo"
+        image = self.write("input.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (256).to_bytes(4, "big") * 2)
+        files, release = self.shape_fixture(family)
+        vae, flash = self.shape_fixture("hunyuan3d-vae-turbo")
+        with patch.dict(recipes.SHAPE, {family: release}), patch.object(recipes, "FLASH_VAE", flash):
+            with self.assertRaisesRegex(ValueError, "--image"):
+                recipes.catalog_case(self.scan, family, self.root)
+            vae[1].write_bytes(files[1].read_bytes())
+            with self.assertRaisesRegex(ValueError, "configuration"):
+                recipes.catalog_case(self.scan, family, self.root, image)
+            vae[0].write_bytes(b"replaced")
+            with self.assertRaisesRegex(ValueError, "stale"):
+                recipes.catalog_case(self.scan, family, self.root, image)
+
+    def test_catalog_cli_resolves_root_and_refuses_path_override(self):
+        family = "hunyuan3d-fast"
+        files, release = self.shape_fixture(family)
+        image = self.write("input.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (256).to_bytes(4, "big") * 2)
+        log = self.write("headers.jsonl", "\n".join(map(json.dumps, self.scan.values())).encode())
+        manifest = self.root / "manifest.json"
+        argv = ["recipes.py", str(log), family, str(self.root / "3D" / ".."), str(manifest), "--image", str(image)]
+        with patch.dict(recipes.SHAPE, {family: release}), patch("sys.argv", argv), patch("sys.stdout", StringIO()):
+            argv.extend(["--weights", str(files[0])])
+            with patch("sys.stderr", StringIO()) as error, self.assertRaises(SystemExit):
+                recipes.main()
+            self.assertIn("Catalog-only", error.getvalue())
+            self.assertFalse(manifest.exists())
+            del argv[-2:]
+            recipes.main()
+            job, = json.loads(manifest.read_bytes())
+            self.assertEqual(job["Root"], str(self.root))
+            self.assertEqual(job["Model"], family)
+            self.assertEqual(job["Files"], list(map(str, [image, *files])))
+
+    def test_fastframes_requires_inspected_archive_and_all_companions(self):
+        files = [self.header(path, recipes.UMT5[1] if path == recipes.UMT5[0] else {"test": [1]})
+                 for path in recipes.FASTFRAMES]
+        releases = {name: (1, path.stat().st_size) for name, path in zip(recipes.FASTFRAMES, files)}
+        with patch.dict(recipes.FASTFRAMES, releases):
+            job = recipes.catalog_case(self.scan, "fastframes-s", self.root)
+            self.assertEqual(job["Files"], list(map(str, files)))
+            self.assertEqual(job["Arguments"][2:], ["--model-path", str(files[0]), "--width", "832", "--height", "480", "--frames", "5",
+                                                    "--steps", "4", "--cfg", "1", "--seed", "42"])
+            self.assertEqual(job["Extension"], ".png")
+            self.assertEqual(job["HostGuard"]["MaximumProcessMiB"], 22528)
+            self.assertEqual(job["Modality"], "Video")
+            row = next(iter(self.scan.values()))
+            row["Status"] = "uninspected-format"
+            with self.assertRaisesRegex(ValueError, "stale"):
+                recipes.catalog_case(self.scan, "fastframes-s", self.root)
+            row.update(Status="header", Tensors=2)
+            with self.assertRaisesRegex(ValueError, "catalog release"):
+                recipes.catalog_case(self.scan, "fastframes-s", self.root)
+            row["Tensors"] = 1
+            files[-1].unlink()
+            with self.assertRaises(FileNotFoundError):
+                recipes.catalog_case(self.scan, "fastframes-s", self.root)

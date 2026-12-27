@@ -184,3 +184,37 @@ python -B -m unittest discover -s tools/MemoryCampaign
 ```
 
 The auditor matches case fingerprints using the same path spellings and file times as the runner. It checks the WAV format and decoded samples, flags duplicate audio and distinguishes an unfinished attempt from one that never ran. The checked-in [speaker table](SPEAKERS.csv) adds elapsed milliseconds, sampled process peaks and launch-time memory from each matching `result.json`. Memory columns are bytes. The table excludes the generated audio and local filesystem paths.
+
+### Hunyuan3D shape and FastFrames-S on CPU
+
+Use the current scanner's `headers.jsonl`, a trusted catalog installation and a new manifest filename per case. Run one case at a time. The recipes pin the primary checkpoint under the supplied root and include companion files in the resume key. Omit `--weights`. From the repository root, set `$cli` to the CLI executable and run the following in a dedicated PowerShell session.
+
+```powershell
+$env:DOTNET_PROCESSOR_COUNT = '2'
+$headers = 'artifacts/memory/scan/headers.jsonl'
+$root = 'E:/Models/HartsyInference'
+$image = 'tests/HartsyInference.LLM.Tests/Fixtures/MossVl/Preprocess/shapes_256x256.png'
+$manifest = 'artifacts/memory/shape-fast.json'
+python -B tools/MemoryCampaign/recipes.py $headers hunyuan3d-fast $root $manifest --image $image
+if ($LASTEXITCODE -ne 0) { throw 'Shape preflight failed' }
+dotnet run -c Release -f net10.0 --project tools/MemoryCampaign -- run $cli $manifest artifacts/memory/shape-fast
+```
+
+The shape choices are `hunyuan3d`, `hunyuan3d-fast`, `hunyuan3d-mini`, `hunyuan3d-mv` and `hunyuan3d-turbo`. Each uses one PNG up to 512 × 512, one step, grid 16 and seed 42. MV uses only the front view. Each build needs its stock `config.yaml`. Turbo also needs the FlashVDM decoder and configuration in `3D/hunyuan3d-vae-turbo`.
+
+```powershell
+$manifest = 'artifacts/memory/fastframes-s.json'
+python -B tools/MemoryCampaign/recipes.py $headers fastframes-s $root $manifest
+if ($LASTEXITCODE -ne 0) { throw 'Video preflight failed' }
+dotnet run -c Release -f net10.0 --project tools/MemoryCampaign -- run $cli $manifest artifacts/memory/fastframes-s
+```
+
+FastFrames-S needs a successful PyTorch header scan for `framewise-2step.pt` and safetensors scans for the KV refiner, pixel decoder and scaled FP8 umT5. Rescan if the archive was marked `uninspected-format`. Check for five 832 × 480 files named `frame_0001.png` through `frame_0005.png` in the trial's frame directory. MP4 muxing is optional. The runner checks for a successful exit and at least one nonempty matching file anywhere under the trial. Verify frame count, GLB geometry and quality separately.
+
+| Case | Launch RAM / Windows commit | Process stop | Timeout |
+|---|---|---|---|
+| Mini | 20 / 24 GiB | 12 GiB | 20 min |
+| Other shape builds | 24 / 28 GiB | 16 GiB | 20 min |
+| FastFrames-S | 30 / 34 GiB | 22 GiB | 60 min |
+
+These trials skip immediately without launch headroom. The [sampled guards](#shared-machines) stop a worker below 8 GiB free RAM or 10 GiB free Windows commit, or when either process reading reaches its threshold. Peaks may overshoot between samples. The thresholds are trial limits. Complete generation peaks remain unverified for the larger builds.

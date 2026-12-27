@@ -2,7 +2,8 @@
 
 Run recipes.py HEADERS FAMILY MODELS_ROOT NEW_MANIFEST. Supply --weights to
 override the primary file for image, video or vision. This lets a checkpoint
-live outside the root that supplies its side models. Use --image for vision.
+live outside the root that supplies its side models. Use --image for vision
+or Hunyuan3D shape. Hunyuan3D and FastFrames-S use catalog paths only.
 Speech enumerates installed English voices. Set ESPEAK_DATA_DIR for Kokoro and
 keep it unchanged when running the CLI. An explicit --voice limits the sweep.
 
@@ -14,6 +15,7 @@ not the engine forecast. One-step generations check execution, not quality.
 
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -61,16 +63,30 @@ def tensors(scan, path, expected):
     return header
 
 
-def case(family, root, modality, files, arguments, extension, launch, timeout):
+def case(family, root, modality, files, arguments, extension, launch, timeout, process_limit=None):
     paths = list(dict.fromkeys(files))
     for path in paths:
         require(path.is_file() and path.stat().st_size > 0, f"Missing asset {path}")
-    idle = modality in ("Image", "Video")
+    idle = modality in ("Image", "Video", "Mesh")
+    guard = dict(LaunchRamMiB=launch, LaunchCommitMiB=launch + (4096 if idle else 2048),
+                 MinimumRamMiB=8192 if idle else 3072, MinimumCommitMiB=10240 if idle else 5120,
+                 WaitSeconds=0)
+    if process_limit is not None:
+        guard["MaximumProcessMiB"] = process_limit
     return dict(Modality=modality, Model=family, Root=str(root), Files=list(map(str, paths)),
                 Arguments=arguments, Extension=extension, Backend="cpu", TimeoutSeconds=timeout,
-                HostGuard=dict(LaunchRamMiB=launch, LaunchCommitMiB=launch + (4096 if idle else 2048),
-                               MinimumRamMiB=8192 if idle else 3072,
-                               MinimumCommitMiB=10240 if idle else 5120, WaitSeconds=0))
+                HostGuard=guard)
+
+
+def png_input(image):
+    require(image and image.is_file(), "Supply --image with a local PNG")
+    image = image.resolve(strict=True)
+    with image.open("rb") as stream:
+        prefix = stream.read(24)
+    require(len(prefix) == 24 and prefix[:16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+            and all(0 < int.from_bytes(prefix[n:n+4], "big") <= 512 for n in (16, 20)),
+            "Use a PNG no larger than 512 x 512")
+    return image
 
 
 def pocket_voice(scan, path):
@@ -151,6 +167,64 @@ FLUX_VAE = ("VAE/Flux/ae.safetensors", {"decoder.conv_in.weight": [512, 16, 3, 3
 FLUX2_VAE = ("VAE/Flux/flux2-vae.safetensors", {"bn.running_mean": [128]})
 UMT5 = ("text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors", {"shared.weight": [256384, 4096]})
 PIXVID = "pixvid-t2v-1p3b-480p"
+# Catalog shape builds share projection shapes. The host guard covers the scanned releases
+# below only (descriptor count, file bytes, ModelCatalog's config.yaml SHA-256).
+SHAPE = {
+    "hunyuan3d": (1645, 4928151562, "70bbfcdd18b9686ee56fe011c3a059b222eae1f5450f904577c50f0e107a8a53"),
+    "hunyuan3d-fast": (1649, 4930777530, "705d55128ebced9fa35a310e6819a3c1de99483cccd5eda21a697e6b4e5dcce7"),
+    "hunyuan3d-mini": (1325, 3819958234, "cabcba7f6115752c8fe5b370e12bf714936f70377a8a80f151872f76c2d64609"),
+    "hunyuan3d-mv": (1645, 4928151562, "315fd5bf601d1d103130b9fda202f1bd28eda495e68ed1621bc823d5519c5e5b"),
+    "hunyuan3d-turbo": (1649, 4930777530, "4712421fe32d57c678be3be2b608acdb8871985f0b81646a883d136abc63feb7"),
+}
+FLASH_VAE = (262, 407410402, "91355c5acc412149996d19dbe46040d10fab888efd8bb910c76bad3a550f6ceb")
+SHAPE_PROJECTIONS = {"model.cond_in.weight": [1024, 1536], "model.latent_in.weight": [1024, 64],
+                     "model.final_layer.linear.weight": [64, 1024]}
+FASTFRAMES = {
+    "FastFrames/fastframes-s/framewise-2step.pt": (825, 5676220819),
+    "FastFrames/fastframes-s/kv_refiner.safetensors": (66, 692418448),
+    "FastFrames/fastframes-s/pixel_decoder.safetensors": (31, 255494944),
+    UMT5[0]: (412, 6735906897),
+}
+
+
+def release_weight(scan, path, count, size):
+    # Use the engine's restricted reader report even for PyTorch. Never deserialize a pickle here.
+    row = scanned(scan, path, "header")
+    require((row["Tensors"], row["Bytes"]) == (count, size), f"Unexpected catalog release for {path}")
+    return path
+
+
+def shape_files(scan, folder, release):
+    count, size, digest = release
+    weights = release_weight(scan, folder / "model.fp16.safetensors", count, size)
+    config = folder / "config.yaml"
+    require(config.stat().st_size <= 1 << 20 and hashlib.sha256(config.read_bytes()).hexdigest() == digest,
+            f"Expected catalog configuration in {config}")
+    return [weights, config]
+
+
+def catalog_case(scan, family, root, image=None):
+    if family == "fastframes-s":
+        require(image is None, "FastFrames-S is text-only")
+        files = [release_weight(scan, root / path, *release) for path, release in FASTFRAMES.items()]
+        tensors(scan, root / UMT5[0], UMT5[1])
+        # The first two latent frames exercise the initial pass and the causal frame cache.
+        args = ["video", "A blue ball on a white table.", "--model-path", str(files[0]), "--width", "832", "--height", "480",
+                "--frames", "5", "--steps", "4", "--cfg", "1", "--seed", "42"]
+        return case(family, root, "Video", files, args, ".png", 30720, 3600, process_limit=22528)
+
+    image = png_input(image)
+    files = shape_files(scan, root / "3D" / family, SHAPE[family])
+    tensors(scan, files[0], SHAPE_PROJECTIONS)
+    if family == "hunyuan3d-turbo":
+        files.extend(shape_files(scan, root / "3D/hunyuan3d-vae-turbo", FLASH_VAE))
+    # Pin the file in case a same-named directory shadows the selector in the worker's cwd.
+    # CaseRunner still supplies the catalog ID for FlashVDM. MV can use the front view alone.
+    args = ["3d", str(image), "--model-path", str(files[0]), "--steps", "1", "--grid", "16", "--seed", "42"]
+    launch = 20480 if family == "hunyuan3d-mini" else 24576
+    return case(family, root, "Mesh", [image, *files], args, ".glb", launch, 1200, process_limit=launch - 8192)
+
+
 PROFILES = {
     "depthpro2-s": Profile("Vision/DepthPro2-S/model.safetensors",
                            {"decoder.convs.0.weight": [64, 48, 3, 3], "head.4.weight": [1, 32, 1, 1],
@@ -186,13 +260,7 @@ def visual(scan, family, root, weights=None, image=None):
     files = [primary]
     options = ["--model-path", str(primary)]
     if family in ("da3-s", "depthpro2-s"):
-        require(image and image.is_file(), "Supply --image for a depth estimate")
-        image = image.resolve(strict=True)
-        with image.open("rb") as stream:
-            prefix = stream.read(24)
-        require(prefix[:8] == b"\x89PNG\r\n\x1a\n" and len(prefix) == 24
-                and all(0 < int.from_bytes(prefix[n:n+4], "big") <= 512 for n in (16, 20)),
-                "Use a PNG no larger than 512 x 512")
+        image = png_input(image)
         if family == "da3-s":
             require(any(header.get(f"model.backbone.{layout}.camera_token", {}).get("shape") == [1, 2, 384]
                         for layout in ("pretrained", "embeddings")), "Expected DA3 small or its Comfy repack")
@@ -225,7 +293,7 @@ def visual(scan, family, root, weights=None, image=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("headers", type=Path)
-    parser.add_argument("family", choices=["pockettts", "kokoro", *PROFILES])
+    parser.add_argument("family", choices=["pockettts", "kokoro", *PROFILES, *SHAPE, "fastframes-s"])
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--voice")
@@ -236,7 +304,10 @@ def main():
         scan = observations(args.headers)
         root = args.root.resolve(strict=True)
         require(root.is_dir(), "Expected a model root")
-        if args.family in PROFILES:
+        if args.family in SHAPE or args.family == "fastframes-s":
+            require(args.weights is None and args.voice is None, "Catalog-only profile: omit --weights and --voice")
+            jobs = [catalog_case(scan, args.family, root, args.image)]
+        elif args.family in PROFILES:
             require(args.voice is None, "--voice applies only to speech")
             jobs = [visual(scan, args.family, root, args.weights, args.image)]
         else:
