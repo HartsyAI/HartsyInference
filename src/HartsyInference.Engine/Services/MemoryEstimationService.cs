@@ -548,7 +548,12 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         string arch = TextService.PeekArchitecture(path);
         if (GgufRouteAdmission.ValidateCurrent(path, arch, device, shards, _engine.Placement.TensorParallelDegree,
             input, slot) is string unsupported)
+        {
+            if (device == "cpu" && arch == LLM.Models.MossVl.MossVlConfig.ModelType && slot?.LoadedPath != path
+                && MossVlCpuProfile.Read(path) is { } moss)
+                return moss.Preview(_engine.HostMemoryProbe(), input.Memory ?? new MemoryPolicy(), tier);
             return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Reason = unsupported };
+        }
         if (keys.Length > 1 && (LLM.Ssm.SsmLanguageModel.IsSsmArchitecture(arch) && !LLM.Ssm.SsmLanguageModel.SupportsLayerSplit(arch) || _engine.Placement.TensorParallelDegree > 1
             || keys.Any(static key => BackendFactory.Kind(key) != "cuda")))
             return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier,

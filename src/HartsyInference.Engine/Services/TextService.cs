@@ -2380,6 +2380,8 @@ public sealed partial class TextService : ITextService, IDisposable
         if (placement is { Feasible: false }) throw new HartsyInferenceException(placement.Reason);
         TextPlacement? hybridPlan = hybrid ? placement : null;
         if (!qwen4 && placement?.Mode == TextPlacementMode.Offload) attempted = (placement, false);
+        using MemoryReservation? mossCopies = deviceKey == "cpu" && architecture0 == LLM.Models.MossVl.MossVlConfig.ModelType
+            ? MossVlCpuProfile.Reserve(path, _engine.HostMemoryProbe(), policy, cancel) : null;
         cancel.ThrowIfCancellationRequested();
         UnloadSlot(slot, reclaim: true);
         if (placement is not null && replaceable > 0)
@@ -2395,6 +2397,12 @@ public sealed partial class TextService : ITextService, IDisposable
         // MOSS-VL's cross-attention decoder and in-file vision tower have their own loader; it runs on one device.
         if (string.Equals(architecture0, LLM.Models.MossVl.MossVlConfig.ModelType, StringComparison.Ordinal))
         {
+            if (mossCopies is not null)
+            {
+                HostMemoryReading machine = _engine.HostMemoryProbe();
+                mossCopies.Recheck("host", machine.LoadRoom(allowStorage: true));
+                mossCopies.Recheck("commit", machine.AvailableCommitBytes);
+            }
             LoadMossVl(slot, deviceKey, path, request);
             return;
         }
