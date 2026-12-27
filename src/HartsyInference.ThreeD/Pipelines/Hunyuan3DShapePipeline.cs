@@ -159,14 +159,35 @@ public sealed unsafe class Hunyuan3DShapePipeline : ThreeDPipelineBase
 
     private static void Release<T>(List<T> owned, bool failed) where T : IDisposable
     {
-        Exception? first = null;
+        Cleanup cleanup = new();
         for (int i = owned.Count - 1; i >= 0; i--)
-        {
-            try { owned[i].Dispose(); }
-            catch (Exception error) { first ??= error; }
-        }
+            cleanup.Dispose(owned[i]);
         owned.Clear();
-        if (!failed && first is not null) ExceptionDispatchInfo.Capture(first).Throw();
+        cleanup.Finish(completed: !failed);
+    }
+
+    // Attempt every release. Only surface a cleanup failure if the operation itself succeeded.
+    private struct Cleanup
+    {
+        private Exception? _first;
+        internal readonly bool Failed => _first is not null;
+
+        internal void Dispose(IDisposable? resource)
+        {
+            try { resource?.Dispose(); }
+            catch (Exception error) { _first ??= error; }
+        }
+
+        internal void Run(Action action)
+        {
+            try { action(); }
+            catch (Exception error) { _first ??= error; }
+        }
+
+        internal readonly void Finish(bool completed)
+        {
+            if (completed && _first is not null) ExceptionDispatchInfo.Capture(_first).Throw();
+        }
     }
 
     /// <summary>Generates a mesh from a single conditioning image; <paramref name="cancel"/> stops the denoising loop between steps and the VAE decode between chunks.</summary>
@@ -316,21 +337,27 @@ public sealed unsafe class Hunyuan3DShapePipeline : ThreeDPipelineBase
                 // The last step has zero width, so its velocity cannot change the latent.
                 float t = Hunyuan3DFlowSchedule.DitTimestep(sigmas[k]);
                 evaluations++;
-                if (unconditional is null)
+                Tensor vCond = conditional(latents, t);
+                Tensor? vUncond = null;
+                bool updated = false;
+                try
                 {
-                    Tensor velocity = conditional(latents, t);
-                    backend.GuidedEulerStep(latents, velocity, velocity, GuidedEulerSpec.Lerp(1f, dt));
-                    velocity.Dispose();
+                    if (unconditional is null)
+                        backend.GuidedEulerStep(latents, vCond, vCond, GuidedEulerSpec.Lerp(1f, dt));
+                    else
+                    {
+                        vUncond = unconditional(latents, t);
+                        // Device-resident CFG and ascending Euler keep both velocities on the GPU.
+                        backend.GuidedEulerStep(latents, vCond, vUncond, GuidedEulerSpec.Lerp(guidance, dt));
+                    }
+                    updated = true;
                 }
-                else
+                finally
                 {
-                    Tensor vCond = conditional(latents, t);
-                    Tensor vUncond = unconditional(latents, t);
-                    // Device-resident CFG + ascending Euler (z += dt·(uncond + cfg·(cond−uncond))): `latents` stays on the GPU across the whole loop, with no per-step D2H drain of the two
-                    // velocities (the graph replays stay async; the stream drains only once, at the post-loop scale-factor readback).
-                    backend.GuidedEulerStep(latents, vCond, vUncond, GuidedEulerSpec.Lerp(guidance, dt));
-                    vCond.Dispose();
-                    vUncond.Dispose();
+                    Cleanup cleanup = new();
+                    cleanup.Dispose(vCond);
+                    cleanup.Dispose(vUncond);
+                    cleanup.Finish(updated);
                 }
             }
 
@@ -355,64 +382,76 @@ public sealed unsafe class Hunyuan3DShapePipeline : ThreeDPipelineBase
         // 1. Image(s) → DINOv2 conditioning tokens [1, seq, condDim].
         ConditionPair conditioning = encode();
         Tensor cond = conditioning.Cond;
-        Hunyuan3DDebugDump.Dump("cond", cond);
-        Probe("dinov2-cond");
-        // Zero (null) conditioning for CFG; guidance-distilled checkpoints take the guidance as an embedding instead.
-        Tensor? uncond = _cfg.GuidanceEmbed ? null : conditioning.Uncond ?? new(cond.Shape, DType.F32);
-        if (_cfg.GuidanceEmbed)
-            conditioning.Uncond?.Dispose();
-
-        // 2. Flow-match denoise the VecSet latent (hy3dgen FlowMatchEulerDiscreteScheduler, shift 1): ascending sigmas,
-        //    prev = x + (sigma_next − sigma)·v, initial latent = pure noise.
-        float[] sigmas = Hunyuan3DFlowSchedule.Sigmas(steps, _cfg.Scheduler, _cfg.PcmTimesteps);
-
-        Tensor latents = SeedGenerator.CreateNoise(new TensorShape(1, _cfg.LatentTokens, _cfg.LatentChannels), seed);
-        int evaluations = 0;
+        Tensor? uncond = conditioning.Uncond, latents = null;
+        bool loadingDit = false, denoised = false;
+        int evaluations;
         try
         {
+            Hunyuan3DDebugDump.Dump("cond", cond);
+            Probe("dinov2-cond");
+            // Guidance-distilled checkpoints take the guidance as an embedding.
+            if (_cfg.GuidanceEmbed)
+            {
+                uncond = null;
+                conditioning.Uncond?.Dispose();
+            }
+            else uncond ??= new(cond.Shape, DType.F32);
+
+            // 2. Flow-match denoise the VecSet latent (hy3dgen FlowMatchEulerDiscreteScheduler, shift 1).
+            float[] sigmas = Hunyuan3DFlowSchedule.Sigmas(steps, _cfg.Scheduler, _cfg.PcmTimesteps);
+            latents = SeedGenerator.CreateNoise(new TensorShape(1, _cfg.LatentTokens, _cfg.LatentChannels), seed);
+            loadingDit = true;
             Backend.PreloadWeights(_dit.EnumerateWeights());
             evaluations = Integrate(Backend, latents, sigmas,
                 (x, t) => uncond is null ? _dit.Forward(Backend, x, cond, t, guidance) : _dit.Forward(Backend, x, cond, t),
                 uncond is null ? null : (x, t) => _dit.Forward(Backend, x, uncond, t),
                 guidance, k => onProgress?.Invoke(new GenerationProgress(k, steps, 0)), cancel);
             Backend.Sync();
-        }
-        catch
-        {
-            // A cancelled or failed run frees what it holds: the denoiser's device weights, the conditioning and the latents.
-            try { Backend.Sync(); } catch (Exception) { /* the cleanup below still runs */ }
-            latents.Dispose();
-            throw;
+            denoised = true;
         }
         finally
         {
-            // The conditioning goes first so a failure while freeing the weights cannot leak it (or hide the original error with a leak behind it).
-            cond.Dispose();
-            uncond?.Dispose();
-            _dit.InvalidateStepGraph(Backend);   // before the weights go: a captured step graph holds their addresses
-            Backend.FreeWeights(_dit.EnumerateWeights());
+            Cleanup cleanup = new();
+            if (loadingDit && !denoised) cleanup.Run(Backend.Sync);
+            cleanup.Dispose(cond);
+            cleanup.Dispose(uncond);
+            if (loadingDit)
+            {
+                // A captured step graph holds the weights' addresses.
+                cleanup.Run(() => _dit.InvalidateStepGraph(Backend));
+                cleanup.Run(() => Backend.FreeWeights(_dit.EnumerateWeights()));
+            }
+            if (!denoised || cleanup.Failed) cleanup.Dispose(latents);
+            cleanup.Finish(denoised);
         }
-        Probe($"dit-loop ({evaluations} evals x{(_cfg.GuidanceEmbed ? 1 : 2)})");
 
         // 3. Scale the denoised latent (latents /= scale_factor), then ShapeVAE decode → occupancy → mesh.
-        Tensor scaled = new(latents.Shape, DType.F32);
-        Backend.Scale(scaled, latents, 1f / _vae.Config.VaeScaleFactor);
-        latents.Dispose();
-        latents = scaled;
-
+        Tensor? scaled = null;
+        bool loadingVae = false, decoded = false;
         float iso = requestIso != 0f ? requestIso : _cfg.IsoLevel;
         ScalarField3D field;
         try
         {
+            Probe($"dit-loop ({evaluations} evals x{(_cfg.GuidanceEmbed ? 1 : 2)})");
+            scaled = new(latents.Shape, DType.F32);
+            Backend.Scale(scaled, latents, 1f / _vae.Config.VaeScaleFactor);
+            Tensor source = latents;
+            latents = null;
+            source.Dispose();
+            loadingVae = true;
             Backend.PreloadWeights(_vae.EnumerateWeights());
             field = _flashVdm
-                ? _vae.DecodeFlashVdm(Backend, latents, gridRes, _cfg.BoundingBox, -iso, cancel)   // upstream passes mc_level here, which centres the band at logit -mc_level
-                : _vae.Decode(Backend, latents, gridRes, _cfg.BoundingBox, cancel: cancel);
+                ? _vae.DecodeFlashVdm(Backend, scaled, gridRes, _cfg.BoundingBox, -iso, cancel)   // upstream passes mc_level here, which centres the band at logit -mc_level
+                : _vae.Decode(Backend, scaled, gridRes, _cfg.BoundingBox, cancel: cancel);
+            decoded = true;
         }
         finally
         {
-            Backend.FreeWeights(_vae.EnumerateWeights());
-            latents.Dispose();
+            Cleanup cleanup = new();
+            if (loadingVae) cleanup.Run(() => Backend.FreeWeights(_vae.EnumerateWeights()));
+            cleanup.Dispose(latents);
+            cleanup.Dispose(scaled);
+            cleanup.Finish(decoded);
         }
         Probe($"vae-decode ({gridRes}^3)");
 

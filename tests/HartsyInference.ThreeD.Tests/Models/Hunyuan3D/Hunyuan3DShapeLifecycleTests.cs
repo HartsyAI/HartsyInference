@@ -109,18 +109,125 @@ public sealed class Hunyuan3DShapeLifecycleTests : IDisposable
     public class FailingBackend : DispatchProxy
     {
         public int Releases { get; private set; }
+        public Action<string, object?[]?>? OnCall { get; set; }
 
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {
-            if (targetMethod!.Name == nameof(IBackend.PreloadWeights)) throw new InvalidOperationException("preload failed");
-            if (targetMethod.Name == nameof(IBackend.FreeWeights))
+            string method = targetMethod!.Name;
+            if (method == nameof(IBackend.FreeWeights)) Releases++;
+            if (OnCall is not null) OnCall(method, args);
+            else
             {
-                Releases++;
-                throw new InvalidOperationException("cleanup failed");
+                if (method == nameof(IBackend.PreloadWeights)) throw new InvalidOperationException("preload failed");
+                if (method == nameof(IBackend.FreeWeights)) throw new InvalidOperationException("cleanup failed");
             }
             return targetMethod.ReturnType == typeof(void) || !targetMethod.ReturnType.IsValueType
                 ? null : Activator.CreateInstance(targetMethod.ReturnType);
         }
+    }
+
+    private sealed class RecordingDit : IHunyuan3DDenoiser
+    {
+        internal Tensor? Latents { get; private set; }
+        internal List<Tensor> Velocities { get; } = [];
+        internal bool Invalidated { get; private set; }
+        internal bool FailReset { get; init; }
+
+        public IEnumerable<Tensor> EnumerateWeights() => [];
+        public Tensor Forward(IBackend backend, Tensor latent, Tensor cond, float timestep, float? guidance = null)
+        {
+            Latents = latent;
+            Tensor velocity = new(latent.Shape, DType.F32);
+            Velocities.Add(velocity);
+            return velocity;
+        }
+
+        public void InvalidateStepGraph(IBackend backend)
+        {
+            Invalidated = true;
+            if (FailReset) throw new InvalidOperationException("graph reset failed");
+        }
+    }
+
+    private static void AssertDisposed(Tensor tensor) =>
+        Assert.Throws<ObjectDisposedException>(() => { _ = tensor.AsReadOnlySpan<float>(); });
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DenoiserCleanupAttemptsEveryReleaseAndPreservesTheFirstFailure(bool cancel)
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, FailingBackend>();
+        FailingBackend calls = (FailingBackend)backend;
+        using CancellationTokenSource stop = new();
+        RecordingDit dit = new() { FailReset = true };
+        calls.OnCall = (method, _) =>
+        {
+            if (method == nameof(IBackend.Sync) && stop.IsCancellationRequested) throw new InvalidOperationException("sync failed");
+            if (method == nameof(IBackend.FreeWeights)) throw new InvalidOperationException("free failed");
+        };
+        using Hunyuan3DShapePipeline pipeline = new(backend, new Dinov2VisionEncoder(Preset), dit, new Hunyuan3DShapeVae(Config), Config);
+        Tensor cond = new(new TensorShape(1, 1, 4), DType.F32), uncond = new(cond.Shape, DType.F32);
+        if (cancel) cond.SetGpuBinding(1, () => { }, () => throw new InvalidOperationException("condition cleanup failed"));
+        void Run() => pipeline.SampleConditioned(() => new(cond, uncond), 42, 2, 1, 8, 0,
+            _ => { if (cancel) stop.Cancel(); }, stop.Token);
+
+        if (cancel) Assert.Equal(stop.Token, Assert.Throws<OperationCanceledException>(Run).CancellationToken);
+        else Assert.Equal("graph reset failed", Assert.Throws<InvalidOperationException>(Run).Message);
+        Assert.True(dit.Invalidated);
+        Assert.Equal(1, calls.Releases);
+        AssertDisposed(cond);
+        AssertDisposed(uncond);
+        AssertDisposed(dit.Latents!);
+        Assert.All(dit.Velocities, AssertDisposed);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FailedScaleOrVaePreloadReleasesBothLatents(bool failScale)
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, FailingBackend>();
+        FailingBackend calls = (FailingBackend)backend;
+        RecordingDit dit = new();
+        Tensor? scaled = null;
+        calls.OnCall = (method, args) =>
+        {
+            if (method == nameof(IBackend.Scale))
+            {
+                scaled = (Tensor)args![0]!;
+                if (failScale) throw new InvalidOperationException("scale failed");
+            }
+            if (scaled is not null && method == nameof(IBackend.PreloadWeights)) throw new InvalidOperationException("VAE preload failed");
+            if (scaled is not null && method == nameof(IBackend.FreeWeights)) throw new InvalidOperationException("VAE cleanup failed");
+        };
+        using Hunyuan3DShapePipeline pipeline = new(backend, new Dinov2VisionEncoder(Preset), dit, new Hunyuan3DShapeVae(Config), Config);
+        Tensor cond = new(new TensorShape(1, 1, 4), DType.F32);
+        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() =>
+            pipeline.SampleConditioned(() => new(cond, null), 42, 1, 1, 8, 0, null));
+        Assert.Equal(failScale ? "scale failed" : "VAE preload failed", error.Message);
+        Assert.Equal(failScale ? 1 : 2, calls.Releases);
+        AssertDisposed(cond);
+        AssertDisposed(dit.Latents!);
+        AssertDisposed(scaled!);
+    }
+
+    [Fact]
+    public void FailedEulerStepDisposesBothVelocitiesWithoutHidingTheFailure()
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, FailingBackend>();
+        ((FailingBackend)backend).OnCall = (method, _) =>
+        {
+            if (method == nameof(IBackend.GuidedEulerStep)) throw new InvalidOperationException("Euler step failed");
+        };
+        using Tensor latents = new(new TensorShape(1), DType.F32);
+        Tensor cond = new(latents.Shape, DType.F32), uncond = new(latents.Shape, DType.F32);
+        cond.SetGpuBinding(1, () => { }, () => throw new InvalidOperationException("velocity cleanup failed"));
+        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() =>
+            Hunyuan3DShapePipeline.Integrate(backend, latents, [0f, 1f], (_, _) => cond, (_, _) => uncond, 1));
+        Assert.Equal("Euler step failed", error.Message);
+        AssertDisposed(cond);
+        AssertDisposed(uncond);
     }
 
     [Fact]
