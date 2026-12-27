@@ -1,0 +1,190 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Registry;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Tests.PlacementChecks;
+using HartsyInference.Vision.Segmentation;
+
+namespace HartsyInference.Engine.Tests.Services;
+
+/// <summary>Exercise the standalone SAM 3 route and its process-wide reservations without opening real weights.</summary>
+[Collection(GlobalLogSink.Name)]
+public sealed class Sam3VisionServiceTests : IDisposable
+{
+    private readonly string _directory = Directory.CreateTempSubdirectory("sam3-").FullName;
+    private readonly InferenceEngine _engine = new("cpu") { HostMemoryProbe = () => Room };
+    private readonly List<Runner> _loaded = [];
+    private static HostMemoryReading Room => new(1L << 30, 1L << 29, 1L << 29);
+    private static HostMemoryReading Full => new(1L << 30, 0, 0);
+    private static VisionRequest Work => new()
+    {
+        Mode = VisionMode.Segment,
+        Prompt = "red square",
+        Image = new ImageData { Width = 2, Height = 1, Rgb = [255, 0, 0, 0, 0, 255] },
+    };
+
+    private ModelSpec Local()
+    {
+        string path = Path.Combine(_directory, "sam3.pt");
+        File.WriteAllBytes(path, [1]);
+        _engine.VisionInternal.Sam3Loader = (config, file) =>
+        {
+            Assert.Equal(path, file);
+            Assert.Equal(1008, config.ImageSize);
+            Assert.Equal(288, config.MaskResolution);
+            Runner runner = new(config.ScoreThreshold);
+            _loaded.Add(runner);
+            return runner;
+        };
+        return ModelResolver.Resolve("sam3", _directory, Modality.Vision);
+    }
+
+    [Fact]
+    public async Task DirectoryAndCanonicalFileReuseDefaultsAndReturnPairedMasksAndBoxes()
+    {
+        ModelSpec spec = Local();
+        Assert.True(spec.Catalog!.CliDrivable);
+        VisionResult result = await _engine.Vision.RunAsync(spec, Work);
+        ImageData mask = Assert.Single(result.Masks!);
+        Assert.Equal((2, 1), (mask.Width, mask.Height));
+        Assert.Equal(new byte[] { 255, 255, 255, 0, 0, 0 }, mask.Rgb);
+        Detection box = Assert.Single(result.Detections!);
+        Assert.Equal("red square", box.Label);
+        Assert.Equal(0.9f, (float)box.Score);
+        Assert.Equal((0, 0, 1, 1), (box.X, box.Y, box.Width, box.Height));
+        Runner runner = Assert.Single(_loaded);
+        Assert.Equal(0.25f, runner.Threshold);
+        Assert.Throws<ObjectDisposedException>(() => runner.Input!.AsReadOnlySpan<float>().ToArray());
+
+        ModelSpec file = ModelResolver.Resolve(Path.Combine(_directory, "sam3.pt"), null, Modality.Vision);
+        runner.Empty = true;
+        VisionResult empty = await _engine.Vision.RunAsync(file, Work);
+        Assert.Empty(empty.Masks!);
+        Assert.Empty(empty.Detections!);
+        Assert.Equal(2, runner.Calls);
+        Assert.Single(_loaded);
+        Assert.Equal(1, _engine.VisionInternal.CachedModelCount);
+        _engine.FreeMemory();
+        Assert.Equal(1, runner.Releases);
+        Assert.Equal(0, _engine.VisionInternal.CachedModelCount);
+    }
+
+    [Fact]
+    public async Task RejectsWrongOperationMissingPromptAndUnsupportedLimitBeforeLoading()
+    {
+        ModelSpec spec = Local();
+        await Assert.ThrowsAsync<ArgumentException>(() => _engine.Vision.RunAsync(spec, Work with { Mode = VisionMode.Embed }));
+        await Assert.ThrowsAsync<ArgumentException>(() => _engine.Vision.RunAsync(spec, Work with { Prompt = " " }));
+        await Assert.ThrowsAsync<FileNotFoundException>(() => _engine.Vision.RunAsync(spec with { LocalPath = null }, Work));
+        await Assert.ThrowsAsync<ArgumentException>(() => _engine.Vision.RunAsync(spec, Work with { Memory = new() { CpuCompute = "off" } }));
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => _engine.Vision.RunAsync(spec, Work with { Memory = new() { RamLimit = "1MiB" } }));
+        await Assert.ThrowsAsync<NotSupportedException>(() => _engine.Vision.RunAsync(spec, Work with { Memory = new() { RamLimit = "1GiB" } }));
+        ModelSpec file = ModelResolver.Resolve(Path.Combine(_directory, "sam3.pt"), null, Modality.Vision);
+        MemoryEstimateRequest preview = new(2, 1) { Memory = new() { Retention = "unload" } };
+        MemoryFit fit = await _engine.MemoryEstimation.AssessAsync(file, preview);
+        Assert.Equal(MemoryFitVerdict.Unknown, fit.Verdict);
+        await Assert.ThrowsAsync<ArgumentException>(() => _engine.MemoryEstimation.AssessAsync(file, preview with { Batch = 2 }));
+        Assert.Empty(_loaded);
+    }
+
+    [Fact]
+    public async Task AutoExecutesOnCpuAndPreservesForcedConstraints()
+    {
+        ModelSpec spec = Local();
+        using InferenceEngine auto = new("auto") { HostMemoryProbe = () => Room };
+        auto.VisionInternal.Sam3Loader = _engine.VisionInternal.Sam3Loader;
+        MemoryEstimateRequest work = new(2, 1) { Memory = new() { RamLimit = "1MiB" } };
+        MemoryFit fit = await auto.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Infeasible, fit.Verdict);
+        Assert.Equal((2L + 1008 * 1008) * 12, fit.Estimate!.PeakResidentBytes);
+        Assert.Null(fit.Host!.Load);
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => auto.Vision.RunAsync(spec, Work with { Memory = work.Memory }));
+        await Assert.ThrowsAsync<ArgumentException>(() => auto.Vision.RunAsync(spec, Work with { Memory = new() { CpuFallback = "off" } }));
+        using InferenceEngine gpu = new("cuda:0");
+        await Assert.ThrowsAsync<NotSupportedException>(() => gpu.Vision.RunAsync(spec, Work));
+        Assert.Empty(_loaded);
+        await auto.Vision.RunAsync(spec, Work);
+        Assert.Equal(1, Assert.Single(_loaded).Calls);
+    }
+
+    [Fact]
+    public async Task RefusedAdmissionPreservesWarmEntryUntilExplicitUnload()
+    {
+        ModelSpec spec = Local();
+        (long, long) pending = MemoryReservation.PendingHost();
+        await _engine.Vision.RunAsync(spec, Work);
+        Runner runner = Assert.Single(_loaded);
+        VisionRequest unload = Work with { Memory = new() { Retention = "unload" } };
+        _engine.HostMemoryProbe = () => Full;
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => _engine.Vision.RunAsync(spec, unload with { Threshold = 0.5 }));
+        int probes = 0;
+        _engine.HostMemoryProbe = () => ++probes == 1 ? Room : Full;
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => _engine.Vision.RunAsync(spec, unload));
+        Assert.Equal(0, runner.Releases);
+        Assert.Equal(2, runner.Calls);
+        _engine.HostMemoryProbe = () => Room;
+        await _engine.Vision.RunAsync(spec, unload);
+        Assert.Single(_loaded);
+        Assert.Equal(3, runner.Calls);
+        Assert.Equal(1, runner.Releases);
+        Assert.Equal(0, _engine.VisionInternal.CachedModelCount);
+        Assert.Equal(pending, MemoryReservation.PendingHost());
+    }
+
+    [Fact]
+    public async Task FailedColdPackingAndFailedWarmForwardReleaseTheRunnerAndReservation()
+    {
+        ModelSpec spec = Local();
+        (long, long) pending = MemoryReservation.PendingHost();
+        int probes = 0;
+        _engine.HostMemoryProbe = () => ++probes == 1 ? Room : Full;
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => _engine.Vision.RunAsync(spec, Work));
+        Assert.Equal(1, Assert.Single(_loaded).Releases);
+        Assert.Equal(0, _engine.VisionInternal.CachedModelCount);
+        _engine.HostMemoryProbe = () => Room;
+        await _engine.Vision.RunAsync(spec, Work);
+        Runner warm = _loaded[1];
+        warm.Fail = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _engine.Vision.RunAsync(spec, Work));
+        Assert.Equal(1, warm.Releases);
+        Assert.Throws<ObjectDisposedException>(() => warm.Input!.AsReadOnlySpan<float>().ToArray());
+        Assert.Equal(0, _engine.VisionInternal.CachedModelCount);
+        Assert.Equal(pending, MemoryReservation.PendingHost());
+
+        await _engine.Vision.RunAsync(spec, Work);
+        await _engine.Vision.RunAsync(spec, Work with { Threshold = 0.5 });
+        Assert.Equal(1, _loaded[2].Releases);
+        Assert.Equal(0.5f, _loaded[3].Threshold);
+    }
+
+    private sealed class Runner(float threshold) : ITextGroundedSegmenter
+    {
+        internal float Threshold => threshold;
+        internal Tensor? Input;
+        internal int Calls, Releases;
+        internal bool Empty, Fail;
+
+        public IReadOnlyList<TextGroundedPromptResult> Segment(IBackend backend, Tensor image, IReadOnlyList<string> prompts)
+        {
+            Assert.True(backend.Device.IsCpu);
+            Assert.Equal(new TensorShape(1, 3, 1, 2), image.Shape);
+            Assert.Equal(new float[] { 1, 0, 0, 0, 0, 1 }, image.AsReadOnlySpan<float>().ToArray());
+            Assert.Equal("red square", Assert.Single(prompts));
+            Input = image;
+            Calls++;
+            if (Fail) throw new InvalidOperationException("Injected SAM 3 failure.");
+            return [new TextGroundedPromptResult(prompts[0], 2, 1, Empty ? [] : [new TextGroundedInstance(0.9f, -0.1f, 0, 1, 1, [1, 0])])];
+        }
+
+        public void Dispose() => Releases++;
+    }
+
+    public void Dispose()
+    {
+        _engine.Dispose();
+        Directory.Delete(_directory, recursive: true);
+    }
+}

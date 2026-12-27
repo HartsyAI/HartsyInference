@@ -92,6 +92,7 @@ public sealed partial class VisionService : IVisionService, IDisposable
         ArgumentNullException.ThrowIfNull(request);
         VisionRequestValidator.Validate(request);
         cancel.ThrowIfCancellationRequested();
+        if (IsSam3(spec)) return SegmentSam3Async(spec, request, cancel);
         if (OvbPerception.Handles(spec))
             return OpenVisionBanana(spec, request, cancel);
         if (Rmbg3Matte.Handles(spec))
@@ -1242,6 +1243,7 @@ public sealed partial class VisionService : IVisionService, IDisposable
         _dino.Dispose();
         _clipSeg.Dispose();
         _sam2.Dispose();
+        lock (_sam3Lock) ReleaseSam3();
         _da3Gate.Wait();
         try
         {
@@ -1287,7 +1289,8 @@ public sealed partial class VisionService : IVisionService, IDisposable
     {
         get
         {
-            int depthModels;
+            int depthModels, segmenters;
+            lock (_sam3Lock) segmenters = _sam3 is null ? 0 : 1;
             _da3Gate.Wait();
             try { depthModels = _da3Cache.Count; }
             finally { _da3Gate.Release(); }
@@ -1295,7 +1298,7 @@ public sealed partial class VisionService : IVisionService, IDisposable
             {
                 return depthModels + _clipCache.Count + _siglipCache.Count + _dinov2Cache.Count + _dinov3Cache.Count + _depthCache.Count + _hedCache.Count + _lineartCache.Count + _normalBaeCache.Count
                     + _upernetCache.Count + _rmbgCache.Count + _birefnetCache.Count + _upscaleCache.Count + _depthPro2Cache.Count + _depthPro2FocalCache.Count
-                    + _embedLoaders.Count + _annotatorLoaders.Count;
+                    + _embedLoaders.Count + _annotatorLoaders.Count + segmenters;
             }
         }
     }

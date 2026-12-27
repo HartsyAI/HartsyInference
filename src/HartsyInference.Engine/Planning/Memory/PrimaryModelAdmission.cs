@@ -13,7 +13,7 @@ internal static class PrimaryModelAdmission
     /// <summary>Check a request before opening a checkpoint or reusing its weights. A streaming transport can
     /// validate known restrictions outside its queue, then check the live backend when the producer starts.</summary>
     internal static void Validate(InferenceEngine engine, Modality modality, MemoryPolicy? request,
-        bool preview = false, bool deferBackend = false, VramOverrides? vram = null, bool profiledCpu = false)
+        bool preview = false, bool deferBackend = false, VramOverrides? vram = null, bool profiledCpu = false, bool supportsUnload = false)
     {
         if (vram is { IsEmpty: false })
             throw new NotSupportedException($"Standalone {modality} does not use diffusion VRAM overrides. Use memory limits or reserves on a supported route.");
@@ -22,7 +22,7 @@ internal static class PrimaryModelAdmission
         MemoryPolicy policy = engine.ResolvePrimaryMemory(request);
         if (policy.Mode is "split" or "offload" || policy.SplitMode is not null || policy.SplitRatios is not null)
             throw new NotSupportedException($"{modality} runs on the primary device only. Split and expert offload are unavailable.");
-        if (policy.Retention == "unload" && !profiledCpu)
+        if (policy.Retention == "unload" && !profiledCpu && !supportsUnload)
             throw new NotSupportedException($"{modality} does not support per-request unload. Release the engine's loaded models when idle.");
 
         string kind = BackendFactory.Kind(engine.BackendSelector);

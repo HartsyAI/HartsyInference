@@ -3156,7 +3156,7 @@ public static class ModelCatalog
                 // sam3.pt. The mirror file's checksum is not yet compared with the upstream sha256 below; the downloader
                 // currently reads only Hugging Face repos, so the Repo below is the gated upstream and needs a token.
                 Id = "sam3", Modality = vis, DisplayName = "SAM 3 (text-grounded)", Architecture = "ViT (RoPE, windowed) + CLIP text tower + DETR-style detector + mask head", Status = st,
-                CliDrivable = false,
+                CliDrivable = true, // hartsy vision IMAGE -m sam3 -b cpu -p "red square"
                 Assets = new ModelAsset[]
                 {
                     new() { Repo = "facebook/sam3", RepoPath = "sam3.pt",

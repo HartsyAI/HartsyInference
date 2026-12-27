@@ -82,6 +82,8 @@ Here `views` is a folder containing two images. In the native memory plan, use `
 
 Auto checks RAM and commit again before the forward pass. Insufficient space for the known allocations stops the request. A larger explicit RAM limit or a positive reserve still cannot be guaranteed because the encoder, managed cache and allocator peaks are unknown. Use `request.memory.retention` set to `unload` to release the model and mapping after a successful CPU call.
 
+For standalone SAM 3, use `hartsy vision image.png -m sam3 --model-path sam3.pt --mode segment --prompt "red square" --confidence 0.5 --retention unload`. Unpinned Auto uses the CPU executor when CPU fallback is permitted. A forced GPU returns an unsupported-route error. The preview takes the original image dimensions. Its known minimum covers preprocessing only. The CLI defaults to a confidence threshold of 0.25 when omitted.
+
 Standalone DINOv3 on CPU checks the mapped checkpoint, persistent F32 conversions and memory for one 224-pixel encoder input. The named `dinov3-vitl16` model requires ViT-L/16. A local checkpoint identified as DINOv3 can also use the ViT-S/16 and ViT-B/16 GELU presets with F32, F16 or BF16 weights. Use the same host limits in both commands. A successful response to a native request with `request.memory.retention` set to `unload` releases that encoder and its mapping. This profile covers one image. It does not size GPU runs or 3D conditioning.
 
 ```shell

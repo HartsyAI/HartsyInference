@@ -410,7 +410,9 @@ The local 3,450,062,241-byte `sam3.pt` matched the catalog SHA-256. Two fresh Wi
 | 336 × 336 | 96 × 96 | 200 | 0.925020 | 0.996094 | 67.422 | 3,943,968,768 | 3,977,465,856 |
 | 1008 × 1008 | 288 × 288 | 1 | 0.907166 | 1.000000 | 296.437 | 5,010,964,480 | 5,046,853,632 |
 
-The smaller test retained all 200 queries using a score floor of −1. The default run used the normal threshold of 0.5. Free memory stayed above 15,404,288 KiB of physical RAM and 33,702,148 KiB of commit. The catalog has no direct CLI route for this model. These tests exercise the vision pipeline without Auto placement and stay outside the CLI totals. One synthetic shape does not establish general accuracy or upstream parity.
+The smaller test retained all 200 queries using a score floor of −1. The default run used the normal threshold of 0.5. Free memory stayed above 15,404,288 KiB of physical RAM and 33,702,148 KiB of commit. These earlier pipeline checks predate the standalone CLI route and stay outside the CLI totals. One synthetic shape does not establish general accuracy or upstream parity.
+
+With the new standalone route the offline CLI preview priced 12,254,208 bytes for the 80 × 64 planar input and the 1008 × 1008 normalized image. Both CPU and unpinned Auto returned `Unknown` for total memory. A 1 MiB limit was infeasible by 10.69 MiB during preprocessing. These checks opened no weights for inference. The later RGB mask packing claim depends on the result count. The weight inventory and forward peak remain unknown.
 
 ### BiRefNet HR on CPU
 

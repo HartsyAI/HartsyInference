@@ -65,7 +65,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         /// <summary>Path to the model .safetensors.</summary>
         [CommandOption("--model-path")]
-        [Description("Path to the model .safetensors checkpoint.")]
+        [Description("Path to the model checkpoint, including sam3.pt for text-grounded segmentation on CPU.")]
         public string? ModelPath { get; init; }
 
         /// <summary>Compute backend selector.</summary>
@@ -75,7 +75,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         /// <summary>Detection confidence threshold.</summary>
         [CommandOption("-c|--confidence")]
-        [Description("Detection confidence threshold (YOLO only).")]
+        [Description("Detection or instance confidence threshold, including SAM 3 (default 0.25).")]
         public float Confidence { get; init; } = 0.25f;
 
         /// <summary>Vision operation; inferred from the model id when omitted.</summary>
@@ -135,7 +135,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         /// <summary>Text query for open-vocabulary detect/segment (Grounding DINO, CLIPSeg).</summary>
         [CommandOption("-p|--prompt")]
-        [Description("Text query for open-vocabulary detect/segment (e.g. \"a fox\").")]
+        [Description("Text query for open-vocabulary detect/segment (e.g. \"a fox\"). Required for sam3.")]
         public string? Prompt { get; init; }
 
         /// <summary>Directory to save the result text to.</summary>
@@ -160,11 +160,16 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         // A Depth Pro 2 file named by --model-path alone (-m left at its clip default) is a metric-depth request, found by its own tensors.
         string model = settings.Model;
-        bool depthPro2File = !model.Contains("depthpro2", StringComparison.OrdinalIgnoreCase) && IsDepthPro2File(settings.ModelPath);
+        if (model.Equals("clip", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(Path.GetFileName(settings.ModelPath), "sam3.pt", StringComparison.OrdinalIgnoreCase))
+            model = "sam3";
+        bool sam3 = model.Equals("sam3", StringComparison.OrdinalIgnoreCase);
+        bool depthPro2File = !sam3 && !model.Contains("depthpro2", StringComparison.OrdinalIgnoreCase) && IsDepthPro2File(settings.ModelPath);
         if (depthPro2File && string.Equals(model, "clip", StringComparison.OrdinalIgnoreCase))
             model = settings.ModelPath!;
         // A Depth Anything 3 file named by --model-path alone is a depth request, found by its own tensors.
-        bool da3File = !depthPro2File && !model.Contains("da3", StringComparison.OrdinalIgnoreCase) && IsDepthAnything3File(settings.ModelPath);
+        bool da3File = !sam3 && !depthPro2File && !model.Contains("da3", StringComparison.OrdinalIgnoreCase)
+            && IsDepthAnything3File(settings.ModelPath);
         if (da3File && string.Equals(model, "clip", StringComparison.OrdinalIgnoreCase))
             model = settings.ModelPath!;
         ParamState parameters = new(Modality.Vision)

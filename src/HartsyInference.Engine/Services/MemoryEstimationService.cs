@@ -46,6 +46,13 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (request.VideoInput is not null && spec.Modality != Modality.Video)
             throw new ArgumentException("Initial image dimensions require a video preview.");
         if (spec.Modality != Modality.Vision) return (spec, request);
+        // Canonical .pt paths use the same standalone route as the catalog selector, without unrelated depth probes.
+        if (VisionService.IsSam3(spec))
+        {
+            if (request.Batch != 1 || request.Frames is > 1)
+                throw new ArgumentException("SAM 3 accepts one image per request.");
+            return (spec.Catalog is null ? spec with { Catalog = Registry.ModelCatalog.Find("sam3") } : spec, request);
+        }
         bool ovb = OvbPerception.Handles(spec);
         if (!ovb && !Rmbg3Matte.Handles(spec)) return (spec, request);
         if (request.Batch != 1 || request.Frames is > 1)
@@ -77,6 +84,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 Phases = [new MemoryPhase(MemoryComponent.Stage, weights.DeviceWeightBytes, weights.DecodeCacheBytes, 0, false)],
             });
         }
+        if (VisionService.IsSam3(spec))
+            return Task.FromResult(_engine.VisionInternal.AssessSam3(request, PreviewTier(request.Vram)).Estimate!);
         if (spec.Modality == Modality.Vision && _engine.VisionInternal.AssessDa3(spec, request, cancel) is { } da3)
             return Task.FromResult(da3.Estimate!);
         if (spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request))
@@ -122,6 +131,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (spec.Modality == Modality.Transcribe) return Task.FromResult(AssessTranscription(spec, request));
         if (spec.Modality is Modality.Vision or Modality.Embedding)
         {
+            if (VisionService.IsSam3(spec))
+                return Task.FromResult(_engine.VisionInternal.AssessSam3(request, PreviewTier(request.Vram)));
             if (spec.Modality == Modality.Vision && _engine.VisionInternal.AssessDa3(spec, request, cancel) is { } da3)
                 return Task.FromResult(da3);
             bool profiled = spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request);
