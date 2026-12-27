@@ -149,6 +149,8 @@ Of the 324 distinct catalog keys, 48 had CLI attempts. There were 34 completed a
 
 The additional, streaming, guarded and retry batches used the CLI at `0e1d61922` with the guard from `43ecbdcf2`. Use the case-level results for execution coverage. The DINOv3 batch used `71a514169`. The idle batch and speaker packs used `1032b151e`. Later changes need separate checks against the revised binaries.
 
+The `ab9u-branch` rows are the two worktree passes from the [alternating CPU comparison](VERIFICATION.md#alternating-windows-cpu-comparison-on-december-27). The speech and vision retries include the full Cohere run, Bark pressure checks and DA3 Mono Large. Both sets of [Nova HD replays](VERIFICATION.md#rvc-v2-pitch-alignment-and-format-replay) produced output. Only the `rvc11d` runs have the pitch alignment correction. Completion alone cannot establish numerical agreement.
+
 ## Speaker and visual manifests
 
 `recipes.py` builds a new manifest from a completed header scan and an installed root. It checks companion files, expected tensor shapes, file lengths and write times. Rerun the scan if any weight changed. The visual profiles cover DA3 Small, DepthPro2 Small, SDXL, Flux2 Klein 4B, Z-Image, Flux3 and PixVid T2V 1.3B. Supply `--weights` to identify a primary checkpoint outside the root, and `--image` for depth. The launch thresholds are campaign safeguards. A blocked launch gives no evidence about the model's actual runtime limit.

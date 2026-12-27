@@ -20,15 +20,12 @@ BATCHES = {
     RUNS / f"{name}-day2": name
     for name in ("guarded", "additional", "retry", "streaming", "enhance", "deformer", "sdxl", "idle", "dinov3")
 }
-BATCHES[RUNS / "vision-day7k"] = "vision-day7k"
-BATCHES[RUNS / "offline-cpu7"] = "offline-cpu7"
-BATCHES[RUNS / "sd15-cpu8"] = "sd15-cpu8"
-BATCHES[RUNS / "asr8"] = "asr8"
-BATCHES[RUNS / "kyutai8"] = "kyutai8"
-BATCHES[RUNS / "asr8r"] = "asr8r"
-BATCHES[RUNS / "supplement8"] = "supplement8"
-BATCHES[RUNS / "asr9d"] = "asr9d"
-BATCHES[RUNS / "asr9j"] = "asr9j"
+for name in (
+    "vision-day7k", "offline-cpu7", "sd15-cpu8", "asr8", "kyutai8", "asr8r", "supplement8", "asr9d", "asr9j",
+    "ab9u-branch1", "ab9u-branch2", "sp10a", "da10h", "sp10r", "sp10w",
+    "rvc10z", "rvc10z2", "rvc11d", "rvc11d2",
+):
+    BATCHES[RUNS / name] = name
 DEFAULTS = tuple(directory for directory in BATCHES if directory.is_dir())
 Row = namedtuple("Row", "Batch Case Modality Model CatalogVariant SelectorVariant "
                         "OriginalWorktreeCLI Status ElapsedMs PeakWorkingSetBytes "

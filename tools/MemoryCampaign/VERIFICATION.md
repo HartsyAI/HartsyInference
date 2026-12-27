@@ -151,6 +151,8 @@ The MovieRoll distilled T2V loader found 1,353 F32 tensors. All blocks matched t
 
 Six local image checks passed. They distinguished Ming-Image 0.2 Design INT8 from Z-Image Turbo INT8, converted the Ming embedder and head, and recognized MiniMax H3 Image BF16, INT8 ConvRot and W4A8. These checks cover identification and selected conversions only.
 
+Two additional H3 Image CPU checks compared four block-zero linear projections in the local BF16 and published INT8 ConvRot files. When converting the full matrices, the largest relative scale difference was 2.14e-7. Fourteen levels differed by two steps and the rest differed by at most one. On 32 sampled rows per matrix, 14 of 1,032,192 levels differed from the rounded BF16 quotient. Both tests passed in 18.36 seconds. Available RAM stayed above 7.48 GiB. This checks quantization of that block only.
+
 The earlier strict header scan rejected a SpectroStream encoder state with a null optional metadata map. After allowing this representation, the 1,650,941-byte file parsed with 40 F32 and BOOL tensors spanning 1,647,911 payload bytes. Truncation and other malformed metadata still fail. This is a header check only.
 
 ## Offline 3D and video conditioning on December 27
@@ -241,6 +243,12 @@ The 12 errors include four empty files, three 3-byte test files, two truncated b
 
 Across three roots the catalog returned 877 unresolved entries, 8 with incomplete assets, 35 resolved without an estimate, 30 estimates and 25 unavailable estimates. Twenty-three unavailable estimates were for mesh models. Bernini lacked a profile for conditioning and merged adapters. FastFrames-S used an archive that the generic weight estimator could not read. The later host load check below uses its actual generator loader.
 
+### Refreshed CPU previews for the grouped checkpoints
+
+With the December 27 CPU profiles, the 71 explicit paths produced 67 assessments and four speech resolutions. All 41 images and eight LongCat Avatar video paths reported a load estimate for host-owned bytes. The SDXL load alone required 17,901,883,620 bytes and was declined. The other 48 lacked a full CPU generation peak and remained unknown. These paths can include separate components of one pipeline.
+
+Of the 18 text paths, Granite MoE and Qwen3.5 had resident forecasts and 12 were declined. Clef, Qwen4 and two SenseNova Loop files still lacked a CPU forecast. The load-only figures, rejections and successful previews do not count as executions.
+
 ### Explicit GGUF previews
 
 A separate offline CPU sweep of 56 text candidates used the model-only context defaults. It selected each physical file once, used only the first file of a split set, and included text caches and experimental conversions. These are explicit path previews. They do not imply a runnable standalone package.
@@ -265,7 +273,7 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 162 results, 64 finished with an output, 93 could not start under current host pressure, three stopped when available RAM dropped during a run, and two timed out. The completed rows cover 33 catalog keys. Twenty-three had no completed CLI run in the original snapshot, bringing combined coverage to 57 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 189 recorded attempts. Of those, 88 finished with an output, 95 could not start under host pressure, four stopped when available RAM dropped during a run, and two timed out. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 40 distinct catalog keys, including 24 without a completed CLI run in the original snapshot. Combined coverage is 58 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
 The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Untried includes keys without a resolved local checkpoint. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
@@ -280,14 +288,14 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Music | 0 | 0 | 0 | 12 | 12 |
 | Restore | 0 | 0 | 0 | 15 | 15 |
 | Signal | 1 | 0 | 0 | 0 | 1 |
-| Speech | 14 | 0 | 7 | 9 | 30 |
+| Speech | 14 | 1 | 6 | 9 | 30 |
 | Text | 4 | 0 | 3 | 71 | 78 |
 | Transcribe | 7 | 0 | 0 | 2 | 9 |
 | Video | 1 | 0 | 1 | 28 | 30 |
-| Vision | 22 | 3 | 0 | 27 | 52 |
+| Vision | 23 | 2 | 0 | 27 | 52 |
 | VoiceConvert | 2 | 0 | 0 | 0 | 2 |
 | World | 0 | 0 | 0 | 7 | 7 |
-| Total | 57 | 5 | 17 | 245 | 324 |
+| Total | 58 | 5 | 16 | 245 | 324 |
 
 Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
 
@@ -395,6 +403,17 @@ Eight Haru-4B GGUF files use the separate speech.cpp model layout. Five other GG
 ### Restore coverage
 
 The local scan found SeedVR2 operator fixtures but no complete SeedVR2 restore checkpoint. A second search found no matching signature in 486 large safetensors headers. The ZIP tests use synthetic views of shared storage, dropped buffers and transposed matrices. They check that the loader reads only retained tensors. Device refusal, automatic sizing, phase rollback and retries use model-free tests. These results provide no full-size restore peak or output comparison.
+
+### RVC v2 pitch alignment and format replay
+
+The local Nova HD conversion used a 16,384-sample mono input at 22,050 Hz, the local ContentVec and RMVPE companions and the same CPU command for the native PyTorch and converted safetensors files. It produced 75 mel frames. Five pool and upsample stages used to yield only 64 rows. Decoding 75 rows read beyond the posterior. The first two runs of each format produced different PCM even within the same format (cosine 0.99340 and 0.99419).
+
+Following [RMVPE mel2hidden](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI/blob/81eed5e8f68b6bed1789f682fe78cdd324495afc/infer/rmvpe.py), the audio library now pads the time axis to 96, runs both GRU directions on the padded timeline and projects the original 75 rows. With only the audio assembly changed, four fresh CLI processes wrote identical mono PCM16 WAV files (34,560 samples at 48 kHz, SHA-256 `f84ec6f33ff4ff07cca047ee9d8efefdf800ddf9471a786d1c38677001a2ef67`). This establishes replay and format agreement on this clip. There was no independent reference waveform.
+
+| Checkpoint | Elapsed ms | Largest working set in bytes | Largest sampled private bytes |
+|---|---:|---:|---:|
+| Converted safetensors | 18,163 and 12,116 | 1,205,374,976 | 551,178,240 |
+| Native PyTorch | 11,109 and 13,853 | 1,211,473,920 | 614,379,520 |
 
 ### Other audio
 
