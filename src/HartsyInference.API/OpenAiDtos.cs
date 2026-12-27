@@ -351,6 +351,7 @@ public sealed class ChatCompletionDelta
 /// <summary>OpenAI text-to-speech request. <c>voice</c> is passed straight through as the engine's built-in voice name (e.g. a Kokoro voice pack) rather than mapped from OpenAI's fixed voice enum (alloy/echo/fable/onyx/nova/shimmer) — those names don't correspond to anything this engine ships, so pass a real voice name from the target model's own catalog instead. <c>response_format</c> only accepts <c>"wav"</c> (the default, also used when omitted): <c>AudioResult.Data</c> is always a pre-encoded WAV container — there's no mp3/opus/aac encoder to produce anything else, so an unsupported format is rejected with a clear 400 rather than silently returning WAV bytes mislabeled as something else.</summary>
 public sealed class SpeechGenerationRequest
 {
+    [JsonPropertyName("hartsy")] public HartsyRequestOptions? Hartsy { get; set; }
     [JsonPropertyName("model")] public string? Model { get; set; }
     [JsonPropertyName("input")] public string Input { get; set; } = "";
     [JsonPropertyName("voice")] public string? Voice { get; set; }

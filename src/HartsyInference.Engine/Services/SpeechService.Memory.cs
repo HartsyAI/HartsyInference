@@ -1,0 +1,105 @@
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
+
+namespace HartsyInference.Engine.Services;
+
+public sealed partial class SpeechService
+{
+    /// <summary>Read the selected local voice without acquiring assets or opening a device.</summary>
+    internal Func<string, AudioLoadProfile?> PiperInventory { get; set; } = PiperWeightInventory.Read;
+
+    private sealed record SpeechSelection(TtsModelDescriptor Descriptor, string Variant, string Repo, string Key,
+        MemoryPolicy? Memory, Func<AudioLoadProfile?>? ReadProfile)
+    {
+        internal long EstimateWeightBytes() => ReadProfile is null
+            ? AudioWeightFootprint.Estimate(Repo, "tts", Descriptor.PromotesHalfToF32)
+            : ReadProfile() is { } voice ? checked(voice.MappedBytes + voice.MaterializedBytes) : 0;
+    }
+
+    /// <summary>Both a forecast and a load must choose the same voice, runner key and allowed devices.</summary>
+    private SpeechSelection Select(ModelSpec spec, string? voice, MemoryPolicy? request)
+    {
+        AudioModelSelector selector = AudioModelSelector.Parse(spec);
+        TtsModelDescriptor descriptor = TtsCatalog.Resolve(selector.Id);
+        MemoryPolicy? memory = null;
+        if (request is not null || _engine.MemoryPolicy is not null)
+        {
+            memory = _engine.ResolvePrimaryMemory(request);
+            AudioPlacement.Validate(_engine, memory, descriptor.SupportsLayerSharding);
+        }
+        string variant = ResolveVariant(selector, descriptor, voice);
+        // Bare Piper, piper:default and its named default open exactly the same two files.
+        if (descriptor == PiperModel.Descriptor) variant = PiperModel.ResolveVoice(variant);
+        string repo = descriptor.ResolveRepo(variant);
+        string tag = descriptor.ResolveCacheTag?.Invoke(variant) ?? "";
+        string key = repo + (tag.Length > 0 ? "|" + tag : "") + (descriptor.VoiceSelectsWeights ? "|" + variant : "");
+        Func<AudioLoadProfile?>? read = descriptor == PiperModel.Descriptor ? () => PiperInventory(variant) : null;
+        return new SpeechSelection(descriptor, variant, repo, key, memory, read);
+    }
+
+    internal MemoryFit PreviewMemory(ModelSpec spec, MemoryEstimateRequest request, VramTier tier)
+    {
+        if (spec.LocalPath is not null && spec.Catalog is null)
+            throw new ArgumentException("Speech previews require a catalog selector, such as piper:en_US-lessac-medium.");
+        MemoryFit Unknown(string reason) => new() { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Reason = reason };
+        SpeechSelection selection;
+        try
+        {
+            selection = Select(spec, request.Voice, request.Memory);
+        }
+        catch (NotSupportedException unsupported)
+        {
+            return Unknown(unsupported.Message);
+        }
+        if (selection.ReadProfile is null || _engine.PrimaryIsGpu)
+            return Unknown("Only Piper on CPU has a speech checkpoint memory profile.");
+        AudioRuntime runtime = _engine.AudioRuntime;
+        AudioJob job = new(runtime.Tts, selection.Key) { Memory = selection.Memory, ReadProfile = selection.ReadProfile };
+        if (runtime.SpeechUnloadConflict(job) is string conflict) return Unknown(conflict);
+        if (runtime.PreviewWeights(job, out AudioLoadProfile? profile) is not { } state)
+            return Unknown("Audio is busy. Preview again after the current request finishes.");
+        if (profile is null)
+            return Unknown("No verified local Piper inventory for the selected voice. Check its ONNX or converted weights and matching configuration.");
+
+        HostMemoryReading machine = _engine.HostMemoryProbe();
+        long? room = machine.LoadRoom(allowStorage: true);
+        long? commit = machine.AvailableCommitBytes;
+        long required = profile.RequiredHostBytes(state.Cached);
+        (long pending, long pendingCommit) = MemoryReservation.PendingHost();
+        AudioMemoryPlan plan = new("cpu", state.Cached, profile.MappedBytes, profile.MaterializedBytes, 0,
+            required, room.HasValue ? Math.Max(0, room.Value - pending) : null,
+            commit.HasValue ? Math.Max(0, commit.Value - pendingCommit) : null, 0, null, 0, null, 0)
+        {
+            SourceBufferBytes = profile.SourceBufferBytes,
+        };
+        string source = state.Cached ? "Cached" : "Cold";
+        string reason = $"{source} Piper on CPU needs {MemoryReservation.Size(required)} additional private memory for the voice weights. "
+            + "Later conversions, phonemization and synthesis workspace are unprofiled.";
+        if (room is null && required > 0) reason += " Available RAM is unknown.";
+        MemoryFit fit = Unknown(reason) with
+        {
+            Audio = plan,
+            Estimate = new MemoryEstimate
+            {
+                FamilyId = "piper",
+                Accuracy = MemoryEstimateAccuracy.HeaderOnly,
+                Phases = [new MemoryPhase(MemoryComponent.Stage, checked(profile.MappedBytes + profile.MaterializedBytes),
+                    state.Cached ? 0 : profile.SourceBufferBytes, profile.MaterializedBytes, profile.MappedBytes > 0)],
+            },
+        };
+        List<MemoryClaim> claims = [];
+        profile.AddHostClaims(claims, state.Cached, room, commit);
+        try
+        {
+            RecipeMemoryAdmission.ValidateClaims(claims, (pending, pendingCommit));
+            return fit;
+        }
+        catch (OutOfHostMemoryException refused)
+        {
+            return fit with { Verdict = MemoryFitVerdict.Infeasible, Reason = refused.Message };
+        }
+    }
+}

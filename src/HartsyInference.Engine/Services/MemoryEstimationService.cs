@@ -75,8 +75,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     {
         cancel.ThrowIfCancellationRequested();
         (spec, request) = ResolveVision(spec, request);
-        if (MusicPreview(spec, request) is { } music)
-            return Task.FromResult(music.Estimate ?? throw new NotSupportedException(music.Reason));
+        if (AudioPreview(spec, request) is { } audio)
+            return Task.FromResult(audio.Estimate ?? throw new NotSupportedException(audio.Reason));
         if (spec.Modality == Modality.Transcribe)
         {
             if (request.Diarization) throw new NotSupportedException("Diarization adds a CAM++ speaker encoder with no verified peak.");
@@ -132,7 +132,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     {
         cancel.ThrowIfCancellationRequested();
         (spec, request) = ResolveVision(spec, request);
-        if (MusicPreview(spec, request) is { } music) return Task.FromResult(music);
+        if (AudioPreview(spec, request) is { } audio) return Task.FromResult(audio);
         if (spec.Modality == Modality.Transcribe) return Task.FromResult(AssessTranscription(spec, request));
         if (spec.Modality is Modality.Vision or Modality.Embedding)
         {
@@ -308,9 +308,19 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         return Task.FromResult(WithHost(onDevice, host));
     }
 
-    /// <summary>Translate the plain music workload once for both estimate and admission previews.</summary>
-    private MemoryFit? MusicPreview(ModelSpec spec, MemoryEstimateRequest request)
+    /// <summary>Use the same audio workload for both estimate and admission previews.</summary>
+    private MemoryFit? AudioPreview(ModelSpec spec, MemoryEstimateRequest request)
     {
+        if (request.Voice is not null && spec.Modality != Modality.Speech)
+            throw new ArgumentException("Voice is only available for speech previews.");
+        if (spec.Modality == Modality.Speech)
+        {
+            if (request.Batch != 1 || request.Width != 1 || request.Height != 1 || request.Frames.HasValue
+                || request.Duration.HasValue || request.CfgScale.HasValue || request.Diarization || request.Text is not null
+                || request.VideoSwapModel is not null || request.VideoInput is not null || request.GridResolution != 0 || request.Vram is not null)
+                throw new ArgumentException("Speech previews accept a catalog model, optional voice and memory policy.");
+            return _engine.SpeechInternal.PreviewMemory(spec, request, PreviewTier(null));
+        }
         if (spec.Modality != Modality.Music)
         {
             if (request.Duration.HasValue || request.CfgScale.HasValue)

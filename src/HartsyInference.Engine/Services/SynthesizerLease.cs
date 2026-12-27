@@ -40,6 +40,8 @@ internal sealed class SynthesizerLease : AudioRunnerLease, ISynthesizerLease
             throw new ArgumentException("No text supplied to synthesize.", nameof(text));
         }
         ArgumentNullException.ThrowIfNull(options);
+        if (options.Memory is not null)
+            throw new NotSupportedException("A pinned speech runner cannot apply per-call memory controls. Use SynthesizeAsync for a new placement.");
         // The service would load another runner for this voice; this lease holds one set of weights.
         if (_weightsVoice is not null && SpeechService.IsNamedVoice(options.Voice)
             && !string.Equals(options.Voice, _weightsVoice, StringComparison.Ordinal))

@@ -245,8 +245,10 @@ public static class CompatEndpoints
                     $"response_format '{req.ResponseFormat}' is not supported yet — only 'wav' is (the engine always produces a pre-encoded WAV container).", "invalid_request_error");
             }
 
+            if (req.Hartsy?.CacheWeightCasts is not null)
+                return HartsyInferenceServiceExtensions.Problem(StatusCodes.Status400BadRequest, "hartsy.cacheWeightCasts requires a chat request.", "invalid_request_error");
             ModelSpec spec = ModelResolver.Resolve(req.Model, modelPathArg: null, Modality.Speech);
-            SpeechRequest speechRequest = new SpeechRequest { Text = req.Input, Voice = req.Voice, Speed = req.Speed };
+            SpeechRequest speechRequest = new SpeechRequest { Text = req.Input, Voice = req.Voice, Speed = req.Speed, Memory = req.Hartsy?.Memory };
             try
             {
                 AudioResult result = await queue.EnqueueAsync(() => engine.Speech.SynthesizeAsync(spec, speechRequest, ct), ct);

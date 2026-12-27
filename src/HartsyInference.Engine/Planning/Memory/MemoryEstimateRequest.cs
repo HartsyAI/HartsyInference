@@ -40,6 +40,9 @@ public readonly record struct MemoryEstimateRequest(int Width, int Height, int? 
     /// <summary>Resource limits supplied with the estimate.</summary>
     public MemoryPolicy? Memory { get; init; }
 
+    /// <summary>Speech voice when it selects the checkpoint. Omit to use the model's default.</summary>
+    public string? Voice { get; init; }
+
     /// <summary>SAM 3 score threshold for matching a live runner. Null assumes the request default.</summary>
     public double? Threshold { get; init; }
 

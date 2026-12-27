@@ -137,6 +137,7 @@ public sealed class InferenceEngine : IInferenceEngine
         _audioRuntime = new Lazy<Audio.AudioRuntime>(() => new Audio.AudioRuntime(MemoryPolicy)
         {
             OtherPipelinesResident = HasCachedPipelines,
+            AdmissionProbe = () => HostMemoryProbe(),
         });
         _images = new Lazy<ImagesService>(() => new ImagesService(this));
         _video = new Lazy<VideoService>(() => new VideoService(this));
@@ -266,6 +267,8 @@ public sealed class InferenceEngine : IInferenceEngine
 
     /// <inheritdoc/>
     public ISpeechService Speech => _speech.Value;
+
+    internal SpeechService SpeechInternal => _speech.Value;
 
     /// <inheritdoc/>
     public ITranscribeService Transcribe => _transcribe.Value;

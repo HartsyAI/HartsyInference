@@ -360,47 +360,8 @@ public sealed partial class MusicService : IMusicService
         MemoryPolicy memory = _engine.ResolvePrimaryMemory(request.Memory);
         if (memory.RamLimitBytes is long limit && IsMusicGenSmall(selector) && !_engine.PrimaryIsGpu)
             CheckMusicGenLimit(selector, request, memory, limit);
-        AudioRuntime.ValidateConstraints(memory);
-        if (memory.Prefetch == "on")
-            throw new NotSupportedException("Music runners do not implement explicit weight prefetch.");
-        bool split = memory.Mode == "split" || memory.SplitMode == "layer";
-        bool sharded = _engine.Placement.ShardDevices.Count >= 2 && MusicCatalog.Resolve(selector.Id).SupportsLayerSharding;
-        if (sharded && !memory.AllowsMultiGpu)
-            throw new ArgumentException("The configured music layer split conflicts with multi-GPU disabled.");
-        if (sharded && (memory.Devices is not null || !memory.AllowsCpuCompute || !memory.AllowsCpuFallback || split))
-            ValidateMusicStages(_engine.Placement.ShardDevices, memory, split);
-        if (split || memory.Mode == "gpu" || !memory.AllowsCpuOffload || memory.ConstrainsVram)
-            ValidateMusicDevice(memory, _engine.PrimaryIsGpu, sharded);
+        AudioPlacement.Validate(_engine, memory, MusicCatalog.Resolve(selector.Id).SupportsLayerSharding);
         return request with { Memory = memory };
-    }
-
-    private static void ValidateMusicDevice(MemoryPolicy memory, bool gpu, bool sharded)
-    {
-        AudioRuntime.ValidateDevicePolicy(memory, gpu, sharded);
-        // Repository sizes are a switch heuristic. They do not describe dtype conversions,
-        // independently loaded conditioners or which weights coexist on the device.
-        if ((gpu || sharded) && memory.ConstrainsVram)
-            throw new NotSupportedException("Music runners cannot verify the requested VRAM limit or reserve for all stages.");
-    }
-
-    private void ValidateMusicStages(IReadOnlyList<string> selectors, MemoryPolicy memory, bool split)
-    {
-        HashSet<string> devices = new(StringComparer.Ordinal);
-        foreach (string selector in selectors)
-        {
-            string device = BackendFactory.CanonicalDeviceKey(selector);
-            // With only a request policy a bare Vulkan secondary is ranked by the backend,
-            // not pinned to ordinal zero. Do not open it to find out whether it was allowed.
-            if (_engine.MemoryPolicy is null && memory.Devices is not null && BackendFactory.Kind(device) == "vulkan"
-                && !BackendFactory.HasExplicitOrdinal(selector))
-                throw new ArgumentException("Select explicit Vulkan ordinals for music stages when restricting GPUs.");
-            MemoryDevices.RequireAllowed(device, memory);
-            if (device != "cpu") devices.Add(device);
-            else if (!memory.AllowsCpuFallback && BackendFactory.Kind(selector) == "auto")
-                throw new ArgumentException("A music stage resolved to CPU but CPU fallback is disabled.");
-        }
-        if (split && devices.Count < 2)
-            throw new NotSupportedException("The requested audio split requires at least two distinct GPU stages.");
     }
 
     /// <summary>The runtime job for <paramref name="key"/>'s runner, its weights sized from what the descriptor's
@@ -428,7 +389,7 @@ public sealed partial class MusicService : IMusicService
         if (request.Memory is { } memory)
         {
             MemoryDevices.ValidateBackend(primary, memory);
-            ValidateMusicDevice(memory, primary.Device.IsGpu, sharded);
+            AudioPlacement.ValidateDevice(memory, primary.Device.IsGpu, sharded);
         }
         List<(string Selector, IBackend Backend)>? stages = null;
         if (sharded)

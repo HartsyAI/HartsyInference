@@ -1,11 +1,15 @@
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Engine.Planning.Memory;
 
 namespace HartsyInference.Engine.Requests;
 
 /// <summary>Native text-to-speech request. Carries the text plus an optional voice reference (for zero-shot cloning) and the per-model knobs pipelines honor when they support them.</summary>
 public sealed record SpeechRequest
 {
+    /// <summary>Memory and placement constraints for this request, subject to the engine policy.</summary>
+    public MemoryPolicy? Memory { get; init; }
+
     /// <summary>The text to speak.</summary>
     public required string Text { get; init; }
 

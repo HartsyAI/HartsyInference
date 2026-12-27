@@ -7,12 +7,13 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Services;
 
 /// <summary>Text-to-speech service: picks a descriptor from the model spec, materializes the optional voice reference, and runs the synthesis on the shared audio device under the generation lock. A lease hands the same resident runner to a caller that gates the device itself.</summary>
-public sealed class SpeechService : ISpeechService
+public sealed partial class SpeechService : ISpeechService
 {
     /// <summary>Voice references are decoded at 24 kHz — the rate the cloning models expect.</summary>
     internal const int ReferenceSampleRate = 24_000;
@@ -23,6 +24,17 @@ public sealed class SpeechService : ISpeechService
     internal SpeechService(InferenceEngine engine) => _engine = engine;
 
     /// <inheritdoc/>
+    public void Validate(ModelSpec spec, SpeechRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.Text);
+        SpeechSelection selection = Select(spec, request.Voice, request.Memory);
+        RejectUnsupportedReferences(selection.Descriptor, request);
+        RejectUnsupportedChunking(selection.Descriptor, request, streaming: false);
+        ValidateReference(selection.Descriptor, request.Reference);
+    }
+
+    /// <inheritdoc/>
     public Task<AudioResult> SynthesizeAsync(ModelSpec spec, SpeechRequest request, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -30,11 +42,11 @@ public sealed class SpeechService : ISpeechService
         {
             throw new ArgumentException("No text supplied to synthesize.", nameof(request));
         }
-        TtsTarget target = ResolveTarget(spec, request.Voice);
+        TtsTarget target = ResolveTarget(spec, request.Voice, request.Memory);
         RejectUnsupportedReferences(target.Descriptor, request);
         RejectUnsupportedChunking(target.Descriptor, request, streaming: false);
         ValidateReference(target.Descriptor, request.Reference);
-        return _engine.AudioRuntime.RunAsync(target.Backend, Job(target), async ct =>
+        return _engine.AudioRuntime.RunWithLoadAsync(target.Backend, Job(target), async (ct, loaded) =>
         {
             (float[]? referenceMono, string? referenceWavPath) = MaterializeReference(request.Reference);
             try
@@ -43,6 +55,7 @@ public sealed class SpeechService : ISpeechService
                 ITtsRunner runner = await _engine.AudioRuntime.Tts
                     .GetOrLoadAsync(target.Key, token => target.Descriptor.LoadAsync(target.LoadContext, target.Variant, token), ct)
                     .ConfigureAwait(false);
+                loaded();
                 IReadOnlyList<SpeechTurn>? turns = null;
                 TtsJob job = BuildJob(request.Text, request, referenceMono, referenceWavPath, ct) with { TurnSink = produced => turns = produced };
                 long started = Environment.TickCount64;
@@ -87,26 +100,26 @@ public sealed class SpeechService : ISpeechService
         {
             throw new ArgumentException("No text supplied to synthesize.", nameof(request));
         }
-        return StreamCore(ResolveTarget(spec, request.Voice), request, onTurns, cancel);
+        return StreamCore(ResolveTarget(spec, request.Voice, request.Memory), request, onTurns, cancel);
     }
 
     /// <inheritdoc/>
     public async Task<ISynthesizerLease> OpenSynthesizerAsync(ModelSpec spec, CancellationToken cancel = default)
     {
-        TtsTarget target = ResolveTarget(spec, voice: null);
+        TtsTarget target = ResolveTarget(spec, voice: null, null, lease: true);
         AudioRuntime runtime = _engine.AudioRuntime;
         string? weightsVoice = target.Descriptor.VoiceSelectsWeights ? target.Variant : null;
         return await runtime.OpenLeaseAsync(target.Backend, runtime.Tts, target.Key,
             token => target.Descriptor.LoadAsync(target.LoadContext, target.Variant, token),
             runner => new SynthesizerLease(runtime, target.Key, runner, target.Backend, weightsVoice),
-            cancel, target.StageBackends, target.EstimateWeightBytes).ConfigureAwait(false);
+            cancel, target.StageBackends, target.EstimateWeightBytes, target.Memory, target.ReadProfile).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
     public async Task<IDuplexSpeechSession> OpenDuplexAsync(ModelSpec spec, DuplexSpeechRequest request, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        TtsTarget target = ResolveTarget(spec, voice: null);
+        TtsTarget target = ResolveTarget(spec, voice: null, request.Memory, lease: true);
         if (!target.Descriptor.IsDuplex)
         {
             throw new NotSupportedException($"'{target.Key}' is a text-to-speech model with no user stream to listen to; open a full-duplex model such as 'haru'.");
@@ -119,7 +132,7 @@ public sealed class SpeechService : ISpeechService
                 ? new DuplexSpeechLease(runtime, target.Key, duplex.Open(request, reference), target.Backend)
                 : throw new NotSupportedException($"'{target.Variant}' is a text-to-speech model with no user stream to listen to; "
                     + "open a full-duplex model such as 'haru'."),
-            cancel, target.StageBackends, target.EstimateWeightBytes).ConfigureAwait(false);
+            cancel, target.StageBackends, target.EstimateWeightBytes, target.Memory, target.ReadProfile).ConfigureAwait(false);
         return lease;
     }
 
@@ -184,25 +197,32 @@ public sealed class SpeechService : ISpeechService
     /// <summary>Resolves the runner a request names: descriptor, load variant, backend, load context and cache key. The
     /// one formula the service calls and the leases share, so a lease and a service call on one spec meet in one cache
     /// entry.</summary>
-    private TtsTarget ResolveTarget(ModelSpec spec, string? voice)
+    private TtsTarget ResolveTarget(ModelSpec spec, string? voice, MemoryPolicy? request, bool lease = false)
     {
-        AudioModelSelector selector = AudioModelSelector.Parse(spec);
-        TtsModelDescriptor descriptor = TtsCatalog.Resolve(selector.Id);
-        string variant = ResolveVariant(selector, descriptor, voice);
-        string repo = descriptor.ResolveRepo(variant);
+        SpeechSelection selection = Select(spec, voice, request);
+        if (lease && selection.Memory?.Retention == "unload")
+            throw new NotSupportedException("A pinned audio lease cannot unload after each call. Use a single speech request or automatic retention.");
         IBackend backend = _engine.Backend;
-        TtsLoadContext loadContext = BuildLoadContext(backend, descriptor.SupportsLayerSharding);
-        string tag = descriptor.ResolveCacheTag?.Invoke(variant) ?? "";
-        string key = repo + (tag.Length > 0 ? "|" + tag : "") + (descriptor.VoiceSelectsWeights ? "|" + variant : "") + loadContext.CacheSuffix();
-        IReadOnlyList<IBackend>? stageBackends = loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null;
-        // A layer-split load spreads its weights over several devices, so the whole checkpoint is no single device's need.
-        Func<long>? estimate = loadContext.IsSharded ? null
-            : () => AudioWeightFootprint.Estimate(repo, "tts", descriptor.PromotesHalfToF32);
-        return new TtsTarget(descriptor, variant, backend, loadContext, key, stageBackends, estimate);
+        bool supportsShards = selection.Descriptor.SupportsLayerSharding;
+        if (selection.Memory is { } memory)
+        {
+            MemoryDevices.ValidateBackend(backend, memory);
+            AudioPlacement.ValidateDevice(memory, backend.Device.IsGpu, supportsShards && _engine.Placement.ShardDevices.Count >= 2);
+        }
+        TtsLoadContext context = BuildLoadContext(backend, supportsShards);
+        IReadOnlyList<IBackend>? stages = context.IsSharded ? [.. context.ShardStages!.Select(s => s.Backend)] : null;
+        AudioRuntime.ValidatePolicy(backend, selection.Memory, stages);
+        Func<AudioLoadProfile?>? read = backend.Device.IsCpu ? selection.ReadProfile : null;
+        Func<long>? estimate = context.IsSharded ? null : selection.EstimateWeightBytes;
+        return new TtsTarget(selection.Descriptor, selection.Variant, backend, context, selection.Key + context.CacheSuffix(),
+            stages, estimate, selection.Memory, read);
     }
 
-    /// <summary>The runtime job for <paramref name="target"/>'s runner.</summary>
-    private AudioJob Job(TtsTarget target) => new(_engine.AudioRuntime.Tts, target.Key, target.EstimateWeightBytes);
+    private AudioJob Job(TtsTarget target) => new(_engine.AudioRuntime.Tts, target.Key, target.EstimateWeightBytes)
+    {
+        Memory = target.Memory,
+        ReadProfile = target.ReadProfile,
+    };
 
     /// <summary>Resolves the load variant for a <see cref="TtsModelDescriptor"/>: the real sub-variant the
     /// caller named -- either via <paramref name="voice"/>, or via <c>":variant"</c> in the request token,
@@ -248,19 +268,25 @@ public sealed class SpeechService : ISpeechService
     internal static bool IsNamedVoice([NotNullWhen(true)] string? voice) =>
         !string.IsNullOrWhiteSpace(voice) && !voice.Equals("default", StringComparison.OrdinalIgnoreCase);
 
-    /// <summary>Owns reference-file materialization/cleanup around the streamed run, exactly mirroring <see cref="SynthesizeAsync"/>'s non-streaming <c>finally</c>.</summary>
-    private async IAsyncEnumerable<AudioChunk> StreamCore(TtsTarget target, SpeechRequest request, Action<IReadOnlyList<SpeechTurn>>? onTurns,
-        [EnumeratorCancellation] CancellationToken cancel)
+    private IAsyncEnumerable<AudioChunk> StreamCore(TtsTarget target, SpeechRequest request, Action<IReadOnlyList<SpeechTurn>>? onTurns,
+        CancellationToken cancel)
     {
         RejectUnsupportedReferences(target.Descriptor, request);
         RejectUnsupportedChunking(target.Descriptor, request, streaming: true);
+        return _engine.AudioRuntime.RunStreamWithLoadAsync(target.Backend, Job(target),
+            (ct, loaded) => StreamAttempt(target, request, onTurns, loaded, ct), cancel, target.StageBackends);
+    }
+
+    /// <summary>Materialize the reference only after admission and dispose it before any pre-output retry.</summary>
+    private async IAsyncEnumerable<AudioChunk> StreamAttempt(TtsTarget target, SpeechRequest request,
+        Action<IReadOnlyList<SpeechTurn>>? onTurns, Action loaded, [EnumeratorCancellation] CancellationToken cancel)
+    {
         (float[]? referenceMono, string? referenceWavPath) = MaterializeReference(request.Reference);
         try
         {
             ValidateReference(target.Descriptor, referenceMono);
             TtsJob job = BuildJob(request.Text, request, referenceMono, referenceWavPath, cancel) with { TurnSink = onTurns };
-            await foreach (AudioChunk chunk in _engine.AudioRuntime.RunStreamAsync(target.Backend, Job(target),
-                ct => StreamWork(target, job, ct), cancel, target.StageBackends).ConfigureAwait(false))
+            await foreach (AudioChunk chunk in StreamWork(target, job, loaded, cancel).ConfigureAwait(false))
             {
                 yield return chunk;
             }
@@ -272,13 +298,14 @@ public sealed class SpeechService : ISpeechService
     }
 
     /// <summary>Loads the runner and streams from it if it implements <see cref="IStreamingTtsRunner"/>; every other model falls back to one chunk containing the complete synthesized buffer, so <see cref="StreamCore"/> and its caller have a single code path regardless of which model is selected.</summary>
-    private async IAsyncEnumerable<AudioChunk> StreamWork(TtsTarget target, TtsJob job, [EnumeratorCancellation] CancellationToken ct)
+    private async IAsyncEnumerable<AudioChunk> StreamWork(TtsTarget target, TtsJob job, Action loaded, [EnumeratorCancellation] CancellationToken ct)
     {
         IBackend backend = target.Backend;
         string key = target.Key;
         ITtsRunner runner = await _engine.AudioRuntime.Tts
             .GetOrLoadAsync(key, token => target.Descriptor.LoadAsync(target.LoadContext, target.Variant, token), ct)
             .ConfigureAwait(false);
+        loaded();
         long started = Environment.TickCount64;
         if (runner is IStreamingTtsRunner streaming)
         {
@@ -475,5 +502,6 @@ public sealed class SpeechService : ISpeechService
     /// <summary>What <see cref="ResolveTarget"/> resolved: the runner's descriptor, load variant, backend, load context,
     /// cache key, for a layer-split load the stage backends to gate, and the weight sizing for the switch check.</summary>
     private readonly record struct TtsTarget(TtsModelDescriptor Descriptor, string Variant, IBackend Backend,
-        TtsLoadContext LoadContext, string Key, IReadOnlyList<IBackend>? StageBackends, Func<long>? EstimateWeightBytes);
+        TtsLoadContext LoadContext, string Key, IReadOnlyList<IBackend>? StageBackends, Func<long>? EstimateWeightBytes,
+        MemoryPolicy? Memory, Func<AudioLoadProfile?>? ReadProfile);
 }

@@ -24,6 +24,9 @@ internal sealed class AudioRuntime
     /// <summary>Live host room on Windows and Linux. A missing reading does not imply zero free bytes.</summary>
     internal Func<long?> HostRoomProbe { get; set; } = HostMemoryInfo.LoadRoomBytes;
 
+    /// <summary>One host and commit snapshot for a profiled load, shared with the engine preview.</summary>
+    internal Func<HostMemoryReading>? AdmissionProbe { get; init; }
+
     /// <summary>An audio sweep may not free allocations held by the engine's other pipelines.</summary>
     internal Func<bool> OtherPipelinesResident { get; init; } = static () => false;
 
@@ -162,14 +165,7 @@ internal sealed class AudioRuntime
         using IDisposable turn = await AcquireTurnAsync(backend, stageBackends, cancel).ConfigureAwait(false);
         using MemoryReservation? workspace = reserveResident is not null && job.Cache.IsResident(job.Key) ? reserveResident(cancel) : null;
         using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel, out long conversions);
-        void WeightsLoaded()
-        {
-            // A retry reuses the same runner. A second notification must not retire the decode cache.
-            if (conversions == 0 || reservation is null) return;
-            reservation.Materialized("host", conversions);
-            reservation.Materialized("commit", conversions);
-            conversions = 0;
-        }
+        Action weightsLoaded = OnWeightsLoaded(reservation, conversions);
         LoadProbe probe = default;
         bool succeeded = false;
         try
@@ -178,7 +174,7 @@ internal sealed class AudioRuntime
             T result;
             try
             {
-                result = await work(cancel, WeightsLoaded).ConfigureAwait(false);
+                result = await work(cancel, weightsLoaded).ConfigureAwait(false);
             }
             catch (Exception ex) when (job.Memory?.AllowFallback != false && IsUncancelledOutOfVram(ex, cancel))
             {
@@ -187,7 +183,7 @@ internal sealed class AudioRuntime
                     throw;
                 }
                 probe = probe.Restart(backend);
-                result = await work(cancel, WeightsLoaded).ConfigureAwait(false);
+                result = await work(cancel, weightsLoaded).ConfigureAwait(false);
             }
             succeeded = true;
             return result;
@@ -215,8 +211,29 @@ internal sealed class AudioRuntime
     }
 
     /// <summary>Streaming counterpart to <see cref="RunAsync{T}"/>: holds this engine's generation lock and device gate for the ENTIRE consumption of the returned stream, not just until <paramref name="work"/> returns — the underlying generation loop keeps running on the device until every item has been yielded. Releases when the consumer finishes draining, breaks early, or cancels; the async-iterator's <c>finally</c> below runs exactly once either way. Retries after running out of VRAM only while nothing has been yielded: a caller already holding the opening of the stream would get it twice. (C# forbids <c>yield return</c> inside a <c>try</c> with a <c>catch</c> clause, so unlike <see cref="RunAsync{T}"/> this does not itself log-and-rethrow — exceptions still propagate to the caller, they just aren't logged at this layer.)</summary>
-    internal async IAsyncEnumerable<T> RunStreamAsync<T>(IBackend backend, AudioJob job,
-        Func<CancellationToken, IAsyncEnumerable<T>> work, [EnumeratorCancellation] CancellationToken cancel,
+    internal IAsyncEnumerable<T> RunStreamAsync<T>(IBackend backend, AudioJob job,
+        Func<CancellationToken, IAsyncEnumerable<T>> work, CancellationToken cancel, IReadOnlyList<IBackend>? stageBackends = null)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        return RunStreamWithLoadAsync(backend, job, (ct, _) => work(ct), cancel, stageBackends);
+    }
+
+    private static Action OnWeightsLoaded(MemoryReservation? reservation, long conversions)
+    {
+        void WeightsLoaded()
+        {
+            // A retry reuses the same runner. A second notification must not retire the decode cache.
+            if (conversions == 0 || reservation is null) return;
+            reservation.Materialized("host", conversions);
+            reservation.Materialized("commit", conversions);
+            conversions = 0;
+        }
+        return WeightsLoaded;
+    }
+
+    /// <summary>Retire the private load reservation once the streaming runner owns its weights.</summary>
+    internal async IAsyncEnumerable<T> RunStreamWithLoadAsync<T>(IBackend backend, AudioJob job,
+        Func<CancellationToken, Action, IAsyncEnumerable<T>> work, [EnumeratorCancellation] CancellationToken cancel,
         IReadOnlyList<IBackend>? stageBackends = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
@@ -225,13 +242,14 @@ internal sealed class AudioRuntime
         await _genLock.WaitAsync(cancel).ConfigureAwait(false);
         using IDisposable turn = await AcquireTurnAsync(backend, stageBackends, cancel).ConfigureAwait(false);
         IAsyncEnumerator<T>? items = null;
-        using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel, out _);
+        using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel, out long conversions);
+        Action weightsLoaded = OnWeightsLoaded(reservation, conversions);
         LoadProbe probe = default;
         bool completed = false;
         try
         {
             probe = LoadProbe.Begin(backend, job, MeasureWarm(backend, job));
-            items = work(cancel).GetAsyncEnumerator(cancel);
+            items = work(cancel, weightsLoaded).GetAsyncEnumerator(cancel);
             bool yielded = false;
             bool retried = false;
             while (true)
@@ -252,7 +270,7 @@ internal sealed class AudioRuntime
                         throw;
                     }
                     probe = probe.Restart(backend);
-                    items = work(cancel).GetAsyncEnumerator(cancel);
+                    items = work(cancel, weightsLoaded).GetAsyncEnumerator(cancel);
                     continue;
                 }
                 if (!more)
@@ -284,7 +302,8 @@ internal sealed class AudioRuntime
     /// <param name="estimateWeightBytes">Sizes the runner's weights for the switch check; see <see cref="AudioJob.EstimateWeightBytes"/>.</param>
     internal Task<TLease> OpenLeaseAsync<TRunner, TLease>(IBackend backend, AudioRunnerCache<TRunner> cache, string key,
         Func<CancellationToken, Task<TRunner>> load, Func<TRunner, TLease> create, CancellationToken cancel,
-        IReadOnlyList<IBackend>? stageBackends = null, Func<long>? estimateWeightBytes = null)
+        IReadOnlyList<IBackend>? stageBackends = null, Func<long>? estimateWeightBytes = null,
+        MemoryPolicy? memory = null, Func<AudioLoadProfile?>? readProfile = null)
         where TRunner : class, IDisposable
         where TLease : AudioRunnerLease
     {
@@ -295,15 +314,18 @@ internal sealed class AudioRuntime
         cancel.ThrowIfCancellationRequested();
         // Calls through a long-lived lease run outside RunAsync. They cannot recheck live budgets or
         // synchronously evict on final unpin while the caller may already own a device gate.
-        if (_memory?.Retention == "unload")
+        AudioJob job = new(cache, key, estimateWeightBytes) { Memory = memory, ReadProfile = readProfile };
+        MemoryPolicy? effective = ResolveJob(job).Memory;
+        if (effective?.Retention == "unload")
             throw new NotSupportedException("A pinned audio lease cannot unload after each call. Use a single audio request or automatic retention.");
-        if (backend.Device.IsGpu && _memory?.ConstrainsVram == true)
+        if (backend.Device.IsGpu && effective?.ConstrainsVram == true)
             throw new NotSupportedException("A pinned audio lease cannot enforce device budgets on subsequent calls. Use a single audio request.");
         int epoch = Volatile.Read(ref _releaseEpoch);
-        return RunAsync(backend, new AudioJob(cache, key, estimateWeightBytes), async ct =>
+        return RunWithLoadAsync(backend, job, async (ct, loaded) =>
         {
             ct.ThrowIfCancellationRequested();
             TRunner runner = await cache.GetOrLoadAsync(key, load, ct).ConfigureAwait(false);
+            loaded();
             TLease lease = create(runner);
             Register(lease, epoch);
             return lease;
@@ -519,6 +541,13 @@ internal sealed class AudioRuntime
     private AudioJob ResolveJob(AudioJob job) =>
         job with { Memory = job.Memory is null ? _memory : MemoryPolicy.Resolve(_memory, job.Memory) };
 
+    /// <summary>Speech leases and explicit voice pins hold the same runner as a speech request.
+    /// Other audio services can pin a working set across multiple stages of their own run.</summary>
+    internal string? SpeechUnloadConflict(AudioJob job) =>
+        ReferenceEquals(job.Cache, Tts) && job.Memory?.Retention == "unload" && Tts.IsPinned(job.Key)
+            ? "This speech runner is pinned. Release its lease or use automatic retention before requesting unload."
+            : null;
+
     private static bool DeviceBudgeted(AudioJob job) => job.Memory?.ConstrainsVram == true;
 
     // A later transcription can set a device limit after an unrestricted call promoted or released weights.
@@ -530,9 +559,10 @@ internal sealed class AudioRuntime
     {
         cancel.ThrowIfCancellationRequested();
         ValidatePolicy(backend, job.Memory, stages);
+        if (SpeechUnloadConflict(job) is string conflict) throw new NotSupportedException(conflict);
         AudioLoadProfile? profile = ProfileFor(job);
         bool resident = job.Cache.IsResident(job.Key);
-        conversions = resident ? 0 : profile?.MaterializedBytes ?? 0;
+        conversions = resident ? 0 : profile?.ColdPrivateBytes ?? 0;
         // A lease or an earlier uncapped load may have cached the runner before a local inventory
         // was available. Generic file sizes omit the per-window decode state.
         if (backend.Device.IsGpu && DeviceBudgeted(job) && job.ReadProfile is not null && profile is null)
@@ -547,7 +577,15 @@ internal sealed class AudioRuntime
         {
             List<MemoryClaim> claims = [];
             if (profile is not null)
-                profile.AddHostClaims(claims, resident, HostRoomProbe(), HostMemoryInfo.AvailableCommitBytes());
+            {
+                if (AdmissionProbe is null)
+                    profile.AddHostClaims(claims, resident, HostRoomProbe(), HostMemoryInfo.AvailableCommitBytes());
+                else
+                {
+                    HostMemoryReading machine = AdmissionProbe();
+                    profile.AddHostClaims(claims, resident, machine.LoadRoom(allowStorage: true), machine.AvailableCommitBytes);
+                }
+            }
             if (device.HasValue) claims.Add(device.Value);
             return claims.Count == 0 ? null : MemoryReservation.Acquire(claims, cancel);
         }

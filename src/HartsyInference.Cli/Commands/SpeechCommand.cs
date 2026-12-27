@@ -10,7 +10,7 @@ namespace HartsyInference.Cli.Commands;
 public sealed class SpeechCommand : Command<SpeechCommand.Settings>
 {
     /// <summary>Options for <c>hartsy speak</c>.</summary>
-    public sealed class Settings : CommandSettings
+    public sealed class Settings : MemoryPlacementCliSettings
     {
         /// <summary>The text to speak.</summary>
         [CommandArgument(0, "<text>")]
@@ -171,7 +171,22 @@ public sealed class SpeechCommand : Command<SpeechCommand.Settings>
         if (!CommandRunner.RequireNonEmpty(settings.Text, "Text to speak is required.", out int exitCode))
             return exitCode;
 
-        ParamState parameters = new ParamState(Modality.Speech) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
+        ParamState parameters = BuildParameters(settings);
+        ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Speech);
+        string label = CommandRunner.ResolveLabel(spec, settings.Model, settings.ModelPath, "en_US-lessac-medium");
+        (int? gpu, EngineOptions? options) = PlacementCli.Build(settings, settings.Backend,
+            Modality.Speech, PlacementCli.TryModelBytes(spec.LocalPath));
+        return CommandRunner.Run(Modality.Speech, spec, settings.Text, parameters, settings.Backend, settings.Quiet,
+            settings.Output, label, showResponseRule: false, gpu, options);
+    }
+
+    /// <summary>Send the request the same policy as the engine's primary and shard placement.</summary>
+    internal static ParamState BuildParameters(Settings settings)
+    {
+        ParamState parameters = new(Modality.Speech)
+        {
+            Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output, Memory = settings.Policy(),
+        };
         parameters.Put("speed", settings.Speed.ToString(CultureInfo.InvariantCulture));
         parameters.PutIfSet("seed", settings.Seed);
         parameters.PutIfSet("chunk-words", settings.ChunkWords);
@@ -211,10 +226,6 @@ public sealed class SpeechCommand : Command<SpeechCommand.Settings>
         if (settings.EmotionFromText)
             parameters.Put("emotion-from-text", "true");
 
-        ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Speech);
-        string label = CommandRunner.ResolveLabel(spec, settings.Model, settings.ModelPath, "en_US-lessac-medium");
-
-        return CommandRunner.Run(Modality.Speech, spec, settings.Text, parameters, settings.Backend, settings.Quiet,
-            settings.Output, label, showResponseRule: false);
+        return parameters;
     }
 }

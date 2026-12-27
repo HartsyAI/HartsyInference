@@ -17,6 +17,12 @@ public sealed class MemoryPlanRequest
     /// <summary>Workload type, defaulting to text.</summary>
     public Modality Modality { get; init; } = Modality.Text;
 
+    /// <summary>Built-in speech voice. Omit for the selected model's default.</summary>
+    public string? Voice { get; init; }
+
+    /// <summary>SAM 3 score threshold for matching a cached runner.</summary>
+    public double? Threshold { get; init; }
+
     /// <summary>Requested music duration in seconds. Null uses the recipe default.</summary>
     public double? Duration { get; init; }
 
@@ -31,9 +37,6 @@ public sealed class MemoryPlanRequest
 
     /// <summary>Memory policy when the nested request has none.</summary>
     public MemoryPolicy? Memory { get; init; }
-
-    /// <summary>SAM 3 score threshold for matching a cached runner.</summary>
-    public double? Threshold { get; init; }
 
     /// <summary>Image and video generation overrides.</summary>
     public VramOverrides? Vram { get; init; }
@@ -68,8 +71,12 @@ public sealed class MemoryPlanRequest
     /// <summary>Convert the HTTP envelope to the engine's estimate input without guessing missing geometry.</summary>
     internal MemoryEstimateRequest ToEstimate()
     {
-        if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe or Modality.Music))
+        if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe or Modality.Music or Modality.Speech))
             throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
+        if (Voice is not null && Modality != Modality.Speech)
+            throw new ArgumentException("Voice requires a speech preview.");
+        if (Modality == Modality.Speech && ModelPath is not null)
+            throw new ArgumentException("Speech previews use a catalog selector. Omit the checkpoint path.");
         if (Modality != Modality.Text && Request is not null)
             throw new ArgumentException("Only a text preview accepts request.");
         if (Request?.Memory is not null && Memory is not null)
@@ -93,11 +100,12 @@ public sealed class MemoryPlanRequest
         {
             Text = text,
             Memory = text?.Memory ?? Memory,
+            Voice = Voice,
+            Threshold = Threshold,
             GridResolution = GridResolution ?? 0,
             VideoSwapModel = VideoSwapModel,
             VideoInput = VideoInputGeometry.Create(Modality, InitWidth, InitHeight, VideoResolution),
             Diarization = Diarization,
-            Threshold = Threshold,
             Duration = Duration,
             CfgScale = CfgScale,
         };

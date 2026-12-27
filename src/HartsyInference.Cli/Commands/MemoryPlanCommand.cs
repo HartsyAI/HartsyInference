@@ -32,8 +32,12 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         public string Backend { get; init; } = "auto";
 
         [CommandOption("--modality")]
-        [Description("Text (default), image, video, mesh, vision, embedding, transcribe or music.")]
+        [Description("Text (default), image, video, mesh, vision, embedding, transcribe, speech or music.")]
         public Modality Modality { get; init; } = Modality.Text;
+
+        [CommandOption("--voice")]
+        [Description("Built-in speech voice, as for speak. Omit to use the selected model's default.")]
+        public string? Voice { get; init; }
 
         [CommandOption("--confidence")]
         [Description("SAM 3 score threshold for matching a cached runner. Defaults to 0.25.")]
@@ -119,8 +123,12 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         /// <summary>Build the same request shape used by generation, preserving unknown context when no prompt is supplied.</summary>
         internal MemoryEstimateRequest Estimate(bool returnsSvg = false)
         {
-            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe or Modality.Music))
+            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe or Modality.Music or Modality.Speech))
                 throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
+            if (Voice is not null && Modality != Modality.Speech)
+                throw new ArgumentException("--voice requires a speech preview.");
+            if (Modality == Modality.Speech && ModelPath is not null)
+                throw new ArgumentException("Speech previews use a catalog selector. Omit --model-path.");
             if (Modality == Modality.Transcribe && ModelPath is not null)
                 throw new ArgumentException("Transcription uses a catalog selector such as whisper:tiny. Omit the checkpoint path.");
             if (Modality is Modality.Image or Modality.Video or Modality.Vision && (Width is null || Height is null))
@@ -163,6 +171,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             {
                 Text = text,
                 Memory = policy,
+                Voice = Voice,
                 Threshold = Threshold,
                 Duration = Duration,
                 CfgScale = CfgScale,
@@ -191,6 +200,8 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             if (settings.Verbose && !settings.Json)
             {
                 if (fit.Placement is TextPlacement placement) Describe(placement);
+                if (fit.Audio is { } audio)
+                    foreach (string line in DescribeAudio(audio)) Console.WriteLine(line);
                 if (fit.Host?.Music is { } music) Console.WriteLine(DescribeMusic(music));
                 if (fit.Host is { Vision: not null } host)
                     foreach (string line in DescribeVision(host)) Console.WriteLine(line);
@@ -210,6 +221,20 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         {
             return CliErrors.Report(ex, settings.Modality);
         }
+    }
+
+    /// <summary>Show the known audio allocations without treating a mapping as a private copy.</summary>
+    internal static IEnumerable<string> DescribeAudio(AudioMemoryPlan audio)
+    {
+        string state = audio.Cached ? "Cached" : "Cold";
+        yield return $"{state} audio on {audio.Device} needs {Size(audio.RequiredHostBytes)} additional private RAM. "
+            + $"Available RAM is {Size(audio.AvailableHostBytes)} and available commit is {Size(audio.AvailableCommitBytes)}.";
+        yield return $"Cold weights use {Size(audio.ColdMappedBytes)} mapped and {Size(audio.MaterializedBytes)} private. "
+            + $"The temporary source buffer uses {Size(audio.SourceBufferBytes)}.";
+        if (audio.DecodeCacheBytes > 0) yield return $"One decode window uses {Size(audio.DecodeCacheBytes)}.";
+        if (audio.Device != "cpu")
+            yield return $"Device target needs {Size(audio.RequiredDeviceBytes)} including {Size(audio.ReservedDeviceBytes)} reserve. "
+                + $"Available device memory is {Size(audio.AvailableDeviceBytes)}.";
     }
 
     internal static string DescribeMusic(MusicWorkspaceBudget music) =>

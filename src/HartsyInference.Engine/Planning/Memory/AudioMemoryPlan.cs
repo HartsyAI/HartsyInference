@@ -5,7 +5,7 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// <param name="Device">Execution device.</param>
 /// <param name="Cached">An existing runner supplies the already-loaded host weights.</param>
 /// <param name="ColdMappedBytes">Source checkpoint length, separate from anonymous memory.</param>
-/// <param name="MaterializedBytes">Owned F32 weight conversions.</param>
+/// <param name="MaterializedBytes">Owned weight tensors, including dtype conversions.</param>
 /// <param name="DecodeCacheBytes">Self-attention and cross-attention keys and values in one decode window.</param>
 /// <param name="RequiredHostBytes">New private host allocations for the weights and decode state.</param>
 /// <param name="AvailableHostBytes">Host load room after other reservations.</param>
@@ -17,4 +17,8 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// <param name="ReservedDeviceBytes">Requested device headroom.</param>
 public sealed record AudioMemoryPlan(string Device, bool Cached, long ColdMappedBytes, long MaterializedBytes,
     long DecodeCacheBytes, long RequiredHostBytes, long? AvailableHostBytes, long? AvailableCommitBytes,
-    long DeviceWeightBytes, long? HeldDeviceBytes, long RequiredDeviceBytes, long? AvailableDeviceBytes, long ReservedDeviceBytes);
+    long DeviceWeightBytes, long? HeldDeviceBytes, long RequiredDeviceBytes, long? AvailableDeviceBytes, long ReservedDeviceBytes)
+{
+    /// <summary>Private source buffer that overlaps the cold weight load, separate from mapped pages.</summary>
+    public long SourceBufferBytes { get; init; }
+}

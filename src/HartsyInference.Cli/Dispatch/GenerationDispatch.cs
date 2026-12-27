@@ -33,14 +33,24 @@ public static class GenerationDispatch
 
     /// <summary>Checks the request the run will build, before the model is fetched: a modality whose service can refuse a request without a
     /// model throws here, so a refusal costs no download. The other modalities have no pre-check and return.</summary>
-    public static void Validate(IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters)
+    public static void Validate(IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters) =>
+        Validate(engine, spec, prompt, parameters, out _);
+
+    /// <summary>Keep the validated reference recordings and turn files for this one dispatch.</summary>
+    internal static void Validate(IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, out SpeechRequest? speech)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(parameters);
+        speech = null;
         if (spec.Modality == Modality.Music)
         {
             engine.Music.Validate(spec, BuildMusicRequest(prompt, parameters), parameters.GetBool("score-only", false));
+        }
+        if (spec.Modality == Modality.Speech && !parameters.GetBool("duplex", false))
+        {
+            speech = BuildSpeechRequest(prompt, parameters);
+            engine.Speech.Validate(spec, speech);
         }
         bool chained = spec.Modality == Modality.Video && parameters.GetStringOrNull("restore") is not null;
         if ((spec.Modality == Modality.Restore || chained) && engine.Restore is RestoreService restore)
@@ -51,14 +61,18 @@ public static class GenerationDispatch
     /// <remarks><paramref name="prompt"/> is the text prompt for the generative modalities and an input file path for
     /// transcribe / vision / 3d / world. Frame sequences (video, world) are written under <paramref name="outputDir"/>
     /// as they have no single-file artifact.</remarks>
-    public static async Task<GeneratedArtifact> RunAsync(
+    public static Task<GeneratedArtifact> RunAsync(
         IInferenceEngine engine,
         ModelSpec spec,
         string prompt,
         ParamState parameters,
         string? outputDir,
         bool quiet,
-        CancellationToken cancel)
+        CancellationToken cancel) => RunAsync(engine, spec, prompt, parameters, outputDir, quiet, null, cancel);
+
+    /// <summary>Run with any speech request prepared before model acquisition.</summary>
+    internal static async Task<GeneratedArtifact> RunAsync(IInferenceEngine engine, ModelSpec spec, string prompt,
+        ParamState parameters, string? outputDir, bool quiet, SpeechRequest? speech, CancellationToken cancel)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(spec);
@@ -67,7 +81,7 @@ public static class GenerationDispatch
         {
             Modality.Image => await ImageAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
             Modality.Text => await TextAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
-            Modality.Speech => await SpeechAsync(engine, spec, prompt, parameters, cancel).ConfigureAwait(false),
+            Modality.Speech => await SpeechAsync(engine, spec, prompt, parameters, speech, cancel).ConfigureAwait(false),
             Modality.Music => await MusicAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
             Modality.Transcribe => await TranscribeAsync(engine, spec, prompt, parameters, cancel).ConfigureAwait(false),
             Modality.Vision => await VisionAsync(engine, spec, prompt, parameters, outputDir, cancel).ConfigureAwait(false),
@@ -474,13 +488,32 @@ public static class GenerationDispatch
     /// <remarks>F5-style models also read <c>ref-text</c> alongside <c>reference</c>. Fish Audio Drama 3 reads <c>references</c> and
     /// <c>history</c> turn files (<see cref="SpeechTurnFile"/>) and writes the take's turns to <c>save-turns</c>.</remarks>
     private static async Task<GeneratedArtifact> SpeechAsync(
-        IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, CancellationToken cancel)
+        IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, SpeechRequest? prepared, CancellationToken cancel)
     {
         if (parameters.GetBool("duplex", false))
             return await DuplexDispatch.RunAsync(engine, spec, parameters, cancel).ConfigureAwait(false);
-        double speed = parameters.GetFloat("speed", 1f);
-        SpeechRequest request = new SpeechRequest
+        SpeechRequest request = prepared ?? BuildSpeechRequest(prompt, parameters);
+        AudioResult result = await engine.Speech.SynthesizeAsync(spec, request, cancel).ConfigureAwait(false);
+        GeneratedArtifact artifact = AudioArtifact(result, "speech");
+        if (parameters.GetStringOrNull("save-turns") is { } turnsPath)
         {
+            if (result.Turns is not { Count: > 0 } turns)
+            {
+                throw new InvalidOperationException("--save-turns needs a model that returns its turns (Fish Audio Drama 3).");
+            }
+            SpeechTurnFile.Save(turnsPath, turns);
+            artifact.Meta["turns"] = turnsPath;
+        }
+        return artifact;
+    }
+
+    /// <summary>One speech request mapping for pre-download validation and synthesis.</summary>
+    internal static SpeechRequest BuildSpeechRequest(string prompt, ParamState parameters)
+    {
+        double speed = parameters.GetFloat("speed", 1f);
+        return new SpeechRequest
+        {
+            Memory = parameters.Memory,
             Vram = ParseVramOverrides(parameters),
             Text = prompt,
             Voice = parameters.Get("voice"),
@@ -507,18 +540,6 @@ public static class GenerationDispatch
             MaxTokens = parameters.GetIntOrNull("max-tokens"),
             NormalizeLoudness = parameters.GetBool("no-normalize", false) ? false : null,
         };
-        AudioResult result = await engine.Speech.SynthesizeAsync(spec, request, cancel).ConfigureAwait(false);
-        GeneratedArtifact artifact = AudioArtifact(result, "speech");
-        if (parameters.GetStringOrNull("save-turns") is { } turnsPath)
-        {
-            if (result.Turns is not { Count: > 0 } turns)
-            {
-                throw new InvalidOperationException("--save-turns needs a model that returns its turns (Fish Audio Drama 3).");
-            }
-            SpeechTurnFile.Save(turnsPath, turns);
-            artifact.Meta["turns"] = turnsPath;
-        }
-        return artifact;
     }
 
     /// <summary>The <c>--reasoning-effort</c> value, read by <see cref="EncodeOptions.ParseReasoningEffort"/> as the chat API reads it: an integer in [1, 100], or a
