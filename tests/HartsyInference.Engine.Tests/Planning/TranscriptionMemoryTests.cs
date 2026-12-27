@@ -99,11 +99,11 @@ public sealed class TranscriptionMemoryTests
         AudioJob job = engine.TranscribeInternal.BatchJob(spec, repo) with { ReadProfile = static () => Profile };
         int loads = 0;
         int decodes = 0;
-        Task<ISttRunner> Load() => runtime.RunAsync(engine.Backend, job, ct =>
+        Task<ISttRunner> Load() => runtime.RunWithLoadAsync(engine.Backend, job, async (ct, weightsLoaded) =>
         {
             Assert.Null(runtime.PreviewWeights(job));
             Assert.Equal(0L, MemoryReservation.Available("host", room));
-            return runtime.Stt.GetOrLoadAsync(repo, _ =>
+            ISttRunner runner = await runtime.Stt.GetOrLoadAsync(repo, _ =>
             {
                 loads++;
                 return Task.FromResult<ISttRunner>(new SttRunner((_, audio, _) =>
@@ -114,6 +114,15 @@ public sealed class TranscriptionMemoryTests
                     return "test";
                 }) { MaxInputSeconds = 30 });
             }, ct);
+            weightsLoaded();
+            weightsLoaded();
+            // Another engine sees the conversion in physical readings. Only the window is pending.
+            Assert.Equal(30L, MemoryReservation.Available("host", room));
+            if (OperatingSystem.IsWindows() && Core.Memory.Host.HostMemoryInfo.AvailableCommitBytes().HasValue)
+                Assert.Equal(30L, MemoryReservation.Available("commit", room));
+            using MemoryReservation other = MemoryReservation.Acquire([new("host", 30, room)], ct);
+            Assert.Equal(0L, MemoryReservation.Available("host", room));
+            return runner;
         }, timeout.Token);
 
         Assert.False(runtime.PreviewWeights(job, out AudioLoadProfile? cold)!.Value.Cached);

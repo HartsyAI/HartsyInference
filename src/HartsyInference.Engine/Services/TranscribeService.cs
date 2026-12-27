@@ -46,7 +46,7 @@ public sealed class TranscribeService : ITranscribeService
         if (MissingProfile(backend.Device.IsGpu, request.Memory, request.Diarization, descriptor.WritesScore) is string reason)
             throw new NotSupportedException(reason);
 
-        return _engine.AudioRuntime.RunAsync(backend, BatchJob(spec, repo) with { Memory = request.Memory }, async ct =>
+        return _engine.AudioRuntime.RunWithLoadAsync(backend, BatchJob(spec, repo) with { Memory = request.Memory }, async (ct, weightsLoaded) =>
         {
             // Decode straight to the rate the pipeline wants (it would resample otherwise).
             float[] audio = AudioClipCodec.DecodeMono(request.Audio, descriptor.InputSampleRate);
@@ -58,6 +58,7 @@ public sealed class TranscribeService : ITranscribeService
 
             ISttRunner runner = await _engine.AudioRuntime.Stt
                 .GetOrLoadAsync(repo, token => descriptor.LoadAsync(repo, token), ct).ConfigureAwait(false);
+            weightsLoaded();
             double seconds = AudioClipCodec.Seconds(audio.Length, descriptor.InputSampleRate);
             LongFormTranscription.RequireWithinLimit(runner.MaxInputSeconds, seconds, nameof(request));
             IReadOnlyList<SpeechWindow> windows = LongFormTranscription.Plan(audio, descriptor.InputSampleRate, runner.MaxInputSeconds);

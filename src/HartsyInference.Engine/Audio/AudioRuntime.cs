@@ -139,8 +139,17 @@ internal sealed class AudioRuntime
     /// <remarks><paramref name="work"/> can therefore run twice, so it must release whatever it acquires itself. Set
     /// <paramref name="callerFallsBackFromOutOfVram"/> when the caller runs the work elsewhere if it still ends out of VRAM: that
     /// failure is then logged as a warning. Any other failure is logged as an error.</remarks>
-    internal async Task<T> RunAsync<T>(IBackend backend, AudioJob job, Func<CancellationToken, Task<T>> work, CancellationToken cancel,
+    internal Task<T> RunAsync<T>(IBackend backend, AudioJob job, Func<CancellationToken, Task<T>> work, CancellationToken cancel,
         IReadOnlyList<IBackend>? stageBackends = null, bool callerFallsBackFromOutOfVram = false)
+    {
+        ArgumentNullException.ThrowIfNull(work);
+        return RunWithLoadAsync(backend, job, (ct, _) => work(ct), cancel, stageBackends, callerFallsBackFromOutOfVram);
+    }
+
+    /// <summary>Runs a batch job that can identify the point at which its private weight conversions
+    /// are visible in live readings. The second argument to work retires only those cold claims.</summary>
+    internal async Task<T> RunWithLoadAsync<T>(IBackend backend, AudioJob job, Func<CancellationToken, Action, Task<T>> work,
+        CancellationToken cancel, IReadOnlyList<IBackend>? stageBackends = null, bool callerFallsBackFromOutOfVram = false)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(work);
@@ -149,7 +158,15 @@ internal sealed class AudioRuntime
         // Device gate INSIDE the engine's audio lock (gate is always innermost, process-wide lock order).
         // A layer-split job passes its stage backends so EVERY stage device is gated, not just the primary.
         using IDisposable turn = await AcquireTurnAsync(backend, stageBackends, cancel).ConfigureAwait(false);
-        using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel);
+        using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel, out long conversions);
+        void WeightsLoaded()
+        {
+            // A retry reuses the same runner. A second notification must not retire the decode cache.
+            if (conversions == 0 || reservation is null) return;
+            reservation.Materialized("host", conversions);
+            reservation.Materialized("commit", conversions);
+            conversions = 0;
+        }
         LoadProbe probe = default;
         bool succeeded = false;
         try
@@ -158,7 +175,7 @@ internal sealed class AudioRuntime
             T result;
             try
             {
-                result = await work(cancel).ConfigureAwait(false);
+                result = await work(cancel, WeightsLoaded).ConfigureAwait(false);
             }
             catch (Exception ex) when (job.Memory?.AllowFallback != false && IsUncancelledOutOfVram(ex, cancel))
             {
@@ -167,7 +184,7 @@ internal sealed class AudioRuntime
                     throw;
                 }
                 probe = probe.Restart(backend);
-                result = await work(cancel).ConfigureAwait(false);
+                result = await work(cancel, WeightsLoaded).ConfigureAwait(false);
             }
             succeeded = true;
             return result;
@@ -205,7 +222,7 @@ internal sealed class AudioRuntime
         await _genLock.WaitAsync(cancel).ConfigureAwait(false);
         using IDisposable turn = await AcquireTurnAsync(backend, stageBackends, cancel).ConfigureAwait(false);
         IAsyncEnumerator<T>? items = null;
-        using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel);
+        using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel, out _);
         LoadProbe probe = default;
         bool completed = false;
         try
@@ -480,12 +497,14 @@ internal sealed class AudioRuntime
     private bool MeasureWarm(IBackend backend, AudioJob job) =>
         DeviceBudgeted(job) || (ReferenceEquals(job.Cache, Stt) && backend.Device.IsGpu);
 
-    private MemoryReservation? PrepareLoad(IBackend backend, AudioJob job, IReadOnlyList<IBackend>? stages, CancellationToken cancel)
+    private MemoryReservation? PrepareLoad(IBackend backend, AudioJob job, IReadOnlyList<IBackend>? stages, CancellationToken cancel,
+        out long conversions)
     {
         cancel.ThrowIfCancellationRequested();
         ValidatePolicy(backend, job.Memory, stages);
         AudioLoadProfile? profile = ProfileFor(job);
         bool resident = job.Cache.IsResident(job.Key);
+        conversions = resident ? 0 : profile?.MaterializedBytes ?? 0;
         // A lease or an earlier uncapped load may have cached the runner before a local inventory
         // was available. Generic file sizes omit the per-window decode state.
         if (backend.Device.IsGpu && DeviceBudgeted(job) && job.ReadProfile is not null && profile is null)
