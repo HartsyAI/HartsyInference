@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.540
+
+- Added JiT-World box controls, regional attention masks and sampled H3 video conditioning.
+
 ## alpha.539
 
 - Added local memory-mapped loading for Realtime1-Mini Thinker speech replies.
