@@ -1,5 +1,8 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
@@ -20,6 +23,11 @@ public sealed class PixVidRecipePipeline : IVideoRecipePipeline
 {
     // Room for the encoder's activations over two contexts of 512 tokens, beside its weights.
     internal const long EncoderActivationBytes = 1L << 30;
+
+    /// <summary>A pinned policy or explicit keep-models setting takes precedence over automatic phase eviction.</summary>
+    internal static bool RequiresDenoiserRetention(VramPolicy policy) =>
+        VramLevers.KeepResident(policy)
+        && (policy.KeepResident == LeverState.On || KnobStore.SourceOf(EngineKnobs.KeepModels.Id) != "default");
 
     private readonly IBackend _backend;
     private readonly IBackend _textBackend;
@@ -101,8 +109,11 @@ public sealed class PixVidRecipePipeline : IVideoRecipePipeline
         long missing = FastFramesEncoder.PromptClaim(_umt5, _textBackend.Device.IsCpu);
         using MemoryReservation? reservation = missing > 0
             ? MemoryReservation.AcquireHost(HostMemoryReading.Read(), missing, cancel) : null;
+        bool shared = ReferenceEquals(_textBackend, _backend);
         using MemoryReservation? preload = ReservePreload(_textBackend, _umt5.EnumerateWeights(),
-            ReferenceEquals(_textBackend, _backend) ? _pipeline.MakeRoom : null, memory, cancel);
+            shared ? _pipeline.MakeRoom : null, memory, cancel,
+            shared && _backend.Device.IsGpu && memory?.VramLimitBytes is not null ? _pipeline.DenoiserBytes : 0,
+            _pipeline.ReleaseDenoiser);
         Tensor[] pair = VideoRecipeUtils.EncodeUmT5PromptBatch(_textBackend, _umt5, PixVidRecipe.TextDim,
             WanVideoRecipe.TokenLength, zeroPaddedRows: true, [promptTokens, negativeTokens], preload: true);
         return (pair[0], pair[1]);
@@ -111,13 +122,33 @@ public sealed class PixVidRecipePipeline : IVideoRecipePipeline
     /// <summary>Recheck the actual encoder device after freeing a retained denoiser, including on warm runs.
     /// A capped generation already holds the working allowance in ReserveActivations.</summary>
     internal static MemoryReservation? ReservePreload(IBackend backend, IEnumerable<Tensor> weights,
-        Action<long>? makeRoom, MemoryPolicy? memory, CancellationToken cancel)
+        Action<long>? makeRoom, MemoryPolicy? memory, CancellationToken cancel,
+        long denoiserBytes = 0, Action? releaseDenoiser = null)
     {
         cancel.ThrowIfCancellationRequested();
         if (!backend.Device.IsGpu) return null;
-        long missing = weights.Where(w => !backend.IsWeightResident(w)).Sum(static w => w.DType.ComputeByteCount(w.ElementCount));
+        long missing = 0, phase = EncoderActivationBytes;
+        foreach (Tensor weight in weights)
+        {
+            long bytes = weight.DType.ComputeByteCount(weight.ElementCount);
+            phase = checked(phase + bytes);
+            if (!backend.IsWeightResident(weight)) missing = checked(missing + bytes);
+        }
         bool capped = memory?.VramLimitBytes is not null || memory?.VramReserveBytes is not null;
-        makeRoom?.Invoke(checked(missing + EncoderActivationBytes + (memory?.VramReserveBytes ?? 0)));
+        bool keep = memory?.Retention == "keep" || RequiresDenoiserRetention(VramPolicyRegistry.Resolve(backend));
+        // A live cap covers all weights, including those already reflected in the free reading.
+        if (memory?.VramLimitBytes is long limit)
+        {
+            long peak = checked(phase + (keep && makeRoom is not null ? denoiserBytes : 0));
+            if (peak > limit)
+                throw new OutOfVramException(MemoryReservation.LimitReason("PixVid umT5 and retained weights", peak, limit), peak, limit);
+            if (makeRoom is not null && denoiserBytes > limit - phase)
+            {
+                ArgumentNullException.ThrowIfNull(releaseDenoiser);
+                releaseDenoiser();
+            }
+        }
+        if (!capped || !keep) makeRoom?.Invoke(checked(missing + EncoderActivationBytes + (memory?.VramReserveBytes ?? 0)));
         long required = checked(missing + (capped ? 0 : EncoderActivationBytes));
         long? Room() => makeRoom is null ? RecipeMemoryAdmission.SecondaryRoom(backend).Room
             : RecipeMemoryAdmission.DeviceRoom(backend, memory ?? new(), 0);

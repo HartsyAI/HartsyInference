@@ -103,7 +103,10 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             request = WanExpertPair.Preview(spec, recipe, request);
             if (request.WanExperts?.Missing is string unsupported) throw new NotSupportedException(unsupported);
         }
-        return Task.FromResult(profile.Estimate(request, static _ => true));
+        VramPolicy? pixVid = profile.UsesPixVidEncoder
+            ? VramPolicyResolver.Apply(VramPolicy.For(VramTier.Auto), RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, request.Memory, request.Vram))
+            : null;
+        return Task.FromResult(profile.Estimate(request, static _ => true, pixVid));
     }
 
     /// <inheritdoc/>

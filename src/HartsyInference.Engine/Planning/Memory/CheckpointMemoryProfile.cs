@@ -257,7 +257,10 @@ internal sealed class CheckpointMemoryProfile
             FamilyId = FamilyId,
             Phases = phases,
             Accuracy = Model is null ? MemoryEstimateAccuracy.HeaderOnly : MemoryEstimateAccuracy.Recipe,
-            RetainDenoiser = Model?.RetainDenoiser?.Invoke(policy ?? VramPolicy.For(VramTier.Auto)) == true,
+            RetainDenoiser = UsesPixVidEncoder
+                ? PixVidRecipePipeline.RequiresDenoiserRetention(policy ?? VramPolicyResolver.Apply(VramPolicy.For(VramTier.Auto),
+                    RecipeMemoryAdmission.Overrides(null, request.Memory, request.Vram)))
+                : Model?.RetainDenoiser?.Invoke(policy ?? VramPolicy.For(VramTier.Auto)) == true,
         };
     }
 

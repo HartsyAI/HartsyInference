@@ -61,6 +61,12 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
     /// <summary>Frees a transformer kept from an earlier run when <paramref name="bytes"/> more do not fit beside it, for a text encoder that shares the card.</summary>
     public void MakeRoom(long bytes) => _placement.MakeRoom(bytes);
 
+    /// <summary>The full set that can survive a successful, non-streaming denoise.</summary>
+    internal long DenoiserBytes => _transformer.EnumerateWeights().Sum(static w => w.DType.ComputeByteCount(w.ElementCount));
+
+    /// <summary>Release this pipeline's weights and reset its resident pin before a capped encoder upload.</summary>
+    internal void ReleaseDenoiser() => _placement.Free();
+
     /// <summary>Generates a clip and returns its frames as interleaved RGB24.</summary>
     /// <param name="prompt">The prompt's features <c>[tokens, textDim]</c>, padded rows zero.</param>
     /// <param name="negative">The negative prompt's; null, or a guidance scale of 1 or less, runs without guidance.</param>

@@ -206,6 +206,68 @@ public sealed class PixVidMemoryTests : IDisposable
     }
 
     [Fact]
+    public void CappedWarmPromptReleasesOnlyAutomaticRetentionOnTheEncoderDevice()
+    {
+        using IBackend gpu = DispatchProxy.Create<IBackend, EncoderBackend>();
+        EncoderBackend probe = (EncoderBackend)gpu;
+        probe.Free = 14L << 30;
+        using Tensor cached = new(new TensorShape(16), DType.F32);
+        using Tensor upload = new(new TensorShape(4), DType.F32);
+        probe.Resident = cached;
+        const long phase = PixVidRecipePipeline.EncoderActivationBytes + 80;
+        MemoryPolicy budget = new() { VramLimit = "2GiB" };
+        const long cap = 2L << 30;
+        long retained = 0;
+        int releases = 0;
+        using IDisposable scope = VramPolicyScope.Push(VramPolicy.For(VramTier.Auto));
+        using MemoryReservation gate = MemoryReservation.Acquire([
+            new MemoryClaim(gpu.DeviceKey, PixVidRecipePipeline.EncoderActivationBytes, probe.Free)]);
+        MemoryReservation? Prompt(MemoryPolicy policy, bool shared = true) =>
+            PixVidRecipePipeline.ReservePreload(gpu, [cached, upload], shared ? _ => { } : null, policy,
+                CancellationToken.None, retained, () => { retained = 0; releases++; });
+
+        Prompt(budget)?.Dispose();
+        Assert.Equal(0, releases);
+        retained = cap - phase;
+        Prompt(budget)?.Dispose();
+        Assert.Equal(0, releases);
+        retained++; // A successful denoise has now left one byte too much beside the full encoder.
+        OutOfVramException refusal = Assert.Throws<OutOfVramException>(() => Prompt(budget with { Retention = "keep" }));
+        Assert.Equal(cap + 1, refusal.RequestedBytes);
+        Assert.Equal(cap, refusal.AvailableBytes);
+        Assert.True(refusal.RetryCannotHelp);
+        Assert.Equal(0, releases);
+        Prompt(budget, shared: false)?.Dispose();
+        Assert.Equal(0, releases);
+        using (Prompt(budget))
+        {
+            Assert.Equal(1, releases);
+            Assert.Equal(0, retained);
+            Assert.Equal(0, MemoryReservation.Available(gpu.DeviceKey, PixVidRecipePipeline.EncoderActivationBytes + 16));
+        }
+    }
+
+    [Theory]
+    [InlineData(LeverState.Auto)]
+    [InlineData(LeverState.On)]
+    public void KeptPixVidDenoiserMustFitBesideTheNextPrompt(LeverState unload)
+    {
+        const long cap = 10L << 30;
+        const long dit = 2816L << 20;
+        MemoryPolicy budget = new() { VramLimit = "10GiB", Retention = "keep" };
+        VramPolicy policy = VramPolicy.For(VramTier.Auto) with { KeepResident = LeverState.On, PhaseUnload = unload };
+        MemoryEstimate header = Resolved().Estimate(_work with { Memory = budget }, static _ => true, policy);
+        Assert.True(header.RetainDenoiser);
+        MemoryEstimate actual = header with { Phases = [header.Phases[0], header.Phases[1] with { WeightBytes = dit }] };
+        long encoder = header.Phases[0].ResidentBytes;
+        Assert.Equal(encoder + dit, actual.PeakResidentBytes);
+        Assert.Throws<OutOfVramException>(() => RecipeMemoryAdmission.DeviceClaimBytes(actual, policy, budget, false, cap));
+        Assert.Throws<OutOfVramException>(() => RecipeMemoryAdmission.DeviceClaimBytes(actual, policy, budget, true, cap));
+        Assert.Equal(encoder, actual.PeakBytes(true, static c => c == MemoryComponent.TextEncoder));
+        Assert.Equal(encoder, (actual with { RetainDenoiser = false }).PeakResidentBytes);
+    }
+
+    [Fact]
     public void EncoderIsASeparatePreloadPhaseAndBothDenoiserShardsRunWithoutAVae()
     {
         CheckpointMemoryProfile profile = Resolved();
