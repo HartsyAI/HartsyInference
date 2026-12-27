@@ -15,7 +15,6 @@ public sealed unsafe class Hunyuan3DDit : IHunyuan3DDenoiser
     //    (latent/cond geometry is fixed across the loop). Clean eager fallback on any capture failure. ──
     private const int GraphCaptureCall = 3;
     private Tensor? _imgFixed, _txtFixed, _vecFixed, _velFixed;
-    private long _graphSig = long.MinValue;
     private int _graphSigCalls;
     private bool _graphDead;
     private readonly StepGraphFailureBudget _captureFailures = new();
@@ -118,21 +117,10 @@ public sealed unsafe class Hunyuan3DDit : IHunyuan3DDenoiser
         bool graphMode = DitStepGraph.EnabledDefaultOn && backend.StepGraphSupported && !_graphDead;
         if (graphMode)
         {
-            _imgFixed ??= new(new TensorShape(b, n, width), DType.F32);
-            _txtFixed ??= new(new TensorShape(b, scond, width), DType.F32);
-            _vecFixed ??= new(new TensorShape(b, width), DType.F32);
-            _velFixed ??= new(new TensorShape(b, n, _cfg.LatentChannels), DType.F32);
-            backend.CopyInto(_imgFixed, img); img.Dispose();
-            backend.CopyInto(_txtFixed, txt); txt.Dispose();
-            backend.CopyInto(_vecFixed, vec); vec.Dispose();
-
-            long sig = ((long)n << 24) ^ scond;
-            bool ownerLost = !ReferenceEquals(backend.StepGraphOwner, this);
-            if (sig != _graphSig || ownerLost)
-            {
-                backend.StepGraphReset();
-                _graphSig = sig; _graphSigCalls = 0; backend.StepGraphOwner = this;
-            }
+            using (img)
+            using (txt)
+            using (vec)
+                RefreshGraphInputs(backend, img, txt, vec);
             _graphSigCalls++;
 
             if (backend.StepGraphReady && _graphSigCalls > GraphCaptureCall)
@@ -200,7 +188,8 @@ public sealed unsafe class Hunyuan3DDit : IHunyuan3DDenoiser
 
         // Single stream over concat[txt, img] (txt FIRST); then drop the txt prefix (B=1 → contiguous rows).
         Tensor joint = new(new TensorShape(b, scond + n, width), img.DType); backend.Concat(joint, [txt, img], 1);
-        img.Dispose(); txt.Dispose();
+        if (ownImg) img.Dispose();
+        if (ownTxt) txt.Dispose();
         foreach (Hunyuan3DSingleBlock block in _single)
         {
             Tensor nj = block.Forward(backend, joint, vec);
@@ -223,33 +212,80 @@ public sealed unsafe class Hunyuan3DDit : IHunyuan3DDenoiser
         return velocity;
     }
 
-    /// <summary>Drops the captured step graph. The graph holds the device addresses of the block weights, so it is stale once they are freed and uploaded again; the next forward captures a new one.</summary>
+    /// <summary>Refreshes the graph's fixed inputs. A different view count changes the conditioning length.</summary>
+    internal void RefreshGraphInputs(IBackend backend, Tensor img, Tensor txt, Tensor vec)
+    {
+        // CopyInto copies the destination's full byte count. Reset before replacing any captured address.
+        if (_imgFixed is null || _imgFixed.Shape != img.Shape || _txtFixed is null || _txtFixed.Shape != txt.Shape
+            || _vecFixed is null || _vecFixed.Shape != vec.Shape || _velFixed is null || !ReferenceEquals(backend.StepGraphOwner, this))
+        {
+            backend.StepGraphReset();
+            ReleaseGraphBuffers();
+            _imgFixed = new Tensor(img.Shape, DType.F32);
+            _txtFixed = new Tensor(txt.Shape, DType.F32);
+            _vecFixed = new Tensor(vec.Shape, DType.F32);
+            _velFixed = new Tensor(new TensorShape(img.Shape[0], img.Shape[1], _cfg.LatentChannels), DType.F32);
+            backend.StepGraphOwner = this;
+        }
+        backend.CopyInto(_imgFixed, img);
+        backend.CopyInto(_txtFixed, txt);
+        backend.CopyInto(_vecFixed, vec);
+    }
+
+    /// <summary>Drops the captured graph before releasing the fixed buffers and the block weights it references.</summary>
     public void InvalidateStepGraph(IBackend backend)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        if (ReferenceEquals(backend.StepGraphOwner, this))
+        try
         {
-            backend.StepGraphReset();
-            backend.StepGraphOwner = null;
+            if (ReferenceEquals(backend.StepGraphOwner, this))
+            {
+                backend.StepGraphOwner = null;
+                backend.StepGraphReset();
+            }
         }
-        _graphSig = long.MinValue;
+        finally
+        {
+            ReleaseGraphBuffers();
+        }
+    }
+
+    private void ReleaseGraphBuffers()
+    {
         _graphSigCalls = 0;
+        if (_imgFixed is null) return;
+        Tensor?[] buffers = [_imgFixed, _txtFixed, _vecFixed, _velFixed];
+        _imgFixed = _txtFixed = _vecFixed = _velFixed = null;
+        Exception? first = null;
+        foreach (Tensor? buffer in buffers)
+        {
+            try { buffer?.Dispose(); }
+            catch (Exception failure) { first ??= failure; }
+        }
+        if (first is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
     }
 
     /// <summary>Runs the block loop over the fixed input buffers and lands the velocity in a stable, non-graph-owned buffer so replay's output survives the graph-memory auto-free.</summary>
     private void RunBlocksIntoFixed(IBackend backend, int n, int scond)
     {
-        Tensor v = RunBlocks(backend, _imgFixed!, _txtFixed!, _vecFixed!, n, scond, ownInputs: false);
+        using Tensor v = RunBlocks(backend, _imgFixed!, _txtFixed!, _vecFixed!, n, scond, ownInputs: false);
         backend.CopyInto(_velFixed!, v);
-        v.Dispose();
     }
 
     /// <summary>Returns a fresh copy of the captured-graph velocity buffer so the caller may dispose it freely while the fixed buffer persists across steps.</summary>
     private Tensor CopyOut(IBackend backend)
     {
         Tensor o = new(_velFixed!.Shape, DType.F32);
-        backend.CopyInto(o, _velFixed!);
-        return o;
+        try
+        {
+            backend.CopyInto(o, _velFixed!);
+            return o;
+        }
+        catch
+        {
+            o.Dispose();
+            throw;
+        }
     }
 
     // hy3dgen passes time_factor as the max_period positional arg, so BOTH the t-scale and frequency base
