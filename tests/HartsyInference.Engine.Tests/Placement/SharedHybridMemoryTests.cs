@@ -1,3 +1,6 @@
+using System.Reflection;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Placement;
 using HartsyInference.LLM.Transformer;
@@ -38,6 +41,18 @@ public sealed class SharedHybridMemoryTests
     public void SharedPoolUsesThePhysicalDeviceType(VkPhysicalDeviceType type, bool expected)
     {
         Assert.Equal(expected, TextPlacementProbe.VulkanDevice("vulkan:2", 4 * GiB, type).SharesHostMemory);
+    }
+
+    [Fact]
+    public void MissingDriverExtensionLabelsTheAllocatorEstimateWithoutInventingFreeSpace()
+    {
+        TextPlacement fit = Cold(Profile, 12 * GiB);
+        Assert.Same(fit, TextPlacementProbe.WithVulkanTelemetry(fit, estimated: false));
+        TextPlacement estimate = TextPlacementProbe.WithVulkanTelemetry(fit, estimated: true);
+        Assert.True(estimate.DeviceBudgetEstimated);
+        Assert.Contains("VK_EXT_memory_budget", estimate.Reason);
+        Assert.Equal(fit.AvailableBytes, estimate.AvailableBytes);
+        Assert.False(TextPlacementProbe.WithVulkanTelemetry(Cold(Profile, 12 * GiB, device: 0), estimated: true).Feasible);
     }
 
     [Fact]
@@ -139,6 +154,15 @@ public sealed class SharedHybridMemoryTests
         Assert.False(tight.CacheWeightCasts);
         Assert.Equal(minimum, tight.HostRequiredBytes);
         Assert.Contains("on demand", tight.Reason);
+        using IBackend backend = DispatchProxy.Create<IBackend, HybridExpertPrefetchTests.UploadBackend>();
+        TextDeviceSlot slot = new() { Backend = backend };
+        Assert.True(backend.CacheWeightCasts);
+        TextService.ApplySingleDeviceCasts(slot, backend, new() { Messages = [] }, tight);
+        Assert.False(backend.CacheWeightCasts);
+        Assert.False(slot.CacheWeightCastsApplied);
+        TextService.ApplySingleDeviceCasts(slot, backend, new() { Messages = [] }, cached);
+        Assert.True(backend.CacheWeightCasts);
+        Assert.True(slot.CacheWeightCastsApplied);
         Assert.False(Cold(casts, 12 * GiB, device: cached.RequiredBytes - 1).CacheWeightCasts);
         TextPlacement forced = TextPlacementProbe.PlanSnapshot(new(0, 0, 4, 0, Built, Scratch), casts,
             [new TextPlacementDevice("vulkan:0", 12 * GiB) { SharesHostMemory = true }], TextPlacementMode.Gpu,
@@ -149,6 +173,20 @@ public sealed class SharedHybridMemoryTests
         Assert.True(warm.Feasible, warm.Reason);
         Assert.Equal(Reserve + 2 * 128 * Scratch + 3 * GiB / 4, warm.HostRequiredBytes);
         Assert.False(Warm(cached, Reserve + 2 * 128 * Scratch).CacheWeightCasts);
+    }
+
+    [Fact]
+    public void SwitchingPreservesTheOldSlotWhenNoAmountOfEvictionCanSatisfyTheLimit()
+    {
+        TextPlacement shortage = Cold(Profile, 1);
+        Assert.False(shortage.Feasible);
+        TextService.CheckVulkanSwitch(shortage, new());
+        MemoryPolicy cap = new() { RamLimit = "1GiB" };
+        TextPlacement refused = Cold(Profile, 12 * GiB, policy: cap);
+        Assert.Equal(refused.Reason, Assert.Throws<HartsyInferenceException>(() => TextService.CheckVulkanSwitch(refused, cap)).Message);
+        MemoryPolicy heap = new() { VramLimit = "1GiB" };
+        TextPlacement tooLarge = Cold(Profile, 12 * GiB, policy: heap);
+        Assert.Throws<HartsyInferenceException>(() => TextService.CheckVulkanSwitch(tooLarge, heap));
     }
 
     [Fact]

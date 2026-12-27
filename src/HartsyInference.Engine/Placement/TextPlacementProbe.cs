@@ -215,7 +215,7 @@ public static class TextPlacementProbe
         BackendCapabilities capabilities = singleBackend?.Capabilities
             ?? new BackendCapabilities { Name = cpu ? "cpu" : "cuda", SupportsQuantized = !cpu };
         HybridMemoryProfile? profile = hybrid ? HybridMemoryProfile.Read(probe, capabilities, contextTokens, projector, image,
-            (singleBackend as VulkanBackend)?.EnableF16Gemm)
+            (singleBackend as VulkanBackend)?.EnableF16Gemm, singleBackend?.GraphDecodeSupported ?? true)
             with { Growth = (initial, copied) } : null;
         if (cpu && profile is { } hostModel)
         {
@@ -252,9 +252,10 @@ public static class TextPlacementProbe
             if (free is null) throw new NotSupportedException("Vulkan device memory is unknown.");
             long room = MemoryReservation.Available(singleBackend.DeviceKey, free) ?? 0;
             VkPhysicalDeviceType type = singleBackend is VulkanBackend vk ? vk.Vk.DeviceType : VkPhysicalDeviceType.Other;
-            return PlanSnapshot(demand, profile, [VulkanDevice(deviceKey, room, type)], TextPlacementMode.Gpu,
-                policy, host, commit, prompt, hostCopyMb, request?.CacheWeightCasts ?? (singleBackend.CacheWeightCasts ? null : false))
+            TextPlacement selected = PlanSnapshot(demand, profile, [VulkanDevice(deviceKey, room, type)], TextPlacementMode.Gpu,
+                policy, host, commit, prompt, hostCopyMb, request?.CacheWeightCasts ?? (EngineKnobs.VkNoWeightCastCache.Value ? false : null))
                 with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = request?.MaxTokens };
+            return WithVulkanTelemetry(selected, singleBackend is VulkanBackend { Vk.HasMemoryBudget: false });
         }
         if (policy.SplitMode is "expert" or "component" or "tensor")
             throw new NotSupportedException($"This GGUF planner has no {policy.SplitMode} split executor.");
@@ -402,6 +403,14 @@ public static class TextPlacementProbe
             TextService.ShouldInjectToolPrompt(request, raw, template), architecture);
         return PromptBuilder.BuildPromptIds(generation, tokenizer, template).Length;
     }
+
+    /// <summary>The allocator fallback sees only this process. Preserve the estimate with its limitation.</summary>
+    internal static TextPlacement WithVulkanTelemetry(TextPlacement plan, bool estimated) => estimated ? plan with
+    {
+        DeviceBudgetEstimated = true,
+        Reason = $"{plan.Reason} Vulkan heap space is estimated without VK_EXT_memory_budget. "
+            + "Other applications can reduce it. Check GPU usage before loading.",
+    } : plan;
 
     /// <summary>A host-visible heap alone is not evidence of shared RAM. Discrete cards may have a large BAR.</summary>
     internal static TextPlacementDevice VulkanDevice(string key, long free, VkPhysicalDeviceType type) =>

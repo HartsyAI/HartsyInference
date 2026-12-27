@@ -299,10 +299,11 @@ public sealed class MemoryEndpointTests
     {
         TextPlacement plan = new(TextPlacementMode.Gpu, true, ["vulkan:1"], 0, 100, 1000, "Shared RAM.")
         {
-            SharesHostMemory = true, HostRequiredBytes = 200,
+            SharesHostMemory = true, DeviceBudgetEstimated = true, HostRequiredBytes = 200,
         };
         LoadedModelPlacementDto dto = LoadedModelPlacementDto.For(new LoadedModelPlacement(plan.DeviceKey, "model", plan));
         Assert.True(dto.SharesHostMemory);
+        Assert.True(dto.DeviceBudgetEstimated);
         Assert.Equal(200, dto.HostRequiredBytes);
     }
 

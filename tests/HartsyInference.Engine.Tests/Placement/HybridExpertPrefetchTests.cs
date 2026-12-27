@@ -169,6 +169,7 @@ public sealed class HybridExpertPrefetchTests : IDisposable
         internal Action? AfterGroup { get; set; }
         internal Action? OnDispose { get; set; }
         internal bool DrainedBeforeClose { get; set; }
+        internal bool Retaining { get; private set; } = true;
         internal int Calls { get; private set; }
         internal int Groups { get; private set; }
         internal int Disposals { get; private set; }
@@ -177,7 +178,8 @@ public sealed class HybridExpertPrefetchTests : IDisposable
         {
             switch (targetMethod?.Name)
             {
-                case "set_CacheWeightCasts": return null;
+                case "get_CacheWeightCasts": return Retaining;
+                case "set_CacheWeightCasts": Retaining = (bool)args![0]!; return null;
                 case nameof(IBackend.PreloadWeightGroups):
                     Calls++;
                     foreach (IReadOnlyList<Tensor> _ in (IEnumerable<IReadOnlyList<Tensor>>)args![0]!)

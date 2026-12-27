@@ -203,6 +203,9 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
     /// <summary>True when the host requirement includes the GPU allocations that use the same physical RAM.</summary>
     public bool SharesHostMemory { get; init; }
 
+    /// <summary>The adapter lacks live heap telemetry. Other applications may have used part of this estimate.</summary>
+    public bool DeviceBudgetEstimated { get; init; }
+
     /// <summary>Peak additional non-reclaimable host memory including headroom.</summary>
     public long? HostRequiredBytes { get; init; }
 

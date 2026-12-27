@@ -47,6 +47,20 @@ public sealed class HybridCpuReplacementTests
         Assert.Equal(0, model.ContextCache.ValuePrefix(0).OwnedHostBytes);
     }
 
+    [Fact]
+    public void EagerOnlyBackendDoesNotUploadTheGraphEmbeddingTable()
+    {
+        using IDisposable settings = KnobProfile.Create("hybrid-embedding").With(EngineKnobs.SsmGraph, true).Push();
+        using Fixture fixture = new(moe: false, untile: false);
+        using GgufLoader header = new();
+        header.Load(fixture.Path);
+        Core.Backends.BackendCapabilities vk = new() { Name = "Vulkan (test)", SupportsQuantized = true, SupportsF16 = true };
+        HybridMemoryProfile eager = HybridMemoryProfile.Read(header, vk, 32, null, null, graphDecodeSupported: false);
+        HybridMemoryProfile graph = HybridMemoryProfile.Read(header, vk, 32, null, null, graphDecodeSupported: true);
+        Assert.Equal(eager.Execution, graph.Execution);
+        Assert.Equal(257 * 32 * sizeof(float), graph.DeviceWeights - eager.DeviceWeights);
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

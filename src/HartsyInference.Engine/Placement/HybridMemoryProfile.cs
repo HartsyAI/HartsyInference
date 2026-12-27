@@ -64,7 +64,7 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
 
     /// <summary>Profiles an already parsed shard set, including the eager projector if present.</summary>
     internal static HybridMemoryProfile Read(GgufLoader loader, BackendCapabilities backend, int context, Projector? projector, ImageData? image,
-        bool? vulkanF16Gemm = null)
+        bool? vulkanF16Gemm = null, bool graphDecodeSupported = true)
     {
         GgufMetadata m = loader.Metadata;
         string arch = m.GetString("general.architecture")!;
@@ -92,7 +92,7 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
         // Keep room for a host mirror for those layers even when device-only append can avoid it.
         long attentionRow = checked(attention * kv);
         HybridMemoryProfile profile = Measure(loader.Descriptors.Values, backend, heads != groups, state,
-            attentionRow, attentionRow, context, Core.Configuration.EngineKnobs.SsmGraph.Value, checked((int)blocks), vulkanF16Gemm)
+            attentionRow, attentionRow, context, graphDecodeSupported && Core.Configuration.EngineKnobs.SsmGraph.Value, checked((int)blocks), vulkanF16Gemm)
             with
             {
                 Routing = (Get("expert_count"), Get("expert_used_count", 8)),
@@ -184,7 +184,7 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                 };
             DType embeddingType = DType.F32;
             long embeddingElements = 0;
-            bool separateHead = false;
+            bool separateHead = false, packedEmbedding = false;
             Dictionary<string, long> layers = new(StringComparer.Ordinal);
             foreach (GgufTensorDescriptor d in descriptors)
             {
@@ -204,8 +204,13 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                 }
                 long bytes = type.ComputeByteCount(count);
                 if (!expert || expanded) largestRead = Math.Max(largestRead, stored);
+                // ForwardLastLogits always projects one unscaled F32 row, including image prefill.
+                // Vulkan publishes its direct GEMV formats in QuantizedTypes. GGUF stores K first.
+                bool directHead = casts?.VulkanF16Gemm is not null && type.IsQuantized && backend.QuantizedTypes?.Contains(type) == true
+                    && d.Shape.Rank == 2 && d.Shape[0] > 0 && d.Shape[0] % type.BlockElementCount == 0;
                 if (name == "token_embd.weight")
                 {
+                    packedEmbedding = directHead;
                     embeddingType = type;
                     embeddingElements = count;
                     embedding = bytes;
@@ -249,12 +254,12 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                         owned += bytes;
                     }
                 }
-                if (!draft) casts?.Add(name, type, count);
+                if (!draft && !(directHead && name == "output.weight")) casts?.Add(name, type, count);
                 device += bytes;
             }
             if (!separateHead)
             {
-                casts?.Add("token_embd.weight", embeddingType, embeddingElements);
+                if (!packedEmbedding) casts?.Add("token_embd.weight", embeddingType, embeddingElements);
                 device += embedding;
             }
             if (backend.SupportsQuantized && graph && experts == 0

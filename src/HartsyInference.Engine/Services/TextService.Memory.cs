@@ -250,6 +250,7 @@ public sealed partial class TextService
             MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()),
             MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), free, experts, castsHeld, request.CacheWeightCasts,
             OwnedKvHostBytes(model.ContextCache), model.RecurrentMirrors().Sum(static tensor => tensor.OwnedHostBytes));
+        forecast = TextPlacementProbe.WithVulkanTelemetry(forecast, loaded.DeviceBudgetEstimated);
         return assumed ? forecast with { AssumedContext = true, PromptTokens = null, Reason = $"{forecast.Reason} Prompt length is unknown." } : forecast;
     }
 

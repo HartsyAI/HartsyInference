@@ -2392,6 +2392,11 @@ public sealed partial class TextService : ITextService, IDisposable
             && _engine.Placement.TensorParallelDegree <= 1 && shardDevices.All(static d => BackendFactory.Kind(d) == "cuda");
         long replaceable = genericSplit ? 0 : ReplaceableWeights(slot, deviceKey, path);
         TextPlacement? placement = null;
+        // Reject absolute constraints and unsupported routes before retiring the old Vulkan slot.
+        // A live shortage alone is conditional. Only the post-release plan can authorize a load.
+        if (hybrid && deviceKey.StartsWith("vulkan:", StringComparison.Ordinal) && slot.LoadedPath is not null
+            && slot.Backend is { } current && current.Device.ToString() == deviceKey)
+            CheckVulkanSwitch(PlanPlacement(deviceKey, path, request, current), policy);
         if (genericSplit)
             placement = PlanFixedSplit(path, request, shardDevices, deviceKey.Contains('+') ? null : _engine.Placement.ShardRatios);
         else if (deviceKey == "cpu" && !hybrid && CpuTransformerAdmission.Supports(architecture0, path, request))
@@ -2517,7 +2522,12 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         IBackend backend = SingleDeviceBackend(slot, buildSelector);
         MemoryDevices.ValidateBackend(backend, policy);
-        ApplyCacheWeightCastsOverride(slot, request, [backend], placement?.CacheWeightCasts.HasValue == true);
+        if (hybrid && hybridPlan is null && deviceKey.StartsWith("vulkan:", StringComparison.Ordinal))
+        {
+            placement = hybridPlan = PlanPlacement(deviceKey, path, request, backend);
+            if (!hybridPlan.Feasible) throw new HartsyInferenceException(hybridPlan.Reason);
+        }
+        ApplySingleDeviceCasts(slot, backend, request, placement);
         // A backend that cannot read quantized weights needs them dequantized on the way in. Asking the backend
         // what it supports rather than what class it is means Vulkan gets the right answer the moment it publishes
         // SupportsQuantized, instead of silently paying an F32 expansion forever because it is not CUDA.
@@ -2532,15 +2542,10 @@ public sealed partial class TextService : ITextService, IDisposable
         bool ssmCpuExpansion = ssm && !backend.Capabilities.SupportsQuantized;
         // The Qwen4 trunk keeps its quantized matrices packed on a CUDA device and its PLE table packed on the host, so it is not dequantized
         // on the way in: only the CPU route expands it, and that expansion is what the guard reads.
-        if (hybrid && hybridPlan is null && deviceKey.StartsWith("vulkan:", StringComparison.Ordinal))
-        {
-            placement = hybridPlan = PlanPlacement(deviceKey, path, request, backend);
-            if (!hybridPlan.Feasible) throw new HartsyInferenceException(hybridPlan.Reason);
-        }
         using MemoryReservation? reservation = placement is null ? null : ReserveSingle(placement, policy, backend, cancel);
         if (placement is not null)
         {
-            if (placement.Mode == TextPlacementMode.Offload || placement.SkipProjectionFusion)
+            if (placement.Mode == TextPlacementMode.Offload || placement.SkipProjectionFusion || placement.DeviceBudgetEstimated)
                 Logs.Warning($"[TextService] {placement.Reason}");
         }
         else if (qwen4 && !ssmCpuExpansion) EnsureRamHeadroomForQwen4(path);
@@ -2793,6 +2798,13 @@ public sealed partial class TextService : ITextService, IDisposable
         if (plan.Hybrid is null && plan.Transformer is null) return MemoryDeviceInventory.ConstrainFree(backend, backend.FreeMemoryBytes());
         DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
         return UsableDeviceBytes(usage with { FreeBytes = MemoryDeviceInventory.ConstrainFree(backend, usage.FreeBytes) });
+    }
+
+    internal static void CheckVulkanSwitch(TextPlacement plan, MemoryPolicy policy)
+    {
+        if (plan.Feasible) return;
+        if (plan.TelemetryMissing || plan.HostRequiredBytes > policy.RamLimitBytes || plan.RequiredBytes > policy.VramLimitBytes)
+            throw new HartsyInferenceException(plan.Reason);
     }
 
     private static long UnpricedReserve(TextPlacement plan, MemoryPolicy policy) =>
@@ -3322,6 +3334,19 @@ public sealed partial class TextService : ITextService, IDisposable
                 + $"{deviceKey}, but {inForce} has been in force since that slot's backend was created — "
                 + "takes effect only on the next load; reload the slot (or restart on this device) to apply it.");
         }
+    }
+
+    /// <summary>Vulkan requires a live backend to plan. Apply its result after probing, just like
+    /// placements resolved before backend creation. A previous load's setting cannot override this plan.</summary>
+    internal static void ApplySingleDeviceCasts(TextDeviceSlot slot, IBackend backend, TextRequest request, TextPlacement? placement)
+    {
+        if (placement?.CacheWeightCasts is bool retain)
+        {
+            if (!retain && request.CacheWeightCasts is null && backend.CacheWeightCasts)
+                Logs.Warning($"[TextService] {placement.Reason}");
+            request = request with { CacheWeightCasts = retain };
+        }
+        ApplyCacheWeightCastsOverride(slot, request, [backend], placement?.CacheWeightCasts.HasValue == true);
     }
 
     /// <summary>Applies <see cref="TextRequest.CacheWeightCasts"/> to every backend just created for a slot (a
