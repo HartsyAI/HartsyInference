@@ -17,7 +17,7 @@ public sealed class FastFramesEncoderTests
         ByteLength = type.ComputeByteCount(shape.ElementCount),
     };
 
-    private static Dictionary<string, SafeTensorDescriptor> Layout(T5TextEncoderConfig config)
+    internal static Dictionary<string, SafeTensorDescriptor> Layout(T5TextEncoderConfig config)
     {
         Dictionary<string, SafeTensorDescriptor> tensors = new(StringComparer.Ordinal);
         void Add(string name, DType type, TensorShape shape) => tensors.Add(name, Descriptor(name, type, shape));

@@ -9,6 +9,12 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// PromptBytes is the additional cache populated by the first padded prompt, independent of backend.</summary>
 internal sealed record FastFramesEncoder(long Mapped, long Retained, long Peak, long PromptBytes, long CpuProjectionBytes = 0)
 {
+    /// <summary>Byte count used by PixVid's MakeRoom call over the prepared encoder weights.
+    /// F32 tables and norms, packed projection matrices, no scale metadata or tokenizer.</summary>
+    internal long PreloadBytes { get; private init; }
+
+    internal long ThroughPrompt(bool cpu) => checked(Retained + PromptBytes + (cpu ? CpuProjectionBytes : 0));
+
     internal static long MissingPromptBytes(T5TextEncoder encoder) => encoder.MissingPositionBiasBytes(WanVideoRecipe.TokenLength);
 
     /// <summary>CpuBackend.Linear widens one projection per call even when every positional bias is cached.</summary>
@@ -29,14 +35,19 @@ internal sealed record FastFramesEncoder(long Mapped, long Retained, long Peak, 
         {
             string path = ModelDownloader.TargetPath(SideModels.Umt5Xxl);
             if (!File.Exists(path)) return null;
-            SafeTensorHeader header = SafeTensorHeaderReader.Read(path);
-            return FromDescriptors(header.Tensors, header.FileLength, T5TextEncoderConfig.Umt5Xxl);
+            return Read(path);
         }
         catch (Exception error) when (error is not (OperationCanceledException or OutOfMemoryException))
         {
             // Preview never downloads a side model. A missing or invalid local header gives no guarantee.
             return null;
         }
+    }
+
+    internal static FastFramesEncoder? Read(string path)
+    {
+        SafeTensorHeader header = SafeTensorHeaderReader.Read(path);
+        return FromDescriptors(header.Tensors, header.FileLength, T5TextEncoderConfig.Umt5Xxl);
     }
 
     internal static FastFramesEncoder? FromDescriptors(IReadOnlyDictionary<string, SafeTensorDescriptor> tensors,
@@ -46,6 +57,7 @@ internal sealed record FastFramesEncoder(long Mapped, long Retained, long Peak, 
 
         int verified = 0;
         long retained = 0;
+        long preload = 0;
         long cpuProjection = 0;
         bool FloatWeight(string name, TensorShape shape)
         {
@@ -55,6 +67,7 @@ internal sealed record FastFramesEncoder(long Mapped, long Retained, long Peak, 
                 if (tensor.DType != DType.F16 && tensor.DType != DType.BF16) return false;
                 retained = checked(retained + DType.F32.ComputeByteCount(shape.ElementCount));
             }
+            preload = checked(preload + DType.F32.ComputeByteCount(shape.ElementCount));
             verified++;
             return true;
         }
@@ -69,6 +82,7 @@ internal sealed record FastFramesEncoder(long Mapped, long Retained, long Peak, 
                 || scale.DType != DType.F32 || scale.Shape.Rank != 0 || scale.Shape.ElementCount != 1)
                 return false;
             cpuProjection = Math.Max(cpuProjection, checked(matrix.Shape.ElementCount * sizeof(float)));
+            preload = checked(preload + matrix.ByteLength);
             verified += 2;
             return true;
         }
@@ -105,6 +119,6 @@ internal sealed record FastFramesEncoder(long Mapped, long Retained, long Peak, 
         // Each cast writes directly into its final buffer. The projection matrices stay packed.
         // Use the live encoder's cache geometry, with no data loaded and no bias tensors allocated.
         using T5TextEncoder empty = new(config);
-        return new FastFramesEncoder(mapped, retained, retained, MissingPromptBytes(empty), cpuProjection);
+        return new FastFramesEncoder(mapped, retained, retained, MissingPromptBytes(empty), cpuProjection) { PreloadBytes = preload };
     }
 }

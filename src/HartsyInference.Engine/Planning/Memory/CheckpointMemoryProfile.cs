@@ -4,6 +4,7 @@ using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Catalog;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Quant;
@@ -83,11 +84,14 @@ internal sealed class CheckpointMemoryProfile
 
     /// <summary>A declared, separately staged component whose header could not be sized. The loader may fetch
     /// it during construction, so the partial totals cannot establish a fit.</summary>
-    internal string? MissingStagedComponent => StagesAllWeights && Model?.Vae is { } asset && Vae is null
-        ? $"VAE '{asset.FileName}'" : null;
+    internal string? MissingStagedComponent => UsesPixVidEncoder && PixVidEncoder is null
+        ? $"PixVid umT5 '{SideModels.Umt5Xxl.FileName}'"
+        : StagesAllWeights && Model?.Vae is { } asset && Vae is null ? $"VAE '{asset.FileName}'" : null;
 
-    private readonly object _vaeLock = new();
-    private (string Path, long Length, DateTime Written, CheckpointMemoryProfile Profile)? _resolvedVae;
+    internal bool UsesPixVidEncoder { get; private init; }
+    private FastFramesEncoder? PixVidEncoder { get; init; }
+    private readonly object _sidecarLock = new();
+    private (string Path, long Length, DateTime Written, CheckpointMemoryProfile Profile)? _resolvedSidecar;
 
     private CheckpointWeightInventory Checkpoint { get; }
 
@@ -136,7 +140,7 @@ internal sealed class CheckpointMemoryProfile
             _ => new Lazy<CheckpointMemoryProfile>(() => Build(spec), LazyThreadSafetyMode.ExecutionAndPublication));
         try
         {
-            return entry.Value.WithStagedVae();
+            return entry.Value.WithLocalSidecar();
         }
         catch
         {
@@ -146,46 +150,61 @@ internal sealed class CheckpointMemoryProfile
         }
     }
 
-    /// <summary>Keep the immutable main inventory, but resolve an external staged VAE in the caller's models
+    /// <summary>Keep the immutable main inventory, but resolve a staged VAE or PixVid encoder in the caller's models
     /// root on every lookup. A download, replacement or removal must change the next admission decision.</summary>
-    private CheckpointMemoryProfile WithStagedVae()
+    private CheckpointMemoryProfile WithLocalSidecar()
     {
-        if (!StagesAllWeights || Model?.Vae is not { } asset) return this;
-        lock (_vaeLock)
+        ModelAsset? asset = UsesPixVidEncoder ? SideModels.Umt5Xxl : StagesAllWeights ? Model?.Vae : null;
+        if (asset is null) return this;
+        lock (_sidecarLock)
         {
             try
             {
                 FileInfo file = new(ModelDownloader.TargetPath(asset));
                 if (!file.Exists)
                 {
-                    _resolvedVae = null;
+                    _resolvedSidecar = null;
                     return this;
                 }
-                if (_resolvedVae is { } cached && cached.Path == file.FullName
+                if (_resolvedSidecar is { } cached && cached.Path == file.FullName
                     && cached.Length == file.Length && cached.Written == file.LastWriteTimeUtc)
                     return cached.Profile;
 
-                _resolvedVae = null;
+                _resolvedSidecar = null;
                 long length = file.Length;
                 DateTime written = file.LastWriteTimeUtc;
-                GroupedInt8Header header = GroupedInt8HeaderView.Apply(file.FullName, CheckpointHeader.Read(file.FullName));
-                CheckpointWeightInventory vae = CheckpointWeightInventory.FromFiles(
-                    [(header.Descriptors.Values, MemoryComponent.Vae, header.DecodedWeights)]);
+                CheckpointMemoryProfile resolved;
+                if (UsesPixVidEncoder)
+                {
+                    if (FastFramesEncoder.Read(file.FullName) is not { } encoder) return this;
+                    resolved = WithPixVidEncoder(encoder);
+                }
+                else
+                {
+                    GroupedInt8Header header = GroupedInt8HeaderView.Apply(file.FullName, CheckpointHeader.Read(file.FullName));
+                    CheckpointWeightInventory vae = CheckpointWeightInventory.FromFiles(
+                        [(header.Descriptors.Values, MemoryComponent.Vae, header.DecodedWeights)]);
+                    if (!vae.Has(MemoryComponent.Vae)) return this;
+                    resolved = new CheckpointMemoryProfile(FamilyId, DefaultFrames, Capabilities, Checkpoint,
+                        TextEncoder, vae, Model, HostModel, HostCheckpoint) { DitStages = this.DitStages };
+                }
                 file.Refresh();
-                if (!file.Exists || file.Length != length || file.LastWriteTimeUtc != written || !vae.Has(MemoryComponent.Vae))
-                    return this;
-                CheckpointMemoryProfile resolved = new(FamilyId, DefaultFrames, Capabilities, Checkpoint,
-                    TextEncoder, vae, Model, HostModel, HostCheckpoint) { DitStages = this.DitStages };
-                _resolvedVae = (file.FullName, file.Length, file.LastWriteTimeUtc, resolved);
+                if (!file.Exists || file.Length != length || file.LastWriteTimeUtc != written) return this;
+                _resolvedSidecar = (file.FullName, length, written, resolved);
                 return resolved;
             }
             catch (Exception unreadable) when (unreadable is not (OperationCanceledException or OutOfMemoryException))
             {
-                Core.Logging.Logs.Debug($"[HostMemory] Cannot size staged VAE '{asset.FileName}': {unreadable.Message}");
+                Core.Logging.Logs.Debug($"[HostMemory] Cannot size sidecar '{asset.FileName}': {unreadable.Message}");
                 return this;
             }
         }
     }
+
+    internal CheckpointMemoryProfile WithPixVidEncoder(FastFramesEncoder encoder) =>
+        UsesPixVidEncoder ? new CheckpointMemoryProfile(FamilyId, DefaultFrames, Capabilities, Checkpoint,
+            TextEncoder, Vae, Model, HostModel, HostCheckpoint) { UsesPixVidEncoder = true, PixVidEncoder = encoder }
+            : throw new InvalidOperationException("Only PixVid uses this encoder profile.");
 
     /// <summary>The generic allowance for one request item. A recipe with measured load sizes
     /// can still need this fallback when its denoiser has no geometry-specific workspace model.</summary>
@@ -209,10 +228,11 @@ internal sealed class CheckpointMemoryProfile
             : GenericDecodeBaseBytes + request.Workload * GenericDecodeBytesPerPixel;
 
         List<MemoryPhase> phases = [];
-        long textEncoderBytes = ComponentBytes(MemoryComponent.TextEncoder, TextEncoder, supportsResidentQuant);
+        long textEncoderBytes = PixVidEncoder?.PreloadBytes ?? ComponentBytes(MemoryComponent.TextEncoder, TextEncoder, supportsResidentQuant);
         if (textEncoderBytes > 0)
         {
-            phases.Add(new MemoryPhase(MemoryComponent.TextEncoder, textEncoderBytes, TextEncodeActivationBytes, 0, false));
+            long activation = UsesPixVidEncoder ? PixVidRecipePipeline.EncoderActivationBytes : TextEncodeActivationBytes;
+            phases.Add(new MemoryPhase(MemoryComponent.TextEncoder, textEncoderBytes, activation, 0, false));
         }
         long denoiserBytes = Model?.StagedWeightType is DType staged
             ? Checkpoint.StagedBytes(MemoryComponent.Denoiser, staged)
@@ -230,7 +250,7 @@ internal sealed class CheckpointMemoryProfile
             }
             phases[^1] = new MemoryPhase(MemoryComponent.Denoiser, denoiserBytes, denoiserActivation, 0, false);
         }
-        phases.Add(new MemoryPhase(MemoryComponent.Vae, vaeBytes, decodeActivation, 0, false));
+        if (!UsesPixVidEncoder) phases.Add(new MemoryPhase(MemoryComponent.Vae, vaeBytes, decodeActivation, 0, false));
 
         return new MemoryEstimate
         {
@@ -246,7 +266,7 @@ internal sealed class CheckpointMemoryProfile
     /// <remarks>Each text encoder's token embedding is counted as an F32 copy, which the encoder loaders make. The denoiser's copies
     /// come from the recipe's <see cref="HostMemoryModel"/>; a family that declares none is counted with its denoiser mapped.</remarks>
     /// <param name="keepsNvfp4Packed">Whether the device multiplies NVFP4 natively, so the text encoder's groups stay packed file views.</param>
-    public HostMemoryEstimate HostEstimate(bool streamed, bool keepsNvfp4Packed = false, WanExpertPair? pair = null)
+    public HostMemoryEstimate HostEstimate(bool streamed, bool keepsNvfp4Packed = false, WanExpertPair? pair = null, HostMemoryDevice? device = null)
     {
         List<HostMemoryPart> parts = [];
         if (Model?.StagedWeightType is DType target)
@@ -279,7 +299,19 @@ internal sealed class CheckpointMemoryProfile
         }
         else parts.Add(new HostMemoryPart("denoiser", ditOwned, ditMapped, firm));
         CheckpointWeightInventory? encoder = HostCheckpoint.Has(MemoryComponent.TextEncoder) ? HostCheckpoint : TextEncoder;
-        if (encoder is not null)
+        long stagedPeak = 0;
+        if (PixVidEncoder is { } umt5)
+        {
+            // The mmap stays open after the F32 tables have been prepared. Both 512-token
+            // prompts share one bias cache. CPU Linear widens one packed matrix at a time.
+            parts.Add(new HostMemoryPart("umT5", umt5.Retained, umt5.Mapped, true));
+            parts.Add(new HostMemoryPart("first prompt position bias", umt5.PromptBytes, 0, true));
+            bool cpuText = RecipeDevicePlan.RunsOnCpu(device?.Placement?.TextEncoderDevice, device?.IsCpu == true);
+            stagedPeak = umt5.ThroughPrompt(cpuText);
+            if (cpuText)
+                parts.Add(new HostMemoryPart("CPU prompt projection cast", umt5.CpuProjectionBytes, 0, true));
+        }
+        else if (encoder is not null)
         {
             (long owned, long mapped) = encoder.HostBytes(MemoryComponent.TextEncoder, null,
                 keepsNvfp4Packed ? null : HostModel?.TextEncoderNvfp4As, embeddingToF32: true);
@@ -296,7 +328,7 @@ internal sealed class CheckpointMemoryProfile
             }
             parts.Add(new HostMemoryPart("VAE", owned, mapped));
         }
-        long stagedPeak = 0, conversionScratch = 0;
+        long conversionScratch = 0;
         if (pair is { Missing: null })
         {
             long retained = parts.Sum(static part => part.OwnedBytes);
@@ -305,7 +337,8 @@ internal sealed class CheckpointMemoryProfile
             if (conversionScratch > 0)
                 parts.Add(new HostMemoryPart("patch conversion overlap", conversionScratch, 0));
         }
-        parts.Add(new HostMemoryPart("runtime", HostRuntimeBytes, 0));
+        if (!UsesPixVidEncoder || device?.IsCpu != true)
+            parts.Add(new HostMemoryPart("runtime", HostRuntimeBytes, 0));
         if (streamed && HostCheckpoint.DenoiserBlockCount > 0 && HostCheckpoint.StoredBytes(MemoryComponent.Denoiser) is > 0 and long stored)
         {
             // The streaming window's blocks staged on the host, at the size the denoiser holds them.
@@ -318,6 +351,7 @@ internal sealed class CheckpointMemoryProfile
             MappedBytes = parts.Sum(part => part.MappedBytes),
             Declared = HostModel is not null,
             StagedBytes = stagedPeak, ConversionScratchBytes = conversionScratch,
+            FirstPromptBytes = PixVidEncoder?.PromptBytes ?? 0,
             Parts = parts,
         };
     }
@@ -353,6 +387,7 @@ internal sealed class CheckpointMemoryProfile
         RecipeMemoryModel? model;
         HostMemoryModel? hostModel;
         int defaultFrames = 1;
+        bool pixVid = false;
         if (video)
         {
             // An unregistered family has no frame count to size activations for; estimating one would route on fiction.
@@ -362,6 +397,7 @@ internal sealed class CheckpointMemoryProfile
             capabilities = recipe.MemorySupportsFor(variant, representative);
             model = recipe.DescribeMemory(representative);
             hostModel = recipe.DescribeHostMemory;
+            pixVid = recipe is PixVidRecipe;
             defaultFrames = recipe.DefaultsFor(variant).Frames;
         }
         else
@@ -373,11 +409,14 @@ internal sealed class CheckpointMemoryProfile
             model = recipe?.DescribeMemoryFor(variant, representative);
             hostModel = recipe?.DescribeHostMemoryFor(variant);
         }
-        return new CheckpointMemoryProfile(familyId, defaultFrames, capabilities, checkpoint,
+        // PixVid opens every sibling named by the shard index even when the caller selects one file.
+        CheckpointWeightInventory hostCheckpoint = ShardSet(layout) ?? checkpoint;
+        return new CheckpointMemoryProfile(familyId, defaultFrames, capabilities, pixVid ? hostCheckpoint : checkpoint,
             SideInventory(model?.TextEncoder, MemoryComponent.TextEncoder),
             SideInventory(model?.Vae is null || model.StagedWeightType is not null ? null : SideModelSet.Of(model.Vae),
-                MemoryComponent.Vae), model, hostModel, ShardSet(layout) ?? checkpoint)
+                MemoryComponent.Vae), model, hostModel, hostCheckpoint)
         {
+            UsesPixVidEncoder = pixVid,
             Sd15Cpu = !video && layout.Kind == ModelLayoutKind.SingleFile && familyId.Equals("sd15", StringComparison.OrdinalIgnoreCase)
                 ? Sd15CpuProfile.Read(representative, new FileInfo(layout.RepresentativeFile).Length) : null,
             DitStages = !video && layout.Kind == ModelLayoutKind.SingleFile && capabilities.HasFlag(MemoryCapabilities.DitSharding)

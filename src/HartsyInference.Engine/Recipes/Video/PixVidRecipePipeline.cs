@@ -6,6 +6,7 @@ using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -18,7 +19,7 @@ namespace HartsyInference.Engine.Recipes.Video;
 public sealed class PixVidRecipePipeline : IVideoRecipePipeline
 {
     // Room for the encoder's activations over two contexts of 512 tokens, beside its weights.
-    private const long EncoderActivationBytes = 1L << 30;
+    internal const long EncoderActivationBytes = 1L << 30;
 
     private readonly IBackend _backend;
     private readonly IBackend _textBackend;
@@ -54,7 +55,7 @@ public sealed class PixVidRecipePipeline : IVideoRecipePipeline
         cancel.ThrowIfCancellationRequested();
         CheckSize(settings, _release, _patch);
 
-        (Tensor prompt, Tensor negative) = EncodePrompts(request.Prompt, request.NegativePrompt);
+        (Tensor prompt, Tensor negative) = EncodePrompts(request.Prompt, request.NegativePrompt, cancel);
         using (prompt)
         using (negative)
         {
@@ -92,14 +93,19 @@ public sealed class PixVidRecipePipeline : IVideoRecipePipeline
     }
 
     /// <summary>The umT5 features of the prompt pair, padded rows zeroed. Without a negative prompt upstream's own is used.</summary>
-    private (Tensor Prompt, Tensor Negative) EncodePrompts(string prompt, string? negative)
+    private (Tensor Prompt, Tensor Negative) EncodePrompts(string prompt, string? negative, CancellationToken cancel)
     {
         string negativeText = string.IsNullOrWhiteSpace(negative) ? WanVideoRecipe.DefaultNegativePrompt : negative;
         int[] promptTokens = PixVidRecipe.Tokenize(_tokenizer, prompt), negativeTokens = PixVidRecipe.Tokenize(_tokenizer, negativeText);
+        // Construction's claim is gone. Both rows use one set of cached position biases.
+        long missing = FastFramesEncoder.PromptClaim(_umt5, _textBackend.Device.IsCpu);
+        using MemoryReservation? reservation = missing > 0
+            ? MemoryReservation.AcquireHost(HostMemoryReading.Read(), missing, cancel) : null;
         if (ReferenceEquals(_textBackend, _backend))
             _pipeline.MakeRoom(_umt5.EnumerateWeights().Sum(static w => w.DType.ComputeByteCount(w.ElementCount)) + EncoderActivationBytes);
-        _textBackend.PreloadWeights(_umt5.EnumerateWeights());
-        return VideoRecipeUtils.EncodeWanPrompts(_textBackend, _umt5, PixVidRecipe.TextDim, promptTokens, negativeTokens);
+        Tensor[] pair = VideoRecipeUtils.EncodeUmT5PromptBatch(_textBackend, _umt5, PixVidRecipe.TextDim,
+            WanVideoRecipe.TokenLength, zeroPaddedRows: true, [promptTokens, negativeTokens], preload: true);
+        return (pair[0], pair[1]);
     }
 
     /// <inheritdoc/>

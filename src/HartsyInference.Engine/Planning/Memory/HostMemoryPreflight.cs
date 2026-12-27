@@ -62,7 +62,7 @@ internal static class HostMemoryPreflight
         ArgumentNullException.ThrowIfNull(profile);
         MemoryEstimate onDevice = profile.Estimate(request ?? new MemoryEstimateRequest(1024, 1024), device.ResidentQuant, device.Policy);
         bool streamed = Streams(profile, device, onDevice);
-        HostMemoryEstimate estimate = profile.HostEstimate(streamed, device.NativeNvfp4, request?.WanExperts);
+        HostMemoryEstimate estimate = profile.HostEstimate(streamed, device.NativeNvfp4, request?.WanExperts, device);
         long workspace = profile.StagesAllWeights ? RecipeDevicePlan.CpuWorkingBytes(onDevice,
             device.Placement ?? Core.Backends.PlacementConfig.Single, profile.Capabilities, device.IsCpu) : 0;
         if (workspace > 0)

@@ -560,7 +560,8 @@ internal static class RecipeMemoryAdmission
         if (backend.Device.IsGpu)
         {
             long bytes = DeviceClaimBytes(estimate, device.Policy, memory, streamed, usable);
-            if (host.Estimate.StagedBytes > 0 && rawRoom is not null && bytes > usable)
+            // A profiled host component (PixVid umT5) does not certify the generic GPU activation estimate.
+            if (host.Estimate.StagedBytes > 0 && estimate.Accuracy != MemoryEstimateAccuracy.HeaderOnly && rawRoom is not null && bytes > usable)
                 throw MemoryReservation.Refusal(new MemoryClaim(backend.DeviceKey, bytes, usable), usable, 0);
             if (!cached && (gpuBound || rawRoom == 0 || estimate.Accuracy != MemoryEstimateAccuracy.HeaderOnly))
             {

@@ -95,6 +95,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (FastFramesLoadProfile.RecipeFor(spec) is not null)
             throw new NotSupportedException("FastFrames training checkpoints have a host load profile only. Use AssessAsync to inspect it.");
         CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec));
+        if (profile.UsesPixVidEncoder && profile.MissingStagedComponent is string missing)
+            throw new NotSupportedException(RecipeMemoryAdmission.MissingComponent(missing));
         if (spec.Modality == Modality.Video && VideoRecipeRegistry.Resolve(profile.FamilyId) is { } recipe
             && recipe is WanVideoRecipe or BerniniRecipe)
         {
@@ -364,6 +366,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     private MemoryFit AssessCpuLoad(ModelSpec spec, CheckpointMemoryProfile profile, MemoryEstimateRequest request,
         IBackend backend, VramPolicy policy, MemoryPolicy memory, PlacementConfig placement)
     {
+        if (profile.MissingStagedComponent is string missing)
+            return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier, Reason = RecipeMemoryAdmission.MissingComponent(missing) };
         MemoryFit unknown = new()
         {
             Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier,
@@ -386,6 +390,9 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         string reason = RecipeMemoryAdmission.HostBound(memory)
             ? RecipeMemoryAdmission.UnprofiledCpuGeneration(profile.FamilyId)
             : $"{unknown.Reason} {reading} The host estimate covers loading only.";
+        if (profile.UsesPixVidEncoder)
+            reason = $"{unknown.Reason} {reading} The host minimum includes umT5 through the first prompt."
+                + (RecipeMemoryAdmission.HostBound(memory) ? " The requested host memory policy cannot be guaranteed." : "");
         return RecipeMemoryAdmission.PreviewHostLoad(machine, memory, policy.Tier, host.Estimate, reason);
     }
 
