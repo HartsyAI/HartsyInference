@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Cpu.Kernels;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Vae;
@@ -11,7 +12,7 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// <summary>Two disjoint CPU stages common to Idol, Turbo and both Budget3D denoisers. Mapped bytes are
 /// whole files. The VAE workspace is a lower bound that includes the surviving DINO feature tensor.</summary>
 internal readonly record struct IdolConditioningProfile(long DinoOwnedBytes, long DinoMappedBytes, long FeatureBytes,
-    long VaeMappedBytes, long VaeWorkspaceBytes)
+    long VaeMappedBytes, long VaeWorkspaceBytes, long DinoWorkspaceBytes = 0)
 {
     internal static IdolConditioningProfile? Read(string directory)
     {
@@ -55,12 +56,19 @@ internal readonly record struct IdolConditioningProfile(long DinoOwnedBytes, lon
         int channels = VaeConfig.Flux2.BlockOutChannels[0];
         if (!HasF32EncoderEntry(vae, channels)) return null;
 
-        // Condition disposes DINO before loading the VAE. VaeTokens keeps pixels and feature1 alive
-        // while the first ResNet's conv1 holds its input, SiLU output, result and full im2col matrix.
         long feature = (long)preset.SequenceLength * preset.HiddenSize * sizeof(float);
         long pixels = (long)preset.ImageSize * preset.ImageSize;
-        long work = feature + sizeof(float) * pixels * (3 + 3 * channels + 3 * 3 * channels);
-        return new(owned, dino.FileLength, feature, vae.FileLength, work);
+        long rgb = 3 * pixels * sizeof(float);
+        // Dinov3Layer.Mlp holds x, r1 and n2 alongside up, gate and product.
+        // The RGB input and RoPE pair survive the whole transformer.
+        long intermediate = (long)preset.SequenceLength * preset.IntermediateSize * sizeof(float);
+        long rope = 2 * feature / preset.NumHeads;
+        long forward = rgb + rope + 3 * feature + 3 * intermediate;
+        // Condition closes DINO before loading the VAE. Only its output features survive.
+        // ResNet conv1 holds input, SiLU output and result alongside one im2col window.
+        long scratch = Conv2DKernels.ScratchBytes(9L * channels, pixels);
+        long work = feature + rgb + 3 * channels * pixels * sizeof(float) + scratch;
+        return new(owned, dino.FileLength, feature, vae.FileLength, work, forward);
     }
 
     private static bool HasF32EncoderEntry(SafeTensorHeader vae, int channels)

@@ -1159,7 +1159,12 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
                         return LoadFlux2Vae(path);
                     })
                     {
-                        OnDinoLoaded = () => admission?.DinoLoaded(encoding!),
+                        OnDinoLoaded = () =>
+                        {
+                            if (admission is not { } cpu) return;
+                            cpu.DinoLoaded(encoding!);
+                            IdolHostAdmission.Recheck(encoding!, _engine.HostMemoryProbe());
+                        },
                         OnVaeLoaded = () =>
                         {
                             if (vae is not null) IdolHostAdmission.Recheck(vae, _engine.HostMemoryProbe());

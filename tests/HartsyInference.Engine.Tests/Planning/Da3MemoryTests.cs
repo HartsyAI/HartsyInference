@@ -40,12 +40,46 @@ public sealed class Da3MemoryTests
         Assert.Equal(Small.OwnedBytes, fit.Host.Load!.RequiredBytes);
     }
 
+    [Theory]
+    [InlineData(64, 462, 1, 232_848)] // Full im2col fits, even with a partial final block.
+    [InlineData(64, 504, 1, 232_992)]
+    [InlineData(64, 504, 8, 232_992)]
+    [InlineData(128, 504, 8, 116_480)]
+    [InlineData(256, 504, 1, 58_240)]
+    public void DecoderRetainsAllViewsButOnlyOneIm2ColTile(int features, int height, int views, int columns)
+    {
+        Da3Preset preset = features switch { 64 => Da3Preset.Small, 128 => Da3Preset.Base, _ => Da3Preset.SingleViewLarge };
+        Da3CpuProfile profile = Da3CpuProfile.Plan(new Da3HostProfile(0, 0, preset), 504, height, views, cached: true);
+        VisionWorkspaceBudget work = profile.Work;
+        long pixels = 504L * height;
+        long common = work.TensorBytes - views * 32 * pixels * sizeof(float);
+        long scratch = 9L * (features / 2) * columns * sizeof(float);
+        Assert.Equal(common + scratch, work.DecoderBytes);
+        Assert.Equal(work.DecoderBytes, work.RequiredBytes);
+
+        HostMemoryReading exact = new(4L << 30, work.RequiredBytes, work.RequiredBytes);
+        Assert.Equal(MemoryFitVerdict.Unknown, profile.Preview(exact, new(), VramTier.Auto).Verdict);
+        Assert.Equal(MemoryFitVerdict.Infeasible, profile.Preview(exact with { AvailableCommitBytes = work.RequiredBytes - 1 },
+            new(), VramTier.Auto).Verdict);
+        using MemoryReservation lease = profile.Reserve(exact, new(), default);
+        Assert.Equal((work.RequiredBytes, work.RequiredBytes), MemoryReservation.PendingHost());
+    }
+
+    [Fact]
+    public void NarrowCustomHeadCanPeakAfterTheConvolution()
+    {
+        Da3HostProfile narrow = Small with { Preset = Da3Preset.Small with { Features = 32 } };
+        VisionWorkspaceBudget work = Da3CpuProfile.Plan(narrow, 504, 504, 8, cached: false).Work;
+        // 32 ReLU planes for eight views exceed the single image's 9*16 im2col rows.
+        Assert.Equal(work.TensorBytes, work.DecoderBytes);
+    }
+
     [Fact]
     public void SourceSizeCanDominateAndSingleViewRetainsBothDepthAndValidity()
     {
         Da3HostProfile mono = new(1_336_734_448, 0, Da3Preset.SingleViewLarge);
         VisionWorkspaceBudget work = Da3CpuProfile.Plan(mono, 12_800, 9_600, 1, false).Work;
-        Assert.Equal(1_018_780_416L + 973 * 1024 * 4, work.DecoderBytes);
+        Assert.Equal(409_271_040L + 973 * 1024 * 4, work.DecoderBytes);
         Assert.Equal(12_800L * 9_600 * 15 + 504 * 378 * 12 + 973 * 1024 * 4, work.OutputBytes);
         Assert.Equal(work.OutputBytes, work.RequiredBytes);
         Assert.Equal("source-size preview", work.Phase);

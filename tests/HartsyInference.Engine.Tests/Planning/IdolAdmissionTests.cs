@@ -13,6 +13,25 @@ public sealed class IdolAdmissionTests
     private static readonly HostMemoryReading Room = new(8_192 * MiB, 1_024 * MiB, 1_024 * MiB);
     private static readonly IdolHostAdmission Part = new(new IdolConditioningProfile(96 * MiB, 304 * MiB, Features, 124 * MiB, Vae));
 
+    [Fact]
+    public void EncoderWorkspaceOutlivesWeightConversionAndReplacesVaeAsPeak()
+    {
+        IdolHostAdmission plan = new(Part.Profile with { DinoWorkspaceBytes = 128 * MiB });
+        const long peak = (96 + 128) * MiB;
+        AssertRefused(plan, Room with { AvailableBytes = peak - 1 }, new(), peak);
+        AssertRefused(plan, Room with { AvailableCommitBytes = peak - 1 }, new(), peak);
+        AssertRefused(plan, Room with { AvailableBytes = peak + 304 * MiB - 1 }, new() { StorageOffload = "off" }, peak + 304 * MiB);
+        using (MemoryReservation lease = plan.Reserve(Room, new(), default))
+        {
+            Assert.Equal((peak, peak), MemoryReservation.PendingHost());
+            plan.DinoLoaded(lease);
+            Assert.Equal((128 * MiB, 128 * MiB), MemoryReservation.PendingHost());
+            Assert.Throws<OutOfHostMemoryException>(() =>
+                IdolHostAdmission.Recheck(lease, Room with { AvailableCommitBytes = 128 * MiB - 1 }));
+        }
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+    }
+
     [Theory]
     [InlineData(96, 304, 124, 160, 400)]
     [InlineData(256, 16, 352, 256, 512)]

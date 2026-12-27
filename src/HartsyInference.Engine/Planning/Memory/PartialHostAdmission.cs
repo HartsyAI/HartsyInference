@@ -8,7 +8,7 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// The caps count the whole run. Live readings already exclude cached weights. The load and the
 /// subsequent run acquire the same claims, using fresh free readings and cache state each time.</summary>
 internal readonly record struct PartialHostAdmission(string Model, HostMemoryEstimate Weights, long WorkspaceBytes,
-    string? Phase, bool UnknownDevicePeak, long ReusedWorkspaceBytes = 0, long? LaterMappingBytes = null)
+    string? Phase, bool UnknownDevicePeak, long ReusedWorkspaceBytes = 0, long? LaterMappingBytes = null, long FirstWorkspaceBytes = 0)
 {
     internal MemoryFit Preview(HostMemoryReading machine, MemoryPolicy memory, VramTier tier, bool cached, string reason)
     {
@@ -50,9 +50,10 @@ internal readonly record struct PartialHostAdmission(string Model, HostMemoryEst
     internal (long First, long Next, long Commit) SeparatePhases(MemoryPolicy memory)
     {
         long mapping = LaterMappingBytes ?? throw new InvalidOperationException("Expected a second checkpoint.");
-        long first = checked(Weights.OwnedBytes + (memory.AllowsStorage ? 0 : Weights.MappedBytes));
+        long owned = checked(Weights.OwnedBytes + FirstWorkspaceBytes);
+        long first = checked(owned + (memory.AllowsStorage ? 0 : Weights.MappedBytes));
         long next = checked(WorkspaceBytes + (memory.AllowsStorage ? 0 : mapping));
-        return (first, next, Math.Max(Weights.OwnedBytes, WorkspaceBytes));
+        return (first, next, Math.Max(owned, WorkspaceBytes));
     }
 
     private List<MemoryClaim> Claims(HostMemoryReading machine, MemoryPolicy memory, bool cached)
@@ -67,7 +68,7 @@ internal readonly record struct PartialHostAdmission(string Model, HostMemoryEst
         {
             (long First, long Next, long Commit) phases = SeparatePhases(memory);
             committed = phases.Commit;
-            phase = phases.First >= phases.Next ? Weights : new HostMemoryEstimate
+            phase = phases.First >= phases.Next ? Weights with { CpuWorkspaceBytes = FirstWorkspaceBytes } : new HostMemoryEstimate
             {
                 OwnedBytes = 0, StagedBytes = 0, MappedBytes = nextMapping,
                 CpuWorkspaceBytes = WorkspaceBytes, Declared = false, Parts = [],

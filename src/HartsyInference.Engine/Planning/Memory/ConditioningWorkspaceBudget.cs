@@ -10,4 +10,8 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// <param name="Phase">Phase with the largest known physical minimum.</param>
 /// <param name="CommitPhase">Phase with the largest known private minimum.</param>
 public sealed record ConditioningWorkspaceBudget(long FeatureBytes, long VaeMappedBytes, long VaeWorkspaceBytes, long RequiredBytes,
-    long PhysicalBytes, string Phase, string CommitPhase);
+    long PhysicalBytes, string Phase, string CommitPhase)
+{
+    /// <summary>Private bytes during the first encoder's forward pass, beyond the weight copies.</summary>
+    public long EncoderWorkspaceBytes { get; init; }
+}

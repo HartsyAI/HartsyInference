@@ -22,6 +22,11 @@ public sealed class Da3VisionMemoryIntegrationTests(ITestOutputHelper output)
     [RealWeightsFact("HARTSY_DA3_WEIGHTS")]
     public Task Small() => RunLocal("HARTSY_DA3_WEIGHTS", Da3Catalog.SmallId);
 
+    // A 36 by 35 patch grid forces two im2col windows in the full-resolution output head.
+    [RealWeightsFact("HARTSY_DA3_WEIGHTS")]
+    [Trait("Category", "Slow")]
+    public Task SmallWindowed() => RunLocal("HARTSY_DA3_WEIGHTS", Da3Catalog.SmallId, height: 490);
+
     [RealWeightsFact("HARTSY_DA3_BASE_WEIGHTS")]
     public Task Base() => RunLocal("HARTSY_DA3_BASE_WEIGHTS", Da3Catalog.BaseId);
 
@@ -37,24 +42,26 @@ public sealed class Da3VisionMemoryIntegrationTests(ITestOutputHelper output)
     [RealWeightsFact("HARTSY_DA3_COMFY_MONO_WEIGHTS")]
     public Task ComfyMonoLarge() => RunLocal("HARTSY_DA3_COMFY_MONO_WEIGHTS", Da3Catalog.MonoLargeId);
 
-    private async Task RunLocal(string variable, string id)
+    private async Task RunLocal(string variable, string id, int height = Height)
     {
         string path = Environment.GetEnvironmentVariable(variable)!;
         ModelSpec spec = new() { Requested = id, LocalPath = path, Modality = Modality.Vision, Catalog = ModelCatalog.Find(id) };
         Da3HostProfile weights = Assert.IsType<Da3HostProfile>(Da3HostProfile.Read(path));
         bool metric = id == Da3Catalog.MetricLargeId;
         int patch = weights.Preset.Backbone.PatchSize;
-        long positions = (1L + Width / patch * (Height / patch)) * weights.Preset.Backbone.HiddenSize * sizeof(float);
-        ImageData[] images = [Image(0), Image(31)];
+        long positions = (1L + Width / patch * (height / patch)) * weights.Preset.Backbone.HiddenSize * sizeof(float);
+        ImageData[] images = [Image(0, height), Image(31, height)];
         using InferenceEngine engine = new("cpu");
         engine.HostMemoryProbe = () => new HostMemoryReading(16L << 30, 12L << 30, 12L << 30);
         GC.Collect();
         GC.WaitForPendingFinalizers();
         long native = NativeBuffer.LiveBytes, mapped = MmapHandle.LiveMappedBytes;
 
+        bool windowed = height > Height;
         VisionResult cold = await Run(1, cached: false, unload: false);
-        VisionResult warm = await Run(1, cached: true, unload: weights.SingleView);
+        VisionResult warm = await Run(1, cached: true, unload: weights.SingleView || windowed);
         Assert.Equal(cold.DepthMap!.Values.Data, warm.DepthMap!.Values.Data);
+        if (windowed) return;
         if (weights.SingleView)
         {
             VisionResult reload = await Run(1, cached: false, unload: true);
@@ -75,14 +82,14 @@ public sealed class Da3VisionMemoryIntegrationTests(ITestOutputHelper output)
             long initialNative = NativeBuffer.LiveBytes, initialMapped = MmapHandle.LiveMappedBytes;
             MemoryPolicy policy = new() { Retention = unload ? "unload" : "auto" };
             MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec,
-                new MemoryEstimateRequest(Width, Height, Batch: views) { Memory = policy });
+                new MemoryEstimateRequest(Width, height, Batch: views) { Memory = policy });
             Assert.NotEqual(MemoryFitVerdict.Infeasible, fit.Verdict);
             HostMemoryFit host = Assert.IsType<HostMemoryFit>(fit.Host);
             Assert.Equal(cached, host.Load!.Cached);
             Assert.Equal(weights.OwnedBytes, host.Estimate.OwnedBytes);
             Assert.Equal(weights.MappedBytes, host.Estimate.MappedBytes);
             VisionWorkspaceBudget work = Assert.IsType<VisionWorkspaceBudget>(host.Vision);
-            Assert.Equal((views, Width, Height), (work.Views, work.ProcessedWidth, work.ProcessedHeight));
+            Assert.Equal((views, Width, height), (work.Views, work.ProcessedWidth, work.ProcessedHeight));
             Assert.Equal(positions, work.PositionBytes);
             Assert.Equal(cached, work.PositionsReused);
             Assert.True(work.TensorBytes > 0 && work.DecoderBytes > work.TensorBytes);
@@ -121,6 +128,12 @@ public sealed class Da3VisionMemoryIntegrationTests(ITestOutputHelper output)
                 + $"nativeRetained={retained} mappedRetained={retainedMapped}");
             Assert.True(probe.Native >= copies + work.TensorBytes);
             Assert.True(probe.Scratch > 0);
+            if (windowed)
+            {
+                const long scratch = 232_992L * 32 * 9 * sizeof(float);
+                Assert.Equal(scratch, probe.Scratch);
+                Assert.Equal(work.TensorBytes - Width * height * 32L * sizeof(float) + scratch, work.DecoderBytes);
+            }
             Assert.True(probe.WithScratch >= copies + work.DecoderBytes);
             Assert.Equal(cached ? 0 : weights.MappedBytes, probe.Mapped);
             // No collection between calls. Unload must release both the mapped checkpoint and the
@@ -131,12 +144,12 @@ public sealed class Da3VisionMemoryIntegrationTests(ITestOutputHelper output)
         }
     }
 
-    private static ImageData Image(int shift)
+    private static ImageData Image(int shift, int height)
     {
-        byte[] rgb = new byte[Width * Height * 3];
+        byte[] rgb = new byte[Width * height * 3];
         for (int i = 0; i < rgb.Length; i++)
             rgb[i] = (byte)((i / 3 % Width + i / (3 * Width) * 23 + i % 3 * 47 + shift) % 256);
-        return new ImageData { Width = Width, Height = Height, Rgb = rgb };
+        return new ImageData { Width = Width, Height = height, Rgb = rgb };
     }
 
     // The service schedules work on a pool thread. Follow its execution context across awaits.

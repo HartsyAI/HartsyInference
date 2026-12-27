@@ -18,7 +18,7 @@ public sealed class IdolServiceAdmissionTests
 {
     private const string Models = "HARTSY_IDOL_MODELS";
     private const string Id = "budget3d-idol";
-    private const long Required = 6_476_030_976L;
+    private const long Required = 3_692_004_864L;
     private static readonly HostMemoryReading Room = new(32L << 30, 16L << 30, 16L << 30);
 
     private sealed class IdolServiceFactAttribute : FactAttribute
@@ -36,7 +36,7 @@ public sealed class IdolServiceAdmissionTests
     }
 
     [IdolServiceFact]
-    public async Task Budget3DIdolChecksTheLaterVaeMinimumAndRefusesAnUnverifiableCap()
+    public async Task Budget3DIdolChecksTheEncoderMinimumAndRefusesAnUnverifiableCap()
     {
         string directory = Path.Combine(Environment.GetEnvironmentVariable(Models)!, "idol");
         ModelSpec spec = new()
@@ -90,6 +90,9 @@ public sealed class IdolServiceAdmissionTests
             Assert.Equal(3_362_365_440L, host.Load!.RequiredBytes);
             Assert.False(host.Load.Cached);
             Assert.Equal(Required, host.Conditioning!.RequiredBytes);
+            Assert.Equal(329_639_424, host.Conditioning.EncoderWorkspaceBytes);
+            Assert.Equal(1_912_562_688, host.Conditioning.VaeWorkspaceBytes);
+            Assert.Equal("DINOv3", host.Conditioning.Phase);
             Assert.Equal(host.Conditioning, assessment.Host!.Conditioning);
             Assert.Equal(host.Load, assessment.Host.Load);
             Assert.Equal((0L, 0L), MemoryReservation.PendingHost());

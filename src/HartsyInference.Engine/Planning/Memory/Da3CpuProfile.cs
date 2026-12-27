@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Cpu.Kernels;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Vision.DepthAnything3;
 
@@ -32,11 +33,12 @@ internal readonly record struct Da3CpuProfile(Da3HostProfile Weights, VisionWork
             // four taps and their normalized copies, the camera token and the 8x auxiliary grid.
             long features = weights.SingleView ? 4 * n * d + p : 8 * n * d + d + n * 64 * f;
             // DptHead.Output keeps pixels, the upsampled half-width plane and 32 output channels.
-            // Conv2DKernels expands one image at a time. That scratch dies before LeakyRelu
-            // allocates another 32 channels for the entire batch.
+            // Conv2DKernels tiles the 3x3 convolution for one image at a time. That scratch
+            // dies before LeakyRelu allocates another 32 channels for the entire batch.
             long common = newPositions + views * (features + p * (3 + f / 2 + 32)) * sizeof(float);
             long tensors = common + views * 32 * p * sizeof(float);
-            long decoder = Math.Max(tensors, common + 9 * (f / 2) * p * sizeof(float));
+            long scratch = Conv2DKernels.ScratchBytes(9 * (f / 2), p);
+            long decoder = Math.Max(tensors, common + scratch);
             // The final RGB preview coexists with its normalized F32 source, all depths and
             // previews, the single-view validity mask, and the preprocessed batch.
             long output = newPositions + 3 * p * views * sizeof(float) + (long)width * height * (views * (weights.SingleView ? 11 : 7) + 4);

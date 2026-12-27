@@ -26,7 +26,8 @@ public sealed class IdolConditioningProfileTests
         Assert.Equal(VaeFile, profile.VaeMappedBytes);
         Assert.Equal(20_997_120, profile.FeatureBytes);
         const long planes = 3L * 128 * 1024 * 1024 * sizeof(float);
-        const long im2col = 4_831_838_208;
+        Assert.Equal(329_639_424, profile.DinoWorkspaceBytes);
+        const long im2col = 268_369_920;
         Assert.Equal(profile.FeatureBytes + 12_582_912 + planes + im2col, profile.VaeWorkspaceBytes);
 
         const string key = "layer.31.mlp.gate_proj.weight";
@@ -98,7 +99,7 @@ public sealed class IdolConditioningProfileTests
     {
         string directory = Path.Combine(Environment.GetEnvironmentVariable(Models)!, "idol");
         IdolConditioningProfile profile = Assert.IsType<IdolConditioningProfile>(IdolConditioningProfile.Read(directory));
-        Assert.Equal(new IdolConditioningProfile(3_362_365_440L, DinoFile, 20_997_120, VaeFile, 6_476_030_976L), profile);
+        Assert.Equal(new IdolConditioningProfile(3_362_365_440L, DinoFile, 20_997_120, VaeFile, 1_912_562_688L, 329_639_424L), profile);
     }
 
     private static IdolConditioningProfile? Read(Dictionary<string, SafeTensorDescriptor> dino,

@@ -16,7 +16,7 @@ internal readonly record struct IdolHostAdmission(IdolConditioningProfile Profil
                 new HostMemoryPart("Idol DINOv3 mapping", 0, Profile.DinoMappedBytes)],
         };
         return new PartialHostAdmission("Idol", dino, Profile.VaeWorkspaceBytes, "Idol conditioning minimum",
-            UnknownDevicePeak: false, LaterMappingBytes: Profile.VaeMappedBytes);
+            UnknownDevicePeak: false, LaterMappingBytes: Profile.VaeMappedBytes, FirstWorkspaceBytes: Profile.DinoWorkspaceBytes);
     }
 
     internal MemoryFit Preview(HostMemoryReading machine, MemoryPolicy policy, VramTier tier)
@@ -24,12 +24,16 @@ internal readonly record struct IdolHostAdmission(IdolConditioningProfile Profil
         PartialHostAdmission admission = Admission();
         (long first, long next, long required) = admission.SeparatePhases(policy);
         string reason = $"Idol CPU conditioning needs at least {MemoryReservation.Size(required)} of private memory. "
-            + $"DINOv3 copies need {MemoryReservation.Size(Profile.DinoOwnedBytes)}. "
+            + $"DINOv3 needs {MemoryReservation.Size(Profile.DinoOwnedBytes)} of copies plus {MemoryReservation.Size(Profile.DinoWorkspaceBytes)} of workspace. "
             + $"The later VAE convolution and retained features need {MemoryReservation.Size(Profile.VaeWorkspaceBytes)}. "
             + "The complete matting, encoder, denoising and splat decode peaks are unknown.";
         MemoryFit fit = admission.Preview(machine, policy, tier, cached: false, reason);
         ConditioningWorkspaceBudget work = new(Profile.FeatureBytes, Profile.VaeMappedBytes, Profile.VaeWorkspaceBytes, required,
-            Math.Max(first, next), first >= next ? "DINOv3" : "VAE", Profile.DinoOwnedBytes >= Profile.VaeWorkspaceBytes ? "DINOv3" : "VAE");
+            Math.Max(first, next), first >= next ? "DINOv3" : "VAE",
+            Profile.DinoOwnedBytes + Profile.DinoWorkspaceBytes >= Profile.VaeWorkspaceBytes ? "DINOv3" : "VAE")
+        {
+            EncoderWorkspaceBytes = Profile.DinoWorkspaceBytes,
+        };
         return fit with { Host = fit.Host! with { Conditioning = work } };
     }
 
