@@ -114,3 +114,18 @@ Of the 324 distinct catalog keys, 48 had CLI attempts. There were 34 completed a
 `python -B tools/MemoryCampaign/followup.py` reads the guarded CPU replay reports under `artifacts/memory/raid-runs`. It writes [FOLLOWUP.csv](FOLLOWUP.csv) separately from the initial snapshot. The case column is an opaque fingerprint. A new physical checkpoint can have the same catalog key as an earlier run. A preflight refusal has no worker time or peak. A pressure stop ends that case's own worker. Only a successful exit with an output counts as completed. The script exports no checkpoint paths, prompts, generated files or raw exception messages.
 
 The additional, streaming, guarded and retry batches used the CLI at `0e1d61922` with the guard from `43ecbdcf2`. Use the case-level results for execution coverage. The DINOv3 batch used `71a514169`. Later changes need separate checks against the revised binaries.
+
+## Speaker and visual manifests
+
+`recipes.py` builds a new manifest from a completed header scan and an installed root. It checks companion files, expected tensor shapes, file lengths and write times. Rerun the scan if any weight changed. The visual profiles cover DA3 Small, DepthPro2 Small, SDXL, Flux2 Klein 4B, Z-Image, Flux3 and PixVid T2V 1.3B. Supply `--weights` to identify a primary checkpoint outside the root, and `--image` for depth. The launch thresholds are campaign safeguards. A blocked launch gives no evidence about the model's actual runtime limit.
+
+The example uses an installed PocketTTS root and the same CLI executable throughout. For Kokoro, use `kokoro` and set `ESPEAK_DATA_DIR` to its installed espeak-ng-data directory before preparing and running the manifest. Add `--voice` and a local English voice ID to select one speaker.
+
+```powershell
+python -B tools/MemoryCampaign/recipes.py $headers pockettts $root $manifest
+dotnet run -c Release --project tools/MemoryCampaign -- run $cli $manifest $reports
+python -B tools/MemoryCampaign/audit_speakers.py $cli $reports $manifest
+python -B -m unittest discover -s tools/MemoryCampaign
+```
+
+The auditor matches case fingerprints using the same path spellings and file times as the runner. It checks the WAV format and decoded samples, flags duplicate audio and distinguishes an unfinished attempt from one that never ran. The checked-in [speaker table](SPEAKERS.csv) adds elapsed milliseconds, sampled process peaks and launch-time memory from each matching `result.json`. Memory columns are bytes. The table excludes the generated audio and local filesystem paths.

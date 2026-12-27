@@ -156,3 +156,12 @@ StyleTTS2 LibriTTS completed in 17.726 s and Demucs HTDemucs in 57.597 s. The De
 The DINOv3 image route at `71a514169` reran the earlier failing CLI case with the existing ViT-L/16 weights and portrait. The CLI reported a 1,024-dimensional embedding. The worker ran for 21.010 s with 6.38 GiB free physical RAM and 16.31 GiB of available commit at launch. Its sampled peak working set was 1.19 GiB. This checks the dispatch, load and forward pass. Comparison to a reference vector remains open.
 
 A separate path audit found 32 primary GGUF checkpoint sets and 41 primary image sets after grouping shards. Five GGUF sets and one image set had local execution evidence. Two image GGUFs appear in both lists. These counts cover the scanned roots and available local run logs. They omit sidecars, fixtures, vocabularies and separate GPU-agent runs. Installation completeness and distinct product counts cannot be inferred from filenames.
+
+## Individual speaker packs
+
+The [speaker sweep](SPEAKERS.csv) at `1032b151e` used the existing installed English PocketTTS and Kokoro voices, CPU, a fixed input and seed 42, with a new process for each case. All 55 outputs decoded as nonconstant mono 24 kHz PCM16 and had distinct PCM hashes. This checks that the voice options changed the output. It does not measure speaker similarity, naturalness or transcript accuracy. Both catalog IDs already had execution evidence, so these runs add variants without increasing the catalog completion count.
+
+| Model | Voices | Median process time | Range | Largest sampled working set |
+|---|---:|---:|---:|---:|
+| PocketTTS | 27 | 3.667 s | 2.100–9.845 s | 678.2 MiB |
+| Kokoro | 28 | 4.850 s | 3.362–10.273 s | 805.8 MiB |
