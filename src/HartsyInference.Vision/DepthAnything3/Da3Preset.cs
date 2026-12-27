@@ -64,13 +64,16 @@ public sealed record Da3Preset
     /// <summary>The released model a DA3 checkpoint (official or Comfy-Org repack) was trained as, read from its tensors: the backbone width and block count, the first
     /// block with a Q/K norm, and the head's widths. A file with no camera token and a sky decoder is the single-view large model (<see cref="SingleViewLarge"/>; mono or
     /// metric is the caller's to say). Throws for a file whose shape no released size has, rather than building a model the weights don't fit.</summary>
-    public static Da3Preset FromWeights(IReadOnlyDictionary<string, Tensor> weights)
+    public static Da3Preset FromWeights(IReadOnlyDictionary<string, Tensor> weights) =>
+        FromShapes(weights, static tensor => tensor.Shape);
+
+    internal static Da3Preset FromShapes<T>(IReadOnlyDictionary<string, T> weights, Func<T, TensorShape> shape)
     {
         Da3Layout layout = Da3Layout.Detect(weights);
         if (!weights.ContainsKey(layout.BackboneKey(layout.CameraTokenName)))
         {
-            Tensor token = weights[layout.BackboneKey(layout.ClsTokenName)];
-            if (weights.ContainsKey($"{layout.Root}head.scratch.sky_output_conv2.0.weight") && token.Shape[token.Shape.Rank - 1] == 1024 && layout.CountBlocks(weights) == 24)
+            TensorShape token = shape(weights[layout.BackboneKey(layout.ClsTokenName)]);
+            if (weights.ContainsKey($"{layout.Root}head.scratch.sky_output_conv2.0.weight") && token[token.Rank - 1] == 1024 && layout.CountBlocks(weights) == 24)
                 return SingleViewLarge;
             throw new NotSupportedException("This Depth Anything 3 checkpoint has no camera token and is not the 1024-wide, 24-block mono/metric large model with a sky decoder; "
                 + "only DA3-SMALL, DA3-BASE, DA3MONO-LARGE and DA3METRIC-LARGE are supported.");
@@ -78,12 +81,12 @@ public sealed record Da3Preset
         if (!weights.ContainsKey($"{layout.Root}head.scratch.refinenet1_aux.out_conv.weight"))
             throw new NotSupportedException("The checkpoint has no auxiliary (ray) head; only the dual-head any-view models are supported.");
 
-        Tensor cls = weights[layout.BackboneKey(layout.ClsTokenName)];
-        int hidden = (int)cls.Shape[cls.Shape.Rank - 1];
+        TensorShape cls = shape(weights[layout.BackboneKey(layout.ClsTokenName)]);
+        int hidden = (int)cls[cls.Rank - 1];
         int blocks = layout.CountBlocks(weights);
         int altStart = layout.FirstQkNormBlock(weights, blocks);
-        int[] outChannels = [.. Enumerable.Range(0, 4).Select(i => (int)weights[$"{layout.Root}head.projects.{i}.weight"].Shape[0])];
-        int features = (int)weights[$"{layout.Root}head.scratch.layer1_rn.weight"].Shape[0];
+        int[] outChannels = [.. Enumerable.Range(0, 4).Select(i => (int)shape(weights[$"{layout.Root}head.projects.{i}.weight"])[0])];
+        int features = (int)shape(weights[$"{layout.Root}head.scratch.layer1_rn.weight"])[0];
 
         (Dinov2Preset Backbone, int[] Taps, string Name)? size = (hidden, blocks) switch
         {

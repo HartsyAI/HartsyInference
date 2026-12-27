@@ -31,6 +31,8 @@ internal sealed class Da3DualHead
         _main = new DptHead(preset.HeadWidth, preset.Features, preset.OutChannels);
     }
 
+    internal void ReleasePositionCache() => _position.Clear();
+
     /// <summary>Loads the head from <paramref name="prefix"/> (<c>model.head</c>). The ray branch's LayerNorm is stored once, for the first pyramid level, and shared with the
     /// others; the last level reads it from there when it has no tensor of its own.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix)

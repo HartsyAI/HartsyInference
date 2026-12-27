@@ -12,6 +12,8 @@ internal sealed class UvPositionEmbedding
 
     private readonly Dictionary<(int, int, int, int, int), float[]> _tables = [];
 
+    internal void Clear() => _tables.Clear();
+
     /// <summary><paramref name="x"/> <c>[views, C, h, w]</c> += 0.1 · the embedding of its grid, for an image of the given size (upstream <c>_add_pos_embed</c>). In place.</summary>
     public void Add(IBackend backend, Tensor x, int imageHeight, int imageWidth)
     {

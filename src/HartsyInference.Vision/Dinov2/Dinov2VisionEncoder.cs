@@ -176,6 +176,17 @@ public sealed unsafe class Dinov2VisionEncoder
         return normed;
     }
 
+    /// <summary>Grid in patches of the retained interpolation, if any. A native-size call leaves this cache intact.</summary>
+    internal (int Width, int Height)? CachedPositionGrid =>
+        _posEmbInterp is null ? null : (_posEmbInterpGridW, _posEmbInterpGridH);
+
+    /// <summary>Release only the interpolated grid. The native grid belongs to the checkpoint.</summary>
+    internal void ReleasePositionCache()
+    {
+        _posEmbInterp?.Dispose();
+        _posEmbInterp = null;
+    }
+
     /// <summary>Native position embeddings when the grid matches the checkpoint, else the dinov2 bicubic
     /// interpolation (patch grid scaled by <c>(grid+0.1)/nativeGrid</c>, CLS row passed through). Cached per grid.</summary>
     private Tensor GetPosEmbed(int gridH, int gridW)
