@@ -410,7 +410,7 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 202 recorded attempts. Of those, 98 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, three timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 47 distinct catalog keys, including 31 without a completed CLI run in the original snapshot. Combined coverage is 65 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 204 recorded attempts. Of those, 100 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, three timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 47 distinct catalog keys, including 31 without a completed CLI run in the original snapshot. Combined coverage is 65 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
 The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 244 untried keys, the original scanner found 38 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
@@ -648,3 +648,16 @@ After the correction, the incremental prediction equaled the observed maximum of
 These counters exclude managed caches, input decoding, other native scratch, driver memory and allocator overhead. Larger grids, other shapes and GPU execution can peak elsewhere. The overall forecast stays unknown unless the known minimum already exceeds the available budget. This is a service measurement, separate from CLI completion counts.
 
 All 17 targeted HTTP checks passed with the three official Small, Mono and Metric paths set. They covered source-sized depth and camera or mask responses, equal refusal messages for one-byte deficits, unsupported hard caps, server limits, shape-only input rejection, warm previews and explicit unload.
+
+### DA3 Small output comparison
+
+For the F32 Small checkpoint and the local 256 × 256 shapes PNG, the expected result was exact equality. The CPU CLI ran with two logical processors and downloads disabled. Each process used a fresh output directory. The main build used `431be0949`. The branch build contained the changes through `9cb92a126`. Each build included 257 PTX files. The CPU runs did not use them.
+
+| Run | Elapsed ms | Peak working set bytes | Sampled private bytes | Free RAM at start | Commit room at start |
+|---|---:|---:|---:|---:|---:|
+| Main 1 | 11,263 | 624,402,432 | 484,794,368 | 18,015,375,360 | 42,126,458,880 |
+| PR 1 | 10,633 | 624,459,776 | 484,491,264 | 17,787,547,648 | 39,862,018,048 |
+| Main 2 | 7,990 | 623,460,352 | 484,474,880 | 17,641,046,016 | 39,887,822,848 |
+| PR 2 | 10,375 | 624,664,576 | 484,769,792 | 19,509,473,280 | 44,764,516,352 |
+
+All four runs had identical SHA-256 prefixes for `depth.npy` (`15f8dfe28024`), `depth.png` (`2608084b03f4`) and `image.png` (`143cf98e278c`). The second main call finished 2.385 s earlier than the following PR call. Other jobs ran on the host and filesystem cache state varied. This verifies the output, with insufficient evidence for a performance conclusion. Only the two branch calls count toward the follow-up CLI table.

@@ -180,6 +180,8 @@ da12d,case-217486824D9EBD8A,Vision,da3-metric-l,,,timeout,completed,62736,260608
 guarded,case-8D4E2FDC1CC8BD0A,Vision,da3-metric-l,,,timeout,host-unavailable,,,6108491776,18750570496
 da10h,case-8A424373746A731E,Vision,da3-mono-l,,,timeout,completed,84849,2759688192,12159606784,30361858048
 guarded,case-205405D06C041302,Vision,da3-mono-l,,,timeout,host-unavailable,,,5781630976,18883903488
+da17ab-branch1,case-83D7FD15C6F7E85F,Vision,da3-s,,,completed,completed,10633,624459776,17787547648,39862018048
+da17ab-branch2,case-83D7FD15C6F7E85F,Vision,da3-s,,,completed,completed,10375,624664576,19509473280,44764516352
 retry,case-8B48CF842B1CAC68,Vision,da3-s,,,completed,completed,14681,622997504,4996112384,16512233472
 streaming,case-9464DDBE31A9922A,Vision,da3-s,,,completed,host-unavailable,,,3386687488,15021715456
 ab9u-branch1,case-1029DB680341CA00,Vision,depth-anything,,,completed,completed,6330,547864576,14841110528,32920633344
