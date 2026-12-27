@@ -136,16 +136,26 @@ public sealed partial class AttentionLayer
             ? ProjectReleasingQuery(backend, w, qInput, kvInput, act, kvAct)
             : Project(backend, w, qInput, kvInput, act, kvAct, context.ReleaseInputs, in context);
         Tensor flat;
+        (Tensor? Key, Tensor? Value) captured;
         try
         {
-            flat = Transform(backend, q, k, v, batch, sq, skv, act, flatShape, AttentionShape(flatShape), FlatOperands, in context);
+            flat = Transform(backend, q, k, v, batch, sq, skv, act, flatShape, AttentionShape(flatShape), FlatOperands, in context, out captured);
         }
         catch
         {
             gate?.Dispose();
             throw;
         }
-        return Output(backend, w, flat, gate, act, flatShape);
+        try
+        {
+            return Output(backend, w, flat, gate, act, flatShape);
+        }
+        catch
+        {
+            // A capture becomes the caller's only when the entire forward succeeds.
+            if (captured.Key is not null) Release(captured.Key, captured.Value!);
+            throw;
+        }
     }
 
     /// <summary>The transform and attention stages for a model that projects and outputs through its own code: token-major
@@ -160,7 +170,7 @@ public sealed partial class AttentionLayer
             throw new ArgumentException($"Attend takes [B, S, heads, D] operands; got {q.Shape}, {k.Shape}, {v.Shape}.");
         ValidateContext(in context, (int)q.Shape[0]);
         return Transform(backend, q, k, v, (int)q.Shape[0], (int)q.Shape[1], (int)k.Shape[1], q.DType, flatShape, flatShape, flat: false,
-            in context);
+            in context, out _);
     }
 
     /// <summary><see cref="Attend"/> over flat operands: <paramref name="q"/> <c>[B, S, heads·D]</c>, <paramref name="k"/> and
@@ -185,7 +195,7 @@ public sealed partial class AttentionLayer
         int batch = rank == 3 ? (int)q.Shape[0] : 1;
         ValidateContext(in context, batch);
         return Transform(backend, q, k, v, batch, (int)q.Shape[rank - 2], (int)k.Shape[rank - 2], q.DType, flatShape, flatShape, flat: true,
-            in context);
+            in context, out _);
     }
 
     /// <summary>The attention call alone over operands the caller laid out head-major: <paramref name="qMh"/> <c>[B, heads, Sq, D]</c>,
@@ -284,7 +294,8 @@ public sealed partial class AttentionLayer
     }
 
     /// <summary>The output stage alone: the output projection of <paramref name="flat"/> (<c>[.., heads·D]</c> or
-    /// <c>[B, S, heads, D]</c>), which is disposed.</summary>
+    /// <c>[B, S, heads, D]</c>), which is disposed once the projection starts, also on failure. A rejected layer
+    /// configuration leaves the input with the caller.</summary>
     public Tensor ProjectOutput(IBackend backend, Tensor flat)
     {
         AttentionLayerWeights w = _weights ?? throw new InvalidOperationException("This attention layer has no projection weights.");
@@ -440,47 +451,58 @@ public sealed partial class AttentionLayer
             return ProjectFused(backend, w, qInput, kvInput, act, release);
         if (w.Query is null)
             throw new InvalidOperationException("This attention layer's weights have no query projection.");
-        Tensor? gate = _config.Gate switch
+        Tensor? q = null, k = null, v = null, gate = null;
+        try
         {
-            AttentionGate.Sigmoid => new Tensor(WithLastDim(qInput.Shape, _config.InnerDim), act),
-            AttentionGate.PerHeadDoubledSigmoid => new Tensor(WithLastDim(qInput.Shape, _config.Heads), act),
-            _ => null,
-        };
-        Tensor q = new(ProjectedShape(qInput.Shape, _config.Heads), act);
-        Tensor k = new(ProjectedShape(kvInput.Shape, _config.KvHeads), kvAct);
-        Tensor v = new(ProjectedShape(kvInput.Shape, _config.KvHeads), kvAct);
-        if (_config.Projection == AttentionProjection.GroupedByInput)
-        {
-            if (ReferenceEquals(qInput, kvInput))
+            gate = _config.Gate switch
             {
-                backend.LinearMulti(qInput, gate is null
-                    ? [new(q, w.Query!, w.QueryBias), new(k, w.Key!, w.KeyBias), new(v, w.Value!, w.ValueBias)]
-                    : [new(gate, w.Gate!, w.GateBias), new(q, w.Query!, w.QueryBias), new(k, w.Key!, w.KeyBias), new(v, w.Value!, w.ValueBias)]);
+                AttentionGate.Sigmoid => new Tensor(WithLastDim(qInput.Shape, _config.InnerDim), act),
+                AttentionGate.PerHeadDoubledSigmoid => new Tensor(WithLastDim(qInput.Shape, _config.Heads), act),
+                _ => null,
+            };
+            q = new(ProjectedShape(qInput.Shape, _config.Heads), act);
+            k = new(ProjectedShape(kvInput.Shape, _config.KvHeads), kvAct);
+            v = new(ProjectedShape(kvInput.Shape, _config.KvHeads), kvAct);
+            if (_config.Projection == AttentionProjection.GroupedByInput)
+            {
+                if (ReferenceEquals(qInput, kvInput))
+                {
+                    backend.LinearMulti(qInput, gate is null
+                        ? [new(q, w.Query!, w.QueryBias), new(k, w.Key!, w.KeyBias), new(v, w.Value!, w.ValueBias)]
+                        : [new(gate, w.Gate!, w.GateBias), new(q, w.Query!, w.QueryBias), new(k, w.Key!, w.KeyBias), new(v, w.Value!, w.ValueBias)]);
+                }
+                else
+                {
+                    backend.LinearMulti(qInput, gate is null ? [new LinearOp(q, w.Query!, w.QueryBias)]
+                        : [new(gate, w.Gate!, w.GateBias), new(q, w.Query!, w.QueryBias)]);
+                    backend.LinearMulti(kvInput, [new LinearOp(k, w.Key!, w.KeyBias), new(v, w.Value!, w.ValueBias)]);
+                }
             }
             else
             {
-                backend.LinearMulti(qInput, gate is null ? [new LinearOp(q, w.Query!, w.QueryBias)]
-                    : [new(gate, w.Gate!, w.GateBias), new(q, w.Query!, w.QueryBias)]);
-                backend.LinearMulti(kvInput, [new LinearOp(k, w.Key!, w.KeyBias), new(v, w.Value!, w.ValueBias)]);
+                ProjectQuery(backend, w, q, qInput);
+                backend.Linear(k, kvInput, w.Key!, w.KeyBias);
+                backend.Linear(v, kvInput, w.Value!, w.ValueBias);
+                if (context.ValueRowScale is { } rowScale)
+                {
+                    Tensor original = v;
+                    v = new(original.Shape, original.DType);
+                    using (original) backend.Mul(v, original, rowScale);
+                }
+                if (gate is not null)
+                    backend.Linear(gate, qInput, w.Gate!, w.GateBias);
             }
             if (release) Release(qInput, kvInput);
             return (q, k, v, gate);
         }
-
-        ProjectQuery(backend, w, q, qInput);
-        backend.Linear(k, kvInput, w.Key!, w.KeyBias);
-        backend.Linear(v, kvInput, w.Value!, w.ValueBias);
-        if (context.ValueRowScale is { } rowScale)
+        catch
         {
-            Tensor scaled = new(v.Shape, v.DType);
-            backend.Mul(scaled, v, rowScale);
-            v.Dispose();
-            v = scaled;
+            q?.Dispose();
+            k?.Dispose();
+            v?.Dispose();
+            gate?.Dispose();
+            throw;
         }
-        if (gate is not null)
-            backend.Linear(gate, qInput, w.Gate!, w.GateBias);
-        if (release) Release(qInput, kvInput);
-        return (q, k, v, gate);
     }
 
     /// <summary>One Linear of the fused <c>[q|k|v]</c> weight, the input released right after it, then the split (with the
@@ -622,29 +644,43 @@ public sealed partial class AttentionLayer
     /// token-major one written in <paramref name="tokenMajorShape"/>, which holds the same bytes. Only <see cref="Forward"/> passes
     /// a different shape there (<see cref="AttentionShape"/>); <see cref="Attend"/> and <see cref="AttendFlat"/> pass the same.</summary>
     private Tensor Transform(IBackend backend, Tensor q, Tensor k, Tensor v, int batch, int sq, int skv, DType act,
-        TensorShape flatShape, TensorShape tokenMajorShape, bool flat, in AttentionCallContext context)
+        TensorShape flatShape, TensorShape tokenMajorShape, bool flat, in AttentionCallContext context,
+        out (Tensor? Key, Tensor? Value) captured)
     {
-        if (context.Probe is { } probe)
+        captured = default;
+        try
         {
-            probe.Observe("q", q);
-            probe.Observe("k", k);
-            probe.Observe("v", v);
+            if (context.Probe is { } probe)
+            {
+                probe.Observe("q", q);
+                probe.Observe("k", k);
+                probe.Observe("v", v);
+            }
+            if (_config.QkNorm != AttentionQkNorm.FullWidth)
+            {
+                if (_config.QkNorm != AttentionQkNorm.None)
+                {
+                    NormalizeQk(backend, ref q, ref k);
+                    if (context.Probe is { } normProbe)
+                    {
+                        normProbe.Observe("qNormed", q);
+                        normProbe.Observe("kNormed", k);
+                    }
+                }
+                context.Tap?.Observe(backend, q, k, v);
+                RotateQk(backend, q, k, in context);
+            }
+        }
+        catch
+        {
+            if (!ReferenceEquals(q, k) && !ReferenceEquals(q, v)) q.Dispose();
+            Release(k, v);
+            throw;
         }
         if (_config.QkNorm == AttentionQkNorm.FullWidth)
             return AttendFullWidth(backend, q, k, v, sq, skv, act, flatShape, tokenMajorShape,
                 batch == 1 && TokenMajorServed(backend, batch, sq, skv, act, in context), in context);
 
-        if (_config.QkNorm != AttentionQkNorm.None)
-        {
-            NormalizeQk(backend, ref q, ref k);
-            if (context.Probe is { } normProbe)
-            {
-                normProbe.Observe("qNormed", q);
-                normProbe.Observe("kNormed", k);
-            }
-        }
-        context.Tap?.Observe(backend, q, k, v);
-        RotateQk(backend, q, k, in context);
         if (context.KvRewrite is IKvPrefixRewrite prefixRewrite)
         {
             KvPrefix prefix = AppendPrefix(backend, q, k, v, prefixRewrite, batch, in context);
@@ -667,10 +703,24 @@ public sealed partial class AttentionLayer
             skv = (int)k.Shape[k.Shape.Rank - (flat ? 2 : 3)];
         }
         bool ownsKv = context.KvCapture is null;
-        context.KvCapture?.Capture(k, v);
-        bool tokenMajor = TokenMajorServed(backend, batch, sq, skv, act, in context)
-            && (batch == 1 || _config.TokenMajorBatches && !flat
-                && PlansBatch(backend, q, k, v, act, tokenMajorShape, batch, in context));
+        bool tokenMajor;
+        try
+        {
+            if (context.KvCapture is { } capture)
+            {
+                capture.Capture(k, v);
+                captured = (k, v);
+            }
+            tokenMajor = TokenMajorServed(backend, batch, sq, skv, act, in context)
+                && (batch == 1 || _config.TokenMajorBatches && !flat
+                    && PlansBatch(backend, q, k, v, act, tokenMajorShape, batch, in context));
+        }
+        catch
+        {
+            if (!ReferenceEquals(q, k) && !ReferenceEquals(q, v)) q.Dispose();
+            Release(k, v);
+            throw;
+        }
         try
         {
             return tokenMajor ? AttendTokenMajor(backend, q, k, v, act, tokenMajorShape, batch, ownsKv, in context)
@@ -678,8 +728,7 @@ public sealed partial class AttentionLayer
         }
         catch when (!ownsKv)
         {
-            k.Dispose();
-            v.Dispose();
+            Release(k, v);
             throw;
         }
     }
@@ -737,8 +786,16 @@ public sealed partial class AttentionLayer
         if (kind == AttentionQkNorm.PerHeadLayerNorm != (bias is not null))
             throw new InvalidOperationException($"A {kind} QK norm {(bias is null ? "needs" : "takes no")} bias.");
         Tensor normed = new(x.Shape, x.DType);
-        if (bias is null) backend.RmsNorm(normed, x, weight, eps);
-        else backend.LayerNorm(normed, x, weight, bias, eps);
+        try
+        {
+            if (bias is null) backend.RmsNorm(normed, x, weight, eps);
+            else backend.LayerNorm(normed, x, weight, bias, eps);
+        }
+        catch
+        {
+            normed.Dispose();
+            throw;
+        }
         x.Dispose();
         return normed;
     }
@@ -781,9 +838,10 @@ public sealed partial class AttentionLayer
     private Tensor AttendTokenMajor(IBackend backend, Tensor q, Tensor k, Tensor v, DType act, TensorShape outShape, int batch,
         bool ownsKv, in AttentionCallContext context)
     {
-        Tensor flat = new(outShape, act);
+        Tensor? flat = null;
         try
         {
+            flat = new(outShape, act);
             AttentionCall call = TokenMajorCall(flat, q, k, v, batch, in context);
             using (StageProfiler.Begin(backend, ProfilePrefix, ProfileSdpaTokenMajor))
                 backend.Attention(in call);
@@ -791,17 +849,13 @@ public sealed partial class AttentionLayer
         }
         catch
         {
-            flat.Dispose();
+            flat?.Dispose();
             throw;
         }
         finally
         {
-            q.Dispose();
-            if (ownsKv)
-            {
-                k.Dispose();
-                v.Dispose();
-            }
+            if (!ReferenceEquals(q, k) && !ReferenceEquals(q, v)) q.Dispose();
+            if (ownsKv) Release(k, v);
         }
         return flat;
     }
@@ -810,16 +864,36 @@ public sealed partial class AttentionLayer
         TensorShape flatShape, bool ownsKv, in AttentionCallContext context)
     {
         int heads = _config.Heads, kvHeads = _config.KvHeads, d = _config.HeadDim;
-        Tensor qMh = new(new TensorShape(batch, heads, sq, d), q.DType);
-        backend.Permute0213(qMh, q, sq, heads, d);
-        q.Dispose();
-        Tensor kMh = new(new TensorShape(batch, kvHeads, skv, d), k.DType);
-        backend.Permute0213(kMh, k, skv, kvHeads, d);
-        if (ownsKv) k.Dispose();
-        Tensor vMh = new(new TensorShape(batch, kvHeads, skv, d), v.DType);
-        backend.Permute0213(vMh, v, skv, kvHeads, d);
-        if (ownsKv) v.Dispose();
-        context.HeadMajorRotation?.RotateHeadMajor(backend, qMh, kMh, batch, heads, kvHeads, sq);
+        Tensor? qMh = null, kMh = null, vMh = null;
+        // An aliased operand is consumed by its last use, or stays with the K/V capture.
+        Tensor? releaseQ = ReferenceEquals(q, k) || ReferenceEquals(q, v) ? null : q;
+        Tensor? releaseK = ownsKv && !ReferenceEquals(k, v) ? k : null, releaseV = ownsKv ? v : null;
+        try
+        {
+            qMh = new(new TensorShape(batch, heads, sq, d), q.DType);
+            backend.Permute0213(qMh, q, sq, heads, d);
+            releaseQ?.Dispose();
+            releaseQ = null;
+            kMh = new(new TensorShape(batch, kvHeads, skv, d), k.DType);
+            backend.Permute0213(kMh, k, skv, kvHeads, d);
+            releaseK?.Dispose();
+            releaseK = null;
+            vMh = new(new TensorShape(batch, kvHeads, skv, d), v.DType);
+            backend.Permute0213(vMh, v, skv, kvHeads, d);
+            releaseV?.Dispose();
+            releaseV = null;
+            context.HeadMajorRotation?.RotateHeadMajor(backend, qMh, kMh, batch, heads, kvHeads, sq);
+        }
+        catch
+        {
+            releaseQ?.Dispose();
+            releaseK?.Dispose();
+            releaseV?.Dispose();
+            qMh?.Dispose();
+            kMh?.Dispose();
+            vMh?.Dispose();
+            throw;
+        }
         return RunHeadMajor(backend, qMh, kMh, vMh, sq, act, flatShape, in context);
     }
 
@@ -829,14 +903,15 @@ public sealed partial class AttentionLayer
         in AttentionCallContext context)
     {
         Tensor attn = RunAttention(backend, qMh, kMh, vMh, act, in context, OperandOwnership.All);
-        Tensor flat = new(flatShape, act);
+        Tensor? flat = null;
         try
         {
+            flat = new(flatShape, act);
             backend.Permute0213(flat, attn, _config.Heads, sq, _config.HeadDim);
         }
         catch
         {
-            flat.Dispose();
+            flat?.Dispose();
             throw;
         }
         finally
@@ -983,41 +1058,41 @@ public sealed partial class AttentionLayer
     /// <paramref name="flat"/> may hold as <c>[1, S, heads, D]</c>.</summary>
     private Tensor Output(IBackend backend, AttentionLayerWeights w, Tensor flat, Tensor? gate, DType act, TensorShape logical)
     {
-        TensorShape outShape = WithLastDim(logical, _config.OutDim > 0 ? _config.OutDim : _config.InnerDim);
-        switch (_config.Gate)
+        Tensor? pending = null;
+        try
         {
-            case AttentionGate.PerHeadDoubledSigmoid:
+            TensorShape outShape = WithLastDim(logical, _config.OutDim > 0 ? _config.OutDim : _config.InnerDim);
+            if (_config.Gate == AttentionGate.Sigmoid)
             {
-                Tensor gatedOut = new(outShape, act);
-                backend.LinearFused(gatedOut, flat, w.Output!, w.OutputBias, LinearFusion.HeadGated(gate!, _config.Heads, _config.HeadDim));
-                gate!.Dispose();
-                flat.Dispose();
-                return gatedOut;
-            }
-            case AttentionGate.Sigmoid:
-            {
-                Tensor sig = new(flat.Shape, act);
+                using Tensor sig = new(flat.Shape, act);
                 backend.Sigmoid(sig, gate!);
                 gate!.Dispose();
-                Tensor gated = new(flat.Shape, act);
-                backend.Mul(gated, flat, sig);
+                gate = null;
+                pending = new(flat.Shape, act);
+                backend.Mul(pending, flat, sig);
                 flat.Dispose();
-                sig.Dispose();
-                Tensor gatedOut = new(outShape, act);
-                backend.Linear(gatedOut, gated, w.Output!, w.OutputBias);
-                gated.Dispose();
-                return gatedOut;
+                flat = pending;
+                pending = null;
             }
-            default:
-            {
-                Tensor projected = new(outShape, act);
-                if (_config.PreserveF32QueryAndOutputInputs)
-                    backend.LinearF32Input(projected, flat, w.Output!, w.OutputBias);
-                else
-                    backend.Linear(projected, flat, w.Output!, w.OutputBias);
-                flat.Dispose();
-                return projected;
-            }
+
+            pending = new(outShape, act);
+            if (_config.Gate == AttentionGate.PerHeadDoubledSigmoid)
+                backend.LinearFused(pending, flat, w.Output!, w.OutputBias, LinearFusion.HeadGated(gate!, _config.Heads, _config.HeadDim));
+            else if (_config.PreserveF32QueryAndOutputInputs && _config.Gate == AttentionGate.None)
+                backend.LinearF32Input(pending, flat, w.Output!, w.OutputBias);
+            else
+                backend.Linear(pending, flat, w.Output!, w.OutputBias);
+            return pending;
+        }
+        catch
+        {
+            pending?.Dispose();
+            throw;
+        }
+        finally
+        {
+            gate?.Dispose();
+            flat.Dispose();
         }
     }
 

@@ -127,21 +127,17 @@ internal sealed class Dinov3Layer
     public Tensor Forward(IBackend backend, Tensor x, Tensor? cos, Tensor? sin)
     {
         if ((cos is null) != (sin is null)) throw new ArgumentException("Give both RoPE tables or neither.", nameof(cos));
-        int batch = (int)x.Shape[0], seq = (int)x.Shape[1];
-        TensorShape shape = new(batch, seq, _hidden);
+        int seq = (int)x.Shape[1];
         AttentionCallContext context = cos is null ? new AttentionCallContext()
             : new AttentionCallContext { QueryRotation = new QkRotation(QkRotationKind.RotateHalf, cos, sin!, seq), KeyRotation = new QkRotation(QkRotationKind.RotateHalf, cos, sin!, seq) };
 
-        Tensor n1 = new(shape, DType.F32); backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
-        Tensor attn = AttentionFor(backend).Forward(backend, n1, n1, context);
-        n1.Dispose();
-        Tensor attnScaled = LayerScale(backend, attn, _ls1!);
-        Tensor r1 = new(shape, DType.F32); backend.Add(r1, x, attnScaled); attnScaled.Dispose();
-
-        Tensor n2 = new(shape, DType.F32); backend.LayerNorm(n2, r1, _n2W!, _n2B!, _eps);
-        Tensor mlp = LayerScale(backend, Mlp(backend, n2, batch, seq), _ls2!); n2.Dispose();
-        Tensor r2 = new(shape, DType.F32); backend.Add(r2, r1, mlp); r1.Dispose(); mlp.Dispose();
-        return r2;
+        Tensor attn;
+        using (Tensor n1 = new(new TensorShape(x.Shape[0], seq, _hidden), DType.F32))
+        {
+            backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
+            attn = AttentionFor(backend).Forward(backend, n1, n1, context);
+        }
+        return Residuals(backend, x, attn);
     }
 
     /// <summary>The first half of <see cref="Forward"/> for attention the caller runs itself: Q, K and V of <c>norm1(x)</c>, token-major
@@ -149,30 +145,71 @@ internal sealed class Dinov3Layer
     public (Tensor Q, Tensor K, Tensor V) ProjectAttention(IBackend backend, Tensor x, Tensor? cos, Tensor? sin)
     {
         if ((cos is null) != (sin is null)) throw new ArgumentException("Give both RoPE tables or neither.", nameof(cos));
-        Tensor n1 = new(x.Shape, DType.F32);
-        backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
-        (Tensor q, Tensor k, Tensor v) = AttentionFor(backend).ProjectSelf(backend, n1, releaseInput: true);
-        if (cos is not null)
+        Tensor q, k, v;
+        using (Tensor n1 = new(x.Shape, DType.F32))
+        {
+            backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
+            (q, k, v) = AttentionFor(backend).ProjectSelf(backend, n1, releaseInput: false);
+        }
+        if (cos is null) return (q, k, v);
+        try
         {
             QkRotation rotation = new(QkRotationKind.RotateHalf, cos, sin, (int)x.Shape[1]);
             AttentionFor(backend).RotateQk(backend, q, k, new AttentionCallContext { QueryRotation = rotation, KeyRotation = rotation });
+            return (q, k, v);
         }
-        return (q, k, v);
+        catch
+        {
+            q.Dispose();
+            k.Dispose();
+            v.Dispose();
+            throw;
+        }
     }
 
     /// <summary>The second half of <see cref="Forward"/>: <paramref name="x"/> plus the scaled output projection of <paramref name="attended"/>
     /// (<c>[B, S, hidden]</c>, the attention of <see cref="ProjectAttention"/>'s queries, disposed here), then the MLP residual.</summary>
     public Tensor FinishAttention(IBackend backend, Tensor x, Tensor attended)
     {
+        AttentionLayer attention;
+        try { attention = AttentionFor(backend); }
+        catch
+        {
+            attended.Dispose();
+            throw;
+        }
+        Tensor attn = attention.ProjectOutput(backend, attended);
+        return Residuals(backend, x, attn);
+    }
+
+    // Both ordinary and cached attention finish the block in the same order. LayerScale consumes its branch.
+    private Tensor Residuals(IBackend backend, Tensor x, Tensor attn)
+    {
         int batch = (int)x.Shape[0], seq = (int)x.Shape[1];
         TensorShape shape = new(batch, seq, _hidden);
-        Tensor attn = AttentionFor(backend).ProjectOutput(backend, attended);
-        Tensor attnScaled = LayerScale(backend, attn, _ls1!);
-        Tensor r1 = new(shape, DType.F32); backend.Add(r1, x, attnScaled); attnScaled.Dispose();
-        Tensor n2 = new(shape, DType.F32); backend.LayerNorm(n2, r1, _n2W!, _n2B!, _eps);
-        Tensor mlp = LayerScale(backend, Mlp(backend, n2, batch, seq), _ls2!); n2.Dispose();
-        Tensor r2 = new(shape, DType.F32); backend.Add(r2, r1, mlp); r1.Dispose(); mlp.Dispose();
-        return r2;
+        using Tensor r1 = new(shape, DType.F32);
+        using (Tensor scaled = LayerScale(backend, attn, _ls1!))
+            backend.Add(r1, x, scaled);
+        Tensor mlp;
+        using (Tensor n2 = new(shape, DType.F32))
+        {
+            backend.LayerNorm(n2, r1, _n2W!, _n2B!, _eps);
+            mlp = LayerScale(backend, Mlp(backend, n2, batch, seq), _ls2!);
+        }
+        using (mlp)
+        {
+            Tensor r2 = new(shape, DType.F32);
+            try
+            {
+                backend.Add(r2, r1, mlp);
+                return r2;
+            }
+            catch
+            {
+                r2.Dispose();
+                throw;
+            }
+        }
     }
 
     /// <summary>The attention layer of this block, for callers that attend over their own key/value rows.</summary>
@@ -184,31 +221,52 @@ internal sealed class Dinov3Layer
     // so a batch of frames needs no host loop (which would pull a resident tensor back to the host and push it up again).
     private static Tensor LayerScale(IBackend backend, Tensor t, Tensor gamma)
     {
-        Tensor o = new(t.Shape, DType.F32);
-        backend.AffineBroadcastLastDim(o, t, gamma, null);
-        t.Dispose();
-        return o;
+        using (t)
+        {
+            Tensor o = new(t.Shape, DType.F32);
+            try
+            {
+                backend.AffineBroadcastLastDim(o, t, gamma, null);
+                return o;
+            }
+            catch
+            {
+                o.Dispose();
+                throw;
+            }
+        }
     }
 
     // Plain MLP with the exact-erf GELU that nn.GELU() uses in the reference, or SwiGLU (silu(gate) * up) for a gated checkpoint.
     private Tensor Mlp(IBackend backend, Tensor input, int batch, int seq)
     {
-        Tensor f1 = new(new TensorShape(batch, seq, _inter), DType.F32); backend.Linear(f1, input, _fc1W!, _fc1B!);
-        Tensor act = new(f1.Shape, DType.F32);
-        if (_gateW is null)
+        using Tensor act = new(new TensorShape(batch, seq, _inter), DType.F32);
+        using (Tensor f1 = new(act.Shape, DType.F32))
         {
-            backend.GeluErf(act, f1);
+            backend.Linear(f1, input, _fc1W!, _fc1B!);
+            if (_gateW is null)
+            {
+                backend.GeluErf(act, f1);
+            }
+            else
+            {
+                // In place on the gate, so only f1, gate and act are alive together.
+                using Tensor gate = new(f1.Shape, DType.F32);
+                backend.Linear(gate, input, _gateW, _gateB!);
+                backend.Silu(gate, gate);
+                backend.Mul(act, gate, f1);
+            }
         }
-        else
+        Tensor f2 = new(new TensorShape(batch, seq, _hidden), DType.F32);
+        try
         {
-            // In place on the gate, so only f1, gate and act are alive together (three [S, 5120] temporaries, not four).
-            Tensor gate = new(f1.Shape, DType.F32); backend.Linear(gate, input, _gateW, _gateB!);
-            backend.Silu(gate, gate);
-            backend.Mul(act, gate, f1); gate.Dispose();
+            backend.Linear(f2, act, _fc2W!, _fc2B!);
+            return f2;
         }
-
-        f1.Dispose();
-        Tensor f2 = new(new TensorShape(batch, seq, _hidden), DType.F32); backend.Linear(f2, act, _fc2W!, _fc2B!); act.Dispose();
-        return f2;
+        catch
+        {
+            f2.Dispose();
+            throw;
+        }
     }
 }
