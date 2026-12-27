@@ -737,7 +737,8 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
     /// bias only to the chunked call. Each throws here if it would run on the route it was not built for.
     /// <paramref name="duoAdalnTableRows"/> (Duo forwards only) reads the block's modulation from its precomputed table; see <see cref="Adaln"/>.</summary>
     private void ForwardNamedBlock(IBackend backend, ref Tensor h, Tensor tEmb, Tensor modIndex,
-        Tensor cos, Tensor sin, string p, int chunkRows, BlockAttention attention = default, int[]? duoAdalnTableRows = null)
+        Tensor cos, Tensor sin, string p, int chunkRows, BlockAttention attention = default, int[]? duoAdalnTableRows = null,
+        Tensor? projected = null)
     {
         int seq = (int)h.Shape[0];
         // A bias must run on the route it was built for. A dense bias on the chunked route, or a tile builder on the dense
@@ -751,7 +752,9 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
         {
             throw new NotSupportedException($"A dense attention bias cannot run on the chunked route (seq={seq}, chunkRows={chunkRows}); use a tiled bias.");
         }
-        Tensor[] mod = Adaln(backend, tEmb, $"{p}.adaln_proj", expand: 6, modalities: 3, duoAdalnTableRows);
+        Tensor[] mod = projected is null
+            ? Adaln(backend, tEmb, $"{p}.adaln_proj", expand: 6, modalities: 3, duoAdalnTableRows)
+            : SplitAdaln(backend, projected, 6, _config.HiddenSize);
         // The intermediates in flight. Each is disposed at the same point of the op order as before and set to null there,
         // so the catch disposes only what is still owned. h is the caller's: a gated result is handed to Swap (which
         // disposes the h it replaces) only after the local is cleared, so a throw never disposes the stream twice.
@@ -1334,6 +1337,12 @@ public sealed unsafe partial class MiniMaxH3Transformer : IDisposable
             ? AdalnProjection(backend, tEmb, prefix, modRows, (long)expand * hidden)
             : DuoAdalnTableProjection(prefix, duoTableRows, modalities, (long)expand * hidden);
 
+        return SplitAdaln(backend, proj, expand, hidden);
+    }
+
+    private static Tensor[] SplitAdaln(IBackend backend, Tensor proj, int expand, int hidden)
+    {
+        int modRows = checked((int)proj.Shape[0]);
         Tensor[] parts = new Tensor[expand];
         try
         {

@@ -98,6 +98,36 @@ public sealed class JitWorldBlockTests
     }
 
     [Fact]
+    public void RecordingSessionPreservesAllFourTimesAcrossReorderedCallsAndDifferentInputs()
+    {
+        JitWorldBlock block = new JitWorldBlock([2, 3], [0, 1, 1, 1, 1],
+            [false, true, false, true, false], 1, true, 2, 2);
+        using CpuBackend backend = new CpuBackend();
+        using MiniMaxH3Transformer model = Transformer(layers: 2);
+        using MiniMaxH3Transformer.JitSession session = new(model, backend);
+        using Tensor text = MakeTensor(new TensorShape(5, TextDim), Values(31, 5 * TextDim));
+        using Tensor video = MakeTensor(new TensorShape(11, VideoIn), Values(32, 11 * VideoIn));
+        using Tensor audio = MakeTensor(new TensorShape(2, AudioIn), Values(33, 2 * AudioIn));
+        foreach (int step in new[] { 0, 1, 2, 3, 2, 0 })
+        {
+            video.AsSpan<float>()[VideoIn] += 0.1f;
+            float time = JitWorldSampler.Time(step);
+            using Tensor expected = model.ForwardJitWorld(backend, block, text, video, audio, time, chunkRowsOverride: 3);
+            using Tensor result = model.ForwardJitWorld(backend, block, text, video, audio, time,
+                chunkRowsOverride: 3, session: session, step: step);
+            Assert.Equal(expected.AsReadOnlySpan<float>().ToArray(), result.AsReadOnlySpan<float>().ToArray());
+        }
+        Assert.Throws<ArgumentException>(() => session.Validate(model, backend, 1, 0f, 1f));
+        Assert.Throws<ArgumentException>(() => session.Validate(model, backend, 0, 0f, 0.5f));
+        using MiniMaxH3Transformer other = Transformer();
+        Assert.Throws<ArgumentException>(() => session.Validate(other, backend, 0, 0f, 1f));
+        Assert.Throws<OperationCanceledException>(() => model.ForwardJitWorld(backend, block, text, video, audio,
+            0f, session: session, step: 0, cancel: new CancellationToken(true)));
+        session.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => session.Validate(model, backend, 0, 0f, 1f));
+    }
+
+    [Fact]
     public void EmptySceneNeedsNoLabelOrMemoryRows()
     {
         JitWorldBlock block = new JitWorldBlock([1], [1], [], 1, false);

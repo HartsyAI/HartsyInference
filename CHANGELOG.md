@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.549
+
+- JiT-World reuses time projections and streams layer weights across attention tiles during recorded renders.
+
 ## alpha.548
 
 - JiT-World can continue a scene when masked attention exceeds the CUDA score index limit.

@@ -113,13 +113,14 @@ internal static class JitWorldRenderer
         List<int[]> selections = [];
         try
         {
+            using MiniMaxH3Transformer.JitSession session = new(model, backend);
             for (int i = 0; i < conditions.Count; i++)
             {
                 cancel.ThrowIfCancellationRequested();
                 int[] selected = JitWorldHistorySelector.Select(request.CameraToWorld, i, cancellationToken: cancel);
                 selections.Add(selected);
                 Tensor generated = run.Own(Sample(backend, model, config, rng, conditions, boxes, silence, first,
-                    archive, selected, cancel));
+                    archive, selected, session, cancel));
                 foreach (float value in generated.AsReadOnlySpan<float>())
                     if (!float.IsFinite(value)) throw new InvalidDataException($"Nonfinite JiT-World sample at block {i}.");
                 archive.Add(generated);
@@ -220,7 +221,7 @@ internal static class JitWorldRenderer
 
     private static Tensor Sample(IBackend backend, MiniMaxH3Transformer model, MiniMaxH3Config config,
         TorchCudaNoise.Stream rng, List<Condition> conditions, List<Tensor> boxes, Tensor silence,
-        Tensor first, List<Tensor> archive, int[] selected, CancellationToken cancel)
+        Tensor first, List<Tensor> archive, int[] selected, MiniMaxH3Transformer.JitSession session, CancellationToken cancel)
     {
         int i = archive.Count;
         Condition current = conditions[i];
@@ -238,7 +239,7 @@ internal static class JitWorldRenderer
         }
         return JitWorldSampler.Sample(backend, model, window, text ?? current.Text, boxes[i], audio ?? silence,
             first, noise, cancel, i == 0 ? null : boxes[i - 1], i == 0 ? null : archive[^1],
-            selected.Select(index => archive[index]).ToArray());
+            selected.Select(index => archive[index]).ToArray(), session);
     }
 
     private static Tensor Concat(IBackend backend, Tensor[] parts)
