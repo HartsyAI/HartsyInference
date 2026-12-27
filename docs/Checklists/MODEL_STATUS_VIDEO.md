@@ -31,6 +31,9 @@ The ✅ here marks real-weight output checked. The catalog word (SUPPORTED_MODEL
 
 ## Built, validation-pending (🔧)
 
+[Loxi-Edit](../Research/LOXI_EDIT_ARCHITECTURE.md) has a dedicated offline service for the pinned two-expert release.
+The first and later groups have a trained comparison. Character detail and mouth motion still need validation.
+
 All built end-to-end (transformer + VAE + pipeline + converter), structural tests pass; numeric parity
 against a Python reference is pending for every one.
 

@@ -28,7 +28,7 @@ public sealed partial class WanVideoTransformer
 
         /// <summary>Borrow two loaded experts. Project the borrowed F32 editing context once per expert before the first step.</summary>
         internal LoxiVideoSession(IBackend backend, WanVideoTransformer high, WanVideoTransformer low,
-            Tensor context, int textLength, int latentHeight, int latentWidth)
+            Tensor context, int textLength, int latentHeight, int latentWidth, Action<WanVideoTransformer?>? stage = null)
         {
             ArgumentNullException.ThrowIfNull(backend);
             ArgumentNullException.ThrowIfNull(high);
@@ -61,8 +61,16 @@ public sealed partial class WanVideoTransformer
             try
             {
                 _lowContext = Project(low, padded ?? context);
-                _high = (x, step, time, cancel) => Predict(high, _highContext, x, step, time, cancel);
-                _low = (x, step, time, cancel) => Predict(low, _lowContext, x, step, time, cancel);
+                _high = (x, step, time, cancel) =>
+                {
+                    stage?.Invoke(high);
+                    return Predict(high, _highContext, x, step, time, cancel);
+                };
+                _low = (x, step, time, cancel) =>
+                {
+                    stage?.Invoke(low);
+                    return Predict(low, _lowContext, x, step, time, cancel);
+                };
                 for (int i = 0; i < _layers.Length; i++)
                     _layers[i] = new LoxiAttentionCache(backend, tokens, config.NumHeads, config.HeadDim);
             }

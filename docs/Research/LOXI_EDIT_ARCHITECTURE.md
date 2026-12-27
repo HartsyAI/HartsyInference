@@ -4,8 +4,34 @@ The [official release](https://github.com/Soul-AILab/Loxi-Edit/tree/94e91ee5edc5
 edits a driving video using one reference character. The [paper](https://arxiv.org/abs/2612.12697)
 and [model card](https://huggingface.co/Soul-AILab/Loxi-Edit/tree/e1b108f9da487a4a7cc8cf5b11abf4964e7c7825)
 describe a four-step autoregressive model. Start with an offline file and a single authorized reference.
-The engine does not yet load this model. Keep it out of the picker until the two noise experts,
-conditioning and causal codec pass a real comparison.
+The [offline service](../../src/HartsyInference.Engine/Services/LoxiEditService.cs) accepts one reference
+and a constant-rate clip. Keep the model out of live controls. Hair and speech motion can drift.
+
+## Running the offline service
+
+Place the two official noise folders beside `Wan2.1_VAE.pth` and the Git release's `replace.npz`.
+Supply an exclusively reserved backend, a local snapshot directory and a writable scratch directory.
+The default decoder requires FFmpeg and ffprobe. Pass a configured decoder for explicit tool paths.
+
+```csharp
+LoxiEditService service = new(backend, directory, scratch);
+VideoRequest request = new()
+{
+    Prompt = "", ReferenceImages = [portrait], DrivingVideo = clip,
+    Width = 256, Height = 448, Seed = 43,
+};
+LoxiEditResult result = await service.EditAsync(request, writeFrame, cancel);
+```
+
+Use a zero-start, unrotated, eight-bit YUV420p MP4 or WebM. The service fits the reference on white,
+center-crops the video and emits silent, ordered RGB frames from a worker. Choose dimensions divisible
+by 16. The synchronous callback can apply backpressure. Commit the output only after success, using
+the returned FPS and frame count. The first group needs five frames and each later group needs four.
+The result reports unused frames from an incomplete group. Seeded noise uses NumPy's RandomState
+sequence. For upstream comparisons, save the draws because Torch uses a different RNG.
+
+See the [video evidence](../Checklists/PARITY_VERIFICATION.md)
+for the measured scope.
 
 ## Checkpoint inventory
 
@@ -186,9 +212,8 @@ present remains untested.
   against inspected metadata before registration. It preserves the probed frame rate, uses source
   dimensions unless specified, and reports the completed prefix and the unused part of the requested
   range. The estimate covers retained F32 K/V alone. The two experts and VAE use the Soul-AILab
-  digests. The DeepBeepMeep context digest is a candidate pending comparison with the original Git
-  blob. The future resolver must obtain the hashes from VideoCheckpointHashCache, bind the request
-  and recheck artifact stamps. A successful metadata check alone cannot authorize model loading.
+  digests. The context matched the original Git blob. The service uses VideoCheckpointHashCache
+  for both experts and the codec, hashes the context directly and rechecks file stamps. A successful metadata check alone cannot authorize model loading.
 - Inspect Wan21VaeEncoder, Wan21VaeDecoder and Wan21VaeLatentNorm against the codec at the first
   one-frame input and each four-frame continuation. Validate normalization and causal padding.
 - Reuse [WanRope](../../src/HartsyInference.Diffusion/Models/Denoisers/DiTBlocks/WanRope.cs).
