@@ -113,6 +113,30 @@ public sealed class WeightCastProfileTests
     }
 
     [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void VulkanScaledLogitsReserveTheCastRegardlessOfDescriptorOrder(bool tied, bool scaleFirst)
+    {
+        BackendCapabilities vk = new()
+        {
+            Name = "Vulkan (test)", SupportsQuantized = true, SupportsF16 = true,
+            QuantizedTypes = new HashSet<DType> { DType.Q4_K },
+        };
+        List<GgufTensorDescriptor> tensors = [Tensor("token_embd.weight", 5120, 248320)];
+        if (!tied) tensors.Add(Tensor("output.weight", 5120, 248320));
+        tensors.Insert(scaleFirst ? 0 : tensors.Count, new GgufTensorDescriptor
+        {
+            Name = tied ? "token_embd.scale" : "output.scale", Shape = new TensorShape(1),
+            DType = DType.F32, GgufTypeId = 0, RelativeOffset = 0,
+        });
+        HybridMemoryProfile profile = HybridMemoryProfile.Measure(tensors, vk, false, 0, 0, 0, 8192, vulkanF16Gemm: true);
+        Assert.Equal(5120L * 248320 * 2, profile.WeightCasts!.Largest);
+        Assert.Equal(DType.Q4_K.ComputeByteCount(5120L * 248320), profile.DeviceWeights);
+    }
+
+    [Theory]
     [InlineData(true, 6, 2)]
     [InlineData(false, 8, 6)]
     public void VulkanCountsBothBfloatDestinationsAndOnePackedView(bool f16, long retained, long temporary)

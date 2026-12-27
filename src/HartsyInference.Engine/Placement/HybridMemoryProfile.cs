@@ -184,7 +184,8 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                 };
             DType embeddingType = DType.F32;
             long embeddingElements = 0;
-            bool separateHead = false, packedEmbedding = false;
+            bool separateHead = false, packedEmbedding = false, embeddingScale = false, outputScale = false;
+            (DType Type, long Elements)? packedOutput = null;
             Dictionary<string, long> layers = new(StringComparer.Ordinal);
             foreach (GgufTensorDescriptor d in descriptors)
             {
@@ -192,6 +193,14 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                 long stored = d.DType.ComputeByteCount(count);
                 mapped += stored;
                 string name = d.Name;
+                // Fold removes scale tensors before the upload. Vulkan direct GEMV rejects a non-unit
+                // factor. Metadata alone cannot prove that a factor is one, so reserve the fallback cast.
+                if (name.EndsWith(".scale", StringComparison.Ordinal))
+                {
+                    outputScale |= name == "output.scale";
+                    embeddingScale |= name == "token_embd.scale";
+                    continue;
+                }
                 bool expert = name.Contains("_exps.", StringComparison.Ordinal);
                 if (name == "output.weight") separateHead = true;
                 bool expanded = Qwen35Model.ExpandProjection(d.DType, !backend.SupportsQuantized, backend.QuantizedTypes);
@@ -204,7 +213,7 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                 }
                 long bytes = type.ComputeByteCount(count);
                 if (!expert || expanded) largestRead = Math.Max(largestRead, stored);
-                // ForwardLastLogits always projects one unscaled F32 row, including image prefill.
+                // ForwardLastLogits always projects one F32 row, including image prefill.
                 // Vulkan publishes its direct GEMV formats in QuantizedTypes. GGUF stores K first.
                 bool directHead = casts?.VulkanF16Gemm is not null && type.IsQuantized && backend.QuantizedTypes?.Contains(type) == true
                     && d.Shape.Rank == 2 && d.Shape[0] > 0 && d.Shape[0] % type.BlockElementCount == 0;
@@ -254,12 +263,14 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                         owned += bytes;
                     }
                 }
-                if (!draft && !(directHead && name == "output.weight")) casts?.Add(name, type, count);
+                if (directHead && name == "output.weight") packedOutput = (type, count);
+                else if (!draft) casts?.Add(name, type, count);
                 device += bytes;
             }
+            if (outputScale && packedOutput is { } head) casts?.Add("output.weight", head.Type, head.Elements);
             if (!separateHead)
             {
-                if (!packedEmbedding) casts?.Add("token_embd.weight", embeddingType, embeddingElements);
+                if (!packedEmbedding || embeddingScale) casts?.Add("token_embd.weight", embeddingType, embeddingElements);
                 device += embedding;
             }
             if (backend.SupportsQuantized && graph && experts == 0
