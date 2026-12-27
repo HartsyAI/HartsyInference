@@ -22,31 +22,41 @@ public sealed unsafe partial class MiniMaxH3Transformer
     /// gets a narrower tile rather than a larger mask. 256 MiB is 1024 rows at S = 65536.</summary>
     internal const long DuoTileBudgetBytes = 256L * 1024 * 1024;
 
+    // A query-dependent mask needs materialized scores on CUDA. Beyond the 32-bit index range,
+    // keep each [heads, rows, seq] F32 score buffer within 2 GiB, leaving room for K/V and projections.
+    private const long MaxDuoDenseScores = 1L << 32;
+    private const long DuoScoreTileBudgetBytes = 2L << 30;
+
     /// <summary>The narrowest tile the budget may force. Below it the layout is refused rather than tiled into slivers.</summary>
     internal const int MinDuoTileRows = 64;
 
     /// <summary>The route one Duo forward takes: the chunk width attention runs at, and whether that width is a bias tile.</summary>
     internal readonly record struct DuoRoute(int ChunkRows, bool Tiled);
 
-    /// <summary>Picks the route for a sequence of <paramref name="seq"/> rows given the policy's chunk width. A sequence that fits that
-    /// width and the dense cap is dense. Anything longer is tiled, and the tile is the chunk width clamped to the byte budget for one
-    /// [tile, seq] mask, so the mask lives inside the budget and the chunk policy's own choice is never exceeded.</summary>
+    /// <summary>Bounds the policy's chunk width by the mask budget and, when the full score matrix
+    /// exceeds the index range, the score budget across all heads. The mask is shared across heads.</summary>
     /// <exception cref="NotSupportedException">The budget leaves fewer than <see cref="MinDuoTileRows"/> rows per tile.</exception>
-    internal static DuoRoute ResolveDuoRoute(int seq, int chunkRows)
+    internal static DuoRoute ResolveDuoRoute(int seq, int chunkRows, int heads)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(seq);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(chunkRows);
-        bool tiled = seq > chunkRows || seq > MaxDuoDenseBiasRows;
-        if (!tiled)
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(heads);
+        long scoresPerRow = (long)heads * seq;
+        bool oversized = seq > MaxDuoDenseScores / scoresPerRow;
+        if (!oversized && seq <= chunkRows && seq <= MaxDuoDenseBiasRows)
         {
             return new DuoRoute(chunkRows, false);
         }
         int budgetRows = DuoTileRowsFor(seq);
+        if (oversized)
+        {
+            budgetRows = (int)Math.Min(budgetRows, DuoScoreTileBudgetBytes / sizeof(float) / scoresPerRow);
+        }
         if (budgetRows < MinDuoTileRows)
         {
             throw new NotSupportedException(
-                $"A Duo layout of {seq} rows leaves {budgetRows} tile rows in the {DuoTileBudgetBytes}-byte mask budget; "
-                + $"the minimum is {MinDuoTileRows}. Shorten the clip or the reference.");
+                $"A Duo layout of {seq} rows and {heads} heads leaves {budgetRows} tile rows within the mask and score budgets. "
+                + $"The minimum is {MinDuoTileRows}. Shorten the clip or the reference.");
         }
         return new DuoRoute(Math.Min(chunkRows, budgetRows), true);
     }
@@ -101,9 +111,9 @@ public sealed unsafe partial class MiniMaxH3Transformer
     /// <param name="roleEmbeddingEnabled">Upstream keeps role embeddings disabled and zero-initialised. Passing true is refused, not ignored.</param>
     /// <param name="chunkRowsOverride">Test seam: forces the chunk width instead of the VRAM policy. A width below the sequence takes the
     /// tiled route, so the tiled bias can be checked against the dense bias on a small layout.</param>
-    /// <remarks>A sequence that fits the chunk width and <see cref="MaxDuoDenseBiasRows"/> takes one dense [S, S] bias through the dense
-    /// attention path. Any longer sequence takes the chunked route with a bias built per query tile, the tile sized by
-    /// <see cref="DuoTileBudgetBytes"/>, so no S x S matrix is built. All inputs are validated before the first device allocation. The body is F32. The bias and index
+    /// <remarks><see cref="ResolveDuoRoute"/> chooses one dense bias or a bias per query tile based on
+    /// sequence length, head count and chunk width. All inputs are validated before the first device allocation.
+    /// The body is F32. The bias and index
     /// tensors are written through host pointers, as <c>BuildModulationIndex</c> does, so they must live where the host can write. The tiled
     /// bias is applied through the chunked path's score mask, which CPU SDPA reads; the GPU backends' mask support is not verified here.</remarks>
     internal (Tensor Video, Tensor? Audio) ForwardDuo(IBackend backend, DuoLayout layout, DuoAttentionMode mode,
@@ -170,7 +180,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
         // on the tiled route. Every allocation below is a `using`, so a throw disposes whatever was already built.
         (long freeBytes, _) = backend.GetVramInfo();
         int chunkRows = chunkRowsOverride ?? MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeBytes, backend);
-        DuoRoute route = ResolveDuoRoute(seq, chunkRows);
+        DuoRoute route = ResolveDuoRoute(seq, chunkRows, _config.NumAttentionHeads);
         IReadOnlyList<DuoMaskRect> rects = scene?.Attention ?? DuoMask.Build(layout.Groups, layout.Groups, mode);
         DuoAttentionBias.ValidateRows(rects, seq, seq);
         using Tensor? bias = route.Tiled ? null : DuoDeviceWindow.Upload(new TensorShape(seq, seq), DuoAttentionBias.BuildRows(rects, seq, 0, seq, seq));
