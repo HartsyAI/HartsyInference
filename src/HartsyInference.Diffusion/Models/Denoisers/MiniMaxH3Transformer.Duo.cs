@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Duo;
 
@@ -64,40 +65,68 @@ public sealed unsafe partial class MiniMaxH3Transformer
     /// <summary>Query rows one [rows, seq] F32 mask may take inside <see cref="DuoTileBudgetBytes"/>.</summary>
     internal static int DuoTileRowsFor(int seq) => (int)Math.Min(int.MaxValue, DuoTileBudgetBytes / ((long)seq * sizeof(float)));
 
-    /// <summary>Per-forward tile masks: one reused [rows, seq] F32 buffer per tile height in use (the full tile and the shorter last one).
-    /// Each call refills the buffer from the rectangles, so host work is O(rows·seq) per tile per layer, while memory stays at two tiles
-    /// however long the layout is.</summary>
-    private sealed class DuoTileMasks : IDisposable
+    /// <summary>Borrowed query masks for one forward. Refill by height unless all tiles fit the recording budget.</summary>
+    internal sealed class DuoTileMasks(IReadOnlyList<DuoMaskRect> rects, int seq) : IDisposable
     {
-        private readonly IReadOnlyList<DuoMaskRect> _rects;
-        private readonly int _seq;
         private readonly Dictionary<int, Tensor> _byRows = new();
+        private readonly List<Tensor> _tiles = [];
+        private IBackend? _owner;
+        private int _stride;
 
-        public DuoTileMasks(IReadOnlyList<DuoMaskRect> rects, int seq)
+        /// <summary>Holds the exact mask tile for each query range across all layers of this prediction.</summary>
+        internal void Prepare(IBackend backend, int stride, CancellationToken cancel)
         {
-            _rects = rects;
-            _seq = seq;
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(stride);
+            if (_stride != 0)
+                throw new InvalidOperationException("Mask tiles have already been prepared.");
+            _stride = stride;
+            for (int first = 0; first < seq; first += stride)
+            {
+                cancel.ThrowIfCancellationRequested();
+                int rows = Math.Min(stride, seq - first);
+                Tensor tile = new Tensor(new TensorShape(rows, seq), DType.F32);
+                _tiles.Add(tile);
+                DuoAttentionBias.BuildRowsInto(rects, seq, first, rows, seq, tile.AsSpan<float>());
+            }
+            cancel.ThrowIfCancellationRequested();
+            _owner = backend;
+            backend.PreloadWeights(_tiles);
         }
 
-        /// <summary>Fills the tile of rows <c>[rowStart, rowStart + rows)</c> and returns it. Borrowed: valid until the next call or <see cref="Dispose"/>.</summary>
+        /// <summary>Borrowed until the next call or disposal. A prepared tile never changes its query range.</summary>
         public Tensor Tile(int rowStart, int rows)
         {
+            if (_stride != 0)
+            {
+                if (rowStart < 0 || rowStart >= seq || rowStart % _stride != 0 || rows != Math.Min(_stride, seq - rowStart))
+                    throw new ArgumentOutOfRangeException(nameof(rowStart), "The query range is outside the prepared tile layout.");
+                return _tiles[rowStart / _stride];
+            }
             if (!_byRows.TryGetValue(rows, out Tensor? tile))
             {
-                tile = new Tensor(new TensorShape(rows, _seq), DType.F32);
+                tile = new Tensor(new TensorShape(rows, seq), DType.F32);
                 _byRows[rows] = tile;
             }
-            DuoAttentionBias.BuildRowsInto(_rects, _seq, rowStart, rows, _seq, tile.AsSpan<float>());
+            DuoAttentionBias.BuildRowsInto(rects, seq, rowStart, rows, seq, tile.AsSpan<float>());
             return tile;
         }
 
         public void Dispose()
         {
-            foreach (Tensor tile in _byRows.Values)
+            try
             {
-                tile.Dispose();
+                _owner?.FreeWeights(_tiles);
             }
-            _byRows.Clear();
+            finally
+            {
+                _owner = null;
+                foreach (Tensor tile in _tiles)
+                    tile.Dispose();
+                _tiles.Clear();
+                foreach (Tensor tile in _byRows.Values)
+                    tile.Dispose();
+                _byRows.Clear();
+            }
         }
     }
 
@@ -201,6 +230,11 @@ public sealed unsafe partial class MiniMaxH3Transformer
         {
             if (session is not null)
             {
+                if (tiles is not null && backend.StreamingCache is not null
+                    && JitSession.CanRetainMasks(backend.GetDeviceMemoryUsage(), HostMemoryInfo.AvailableBytes(), _config, seq, route))
+                {
+                    tiles.Prepare(backend, route.ChunkRows, cancel);
+                }
                 session.Run(ref stream, tEmb, modIndex, cos, sin, route, attention, step, cancel);
             }
             else

@@ -81,14 +81,25 @@ public sealed unsafe partial class MiniMaxH3Transformer
             }
         }
 
+        /// <summary>Retain at most three tile budgets and leave room for the streamed block on both devices.</summary>
+        internal static bool CanRetainMasks(DeviceMemoryUsage memory, long? hostBytes, MiniMaxH3Config config, int seq, DuoRoute route)
+        {
+            if (!route.Tiled || seq > MaxDuoDenseBiasRows || route.ChunkRows < MinDuoTileRows)
+                return false;
+            long bytes = (long)seq * seq * sizeof(float);
+            return bytes <= 3 * DuoTileBudgetBytes && hostBytes > bytes + (4L << 30)
+                && CanStage(memory, config, seq, route, bytes);
+        }
+
         /// <summary>Include idle pool pages returned by earlier attention tiles, but never pages still in use.</summary>
-        internal static bool CanStage(DeviceMemoryUsage memory, MiniMaxH3Config config, int seq, DuoRoute route)
+        internal static bool CanStage(DeviceMemoryUsage memory, MiniMaxH3Config config, int seq, DuoRoute route,
+            long retainedBytes = 0)
         {
             long inner = (long)config.NumAttentionHeads * config.AttentionHeadDim;
             long scores = (long)config.NumAttentionHeads * seq * Math.Min(seq, route.ChunkRows) * sizeof(float);
             long activations = seq * (4L * config.HiddenSize + 3 * inner) * sizeof(float);
             // Reserve cast copies, workspace and the unchunked output projection as well as attention scores.
-            return memory.AvailableBytes > scores + activations + (4L << 30);
+            return memory.AvailableBytes > scores + activations + retainedBytes + (4L << 30);
         }
 
         private void Build(Layer layer, bool preload, CancellationToken cancel)
