@@ -20,7 +20,8 @@ g++ -std=c++17 -O2 tools/ptx/compare_cuda.cpp -lcuda -o "$work/compare_cuda"
 Verify both directories against their respective release manifests first. Use the same
 device for both arms. An optional third argument selects a single exported entry for a repeat. The matrix compares
 the entire output bytewise for odd shapes, boundary values and large shapes. It also checks output guards and
-read-only inputs. Exit codes are 0 for equal results, 1 for mismatched results and 2 for an incomplete run.
+read-only inputs. The MMA boundary case offsets the inputs by one half to check the scalar load path.
+Exit codes are 0 for equal results, 1 for mismatched results and 2 for an incomplete run.
 
 The headerless CSV columns are module, entry, case, output elements, mismatching elements and first mismatch
 (index and both bit patterns). Large rows append 16 pairs of original and candidate microseconds per launch

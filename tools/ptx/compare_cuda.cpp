@@ -129,9 +129,7 @@ std::vector<Case> cases(bool large)
     return tests;
 }
 
-constexpr size_t guard = 256;
-
-Bytes initialize(Buffer b, std::mt19937& generator, bool edge)
+Bytes initialize(Buffer b, std::mt19937& generator, bool edge, size_t guard)
 {
     size_t bytes = width(b.type);
     Bytes data(b.count * bytes + 2 * guard, 0xa5);
@@ -159,6 +157,7 @@ Bytes initialize(Buffer b, std::mt19937& generator, bool edge)
 class Run
 {
     const Case& test;
+    const size_t guard;
     CUstream stream{};
     CUmodule modules[2]{};
     CUfunction functions[2]{};
@@ -223,7 +222,9 @@ class Run
     }
 
 public:
-    Run(const Case& c, const fs::path& a, const fs::path& b, bool edge) : test(c), parameters(c.params)
+    Run(const Case& c, const fs::path& a, const fs::path& b, bool edge)
+        // Offset half-precision views by one element to exercise the unaligned MMA fallback.
+        : test(c), guard(edge && c.entry == "hgemm_mma_sm80" ? 258 : 256), parameters(c.params)
     {
         check(cuStreamCreate(&stream, CU_STREAM_DEFAULT));
         check(cuEventCreate(&start, 0));
@@ -242,7 +243,7 @@ public:
         for (size_t i = 0; i < test.buffers.size(); ++i)
         {
             Buffer buffer = test.buffers[i];
-            host.push_back(initialize(buffer, generator, edge));
+            host.push_back(initialize(buffer, generator, edge, guard));
             size_t size = host.back().size();
             if (i == test.output && buffer.input)
             {
