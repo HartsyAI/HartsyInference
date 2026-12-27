@@ -4,6 +4,8 @@ using HartsyInference.ModelAssets.CheckpointConverters.Utils;
 using HartsyInference.ModelAssets.Mxfp8;
 using HartsyInference.ModelAssets.PyTorch;
 using HartsyInference.ModelAssets.SafeTensors;
+using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 
 namespace HartsyInference.ModelAssets.CheckpointConverters;
@@ -43,25 +45,24 @@ public static class SeedVr2CheckpointConverter
     private static readonly string[] BlockSuffixesPlainMlp =
         ["mlp.{b}.proj_in.weight", "mlp.{b}.proj_in.bias", "mlp.{b}.proj_out.weight", "mlp.{b}.proj_out.bias"];
 
+    /// <summary>Whether the normalized name is consumed by the DiT. It recomputes RoPE and reads its positive embedding from pos_emb.pt.</summary>
+    public static bool RetainsTensor(string name) =>
+        !name.EndsWith(".rope.rope.freqs", StringComparison.Ordinal) && name is not ("positive_conditioning" or "negative_conditioning");
+
     /// <summary>Strips prefixes, drops recomputable RoPE buffers, and validates the full inventory. Returned tensors reference the source dictionary (keep its loader alive).</summary>
-    public static Dictionary<string, Tensor> Convert(Dictionary<string, Tensor> allWeights)
+    public static Dictionary<string, Tensor> Convert(Dictionary<string, Tensor> allWeights) => SelectWeights(allWeights, out _);
+
+    private static Dictionary<string, T> SelectWeights<T>(IReadOnlyDictionary<string, T> source, out string prefix)
     {
-        Dictionary<string, Tensor> weights = StripBundlePrefix(allWeights);
-
-        Dictionary<string, Tensor> result = new(weights.Count);
-        foreach ((string key, Tensor value) in weights)
+        prefix = BundlePrefixes.FirstOrDefault(candidate => source.Keys.All(key => key.StartsWith(candidate, StringComparison.Ordinal))) ?? "";
+        Dictionary<string, T> selected = new(source.Count, StringComparer.Ordinal);
+        foreach ((string key, T value) in source)
         {
-            if (key.EndsWith(".rope.rope.freqs", StringComparison.Ordinal))
-                continue;
-            // Comfy-Org's repacks carry these two for ComfyUI's SeedVR2 class; the engine takes its positive embedding
-            // from pos_emb.pt, so they are dropped here.
-            if (key is "positive_conditioning" or "negative_conditioning")
-                continue;
-            result[key] = value;
+            string name = key[prefix.Length..];
+            if (RetainsTensor(name)) selected.Add(name, value);
         }
-
-        ValidateInventory(result);
-        return result;
+        ValidateInventory(selected);
+        return selected;
     }
 
     /// <summary>Loads a safetensors checkpoint and converts it. Caller disposes the returned owner after weights are uploaded/copied.</summary>
@@ -133,77 +134,100 @@ public static class SeedVr2CheckpointConverter
         }
     }
 
+    /// <summary>Inspect just the ZIP metadata for the tensors the official loader will cast, in load order.
+    /// Names match the returned weights. Shapes, types, offsets and reorder requirements describe the source.
+    /// Separate views of a shared storage each produce a separate F16 tensor.</summary>
+    /// <exception cref="NotSupportedException">The checkpoint is a legacy, non-ZIP pickle. Inspection never reads its payload.</exception>
+    public static IReadOnlyList<PytorchTensorDescriptor> InspectOfficialPth(string path)
+    {
+        using PytorchPickleLoader loader = new();
+        loader.OpenLazy(path);
+        return SelectOfficial(loader, out _);
+    }
+
+    private static IReadOnlyList<PytorchTensorDescriptor> SelectOfficial(PytorchPickleLoader loader, out string prefix)
+    {
+        Dictionary<string, PytorchTensorDescriptor> selected = SelectWeights(loader.Descriptors, out prefix);
+        List<PytorchTensorDescriptor> ordered = new(selected.Count);
+        foreach ((string name, PytorchTensorDescriptor descriptor) in selected
+            .OrderBy(pair => long.TryParse(pair.Value.StorageKey, NumberStyles.None, CultureInfo.InvariantCulture, out long n) ? n : long.MaxValue)
+            .ThenBy(pair => pair.Value.StorageKey, StringComparer.Ordinal)
+            .ThenBy(pair => pair.Value.StorageByteOffset))
+        {
+            if (descriptor.DType != DType.F32)
+                throw new InvalidDataException($"SeedVR2 official checkpoint tensor '{descriptor.Name}' is {descriptor.DType}; expected F32.");
+            ordered.Add(new PytorchTensorDescriptor
+            {
+                Name = name,
+                DType = descriptor.DType,
+                Shape = descriptor.Shape,
+                StorageKey = descriptor.StorageKey,
+                StorageByteOffset = descriptor.StorageByteOffset,
+                RequiresReorder = descriptor.RequiresReorder,
+            });
+        }
+        return ordered.AsReadOnly();
+    }
+
     /// <summary>Loads ByteDance's official <c>.pth</c> state dict (fp32, the original key names) and returns it in fp16.</summary>
     /// <remarks>The Comfy-Org repack is fp16 too, but its values are not ByteDance's: its tensors sit a median 3.5e-3 relL2
     /// from the official ones, and the restore gate scores it 0.746 against the reference. The fp16 cast of the official
-    /// checkpoint scores 0.9995. Each fp32 tensor is released as soon as it is cast, so the caller holds the fp16 set only.</remarks>
+    /// checkpoint scores 0.9995. ZIP archives release each fp32 tensor as soon as it is cast. Legacy pickles load whole.</remarks>
     public static (Dictionary<string, Tensor> Weights, IDisposable Owner) LoadOfficialPthAndConvert(string checkpointPath)
     {
-        Dictionary<string, Tensor> half = new();
+        using PytorchPickleLoader loader = new();
+        bool lazy = PytorchPickleLoader.IsZipCheckpoint(checkpointPath);
+        if (lazy) loader.OpenLazy(checkpointPath);
+        else loader.Load(checkpointPath);
+        IReadOnlyList<PytorchTensorDescriptor> selected = SelectOfficial(loader, out string prefix);
+        Dictionary<string, Tensor>? legacy = lazy ? null : loader.GetAllTensors();
+        return ReadOfficialWeights(selected, name => legacy is null
+            ? loader.ReadTensor(prefix + name, DType.F16) : legacy[prefix + name].CastTo(DType.F16));
+    }
+
+    /// <summary>Read only the validated, retained names. The owner remains independent of a caller replacing or removing dictionary entries.</summary>
+    internal static (Dictionary<string, Tensor> Weights, IDisposable Owner) ReadOfficialWeights(
+        IReadOnlyList<PytorchTensorDescriptor> selected, Func<string, Tensor> readHalf)
+    {
+        Dictionary<string, Tensor> weights = new(selected.Count, StringComparer.Ordinal);
+        List<Tensor> made = new(selected.Count);
+        OwnedTensors owner = new(made);
         try
         {
-            using (PytorchPickleLoader loader = new())
+            foreach (PytorchTensorDescriptor descriptor in selected)
             {
-                loader.Load(checkpointPath);
-                foreach (KeyValuePair<string, Tensor> pair in loader.GetAllTensors())
-                {
-                    if (pair.Value.DType != DType.F32)
-                    {
-                        throw new InvalidDataException(
-                            $"SeedVR2 official checkpoint tensor '{pair.Key}' is {pair.Value.DType}; expected F32.");
-                    }
-                    half[pair.Key] = pair.Value.CastTo(DType.F16);
-                }
+                Tensor half = readHalf(descriptor.Name);
+                made.Add(half);
+                weights.Add(descriptor.Name, half);
             }
-            Dictionary<string, Tensor> converted = Convert(half);
-            return (converted, new OwnedTensors(converted));
+            return (weights, owner);
         }
         catch
         {
-            foreach (Tensor tensor in half.Values)
-            {
-                tensor.Dispose();
-            }
+            owner.Dispose();
             throw;
         }
     }
 
-    /// <summary>Frees the fp16 tensors a <see cref="LoadOfficialPthAndConvert"/> call returned, once.</summary>
-    private sealed class OwnedTensors(Dictionary<string, Tensor> tensors) : IDisposable
+    private sealed class OwnedTensors(List<Tensor> tensors) : IDisposable
     {
         private int _disposed;
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            Exception? failure = null;
+            foreach (Tensor tensor in tensors)
             {
-                return;
+                try { tensor.Dispose(); }
+                catch (Exception error) { failure ??= error; }
             }
-            foreach (Tensor tensor in tensors.Values)
-            {
-                tensor.Dispose();
-            }
+            tensors.Clear();
+            if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
         }
     }
 
-    private static Dictionary<string, Tensor> StripBundlePrefix(Dictionary<string, Tensor> weights)
-    {
-        foreach (string prefix in BundlePrefixes)
-        {
-            bool all = true;
-            foreach (string key in weights.Keys)
-                if (!key.StartsWith(prefix, StringComparison.Ordinal)) { all = false; break; }
-            if (!all)
-                continue;
-            Dictionary<string, Tensor> stripped = new(weights.Count);
-            foreach ((string key, Tensor value) in weights)
-                stripped[key[prefix.Length..]] = value;
-            return stripped;
-        }
-        return weights;
-    }
-
-    private static void ValidateInventory(Dictionary<string, Tensor> weights)
+    private static void ValidateInventory<T>(Dictionary<string, T> weights)
     {
         int numLayers = 0, mmLayers = -1;
         foreach (string key in weights.Keys)
