@@ -430,6 +430,15 @@ public static class TextPlacementProbe
         IReadOnlyList<TextPlacementDevice> devices, TextPlacementMode mode, MemoryPolicy policy, long? host, long? commit, int prompt, long hostCopyMb = -1,
         bool? cacheWeightCasts = null, long expandedHost = 0)
     {
+        // Required prefetch needs a CPU-miss cache even when all the experts would fit on the GPU.
+        // Filter Auto here, before the resident shortcut and optional cast retention, so the ordinary
+        // offload planner prices the cache. CheckPrefetch still rejects unsupported or forced routes.
+        if (mode == TextPlacementMode.Auto && policy.Prefetch == "on" && hybrid is { Experts: > 0 }
+            && demand.ExpertsHostRunnable && policy.AllowsCpuCompute && policy.AllowsCpuOffload && cacheWeightCasts != true
+            && !demand.RequireAllDevices && demand.Ratios is null && devices.Count > 0
+            && devices[0].Device.StartsWith("cuda:", StringComparison.Ordinal))
+            mode = TextPlacementMode.Offload;
+
         bool vulkan = hybrid is not null && devices.Count == 1 && devices[0].Device.StartsWith("vulkan:", StringComparison.Ordinal);
         WeightCastProfile? casts = hybrid?.WeightCasts ?? (vulkan ? null : demand.WeightCasts);
         if (casts is null || casts.Largest == 0 || devices.Count == 0 || (!vulkan && !devices[0].Device.StartsWith("cuda:", StringComparison.Ordinal)))

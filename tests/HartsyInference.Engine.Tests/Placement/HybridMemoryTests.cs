@@ -1,5 +1,6 @@
 using System.Reflection;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Requests;
@@ -35,6 +36,88 @@ public sealed class HybridMemoryTests
         HybridMemoryProfile expanded = Profile(false);
         Assert.True(expanded.Conversion > 129 * GiB);
         Assert.False(Plan(expanded, ram).Feasible);
+    }
+
+    [Fact]
+    public void RequiredPrefetchChoosesTheSameExpertCacheAsForcedOffloadOnARoomyGpu()
+    {
+        HybridMemoryProfile packed = Profile(true) with { WeightCasts = new([], GiB, GiB) };
+        MemoryPolicy policy = MemoryPolicy.Resolve(null, new() { Prefetch = "on", ExpertCacheVram = "2GiB" });
+        TextPlacement PlanMode(TextPlacementMode mode, MemoryPolicy limits) =>
+            TextPlacementProbe.PlanSnapshot(new(0, 0, 40, 0, 8192, 131072), packed,
+                [new("cuda:0", 48 * GiB)], mode, limits, 36 * GiB, 80 * GiB, 128);
+
+        TextPlacement auto = PlanMode(TextPlacementMode.Auto, policy);
+        TextPlacement explicitPlan = PlanMode(TextPlacementMode.Offload, policy);
+        Assert.True(auto.Feasible, auto.Reason);
+        Assert.Equal(TextPlacementMode.Offload, auto.Mode);
+        Assert.True(auto.CpuExperts);
+        Assert.False(auto.CacheWeightCasts);
+        Assert.Equal(2 * GiB, auto.ExpertBudgetBytes);
+        Assert.Equal(explicitPlan.RequiredBytes, auto.RequiredBytes);
+        Assert.Equal(explicitPlan.HostRequiredBytes, auto.HostRequiredBytes);
+        Assert.Equal(explicitPlan.CommitBytes, auto.CommitBytes);
+        Assert.Equal(explicitPlan.ExpertHostBudgetBytes, auto.ExpertHostBudgetBytes);
+        Assert.Same(auto, ExpertOffloadSetup.CheckPrefetch(auto, policy, autoCandidate: true));
+        Assert.Same(auto, ExpertOffloadSetup.CheckPrefetch(auto, policy));
+        Assert.Equal(MemoryFitVerdict.Streamed, MemoryEstimationService.FitFromPlacement(auto, VramTier.Auto).Verdict);
+        TextService.ValidateReuse(auto, policy, new TextRequest { Messages = [], Memory = policy, Placement = "auto" });
+
+        Assert.Equal(TextPlacementMode.Gpu, PlanMode(TextPlacementMode.Auto, policy with { Prefetch = "off" }).Mode);
+        Assert.Equal(TextPlacementMode.Gpu, PlanMode(TextPlacementMode.Auto, policy with { Prefetch = null }).Mode);
+        Assert.False(PlanMode(TextPlacementMode.Auto, policy with { ExpertCacheVram = "1MiB" }).Feasible);
+    }
+
+    [Fact]
+    public void RequiredPrefetchCanUseAnotherEligibleGpuWhenThePrimaryCannotHoldACache()
+    {
+        HybridMemoryProfile facts = new(12 * GiB, 3 * GiB, GiB, 0, 2 * GiB, 10 * GiB, 0, 0, GiB, 0);
+        MemoryPolicy policy = new() { Prefetch = "on", ExpertCacheVram = "1GiB" };
+        TextPlacement Candidate(string key)
+        {
+            long room = key == "cuda:0" ? 2 * GiB : 32 * GiB;
+            TextPlacement plan = TextPlacementProbe.PlanSnapshot(new(0, 0, 4, 0, 8192), facts,
+                [new(key, room)], TextPlacementMode.Auto, policy, 32 * GiB, null, 16);
+            return ExpertOffloadSetup.CheckPrefetch(plan, policy, autoCandidate: true);
+        }
+
+        (string device, TextPlacement selected) = TextService.SelectAutoGpu("cuda:0", [], () => ["cuda:1"], Candidate);
+        Assert.Equal("cuda:1", device);
+        Assert.True(selected.Feasible, selected.Reason);
+        Assert.Equal(TextPlacementMode.Offload, selected.Mode);
+        Assert.Equal(GiB, selected.ExpertBudgetBytes);
+        Assert.Equal([false, true], selected.AutoCandidates.Select(c => c.Feasible));
+    }
+
+    [Fact]
+    public void RequiredPrefetchCannotOverrideForcedPlacementOrUnsupportedExpertKernels()
+    {
+        HybridMemoryProfile facts = new(12 * GiB, 3 * GiB, GiB, 0, 2 * GiB, 10 * GiB, 0, 0, GiB, 0)
+        {
+            WeightCasts = new([], GiB, GiB), DeviceExpertMisses = true,
+        };
+        MemoryPolicy policy = new() { Prefetch = "on" };
+        TextPlacement PlanMode(MemoryPolicy limits, TextPlacementMode mode = TextPlacementMode.Auto, bool? casts = null,
+            string device = "cuda:0", bool cpuKernels = true) => TextPlacementProbe.PlanSnapshot(
+                new(0, 0, 4, 0, 8192) { ExpertsHostRunnable = cpuKernels }, facts, [new(device, 32 * GiB)],
+                mode, limits, 32 * GiB, null, 16, cacheWeightCasts: casts);
+
+        foreach (TextPlacement plan in new[]
+        {
+            PlanMode(policy, TextPlacementMode.Gpu),
+            PlanMode(policy, casts: true),
+            PlanMode(policy with { CpuCompute = "off" }),
+            PlanMode(policy with { CpuOffload = "off" }),
+            PlanMode(policy, device: "vulkan:0"),
+            PlanMode(policy, cpuKernels: false),
+        })
+        {
+            Assert.True(plan.Feasible, plan.Reason);
+            Assert.Equal(TextPlacementMode.Gpu, plan.Mode);
+            Assert.False(ExpertOffloadSetup.CheckPrefetch(plan, policy, autoCandidate: true).Feasible);
+            Assert.Throws<NotSupportedException>(() => ExpertOffloadSetup.CheckPrefetch(plan, policy));
+        }
+        Assert.False(PlanMode(policy, TextPlacementMode.Split).Feasible);
     }
 
     [Fact]
