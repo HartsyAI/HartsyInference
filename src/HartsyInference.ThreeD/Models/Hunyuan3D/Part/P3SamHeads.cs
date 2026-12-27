@@ -92,13 +92,24 @@ public sealed class P3SamHeads : IDisposable
             return tensor;
         }
 
+        // Every tensor here is independently allocated and written on CPU by the time Prepare or Segment completes.
+        // GPU backends can leave host storage lazy and must not report these sizes as materialized host bytes.
+        internal long CpuBytes => OwnedTensors().Sum(tensor => Tensor.ComputeByteSize(tensor.Shape, tensor.DType));
+
+        private IEnumerable<Tensor> OwnedTensors()
+        {
+            foreach (Tensor tensor in _buffers.Values.Concat(LogitWeights))
+                yield return tensor;
+            foreach (Tensor? tensor in new[] { Seg1, Seg2, Seg3, G, S21, S22, S23, Iou, Ones })
+                if (tensor is not null)
+                    yield return tensor;
+        }
+
         /// <summary>Releases the per-mesh tensors.</summary>
         public void Dispose()
         {
-            foreach (Tensor tensor in _buffers.Values.Concat(LogitWeights))
+            foreach (Tensor tensor in OwnedTensors())
                 tensor.Dispose();
-            foreach (Tensor? tensor in new[] { Seg1, Seg2, Seg3, G, S21, S22, S23, Iou, Ones })
-                tensor?.Dispose();
         }
     }
 

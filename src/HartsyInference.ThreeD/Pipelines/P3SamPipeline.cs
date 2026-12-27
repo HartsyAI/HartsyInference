@@ -82,6 +82,10 @@ public sealed class P3SamPipeline : IDisposable
     /// 100,000 and 400; <paramref name="seed"/> fixes the surface sampling (default 42).</summary>
     public P3SamResult Generate(Mesh mesh, int? seed = null, int? pointCount = null, int? promptCount = null, Action<GenerationProgress>? onProgress = null,
         CancellationToken cancel = default)
+        => GenerateWithHeadTracking(mesh, seed, null, pointCount, promptCount, onProgress, cancel);
+
+    internal P3SamResult GenerateWithHeadTracking(Mesh mesh, int? seed, Action<long>? cpuHeadBytes, int? pointCount = null, int? promptCount = null,
+        Action<GenerationProgress>? onProgress = null, CancellationToken cancel = default)
     {
         ValidateMesh(mesh);
         Stopwatch clock = Stopwatch.StartNew();
@@ -99,6 +103,7 @@ public sealed class P3SamPipeline : IDisposable
         int step = 0, totalSteps = ProgressSteps(options.PromptCount);
         P3SamAutoMask auto = new(_backend, _features, _heads)
         {
+            CpuHeadBytes = cpuHeadBytes,
             // One line per finished stage and one per 50 prompts.
             StageLog = _ => onProgress?.Invoke(new GenerationProgress(Math.Min(++step, totalSteps), totalSteps, clock.Elapsed.TotalMilliseconds)),
         };
