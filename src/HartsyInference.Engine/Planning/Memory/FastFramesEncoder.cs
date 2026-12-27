@@ -7,9 +7,21 @@ namespace HartsyInference.Engine.Planning.Memory;
 
 /// <summary>Mandatory host storage in VideoRecipeUtils.LoadUmt5. Peak excludes the live file mapping.
 /// PromptBytes is the additional cache populated by the first padded prompt, independent of backend.</summary>
-internal sealed record FastFramesEncoder(long Mapped, long Retained, long Peak, long PromptBytes)
+internal sealed record FastFramesEncoder(long Mapped, long Retained, long Peak, long PromptBytes, long CpuProjectionBytes = 0)
 {
     internal static long MissingPromptBytes(T5TextEncoder encoder) => encoder.MissingPositionBiasBytes(WanVideoRecipe.TokenLength);
+
+    /// <summary>CpuBackend.Linear widens one projection per call even when every positional bias is cached.</summary>
+    internal static long PromptClaim(T5TextEncoder encoder, bool cpu)
+    {
+        long cast = 0;
+        if (cpu)
+        {
+            foreach (Tensor weight in encoder.EnumerateWeights())
+                if (weight.DType != DType.F32) cast = Math.Max(cast, checked(weight.ElementCount * sizeof(float)));
+        }
+        return checked(MissingPromptBytes(encoder) + cast);
+    }
 
     internal static FastFramesEncoder? ReadLocal()
     {
@@ -34,6 +46,7 @@ internal sealed record FastFramesEncoder(long Mapped, long Retained, long Peak, 
 
         int verified = 0;
         long retained = 0;
+        long cpuProjection = 0;
         bool FloatWeight(string name, TensorShape shape)
         {
             if (!tensors.TryGetValue(name, out SafeTensorDescriptor? tensor) || tensor.Shape != shape) return false;
@@ -55,6 +68,7 @@ internal sealed record FastFramesEncoder(long Mapped, long Retained, long Peak, 
                 || !tensors.TryGetValue(name + ".scale_weight", out SafeTensorDescriptor? scale)
                 || scale.DType != DType.F32 || scale.Shape.Rank != 0 || scale.Shape.ElementCount != 1)
                 return false;
+            cpuProjection = Math.Max(cpuProjection, checked(matrix.Shape.ElementCount * sizeof(float)));
             verified += 2;
             return true;
         }
@@ -91,6 +105,6 @@ internal sealed record FastFramesEncoder(long Mapped, long Retained, long Peak, 
         // Each cast writes directly into its final buffer. The projection matrices stay packed.
         // Use the live encoder's cache geometry, with no data loaded and no bias tensors allocated.
         using T5TextEncoder empty = new(config);
-        return new FastFramesEncoder(mapped, retained, retained, MissingPromptBytes(empty));
+        return new FastFramesEncoder(mapped, retained, retained, MissingPromptBytes(empty), cpuProjection);
     }
 }

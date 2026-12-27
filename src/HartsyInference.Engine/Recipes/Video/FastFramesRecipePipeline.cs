@@ -107,12 +107,12 @@ public sealed class FastFramesRecipePipeline : IVideoRecipePipeline
     {
         // Upstream cleans the prompt (ftfy, HTML unescape, whitespace) before tokenizing.
         int[] tokens = _tokenizer.Encode(PythonTextClean.PromptClean(PromptTagFlattening.Flatten(prompt)));
-        // Construction released its reservation. Only missing bias tensors need additional RAM on this prompt.
-        long missing = FastFramesEncoder.MissingPromptBytes(_umt5);
+        // Construction released its reservation. Recheck missing biases and any recurring CPU cast.
+        long missing = FastFramesEncoder.PromptClaim(_umt5, _textBackend.Device.IsCpu);
         using MemoryReservation? reservation = missing > 0
             ? FastFramesLoadProfile.ReservePrompt(HostMemoryReading.Read(), missing, cancel) : null;
-        _textBackend.PreloadWeights(_umt5.EnumerateWeights());
-        Tensor[] embeds = VideoRecipeUtils.EncodeWanPromptBatch(_textBackend, _umt5, FastFramesRecipe.TextDim, tokens);
+        Tensor[] embeds = VideoRecipeUtils.EncodeUmT5PromptBatch(_textBackend, _umt5, FastFramesRecipe.TextDim,
+            WanVideoRecipe.TokenLength, zeroPaddedRows: true, [tokens], preload: true);
         return embeds[0];
     }
 

@@ -63,6 +63,7 @@ public sealed class FastFramesEncoderTests
         Assert.Equal(4_201_594_880L, profile.Retained);
         Assert.Equal(profile.Retained, profile.Peak);
         Assert.Equal(1_610_612_736L, profile.PromptBytes);
+        Assert.Equal(160L << 20, profile.CpuProjectionBytes);
     }
 
     [Theory]
@@ -97,6 +98,8 @@ public sealed class FastFramesEncoderTests
             Tensor[] copies = encoder.EnumerateWeights().Where(t => !originals.Contains(t)).ToArray();
             Assert.All(copies, t => Assert.Equal(DType.F32, t.DType));
             Assert.Equal(copies.Sum(t => t.ElementCount * sizeof(float)), profile.Retained);
+            Assert.Equal(profile.PromptBytes, FastFramesEncoder.PromptClaim(encoder, cpu: false));
+            Assert.Equal(profile.PromptBytes + profile.CpuProjectionBytes, FastFramesEncoder.PromptClaim(encoder, cpu: true));
         }
         finally
         {

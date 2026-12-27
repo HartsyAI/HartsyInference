@@ -181,6 +181,72 @@ public sealed class UmT5KeepPaddingTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedPromptReleasesTheTextWeightsAndPreservesTheFirstError(bool failPreload)
+    {
+        Dictionary<string, Tensor> weights = TinyWeights(seed: 67);
+        try
+        {
+            using T5TextEncoder encoder = Encoder(weights);
+            using ResidencyRecorder recorder = ResidencyRecorder.Create();
+            InvalidOperationException original = new("Injected prompt failure");
+            List<string> attempts = [];
+            recorder.OnCall = call =>
+            {
+                attempts.Add(call.Kind);
+                if (!failPreload) return;
+                if (call.Kind == "preload") throw original;
+                if (call.Kind == "free") throw new InvalidOperationException("Secondary release failure");
+            };
+            // If preload succeeds, fail at the first allocation inside Encode.
+            using TensorFaultProbe probe = new() { FailAtEvent = 1, MakeFault = _ => original };
+            Assert.Same(original, Assert.Throws<InvalidOperationException>(() =>
+                VideoRecipeUtils.EncodeUmT5PromptBatch(recorder.Backend, encoder, DModel, Length, zeroPaddedRows: true,
+                    [Full, Padded], preload: true)));
+            Assert.Equal(new[] { "preload", "free" }, attempts);
+            if (!failPreload)
+            {
+                Assert.NotNull(probe.FaultSite);
+                Assert.NotEmpty(recorder.Calls[0].Tensors);
+                Assert.Equal(recorder.Calls[0].Tensors, recorder.Calls[1].Tensors);
+                Assert.Empty(recorder.Held);
+            }
+        }
+        finally
+        {
+            LongCatTestData.DisposeAll(weights);
+        }
+    }
+
+    [Fact]
+    public void FailedTextWeightReleaseDisposesEveryUnreturnedPromptSlice()
+    {
+        Dictionary<string, Tensor> weights = TinyWeights(seed: 68);
+        try
+        {
+            using T5TextEncoder encoder = Encoder(weights);
+            using ResidencyRecorder recorder = ResidencyRecorder.Create();
+            InvalidOperationException failure = new("Injected release failure");
+            recorder.OnCall = call =>
+            {
+                if (call.Kind == "free") throw failure;
+            };
+            using TensorFaultProbe probe = new();
+            Assert.Same(failure, Assert.Throws<InvalidOperationException>(() =>
+                VideoRecipeUtils.EncodeUmT5PromptBatch(recorder.Backend, encoder, DModel, Length, zeroPaddedRows: true,
+                    [Full, Padded], preload: true)));
+            TensorFaultProbe.Record[] slices = [.. probe.Created.Where(r => r.Tensor.Shape.Equals(new TensorShape(1, Length, DModel)))];
+            Assert.Equal(2, slices.Length);
+            Assert.All(slices, slice => Assert.Equal(1, slice.Disposals));
+        }
+        finally
+        {
+            LongCatTestData.DisposeAll(weights);
+        }
+    }
+
     private static T5TextEncoder Encoder(Dictionary<string, Tensor> weights, int layers = Layers, bool perLayer = false)
     {
         T5TextEncoder encoder = new(new T5TextEncoderConfig

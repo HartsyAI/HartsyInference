@@ -291,7 +291,8 @@ internal static class RecipeMemoryAdmission
         bool limits = RequiresProfile(memory);
         if (cached && !limits) return null;
         if (FastFramesLoadProfile.RecipeFor(spec) is not null)
-            return FastFramesLoadProfile.Read(spec.LocalPath!, backend.Device.IsCpu).Admit(machine, memory, cached, cancel);
+            return FastFramesLoadProfile.Read(spec.LocalPath!, backend.Device.IsCpu,
+                RecipeDevicePlan.RunsOnCpu(placement.TextEncoderDevice, backend.Device.IsCpu)).Admit(machine, memory, cached, cancel);
         if (backend.Device.IsCpu && placement.IsSingle && spec.Modality == Modality.Image
             && CheckpointMemoryProfile.ForCpu(spec)?.Sd15Cpu is { } minimum)
             return minimum.Admit(machine, memory, cached, cancel);

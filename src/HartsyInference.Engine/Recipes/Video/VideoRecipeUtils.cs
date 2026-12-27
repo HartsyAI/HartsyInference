@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using HartsyInference.Audio.Io;
 using HartsyInference.Core.Backends;
 using HartsyInference.Diffusion.Prompting;
@@ -305,9 +306,10 @@ internal static class VideoRecipeUtils
         EncodeUmT5PromptBatch(backend, umt5, textDim, tokenLength, zeroPaddedRows: false, tokenSets);
 
     /// <summary>The shared batched umT5 encode. Throws if a token set is not <paramref name="tokenLength"/> long: the slice that
-    /// follows is an unchecked copy, so a shorter or longer set would read the wrong rows.</summary>
+    /// follows is an unchecked copy, so a shorter or longer set would read the wrong rows. With <paramref name="preload"/>,
+    /// upload and release run on the same text backend even when a partial upload fails.</summary>
     internal static Tensor[] EncodeUmT5PromptBatch(IBackend backend, T5TextEncoder umt5, int textDim, int tokenLength, bool zeroPaddedRows,
-        int[][] tokenSets)
+        int[][] tokenSets, bool preload = false)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(umt5);
@@ -324,19 +326,15 @@ internal static class VideoRecipeUtils
             masks[i] = T5Tokenizer.CreateAttentionMask(tokenSets[i]);
         }
         Tensor[] embeds = new Tensor[tokenSets.Length];
+        Tensor? batch = null;
+        ExceptionDispatchInfo? failure = null;
         try
         {
-            Tensor batch = umt5.Encode(backend, tokenSets, masks);
-            try
+            if (preload) backend.PreloadWeights(umt5.EnumerateWeights());
+            batch = umt5.Encode(backend, tokenSets, masks);
+            for (int i = 0; i < tokenSets.Length; i++)
             {
-                for (int i = 0; i < tokenSets.Length; i++)
-                {
-                    embeds[i] = CfgHelper.SliceBatchElement(batch, i, tokenLength, textDim);
-                }
-            }
-            finally
-            {
-                batch.Dispose();
+                embeds[i] = CfgHelper.SliceBatchElement(batch, i, tokenLength, textDim);
             }
             if (zeroPaddedRows)
             {
@@ -347,17 +345,28 @@ internal static class VideoRecipeUtils
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
-            foreach (Tensor embed in embeds)
-            {
-                embed?.Dispose();
-            }
-            throw;
+            failure = ExceptionDispatchInfo.Capture(error);
         }
-        backend.Sync();
-        backend.FreeWeights(umt5.EnumerateWeights());
+        // This may be a secondary GPU. The engine's primary-device cleanup cannot release these weights.
+        // Attempt every release and preserve the first failure, including a synchronization or free error.
+        if (batch is not null) Cleanup(batch.Dispose);
+        Cleanup(backend.Sync);
+        Cleanup(() => backend.FreeWeights(umt5.EnumerateWeights()));
+        if (failure is { } original)
+        {
+            foreach (Tensor? embed in embeds)
+                if (embed is not null) Cleanup(embed.Dispose);
+            original.Throw();
+        }
         return embeds;
+
+        void Cleanup(Action release)
+        {
+            try { release(); }
+            catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
+        }
     }
 
     /// <summary>Two-context form of <see cref="EncodeWanPromptBatch"/> — the plain positive/negative CFG pair.</summary>

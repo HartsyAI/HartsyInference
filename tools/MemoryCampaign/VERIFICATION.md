@@ -262,7 +262,7 @@ The five-second SilentCipher run reached the 135 s timeout with 822,353,920 byte
 
 ### FastFrames-S training archive
 
-With the existing `framewise-2step.pt`, local sidecars and scaled FP8 umT5, the CPU preview for 832 × 480 and five frames reported at least 13,128,904,448 bytes through the first prompt plus 7,683,820,289 bytes of mapped files. Both preview and a real generation request with a 1 GiB RAM limit refused an 11.23 GiB shortfall. The worker exited in 883 ms. The uncapped forecast remains unknown. Frame KV placement, activation buffers and the full generation peak still depend on execution.
+With the existing `framewise-2step.pt`, local sidecars and scaled FP8 umT5, the CPU preview for 832 × 480 and five frames reported at least 13,296,676,608 bytes through the first prompt plus 7,683,820,289 bytes of mapped files. Preview and a real generation request with a 1 GiB RAM limit both reported an 11.38 GiB shortfall. The worker exited in 566 ms. With no cap and 12.07 GiB of RAM available, the same forecast was short by 321.87 MiB. When this minimum fits, the full peak remains unknown. Frame KV placement, activation buffers and the full generation peak still depend on execution.
 
 | Allocation | Predicted retained bytes | Predicted load peak in isolation | Actual tensor bytes |
 |---|---:|---:|---:|
@@ -273,6 +273,8 @@ With the existing `framewise-2step.pt`, local sidecars and scaled FP8 umT5, the 
 | CPU Wan patch copy | 393,216 | 393,216 | Tiny fixture only |
 | Scaled FP8 umT5 F32 copies | 4,201,594,880 | 4,201,594,880 | 4,201,594,880 |
 | umT5 first prompt bias | 1,610,612,736 | — | Tiny fixture only |
+
+Each CPU prompt also needs 167,772,160 bytes of temporary storage to widen the largest packed projection for a linear operation. Cached biases remove the first-prompt charge on later calls but leave this CPU scratch requirement unchanged. This extra charge follows the text encoder device, even when the generator uses a different device.
 
 The generator test loaded the 825 selected tensors twice in one process. Peak working sets were 3,223,154,688 and 6,008,954,880 bytes for F16 and F32. After the two disposals the working set fell to 330,571,776 and 331,694,080 bytes. F16 loading checks staging only. The two companion loaders ran together in a separate process with 2,940,133,376 bytes peak working set and 2,021,232,640 private bytes after loading. Loading the local scaled FP8 umT5 through the shared video loader produced a 6,729,461,760-byte peak working set and 4,671,414,272 private bytes after loading. Disposing the registered owners left 427,814,912 bytes of working set and 449,036,288 private bytes. The encoder reported 1,610,612,736 bytes still needed for the first 512-token position biases. The real encoder did not run a forward pass. The table compares the sum of owned tensors against the plan. Process memory also includes checkpoint pages, temporary conversions, the runtime and the test framework. These tests do not measure an end-to-end GPU rollout.
 

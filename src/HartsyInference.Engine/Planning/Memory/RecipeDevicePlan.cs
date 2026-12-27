@@ -82,17 +82,18 @@ internal sealed record RecipeDevicePlan(MemoryEstimate Primary, IReadOnlyDiction
             ? phase with { WeightBytes = 0, StreamFloorWeightBytes = 0 } : phase)],
     };
 
+    internal static bool RunsOnCpu(string? selector, bool primaryCpu) =>
+        string.IsNullOrWhiteSpace(selector) ? primaryCpu : BackendFactory.CanonicalDeviceKey(selector) == "cpu";
+
     /// <summary>A GPU primary can still run CLIP or VAE on CPU. An ignored role always stays with the primary.</summary>
     internal static long CpuWorkingBytes(MemoryEstimate estimate, PlacementConfig placement, MemoryCapabilities capabilities,
         bool primaryCpu)
     {
-        bool RunsOnCpu(string? selector) => string.IsNullOrWhiteSpace(selector) ? primaryCpu
-            : BackendFactory.CanonicalDeviceKey(selector) == "cpu";
         bool canMove = capabilities.HasFlag(MemoryCapabilities.ComponentPlacement);
         bool OnCpu(MemoryComponent component) => component switch
         {
-            MemoryComponent.TextEncoder when canMove => RunsOnCpu(placement.TextEncoderDevice),
-            MemoryComponent.Vae when canMove && !capabilities.HasFlag(MemoryCapabilities.TextEncoderOnly) => RunsOnCpu(placement.VaeDevice),
+            MemoryComponent.TextEncoder when canMove => RunsOnCpu(placement.TextEncoderDevice, primaryCpu),
+            MemoryComponent.Vae when canMove && !capabilities.HasFlag(MemoryCapabilities.TextEncoderOnly) => RunsOnCpu(placement.VaeDevice, primaryCpu),
             _ => primaryCpu,
         };
         return estimate.Phases.Where(phase => OnCpu(phase.Component))

@@ -98,6 +98,16 @@ public sealed class FastFramesLoadProfileTests
         Assert.Equal(740, RecipeMemoryAdmission.CheckHostLimit(cpu, noStorage, false, true));
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void CpuProjectionScratchFollowsTheEncoderRegardlessOfTheGenerator(bool cpu, bool cpuText)
+    {
+        FastFramesLoadProfile profile = FastFramesLoadProfile.FromDescriptors([Descriptor(DType.F32, 2)], cpu,
+            new(0), new(0), encoder: new(1000, 100, 100, 300, 200), cpuText: cpuText);
+        Assert.Equal((cpu ? 8 : 4) + 400 + (cpuText ? 200 : 0), profile.Estimate.OwnedBytes);
+    }
+
     [Fact]
     public void AConversionPeaksWithEarlierOutputsAndReleasesItsSource()
     {
