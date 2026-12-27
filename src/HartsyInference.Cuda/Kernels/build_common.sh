@@ -209,6 +209,7 @@ build_all() {
             *)  ONLY+=("$1"); shift ;;
         esac
     done
+    if $INSTALL && ! $list_only; then mkdir -p "$PTX_OUT"; fi
     "$list_only" || [[ -n "$PTXAS" ]] || echo "UNASSEMBLED: no ptxas beside nvcc or on PATH, so nothing emitted here is assembled; point HARTSY_NVCC at a full CUDA 13.0 toolkit"
     # --floor-only rebuilds just the new Turing variants and leaves every shipped baseline untouched. Its baseline bytes
     # come from the release that built them, and a rebuild with another toolchain need not reproduce them.
@@ -232,7 +233,7 @@ build_all() {
         fi
         for kernel in "${ARCH_VARIANTS[@]}"; do [[ -n "$kernel" ]] && want "$kernel" && compile_one "$kernel" "$extra_arch" variant; done
     fi
-    if "$list_only"; then return; fi
+    if "$list_only" || ! $INSTALL; then return 0; fi
     "${THIS_DIR}/../check_ptx_isa.sh" >/dev/null || { echo "ERROR: a shipped PTX file is not ISA 9.0; run check_ptx_isa.sh" >&2; exit 1; }
     echo "done."
 }
