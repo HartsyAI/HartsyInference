@@ -1,3 +1,4 @@
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Engine.Dispatch;
@@ -38,6 +39,14 @@ public sealed class WanExpertPairTests : IDisposable
         Assert.Equal(pair.High.MappedBytes + pair.Low.MappedBytes,
             host.Parts.Where(part => part.Name.EndsWith("expert", StringComparison.Ordinal)).Sum(part => part.MappedBytes));
         Assert.DoesNotContain(host.Parts, part => part.Name is "denoiser" or "streaming staging");
+
+        // Both checkpoints remain open after conversion. The temporary patch copy does not.
+        long retained = host.TotalBytes - host.ConversionScratchBytes;
+        MemoryPolicy noStorage = new() { StorageOffload = "off" };
+        Assert.Equal(host.TotalBytes, RecipeMemoryAdmission.CheckHostLimit(host, noStorage, false, cached: false));
+        Assert.Equal(retained, RecipeMemoryAdmission.CheckHostLimit(host, noStorage, false, cached: true));
+        MemoryPolicy tight = noStorage with { RamLimit = (retained - 1).ToString(System.Globalization.CultureInfo.InvariantCulture) };
+        Assert.Throws<OutOfHostMemoryException>(() => RecipeMemoryAdmission.CheckHostLimit(host, tight, false, cached: true));
 
         using InferenceEngine engine = new("cpu");
         MemoryEstimate estimate = await engine.MemoryEstimation.EstimateAsync(spec, work);

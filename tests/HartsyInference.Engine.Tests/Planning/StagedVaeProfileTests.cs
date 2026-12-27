@@ -67,6 +67,10 @@ public sealed class StagedVaeProfileTests : IDisposable
         Assert.Equal((64 + 8) * 4, resolved.HostEstimate(false).StagedBytes);
         Assert.Equal((64 + 8) * 2, resolved.HostEstimate(false).MappedBytes);
         Assert.Equal(8 * 4, DecodeWeights(resolved));
+        HostMemoryEstimate host = resolved.HostEstimate(false);
+        MemoryPolicy noStorage = new() { StorageOffload = "off" };
+        Assert.Equal(host.TotalBytes, RecipeMemoryAdmission.CheckHostLimit(host, noStorage, false, cached: false));
+        Assert.Equal(host.OwnedBytes, RecipeMemoryAdmission.CheckHostLimit(host, noStorage, false, cached: true));
 
         DateTime written = File.GetLastWriteTimeUtc(_vae);
         WriteVae(32, DType.F32);

@@ -21,6 +21,12 @@ public sealed record HostMemoryEstimate
     /// <summary>Coexisting owned weight copies required even on a resident route.</summary>
     internal long StagedBytes { get; init; }
 
+    /// <summary>All mapped inputs close before generation, as with SDXL's owned tensors.</summary>
+    internal bool ClosesMappingsAfterLoad { get; init; }
+
+    /// <summary>Temporary conversion storage included in the load peak but released before warm reuse.</summary>
+    internal long ConversionScratchBytes { get; init; }
+
     /// <summary>CPU generation workspace after closing the file that supplied the owned tensors.</summary>
     internal long CpuWorkspaceBytes { get; init; }
 
@@ -28,6 +34,12 @@ public sealed record HostMemoryEstimate
     /// streaming staging and undeclared or unmeasured copies only warn.</summary>
     public long FirmBytes => Parts.Where(part => part.Firm).Sum(part => part.OwnedBytes);
 
-    /// <summary>Everything the run keeps in host memory.</summary>
-    public long TotalBytes => checked(OwnedBytes + Math.Max(0, MappedBytes - CpuWorkspaceBytes));
+    /// <summary>The mapping charge beyond already counted workspace. Borrowed weights remain
+    /// live even if the loader also widened some tensors into owned storage.</summary>
+    internal long AdditionalMappedBytes(bool cached) => ClosesMappingsAfterLoad
+        ? cached ? 0 : Math.Max(0, MappedBytes - CpuWorkspaceBytes)
+        : MappedBytes;
+
+    /// <summary>Peak across load and generation, including the file pages.</summary>
+    public long TotalBytes => checked(OwnedBytes + AdditionalMappedBytes(cached: false));
 }

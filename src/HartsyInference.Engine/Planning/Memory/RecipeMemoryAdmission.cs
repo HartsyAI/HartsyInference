@@ -426,19 +426,26 @@ internal static class RecipeMemoryAdmission
         return resident;
     }
 
+    /// <summary>Check retained allocations against warm caps without reserving their bytes again.</summary>
+    internal static long CheckHostLimit(HostMemoryEstimate estimate, MemoryPolicy memory, bool streamed, bool cached)
+    {
+        long hostBytes = HostBound(memory) ? estimate.OwnedBytes : EngineKnobs.HostRamRefuse.Value && streamed ? estimate.FirmBytes : 0;
+        hostBytes = Math.Max(hostBytes, checked(estimate.StagedBytes + estimate.CpuWorkspaceBytes));
+        if (cached) hostBytes -= estimate.ConversionScratchBytes;
+        if (!memory.AllowsStorage) hostBytes = checked(hostBytes + estimate.AdditionalMappedBytes(cached));
+        if (memory.RamLimitBytes is long ramLimit && hostBytes > ramLimit)
+            throw new OutOfHostMemoryException(MemoryReservation.LimitReason("Host RAM", hostBytes, ramLimit),
+                hostBytes, ramLimit, ramLimit);
+        return hostBytes;
+    }
+
     private static List<MemoryClaim> Claims(HostMemoryReading machine, HostMemoryDevice device, IBackend backend, MemoryPolicy memory,
         bool cached, HostMemoryFit host, MemoryEstimate estimate, bool streamed, long? rawRoom)
     {
         bool hostBound = HostBound(memory);
         bool gpuBound = DeviceBound(memory);
         long usable = device.UsableBytes;
-        long hostBytes = hostBound ? host.Estimate.OwnedBytes : EngineKnobs.HostRamRefuse.Value && streamed ? host.Estimate.FirmBytes : 0;
-        hostBytes = Math.Max(hostBytes, checked(host.Estimate.StagedBytes + host.Estimate.CpuWorkspaceBytes));
-        if (!memory.AllowsStorage && (!cached || host.Estimate.StagedBytes == 0))
-            hostBytes = checked(hostBytes + Math.Max(0, host.Estimate.MappedBytes - host.Estimate.CpuWorkspaceBytes));
-        if (memory.RamLimitBytes is long ramLimit && hostBytes > ramLimit)
-            throw new OutOfHostMemoryException(MemoryReservation.LimitReason("Host RAM", hostBytes, ramLimit),
-                hostBytes, ramLimit, ramLimit);
+        long hostBytes = CheckHostLimit(host.Estimate, memory, streamed, cached);
         List<MemoryClaim> claims = [];
         if (memory.PinnedRamLimitBytes is long pinLimit && streamed)
         {

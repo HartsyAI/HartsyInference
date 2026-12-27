@@ -258,7 +258,7 @@ internal sealed class CheckpointMemoryProfile
             parts.Add(new HostMemoryPart("runtime", HostRuntimeBytes, 0));
             return new HostMemoryEstimate
             {
-                Declared = true, Parts = parts, StagedBytes = staged,
+                Declared = true, Parts = parts, StagedBytes = staged, ClosesMappingsAfterLoad = true,
                 OwnedBytes = checked(staged + HostRuntimeBytes),
                 MappedBytes = parts.Sum(static part => part.MappedBytes),
             };
@@ -290,13 +290,14 @@ internal sealed class CheckpointMemoryProfile
             }
             parts.Add(new HostMemoryPart("VAE", owned, mapped));
         }
-        long stagedPeak = 0;
+        long stagedPeak = 0, conversionScratch = 0;
         if (pair is { Missing: null })
         {
             long retained = parts.Sum(static part => part.OwnedBytes);
             stagedPeak = Math.Max(retained, pair.ConversionPeak);
-            if (stagedPeak > retained)
-                parts.Add(new HostMemoryPart("patch conversion overlap", stagedPeak - retained, 0));
+            conversionScratch = stagedPeak - retained;
+            if (conversionScratch > 0)
+                parts.Add(new HostMemoryPart("patch conversion overlap", conversionScratch, 0));
         }
         parts.Add(new HostMemoryPart("runtime", HostRuntimeBytes, 0));
         if (streamed && HostCheckpoint.DenoiserBlockCount > 0 && HostCheckpoint.StoredBytes(MemoryComponent.Denoiser) is > 0 and long stored)
@@ -310,7 +311,7 @@ internal sealed class CheckpointMemoryProfile
             OwnedBytes = parts.Sum(part => part.OwnedBytes),
             MappedBytes = parts.Sum(part => part.MappedBytes),
             Declared = HostModel is not null,
-            StagedBytes = stagedPeak,
+            StagedBytes = stagedPeak, ConversionScratchBytes = conversionScratch,
             Parts = parts,
         };
     }
