@@ -279,6 +279,8 @@ public sealed partial class TextService
             (long initial, long capacity, long copyPeak) = HybridMemoryProfile.CacheRows(built, limit, prompt, reply);
             long scratch = loaded.HybridPrefillBytesPerToken * Math.Max(1, prompt);
             bool cpu = loaded.Mode == TextPlacementMode.Cpu;
+            if (cpu) scratch = facts.CpuWorkspace(loaded.HybridPrefillBytesPerToken, prompt);
+            long cpuDecode = cpu ? facts.CpuWorkspace(loaded.HybridPrefillBytesPerToken, 1) : 0;
             // The load lease has ended. Device-only caches start empty, and page-locked copies are allocated on misses.
             // Only occupied bytes are reflected in live free readings. Without a snapshot assume both caches are empty.
             bool offload = loaded.Mode == TextPlacementMode.Offload;
@@ -300,7 +302,7 @@ public sealed partial class TextService
             long liveHost = ownedKvHostBytes ?? (populated ? (currentF16 ? facts.HostKvPerToken / 2 : facts.HostKvPerToken) * current : 0);
             long stateGrowth = Math.Max(0, facts.Recurrent - (ownedRecurrentHostBytes ?? (populated ? facts.Recurrent : 0)));
             long liveDevice = populated ? (currentF16 ? facts.AttentionKvPerToken / 2 : facts.AttentionKvPerToken) * current : 0;
-            (long hostDelta, long hostTotal, string phase) = Peak(facts.HostKvPerToken, liveHost, cpu, copyGrowth, window, decodeWindow);
+            (long hostDelta, long hostTotal, string phase) = Peak(facts.HostKvPerToken, liveHost, cpu, copyGrowth, window, decodeWindow + cpuDecode);
             (long gpuDelta, long gpuTotal, string gpuPhase) = Peak(facts.AttentionKvPerToken, liveDevice, !cpu,
                 gpuGrowth, workspace + upload, decodeUpload);
             long uploadPeak = upload == 0 ? 0 : gpuTotal - Peak(facts.AttentionKvPerToken, liveDevice, !cpu, gpuGrowth, workspace).Total;

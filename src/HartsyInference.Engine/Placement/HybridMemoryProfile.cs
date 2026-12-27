@@ -44,6 +44,44 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
     /// <summary>GPU casts of the projections used by the trunk after untile and expansion.</summary>
     internal WeightCastProfile? WeightCasts { get; init; }
 
+    /// <summary>CPU LinearTransB widens one half projection per call. Logits run after the trunk.</summary>
+    internal long CpuProjectionScratch { get; init; }
+    internal long CpuLogitsScratch { get; init; }
+
+    /// <summary>Loop residual streams, normalization and router workspace per token.</summary>
+    internal long LoopWorkspacePerToken { get; init; }
+
+    /// <summary>Minimum activation bytes per row while scanning a linear-attention layer.</summary>
+    internal long CpuLinearRow { get; init; }
+
+    internal long CpuPrefillRow(long ordinary) => Math.Max(CpuLinearRow, checked(ordinary + LoopWorkspacePerToken));
+
+    /// <summary>Cold CPU phases. Vision runs before the first KV write. Decode scratch does not
+    /// overlap the copy that expands a populated cache.</summary>
+    internal (long Bytes, string Phase) CpuPeak(int context, long perRow, int prompt)
+    {
+        checked
+        {
+            long weights = Execution - context * HostKvPerToken;
+            long initial = Growth.Initial == 0 ? context : Growth.Initial;
+            (long Bytes, string Phase) peak = (Conversion, "conversion");
+            Pick(weights - Recurrent + TowerWorkspace, "vision");
+            Pick(weights + initial * HostKvPerToken + CpuWorkspace(perRow, prompt), "prefill");
+            Pick(weights + Growth.CopyPeak * HostKvPerToken, "KV growth");
+            Pick(Execution + CpuWorkspace(perRow, 1), "decode");
+            return peak;
+
+            void Pick(long bytes, string phase)
+            {
+                if (bytes > peak.Bytes) peak = (bytes, phase);
+            }
+        }
+    }
+
+    /// <summary>The logits projection starts after the trunk releases its layer workspace.</summary>
+    internal long CpuWorkspace(long perRow, int tokens) =>
+        Math.Max(CpuLogitsScratch, checked(perRow * Math.Max(1, tokens) + CpuProjectionScratch));
+
     private long LargestStack { get; init; }
     private long Hidden { get; init; }
 
@@ -60,7 +98,8 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
     }
 
     /// <summary>Only these loaders share the same GGUF conversion and ownership rules.</summary>
-    internal static bool Handles(string architecture) => architecture is "qwen35" or "qwen35moe";
+    internal static bool Handles(string architecture, bool cpu = false) =>
+        architecture is "qwen35" or "qwen35moe" || cpu && architecture == Qwen35Model.SenseNovaLoopArchitecture;
 
     /// <summary>Profiles an already parsed shard set, including the eager projector if present.</summary>
     internal static HybridMemoryProfile Read(GgufLoader loader, BackendCapabilities backend, int context, Projector? projector, ImageData? image,
@@ -75,10 +114,20 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
         long width = Get("attention.key_length");
         if (width == 0) width = Get("embedding_length") / Math.Max(1, Get("attention.head_count"));
         long kvHeads = Get("attention.head_count_kv", (uint)Get("attention.head_count"));
-        if (blocks <= 0 || groups <= 0 || heads <= 0 || heads % groups != 0 || interval <= 0 || inner <= 0 || inner % heads != 0)
+        if (blocks is <= 0 or > 65536 || groups <= 0 || heads <= 0 || heads % groups != 0 || interval <= 0 || inner <= 0 || inner % heads != 0)
             throw new InvalidDataException("Invalid hybrid attention dimensions in the GGUF header.");
         long attention = blocks / interval;
         bool[]? recurrent = m.GetBoolArray($"{arch}.attention.recurrent_layers");
+        SenseNovaLoopConfig? loop = null;
+        if (arch == Qwen35Model.SenseNovaLoopArchitecture)
+        {
+            if (!backend.Name.Equals("cpu", StringComparison.OrdinalIgnoreCase) || Get("expert_count") > 0)
+                throw new NotSupportedException("Only dense CPU SenseNova-Loop GGUF placement is profiled.");
+            if (width <= 0 || kvHeads <= 0 || Get("ssm.conv_kernel") <= 0 || Get("ssm.state_size") <= 0)
+                throw new InvalidDataException("Invalid attention or recurrent state dimensions for SenseNova-Loop.");
+            loop = Qwen35Model.ReadSenseNovaLoop(m, arch, (int)blocks);
+            recurrent = Qwen35Model.SenseNovaLinearLayers(loop, recurrent, checked((int)interval));
+        }
         if (recurrent is { Length: > 0 })
         {
             if (recurrent.Length < blocks) throw new InvalidDataException("The recurrent layer mask is shorter than the hybrid trunk.");
@@ -87,18 +136,27 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
         long state = checked((blocks - attention) * sizeof(float) * (inner * (inner / heads)
             + (Get("ssm.conv_kernel") - 1) * (inner + 2 * groups * Get("ssm.state_size"))));
         long kv = checked(2 * width * kvHeads * sizeof(float));
-        if (blocks > 65536) throw new InvalidDataException("Invalid hybrid layer count in the GGUF header.");
         // FixedKvCache creates lazy descriptors for every layer. Only full attention ever writes K/V.
         // Keep room for a host mirror for those layers even when device-only append can avoid it.
         long attentionRow = checked(attention * kv);
         HybridMemoryProfile profile = Measure(loader.Descriptors.Values, backend, heads != groups, state,
-            attentionRow, attentionRow, context, graphDecodeSupported && Core.Configuration.EngineKnobs.SsmGraph.Value, checked((int)blocks), vulkanF16Gemm)
+            attentionRow, attentionRow, context, graphDecodeSupported && Core.Configuration.EngineKnobs.SsmGraph.Value, checked((int)blocks),
+            vulkanF16Gemm, loop, recurrent, Get("embedding_length"), inner)
             with
             {
                 Routing = (Get("expert_count"), Get("expert_used_count", 8)),
                 Hidden = Get("embedding_length"),
                 DeviceExpertMisses = CanUploadExperts(loader.Descriptors, checked((int)blocks), Get("expert_count"), backend),
             };
+        if (backend.Name.Equals("cpu", StringComparison.OrdinalIgnoreCase) && blocks != attention)
+        {
+            // LinearAttnCore holds qkvMixed, z, oT, both gates and the split Q/K/V. The residual,
+            // collapsed input and (inside MhcBlock) pre, post, comb and streams remain live too.
+            long streams = loop?.Streams ?? 0, hidden = Get("embedding_length");
+            long perRow = checked((4 * groups * Get("ssm.state_size") + 4 * inner + 2 * heads
+                + (2 + streams) * hidden + 2 * streams + streams * streams) * sizeof(float));
+            profile = profile with { CpuLinearRow = perRow };
+        }
         if (projector is not { } tower) return profile;
         long projectorLoad = checked(profile.Execution - state - attentionRow * context + tower.Owned + tower.Temporary);
         return profile with
@@ -169,8 +227,10 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
     /// <summary>Views borrow their source. A column permutation temporarily holds two F32 buffers beside its F16 result.</summary>
     internal static HybridMemoryProfile Measure(IEnumerable<GgufTensorDescriptor> descriptors, BackendCapabilities backend,
         bool untile, long recurrent, long hostKv, long attentionKv, int context, bool graph = false, int trunkLayers = int.MaxValue,
-        bool? vulkanF16Gemm = null)
+        bool? vulkanF16Gemm = null, SenseNovaLoopConfig? loop = null, bool[]? linear = null, long hidden = 0, long inner = 0)
     {
+        if (backend.Name.Equals("cpu", StringComparison.OrdinalIgnoreCase))
+            return HybridCpuProfile.Measure(descriptors, untile, recurrent, hostKv, attentionKv, context, trunkLayers, loop, linear, hidden, inner);
         checked
         {
             long mapped = 0, owned = 0, device = 0, experts = 0, scratch = 0, largestRead = 0;

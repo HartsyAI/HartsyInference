@@ -2380,7 +2380,7 @@ public sealed partial class TextService : ITextService, IDisposable
         string[] shardDevices = ResolveShardDevices(deviceKey);
         ValidateShardDevices(shardDevices);
         string architecture0 = PeekArchitecture(path);
-        bool hybrid = HybridMemoryProfile.Handles(architecture0);
+        bool hybrid = HybridMemoryProfile.Handles(architecture0, deviceKey == "cpu");
         bool qwen4 = string.Equals(architecture0, Qwen4GgufArchitecture, StringComparison.Ordinal);
         bool singleDeviceOnly = SingleDeviceOnly(architecture0);
         if (hybrid && (shardDevices.Length > 1 || _engine.Placement.TensorParallelDegree > 1))

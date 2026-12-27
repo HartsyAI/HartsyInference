@@ -43,8 +43,8 @@ internal static class GgufRouteAdmission
         bool moss = architecture == MossVlConfig.ModelType;
         if (!moss) TextService.RequireNoVideo(request);
         bool image = request.Messages.Any(static message => message.Images is { Count: > 0 });
-        bool hybrid = HybridMemoryProfile.Handles(architecture);
         bool cpu = device == "cpu";
+        bool hybrid = HybridMemoryProfile.Handles(architecture, cpu);
         bool multi = stages.Count >= 2;
         bool composite = device.Contains('+');
         // ResolveShardDevices removes empty entries. Reject a missing rank before a malformed

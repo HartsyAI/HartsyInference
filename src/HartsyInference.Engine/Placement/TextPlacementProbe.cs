@@ -107,8 +107,8 @@ public static class TextPlacementProbe
         using GgufLoader probe = new();
         probe.Load(path, reuseHeaders: true);
         string arch = probe.Metadata.GetString("general.architecture") ?? "";
-        bool hybrid = HybridMemoryProfile.Handles(arch);
         bool cpu = deviceKey == "cpu";
+        bool hybrid = HybridMemoryProfile.Handles(arch, cpu);
         if (cpu)
             CpuTransformerAdmission.Validate(policy, mode, hybrid || CpuTransformerAdmission.Supports(arch, path, request));
         bool images = request?.Messages.Any(static m => m.Images?.Count > 0 || m.VideoFrames?.Count > 0) == true;
@@ -219,18 +219,27 @@ public static class TextPlacementProbe
             with { Growth = (initial, copied) } : null;
         if (cpu && profile is { } hostModel)
         {
-            long load = checked(hostModel.Conversion + hostModel.Mapped);
-            long run = checked(hostModel.Execution + hostModel.Mapped
-                + hostModel.ExtraForPeak(hostModel.HostKvPerToken, contextTokens, Math.Max(hostModel.TowerWorkspace, demand.PrefillBytesPerToken * Math.Max(1, prompt))));
-            long required = checked(Math.Max(load, run) + (policy.RamReserveBytes ?? (512L << 20)));
-            long owned = required - hostModel.Mapped;
+            long cpuRow = hostModel.CpuPrefillRow(demand.PrefillBytesPerToken);
+            (long peak, string phase) = hostModel.CpuPeak(contextTokens, cpuRow, prompt);
+            long owned = checked(peak + (policy.RamReserveBytes ?? (512L << 20)));
+            long required = checked(owned + hostModel.Mapped);
             long? available = host is long ram ? Math.Min(ram, policy.RamLimitBytes ?? long.MaxValue) : policy.RamLimitBytes;
             bool fits = host.HasValue && available >= required && !(owned > commit);
-            string phase = run > load ? "prefill" : "conversion";
-            string reason = host is null || available is null ? "Free host RAM is unknown. Cannot confirm CPU expansion."
-                : owned > commit ? $"CPU expansion needs {GiB(owned)} of commit. Only {GiB(commit!.Value)} available."
-                : fits ? $"CPU {phase} fits with F32 expansion, {GiB(required)} of {GiB(available.Value)}."
-                : $"CPU {phase} needs {GiB(required)} including F32 expansion. {GiB(available.Value)} available. Free {GiB(required - available.Value)} more host RAM.";
+            string reason;
+            if (host is null || available is null)
+                reason = "Free host RAM is unknown. Cannot confirm CPU expansion.";
+            else if (fits)
+                reason = $"CPU {phase} fits with F32 expansion, {Size(required)} of {Size(available.Value)}.";
+            else
+            {
+                reason = $"CPU {phase} with F32 expansion needs {Size(required)} of host RAM. {Size(host.Value)} available.";
+                if (required > policy.RamLimitBytes)
+                    reason += $" Raise the RAM limit by {Size(required - policy.RamLimitBytes.Value)}.";
+                if (required > host.Value)
+                    reason += $" Free {Size(required - host.Value)} more host RAM.";
+                if (owned > commit)
+                    reason += $" Commit needs {Size(owned)}. {Size(commit!.Value)} available. Free {Size(owned - commit.Value)} more commit.";
+            }
             if (request?.AutoFallbackReason is string rejected)
                 reason = $"Using slower CPU execution. {reason} GPU placement failed. {rejected}";
             return new TextPlacement(TextPlacementMode.Cpu, fits, ["cpu"], 0, required, available ?? 0, reason)
@@ -239,7 +248,7 @@ public static class TextPlacementProbe
                 AutoFallbackReason = request?.AutoFallbackReason,
                 TelemetryMissing = !host.HasValue, ContextTokens = contextTokens, HostRequiredBytes = required, HostAvailableBytes = available,
                 HostPeakPhase = phase, CommitBytes = owned, CommitAvailableBytes = commit, AssumedContext = assumed,
-                Hybrid = hostModel, HybridPrefillBytesPerToken = demand.PrefillBytesPerToken,
+                Hybrid = hostModel, HybridPrefillBytesPerToken = cpuRow,
             };
         }
         if (singleBackend is not null && deviceKey.StartsWith("vulkan:", StringComparison.Ordinal))

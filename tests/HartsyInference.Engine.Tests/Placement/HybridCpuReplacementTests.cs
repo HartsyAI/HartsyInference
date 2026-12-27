@@ -24,6 +24,180 @@ public sealed class HybridCpuReplacementTests
         .With(EngineKnobs.ContinuousBatching, false).With(EngineKnobs.TextContextTokens, 0)
         .With(EngineKnobs.AllowDownloads, false).Push();
 
+    private static GgufTensorDescriptor Matrix(string name, DType type, int input, int output) => new()
+    {
+        Name = name, Shape = new TensorShape(input, output), DType = type, GgufTypeId = 0, RelativeOffset = 0,
+    };
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void CpuLogitsWidenOnlyTheActualHead(bool separate, bool halfHead)
+    {
+        const int hidden = 32, vocab = 257;
+        using CpuBackend cpu = new();
+        List<GgufTensorDescriptor> tensors = [Matrix("token_embd.weight", DType.F16, hidden, vocab)];
+        if (separate) tensors.Add(Matrix("output.weight", halfHead ? DType.F16 : DType.F32, hidden, vocab));
+        HybridMemoryProfile profile = HybridMemoryProfile.Measure(tensors, cpu.Capabilities, false, 0, 0, 0, 32);
+        // LinearTransB releases the widened head before ProjectLast copies the native logits.
+        int temporary = halfHead ? hidden * vocab : vocab;
+        Assert.Equal((hidden + vocab + temporary) * sizeof(float), profile.CpuLogitsScratch);
+        Assert.Equal(0, profile.CpuProjectionScratch);
+        Assert.Equal(0, profile.Execution);
+    }
+
+    [Fact]
+    public void RejectsMissingEmbeddingsAndMismatchedHeadsBeforeRetiringTheLiveModel()
+    {
+        using CpuBackend cpu = new();
+        GgufTensorDescriptor output = Matrix("output.weight", DType.F32, 32, 256);
+        Assert.Throws<InvalidDataException>(() => HybridMemoryProfile.Measure([output], cpu.Capabilities, false, 0, 0, 0, 32));
+        Assert.Throws<InvalidDataException>(() => HybridMemoryProfile.Measure(
+            [output, Matrix("token_embd.weight", DType.F32, 32, 257)], cpu.Capabilities, false, 0, 0, 0, 32));
+    }
+
+    [Fact]
+    public void CpuTrunkWidensOneHalfProjectionAtATimeAndSkipsTheDraft()
+    {
+        using CpuBackend cpu = new();
+        GgufTensorDescriptor[] tensors =
+        [
+            Matrix("token_embd.weight", DType.F32, 32, 257),
+            Matrix("blk.0.ffn_gate.weight", DType.F16, 32, 64),
+            Matrix("blk.0.ffn_down.weight", DType.F16, 64, 32),
+            Matrix("blk.1.ffn_up.weight", DType.F16, 32, 128),
+        ];
+        HybridMemoryProfile profile = HybridMemoryProfile.Measure(tensors, cpu.Capabilities, false, 0, 0, 0, 32, trunkLayers: 1);
+        Assert.Equal(32 * 64 * sizeof(float), profile.CpuProjectionScratch);
+        Assert.Equal((32 + 2 * 257) * sizeof(float), profile.CpuLogitsScratch);
+        Assert.Equal(0, profile.Execution);
+    }
+
+    [Fact]
+    public void WarmCpuDecodeChargesTheHeadAgainAfterCacheGrowth()
+    {
+        HybridMemoryProfile profile = new(0, 0, 1024 * 8, 0, 0, 0, 8, 8, 0, 0)
+        {
+            CpuProjectionScratch = 1024, CpuLogitsScratch = 128 * 1024,
+        };
+        TextPlacement loaded = new(TextPlacementMode.Cpu, true, ["cpu"], 0, 0, 0, "loaded")
+        {
+            Hybrid = profile, HybridPrefillBytesPerToken = 1024, ContextTokens = 1024,
+        };
+        TextPlacement Check(long room) => TextService.ForecastHybridRun(loaded, Policy, 1, 1024, 1024, 4096,
+            1024, false, true, false, room, room, null);
+
+        long extra = profile.CpuLogitsScratch + 1024 * profile.HostKvPerToken;
+        TextPlacement fit = Check(extra);
+        Assert.True(fit.Feasible, fit.Reason);
+        HybridMemoryProfile cold = profile with { Growth = (1024, 3072), Execution = 2048 * 8 };
+        Assert.Equal((2048 * 8L + profile.CpuLogitsScratch, "decode"), cold.CpuPeak(2048, 1024, 1));
+        Assert.Equal("KV growth", (cold with { CpuLogitsScratch = 0 }).CpuPeak(2048, 1024, 1).Phase);
+        Assert.Equal("decode", fit.HostPeakPhase);
+        Assert.Equal(extra, fit.HostRequiredBytes);
+        Assert.False(Check(extra - 1).Feasible);
+        Assert.Equal(129 * 1024, profile.CpuWorkspace(1024, 128));
+    }
+
+    [Theory]
+    [InlineData(2, false)]
+    [InlineData(4, true)]
+    public void SenseNovaSharesPhysicalWeightsButEachVisitOwnsItsState(int streams, bool slotMask)
+    {
+        const int context = 32;
+        using IDisposable settings = Settings();
+        using Fixture fixture = new(moe: false, untile: true, loopStreams: streams,
+            slotMask: slotMask ? [true, false, true, true, false, true, false] : null);
+        using CpuBackend cpu = new();
+        using GgufLoader header = new();
+        header.Load(fixture.Path);
+        HybridMemoryProfile profile = HybridMemoryProfile.Read(header, cpu.Capabilities, context, null, null);
+        long scan = (392 + 2 * 32 + streams * 32 + 2 * streams + streams * streams) * sizeof(float);
+        Assert.Equal(scan, profile.CpuPrefillRow(0));
+        // [linear, attention, linear] twice. The fallback interval applies to physical layers.
+        Assert.Equal(4 * (4 * 16 * 16 + 3 * 128) * sizeof(float), profile.Recurrent);
+        Assert.Equal(2 * 2 * 2 * 8 * sizeof(float), profile.HostKvPerToken);
+        Tensor[] owned;
+        using (Qwen35Model model = Qwen35Model.Load(fixture.Path, context, dequantizeToF32: true))
+        {
+            Assert.Equal(new[] { 0, 1, 2, 0, 1, 2 }, model.LoopPlan!.Plan);
+            // The private list tracks conversions, and enumeration also includes the native mHC
+            // routers and constants. Ignore borrowed views and tensors released during conversion.
+            owned = [.. model.OwnedGgufWeights.Concat(model.EnumerateWeights())
+                .Distinct<Tensor>(ReferenceEqualityComparer.Instance).Where(t => t.OwnedHostBytes > 0)];
+            long retained = profile.Execution - (2 * profile.Recurrent + context * profile.HostKvPerToken);
+            Assert.Equal(fixture.Expected, retained);
+            Assert.Equal(retained, owned.Sum(t => t.OwnedHostBytes));
+            Assert.Equal(0, TextService.OwnedKvHostBytes(model.ContextCache));
+            Assert.Empty(model.RecurrentMirrors());
+            float[] logits = model.ForwardLastLogits(cpu, [1, 2]);
+            Assert.Equal(257, logits.Length);
+            Assert.All(logits, value => Assert.True(float.IsFinite(value)));
+            Tensor[] mirrors = [.. model.RecurrentMirrors()];
+            Assert.Equal(profile.Recurrent, mirrors.Sum(t => t.OwnedHostBytes));
+            Assert.Equal(context * profile.HostKvPerToken, TextService.OwnedKvHostBytes(model.ContextCache));
+            Assert.NotSame(model.ContextCache.KeyPrefix(1), model.ContextCache.KeyPrefix(4));
+            model.ResetState();
+            Assert.Equal(0, model.CurrentPosition);
+            Assert.Equal(logits, model.ForwardLastLogits(cpu, [1, 2]));
+            Assert.Equal(mirrors, model.RecurrentMirrors());
+            Assert.Equal(retained, owned.Sum(t => t.OwnedHostBytes));
+        }
+        Assert.All(owned, t => Assert.Equal(0, t.OwnedHostBytes));
+    }
+
+    [Fact]
+    public async Task SenseNovaCpuPreviewMatchesLoadAndRejectsATinyCapBeforeLoading()
+    {
+        using IDisposable settings = Settings();
+        using Fixture fixture = new(moe: false, untile: true, loopStreams: 2);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = fixture.Request.Model;
+        TextRequest work = new() { Messages = [], RawTokenIds = [65, 66], MaxTokens = 1, Temperature = 0, Memory = Policy };
+        Task<MemoryFit> Preview(TextRequest request) => engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request });
+
+        MemoryPolicy limit = Policy with { RamLimit = "1" };
+        Assert.Equal(MemoryFitVerdict.Infeasible, (await Preview(work with { Memory = limit })).Verdict);
+        DeploymentStatus denied = await engine.Text.DeployAsync(fixture.Request with { Memory = limit });
+        Assert.Equal(DeploymentState.Failed, denied.State);
+        Assert.Empty(engine.Text.LoadedPlacements);
+
+        MemoryFit cold = await Preview(work);
+        Assert.Equal(MemoryFitVerdict.Resident, cold.Verdict);
+        TextResult result = await engine.Text.GenerateAsync(spec, work);
+        TextPlacement loaded = Assert.Single(engine.Text.LoadedPlacements).Placement;
+        Assert.Equal(TextPlacementMode.Cpu, loaded.Mode);
+        Assert.NotNull(loaded.Hybrid);
+        Assert.Equal(cold.Placement!.HostRequiredBytes, loaded.HostRequiredBytes);
+        Assert.Equal(cold.Placement.PromptTokens, result.PromptTokens);
+        TextDeviceSlot slot = ((TextService)engine.Text).SlotFor("cpu")!;
+        Qwen35Model trunk = Assert.IsType<Qwen35Model>(slot.SsmModel!.Model);
+        int position = trunk.CurrentPosition;
+        Assert.InRange(position, 2, 3);
+        MemoryFit warm = await Preview(work);
+        Assert.Equal(MemoryFitVerdict.Resident, warm.Verdict);
+        Assert.True(warm.Placement!.HostRequiredBytes < loaded.HostRequiredBytes);
+        await engine.Text.GenerateAsync(spec, work);
+        Assert.Same(trunk, slot.SsmModel!.Model);
+        Assert.Equal(position, trunk.CurrentPosition);
+    }
+
+    [Theory]
+    [InlineData(3, 2, false)]
+    [InlineData(2, int.MaxValue, false)]
+    [InlineData(2, 2, true)]
+    public void SenseNovaRejectsInvalidLoopMetadataDuringHeaderPlanning(int streams, int count, bool conflictingMask)
+    {
+        // Slot four must repeat the attention kind of slot one.
+        using Fixture fixture = new(moe: false, untile: true, loopStreams: streams, loopCount: count,
+            slotMask: conflictingMask ? [true, false, true, true, true, true, false] : null);
+        using CpuBackend cpu = new();
+        using GgufLoader header = new();
+        header.Load(fixture.Path);
+        Assert.Throws<InvalidDataException>(() => HybridMemoryProfile.Read(header, cpu.Capabilities, 32, null, null));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -229,28 +403,41 @@ public sealed class HybridCpuReplacementTests
         };
         public long Expected { get; }
 
-        public Fixture(bool moe, bool untile, bool mixedRouters = false)
+        public Fixture(bool moe, bool untile, bool mixedRouters = false, int? loopStreams = null, bool[]? slotMask = null, int loopCount = 2)
         {
             try
             {
-                string arch = moe ? "qwen35moe" : "qwen35";
+                string arch = loopStreams.HasValue ? Qwen35Model.SenseNovaLoopArchitecture : moe ? "qwen35moe" : "qwen35";
                 int heads = untile ? 4 : 2, inner = heads * 16, conv = 64 + inner;
                 using GgufWriter writer = new(Path);
                 writer.SetMetadata("general.architecture", arch);
                 void Set(string key, int value) => writer.SetMetadata($"{arch}.{key}", (uint)value);
                 Set("embedding_length", 32);
-                Set("block_count", 2);
+                Set("block_count", loopStreams.HasValue ? 7 : 2);
                 Set("feed_forward_length", 32);
                 Set("attention.head_count", 4);
                 Set("attention.head_count_kv", 2);
                 Set("attention.key_length", 8);
                 Set("rope.dimension_count", 8);
-                Set("full_attention_interval", 2);
+                // An explicit slot mask must override the interval, including for later visits.
+                Set("full_attention_interval", slotMask is not null ? 1 : 2);
                 Set("ssm.conv_kernel", 4);
                 Set("ssm.state_size", 16);
                 Set("ssm.group_count", 2);
                 Set("ssm.time_step_rank", heads);
                 Set("ssm.inner_size", inner);
+                if (loopStreams is int streams)
+                {
+                    Set("nextn_predict_layers", 1);
+                    Set("loop.start", 0);
+                    Set("loop.end", 3);
+                    Set("loop.count", loopCount);
+                    Set("mhc.start", 0);
+                    Set("mhc.end", 3);
+                    Set("mhc.streams", streams);
+                    Set("mhc.iterations", 20);
+                    if (slotMask is not null) writer.SetMetadata($"{arch}.attention.recurrent_layers", slotMask);
+                }
                 if (moe)
                 {
                     Set("expert_count", 2);
@@ -276,11 +463,20 @@ public sealed class HybridCpuReplacementTests
                 Add("token_embd.weight", DType.Q8_0, 257, 32);
                 if (moe) Add("output.weight", DType.Q8_0, 257, 32);
                 Add("output_norm.weight", DType.F32, 32);
-                for (int i = 0; i < 2; i++)
+                for (int i = 0; i < (loopStreams.HasValue ? 3 : 2); i++)
                 {
                     string p = $"blk.{i}.";
                     Add(p + "attn_norm.weight", DType.F32, 32);
                     Add(p + "post_attention_norm.weight", DType.F32, 32);
+                    if (loopStreams is int hc)
+                    {
+                        int mix = hc * (hc + 2);
+                        foreach (string router in new[] { "hc_attn_fn", "hc_ffn_fn" })
+                        {
+                            Add(p + router + ".weight", DType.F32, mix, hc * 32);
+                            Add(p + router + ".bias", DType.F32, mix);
+                        }
+                    }
                     if (moe)
                     {
                         if (mixedRouters)
@@ -302,13 +498,22 @@ public sealed class HybridCpuReplacementTests
                         Add(p + "ffn_down.weight", DType.Q8_0, 32, 32);
                     }
                 }
-                Add("blk.0.attn_qkv_gate.weight", DType.Q8_0, conv + inner, 32);
-                Add("blk.0.ssm_beta_alpha.weight", DType.Q8_0, 2 * heads, 32);
-                Add("blk.0.ssm_a", DType.F16, heads);
-                Add("blk.0.ssm_dt.bias", DType.F32, heads);
-                Add("blk.0.ssm_norm.weight", DType.F32, 16);
-                Add("blk.0.ssm_conv1d.weight", DType.F16, conv, 4);
-                Add("blk.0.ssm_out.weight", DType.Q8_0, 32, inner);
+                void Linear(string p)
+                {
+                    Add(p + "attn_qkv_gate.weight", DType.Q8_0, conv + inner, 32);
+                    Add(p + "ssm_beta_alpha.weight", DType.Q8_0, 2 * heads, 32);
+                    Add(p + "ssm_a", DType.F16, heads);
+                    Add(p + "ssm_dt.bias", DType.F32, heads);
+                    Add(p + "ssm_norm.weight", DType.F32, 16);
+                    Add(p + "ssm_conv1d.weight", DType.F16, conv, 4);
+                    Add(p + "ssm_out.weight", DType.Q8_0, 32, inner);
+                }
+                Linear("blk.0.");
+                if (loopStreams.HasValue)
+                {
+                    Linear("blk.2.");
+                    Add("blk.6.nextn.eh_proj.weight", DType.Q8_0, 32, 64);
+                }
                 Add("blk.1.attn_q.weight", DType.Q8_0, 64, 32);
                 Add("blk.1.attn_k.weight", DType.Q8_0, 16, 32);
                 Add("blk.1.attn_v.weight", DType.Q8_0, 16, 32);
@@ -319,7 +524,13 @@ public sealed class HybridCpuReplacementTests
                 // Untiling retains the two fused sources and allocates their four reordered pieces.
                 // The reordered time-step vector replaces a mapping. The other replacements dispose
                 // their original private buffers, even though those tensors remain on the disposal list.
-                if (untile) elements += (conv + inner + 2 * heads) * 32 + heads;
+                if (untile) elements += (loopStreams.HasValue ? 2 : 1) * ((conv + inner + 2 * heads) * 32 + heads);
+                if (loopStreams is int n)
+                {
+                    elements -= 32 * 64; // MTP source released after expansion.
+                    int flat = n * 32, mix = n * (n + 2);
+                    elements += 3 * 2 * mix * (flat + 1) + flat + 3 + n; // physical routers and constants
+                }
                 Expected = elements * sizeof(float);
             }
             catch

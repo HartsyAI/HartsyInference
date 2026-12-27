@@ -74,7 +74,7 @@ public sealed partial class TextService
         {
             // The projector has a separate lifetime. Count only the trunk's actual conversions.
             if (slot.Model is null && slot.PlannedPlacement?.Hybrid is not null
-                && slot.SsmModel is { Architecture: "qwen35" or "qwen35moe", Model: Qwen35Model hybrid })
+                && slot.SsmModel is { Architecture: "qwen35" or "qwen35moe" or Qwen35Model.SenseNovaLoopArchitecture, Model: Qwen35Model hybrid })
             {
                 foreach (Tensor tensor in hybrid.OwnedGgufWeights)
                     if (PrivateCopy(tensor)) yield return tensor;

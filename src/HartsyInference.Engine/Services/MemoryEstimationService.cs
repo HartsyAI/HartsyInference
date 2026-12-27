@@ -721,7 +721,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier,
                 Reason = $"This forecast does not support the configured split for {arch}." };
         bool cpu = keys[0] == "cpu";
-        bool profiled = HybridMemoryProfile.Handles(arch) || cpu && CpuTransformerAdmission.Supports(arch, path, input);
+        bool profiled = HybridMemoryProfile.Handles(arch, cpu) || cpu && CpuTransformerAdmission.Supports(arch, path, input);
         if (BackendFactory.Kind(keys[0]) != "cuda" && !profiled)
             return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier,
                 Reason = $"No {keys[0]} memory forecast for {arch} GGUF with the requested features." };

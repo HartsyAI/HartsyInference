@@ -45,7 +45,7 @@ public sealed partial class TextService
         bool hybrid = HybridMemoryProfile.Handles(architecture);
         bool cpu = BackendFactory.Kind(_engine.RequestedBackend) == "auto" && policy.AllowsCpuCompute && policy.AllowsCpuFallback
             && policy.Prefetch != "on"
-            && (hybrid || CpuTransformerAdmission.Supports(architecture, path, request));
+            && (HybridMemoryProfile.Handles(architecture, cpu: true) || CpuTransformerAdmission.Supports(architecture, path, request));
         if (!hybrid && SingleDeviceOnly(architecture))
         {
             // A looped GPU executor has no general split planner. Keep its existing default

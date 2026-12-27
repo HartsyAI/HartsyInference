@@ -453,6 +453,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         // The F32 copies made by the expansion are owned by the model (disposed with it), and freed here if the load fails.
         List<Tensor> expanded = [];
         List<Tensor> converted = [];
+        Qwen35Model? model = null;
         try
         {
             Dictionary<string, Tensor> w = GgufModelLoader.RelabelRank2ToPyTorchOrder(handle.Weights);
@@ -555,14 +556,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             if (arch == SenseNovaLoopArchitecture)
             {
                 loop = ReadSenseNovaLoop(m, arch, layers);
-                // The file's recurrent_layers is per execution slot (the converter rewrites layer_types through the plan). Without
-                // it, the kind is the physical layer's, as the HF route reads it; a later visit of a layer then runs the same kind.
-                bool[] linear = new bool[loop.Slots];
-                for (int slot = 0; slot < loop.Slots; slot++)
-                {
-                    int physical = loop.Plan[slot];
-                    linear[slot] = recrOverride is { Length: > 0 } ? recrOverride[slot] : (physical + 1) % fullAttnInterval != 0;
-                }
+                bool[] linear = SenseNovaLinearLayers(loop, recrOverride, fullAttnInterval);
                 slotRecr = linear;
                 routers = PrepareSenseNovaWeights(w, handle.Weights, loop, linear, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
                 ropeScaling = ReadGgufRopeScaling(m, arch);
@@ -608,7 +602,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             }
             outputScales.EnsureAllApplied();
 
-            Qwen35Model model = new Qwen35Model(handle, w, dModel, layers, vocab, eps, fullAttnInterval, slotRecr,
+            model = new Qwen35Model(handle, w, dModel, layers, vocab, eps, fullAttnInterval, slotRecr,
                 numHeads, numKvHeads, attnHeadDim, rotaryDim, ropeTheta,
                 convK, headKvDim, headVDim, numKHeads, numVHeads, moe, maxSequenceLength);
             model._ownedTensors.AddRange(converted);
@@ -621,7 +615,19 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             model.ContextLimit = (int)Math.Min(int.MaxValue / 2, m.GetUInt32($"{arch}.context_length", uint.MaxValue));
             return model;
         }
-        catch { foreach (Tensor t in expanded) t.Dispose(); foreach (Tensor t in converted) t.Dispose(); handle.Dispose(); throw; }
+        catch
+        {
+            // ConfigureLoop may have allocated some routers before failing. Once constructed
+            // the model owns the handle, the conversions and all partially configured routers.
+            if (model is not null) model.Dispose();
+            else
+            {
+                foreach (Tensor t in expanded) t.Dispose();
+                foreach (Tensor t in converted) t.Dispose();
+                handle.Dispose();
+            }
+            throw;
+        }
     }
 
     private Tensor W(string key) => _w[key];
