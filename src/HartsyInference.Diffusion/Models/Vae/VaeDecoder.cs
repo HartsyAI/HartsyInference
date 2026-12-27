@@ -283,6 +283,7 @@ public sealed class VaeDecoder
     /// without trying. 10 GB covers 1024² output for an F32 [128,256,512,512] AutoencoderKL (peak 9.66 GB) while
     /// rejecting 2048²+ (≥4× that).</summary>
     private const long FullResWorkspaceCapBytes = 10L << 30;
+    private const int DefaultTileLatentSize = 64;
 
     /// <summary>Decodes the latent in spatial tiles and blends overlapping RGB regions,
     /// rather than running the full convolution stack on the entire latent at once.
@@ -306,7 +307,7 @@ public sealed class VaeDecoder
     /// subtracted. RGB tile size = <c>tileLatentSize × 8</c>. Default 64.</param>
     /// <param name="overlapLatent">Number of latent pixels overlapping between adjacent
     /// tiles. RGB overlap = <c>overlapLatent × 8</c>. Default 8.</param>
-    public unsafe Tensor DecodeTiled(IBackend backend, Tensor latent, int tileLatentSize = 64, int overlapLatent = 8)
+    public unsafe Tensor DecodeTiled(IBackend backend, Tensor latent, int tileLatentSize = DefaultTileLatentSize, int overlapLatent = 8)
     {
         if (tileLatentSize <= overlapLatent || overlapLatent < 0)
         {
@@ -388,7 +389,7 @@ public sealed class VaeDecoder
 
         return VaeTileAccumulator.Decode(backend, latent, tileLatentSize, overlapLatent, weightDtype, SpatialScale,
             t => Decode(backend, t),
-            (h, w) => EstimateDecodeWorkspaceBytes(h, w, Math.Max(2, weightDtype.SizeInBytes)));
+            (h, w) => EstimateDecodeWorkspaceBytes(_decoderChannels, h, w, Math.Max(2, weightDtype.SizeInBytes)));
     }
 
     /// <summary>Post-trim headroom a full-resolution decode needs beyond the single worst im2col: neighboring layer activations plus a second
@@ -397,11 +398,30 @@ public sealed class VaeDecoder
     /// at that size for the session).</summary>
     private const long FullResHeadroomBytes = 3L << 29;   // 1.5 GB
 
+    /// <summary>Device workspace and activation headroom for the largest default tile, including the single-tile
+    /// shortcut. Add any decoder weights that still need uploading. A larger full-resolution attempt has its own
+    /// memory check and can fall back to this geometry.</summary>
+    public static long EstimateTiledDecodeBytes(VaeConfig config, int latentH, int latentW, int elementBytes, int batch)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(latentH);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(latentW);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(elementBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batch);
+        int[] channels = config.DecoderBlockOutChannels ?? config.BlockOutChannels;
+        if (channels.Length == 0 || channels.Any(static width => width <= 0))
+            throw new ArgumentException("Decoder blocks require positive channel counts.", nameof(config));
+        long workspace = EstimateDecodeWorkspaceBytes(channels, Math.Min(latentH, DefaultTileLatentSize),
+            Math.Min(latentW, DefaultTileLatentSize), Math.Max(elementBytes, 2));
+        // Conv2D reuses the same im2col buffer for each batch element. Its activation tensors span the batch.
+        return checked(workspace + FullResHeadroomBytes * batch);
+    }
+
     /// <summary>The worst im2col workspace a one-pass decode of this latent size asks for.</summary>
     private long FullResolutionWorkspaceBytes(IBackend backend, DType weightDtype, int latentH, int latentW)
     {
         int gemmElemSize = Math.Max(2, weightDtype.SizeInBytes);   // fp8 weights GEMM at 16-bit
-        long workspace = EstimateDecodeWorkspaceBytes(latentH, latentW, gemmElemSize);
+        long workspace = EstimateDecodeWorkspaceBytes(_decoderChannels, latentH, latentW, gemmElemSize);
         // A banding backend caps every conv's im2col at its workspace cap — the naive per-conv estimate then overstates the real peak
         // (e.g. Flux.2's 512-ch conv at 1024²: 9.2 GB naive vs a 2 GB band).
         if (backend.Capabilities.BandsIm2Col && backend.Capabilities.Im2ColWorkspaceCapBytes > 0)
@@ -415,7 +435,7 @@ public sealed class VaeDecoder
     /// (<see cref="DecodeTiled"/> takes that shortcut before any memory check), so it is never blocked. A tiled decode is not the one-pass decode: GroupNorm and the mid-block attention see one tile
     /// instead of the picture, which lifts the black level of a Fibo 2.0 / RMBG 3.0 picture by about 0.014 (1.7 of 255 levels). A caller that needs
     /// the exact decode frees memory when this is true and decodes again. The pool is trimmed as a side effect, as the decode itself would.</summary>
-    public bool FullResolutionBlockedByMemory(IBackend backend, int batch, int latentH, int latentW, int tileLatentSize = 64)
+    public bool FullResolutionBlockedByMemory(IBackend backend, int batch, int latentH, int latentW, int tileLatentSize = DefaultTileLatentSize)
     {
         ArgumentNullException.ThrowIfNull(backend);
         if (latentH <= tileLatentSize && latentW <= tileLatentSize)
@@ -433,27 +453,29 @@ public sealed class VaeDecoder
     /// largest single im2col workspace (bytes) <see cref="Decode"/> will ask Conv2D for at this latent size.
     /// Every conv here is 3×3, so workspace = inCh · 9 · outH · outW · elemSize; the peak is the first conv at
     /// full output resolution that still carries the previous block's channel count.</summary>
-    private long EstimateDecodeWorkspaceBytes(int latentH, int latentW, int elemSize)
+    private static long EstimateDecodeWorkspaceBytes(int[] ch, int latentH, int latentW, int elemSize)
     {
-        int[] ch = _decoderChannels;
-        int numBlocks = ch.Length;
-        long h = latentH, w = latentW;
-        long prevCh = ch[^1];
-        long worstElems = prevCh * 9 * h * w;   // conv_in + mid-block at latent resolution
-        for (int blockIdx = 0; blockIdx < numBlocks; blockIdx++)
+        checked
         {
-            long outCh = ch[numBlocks - 1 - blockIdx];
-            worstElems = Math.Max(worstElems, Math.Max(prevCh, outCh) * 9 * h * w);
-            if (blockIdx < numBlocks - 1)
+            int numBlocks = ch.Length;
+            long h = latentH, w = latentW;
+            long prevCh = ch[^1];
+            long worstElems = prevCh * 9 * h * w;   // conv_in + mid-block at latent resolution
+            for (int blockIdx = 0; blockIdx < numBlocks; blockIdx++)
             {
-                h *= 2;
-                w *= 2;
-                worstElems = Math.Max(worstElems, outCh * 9 * h * w);   // upsampler conv at the doubled resolution
+                long outCh = ch[numBlocks - 1 - blockIdx];
+                worstElems = Math.Max(worstElems, Math.Max(prevCh, outCh) * 9 * h * w);
+                if (blockIdx < numBlocks - 1)
+                {
+                    h *= 2;
+                    w *= 2;
+                    worstElems = Math.Max(worstElems, outCh * 9 * h * w);   // upsampler conv at the doubled resolution
+                }
+                prevCh = outCh;
             }
-            prevCh = outCh;
+            worstElems = Math.Max(worstElems, prevCh * 9 * h * w);   // conv_out at full resolution
+            return worstElems * elemSize;
         }
-        worstElems = Math.Max(worstElems, prevCh * 9 * h * w);   // conv_out at full resolution
-        return worstElems * elemSize;
     }
 
     /// <summary>Undoes the latent scaling: z = latent / scaling_factor + shift_factor.</summary>
