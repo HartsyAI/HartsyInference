@@ -174,7 +174,8 @@ public static class TextPlacementDemandReader
         long heads = archValue("attention.head_count") ?? 1;
         long kvHeads = archValue("attention.head_count_kv") ?? heads;
         long hidden = archValue("embedding_length") ?? 0;
-        long keyLength = archValue("attention.key_length") ?? (heads > 0 ? hidden / heads : 0);
+        long keyLength = archValue("attention.key_length") ?? 0;
+        if (keyLength == 0 && heads > 0) keyLength = hidden / heads;
         long valueLength = archValue("attention.value_length") ?? keyLength;
         // qwen4exp preallocates each full-attention layer's K/V and indexer keys for the context and its pending indexer rows on the device
         // (Qwen4Config.AttentionLayerReserveBytes); the Gated DeltaNet layers' state marks are charged by TextService.Qwen4KvSplit.

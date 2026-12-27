@@ -54,6 +54,16 @@ internal static class MemoryDevices
         return gpus;
     }
 
+    /// <summary>Validate the actual primary device, including the result of Vulkan device ranking.
+    /// Policies name ordinals. <see cref="IBackend.DeviceKey"/> can instead be a physical UUID for reservations.</summary>
+    internal static void ValidateBackend(IBackend backend, MemoryPolicy policy)
+    {
+        string selector = backend.Device.ToString();
+        RequireAllowed(selector, policy);
+        if (policy.PrimaryDevice is string primary && primary != selector)
+            throw new ArgumentException($"This engine runs on {selector}. Select {primary} when constructing the engine.");
+    }
+
     /// <summary>Reject an unpermitted canonical selector before the backend opens a context.</summary>
     internal static void RequireAllowed(string device, MemoryPolicy policy)
     {

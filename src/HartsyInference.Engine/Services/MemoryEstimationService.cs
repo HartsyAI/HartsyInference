@@ -101,8 +101,11 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             && HfCheckpointDirectory.TryProbe(spec.LocalPath) is { } directory)
         {
             MemoryPolicy limits = ResolveTextLimits(_engine.MemoryPolicy, request);
-            string selector = BackendFactory.CanonicalDeviceKey(request.Text?.Device ?? _engine.BackendSelector);
-            if (HfTextDirectoryLoader.ValidateHostRoute(directory, limits, selector, request.Text?.Placement))
+            TextService service = (TextService)_engine.Text;
+            TextRequest input = request.Text ?? new TextRequest { Messages = [] };
+            TextRequest text = service.ResolveAuto(spec.LocalPath, input with { Memory = limits }, preview: true);
+            string selector = service.NormalizeDeviceKey(text.Device);
+            if (HfTextDirectoryLoader.ValidateDirectoryPolicy(directory, limits, selector, text.Placement, service.ResolveShardDevices(selector)))
             {
                 if (directory.ModelType == DeepSeekV41Config.ModelType)
                     return Task.FromResult(TextFit(spec.LocalPath, policy, limits));
@@ -112,6 +115,11 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                     Reason = $"The {directory.ModelType} directory runs on CPU and has no host memory forecast.",
                 });
             }
+            return Task.FromResult(new MemoryFit
+            {
+                Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier,
+                Reason = $"The {directory.ModelType} directory has no memory forecast for {selector}.",
+            });
         }
         if (spec.Modality == Modality.Text && GgufPlacementDevice(spec.LocalPath) is string device)
             return Task.FromResult(GgufTextFit(spec.LocalPath!, device, policy, request));
@@ -119,7 +127,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         MemoryPolicy memory = MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory);
         if (_engine.MemoryPolicy is not null || request.Memory is not null)
         {
-            RecipeMemoryAdmission.ValidatePlacement(memory, _engine.BackendSelector, _engine.Placement);
+            RecipeMemoryAdmission.ValidatePlacement(memory, _engine.PlacementSelector, _engine.Placement);
             policy = VramPolicyRegistry.Resolve(backend, RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, request.Memory, request.Vram));
         }
         long totalBytes = TotalBytes(backend);
@@ -204,7 +212,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         MemoryPolicy limits = MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory);
         if (request.Memory is not null || _engine.MemoryPolicy is not null)
         {
-            MemoryDevices.ValidatePlacement(limits, _engine.BackendSelector, _engine.Placement);
+            MemoryDevices.ValidatePlacement(limits, _engine.PlacementSelector, _engine.Placement);
             MeshMemoryProfile.ValidatePolicy(limits);
         }
         MemoryEstimate? estimate = MeshMemoryProfile.Estimate(id, request);
@@ -261,17 +269,11 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     internal static MemoryPolicy ResolveTextLimits(MemoryPolicy? server, MemoryEstimateRequest estimate) =>
         MemoryPolicy.Resolve(MemoryPolicy.Resolve(server, estimate.Memory), estimate.Text?.Memory);
 
-    /// <summary>The CUDA device a GGUF text model would be planned on: the engine's own ordinal. Null when the checkpoint is not a
-    /// GGUF file or the engine does not run on CUDA, so the generic estimate applies.</summary>
+    /// <summary>Keep GGUF requests on the text dispatch path so nested policy and explicit devices are checked on every backend.</summary>
     private string? GgufPlacementDevice(string? path)
     {
         if (path is null || !path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return null;
-        if (BackendFactory.Kind(BackendFactory.Resolve(_engine.BackendSelector)) != "cuda")
-        {
-            if (!HybridMemoryProfile.Handles(TextService.PeekArchitecture(path))) return null;
-            return BackendFactory.CanonicalDeviceKey(_engine.BackendSelector);
-        }
-        return BackendFactory.WithOrdinal("cuda", BackendFactory.ParseOrdinal(_engine.BackendSelector));
+        return BackendFactory.CanonicalDeviceKey(_engine.BackendSelector);
     }
 
     /// <summary>A GGUF language model's fit: the placement planner's answer for the engine's device, with the setting's mode and
@@ -284,18 +286,22 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (estimate.Memory is not null)
             input = input with { Memory = MemoryPolicy.Resolve(estimate.Memory, input.Memory) };
         input = ((TextService)_engine.Text).ResolveAuto(path, input, preview: true);
-        string[] keys = (input.Device ?? device).Split('+').Select(BackendFactory.CanonicalDeviceKey).ToArray();
-        device = string.Join('+', keys);
+        TextService service = (TextService)_engine.Text;
+        device = service.NormalizeDeviceKey(input.Device ?? device);
+        string[] shards = service.ResolveShardDevices(device);
+        string[] keys = shards.Length > 1 ? shards.Select(BackendFactory.CanonicalDeviceKey).ToArray() : [device];
         string arch = TextService.PeekArchitecture(path);
-        if (keys.Length == 1 && _engine.Placement.ShardDevices.Count >= 2)
-            keys = _engine.Placement.ShardDevices.Select(BackendFactory.CanonicalDeviceKey).ToArray();
+        if (GgufRouteAdmission.Validate(path, arch, device, shards, _engine.Placement.TensorParallelDegree, input, service.SlotFor(device)) is string unsupported)
+            return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier, Reason = unsupported };
         if (keys.Length > 1 && (LLM.Ssm.SsmLanguageModel.IsSsmArchitecture(arch) && !LLM.Ssm.SsmLanguageModel.SupportsLayerSplit(arch) || _engine.Placement.TensorParallelDegree > 1
             || keys.Any(static key => BackendFactory.Kind(key) != "cuda")))
             return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier,
                 Reason = $"This forecast does not support the configured split for {arch}." };
-        if (BackendFactory.Kind(keys[0]) != "cuda" && !HybridMemoryProfile.Handles(arch))
+        bool cpu = keys[0] == "cpu";
+        bool profiled = HybridMemoryProfile.Handles(arch) || cpu && CpuTransformerAdmission.Supports(arch, path, input);
+        if (BackendFactory.Kind(keys[0]) != "cuda" && !profiled)
             return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier,
-                Reason = "A CUDA single-device selector is required for this GGUF forecast." };
+                Reason = $"No {keys[0]} memory forecast for {arch} GGUF with the requested features." };
         foreach (LoadedModelPlacement loaded in _engine.Text.LoadedPlacements)
         {
             if (loaded.DeviceKey == device &&
@@ -311,7 +317,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 ? TextService.PlanFixedSplit(path, input, keys, device.Contains('+') ? null : _engine.Placement.ShardRatios)
                 : ((TextService)_engine.Text).PreviewSlot(device, path, input,
                 device.StartsWith("vulkan:", StringComparison.Ordinal) ? _engine.Backend : null);
-            if (input.Messages.Count == 0 && input.RawTokenIds is null) plan = plan with { AssumedContext = true, Reason = $"Default context. {plan.Reason}" };
+            if (plan.AssumedContext) plan = plan with { AssumedContext = true, Reason = $"Default context. {plan.Reason}" };
             return FitFromPlacement(plan, policy.Tier);
         }
         catch (Exception ex) when (ex is not (OperationCanceledException or ArgumentException))

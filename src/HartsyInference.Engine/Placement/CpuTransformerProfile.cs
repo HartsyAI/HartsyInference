@@ -1,0 +1,148 @@
+using HartsyInference.Core.Memory.Host;
+using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.Gguf.Codecs;
+
+namespace HartsyInference.Engine.Placement;
+
+/// <summary>CPU GGUF weight lifetimes. Mapping bytes include every part, while the two phase peaks include
+/// only owned storage. KV, token-dependent scratch and process headroom are separate admission costs.</summary>
+internal readonly record struct CpuTransformerProfile(long Mapped, long Conversion, long Execution)
+{
+    internal static bool Handles(string arch) => arch is "llama" or "granitemoe";
+
+    /// <summary>Mirrors GgufLanguageModel.PrepareWeights and GenericTransformer.LoadWeights for the plain
+    /// dense Llama and routed Granite layouts. Do not infer a layout solely from the architecture string.</summary>
+    internal static CpuTransformerProfile Read(GgufLoader probe)
+    {
+        GgufMetadata metadata = probe.Metadata;
+        string arch = metadata.GetString("general.architecture") ?? "";
+        int ReadInt(string key, uint fallback = 0) => checked((int)metadata.GetUInt32($"{arch}.{key}", fallback));
+        int experts = ReadInt("expert_count");
+        if (!Handles(arch) || (experts > 0) != (arch == "granitemoe")
+            || metadata.GetInteger($"{arch}.num_loops", 1) != 1 || ReadInt("nextn_predict_layers") != 0
+            || ReadInt("leading_dense_block_count") != 0 || ReadInt("expert_shared_count") != 0
+            || ReadInt("expert_shared_feed_forward_length") != 0 || ReadInt("moe_latent_size") != 0)
+            throw new NotSupportedException($"No CPU GGUF weight profile for this '{arch}' layout.");
+
+        int layers = ReadInt("block_count"), hidden = ReadInt("embedding_length"), intermediate = ReadInt("feed_forward_length");
+        int heads = ReadInt("attention.head_count"), kvHeads = ReadInt("attention.head_count_kv", (uint)heads);
+        if (layers <= 0 || layers > probe.Descriptors.Count || hidden <= 0 || intermediate <= 0 || heads <= 0
+            || kvHeads <= 0 || heads % kvHeads != 0)
+            throw new InvalidDataException($"Invalid {arch} layer, embedding or attention dimensions.");
+        int dim = ReadInt("attention.key_length");
+        if (dim == 0) dim = hidden / heads;
+        if (dim <= 0 || dim % 2 != 0 || ReadInt("attention.value_length", (uint)dim) != dim)
+            throw new NotSupportedException($"Unsupported {arch} attention head widths for CPU admission.");
+        int q = checked(heads * dim), kv = checked(kvHeads * dim);
+        if (experts > 0)
+        {
+            // SplitStackedExperts can consume a fused gate/up stack only if the architecture's mapper
+            // preserves it. Granite uses LlamaKeyMapper, which maps the two separate projections only.
+            if (probe.Descriptors.Keys.Any(static key => key.EndsWith(".ffn_gate_up_exps.weight", StringComparison.Ordinal)))
+                throw new NotSupportedException("The Granite GGUF loader does not map fused gate/up expert stacks.");
+            int topK = ReadInt("expert_used_count", 2);
+            if (topK <= 0 || topK > experts)
+                throw new InvalidDataException($"Invalid {arch} expert selection count {topK} for {experts} experts.");
+            // GgufConfigFactory treats the stack as authoritative over the dense FFN metadata.
+            intermediate = Width("blk.0.ffn_up_exps.weight", 3);
+        }
+
+        Dictionary<int, long> parts = [];
+        long widened = 0, copies = 0;
+        int visited = 0;
+        checked
+        {
+            int vocab = Width("token_embd.weight", 2);
+            Add("token_embd.weight", hidden, vocab);
+            Add("output_norm.weight", hidden);
+            // Without an output matrix the head aliases the already widened embedding.
+            if (probe.Descriptors.ContainsKey("output.weight")) Add("output.weight", hidden, vocab);
+            if (probe.Descriptors.ContainsKey("rope_freqs.weight"))
+                copies += Add("rope_freqs.weight", dim / 2); // BuildRopeScaling retains a float[] of frequency factors.
+
+            for (int layer = 0; layer < layers; layer++)
+            {
+                string prefix = $"blk.{layer}.";
+                Add(prefix + "attn_norm.weight", hidden);
+                Add(prefix + "ffn_norm.weight", hidden);
+                // ConcatRows allocates the fused projections alongside their originals. Even mixed source
+                // formats fuse because all inputs have been widened to F32 before LoadWeights.
+                copies += Add(prefix + "attn_q.weight", hidden, q);
+                copies += Add(prefix + "attn_k.weight", hidden, kv);
+                copies += Add(prefix + "attn_v.weight", hidden, kv);
+                Add(prefix + "attn_output.weight", q, hidden);
+                if (experts == 0)
+                {
+                    copies += Add(prefix + "ffn_gate.weight", hidden, intermediate);
+                    copies += Add(prefix + "ffn_up.weight", hidden, intermediate);
+                    Add(prefix + "ffn_down.weight", intermediate, hidden);
+                }
+                else
+                {
+                    // StackedExperts.Split returns borrowed slices. It neither clones nor fuses the experts.
+                    Add(prefix + "ffn_gate_inp.weight", hidden, experts);
+                    Add(prefix + "ffn_gate_exps.weight", hidden, intermediate, experts);
+                    Add(prefix + "ffn_up_exps.weight", hidden, intermediate, experts);
+                    Add(prefix + "ffn_down_exps.weight", intermediate, hidden, experts);
+                }
+            }
+        }
+        if (visited != probe.Descriptors.Count || parts.Count != metadata.GetInteger("split.count", 1))
+            throw new NotSupportedException($"CPU GGUF profile for '{arch}' does not cover additional tensors or empty shards.");
+
+        // CastTo and DequantizeToF32 write directly into final storage, and ConcatRows copies directly
+        // into the retained fusion. No temporary full-weight scratch coexists with these destinations.
+        long owned = checked(widened + copies);
+        return new CpuTransformerProfile(parts.Values.Sum(), owned, owned);
+
+        int Width(string name, int rank) =>
+            probe.Descriptors.TryGetValue(name, out GgufTensorDescriptor? tensor) && tensor.Shape.Rank == rank
+                ? checked((int)tensor.Shape[1]) : throw new InvalidDataException($"Missing or malformed {arch} tensor '{name}'.");
+
+        long Add(string name, params int[] dimensions)
+        {
+            if (!probe.Descriptors.TryGetValue(name, out GgufTensorDescriptor? tensor))
+                throw new InvalidDataException($"Missing {arch} tensor '{name}'.");
+            long elements = 1;
+            for (int axis = 0; axis < dimensions.Length; axis++)
+            {
+                if (tensor.Shape.Rank != dimensions.Length || tensor.Shape[axis] != dimensions[axis] || dimensions[axis] <= 0)
+                    throw new InvalidDataException($"Unexpected {arch} tensor shape {tensor.Shape} for '{name}'.");
+                elements = checked(elements * dimensions[axis]);
+            }
+            DType type = tensor.DType;
+            if (type.IsQuantized ? !GgufCodecRegistry.Supports(type) : type != DType.F32 && type != DType.F16 && type != DType.BF16)
+                throw new NotSupportedException($"No CPU GGUF conversion for {type} tensor '{name}'.");
+            if (type.IsQuantized && dimensions[0] % type.BlockElementCount != 0)
+                throw new InvalidDataException($"Tensor '{name}' does not contain whole {type} blocks per row.");
+            long f32 = checked(elements * sizeof(float));
+            long bytes = checked(type.IsQuantized ? elements / type.BlockElementCount * type.BlockByteSize : elements * type.SizeInBytes);
+            if (!parts.TryGetValue(tensor.Part, out long length))
+            {
+                // Obtain the actual already-open mapped length once per shard. GetTensor borrows the address
+                // without reading any payload. MappedFilePages validates the range without touching the pages.
+                if (tensor.AbsoluteOffset < 0) throw Truncated(name);
+                try
+                {
+                    using Tensor view = probe.GetTensor(name);
+                    IReadOnlyList<MappedFileRange> ranges = MappedFilePages.Of([view]);
+                    if (ranges.Count != 1) throw Truncated(name);
+                    length = ranges[0].Mapping.ByteLength;
+                }
+                catch (ArgumentOutOfRangeException)
+                {
+                    throw Truncated(name);
+                }
+                parts.Add(tensor.Part, length);
+            }
+            if (tensor.RelativeOffset < 0 || tensor.AbsoluteOffset < 0 || tensor.AbsoluteOffset > length - bytes)
+                throw Truncated(name);
+            visited++;
+            if (type != DType.F32) widened = checked(widened + f32);
+            return f32;
+        }
+
+        static InvalidDataException Truncated(string name) => new($"GGUF tensor '{name}' extends outside its mapped file.");
+    }
+}

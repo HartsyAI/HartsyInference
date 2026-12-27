@@ -27,6 +27,48 @@ namespace HartsyInference.Engine.Services;
 /// <summary>Opens a Hugging Face safetensors directory for the Text path; the host reference models (DeepSeek-V4.1, ERNIE-5.5, Maxwell, Kimi K3.1, Hy4 Flash, glm5_next), stateful families (LFM3, Spark-X) and MiniMax-M3 are recognised.</summary>
 internal static class HfTextDirectoryLoader
 {
+    /// <summary>Check the actual directory executor before a warm return or replacement. Returns true for
+    /// the dedicated CPU routes whose admission is handled by <see cref="ValidateHostRoute"/>.</summary>
+    internal static bool ValidateDirectoryPolicy(HfCheckpointInfo info, MemoryPolicy limits, string device,
+        string? placement, IReadOnlyList<string> stages)
+    {
+        IReadOnlyList<string> selectors = device.Contains('+') ? device.Split('+') : stages.Count >= 2 ? stages : [device];
+        string[] keys = [.. selectors.Select(BackendFactory.CanonicalDeviceKey)];
+        foreach (string key in keys) MemoryDevices.RequireAllowed(key, limits);
+        bool split = keys.Length > 1;
+        if (split && (!limits.AllowsMultiGpu || keys.Distinct().Count() != keys.Length))
+            throw new ArgumentException("A directory split needs distinct devices and multi-GPU enabled.");
+        if (limits.PrimaryDevice is string primary && keys[0] != primary)
+            throw new ArgumentException($"The first directory stage must run on {primary}.");
+        if (ValidateHostRoute(info, limits, device, placement)) return true;
+
+        // ERNIE's split preloads every routed expert. Its single GPU path and Maxwell instead upload
+        // mapped experts on demand. A GPU selector alone cannot establish a resident execution path.
+        bool ernie = info.ModelType == Ernie5Config.ModelType;
+        bool gpu = keys.Any(static key => key != "cpu");
+        bool preload = gpu && ((split && ernie) || IsErgo(info) || IsNanbeige(info));
+        TextPlacementMode mode = TextPlacementModes.Parse(limits.Mode ?? placement ?? EngineKnobs.TextPlacement.Value);
+        bool layers = split && (ernie || IsErgo(info));
+        bool ranks = split && IsKimiK31(info);
+        if (mode == TextPlacementMode.Offload || limits.SplitRatios is not null
+            || limits.SplitMode is "expert" or "component" || limits.SplitMode == "tensor" && !ranks
+            || limits.SplitMode == "layer" && !layers || mode == TextPlacementMode.Split && !(layers || ranks)
+            || mode == TextPlacementMode.Gpu && (!preload || split))
+            throw new NotSupportedException($"The {info.ModelType} directory cannot execute the requested placement on {device}.");
+
+        if (limits.RamLimitBytes.HasValue || limits.RamReserveBytes > 0 || limits.PinnedRamLimitBytes.HasValue)
+            throw new NotSupportedException($"The {info.ModelType} directory cannot verify RAM or pinned memory limits and reserves.");
+        if (gpu && (limits.VramLimitBytes.HasValue || limits.VramReserveBytes > 0))
+            throw new NotSupportedException($"The {info.ModelType} directory cannot verify VRAM limits and reserves.");
+        if (!preload && !limits.AllowsStorage)
+            throw new NotSupportedException($"The {info.ModelType} directory cannot guarantee execution without rereading mapped weights. Storage offload is disabled.");
+        if (gpu && !preload && !limits.AllowsCpuOffload)
+            throw new NotSupportedException($"The {info.ModelType} directory cannot guarantee GPU-resident weights. CPU offload is disabled.");
+        if (gpu && !preload && IsHostReferenceFamily(info) && (limits.ExpertCacheVramBytes.HasValue || limits.ExpertCacheRamBytes.HasValue))
+            throw new NotSupportedException($"The {info.ModelType} directory cannot enforce expert cache limits.");
+        return false;
+    }
+
     /// <summary>These directory executors always replace the slot backend with a CPU backend.
     /// Validate that route before evicting or reusing a model, even for a slot named after a GPU.</summary>
     internal static bool ValidateHostRoute(HfCheckpointInfo info, MemoryPolicy limits, string device, string? placement)

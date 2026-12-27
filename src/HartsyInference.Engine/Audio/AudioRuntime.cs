@@ -389,7 +389,7 @@ internal sealed class AudioRuntime
         cancel.ThrowIfCancellationRequested();
         if (_memory is not null)
         {
-            ValidateDevice(backend, _memory);
+            MemoryDevices.RequireAllowed(backend.Device.ToString(), _memory);
             if (backend.Device.IsGpu && (!_memory.AllowsCpuOffload || _memory.Mode == "gpu"))
                 throw new NotSupportedException("Audio runners cannot guarantee fully resident GPU weights.");
             if (!_memory.AllowsStorage)
@@ -407,7 +407,7 @@ internal sealed class AudioRuntime
             {
                 foreach (IBackend stage in stages)
                 {
-                    ValidateDevice(stage, _memory);
+                    MemoryDevices.RequireAllowed(stage.Device.ToString(), _memory);
                     if ((!_memory.AllowsMultiGpu || _memory.Mode == "gpu") && stage.DeviceKey != backend.DeviceKey)
                         throw new ArgumentException("The audio placement uses multiple GPUs, which the engine policy disables.");
                 }
@@ -448,14 +448,6 @@ internal sealed class AudioRuntime
         // Some runners stream from the checkpoint. Their full file size is an upper bound on device residency.
         if (_memory?.VramLimitBytes is null && _memory?.VramReserveBytes is null && bytes > limit) return null;
         return MemoryReservation.Acquire([new MemoryClaim(backend.DeviceKey, bytes, limit)], cancel);
-    }
-
-    private static void ValidateDevice(IBackend backend, MemoryPolicy policy)
-    {
-        if (backend.Device.IsCpu && (!policy.AllowsCpuCompute || policy.Mode == "gpu"))
-            throw new ArgumentException("CPU audio execution is disabled by the engine memory policy.");
-        if (backend.Device.IsGpu && policy.Devices is not null && !policy.Devices.Contains(backend.DeviceKey, StringComparer.OrdinalIgnoreCase))
-            throw new ArgumentException($"Audio device {backend.DeviceKey} is outside the permitted GPU list.");
     }
 
     /// <summary>When switching to a different model, drops every other resident pipeline if free host RAM is under its floor or free VRAM is under <see cref="SwitchThresholdBytes"/> for the incoming model's estimated need, keeping the incoming runner (asked for by ITS cache's bare key) and every pinned runner. Same-model repeat requests never evict, so warm generation stays warm. The keep decision has to go through <see cref="AudioJob.Cache"/>: the caches store bare keys, and handing them the prefixed <see cref="AudioJob.ModelKey"/> used to match nothing, so under pressure every switch evicted the model about to run and reloaded it.</summary>

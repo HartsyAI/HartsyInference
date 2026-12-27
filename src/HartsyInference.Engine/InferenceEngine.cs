@@ -175,11 +175,24 @@ public sealed class InferenceEngine : IInferenceEngine
         : this(backendSelector, options)
     {
         ArgumentNullException.ThrowIfNull(backend);
+        if (MemoryPolicy is not null) MemoryDevices.ValidateBackend(backend, MemoryPolicy);
         _backend = backend;
     }
 
     /// <inheritdoc/>
     public string BackendSelector => _backendSelector;
+
+    /// <summary>A bare Vulkan selector ranks devices. Check the selected ordinal for a recipe or its preview.
+    /// Keep an automatic CPU selection identifiable so a request can prohibit that fallback.</summary>
+    internal string PlacementSelector
+    {
+        get
+        {
+            if (BackendFactory.HasExplicitOrdinal(_backendSelector)) return _backendSelector;
+            bool ranked = _backend?.Device.IsVulkan ?? BackendFactory.Resolve(_backendSelector) == "vulkan";
+            return ranked ? EnsureBackend().Device.ToString() : _backendSelector;
+        }
+    }
 
     /// <summary>Original selector before an allow-list selected the initial device. Only an explicit ordinal pins it.</summary>
     internal string RequestedBackend { get; private set; }
@@ -398,7 +411,7 @@ public sealed class InferenceEngine : IInferenceEngine
         string referenceKey = referenceAdapter is null ? "" : $"refadapter:{referenceAdapter};";
         MemoryPolicy memory = MemoryPolicy.Resolve(MemoryPolicy, request?.Memory);
         if (request?.Memory is not null || MemoryPolicy is not null)
-            RecipeMemoryAdmission.ValidatePlacement(memory, _backendSelector, _placement);
+            RecipeMemoryAdmission.ValidatePlacement(memory, PlacementSelector, _placement);
         VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request?.Memory, request?.Vram);
         ImageDefaults defaults = recipe.DefaultsFor(variant);
         MemoryEstimateRequest geometry = new(request?.Width ?? defaults.Width, request?.Height ?? defaults.Height,
@@ -792,7 +805,7 @@ public sealed class InferenceEngine : IInferenceEngine
         string planKey = plan is null ? "" : plan.CacheIdentity;
         MemoryPolicy memory = MemoryPolicy.Resolve(MemoryPolicy, request?.Memory);
         if (request?.Memory is not null || MemoryPolicy is not null)
-            RecipeMemoryAdmission.ValidatePlacement(memory, _backendSelector, _placement);
+            RecipeMemoryAdmission.ValidatePlacement(memory, PlacementSelector, _placement);
         VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request?.Memory, request?.Vram);
         // Duo releases the live session inside its own device gate. A final-lease eviction cannot reenter that gate.
         if (memory.Retention == "unload" && request?.Extra.ContainsKey(DuoRecipePipeline.ConversationKey) == true)
@@ -996,7 +1009,7 @@ public sealed class InferenceEngine : IInferenceEngine
             {
                 if (MemoryPolicy is not null)
                 {
-                    MemoryDevices.RequireAllowed(created.DeviceKey, MemoryPolicy);
+                    MemoryDevices.ValidateBackend(created, MemoryPolicy);
                     if (created.Device.IsCpu && !MemoryPolicy.AllowsCpuFallback && BackendFactory.Kind(_backendSelector) == "auto")
                         throw new ArgumentException("No GPU is available and CPU fallback is disabled.");
                 }
@@ -1035,12 +1048,12 @@ public sealed class InferenceEngine : IInferenceEngine
     /// applied). Null/blank selector = primary.</summary>
     internal IBackend EnsureBackend(string? selector)
     {
-        if (string.IsNullOrWhiteSpace(selector))
+        if (string.IsNullOrWhiteSpace(selector) || selector.Trim().Equals(_backendSelector.Trim(), StringComparison.OrdinalIgnoreCase))
         {
             return EnsureBackend();
         }
         string canonical = MemoryPolicy is null ? CanonicalSelector(selector) : BackendFactory.CanonicalDeviceKey(selector);
-        string primary = MemoryPolicy is null ? CanonicalSelector(_backendSelector) : BackendFactory.CanonicalDeviceKey(_backendSelector);
+        string primary = MemoryPolicy is null ? CanonicalSelector(PlacementSelector) : BackendFactory.CanonicalDeviceKey(PlacementSelector);
         if (canonical.Equals(primary, StringComparison.OrdinalIgnoreCase))
         {
             return EnsureBackend();
@@ -1185,10 +1198,15 @@ public sealed class InferenceEngine : IInferenceEngine
         return ranks;
     }
 
-    /// <summary>Canonical device identity for pooling: resolved kind plus ordinal ("cuda:1", "cuda", "cpu"), so
-    /// "auto", "cuda:0" and "cuda" on a CUDA box all pool to the same backend.</summary>
-    private static string CanonicalSelector(string selector) =>
-        BackendFactory.WithOrdinal(BackendFactory.Resolve(selector), BackendFactory.ParseOrdinal(selector));
+    /// <summary>Pool CUDA zero with bare CUDA. Keep an explicit Vulkan zero pinned even when only
+    /// the request has a policy, since dropping its suffix would rank the devices again.</summary>
+    private static string CanonicalSelector(string selector)
+    {
+        string kind = BackendFactory.Resolve(selector);
+        int ordinal = BackendFactory.ParseOrdinal(selector);
+        return kind == "vulkan" && BackendFactory.HasExplicitOrdinal(selector)
+            ? $"vulkan:{ordinal}" : BackendFactory.WithOrdinal(kind, ordinal);
+    }
 
     /// <summary>Removes from the cache the pipelines a model switch may evict. Explicitly kept pipelines stay. Same-checkpoint
     /// variants (LoRA and component variants) stay cached while the card has room for them beside the incoming model, and

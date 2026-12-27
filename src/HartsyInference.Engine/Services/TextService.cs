@@ -916,7 +916,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Architectures that load on one device only: the state-space models without a layer split and the looped decoders,
     /// neither of which has a layer-split or tensor-parallel path. <c>qwen4exp</c> is an SSM architecture but splits its layers
     /// (<see cref="SsmLanguageModel.SupportsLayerSplit"/>), so it is not single-device-only.</summary>
-    private static bool SingleDeviceOnly(string architecture) =>
+    internal static bool SingleDeviceOnly(string architecture) =>
         (SsmLanguageModel.IsSsmArchitecture(architecture) && !SsmLanguageModel.SupportsLayerSplit(architecture))
         || LoopedLanguageModel.IsLoopedArchitecture(architecture)
         || GgufConfigFactory.RunsLayersInLoops(architecture);
@@ -1384,9 +1384,8 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>Loads a Hugging Face text directory: a host reference model (DeepSeek-V4.1, ERNIE-5.5, Kimi K3.1), a stateful family, or
     /// MiniMax-M3. DeepSeek-V4.1 keeps its weights on the host, so its slot gets a CPU backend whatever device was asked for.</summary>
-    private void LoadHfDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path, MemoryPolicy limits, string? placement, CancellationToken cancel)
+    private void LoadHfDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path, MemoryPolicy limits, CancellationToken cancel)
     {
-        HfTextDirectoryLoader.ValidateHostRoute(checkpoint, limits, deviceKey, placement);
         HfTextDirectoryLoader.RequireSupported(checkpoint);
         bool deepSeek = checkpoint.ModelType == DeepSeekV41Config.ModelType;
         if (KeepsLoadedModel(slot, path, hfDirectory: true))
@@ -2104,9 +2103,15 @@ public sealed partial class TextService : ITextService, IDisposable
         foreach (string key in deviceKey.Split('+')) MemoryDevices.RequireAllowed(key, policy);
         if (!policy.AllowsMultiGpu && ResolveShardDevices(deviceKey).Length > 1)
             throw new ArgumentException("The requested placement uses multiple devices while multi-GPU is disabled.");
-        if (spec.LocalPath is string location && KeepsLoadedModel(slot, location, hfDirectory: Directory.Exists(location)) && slot.PlannedPlacement is { } loaded)
+        if (spec.LocalPath is string location)
         {
-            ValidateReuse(loaded, policy, request);
+            bool warm = KeepsLoadedModel(slot, location, hfDirectory: Directory.Exists(location));
+            if (location.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && File.Exists(location))
+                GgufRouteAdmission.Validate(location, PeekArchitecture(location), deviceKey, ResolveShardDevices(deviceKey),
+                    _engine.Placement.TensorParallelDegree, request, warm ? slot : null);
+            if (warm && slot.Backend is { } active && slot.ExtraStageBackends is null)
+                MemoryDevices.ValidateBackend(active, policy);
+            if (warm && slot.PlannedPlacement is { } loaded) ValidateReuse(loaded, policy, request);
         }
         for (int attempt = 0; ; attempt++)
         {
@@ -2187,10 +2192,11 @@ public sealed partial class TextService : ITextService, IDisposable
             || previous.SplitRatios is not { } applied || !SameRatios(applied, ratios)))
             throw new HartsyInferenceException("The loaded split has different devices or ratios. Unload it before changing the split.");
 
-        // Only the fixed text pipeline will replace the old request's KV, prefill and reserve costs with
-        // current ones. Keep the static checks for deployments, image requests and unprofiled loaders.
-        bool reforecast = loaded.Transformer is not null && loaded.DeviceBudgets?.Count == loaded.Devices.Count
-            && HasTransformerWork(request) && LastImage(request) is null;
+        // Warm hybrid and fixed text requests reprice KV, scratch, casts and headroom under the slot
+        // lock before generation. Keep cold limits for deployment-only calls and unprofiled routes.
+        bool fixedCache = loaded.Transformer is not null && (loaded.CpuTransformer is not null || loaded.DeviceBudgets?.Count == loaded.Devices.Count)
+            && LastImage(request) is null;
+        bool reforecast = HasTransformerWork(request) && (loaded.Hybrid is not null || fixedCache);
         bool profiled = loaded.Hybrid is not null || reforecast;
         long fixedReserve = loaded.Qwen4Stages is null ? TextPlacementPlanner.ReserveBytes : Qwen4PlanSlackBytes;
         long requestedReserve = policy.VramReserveBytes ?? 0;
@@ -2254,6 +2260,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 $"(looked under '{RepoPaths.ModelsRoot()}').");
         if (ProbeHfDirectory(path) is { } hfCheckpoint)
         {
+            HfTextDirectoryLoader.ValidateDirectoryPolicy(hfCheckpoint, policy, deviceKey, request.Placement, ResolveShardDevices(deviceKey));
             if (string.Equals(hfCheckpoint.ModelType, LLM.Models.DeepseekOcr.DeepseekOcrConfig.ModelType, StringComparison.Ordinal) && DeepseekOcrRuntime.Recognizes(path))
             {
                 if (KeepsLoadedModel(slot, path, hfDirectory: true))
@@ -2277,7 +2284,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 LoadMossVl(slot, deviceKey, path, request);
                 return;
             }
-            LoadHfDirectory(slot, deviceKey, hfCheckpoint, path, policy, request.Placement, cancel);
+            LoadHfDirectory(slot, deviceKey, hfCheckpoint, path, policy, cancel);
             return;
         }
         if (KeepsLoadedModel(slot, path, hfDirectory: false))
@@ -2302,11 +2309,25 @@ public sealed partial class TextService : ITextService, IDisposable
         bool genericSplit = !singleDeviceOnly && shardDevices.Length >= 2
             && _engine.Placement.TensorParallelDegree <= 1 && shardDevices.All(static d => BackendFactory.Kind(d) == "cuda");
         long replaceable = genericSplit ? 0 : ReplaceableWeights(slot, deviceKey, path);
-        TextPlacement? placement = genericSplit
-            ? PlanFixedSplit(path, request, shardDevices, deviceKey.Contains('+') ? null : _engine.Placement.ShardRatios)
-            : (hybrid && deviceKey == "cpu") || ((hybrid || !singleDeviceOnly)
-                && architecture0 != LLM.Models.MossVl.MossVlConfig.ModelType && PlacementApplies(deviceKey, path))
-                ? PlanPlacement(deviceKey, path, request, replaceable: replaceable) : null;
+        TextPlacement? placement = null;
+        if (genericSplit)
+            placement = PlanFixedSplit(path, request, shardDevices, deviceKey.Contains('+') ? null : _engine.Placement.ShardRatios);
+        else if (deviceKey == "cpu" && !hybrid && CpuTransformerAdmission.Supports(architecture0, path, request))
+        {
+            try
+            {
+                placement = PlanPlacement(deviceKey, path, request);
+            }
+            catch (NotSupportedException unsupported) when (request.AutoFallbackReason is null
+                && policy.AllowsStorage && policy.RamLimitBytes is null && policy.RamReserveBytes is null)
+            {
+                // Unprofiled variants of an otherwise supported family keep the original CPU guard.
+                Logs.Debug($"[TextService] CPU memory profile unavailable. {unsupported.Message}");
+            }
+        }
+        else if ((hybrid && deviceKey == "cpu") || ((hybrid || !singleDeviceOnly)
+            && architecture0 != LLM.Models.MossVl.MossVlConfig.ModelType && PlacementApplies(deviceKey, path)))
+            placement = PlanPlacement(deviceKey, path, request, replaceable: replaceable);
         if (placement is { Feasible: false }) throw new HartsyInferenceException(placement.Reason);
         TextPlacement? hybridPlan = hybrid ? placement : null;
         if (!qwen4) attempted = (placement, false);
@@ -2408,7 +2429,9 @@ public sealed partial class TextService : ITextService, IDisposable
         // must not reuse them.
         if (slot.ExtraStageBackends is not null)
             DisposeStageBackends(slot);
+        if (policy.Devices is not null || policy.PrimaryDevice is not null) buildSelector = deviceKey;
         IBackend backend = slot.Backend ??= CreateBackendFor(buildSelector);
+        MemoryDevices.ValidateBackend(backend, policy);
         ApplyCacheWeightCastsOverride(slot, request, [backend], placement?.CacheWeightCasts.HasValue == true);
         // A backend that cannot read quantized weights needs them dequantized on the way in. Asking the backend
         // what it supports rather than what class it is means Vulkan gets the right answer the moment it publishes
@@ -2734,7 +2757,7 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>The shard-device list in effect for <paramref name="deviceKey"/>: a request-level <c>"cuda:0+cuda:1"</c> composite wins; else the engine placement's <c>ShardDevices</c> applies to the primary slot; else empty (single-device).</summary>
-    private string[] ResolveShardDevices(string deviceKey)
+    internal string[] ResolveShardDevices(string deviceKey)
     {
         if (deviceKey.Contains('+'))
         {
@@ -3931,7 +3954,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// name. <c>auto</c> is the sharper case: <see cref="CreateBackendFor"/> resolves it and can build a GPU backend,
     /// while <c>auto</c> as a gate ordinal reads as CPU — so the slot would run unserialized against the very device
     /// it shares, and would sit in a second slot beside the concrete key naming that same device.</remarks>
-    private string NormalizeDeviceKey(string? device)
+    internal string NormalizeDeviceKey(string? device)
     {
         if (string.IsNullOrWhiteSpace(device))
             return BackendFactory.CanonicalDeviceKey(PrimaryDeviceKey());

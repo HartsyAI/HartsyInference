@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Runtime;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Services;
@@ -28,7 +29,9 @@ public sealed partial class TextService
             buildSelector = shardDevices[0];
         }
 
+        if (request.Memory is { Devices: not null } or { PrimaryDevice: not null }) buildSelector = deviceKey;
         IBackend backend = slot.Backend ??= CreateBackendFor(buildSelector);
+        if (request.Memory is { } memory) MemoryDevices.ValidateBackend(backend, memory);
         ApplyCacheWeightCastsOverride(slot, request, [backend]);
         return backend;
     }

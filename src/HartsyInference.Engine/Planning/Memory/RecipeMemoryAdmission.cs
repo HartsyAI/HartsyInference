@@ -122,12 +122,7 @@ internal static class RecipeMemoryAdmission
         HostMemoryDevice device, IBackend backend, MemoryPolicy memory, bool singleDevice, bool cached, long idleBytes, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
-        if (memory.Devices is not null || memory.PrimaryDevice is not null)
-        {
-            MemoryDevices.RequireAllowed(backend.DeviceKey, memory);
-            if (memory.PrimaryDevice is string selected && selected != backend.DeviceKey)
-                throw new ArgumentException($"This engine is bound to {backend.DeviceKey}, not the requested {selected}.");
-        }
+        MemoryDevices.ValidateBackend(backend, memory);
         bool limits = RequiresProfile(memory);
         if (cached && !limits) return null;
         long? rawRoom = cached ? null : DeviceRoom(backend, memory, singleDevice, idleBytes);

@@ -17,6 +17,7 @@ public sealed partial class TextService
         TextRequest request = ResolveMemory(input, _engine.MemoryPolicy, primary);
         MemoryPolicy policy = request.Memory ?? new MemoryPolicy();
         string device = NormalizeDeviceKey(request.Device);
+        ValidateCpuSelection(input.Device, _engine.RequestedBackend, device, policy);
         if (input.Device is not null || policy.PrimaryDevice is not null || device.Contains('+')
             || BackendFactory.HasExplicitOrdinal(_engine.RequestedBackend) || BackendFactory.Kind(device) != "cuda"
             || _engine.Placement.ShardDevices.Count > 1 || _engine.Placement.TensorParallelDegree > 1
@@ -27,7 +28,8 @@ public sealed partial class TextService
         string architecture = PeekArchitecture(path);
         bool hybrid = HybridMemoryProfile.Handles(architecture);
         if (!hybrid && (SingleDeviceOnly(architecture) || architecture == LLM.Models.MossVl.MossVlConfig.ModelType)) return request;
-        bool cpu = hybrid && BackendFactory.Kind(_engine.RequestedBackend) == "auto" && policy.AllowsCpuCompute && policy.AllowsCpuFallback;
+        bool cpu = BackendFactory.Kind(_engine.RequestedBackend) == "auto" && policy.AllowsCpuCompute && policy.AllowsCpuFallback
+            && (hybrid || CpuTransformerAdmission.Supports(architecture, path, request));
         if (!cpu && policy.Devices is { Count: 1 }) return request;
 
         // A split is useful only when no allowed card can keep the model resident by itself.
@@ -56,11 +58,28 @@ public sealed partial class TextService
         if (!cpu) return request;
         if (!_slots.TryGetValue("cpu", out TextDeviceSlot? host) || host.LoadedPath != path)
         {
-            TextPlacement fallback = PlanPlacement("cpu", path, request);
-            if (!fallback.Feasible) return request with { CpuRejection = fallback.Reason };
+            try
+            {
+                TextPlacement fallback = PlanPlacement("cpu", path, request);
+                if (!fallback.Feasible) return request with { CpuRejection = fallback.Reason };
+            }
+            catch (NotSupportedException unsupported)
+            {
+                return request with { CpuRejection = unsupported.Message };
+            }
         }
         if (!preview) Logs.Warning($"[TextService] No allowed GPU fits. Using slower CPU execution. {first.Reason}");
         return request with { Device = "cpu", AutoFallbackReason = first.Reason };
+    }
+
+    /// <summary>An explicit CPU selection is distinct from Auto resolving to CPU on a machine without an allowed GPU.</summary>
+    internal static void ValidateCpuSelection(string? requested, string configured, string actual, MemoryPolicy policy)
+    {
+        if (actual != "cpu") return;
+        string selector = string.IsNullOrWhiteSpace(requested) ? configured : requested;
+        if (!policy.AllowsCpuFallback && BackendFactory.Kind(selector) == "auto")
+            throw new ArgumentException("Auto resolved to CPU but CPU fallback is disabled.");
+        MemoryDevices.RequireAllowed(actual, policy);
     }
 
     /// <summary>Consult an idle slot without waiting behind a generation. Never credit another engine or a global pool.</summary>

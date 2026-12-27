@@ -46,13 +46,16 @@ public static class TextPlacementProbe
         probe.Load(path, reuseHeaders: true);
         string arch = probe.Metadata.GetString("general.architecture") ?? "";
         bool hybrid = HybridMemoryProfile.Handles(arch);
+        bool cpu = deviceKey == "cpu";
+        if (cpu)
+            CpuTransformerAdmission.Validate(policy, mode, hybrid || CpuTransformerAdmission.Supports(arch, path, request));
         bool images = request?.Messages.Any(static m => m.Images?.Count > 0 || m.VideoFrames?.Count > 0) == true;
         ImageData? image = hybrid && request is not null ? TextService.LastImage(request) : null;
         HybridMemoryProfile.Projector? projector = hybrid ? HybridMemoryProfile.ReadProjector(path, image is not null) : null;
         bool generic = !SsmLanguageModel.IsSsmArchitecture(arch);
         bool canTokenize = hybrid || (generic && !images
             && (request?.RawTokenIds is not null || probe.Metadata.ContainsKey("tokenizer.ggml.tokens")));
-        bool assumed = !canTokenize || request is null || (request.Messages.Count == 0 && request.RawTokenIds is null);
+        bool assumed = !canTokenize || request is null || (request.Messages.Count == 0 && request.RawTokenIds is null && string.IsNullOrEmpty(request.SystemPrompt));
         int prompt = 0;
         long limit = probe.Metadata.GetUInt32($"{arch}.context_length", uint.MaxValue);
         int? reply = generic ? request?.ForcedTokenIds?.Count ?? request?.MaxTokens : request?.MaxTokens;
@@ -76,11 +79,12 @@ public static class TextPlacementProbe
             int configured = EngineKnobs.TextContextTokens.Value;
             int capacity = TransformerContext.Capacity(request, prompt, limit, configured);
             int baseline = assumed ? contextTokens : configured > 0 ? configured : TextPlacementPlanner.MinContextTokens;
-            contextTokens = Math.Max(capacity, baseline);
+            // The fixed CPU cache allocates exactly this request's rows, including any retention hint.
+            contextTokens = cpu && !assumed ? capacity : Math.Max(capacity, baseline);
         }
         if (hybrid) contextTokens = Math.Max(TextPlacementPlanner.MinContextTokens, contextTokens);
         TextPlacementDemand demand = TextPlacementDemandReader.FromProbe(probe, contextTokens,
-            includeRedundantSplits, KvCaches.F16ForCudaPlacement) with
+            includeRedundantSplits, !cpu && KvCaches.F16ForCudaPlacement) with
         {
             Ratios = policy.SplitRatios,
             RequireAllDevices = requireAllDevices,
@@ -91,7 +95,7 @@ public static class TextPlacementProbe
             // The extra rows requested for retention or teacher forcing are not prompt activations.
             demand = demand with { PrefillBytesBound = checked(demand.PrefillBytesPerToken * Math.Max(1, prompt)) };
         }
-        if (generic)
+        if (generic && !cpu)
             demand = demand with { GroupedWorkspaceBytes = demand.ExpertWindow.GroupedWorkspace(assumed ? contextTokens : prompt) };
         TransformerContext? transformer = generic ? new TransformerContext(limit, demand.LayerCount, contextTokens,
             demand.KvBytesPerToken, demand.PrefillBytesPerToken, demand.PrefillBytes)
@@ -100,15 +104,21 @@ public static class TextPlacementProbe
         long? host = MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes());
         long? commit = MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes());
         if (commit.HasValue) commit = checked(commit + replaceable);
-        bool cpu = deviceKey == "cpu";
+        if (cpu && !hybrid)
+        {
+            if (!generic || !CpuTransformerAdmission.Supports(arch, path, request))
+                throw new NotSupportedException("CPU admission has no profile for this GGUF architecture or vision sidecar.");
+            return CpuTransformerAdmission.Plan(CpuTransformerProfile.Read(probe), transformer!.Value, policy,
+                host, commit, assumed ? null : prompt, reply, request?.AutoFallbackReason,
+                transformer.Value.RetentionCopyBytes(request, contextTokens, prompt,
+                    EngineKnobs.PrefixCacheHeadroomTokens.Value, EngineKnobs.PrefixCacheMaxBytes.Value));
+        }
         BackendCapabilities capabilities = singleBackend?.Capabilities
             ?? new BackendCapabilities { Name = cpu ? "cpu" : "cuda", SupportsQuantized = !cpu };
         HybridMemoryProfile? profile = hybrid ? HybridMemoryProfile.Read(probe, capabilities, contextTokens, projector, image)
             with { Growth = (initial, copied) } : null;
         if (cpu && profile is { } hostModel)
         {
-            if (!policy.AllowsCpuCompute || mode != TextPlacementMode.Auto || policy.SplitMode is not null)
-                throw new NotSupportedException("The CPU backend cannot execute a forced GPU placement.");
             long load = checked(hostModel.Conversion + hostModel.Mapped);
             long run = checked(hostModel.Execution + hostModel.Mapped
                 + hostModel.ExtraForPeak(hostModel.HostKvPerToken, contextTokens, Math.Max(hostModel.TowerWorkspace, demand.PrefillBytesPerToken * Math.Max(1, prompt))));
@@ -246,7 +256,7 @@ public static class TextPlacementProbe
                 .OrderByDescending(static g => g.FreeMemoryBytes).ThenBy(static g => g.Ordinal))
                 devices.Add(Read(gpu));
         }
-        return Evaluate();
+        return IncludeCpuRejection(Evaluate(), request?.CpuRejection);
 
         TextPlacementDevice Read(GpuTopologyInfo gpu)
         {

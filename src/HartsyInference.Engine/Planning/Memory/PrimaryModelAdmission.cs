@@ -36,7 +36,7 @@ internal static class PrimaryModelAdmission
         if (deferBackend) return;
 
         IBackend backend = engine.Backend;
-        MemoryDevices.ValidatePlacement(policy, backend.DeviceKey, PlacementConfig.Single);
+        MemoryDevices.ValidateBackend(backend, policy);
         if (backend.Device.IsCpu && !policy.AllowsCpuFallback && kind == "auto")
             throw new ArgumentException("No GPU is available and CPU fallback is disabled.");
         if (!preview && gpuBound && backend.Device.IsGpu)

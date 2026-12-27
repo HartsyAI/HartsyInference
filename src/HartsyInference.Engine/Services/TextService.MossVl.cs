@@ -133,7 +133,7 @@ public sealed partial class TextService
     }
 
     /// <summary>Refuses a request with video for a model that has no video input, rather than answering as if there were none.</summary>
-    private static void RequireNoVideo(TextRequest request)
+    internal static void RequireNoVideo(TextRequest request)
     {
         foreach (TextMessage m in request.Messages)
         {

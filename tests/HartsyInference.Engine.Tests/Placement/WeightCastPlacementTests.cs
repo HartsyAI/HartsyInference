@@ -125,6 +125,12 @@ public sealed class WeightCastPlacementTests
         TextPlacement Run(long held, bool? force = null) => TextService.ForecastHybridRun(loaded,
             new MemoryPolicy { VramLimit = "4GiB" }, 8, 8, 512, 8192, 512, false, true, false, 4 * GiB, 0, Reserve,
             castsHeld: held, cacheWeightCasts: force);
+        MemoryPolicy policy = new() { VramLimit = "4GiB", RamLimit = "1GiB" };
+        TextRequest generation = new() { Messages = [], RawTokenIds = [1], MaxTokens = 8, Memory = policy };
+        // ValidateReuse is called first by both the preview and actual load dispatch.
+        TextService.ValidateReuse(loaded, policy, generation);
+        Assert.Throws<HartsyInferenceException>(() => TextService.ValidateReuse(loaded, policy, new TextRequest { Messages = [] }));
+        Assert.Throws<HartsyInferenceException>(() => TextService.ValidateReuse(loaded, policy, generation with { Placement = "offload" }));
         Assert.True(Run(512 * MiB).Feasible);
         Assert.False(Run(512 * MiB).CacheWeightCasts);
         Assert.False(Run(512 * MiB + 1).Feasible);

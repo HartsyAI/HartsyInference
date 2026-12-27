@@ -23,6 +23,26 @@ internal readonly record struct TransformerContext(long Limit, int Layers, int P
         return Math.Max((int)tokens + 1, hint);
     }
 
+    /// <summary>Extra bytes beyond a fresh cache while TextGenerationPipeline.Retain copies a shorter
+    /// prefix. A stop or cancellation can commit any length from the end of prefill through the final
+    /// token. Retain discards an over-budget target before copying, and never copies into an equal size.</summary>
+    internal long RetentionCopyBytes(TextRequest? request, int rows, int prompt, int headroom, long maxBytes, long retained = 0)
+    {
+        if (request?.PrefixCacheKey is not { Length: > 0 } || KvPerRow <= 0 || maxBytes < KvPerRow) return 0;
+        long minimum = (long)prompt + Math.Max(0, headroom);
+        long maximum = Math.Min(maxBytes / KvPerRow, minimum + (request.ForcedTokenIds?.Count ?? request.MaxTokens));
+        long CopyRows(long capacity)
+        {
+            long target = Math.Min(capacity - 1, maximum);
+            return target >= minimum ? target : 0;
+        }
+
+        // A cache already large enough can be reused in place instead. Its bytes are resident and
+        // it needs only the copy, so charge just the excess over the fresh allocation budget.
+        long extra = Math.Max(CopyRows(rows), CopyRows(retained / KvPerRow) - rows);
+        return checked(extra * KvPerRow);
+    }
+
     /// <summary>KV follows the actual cuts; prefill workspace is used independently on each stage.</summary>
     internal long StageBytes(TextPlacement plan, int index, int rows, long prefill)
     {

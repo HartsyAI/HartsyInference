@@ -178,6 +178,9 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
     /// <summary>Fixed KV cache and prefill costs of a generic CUDA text pipeline.</summary>
     internal TransformerContext? Transformer { get; init; }
 
+    /// <summary>F32 CPU transformer conversion and execution lifetimes, excluding the fixed KV cache.</summary>
+    internal CpuTransformerProfile? CpuTransformer { get; init; }
+
     /// <summary>Immutable loader facts reused after construction without reopening the checkpoint.</summary>
     internal HybridMemoryProfile? Hybrid { get; init; }
 

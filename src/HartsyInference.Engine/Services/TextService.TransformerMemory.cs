@@ -46,6 +46,11 @@ public sealed partial class TextService
                 ShouldInjectToolPrompt(request, raw, model.Template), model.Architecture);
             prompt = PromptBuilder.BuildPromptIds(generation, model.Tokenizer, model.Template).Length;
         }
+        if (loaded.CpuTransformer is not null)
+            return CpuTransformerAdmission.Forecast(loaded, request, prompt, EngineKnobs.TextContextTokens.Value,
+                MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()),
+                MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), slot.RetainedKvBytes, assumed,
+                EngineKnobs.PrefixCacheHeadroomTokens.Value, EngineKnobs.PrefixCacheMaxBytes.Value);
         long?[] free = new long?[loaded.Devices.Count];
         DeviceMemoryUsage[] usage = new DeviceMemoryUsage[free.Length];
         for (int i = 0; i < free.Length; i++)
