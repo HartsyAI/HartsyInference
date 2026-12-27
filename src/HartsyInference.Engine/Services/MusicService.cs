@@ -77,7 +77,7 @@ public sealed partial class MusicService : IMusicService
         string key = checkpointKey + loadContext.CacheSuffix();
         IReadOnlyDictionary<string, string>? plainNotes = PlainNotes(request);
 
-        bool musicGen = backend.Device.IsCpu && HasMusicGenProfile(selector);
+        bool profiled = backend.Device.IsCpu && HasMusicProfile(selector);
         AudioJob job = Job(key, checkpointKey, loadContext, request, FootprintOf(descriptor, request));
         return _engine.AudioRuntime.RunWithLoadAsync(backend, job, (ct, _) => FlushOnFailure(throttle, async () =>
         {
@@ -85,8 +85,8 @@ public sealed partial class MusicService : IMusicService
             StagedProgress staged = new StagedProgress(RunStages(descriptor, request, resident), throttle);
             if (!resident)
                 staged.Report(MusicStageNames.Loading, 0, 1);
-            using MusicGenRun? admission = musicGen && !resident ? new MusicGenRun(_engine, request, ct) : null;
-            MusicLoadContext context = admission is null ? loadContext : loadContext with { BeforeMusicGenLoad = admission.BeforeLoad };
+            using MusicRun? admission = profiled && !resident ? new MusicRun(_engine, request, ct) : null;
+            MusicLoadContext context = admission is null ? loadContext : loadContext with { BeforeMusicLoad = admission.BeforeLoad };
             Task<IMusicRunner> Load(CancellationToken token)
             {
                 Task<IMusicRunner> loading = LoadRunner(descriptor, context, selector, token);
@@ -97,7 +97,7 @@ public sealed partial class MusicService : IMusicService
             MusicRequest run = await WithDecoderAsync(descriptor, checkedRequest.DecoderName, request, ct).ConfigureAwait(false);
             return Render(runner, backend, run, staged, ct, key, wavFormat, ignored, scoreWarnings, plainNotes, descriptor.StageSchema);
         }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null,
-            reserveResident: musicGen ? ct => ReserveResidentMusicGen(key, request, ct) : null);
+            reserveResident: profiled ? ct => ReserveResidentMusic(key, request, ct) : null);
     }
 
     /// <summary>Synthesizes <paramref name="request"/> on the loaded runner and wraps the audio as the result: the one render every music run ends in, with or without the score steps.</summary>
@@ -358,8 +358,8 @@ public sealed partial class MusicService : IMusicService
     {
         if (request.Memory is null && _engine.MemoryPolicy is null) return request;
         MemoryPolicy memory = _engine.ResolvePrimaryMemory(request.Memory);
-        if (memory.RamLimitBytes is long limit && HasMusicGenProfile(selector) && !_engine.PrimaryIsGpu)
-            CheckMusicGenLimit(selector, request, memory, limit);
+        if (memory.RamLimitBytes is long limit && HasMusicProfile(selector) && !_engine.PrimaryIsGpu)
+            CheckMusicLimit(selector, request, memory, limit);
         AudioPlacement.Validate(_engine, memory, MusicCatalog.Resolve(selector.Id).SupportsLayerSharding);
         return request with { Memory = memory };
     }

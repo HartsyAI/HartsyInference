@@ -3,7 +3,6 @@ using HartsyInference.Audio.Models.Codecs;
 using HartsyInference.Audio.Models.Codecs.EnCodec;
 using HartsyInference.Audio.Models.Music;
 using HartsyInference.Audio.Pipelines;
-using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
@@ -13,14 +12,14 @@ using HartsyInference.ModelAssets.SafeTensors;
 namespace HartsyInference.Engine.Audio;
 
 /// <summary>Retained host weights and decoder workspace for the CPU MusicGen and AudioGen runners.</summary>
-internal sealed record MusicGenHostProfile(long MappedBytes, long FusedBytes, IReadOnlyList<string> Fusions)
+internal sealed record MusicGenHostProfile(long MappedBytes, long FusedBytes, IReadOnlyList<string> Fusions) : MusicHostProfile(MappedBytes)
 {
     internal const string Small = "facebook/musicgen-small";
 
     /// <summary>AudioGen eagerly owns its source tensors as well as the split and cast copies.</summary>
     internal long MaterializedBytes { get; init; }
 
-    internal long OwnedBytes => checked(MaterializedBytes + FusedBytes);
+    internal override long OwnedBytes => checked(MaterializedBytes + FusedBytes);
 
     /// <summary>Largest live F32 widening for one AudioGen decoder FFN during incremental decoding.</summary>
     internal long DecoderCastBytes { get; init; }
@@ -118,7 +117,7 @@ internal sealed record MusicGenHostProfile(long MappedBytes, long FusedBytes, IR
     }
 
     /// <summary>Budget the decoder's full self-attention KV cache on every request, regardless of cache hits.</summary>
-    internal (int Batch, int Capacity, PartialHostAdmission Admission) Plan(MusicRequest request)
+    internal override (int Batch, int Capacity, PartialHostAdmission Admission) Plan(MusicRequest request)
     {
         MusicGenConfig config = AudioGen ? MusicGenConfig.AudioGen : MusicGenConfig.Small;
         (_, int capacity, int batch) = MusicGenPipeline.Geometry(config, MusicCatalog.Seconds(request, AudioGen),
@@ -136,28 +135,11 @@ internal sealed record MusicGenHostProfile(long MappedBytes, long FusedBytes, IR
         return (batch, capacity, new PartialHostAdmission(name, weights, workspace, phase, false));
     }
 
-    internal MemoryFit Preview(MusicRequest request, HostMemoryReading machine, MemoryPolicy memory, VramTier tier, bool cached, bool assumed)
-    {
-        (int batch, int capacity, PartialHostAdmission admission) = Plan(request);
-        string reason = (AudioGen
+    protected override string FamilyId => AudioGen ? "audiogen" : "musicgen";
+
+    protected override string Describe(MusicRequest request) =>
+        (AudioGen
             ? "CPU AudioGen minimum includes source tensors, converted weights, EnCodec fusions and decoder KV and FFN casts. "
             : "CPU MusicGen minimum includes EnCodec weight fusion and decoder self-attention KV. ")
             + "Loading scratch, text encoding, cross-attention and audio decoding peaks are unknown.";
-        MemoryFit fit = admission.Preview(machine, memory, tier, cached, reason);
-        HostMemoryFit host = fit.Host!;
-        long required = checked(host.Load!.RequiredBytes + admission.WorkspaceBytes);
-        MusicWorkspaceBudget music = new(batch, capacity, admission.WorkspaceBytes, required, admission.Phase!)
-        {
-            Cached = cached, AssumedDefaults = assumed,
-        };
-        return fit with
-        {
-            Host = host with { Music = music },
-            Estimate = new MemoryEstimate
-            {
-                FamilyId = AudioGen ? "audiogen" : "musicgen", Accuracy = MemoryEstimateAccuracy.HeaderOnly,
-                Phases = [new MemoryPhase(MemoryComponent.Stage, checked(MappedBytes + OwnedBytes), admission.WorkspaceBytes, OwnedBytes, Streamable: MappedBytes > 0)],
-            },
-        };
-    }
 }

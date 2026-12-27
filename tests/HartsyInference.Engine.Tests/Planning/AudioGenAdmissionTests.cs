@@ -170,7 +170,7 @@ public sealed class AudioGenAdmissionTests
         int runs = 0;
         engine.MusicInternal.RunnerLoader = (_, context, _, _) =>
         {
-            context.BeforeMusicGenLoad!(profile);
+            context.BeforeMusicLoad!(profile);
             long cold = profile.OwnedBytes + Kv + Ffn;
             Assert.Equal((ram + cold, commit + cold), MemoryReservation.PendingHost());
             return Task.FromResult<IMusicRunner>(new MusicRunner(MusicGenConfig.AudioGen.CodecSampleRate, (_, _, _, _) =>
@@ -178,7 +178,7 @@ public sealed class AudioGenAdmissionTests
                 long workspace = ++runs * Kv + Ffn;
                 Assert.Equal((ram + workspace, commit + workspace), MemoryReservation.PendingHost());
                 return MusicAudio.Mono([0.25f, -0.25f]);
-            }) { MusicGenInventory = profile });
+            }) { HostProfile = profile });
         };
         await engine.Music.GenerateAsync(Spec, Work);
         engine.MusicInternal.AudioGenInventoryReader = () => throw new InvalidOperationException("Reread");

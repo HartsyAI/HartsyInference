@@ -484,13 +484,13 @@ internal sealed class AudioRuntime
     internal (bool Cached, long ForecastBytes, long? HeldBytes)? PreviewWeights(AudioJob job) => PreviewWeights(job, out _);
 
     /// <summary>Inspect the cached runner identity without waiting for generation or opening a backend.</summary>
-    internal (bool Cached, MusicGenHostProfile? Profile)? PreviewMusicGen(string key)
+    internal (bool Cached, MusicHostProfile? Profile)? PreviewMusic(string key)
     {
         if (!_genLock.Wait(0)) return null;
         try
         {
             IMusicRunner? runner = Music.Resident(key);
-            return (runner is not null, (runner as MusicRunner)?.MusicGenInventory);
+            return (runner is not null, (runner as MusicRunner)?.HostProfile);
         }
         finally
         {

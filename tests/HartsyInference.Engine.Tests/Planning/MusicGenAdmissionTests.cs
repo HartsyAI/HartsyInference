@@ -221,14 +221,14 @@ public sealed class MusicGenAdmissionTests
         engine.MusicInternal.RunnerLoader = (_, context, _, _) =>
         {
             loads++;
-            context.BeforeMusicGenLoad!(Profile);
+            context.BeforeMusicLoad!(Profile);
             long cold = Cache + Profile.FusedBytes;
             Assert.Equal((host + cold, commit + cold), MemoryReservation.PendingHost());
             MusicRunner runner = new(8000, (_, _, _, _) =>
             {
                 Assert.Equal((host + Cache, commit + Cache), MemoryReservation.PendingHost());
                 return MusicAudio.Mono([0.25f, -0.25f]);
-            }) { MusicGenInventory = Profile };
+            }) { HostProfile = Profile };
             return Task.FromResult<IMusicRunner>(runner);
         };
         await engine.Music.GenerateAsync(Spec, Work);
@@ -262,11 +262,11 @@ public sealed class MusicGenAdmissionTests
         ReleaseProbe released = new();
         engine.MusicInternal.RunnerLoader = (_, context, _, cancel) =>
         {
-            context.BeforeMusicGenLoad!(Profile);
+            context.BeforeMusicLoad!(Profile);
             stop.Cancel();
             if (!completedLoad) return Task.FromCanceled<IMusicRunner>(cancel);
             return Task.FromResult<IMusicRunner>(new MusicRunner(8000, (_, _, _, _) => throw new InvalidOperationException("Unexpected synthesis"),
-                released) { MusicGenInventory = Profile });
+                released) { HostProfile = Profile });
         };
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.Music.GenerateAsync(Spec, Work, cancel: stop.Token));
         Assert.Equal(completedLoad ? 1 : 0, released.Count);
@@ -291,10 +291,10 @@ public sealed class MusicGenAdmissionTests
         ReleaseProbe released = new(fail: retention == "keep");
         engine.MusicInternal.RunnerLoader = (_, context, _, _) =>
         {
-            context.BeforeMusicGenLoad!(Profile);
+            context.BeforeMusicLoad!(Profile);
             MusicRunner runner = new(8000, (_, _, _, _) => throw new InvalidOperationException("Unexpected synthesis"), released)
             {
-                MusicGenInventory = Profile,
+                HostProfile = Profile,
             };
             return Task.FromResult<IMusicRunner>(runner);
         };

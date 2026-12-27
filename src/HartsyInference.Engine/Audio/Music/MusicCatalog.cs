@@ -41,7 +41,7 @@ internal static class MusicCatalog
         CacheKey = selector => ResolveMusicGenRepo(selector.Variant),
         ResolveFiles = (selector, cancel) => ResolveMusicGenFilesAsync(ResolveMusicGenRepo(selector.Variant), audioGen: false, cancel),
         LoadAsync = (context, selector, cancel) => LoadMusicGenFamilyAsync(ResolveMusicGenRepo(selector.Variant), audioGen: false, cancel,
-            context.Backend.Device.IsCpu ? context.BeforeMusicGenLoad : null),
+            context.Backend.Device.IsCpu ? context.BeforeMusicLoad : null),
         Stages = _ => [(MusicStageNames.Tokens, 1)],
     };
 
@@ -52,7 +52,7 @@ internal static class MusicCatalog
         CacheKey = _ => AudioGenInventory.Medium,
         ResolveFiles = (_, cancel) => ResolveMusicGenFilesAsync(AudioGenInventory.Medium, audioGen: true, cancel),
         LoadAsync = (context, _, cancel) => LoadMusicGenFamilyAsync(AudioGenInventory.Medium, audioGen: true, cancel,
-            context.Backend.Device.IsCpu ? context.BeforeMusicGenLoad : null),
+            context.Backend.Device.IsCpu ? context.BeforeMusicLoad : null),
         Stages = _ => [(MusicStageNames.Tokens, 1)],
     };
 
@@ -150,7 +150,7 @@ internal static class MusicCatalog
 
     /// <summary>Loads a MusicGen-family checkpoint (decoder + EnCodec + T5 conditioner).</summary>
     private static async Task<IMusicRunner> LoadMusicGenFamilyAsync(string repo, bool audioGen, CancellationToken cancel,
-        Action<MusicGenHostProfile>? beforeLoad = null)
+        Action<MusicHostProfile>? beforeLoad = null)
     {
         using LoadScope scope = new();
         MusicGenHostProfile? inventory = null;
@@ -276,7 +276,7 @@ internal static class MusicCatalog
 
         MusicRunner runner = new(config.CodecSampleRate, Synth, pipeline, textEncoder, tokenizer, fusions, decoderLoader, codecLoader, textLoader)
         {
-            MusicGenInventory = inventory,
+            HostProfile = inventory,
         };
         scope.Commit();
         return runner;

@@ -20,6 +20,10 @@ internal static class StableAudioMusicModel
 {
     private const string Repo = "FastVideo/stable-audio-open-small-Diffusers";
     private const string T5Repo = "google-t5/t5-base";
+    private const string Transformer = "transformer/diffusion_pytorch_model.safetensors";
+    private const string Vae = "vae/diffusion_pytorch_model.safetensors";
+    private const string Conditioner = "conditioner/diffusion_pytorch_model.safetensors";
+    private const string T5 = "model.safetensors";
 
     private static readonly (string Name, double Weight)[] Weights = [(MusicStageNames.Denoise, 95), (MusicStageNames.Decode, 5)];
 
@@ -37,13 +41,28 @@ internal static class StableAudioMusicModel
     private static Action<int, int>? DecodeParts(StagedProgress? progress)
         => progress is null ? null : (done, total) => progress.Report(MusicStageNames.Decode, done, total);
 
+    /// <summary>Only inspect installed files. Repository downloads and link maintenance belong to the loader.</summary>
+    internal static StableAudioHostProfile? ReadSmallInventory()
+    {
+        string folder = AudioModelCache.RepoDirectoryPath(Repo, "music");
+        string text = AudioModelCache.RepoDirectoryPath(T5Repo, "music");
+        string? dit = AudioModelCache.FindLocalFile(folder, Transformer, []);
+        string? vae = AudioModelCache.FindLocalFile(folder, Vae, []);
+        string? cond = AudioModelCache.FindLocalFile(folder, Conditioner, []);
+        string? t5 = AudioModelCache.FindLocalFile(text, T5, []);
+        if (dit is null || vae is null || cond is null || t5 is null) return null;
+        return StableAudioHostProfile.Read(SafeTensorHeaderReader.Read(dit).Tensors, SafeTensorHeaderReader.Read(vae).Tensors,
+            SafeTensorHeaderReader.Read(cond).Tensors, SafeTensorHeaderReader.Read(t5).Tensors);
+    }
+
     private static async Task<IMusicRunner> LoadAsync(MusicLoadContext context, AudioModelSelector selector, CancellationToken cancel)
     {
-        Task<string> ditPath = AudioModelCache.GetAsync(Repo, "transformer/diffusion_pytorch_model.safetensors", category: "music", ct: cancel);
-        Task<string> vaePath = AudioModelCache.GetAsync(Repo, "vae/diffusion_pytorch_model.safetensors", category: "music", ct: cancel);
-        Task<string> condPath = AudioModelCache.GetAsync(Repo, "conditioner/diffusion_pytorch_model.safetensors", category: "music", ct: cancel);
-        Task<string> t5Path = AudioModelCache.GetAsync(T5Repo, "model.safetensors", category: "music", ct: cancel);
+        Task<string> ditPath = AudioModelCache.GetAsync(Repo, Transformer, category: "music", ct: cancel);
+        Task<string> vaePath = AudioModelCache.GetAsync(Repo, Vae, category: "music", ct: cancel);
+        Task<string> condPath = AudioModelCache.GetAsync(Repo, Conditioner, category: "music", ct: cancel);
+        Task<string> t5Path = AudioModelCache.GetAsync(T5Repo, T5, category: "music", ct: cancel);
         await Task.WhenAll(ditPath, vaePath, condPath, t5Path).ConfigureAwait(false);
+        cancel.ThrowIfCancellationRequested();
 
         using LoadScope scope = new();
         SafeTensorsLoader ditLoader = scope.Add(new SafeTensorsLoader()), vaeLoader = scope.Add(new SafeTensorsLoader());
@@ -51,6 +70,15 @@ internal static class StableAudioMusicModel
         ditLoader.Load(ditPath.Result);
         vaeLoader.Load(vaePath.Result);
         condLoader.Load(condPath.Result);
+        SafeTensorsLoader t5Loader = scope.Add(new SafeTensorsLoader());
+        t5Loader.Load(t5Path.Result);
+        StableAudioHostProfile? inventory = null;
+        if (context.Backend.Device.IsCpu && context.BeforeMusicLoad is { } admit)
+        {
+            inventory = StableAudioHostProfile.Read(ditLoader.Descriptors, vaeLoader.Descriptors, condLoader.Descriptors, t5Loader.Descriptors);
+            if (inventory is not null) admit(inventory);
+        }
+        cancel.ThrowIfCancellationRequested();
         (StableAudioPipeline pipeline, StableAudioDit dit, OobleckVae vae) = BuildSmall(
             context.Backend, ditLoader.GetAllTensors(), vaeLoader.GetAllTensors(), condLoader.GetAllTensors());
         scope.Add(pipeline);
@@ -58,8 +86,7 @@ internal static class StableAudioMusicModel
         scope.Add(vae);
         StableAudioDitConfig config = dit.Config;
 
-        SafeTensorsLoader t5Loader = scope.Add(new SafeTensorsLoader());
-        t5Loader.Load(t5Path.Result);
+        cancel.ThrowIfCancellationRequested();
         T5TextEncoder textEncoder = scope.Add(new T5TextEncoder(T5TextEncoderConfig.T5Base));
         textEncoder.LoadWeights(t5Loader.GetAllTensors());
         T5Tokenizer tokenizer = scope.Add(new T5Tokenizer(maxLength: config.PromptTokens));
@@ -83,7 +110,8 @@ internal static class StableAudioMusicModel
             }
         }
 
-        IMusicRunner runner = new MusicRunner(config.SampleRate, Synth, pipeline, vae, dit, textEncoder, tokenizer, ditLoader, vaeLoader, condLoader, t5Loader);
+        IMusicRunner runner = new MusicRunner(config.SampleRate, Synth, pipeline, vae, dit, textEncoder, tokenizer,
+            ditLoader, vaeLoader, condLoader, t5Loader) { HostProfile = inventory };
         scope.Commit();
         return runner;
     }
