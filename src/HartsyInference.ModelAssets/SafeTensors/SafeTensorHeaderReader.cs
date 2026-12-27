@@ -122,8 +122,11 @@ public static class SafeTensorHeaderReader
         };
     }
 
-    private static Dictionary<string, string> ReadMetadata(JsonElement element, string path)
+    private static Dictionary<string, string>? ReadMetadata(JsonElement element, string path)
     {
+        // The reference reader treats a null optional map (as in SpectroStream's encoder state) as absent.
+        if (element.ValueKind == JsonValueKind.Null)
+            return null;
         if (element.ValueKind != JsonValueKind.Object)
             throw new HartsyInferenceException($"Safetensors header of '{path}': __metadata__ is not an object.");
         Dictionary<string, string> metadata = [];
