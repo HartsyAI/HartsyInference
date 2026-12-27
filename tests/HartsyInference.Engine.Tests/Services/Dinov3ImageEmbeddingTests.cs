@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Reflection;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Planning.Memory;
@@ -22,6 +24,63 @@ public sealed class Dinov3ImageEmbeddingTests(ITestOutputHelper output)
 
     private static ModelSpec Spec(string id, string? path = null) =>
         new() { Requested = id, Catalog = ModelCatalog.Find(id), Modality = Modality.Vision, LocalPath = path };
+
+    public class HeaderOnlyDevice : DispatchProxy
+    {
+        internal DeviceKind Device { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
+        {
+            "get_Device" => Device,
+            "get_DeviceKey" => Device.ToString(),
+            nameof(IDisposable.Dispose) => null,
+            _ => throw new InvalidOperationException($"Unexpected backend operation before header validation: {targetMethod?.Name}"),
+        };
+    }
+
+    [Theory]
+    [InlineData("cpu")]
+    [InlineData("cuda")]
+    [InlineData("vulkan")]
+    public async Task PositiveShapeWithAnEmptySpanFailsBeforeWideningOnEveryBackend(string kind)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.safetensors");
+        try
+        {
+            byte[] header = """{"embeddings.cls_token":{"dtype":"F16","shape":[1,1,1024],"data_offsets":[0,0]}}"""u8.ToArray();
+            using (BinaryWriter writer = new(File.Create(path)))
+            {
+                writer.Write((long)header.Length);
+                writer.Write(header);
+            }
+            IBackend device = DispatchProxy.Create<IBackend, HeaderOnlyDevice>();
+            DeviceKind target = kind switch
+            {
+                "cuda" => DeviceKind.Cuda(61276),
+                "vulkan" => DeviceKind.Vulkan(61276),
+                _ => DeviceKind.Cpu,
+            };
+            ((HeaderOnlyDevice)device).Device = target;
+            using InferenceEngine engine = new(device, target.ToString());
+            engine.HostMemoryProbe = () => throw new InvalidOperationException("The invalid header precedes admission.");
+            ModelSpec spec = Spec(Id, path);
+            if (target.IsGpu)
+            {
+                MemoryFit forecast = await engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(1, 1));
+                Assert.Equal(MemoryFitVerdict.Unknown, forecast.Verdict);
+                await Assert.ThrowsAsync<NotSupportedException>(() => engine.Vision.RunAsync(spec,
+                    Image with { Memory = new MemoryPolicy { VramLimit = "1GiB" } }));
+            }
+            InvalidDataException error = await Assert.ThrowsAsync<InvalidDataException>(() => engine.Vision.RunAsync(spec, Image));
+            Assert.Contains("embeddings.cls_token", error.Message);
+            Assert.Contains("byte length", error.Message);
+            Assert.Equal(0, engine.VisionInternal.CachedModelCount);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
 
     [Theory]
     [InlineData(Id)]

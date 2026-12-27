@@ -7,11 +7,9 @@ using HartsyInference.Vision.Dinov3;
 
 namespace HartsyInference.Engine.Planning.Memory;
 
-/// <summary>Standalone DINOv3 ViT-L/16 on CPU, one image at the encoder's native resolution.</summary>
+/// <summary>Standalone DINOv3 GELU encoders, one image at native resolution. Only the CPU peak is profiled.</summary>
 internal sealed class Dinov3MemoryProfile
 {
-    private const string Family = "dinov3-vitl16";
-
     // Allow for native allocation rounding, tensor metadata and CPU dispatch outside the tensor shapes.
     private const long AllocatorMargin = 4L << 20;
     private readonly long _borrowedBytes;
@@ -19,6 +17,7 @@ internal sealed class Dinov3MemoryProfile
 
     private Dinov3MemoryProfile(long mapped, long borrowed, long owned, Dinov2Preset preset)
     {
+        Preset = preset;
         MappedBytes = mapped;
         OwnedBytes = owned;
         _borrowedBytes = borrowed;
@@ -29,11 +28,14 @@ internal sealed class Dinov3MemoryProfile
         // The encoder stays loaded. Folding two phases with the same weights would duplicate them on a keep policy.
         Estimate = new MemoryEstimate
         {
-            FamilyId = Family,
+            FamilyId = preset.Name[(preset.Name.LastIndexOf('/') + 1)..],
             Accuracy = MemoryEstimateAccuracy.Recipe,
             Phases = [new MemoryPhase(MemoryComponent.Stage, borrowed + owned, Math.Max(conversion, WorkingBytes), 0, false)],
         };
     }
+
+    /// <summary>The same validated dimensions drive both the workspace and the loaded encoder.</summary>
+    internal Dinov2Preset Preset { get; }
 
     /// <summary>File bytes consumed by the encoder, including sources that become reclaimable after conversion.</summary>
     internal long MappedBytes { get; }
@@ -60,18 +62,23 @@ internal sealed class Dinov3MemoryProfile
         return Read(loader.Descriptors);
     }
 
-    /// <summary>Standalone embedding accepts only the native ViT-L/16 preset.</summary>
+    /// <summary>A local HF checkpoint can identify a smaller plain GELU tower. A named model still checks its preset.</summary>
     internal static Dinov3MemoryProfile Read(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors)
     {
-        Dinov2Preset preset = Dinov2Preset.V3Large16;
-        (long mapped, long borrowed, long owned) = ReadWeights(descriptors, preset, Family, "ViT-L/16");
+        (long mapped, long borrowed, long owned) = Inspect(descriptors, null, "Standalone embedding",
+            "ViT-S/16, ViT-B/16 or ViT-L/16", out Dinov2Preset preset);
         return new Dinov3MemoryProfile(mapped, borrowed, owned, preset);
     }
 
     /// <summary>Uses the encoder's own key, preset and shape checks on lazy tensors without reading any weight data.
     /// Consumers with different forward passes share only the weight accounting.</summary>
     internal static (long Mapped, long Borrowed, long Owned) ReadWeights(
-        IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors, Dinov2Preset expected, string family, string variant)
+        IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors, Dinov2Preset expected, string family, string variant) =>
+        Inspect(descriptors, expected, family, variant, out _);
+
+    private static (long Mapped, long Borrowed, long Owned) Inspect(
+        IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors, Dinov2Preset? expected, string family, string variant,
+        out Dinov2Preset preset)
     {
         ArgumentNullException.ThrowIfNull(descriptors);
         Dictionary<string, Tensor> shapes = new(StringComparer.Ordinal);
@@ -83,30 +90,43 @@ internal sealed class Dinov3MemoryProfile
                 // SafeTensorsLoader accepts header stubs, but the CPU kernels need complete extents.
                 if (source.ByteLength != Tensor.ComputeByteSize(source.Shape, source.DType))
                     throw new InvalidDataException($"DINOv3 tensor '{name}' has an invalid byte length.");
+                if (name == "embeddings.register_tokens" && source.Shape.Rank < 2
+                    || name is ("embeddings.cls_token" or "embeddings.patch_embeddings.weight") && source.Shape.Rank == 0)
+                    throw new InvalidDataException($"DINOv3 tensor '{name}' cannot identify a preset with shape {source.Shape}.");
                 SafeTensorDTypes.ThrowIfNotMaterialisable(source.DType, name, family);
                 Tensor shape = new(source.Shape, DType.F32);
                 shapes.Add(name, shape);
                 sources.Add(shape, source);
             }
 
-            Dinov2Preset preset = Dinov2Preset.FromDinov3Weights(shapes, expected.ImageSize);
-            if (preset != expected)
+            preset = Dinov2Preset.FromDinov3Weights(shapes, (expected ?? Dinov2Preset.V3Large16).ImageSize);
+            if (expected is null
+                ? preset != Dinov2Preset.V3Small16 && preset != Dinov2Preset.V3Base16 && preset != Dinov2Preset.V3Large16
+                : preset != expected)
                 throw new NotSupportedException($"{family} requires DINOv3 {variant}. This checkpoint is {preset.Name}.");
 
             using Dinov3VisionEncoder encoder = new(preset);
             encoder.LoadWeights(shapes);
+            bool smaller = expected is null && preset != Dinov2Preset.V3Large16;
             long mapped = 0, borrowed = 0, owned = 0;
             foreach (Tensor weight in encoder.EnumerateWeights())
             {
                 SafeTensorDescriptor source = sources[weight];
-                mapped += source.ByteLength;
+                mapped = checked(mapped + source.ByteLength);
                 if (source.DType == DType.F32)
-                    borrowed += source.ByteLength;
-                else if (source.DType.IsFloatingPoint || source.DType == DType.F64)
-                    owned += Tensor.ComputeByteSize(source.Shape, DType.F32);
+                    borrowed = checked(borrowed + source.ByteLength);
+                else if (source.DType == DType.F16 || source.DType == DType.BF16
+                    || !smaller && (source.DType.IsFloatingPoint || source.DType == DType.F64))
+                    owned = checked(owned + Tensor.ComputeByteSize(source.Shape, DType.F32));
                 else
-                    throw new NotSupportedException($"DINOv3 CPU memory planning cannot verify '{source.Name}' in {source.DType}.");
+                    throw new NotSupportedException($"DINOv3 cannot verify '{source.Name}' in {source.DType}.");
+                sources.Remove(weight);
             }
+            // Do not accept unknown projections, extra blocks or quantization sidecars on the new paths.
+            if (smaller)
+                foreach (SafeTensorDescriptor unused in sources.Values)
+                    if (unused.Name != "embeddings.mask_token")
+                        throw new NotSupportedException($"Unexpected DINOv3 {preset.Name} tensor '{unused.Name}'.");
             return (mapped, borrowed, owned);
         }
         finally

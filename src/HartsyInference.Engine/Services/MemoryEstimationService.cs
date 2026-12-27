@@ -78,7 +78,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request))
         {
             PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true, vram: request.Vram, profiledCpu: true);
-            return Task.FromResult(_engine.VisionInternal.Dinov3Estimate(spec.LocalPath!));
+            return Task.FromResult(_engine.VisionInternal.Dinov3Estimate(spec));
         }
         if (spec.Modality is Modality.Vision or Modality.Embedding)
             throw new NotSupportedException(PrimaryModelAdmission.MissingProfile(spec.Modality));
@@ -123,7 +123,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true,
                 vram: request.Vram, profiledCpu: profiled);
             if (profiled)
-                return Task.FromResult(_engine.VisionInternal.AssessDinov3(spec.LocalPath!,
+                return Task.FromResult(_engine.VisionInternal.AssessDinov3(spec,
                     MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory), cancel));
             return Task.FromResult(new MemoryFit
             {

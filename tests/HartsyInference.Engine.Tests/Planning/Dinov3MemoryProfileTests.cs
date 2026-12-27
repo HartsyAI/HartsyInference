@@ -2,8 +2,11 @@ using System.Globalization;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Vision.Dinov3;
 
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
 
@@ -168,37 +171,85 @@ public sealed class Dinov3MemoryProfileTests
         Assert.Contains(key, Assert.Throws<NotSupportedException>(() => Dinov3MemoryProfile.Read(header)).Message);
     }
 
-    private static Dictionary<string, SafeTensorDescriptor> Header(DType dtype)
+    [Theory]
+    [InlineData(384, "dinov3-vits16")]
+    [InlineData(768, "dinov3-vitb16")]
+    public void LocalPlainTowersUseTheirOwnPresetAndCannotSatisfyTheNamedLargeModel(int width, string id)
+    {
+        Dictionary<string, SafeTensorDescriptor> header = Header(DType.F32, width, 12);
+        Dinov3MemoryProfile profile = Dinov3MemoryProfile.Read(header);
+        ModelSpec local = new() { Requested = "clip", Modality = Modality.Vision, LocalPath = "local.safetensors" };
+        Assert.Same(profile, VisionService.SelectDinov3(local, profile));
+        ModelSpec large = local with { Requested = "dinov3-vitl16" };
+        Assert.Contains("ViT-L/16", Assert.Throws<NotSupportedException>(() => VisionService.SelectDinov3(large, profile)).Message);
+        Assert.Equal(id, profile.Estimate.FamilyId);
+        Assert.Equal(224, profile.Preset.ImageSize);
+        Assert.Equal(12, profile.Preset.NumLayers);
+        Assert.False(profile.Preset.GatedMlp);
+        Assert.Equal(Margin + sizeof(float) * (3L * 224 * 224 + 2 * 201 * 64 + 11 * 201 * width), profile.WorkingBytes);
+
+        // The actual loader accepts these shapes. Lazy F32 tensors borrow their own identity without payloads.
+        Dictionary<string, Tensor> shapes = header.ToDictionary(p => p.Key, p => new Tensor(p.Value.Shape, DType.F32));
+        try
+        {
+            using Dinov3VisionEncoder encoder = new(profile.Preset);
+            encoder.LoadWeights(shapes);
+            Assert.Equal(width, encoder.HiddenSize);
+            Assert.Equal(201, encoder.SequenceLength);
+            Assert.Equal(encoder.EnumerateWeights().Sum(w => w.ElementCount * sizeof(float)), profile.MappedBytes);
+            Dinov3MemoryProfile half = Dinov3MemoryProfile.Read(Header(DType.F16, width, 12));
+            Assert.Equal(profile.MappedBytes, half.OwnedBytes);
+            Assert.Equal(profile.MappedBytes / 2, half.MappedBytes);
+            HostMemoryReading room = new(4L << 30, half.PeakBytes, half.OwnedBytes + half.WorkingBytes);
+            Assert.Equal(MemoryFitVerdict.Resident, half.Assess(room, new(), VramTier.Auto, false, true).Verdict);
+            Assert.Equal(MemoryFitVerdict.Infeasible, half.Assess(room with { AvailableCommitBytes = room.AvailableCommitBytes - 1 },
+                new(), VramTier.Auto, false, true).Verdict);
+        }
+        finally
+        {
+            foreach (Tensor tensor in shapes.Values) tensor.Dispose();
+        }
+
+        Replace(header, "layer.0.attention.k_proj.bias", DType.F32, width);
+        Assert.Throws<NotSupportedException>(() => Dinov3MemoryProfile.Read(header));
+        header.Remove("layer.0.attention.k_proj.bias");
+        Replace(header, "layer.11.mlp.up_proj.weight", DType.F8E4M3, 4 * width, width);
+        Assert.Throws<NotSupportedException>(() => Dinov3MemoryProfile.Read(header));
+        Replace(header, "layer.11.mlp.up_proj.weight", DType.F16, width, 4 * width);
+        Assert.Throws<InvalidDataException>(() => Dinov3MemoryProfile.Read(header));
+    }
+
+    private static Dictionary<string, SafeTensorDescriptor> Header(DType dtype, int width = 1024, int layers = 24)
     {
         Dictionary<string, SafeTensorDescriptor> result = new(StringComparer.Ordinal);
         void Add(string name, params long[] shape) => Replace(result, name, dtype, shape);
 
-        Add("embeddings.patch_embeddings.weight", 1024, 3, 16, 16);
-        Add("embeddings.patch_embeddings.bias", 1024);
-        Add("embeddings.cls_token", 1, 1, 1024);
-        Add("embeddings.register_tokens", 1, 4, 1024);
-        Add("embeddings.mask_token", 1, 1, 1024);
-        for (int layer = 0; layer < 24; layer++)
+        Add("embeddings.patch_embeddings.weight", width, 3, 16, 16);
+        Add("embeddings.patch_embeddings.bias", width);
+        Add("embeddings.cls_token", 1, 1, width);
+        Add("embeddings.register_tokens", 1, 4, width);
+        Add("embeddings.mask_token", 1, 1, width);
+        for (int layer = 0; layer < layers; layer++)
         {
             string prefix = $"layer.{layer}.";
             foreach (string projection in new[] { "q", "k", "v", "o" })
             {
-                Add($"{prefix}attention.{projection}_proj.weight", 1024, 1024);
-                if (projection != "k") Add($"{prefix}attention.{projection}_proj.bias", 1024);
+                Add($"{prefix}attention.{projection}_proj.weight", width, width);
+                if (projection != "k") Add($"{prefix}attention.{projection}_proj.bias", width);
             }
             for (int norm = 1; norm <= 2; norm++)
             {
-                Add($"{prefix}norm{norm}.weight", 1024);
-                Add($"{prefix}norm{norm}.bias", 1024);
-                Add($"{prefix}layer_scale{norm}.lambda1", 1024);
+                Add($"{prefix}norm{norm}.weight", width);
+                Add($"{prefix}norm{norm}.bias", width);
+                Add($"{prefix}layer_scale{norm}.lambda1", width);
             }
-            Add(prefix + "mlp.up_proj.weight", 4096, 1024);
-            Add(prefix + "mlp.up_proj.bias", 4096);
-            Add(prefix + "mlp.down_proj.weight", 1024, 4096);
-            Add(prefix + "mlp.down_proj.bias", 1024);
+            Add(prefix + "mlp.up_proj.weight", 4 * width, width);
+            Add(prefix + "mlp.up_proj.bias", 4 * width);
+            Add(prefix + "mlp.down_proj.weight", width, 4 * width);
+            Add(prefix + "mlp.down_proj.bias", width);
         }
-        Add("norm.weight", 1024);
-        Add("norm.bias", 1024);
+        Add("norm.weight", width);
+        Add("norm.bias", width);
         return result;
     }
 

@@ -239,7 +239,7 @@ public sealed partial class VisionService : IVisionService, IDisposable
             ?? throw new FileNotFoundException(
                 $"No checkpoint found for model '{id}'. Supply its local path, or select a catalog id with "
                 + "auto-download assets.");
-        if (dinov3) return new VisionResult { Embedding = EmbedDinov3(path, request, cancel) };
+        if (dinov3) return new VisionResult { Embedding = EmbedDinov3(spec, request, cancel) };
         return id switch
         {
             "siglip" => new VisionResult { Embedding = EmbedSiglip(path, request) },

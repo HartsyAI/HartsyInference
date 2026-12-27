@@ -80,7 +80,7 @@ Here `views` is a folder containing two images. In the native memory plan, use `
 
 Auto checks RAM and commit again before the forward pass. Insufficient space for the known allocations stops the request. A larger explicit RAM limit or a positive reserve still cannot be guaranteed because the encoder, managed cache and allocator peaks are unknown. Use `request.memory.retention` set to `unload` to release the model and mapping after a successful CPU call.
 
-Standalone DINOv3 ViT-L/16 on CPU checks the mapped checkpoint, persistent F32 conversions and memory for one 224-pixel encoder input. Use the same host limits in both commands. A successful response to a native request with `request.memory.retention` set to `unload` releases that encoder and its mapping. This profile covers one image. It does not size GPU runs or 3D conditioning.
+Standalone DINOv3 on CPU checks the mapped checkpoint, persistent F32 conversions and memory for one 224-pixel encoder input. The named `dinov3-vitl16` model requires ViT-L/16. A local checkpoint identified as DINOv3 can also use the ViT-S/16 and ViT-B/16 GELU presets with F32, F16 or BF16 weights. Use the same host limits in both commands. A successful response to a native request with `request.memory.retention` set to `unload` releases that encoder and its mapping. This profile covers one image. It does not size GPU runs or 3D conditioning.
 
 ```shell
 hartsy memory plan --modality vision -m dinov3-vitl16 --model-path model.safetensors --width 224 --height 224 --backend cpu --ram-limit 2GiB --ram-reserve 256MiB

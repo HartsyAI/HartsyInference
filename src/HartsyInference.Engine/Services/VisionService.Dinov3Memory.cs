@@ -14,7 +14,8 @@ namespace HartsyInference.Engine.Services;
 public sealed partial class VisionService
 {
     /// <summary>F32 views borrow the mapping until all encoder storage has been released.</summary>
-    private sealed record Dinov3Entry(Dinov3VisionEncoder Encoder, SafeTensorsLoader Mapping, Dinov3MemoryProfile? Profile) : IDisposable
+    private sealed record Dinov3Entry(Dinov3VisionEncoder Encoder, SafeTensorsLoader Mapping, Dinov3MemoryProfile Profile,
+        (long Length, DateTime Written) Stamp) : IDisposable
     {
         public void Dispose()
         {
@@ -40,19 +41,46 @@ public sealed partial class VisionService
         return BackendFactory.Kind(_engine.BackendSelector) is not ("cuda" or "vulkan") && Backend.Device.IsCpu;
     }
 
-    internal MemoryEstimate Dinov3Estimate(string path)
+    private static (long Length, DateTime Written) Dinov3Stamp(string path)
     {
-        lock (_dinov3Lock)
-            return _dinov3Cache.GetValueOrDefault(path)?.Profile?.EstimateFor(cached: true) ?? Dinov3MemoryProfile.Read(path).Estimate;
+        FileInfo file = new(path);
+        return (file.Length, file.LastWriteTimeUtc);
     }
 
-    internal MemoryFit AssessDinov3(string path, MemoryPolicy policy, CancellationToken cancel)
+    /// <summary>A path detected as DINOv3 can supply a smaller encoder, even under the CLI's default clip selector.
+    /// A request for the catalog ViT-L/16 must still match it, including on a warm hit.</summary>
+    internal static Dinov3MemoryProfile SelectDinov3(ModelSpec spec, Dinov3MemoryProfile profile)
+    {
+        if (string.Equals(spec.Catalog?.Id ?? spec.Requested, Dinov3Id, StringComparison.OrdinalIgnoreCase)
+            && profile.Preset != Dinov2Preset.V3Large16)
+            throw new NotSupportedException($"{Dinov3Id} requires DINOv3 ViT-L/16. This checkpoint is {profile.Preset.Name}.");
+        return profile;
+    }
+
+    private (Dinov3MemoryProfile Profile, bool Cached) PreviewDinov3(ModelSpec spec)
+    {
+        string path = spec.LocalPath!;
+        Dinov3Entry? loaded = _dinov3Cache.GetValueOrDefault(path);
+        if (loaded is not null && loaded.Stamp != Dinov3Stamp(path)) loaded = null;
+        return (SelectDinov3(spec, loaded?.Profile ?? Dinov3MemoryProfile.Read(path)), loaded is not null);
+    }
+
+    internal MemoryEstimate Dinov3Estimate(ModelSpec spec)
+    {
+        lock (_dinov3Lock)
+        {
+            (Dinov3MemoryProfile profile, bool cached) = PreviewDinov3(spec);
+            return profile.EstimateFor(cached);
+        }
+    }
+
+    internal MemoryFit AssessDinov3(ModelSpec spec, MemoryPolicy policy, CancellationToken cancel)
     {
         lock (_dinov3Lock)
         {
             cancel.ThrowIfCancellationRequested();
-            Dinov3MemoryProfile? loaded = _dinov3Cache.GetValueOrDefault(path)?.Profile;
-            return Assess(loaded ?? Dinov3MemoryProfile.Read(path), policy, loaded is not null, HostMemoryReading.Read());
+            (Dinov3MemoryProfile profile, bool cached) = PreviewDinov3(spec);
+            return Assess(profile, policy, cached, _engine.HostMemoryProbe());
         }
     }
 
@@ -69,7 +97,7 @@ public sealed partial class VisionService
 
     /// <summary>Use one open mapping for the CPU header check and the actual weights. Keep the per-model
     /// lock across the forward pass, without holding the shared vision cache lock at the device gate.</summary>
-    private float[] EmbedDinov3(string path, VisionRequest request, CancellationToken cancel)
+    private float[] EmbedDinov3(ModelSpec spec, VisionRequest request, CancellationToken cancel)
     {
         lock (_dinov3Lock)
         {
@@ -77,7 +105,11 @@ public sealed partial class VisionService
             IBackend backend = Backend;
             PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory, vram: request.Vram, profiledCpu: backend.Device.IsCpu);
             MemoryPolicy policy = MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory);
+            string path = spec.LocalPath!;
+            (long Length, DateTime Written) stamp = Dinov3Stamp(path);
             Dinov3Entry? entry = _dinov3Cache.GetValueOrDefault(path);
+            Dinov3Entry? stale = entry is not null && entry.Stamp != stamp ? entry : null;
+            if (stale is not null) entry = null;
             bool cached = entry is not null;
             bool completed = false;
             SafeTensorsLoader? mapping = null;
@@ -88,12 +120,14 @@ public sealed partial class VisionService
                 {
                     mapping = new SafeTensorsLoader();
                     mapping.Load(path);
+                    if (stamp != Dinov3Stamp(path))
+                        throw new HartsyInferenceException("The DINOv3 checkpoint changed while opening it. Retry with the completed file.");
                 }
-                Dinov3MemoryProfile? profile = entry?.Profile;
+                // GPU execution also widens mapped tensors on the host. Validate their spans before taking any views.
+                Dinov3MemoryProfile profile = SelectDinov3(spec, entry?.Profile ?? Dinov3MemoryProfile.Read(mapping!));
                 if (backend.Device.IsCpu)
                 {
-                    profile ??= Dinov3MemoryProfile.Read(mapping!);
-                    HostMemoryReading raw = HostMemoryReading.Read();
+                    HostMemoryReading raw = _engine.HostMemoryProbe();
                     MemoryFit fit = Assess(profile, policy, cached, raw);
                     if (fit.Verdict is MemoryFitVerdict.Infeasible or MemoryFitVerdict.Unknown)
                         throw new HartsyInferenceException(fit.Reason);
@@ -102,13 +136,13 @@ public sealed partial class VisionService
                 if (entry is null)
                 {
                     cancel.ThrowIfCancellationRequested();
-                    entry = LoadDinov3(mapping!, profile);
+                    entry = LoadDinov3(mapping!, profile, stamp);
                     mapping = null;
-                    if (profile is not null)
+                    if (lease is not null)
                     {
                         // The conversion peak has ended. Keep only the forward charges pending.
                         long forward = profile.EstimateFor(cached: true).PeakResidentBytes - profile.OwnedBytes;
-                        lease!.Materialized("host", profile.PeakBytes - forward);
+                        lease.Materialized("host", profile.PeakBytes - forward);
                         lease.Materialized("commit", profile.OwnedBytes);
                     }
                 }
@@ -116,8 +150,15 @@ public sealed partial class VisionService
                 float[] result;
                 using (DeviceGate.Acquire(backend, cancel))
                 {
-                    profile?.RecheckForward(lease!, HostMemoryReading.Read(), policy, OperatingSystem.IsWindows());
+                    if (lease is not null)
+                        profile.RecheckForward(lease, _engine.HostMemoryProbe(), policy, OperatingSystem.IsWindows());
                     result = EncodeDinov3(backend, entry.Encoder, request.Image, cancel);
+                    if (stale is not null && backend.Device.IsGpu) backend.FreeWeights(stale.Encoder.EnumerateWeights());
+                }
+                if (stale is not null)
+                {
+                    lock (_embedLock) _dinov3Cache.Remove(path);
+                    stale.Dispose();
                 }
                 if (!cached && policy.Retention != "unload")
                 {
@@ -155,18 +196,14 @@ public sealed partial class VisionService
         return PoolImageCls(hidden);
     }
 
-    private static Dinov3Entry LoadDinov3(SafeTensorsLoader loader, Dinov3MemoryProfile? profile)
+    private static Dinov3Entry LoadDinov3(SafeTensorsLoader loader, Dinov3MemoryProfile profile, (long Length, DateTime Written) stamp)
     {
         IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
-        Dinov2Preset expected = Dinov2Preset.V3Large16;
-        Dinov2Preset preset = Dinov2Preset.FromDinov3Weights(weights, expected.ImageSize);
-        if (preset != expected)
-            throw new NotSupportedException($"{Dinov3Id} requires DINOv3 ViT-L/16. This checkpoint is {preset.Name}.");
-        Dinov3VisionEncoder encoder = new(preset);
+        Dinov3VisionEncoder encoder = new(profile.Preset);
         try
         {
             encoder.LoadWeights(weights);
-            return new Dinov3Entry(encoder, loader, profile);
+            return new Dinov3Entry(encoder, loader, profile, stamp);
         }
         catch
         {
