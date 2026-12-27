@@ -476,7 +476,7 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Vision | 24 | 1 | 0 | 27 | 52 |
 | VoiceConvert | 2 | 0 | 0 | 0 | 2 |
 | World | 0 | 0 | 0 | 7 | 7 |
-| Total | 65 | 2 | 13 | 244 | 324 |
+| Total | 68 | 2 | 13 | 241 | 324 |
 
 Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
 

@@ -1,11 +1,29 @@
 """Coverage checks for the offline replay report."""
 
+import csv
 import unittest
 
 import followup
 
 
 class FollowupTests(unittest.TestCase):
+    def test_published_modality_counts_match_deduplicated_csv_results(self):
+        catalog, _ = followup.read_catalog()
+        with (followup.HERE / "FOLLOWUP.csv").open(encoding="utf-8-sig", newline="") as source:
+            rows = [followup.Row(**row) for row in csv.DictReader(source)]
+        table = followup.coverage_table(catalog, rows)
+        self.assertTrue(table.endswith(f"| {len(catalog)} |"))
+        report = (followup.HERE / "VERIFICATION.md").read_text(encoding="utf-8")
+        self.assertEqual(followup.update_table(report, table), report,
+                         "Run python -B tools/MemoryCampaign/followup.py --table-only after updating results.")
+
+    def test_table_update_refuses_to_replace_neighboring_prose(self):
+        table = followup.coverage_table({("Image", "model", ""): "completed"}, [])
+        self.assertIn("| Total | 1 | 0 | 0 | 0 | 1 |", table)
+        for report in ("", table + "\n" + table, table + "\nAdditional text\n\nNext"):
+            with self.assertRaises(ValueError):
+                followup.update_table(report, table)
+
     def test_retries_and_checkpoint_aliases_count_once_per_modality_and_catalog_variant(self):
         catalog = {
             ("Text", "demo", ""): "completed",

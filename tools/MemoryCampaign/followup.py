@@ -137,10 +137,7 @@ def untried_by_resolution(catalog, resolutions, rows):
                    if status == "unexecuted" and key not in attempted)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directories", type=Path, nargs="*", default=DEFAULTS)
-    args = parser.parse_args()
+def read_catalog():
     with (HERE / "COVERAGE.csv").open(encoding="utf-8-sig", newline="") as source:
         catalog = {}
         resolutions = {}
@@ -150,7 +147,51 @@ def main():
                 raise ValueError("Duplicate original catalog key.")
             catalog[key] = row["WorktreeCLI"]
             resolutions[key] = row["Resolution"]
-    rows, pending = summarize(catalog, args.directories)
+    return catalog, resolutions
+
+
+def coverage_table(catalog, rows):
+    """One row per modality, including all retries and the frozen baseline."""
+    counts = modality_coverage(catalog, rows)
+    totals = [sum(column) for column in zip(*counts.values())]
+    lines = [
+        "| Modality | Output | Unsuccessful | Preflight only | Untried | Total |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for name, values in [*counts.items(), ("Total", totals)]:
+        lines.append("| " + " | ".join(map(str, [name, *values, sum(values)])) + " |")
+    return "\n".join(lines)
+
+
+def update_table(document, table):
+    header = table.splitlines()[0]
+    if document.count(header) != 1:
+        raise ValueError("Expected one follow-up modality table.")
+    before, _, rest = document.partition(header)
+    old, separator, after = rest.partition("\n\n")
+    lines = old.splitlines()
+    if (not separator or len(lines) < 3 or not lines[-1].startswith("| Total |")
+            or any(not line.startswith("|") or line.count("|") != 7 for line in lines[1:])):
+        raise ValueError("Expected the complete follow-up table, ending in Total.")
+    return before + table + separator + after
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directories", type=Path, nargs="*")
+    parser.add_argument("--table-only", action="store_true",
+                        help="Update the verification table from the published CSVs without local reports.")
+    args = parser.parse_args()
+    catalog, resolutions = read_catalog()
+    if args.table_only:
+        if args.directories:
+            parser.error("--table-only reads the published reports, not case directories.")
+        with (HERE / "FOLLOWUP.csv").open(encoding="utf-8-sig", newline="") as source:
+            rows = [Row(**row) for row in csv.DictReader(source)]
+        doc = HERE / "VERIFICATION.md"
+        doc.write_text(update_table(doc.read_text(encoding="utf-8"), coverage_table(catalog, rows)), encoding="utf-8")
+        return
+    rows, pending = summarize(catalog, args.directories or DEFAULTS)
     if not rows:
         parser.error("No finished cases found. Previous report left intact.")
     with (HERE / "FOLLOWUP.csv").open("w", encoding="utf-8", newline="") as target:
@@ -164,9 +205,7 @@ def main():
     print(f"Original {len(prior)}/{len(catalog)}. Combined {len(prior.union(passed))}/{len(catalog)}.")
     for resolution, total in sorted(untried_by_resolution(catalog, resolutions, rows).items()):
         print(f"Untried ({resolution}) = {total}")
-    print("Modality | Completed | Unsuccessful | Preflight only | Untried | Total")
-    for modality, counts in modality_coverage(catalog, rows).items():
-        print(modality, *counts, sum(counts), sep=" | ")
+    print(coverage_table(catalog, rows))
 
 
 if __name__ == "__main__":
