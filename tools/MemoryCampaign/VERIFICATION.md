@@ -159,9 +159,23 @@ The Grog3D CPU preprocessing check matched all 1,900,498 O-Voxel cells and 5,701
 
 Two CPU checks used the installed music model components without generating audio. The Magenta RT3 MusicCoCa tokenizer, mapping stages and discrete style tokens passed three upstream comparisons. Maximum raw, mapped and normalized embedding differences were 1.91 × 10⁻⁵, 1.03 × 10⁻⁵ and 6.85 × 10⁻⁷. Peak working set was 801,808,384 bytes. YuE2 native and Comfy adapter layouts produced identical deltas for 196 split weights and identical BF16 results on 21 merged projections from layers 0, 13 and 27. Peak working set was 955,269,120 bytes.
 
+## Refreshed inventory on December 27
+
+A new walk at `b16a2da55` found 8,377 supported-extension paths and 7,646 physical files, with no traversal errors. Compared with the first snapshot, 196 identities were new or changed in size and 224 build artifacts were absent. The 13 new JiT-World Ref2VA-r128 shards all passed header inspection. The scanner reused matching successful non-GGUF entries by identity, path, length and modification time. It re-read every GGUF. For each identity below only its last result counts.
+
+| Reader outcome | Files |
+|---|---:|
+| Accepted headers, including 120 GGUF files | 7,135 |
+| Unrecognized layout, 495 binary files and four Python environment files | 499 |
+| Safetensors header errors | 12 |
+
+The 12 errors include four empty files, three 3-byte test files, two truncated benchmark files, two files with an invalid header length and one SpectroStream state file with non-object metadata. An accepted header can describe one component, one shard or a test fixture and does not establish that the file holds usable weights.
+
+Across three roots the catalog returned 877 unresolved entries, 8 with incomplete assets, 35 resolved without an estimate, 30 estimates and 25 unavailable estimates. Twenty-three unavailable estimates were for mesh models. Bernini lacked a profile for conditioning and merged adapters. FastFrames-S used an archive that the generic weight estimator could not read. The later host load check below uses its actual generator loader.
+
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 145 results, 52 finished with an output, 88 could not start under current host pressure, three stopped when available RAM dropped during a run, and two timed out. The completed rows cover 33 catalog keys. Twenty-three had no completed CLI run in the original snapshot, bringing combined coverage to 57 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 156 results, 61 finished with an output, 90 could not start under current host pressure, three stopped when available RAM dropped during a run, and two timed out. The completed rows cover 33 catalog keys. Twenty-three had no completed CLI run in the original snapshot, bringing combined coverage to 57 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
 
 The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Untried includes keys without a resolved local checkpoint. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
@@ -212,6 +226,55 @@ The new `warm-asr` check on the CPU repeated this fixture twice in one process p
 DistilWhisper ran with 14 GiB free at launch as the minimum for this separate check. The warm forecast fell from 3,065,518,080 bytes to 39,895,040 because conversions were already resident. After the final unload the next preview reported a cold runner, yet private memory was still 3,074,895,872 bytes. Dropping a model reference does not immediately return the managed heap to Windows. The table uses process-reported working set peaks. The external sampler overflowed a 32-bit counter on this run, so no sampled private peak is reported for it.
 
 For Whisper Small the second cold run retained 1,055,670,272 working-set bytes at return. The following warm run unloaded its runner and left 90,292,224 bytes. The observed decrease of 965,378,048 bytes is close to the 966,995,880-byte mapping. Process readings include runtime activity and cannot establish that every page belonged to the mapping.
+
+### Additional speech checkpoints
+
+The CPU run of Whisper Medium took 194.118 s and peaked at 3,535,663,104 bytes. Medium.en took 159.606 s and peaked at 3,534,036,992 bytes. Both matched the earlier Whisper Small transcript byte for byte. The two variants used their own local release directories.
+
+The streaming transcription service completed all seven additional selectors below on the same short speech clip. Six transcripts matched Whisper Small. Distil Large v3 matched Whisper Tiny instead. This comparison checks output stability on one clip. It does not establish recognition quality, the maximum duration of a stream or an incremental latency bound.
+
+| Streaming variant | Wall seconds | Peak working set in bytes |
+|---|---:|---:|
+| small | 25.315 | 1,207,824,384 |
+| small.en | 56.293 | 1,211,502,592 |
+| medium | 225.173 | 3,541,098,496 |
+| medium.en | 117.230 | 3,541,880,832 |
+| distil-large-v3.5 | 199.693 | 3,161,305,088 |
+| distil-large-v3 | 108.622 | 4,709,117,952 |
+| large-v3-turbo | 100.123 | 5,030,387,712 |
+
+### Additional component checks
+
+These offline CPU tests used existing local weights with two logical processors. Peak working set is for the test process. These results are separate from CLI completion and GPU verification.
+
+| Component | Check | Wall seconds | Peak working set in bytes |
+|---|---|---:|---:|
+| Ming-Image BF16 VAE | Tiled and whole RGBA at 32 × 32 and finite output at 48 × 48 | 10.125 | 538,185,728 |
+| Wan 2.1 VAE | Nine frames, streaming encode and decode matched whole clip within 10⁻⁵ | 23.516 | 1,813,458,944 |
+| Wan 2.1 BF16 VAE | Latent and decoded pixels matched F32 copies exactly | 27.485 | 2,182,770,688 |
+| Hunyuan3D-Omni control encoder | Four branches matched a local PyTorch calculation, maximum relative RMS 2.35 × 10⁻⁷ | 3.641 | 134,983,680 |
+| Universal Brain Base | Eight EEG windows, maximum token error 6.10 × 10⁻⁵ | 150.234 | 922,214,400 |
+| FLUX.2 BF16 VAE | Two decodes matched a local Diffusers 0.35.1 F32 reference, relative RMS 1.71 × 10⁻⁶ | 12.234 | 616,976,384 |
+| FLUX.2 F32 VAE | Two decodes matched the corresponding reference, relative RMS 1.72 × 10⁻⁶ | 8.047 | 521,302,016 |
+| SilentCipher | Recovered an embedded payload from 2 s of speech at 44.1 kHz | 30.062 | 594,714,624 |
+
+The five-second SilentCipher run reached the 135 s timeout with 822,353,920 bytes of peak working set. The 48 kHz check remains open. The Omni comparison checks the encoder formula with the same staged weights and omits full mesh generation.
+
+### FastFrames-S training archive
+
+With the existing `framewise-2step.pt`, local sidecars and scaled FP8 umT5, the CPU preview for 832 × 480 and five frames reported at least 13,128,904,448 bytes through the first prompt plus 7,683,820,289 bytes of mapped files. Both preview and a real generation request with a 1 GiB RAM limit refused an 11.23 GiB shortfall. The worker exited in 883 ms. The uncapped forecast remains unknown. Frame KV placement, activation buffers and the full generation peak still depend on execution.
+
+| Allocation | Predicted retained bytes | Predicted load peak in isolation | Actual tensor bytes |
+|---|---:|---:|---:|
+| Generator, F16 host staging for GPU | 2,837,993,600 | 2,892,837,888 | 2,837,993,600 |
+| Generator, F32 for CPU | 5,675,987,200 | 5,675,987,200 | 5,675,987,200 |
+| KV refiner | 1,384,824,320 | 1,389,530,624 | 1,384,824,320 |
+| Pixel decoder | 255,492,096 | 255,657,984 | 255,492,096 |
+| CPU Wan patch copy | 393,216 | 393,216 | Tiny fixture only |
+| Scaled FP8 umT5 F32 copies | 4,201,594,880 | 4,201,594,880 | 4,201,594,880 |
+| umT5 first prompt bias | 1,610,612,736 | — | Tiny fixture only |
+
+The generator test loaded the 825 selected tensors twice in one process. Peak working sets were 3,223,154,688 and 6,008,954,880 bytes for F16 and F32. After the two disposals the working set fell to 330,571,776 and 331,694,080 bytes. F16 loading checks staging only. The two companion loaders ran together in a separate process with 2,940,133,376 bytes peak working set and 2,021,232,640 private bytes after loading. Loading the local scaled FP8 umT5 through the shared video loader produced a 6,729,461,760-byte peak working set and 4,671,414,272 private bytes after loading. Disposing the registered owners left 427,814,912 bytes of working set and 449,036,288 private bytes. The encoder reported 1,610,612,736 bytes still needed for the first 512-token position biases. The real encoder did not run a forward pass. The table compares the sum of owned tensors against the plan. Process memory also includes checkpoint pages, temporary conversions, the runtime and the test framework. These tests do not measure an end-to-end GPU rollout.
 
 ### Other audio
 

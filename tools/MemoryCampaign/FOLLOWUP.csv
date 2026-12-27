@@ -85,6 +85,7 @@ asr8,case-172F22F54BE4F72C,Transcribe,distilwhisper,,large-v3,unexecuted,host-un
 idle,case-7214E77D294184BF,Transcribe,distilwhisper,,large-v3,unexecuted,host-unavailable,,,15156502528,34785447936
 offline-cpu7,case-F3753603B218C036,Transcribe,distilwhisper,,large-v3,unexecuted,completed,111640,4708134912,18512441344,36057174016
 additional,case-D1FF3F8A2E784FB0,Transcribe,distilwhisper,,large-v3.5,unexecuted,host-unavailable,,,7737126912,31070527488
+asr8r,case-85538D468C1A78F3,Transcribe,distilwhisper,,large-v3.5,unexecuted,host-unavailable,,,16366395392,34305347584
 idle,case-2F9EFD8BBC4A5C27,Transcribe,distilwhisper,,large-v3.5,unexecuted,host-unavailable,,,13881098240,32735141888
 additional,case-508C7C61FAC0521E,Transcribe,kyutaistt,,1b-en-fr,unexecuted,host-unavailable,,,7721369600,31053283328
 idle,case-ABB212CEC1D05E7F,Transcribe,kyutaistt,,1b-en-fr,unexecuted,host-unavailable,,,12334854144,31404908544
@@ -103,10 +104,13 @@ idle,case-1BAC92A8F6757C88,Transcribe,whisper,,large-v2,completed,host-unavailab
 additional,case-7391B7DFDD058B88,Transcribe,whisper,,large-v3,completed,host-unavailable,,,7555096576,30886572032
 idle,case-D87DE1CB91996D53,Transcribe,whisper,,large-v3,completed,host-unavailable,,,17904361472,35236581376
 additional,case-B588812FDBDDBBD1,Transcribe,whisper,,large-v3-turbo,completed,host-unavailable,,,5973716992,29292072960
+asr8r,case-D6DBF02E0375D38D,Transcribe,whisper,,large-v3-turbo,completed,host-unavailable,,,16791232512,34628141056
 idle,case-5212F3FE6936BB04,Transcribe,whisper,,large-v3-turbo,completed,host-unavailable,,,14914322432,34233425920
 additional,case-9EE7A832087A4FEE,Transcribe,whisper,,medium,completed,host-unavailable,,,5892509696,29254389760
+asr8r,case-0F6B1D67D6BA9551,Transcribe,whisper,,medium,completed,completed,194118,3535663104,17766391808,35723821056
 idle,case-BDDDB5392179B50F,Transcribe,whisper,,medium,completed,host-unavailable,,,14568398848,34787872768
 additional,case-5E0FF808F7FF828C,Transcribe,whisper,,medium.en,completed,host-unavailable,,,5938171904,29304737792
+asr8r,case-697FE303F56C1202,Transcribe,whisper,,medium.en,completed,completed,159606,3534036992,16504152064,34255065088
 idle,case-06F5F202F83DF65D,Transcribe,whisper,,medium.en,completed,host-unavailable,,,15157800960,33831538688
 additional,case-4BA90E466E0ED88A,Transcribe,whisper,,small,completed,completed,30302,1210961920,25423450112,45266509824
 asr8,case-2D15C856525C64FF,Transcribe,whisper,,small,completed,completed,31902,1210101760,14364233728,31127076864
@@ -120,6 +124,13 @@ retry,case-1FB93B66528B0A1F,Transcribe,whisperstreaming,,base,unexecuted,complet
 streaming,case-107FFF4179F39DE6,Transcribe,whisperstreaming,,base,unexecuted,host-unavailable,,,3313221632,14938046464
 retry,case-A7B0DA3BA4EEDC07,Transcribe,whisperstreaming,,base.en,unexecuted,completed,11789,427847680,4551852032,15788257280
 streaming,case-6D0D524EB6CDD74B,Transcribe,whisperstreaming,,base.en,unexecuted,host-unavailable,,,3373101056,15003009024
+supplement8,case-CEE8D3A1F74EAC83,Transcribe,whisperstreaming,,distil-large-v3,unexecuted,completed,108622,4709117952,16106622976,33919664128
+supplement8,case-09AB2CF08312A0AC,Transcribe,whisperstreaming,,distil-large-v3.5,unexecuted,completed,199693,3161305088,15972458496,35867418624
+supplement8,case-DC171DA11659DC70,Transcribe,whisperstreaming,,large-v3-turbo,unexecuted,completed,100123,5030387712,14867828736,32805191680
+supplement8,case-9C159BCF669CB6B8,Transcribe,whisperstreaming,,medium,unexecuted,completed,225173,3541098496,15790714880,33667760128
+supplement8,case-0C4F74B6D21C5C19,Transcribe,whisperstreaming,,medium.en,unexecuted,completed,117230,3541880832,14152445952,35168079872
+supplement8,case-B14B31C32C7FAD47,Transcribe,whisperstreaming,,small,unexecuted,completed,25315,1207824384,16485797888,34411241472
+supplement8,case-B3782A6FD7A24E62,Transcribe,whisperstreaming,,small.en,unexecuted,completed,56293,1211502592,17075765248,35095838720
 additional,case-5B4A2AB11C63F98D,Transcribe,whisperstreaming,,tiny,unexecuted,completed,6062,279302144,25219448832,45078130688
 streaming,case-902B2835690629AE,Transcribe,whisperstreaming,,tiny.en,unexecuted,completed,8529,263557120,4806418432,16507154432
 idle,case-A92A52D2D68ACA53,Video,pixvid-t2v-1p3b-480p,,,unexecuted,host-unavailable,,,15417782272,28462059520

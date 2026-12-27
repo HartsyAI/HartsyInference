@@ -25,6 +25,8 @@ BATCHES[RUNS / "offline-cpu7"] = "offline-cpu7"
 BATCHES[RUNS / "sd15-cpu8"] = "sd15-cpu8"
 BATCHES[RUNS / "asr8"] = "asr8"
 BATCHES[RUNS / "kyutai8"] = "kyutai8"
+BATCHES[RUNS / "asr8r"] = "asr8r"
+BATCHES[RUNS / "supplement8"] = "supplement8"
 DEFAULTS = tuple(directory for directory in BATCHES if directory.is_dir())
 Row = namedtuple("Row", "Batch Case Modality Model CatalogVariant SelectorVariant "
                         "OriginalWorktreeCLI Status ElapsedMs PeakWorkingSetBytes "
@@ -37,7 +39,7 @@ STATUSES = {
 # Only publish reviewed selector hints. A variant may contain a path, repo or token.
 HINTS = set("""
     libritts deformer_s htdemucs htdemucs_6s tiny tiny.en base base.en small small.en
-    medium medium.en large-v2 large-v3 large-v3.5 large-v3-turbo 1b-en-fr 2.6b-en
+    medium medium.en distil-large-v3 distil-large-v3.5 large-v2 large-v3 large-v3.5 large-v3-turbo 1b-en-fr 2.6b-en
     air v1-base 1.4 1.5 v1_5 0.6B-CustomVoice 0.6B-Base 1.7B-CustomVoice 1.7B-Base
     1.7B-VoiceDesign 0.5B 2-0.5b transformer 1.6b-en-fr 1b 1.5b 1.6b
 """.split())

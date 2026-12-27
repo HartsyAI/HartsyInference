@@ -46,6 +46,16 @@ The command disables model downloads. Each of two cycles keeps a cold runner, tr
 writing them. The CSV records working set and private bytes after each request. The process peak is cumulative.
 A partial memory estimate can be unknown. Run this check with separate host and device safeguards on shared machines.
 
+## FastFrames-S component tests
+
+The engine integration tests accept three optional paths. Set `FF_REAL_CONVERSION_PT` to the local `framewise-2step.pt` training checkpoint to check F16 staging and F32 loading sequentially. Set `FF_REAL_COMPANIONS` to that same path to compare the loaded refiner and pixel decoder against their headers. Set `FF_REAL_UMT5` to the local scaled FP8 umT5-XXL safetensors file to test the shared video encoder loader and its disposal.
+
+```powershell
+dotnet test tests/HartsyInference.Engine.Tests -c Release -f net10.0 --filter "FullyQualifiedName~FastFramesConversionTests&Category=Integration" --logger "console;verbosity=detailed"
+```
+
+These checks open the actual weights on CPU. Allow room for the largest test process and other work. The [measured working sets](VERIFICATION.md#fastframes-s-training-archive) are from one Windows machine. No test downloads a model. The command excludes the separate converted-file comparison.
+
 ## Replay
 
 Build the CLI first. Supply a JSON array of trusted workloads like this one. Include every weight, sidecar and input affecting the command in Files. Use the working directory in which the paths resolve.
