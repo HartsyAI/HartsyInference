@@ -11,7 +11,7 @@ namespace HartsyInference.Cli.Commands;
 public sealed class TextCommand : Command<TextCommand.Settings>
 {
     /// <summary>Options for <c>hartsy text</c>.</summary>
-    public sealed class Settings : MemoryCliSettings
+    public sealed class Settings : TextSamplingCliSettings
     {
         /// <summary>The prompt to complete; with <see cref="MessagesFile"/> it is the next user turn, and may be left out.</summary>
         [CommandArgument(0, "[prompt]")]
@@ -42,21 +42,6 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [CommandOption("--max-tokens")]
         [Description("Maximum number of tokens to generate (default 256; a model whose replies are long by nature, such as an image-to-SVG one, uses its own default when this is not given).")]
         public int? MaxTokens { get; init; }
-
-        /// <summary>Sampling temperature; &lt;= 0 selects greedy decoding.</summary>
-        [CommandOption("--temperature")]
-        [Description("Sampling temperature; 0 or less means greedy. Unset uses the model recommendation (a --realtime run is greedy unless this is given).")]
-        public float? Temperature { get; init; }
-
-        /// <summary>Nucleus sampling cutoff.</summary>
-        [CommandOption("--top-p")]
-        [Description("Nucleus (top-p) sampling cutoff; unset uses the model recommendation.")]
-        public float? TopP { get; init; }
-
-        /// <summary>RNG seed; &lt; 0 uses a reproducible default.</summary>
-        [CommandOption("--seed")]
-        [Description("RNG seed; negative uses a reproducible default.")]
-        public int Seed { get; init; } = -1;
 
         /// <summary>System prompt applied ahead of the user turn; unset lets the model/template default apply.</summary>
         [CommandOption("--system")]
@@ -121,42 +106,10 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [Description("With --realtime: print [[silence]] when the model stays quiet, and its other control markers (e.g. [[response]]).")]
         public bool ShowSilence { get; init; }
 
-        /// <summary>Top-K sampling cutoff; unset uses the model default.</summary>
-        [CommandOption("--top-k")]
-        [Description("Top-K sampling cutoff; unset uses the model default.")]
-        public int? TopK { get; init; }
-
-        /// <summary>Min-P sampling cutoff; unset uses the model default.</summary>
-        [CommandOption("--min-p")]
-        [Description("Min-P sampling cutoff; unset uses the model default.")]
-        public float? MinP { get; init; }
-
-        /// <summary>Repetition penalty; unset uses the model default.</summary>
-        [CommandOption("--repetition-penalty")]
-        [Description("Repetition penalty; unset uses the model default.")]
-        public float? RepetitionPenalty { get; init; }
-
         /// <summary>Stop strings: generation ends when one appears in the answer.</summary>
         [CommandOption("--stop")]
         [Description("Stop string: generation ends when it appears in the answer, which is cut before it. Repeat for more than one.")]
         public string[] Stop { get; init; } = [];
-
-        /// <summary>Presence penalty (llama.cpp semantics); unset is off.</summary>
-        [CommandOption("--presence-penalty")]
-        [Description("Presence penalty: subtracted once from the logit of every token already generated (see --repeat-last-n). Unset is off.")]
-        public float? PresencePenalty { get; init; }
-
-        /// <summary>Frequency penalty (llama.cpp semantics); unset is off.</summary>
-        [CommandOption("--frequency-penalty")]
-        [Description("Frequency penalty: subtracted from a token's logit once for each time it was already generated (see " +
-            "--repeat-last-n). Unset is off.")]
-        public float? FrequencyPenalty { get; init; }
-
-        /// <summary>How many of the latest generated tokens the repetition, presence and frequency penalties look at.</summary>
-        [CommandOption("--repeat-last-n")]
-        [Description("How many of the latest generated tokens the repetition, presence and frequency penalties see; negative (the default) " +
-            "is all, 0 turns them off.")]
-        public int? RepeatLastN { get; init; }
 
         /// <summary>Enable the model's reasoning/"thinking" mode (Qwen3-family); unset lets the model/template default apply.</summary>
         [CommandOption("--thinking")]
@@ -227,12 +180,6 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [CommandOption("--teacher-force")]
         [Description("Force the completion to the token ids in this --scores-out TSV and score them; requires --scores-out.")]
         public string? TeacherForce { get; init; }
-
-        /// <summary>Force CUDA-graph decode on; requires greedy sampling and an eligible dense GQA/RoPE model.</summary>
-        /// <remarks>Forces --temperature to 0 if a positive temperature was also given.</remarks>
-        [CommandOption("--graph-decode")]
-        [Description("Force CUDA-graph decode (forces greedy sampling). Falls back silently if the model/backend isn't eligible.")]
-        public bool GraphDecode { get; init; }
     }
 
     /// <summary>Why <c>--messages-file</c> cannot be combined with the other options given, or null when it can: media flags attach to a
@@ -337,11 +284,9 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             return 1;
         }
 
-        float? temperature = settings.Temperature;
-        if (settings.GraphDecode && temperature is not <= 0f)
+        if (settings.ForcesGreedyTemperature)
         {
             AnsiConsole.MarkupLine("[yellow]--graph-decode requires greedy sampling; forcing --temperature to 0.[/]");
-            temperature = 0f;
         }
 
         ParamState parameters = new(Modality.Text)
@@ -355,9 +300,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         if (settings.MessagesFile is { Length: > 0 } messagesFile) parameters.Put("messages-file", messagesFile);
         if (settings.Device is { Length: > 0 } device) parameters.Put("device", device);
         parameters.PutIfSet("max-tokens", settings.MaxTokens);
-        // Unset stays unset so the engine applies the model recommendation; a live run is greedy unless a temperature is asked for.
-        if (temperature is { } setTemperature)
-            parameters.Put("temperature", setTemperature.ToString(CultureInfo.InvariantCulture));
+        settings.PutSampling(parameters);
         if (settings.Realtime)
         {
             parameters.Put("realtime", "true");
@@ -365,9 +308,6 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             parameters.PutIfSet("tokens-per-second", settings.TokensPerSecond);
             parameters.Put("show-silence", settings.ShowSilence ? "true" : "false");
         }
-        parameters.PutIfSet("top-p", settings.TopP);
-        parameters.Put("seed", settings.Seed.ToString(CultureInfo.InvariantCulture));
-        parameters.Put("graph-decode", settings.GraphDecode ? "true" : "false");
         if (settings.System is { Length: > 0 } system)
             parameters.Put("system", system);
         if (settings.Image.Length > 0)
@@ -380,13 +320,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         }
         parameters.PutIfSet("video-fps", settings.VideoFps);
         parameters.PutIfSet("video-max-frames", settings.VideoMaxFrames);
-        parameters.PutIfSet("top-k", settings.TopK);
-        parameters.PutIfSet("min-p", settings.MinP);
-        parameters.PutIfSet("repetition-penalty", settings.RepetitionPenalty);
         if (settings.Stop.Length > 0) parameters.Put("stop", System.Text.Json.JsonSerializer.Serialize(settings.Stop));
-        parameters.PutIfSet("presence-penalty", settings.PresencePenalty);
-        parameters.PutIfSet("frequency-penalty", settings.FrequencyPenalty);
-        parameters.PutIfSet("repeat-last-n", settings.RepeatLastN);
         if (settings.Thinking is { } thinking)
             parameters.Put("thinking", thinking ? "true" : "false");
         else if (settings.NoThinking)
