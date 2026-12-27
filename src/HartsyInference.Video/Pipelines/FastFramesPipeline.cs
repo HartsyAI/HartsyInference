@@ -6,6 +6,7 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
@@ -15,6 +16,14 @@ using HartsyInference.Diffusion.Schedulers;
 using HartsyInference.Diffusion.Utilities;
 
 namespace HartsyInference.Video.Pipelines;
+
+/// <summary>Per-clip host reservations supplied by the engine. A GPU cache can move to host during placement.</summary>
+internal interface IFastFramesHostBudget
+{
+    void ReserveCache(long bytes);
+    void Materialized(long bytes);
+    void Recheck();
+}
 
 /// <summary>The numerical recipe of one released FastFrames model (arXiv 2611.23226; <c>FastFramesConfig</c> in
 /// <c>fastframes/pipeline.py</c>, ml-fastframes a65c592): the timesteps of each frame's few denoising steps, the timestep the
@@ -155,6 +164,24 @@ public sealed class FastFramesPipeline : IDisposable
     {
         ValidateRequest(promptEmbeds, noise, latentFrames);
         return GenerateCore(promptEmbeds, noise, latentFrames, progress, cancel);
+    }
+
+    internal IEnumerable<VideoFrame> GenerateWithBudget(Tensor promptEmbeds, IFastFramesNoise noise, int latentFrames,
+        IFastFramesHostBudget budget, Action<int, int>? progress, CancellationToken cancel)
+    {
+        ValidateRequest(promptEmbeds, noise, latentFrames);
+        return GenerateCore(promptEmbeds, noise, latentFrames, progress, cancel, budget);
+    }
+
+    /// <summary>CPU and explicitly offloaded clips need host rows before placement. GPU Auto can choose them later.</summary>
+    internal long RequiredHostRows(int latentFrames) => HostRows(latentFrames, CacheMode == true);
+
+    private long HostRows(int latentFrames, bool offload)
+    {
+        if (!_backend.Device.IsCpu) return offload ? OffloadedHostNeedBytes(latentFrames) : 0;
+        long staging = offload ? FrameKvCache.OffloadedDeviceBytes(latentFrames, _gridHeight * _gridWidth,
+            _transformer.Config.InnerDim, CacheDType(latentFrames)) : 0;
+        return checked(OffloadedHostNeedBytes(latentFrames) + staging);
     }
 
     private void ValidateRequest(Tensor promptEmbeds, IFastFramesNoise noise, int latentFrames)
@@ -446,7 +473,7 @@ public sealed class FastFramesPipeline : IDisposable
     }
 
     private IEnumerable<FastFramesFrame> RolloutCore(Tensor promptEmbeds, IFastFramesNoise noise, int latentFrames,
-        Action<int, int>? progress, CancellationToken cancel)
+        Action<int, int>? progress, CancellationToken cancel, IFastFramesHostBudget? budget = null)
     {
         // The body runs on the first MoveNext, so a rollout enumerated after Dispose is refused here.
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -495,8 +522,7 @@ public sealed class FastFramesPipeline : IDisposable
         }
         catch
         {
-            placed?.Dispose();
-            cache?.Dispose();
+            new CompositeDisposable(placed, cache).Dispose();
             FreeGenerator();
             _refinerWeights.Release(force: true);
             _decoderWeights.Release(force: true);
@@ -506,13 +532,18 @@ public sealed class FastFramesPipeline : IDisposable
         (BlockStreamingScope Placed, FrameKvCache Cache, long KvNeed) Place(bool offloadCache)
         {
             long need = KvNeedFor(latentFrames, offloadCache);
-            CheckHostCacheFits(latentFrames, offloadCache);
+            // A failed resident placement can retry offloaded before any rows are written.
+            if (budget is null)
+                CheckHostCacheFits(latentFrames, offloadCache);
+            else if (offloadCache || _backend.Device.IsCpu)
+                budget.ReserveCache(HostRows(latentFrames, offloadCache));
             // An offloaded cache keeps two blocks' rows on the device and the rest on the host; its page-lock budget is set once the placement is
             // known (PlanHostMemory). Both modes store in CacheDType: F16 only where the attention's planned row casts every prefix length to F16
             // with saturation, else the branch dtype.
             FrameKvCache frameCache = new(_backend, _transformer.BlockCount, latentFrames, offloadCache, CacheDType(latentFrames));
             try
             {
+                if (budget is not null) frameCache.HostRowsMaterialized = budget.Materialized;
                 // The block placement reserves this clip's frame-cache need, in the slot dtype, so the planner keeps it free before it decides how
                 // many blocks stay resident. The same estimate backs the check after the placement. On a CPU backend the scope is resident-only.
                 // The pin keeps the resident prefix across clips on this pipeline. A longer clip needs a bigger cache reservation, so the
@@ -559,6 +590,7 @@ public sealed class FastFramesPipeline : IDisposable
                 cancel.ThrowIfCancellationRequested();
                 // Refuses a frame started after Dispose. A Dispose while the consumer held the previous frame is caught after the yield below.
                 ObjectDisposedException.ThrowIf(_disposed, this);
+                budget?.Recheck();
                 timer?.BeginFrame();
                 (float[] latent, Tensor pixels) = DenoiseAndDecode(promptEmbeds, noise, frame, frames, decoderState, timer);
                 FastFramesFrame output;
@@ -586,10 +618,8 @@ public sealed class FastFramesPipeline : IDisposable
         }
         finally
         {
-            textKv?.Dispose();
-            // Disposing the scope evicts the streamed window; the release below then decides what the next clip finds on the device.
-            streaming.Dispose();
-            frames.Dispose();
+            // Evict the window before releasing the generator. Attempt the cache drain even if eviction failed.
+            new CompositeDisposable(textKv, streaming, frames).Dispose();
             ReleaseOrKeepGenerator(streamed);
         }
     }
@@ -689,6 +719,7 @@ public sealed class FastFramesPipeline : IDisposable
         {
             return;
         }
+        FrameKvCache.DrainPending(_backend);
         _disposed = true;
         if (_generatorPin.Resident)
         {
@@ -708,11 +739,11 @@ public sealed class FastFramesPipeline : IDisposable
     }
 
     private IEnumerable<VideoFrame> GenerateCore(Tensor promptEmbeds, IFastFramesNoise noise, int latentFrames,
-        Action<int, int>? progress, CancellationToken cancel)
+        Action<int, int>? progress, CancellationToken cancel, IFastFramesHostBudget? budget = null)
     {
         int outIndex = 0;
         int skip = LeadingPixelFramesDropped;
-        foreach (FastFramesFrame frame in RolloutCore(promptEmbeds, noise, latentFrames, progress, cancel))
+        foreach (FastFramesFrame frame in RolloutCore(promptEmbeds, noise, latentFrames, progress, cancel, budget))
         {
             for (int p = 0; p < frame.PixelFrames; p++)
             {
