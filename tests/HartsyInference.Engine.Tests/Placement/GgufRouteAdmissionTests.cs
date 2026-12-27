@@ -38,6 +38,41 @@ public sealed class GgufRouteAdmissionTests
         Assert.Throws<NotSupportedException>(() => Check(new() { Mode = "offload" }));
     }
 
+    [Theory]
+    [InlineData("llama", "cuda:1", 1)]
+    [InlineData("qwen35moe", "cuda:1", 1)]
+    [InlineData("mamba", "cuda:1", 1)]
+    [InlineData("llama", "cuda:0+cuda:1", 1)]
+    [InlineData("llama", "cuda:0", 2)]
+    public void IncompatibleExplicitRankFailsBeforeConstructingAnyStage(string arch, string device, int degree)
+    {
+        string[] stages = degree > 1 || device.Contains('+') ? ["cuda:0", "cuda:1"] : [];
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => GgufRouteAdmission.ValidateCurrent(
+            Model, arch, device, stages, degree, Plain,
+            cudaRefusal: ordinal => BackendFactory.CudaKernelRefusal(ordinal, ordinal == 1 ? 61 : 80)));
+        Assert.Contains("CUDA device 1 is SM 6.1", error.Message);
+    }
+
+    [Fact]
+    public void DeniedOrdinalsAndUnusedBestEffortStagesAreNeverProbed()
+    {
+        TextRequest restricted = Plain with { Memory = new() { Devices = ["cuda:0"] } };
+        List<int> probes = [];
+        string? Probe(int ordinal)
+        {
+            probes.Add(ordinal);
+            return BackendFactory.CudaKernelRefusal(ordinal, ordinal == 1 ? 61 : null);
+        }
+        Assert.Throws<ArgumentException>(() => GgufRouteAdmission.ValidateCurrent(
+            Model, "llama", "cuda:1", [], 1, restricted, cudaRefusal: Probe));
+        Assert.Throws<ArgumentException>(() => GgufRouteAdmission.ValidateCurrent(
+            Model, "llama", "cuda:0+cuda:1", ["cuda:0", "cuda:1"], 1, restricted, cudaRefusal: Probe));
+        Assert.Empty(probes);
+        Assert.NotNull(GgufRouteAdmission.ValidateCurrent(
+            Model, "mamba", "cuda:0", ["cuda:0", "cuda:1"], 1, Plain, cudaRefusal: Probe));
+        Assert.Equal([0], probes);
+    }
+
     [Fact]
     public void ConfiguredTensorParallelDoesNotBorrowALayerSplitForecast()
     {

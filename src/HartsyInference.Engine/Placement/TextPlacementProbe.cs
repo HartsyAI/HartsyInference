@@ -38,6 +38,32 @@ public static class TextPlacementProbe
             ? plan with { Reason = $"{plan.Reason} CPU fallback also failed. {rejection}", AutoFallbackReason = rejection }
             : plan;
 
+    /// <summary>Reject a known unsupported CUDA ordinal before opening the text backend.</summary>
+    internal static void RequireCudaKernels(string key, Func<int, string?>? cudaRefusal = null)
+    {
+        if (BackendFactory.Kind(key) != "cuda") return;
+        cudaRefusal ??= BackendFactory.CudaKernelRefusal;
+        if (cudaRefusal(BackendFactory.ParseOrdinal(key)) is string reason)
+            throw new NotSupportedException(reason);
+    }
+
+    /// <summary>Topology can report free bytes even when this GPU cannot execute the shipped kernels.</summary>
+    private static string? CudaRefusal(GpuTopologyInfo gpu) =>
+        BackendFactory.CudaKernelRefusal(gpu.Ordinal, gpu.CcMajor > 0 ? CudaArch.Sm(gpu.CcMajor, gpu.CcMinor) : null);
+
+    /// <summary>A primary under consideration for Auto is a candidate, so let the caller try the next GPU or CPU.</summary>
+    internal static TextPlacement? UnsupportedPrimary(GpuTopologyInfo gpu, TextPlacementMode mode) =>
+        CudaRefusal(gpu) is string reason
+            ? new TextPlacement(mode, false, [$"cuda:{gpu.Ordinal}"], 0, 0, gpu.FreeMemoryBytes, reason) : null;
+
+    /// <summary>An allowlist can lose an optional GPU. Dropping a named rank would silently remap a forced split.</summary>
+    internal static bool AllowsCudaStage(GpuTopologyInfo gpu, bool required)
+    {
+        if (CudaRefusal(gpu) is not string reason) return true;
+        if (required) throw new NotSupportedException(reason);
+        return false;
+    }
+
     /// <summary>Projects actual request settings before the loader constructs a backend.</summary>
     internal static TextPlacement PlanGguf(string path, string deviceKey, TextPlacementMode mode, int contextTokens,
         bool includeRedundantSplits, TextRequest? request, MemoryPolicy policy, IBackend? singleBackend = null, bool requireAllDevices = false, long replaceable = 0)
@@ -176,6 +202,8 @@ public static class TextPlacementProbe
         if (CudaTopology.ProbeDevice(primary) is not GpuTopologyInfo first)
             throw new HartsyInferenceException($"CUDA device '{deviceKey}' was not found; no placement can be planned." +
                 (CudaContext.LastUnavailableReason is { } why ? $" {why}" : string.Empty));
+        if (UnsupportedPrimary(first, mode) is { } unsupported)
+            return IncludeCpuRejection(unsupported, request?.CpuRejection);
         List<TextPlacementDevice> devices = [Read(first)];
         // Keep the existing unprofiled-transformer host guard in both callers. Account for every part
         // when the first GGUF is just one shard, and never add mapped weights a second time for misses.
@@ -258,12 +286,12 @@ public static class TextPlacementProbe
                 if (BackendFactory.Kind(key) != "cuda") throw new NotSupportedException("A CUDA split requires CUDA devices.");
                 if (CudaTopology.ProbeDevice(BackendFactory.ParseOrdinal(key)) is not GpuTopologyInfo gpu)
                     throw new ArgumentException($"Device {key} is unavailable.");
-                devices.Add(Read(gpu));
+                if (AllowsCudaStage(gpu, requireAllDevices || policy.SplitRatios is not null)) devices.Add(Read(gpu));
             }
         }
         else
         {
-            foreach (GpuTopologyInfo gpu in CudaTopology.Probe().Where(g => g.Ordinal != primary)
+            foreach (GpuTopologyInfo gpu in CudaTopology.Probe().Where(g => g.Ordinal != primary && AllowsCudaStage(g, false))
                 .OrderByDescending(static g => g.FreeMemoryBytes).ThenBy(static g => g.Ordinal))
                 devices.Add(Read(gpu));
         }

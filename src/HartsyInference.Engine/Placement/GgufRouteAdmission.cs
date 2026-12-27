@@ -12,6 +12,26 @@ namespace HartsyInference.Engine.Placement;
 /// on an unrestricted request. A preview reports the missing profile instead of pricing a different executor.</summary>
 internal static class GgufRouteAdmission
 {
+    /// <summary>Run policy and executor checks before consulting live CUDA capabilities. Explicit ranks
+    /// are checked together before constructing any backend, including on unprofiled and TP routes.</summary>
+    internal static string? ValidateCurrent(string path, string architecture, string device, IReadOnlyList<string> stages,
+        int tensorParallelDegree, TextRequest request, TextDeviceSlot? warm = null, Func<int, string?>? cudaRefusal = null)
+    {
+        string? unsupported = Validate(path, architecture, device, stages, tensorParallelDegree, request, warm);
+        bool split = stages.Count >= 2 && !TextService.SingleDeviceOnly(architecture) && architecture != MossVlConfig.ModelType;
+        if (split)
+        {
+            foreach (string stage in stages) TextPlacementProbe.RequireCudaKernels(stage, cudaRefusal);
+        }
+        else if (BackendFactory.Kind(device) == "cuda")
+        {
+            // A best-effort single-device loader uses the requested device and ignores other configured stages.
+            if (request.Memory is { } policy) MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(device), policy);
+            TextPlacementProbe.RequireCudaKernels(device, cudaRefusal);
+        }
+        return unsupported;
+    }
+
     /// <summary>Returns the reason for an unknown forecast, or null to use the planner. A hard constraint
     /// the executor cannot honor is a refusal in both preview and load, including a warm slot.</summary>
     internal static string? Validate(string path, string architecture, string device, IReadOnlyList<string> stages,

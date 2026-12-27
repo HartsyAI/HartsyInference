@@ -2107,7 +2107,7 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             bool warm = KeepsLoadedModel(slot, location, hfDirectory: Directory.Exists(location));
             if (location.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && File.Exists(location))
-                GgufRouteAdmission.Validate(location, PeekArchitecture(location), deviceKey, ResolveShardDevices(deviceKey),
+                GgufRouteAdmission.ValidateCurrent(location, PeekArchitecture(location), deviceKey, ResolveShardDevices(deviceKey),
                     _engine.Placement.TensorParallelDegree, request, warm ? slot : null);
             if (warm && slot.Backend is { } active && slot.ExtraStageBackends is null)
                 MemoryDevices.ValidateBackend(active, policy);
@@ -2293,7 +2293,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 $"(looked under '{RepoPaths.ModelsRoot()}').");
         if (ProbeHfDirectory(path) is { } hfCheckpoint)
         {
-            HfTextDirectoryLoader.ValidateDirectoryPolicy(hfCheckpoint, policy, deviceKey, request.Placement, ResolveShardDevices(deviceKey));
+            HfTextDirectoryLoader.ValidateDirectoryPolicy(hfCheckpoint, policy, deviceKey, request.Placement,
+                ResolveShardDevices(deviceKey), BackendFactory.CudaKernelRefusal);
             if (string.Equals(hfCheckpoint.ModelType, LLM.Models.DeepseekOcr.DeepseekOcrConfig.ModelType, StringComparison.Ordinal) && DeepseekOcrRuntime.Recognizes(path))
             {
                 if (KeepsLoadedModel(slot, path, hfDirectory: true))
@@ -4028,6 +4029,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 $"Local LLM device '{deviceKey}' is not a backend selector — expected one of "
                 + $"{string.Join(", ", BackendFactory.ValidSelectors)}, optionally with a ':{{ordinal}}' suffix.");
         }
+        TextPlacementProbe.RequireCudaKernels(key);
         IBackend backend = BackendFactory.Create(key);
         _engine.ApplyVramPolicy(backend);
         return backend;

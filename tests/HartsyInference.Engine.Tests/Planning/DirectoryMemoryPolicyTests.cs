@@ -15,7 +15,28 @@ public sealed class DirectoryMemoryPolicyTests
     private static bool Check(string type, MemoryPolicy policy, string device = "cuda:0", string? placement = "auto",
         IReadOnlyList<string>? stages = null) =>
         HfTextDirectoryLoader.ValidateDirectoryPolicy(new HfCheckpointInfo("fixture", "config.json", null, null, type, null),
-            policy, device, placement, stages ?? []);
+            policy, device, placement, stages ?? [], static _ => null);
+
+    [Fact]
+    public void ManualCudaChecksOnlyTheRanksTheDirectoryWillUse()
+    {
+        List<int> probes = [];
+        bool CheckLive(string type, string device, MemoryPolicy policy, params string[] stages) =>
+            HfTextDirectoryLoader.ValidateDirectoryPolicy(new HfCheckpointInfo("fixture", "config.json", null, null, type, null),
+                policy, device, "auto", stages, ordinal =>
+                {
+                    probes.Add(ordinal);
+                    return BackendFactory.CudaKernelRefusal(ordinal, ordinal == 1 ? 61 : 80);
+                });
+        Assert.True(CheckLive("deepseek_v41", "cuda:1", new()));
+        Assert.Throws<ArgumentException>(() => CheckLive("maxwell_moe", "cuda:1", new() { Devices = ["cuda:0"] }));
+        Assert.Empty(probes);
+        Assert.Throws<NotSupportedException>(() => CheckLive("maxwell_moe", "cuda:1", new()));
+        Assert.Equal([1], probes);
+        probes.Clear();
+        Assert.Throws<NotSupportedException>(() => CheckLive("kimi_k31", "cuda:0", new(), "cuda:0", "cuda:1"));
+        Assert.Equal([0, 1], probes);
+    }
 
     [Theory]
     [InlineData("maxwell_moe")]

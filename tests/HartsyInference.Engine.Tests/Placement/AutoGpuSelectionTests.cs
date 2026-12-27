@@ -1,3 +1,4 @@
+using HartsyInference.Cuda;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Services;
 
@@ -7,6 +8,39 @@ public sealed class AutoGpuSelectionTests
 {
     private static TextPlacement Plan(string key, bool fits, TextPlacementMode mode = TextPlacementMode.Gpu) =>
         new(mode, fits, [key], 0, 100, fits ? 200 : 10, key);
+
+    [Fact]
+    public void AutoSkipsIncompatiblePrimaryAndLargestSecondary()
+    {
+        GpuTopologyInfo[] devices =
+        [
+            new(0, "Pascal", 24L << 30, 23L << 30, 6, 1, 48),
+            new(1, "Volta", 32L << 30, 31L << 30, 7, 0, 80),
+            new(2, "Ampere", 12L << 30, 10L << 30, 8, 0, 60),
+        ];
+        (string key, TextPlacement plan) = TextService.SelectAutoGpu("cuda:0", [], () => ["cuda:1", "cuda:2"],
+            candidate => TextPlacementProbe.UnsupportedPrimary(devices[BackendFactory.ParseOrdinal(candidate)], TextPlacementMode.Auto)
+                ?? Plan(candidate, true));
+        Assert.Equal("cuda:2", key);
+        Assert.True(plan.Feasible);
+        Assert.False(TextPlacementProbe.AllowsCudaStage(devices[1], required: false));
+        NotSupportedException forced = Assert.Throws<NotSupportedException>(() =>
+            TextPlacementProbe.AllowsCudaStage(devices[1], required: true));
+        Assert.Contains("CUDA device 1 is SM 7.0", forced.Message);
+        Assert.Contains("SM 7.5 or newer", forced.Message);
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(7, 5)]
+    [InlineData(8, 0)]
+    public void UnknownOrSupportedCapabilityRemainsEligible(int major, int minor)
+    {
+        GpuTopologyInfo gpu = new(2, "device", 8L << 30, 7L << 30, major, minor, 40);
+        Assert.Null(TextPlacementProbe.UnsupportedPrimary(gpu, TextPlacementMode.Auto));
+        Assert.True(TextPlacementProbe.AllowsCudaStage(gpu, required: true));
+        Assert.True(TextPlacementProbe.AllowsCudaStage(gpu, required: false));
+    }
 
     [Fact]
     public void WarmSecondaryAvoidsReloadAndColdProbes()

@@ -115,7 +115,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             TextRequest input = request.Text ?? new TextRequest { Messages = [] };
             TextRequest text = service.ResolveAuto(spec.LocalPath, input with { Memory = limits }, preview: true);
             string selector = service.NormalizeDeviceKey(text.Device);
-            if (HfTextDirectoryLoader.ValidateDirectoryPolicy(directory, limits, selector, text.Placement, service.ResolveShardDevices(selector)))
+            if (HfTextDirectoryLoader.ValidateDirectoryPolicy(directory, limits, selector, text.Placement,
+                service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal))
             {
                 if (directory.ModelType == DeepSeekV41Config.ModelType)
                     return Task.FromResult(TextFit(spec.LocalPath, policy, limits));
@@ -301,7 +302,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         string[] shards = service.ResolveShardDevices(device);
         string[] keys = shards.Length > 1 ? shards.Select(BackendFactory.CanonicalDeviceKey).ToArray() : [device];
         string arch = TextService.PeekArchitecture(path);
-        if (GgufRouteAdmission.Validate(path, arch, device, shards, _engine.Placement.TensorParallelDegree, input, service.SlotFor(device)) is string unsupported)
+        if (GgufRouteAdmission.ValidateCurrent(path, arch, device, shards, _engine.Placement.TensorParallelDegree,
+            input, service.SlotFor(device)) is string unsupported)
             return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier, Reason = unsupported };
         if (keys.Length > 1 && (LLM.Ssm.SsmLanguageModel.IsSsmArchitecture(arch) && !LLM.Ssm.SsmLanguageModel.SupportsLayerSplit(arch) || _engine.Placement.TensorParallelDegree > 1
             || keys.Any(static key => BackendFactory.Kind(key) != "cuda")))

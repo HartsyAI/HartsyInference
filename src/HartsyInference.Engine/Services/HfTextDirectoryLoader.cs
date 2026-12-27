@@ -30,7 +30,7 @@ internal static class HfTextDirectoryLoader
     /// <summary>Check the actual directory executor before a warm return or replacement. Returns true for
     /// the dedicated CPU routes whose admission is handled by <see cref="ValidateHostRoute"/>.</summary>
     internal static bool ValidateDirectoryPolicy(HfCheckpointInfo info, MemoryPolicy limits, string device,
-        string? placement, IReadOnlyList<string> stages)
+        string? placement, IReadOnlyList<string> stages, Func<int, string?> cudaRefusal)
     {
         IReadOnlyList<string> selectors = device.Contains('+') ? device.Split('+') : stages.Count >= 2 ? stages : [device];
         string[] keys = [.. selectors.Select(BackendFactory.CanonicalDeviceKey)];
@@ -66,6 +66,18 @@ internal static class HfTextDirectoryLoader
             throw new NotSupportedException($"The {info.ModelType} directory cannot guarantee GPU-resident weights. CPU offload is disabled.");
         if (gpu && !preload && IsHostReferenceFamily(info) && (limits.ExpertCacheVramBytes.HasValue || limits.ExpertCacheRamBytes.HasValue))
             throw new NotSupportedException($"The {info.ModelType} directory cannot enforce expert cache limits.");
+
+        // Only query actual CUDA ranks, after policy checks and the dedicated CPU routes above.
+        if (layers || ranks || device.Contains('+'))
+        {
+            foreach (string key in keys) TextPlacementProbe.RequireCudaKernels(key, cudaRefusal);
+        }
+        else
+        {
+            string primaryKey = BackendFactory.CanonicalDeviceKey(device);
+            MemoryDevices.RequireAllowed(primaryKey, limits);
+            TextPlacementProbe.RequireCudaKernels(primaryKey, cudaRefusal);
+        }
         return false;
     }
 

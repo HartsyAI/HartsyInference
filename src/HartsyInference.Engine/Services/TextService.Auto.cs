@@ -44,7 +44,8 @@ public sealed partial class TextService
         IEnumerable<string> Eligible()
         {
             if (policy.Devices is { } allowed) return allowed.Where(key => BackendFactory.Kind(key) == "cuda");
-            return CudaTopology.Probe().OrderByDescending(static gpu => gpu.FreeMemoryBytes)
+            return CudaTopology.Probe().Where(static gpu => TextPlacementProbe.AllowsCudaStage(gpu, false))
+                .OrderByDescending(static gpu => gpu.FreeMemoryBytes)
                 .ThenBy(static gpu => gpu.Ordinal).Select(static gpu => $"cuda:{gpu.Ordinal}");
         }
         (string selected, TextPlacement best) = SelectAutoGpu(device, warm, Eligible,
