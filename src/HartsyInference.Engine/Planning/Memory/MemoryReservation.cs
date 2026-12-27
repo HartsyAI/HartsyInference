@@ -23,6 +23,15 @@ internal sealed class MemoryReservation : IDisposable
         }
     }
 
+    /// <summary>Claim mandatory anonymous storage in physical RAM and, where measured, OS commit.
+    /// Storage-backed inputs are independently reclaimable on these loaders.</summary>
+    internal static MemoryReservation AcquireHost(HostMemoryReading reading, long bytes, CancellationToken cancel)
+    {
+        List<MemoryClaim> claims = [new MemoryClaim("host", bytes, reading.LoadRoom(allowStorage: true))];
+        if (reading.AvailableCommitBytes is long commit) claims.Add(new MemoryClaim("commit", bytes, commit));
+        return MemoryReservation.Acquire(claims, cancel);
+    }
+
     /// <summary>Reserves all resources together or none. Give raw free readings, without subtracting other leases.</summary>
     internal static MemoryReservation Acquire(IReadOnlyList<MemoryClaim> claims, CancellationToken cancel = default)
     {

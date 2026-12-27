@@ -66,7 +66,7 @@ public sealed class FastFramesLoadProfileTests
         Assert.Equal(1670, plan.TotalBytes);
         Assert.Equal(1670, RecipeMemoryAdmission.CheckHostLimit(plan, new() { StorageOffload = "off" }, false, true));
         HostMemoryReading reading = new(4096, 4096, 39);
-        Assert.Throws<OutOfHostMemoryException>(() => FastFramesLoadProfile.ReservePrompt(reading, 40, default));
+        Assert.Throws<OutOfHostMemoryException>(() => MemoryReservation.AcquireHost(reading, 40, default));
         Assert.Equal(4096, MemoryReservation.Available("host", 4096));
     }
 

@@ -75,6 +75,18 @@ public sealed class SeedVr2FilesTests : IDisposable
     }
 
     [Fact]
+    public void ReplacingAnySidecarAtTheSamePathInvalidatesTheWarmPipeline()
+    {
+        string dit = Sibling("local.safetensors");
+        Sibling("vae.safetensors");
+        string positive = Sibling("pos_emb.pt");
+        ModelSpec spec = ModelResolver.Resolve(_catalog.Id, dit, Modality.Restore);
+        SeedVr2Files original = SeedVr2Files.Resolve(spec);
+        File.AppendAllText(positive, "v2");
+        Assert.NotEqual(original, SeedVr2Files.Resolve(spec));
+    }
+
+    [Fact]
     public void EmptySidecarIsRejectedBeforeLoading()
     {
         string dit = Sibling("restore.safetensors");

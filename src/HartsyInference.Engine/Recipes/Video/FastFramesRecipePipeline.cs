@@ -110,7 +110,7 @@ public sealed class FastFramesRecipePipeline : IVideoRecipePipeline
         // Construction released its reservation. Recheck missing biases and any recurring CPU cast.
         long missing = FastFramesEncoder.PromptClaim(_umt5, _textBackend.Device.IsCpu);
         using MemoryReservation? reservation = missing > 0
-            ? FastFramesLoadProfile.ReservePrompt(HostMemoryReading.Read(), missing, cancel) : null;
+            ? MemoryReservation.AcquireHost(HostMemoryReading.Read(), missing, cancel) : null;
         Tensor[] embeds = VideoRecipeUtils.EncodeUmT5PromptBatch(_textBackend, _umt5, FastFramesRecipe.TextDim,
             WanVideoRecipe.TokenLength, zeroPaddedRows: true, [tokens], preload: true);
         return embeds[0];

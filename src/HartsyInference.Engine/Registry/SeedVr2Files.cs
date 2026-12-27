@@ -6,6 +6,20 @@ namespace HartsyInference.Engine.Registry;
 /// <summary>The three files of one restore. Resolve the same set for acquisition, admission and cache reuse.</summary>
 internal sealed record SeedVr2Files(string Transformer, string Vae, string Embedding)
 {
+    // A local export can replace one companion while the previous pipeline is still warm.
+    private (long Length, long Modified) TransformerStamp { get; } = Stamp(Transformer);
+    private (long Length, long Modified) VaeStamp { get; } = Stamp(Vae);
+    private (long Length, long Modified) EmbeddingStamp { get; } = Stamp(Embedding);
+
+    private static (long, long) Stamp(string path)
+    {
+        FileInfo info = new(path);
+        return (info.Length, info.LastWriteTimeUtc.Ticks);
+    }
+
+    internal bool IsArchive => Transformer.EndsWith(".pth", StringComparison.OrdinalIgnoreCase)
+        || Transformer.EndsWith(".pt", StringComparison.OrdinalIgnoreCase);
+
     internal static SeedVr2Files Resolve(ModelSpec spec)
     {
         if (spec.LocalPath is not string path || !File.Exists(path))

@@ -26,6 +26,7 @@ public sealed class RestoreService : IRestoreService
     private readonly object _lock = new();
     private SeedVr2Files? _loadedFiles;
     private DType? _loadedPacking;
+    private bool _loadedBf16;
     private IBackend? _loadedBackend;
     // Backends for restores placed on another device, created on first use and kept for the process: a device context is expensive to rebuild.
     private readonly Dictionary<string, IBackend> _deviceBackends = new(StringComparer.OrdinalIgnoreCase);
@@ -84,7 +85,8 @@ public sealed class RestoreService : IRestoreService
             // Before the service's own lock: this can release the engine's models, which waits on the same lock.
             SeedVr2Files files = SeedVr2Files.Resolve(spec);
             cancel.ThrowIfCancellationRequested();
-            FreeEngineBeforeLoad(files, backend);
+            DType? packing = ChoosePacking(request, backend);
+            SeedVr2LoadProfile? prepared = PrepareLoad(files, packing, backend, cancel);
             _execution.Wait(cancel);
             try
             {
@@ -94,7 +96,7 @@ public sealed class RestoreService : IRestoreService
                 using IDisposable gate = DeviceGate.AcquireAll([backend], cancel);
                 try
                 {
-                    SeedVr2RestorePipeline pipeline = GetOrLoadPipeline(files, request, backend);
+                    SeedVr2RestorePipeline pipeline = GetOrLoadPipeline(files, packing, backend, prepared, cancel);
                     if (progress is null)
                     {
                         return pipeline.Restore(frames, width, height, options);
@@ -153,22 +155,23 @@ public sealed class RestoreService : IRestoreService
         return ([.. frames.Select(f => f.Rgb)], frames[0].Width, frames[0].Height);
     }
 
-    /// <summary>Frees the engine's other models when <paramref name="files"/> do not match the loaded restore model: a resident
-    /// video DiT and SeedVR2's VAE peak cannot share 24 GB.</summary>
-    /// <remarks>Outside the device gate and outside <c>_lock</c>: the free takes the gate, and it releases this
-    /// service's pipeline under <c>_lock</c>.</remarks>
-    private void FreeEngineBeforeLoad(SeedVr2Files files, IBackend backend)
+    private bool Reusable(SeedVr2Files files, DType? packing, IBackend backend) =>
+        _pipeline is not null && _loadedFiles == files && _loadedPacking == packing && _loadedBf16 == UsesBf16Vae(backend)
+        && ReferenceEquals(_loadedBackend, backend);
+
+    /// <summary>Check the cold load before evicting a different pipeline. FreeMemory waits on the execution
+    /// slot and device gate, so this pass must be outside both. Recheck inside the gate before conversion.</summary>
+    private SeedVr2LoadProfile? PrepareLoad(SeedVr2Files files, DType? packing, IBackend backend, CancellationToken cancel)
     {
-        bool loaded;
         lock (_lock)
         {
-            loaded = _pipeline is not null && _loadedFiles == files && ReferenceEquals(_loadedBackend, backend);
+            if (Reusable(files, packing, backend)) return null;
         }
-        // A restore on another device leaves the engine's own card alone: its resident model is not competing for that memory.
-        if (!loaded && !IsRestoreSecondary(backend))
-        {
-            _engine.FreeMemory();
-        }
+        SeedVr2LoadProfile profile = SeedVr2LoadProfile.Read(files, backend.Device.IsCpu);
+        using MemoryReservation? check = profile.Reserve(_engine.HostMemoryProbe(), cancel);
+        cancel.ThrowIfCancellationRequested();
+        if (!IsRestoreSecondary(backend)) _engine.FreeMemory();
+        return profile;
     }
 
     /// <summary>Validate placement before acquiring assets or running a preceding video generation. No model or input is required.</summary>
@@ -239,23 +242,25 @@ public sealed class RestoreService : IRestoreService
     private static bool UsesBf16Vae(IBackend backend) =>
         backend.Capabilities.SupportsBF16 && !EngineKnobs.Seedvr2VaeF32.Value;
 
-    private SeedVr2RestorePipeline GetOrLoadPipeline(SeedVr2Files files, RestoreRequest request, IBackend backend)
+    private SeedVr2RestorePipeline GetOrLoadPipeline(SeedVr2Files files, DType? packing, IBackend backend,
+        SeedVr2LoadProfile? prepared, CancellationToken cancel)
     {
         (string ditPath, string vaePath, string embPath) = files;
-        // The packing is decided from the checkpoint's size and the free memory now, before any weight is read, so a
-        // cached pipeline is only reused when it was packed the same way.
-        DType? packing = ChoosePacking(request, backend);
         lock (_lock)
         {
-            if (_pipeline is not null && _loadedFiles == files && _loadedPacking == packing && ReferenceEquals(_loadedBackend, backend))
-                return _pipeline;
+            if (files != new SeedVr2Files(ditPath, vaePath, embPath))
+                throw new IOException("SeedVR2 files changed during admission. Retry with the completed checkpoint.");
+            if (Reusable(files, packing, backend)) return _pipeline!;
+            SeedVr2LoadProfile profile = prepared ?? SeedVr2LoadProfile.Read(files, backend.Device.IsCpu);
+            using MemoryReservation? reservation = profile.Reserve(_engine.HostMemoryProbe(), cancel);
+            cancel.ThrowIfCancellationRequested();
             ReleasePipelineCore();
 
             Logs.Info($"Loading SeedVR2: dit={ditPath} vae={vaePath} emb={embPath}");
 
             // ByteDance's official checkpoint is a PyTorch .pth; the Comfy-Org repack is safetensors. Both load to the same keys.
             Dictionary<string, Tensor> ditWeights;
-            if (ditPath.EndsWith(".pth", StringComparison.OrdinalIgnoreCase) || ditPath.EndsWith(".pt", StringComparison.OrdinalIgnoreCase))
+            if (files.IsArchive)
             {
                 (ditWeights, IDisposable ditOwner) = SeedVr2CheckpointConverter.LoadOfficialPthAndConvert(ditPath);
                 _loaders.Add(ditOwner);
@@ -266,8 +271,8 @@ public sealed class RestoreService : IRestoreService
                 _loaders.Add(ditOwner);
             }
             SafeTensorsLoader vaeLoader = new();
-            vaeLoader.Load(vaePath);
             _loaders.Add(vaeLoader);
+            vaeLoader.Load(vaePath);
 
             Dictionary<string, Tensor> vaeWeights = vaeLoader.GetAllTensors();
             // The CPU backend's kernels are F32-only: its Linear casts a half-precision weight on the fly but not the
@@ -308,6 +313,7 @@ public sealed class RestoreService : IRestoreService
             _pipeline = new SeedVr2RestorePipeline(backend, dit, encoder, decoder, _posEmb);
             _loadedFiles = files;
             _loadedPacking = packing;
+            _loadedBf16 = vaeBf16;
             _loadedBackend = backend;
             return _pipeline;
         }
@@ -340,8 +346,8 @@ public sealed class RestoreService : IRestoreService
         if (embPath.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
         {
             SafeTensorsLoader embLoader = new();
-            embLoader.Load(embPath);
             _loaders.Add(embLoader);
+            embLoader.Load(embPath);
             return embLoader.GetTensor("pos_emb").CastTo(DType.F32);
         }
         using PytorchPickleLoader pickle = new();

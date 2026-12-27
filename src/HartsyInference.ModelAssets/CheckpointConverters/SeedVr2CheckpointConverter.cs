@@ -46,11 +46,26 @@ public static class SeedVr2CheckpointConverter
         ["mlp.{b}.proj_in.weight", "mlp.{b}.proj_in.bias", "mlp.{b}.proj_out.weight", "mlp.{b}.proj_out.bias"];
 
     /// <summary>Whether the normalized name is consumed by the DiT. It recomputes RoPE and reads its positive embedding from pos_emb.pt.</summary>
-    public static bool RetainsTensor(string name) =>
+    internal static bool RetainsTensor(string name) =>
         !name.EndsWith(".rope.rope.freqs", StringComparison.Ordinal) && name is not ("positive_conditioning" or "negative_conditioning");
 
     /// <summary>Strips prefixes, drops recomputable RoPE buffers, and validates the full inventory. Returned tensors reference the source dictionary (keep its loader alive).</summary>
     public static Dictionary<string, Tensor> Convert(Dictionary<string, Tensor> allWeights) => SelectWeights(allWeights, out _);
+
+    /// <summary>Validate the same inventory without opening payloads. Only ordinary floating point files
+    /// pass through the converter unchanged. Quantized groups need their own fold before selection.</summary>
+    public static IReadOnlyDictionary<string, SafeTensorDescriptor>? InspectPlain(SafeTensorHeader header)
+    {
+        foreach (SafeTensorDescriptor descriptor in header.Tensors.Values)
+        {
+            if (descriptor.DType != DType.F16 && descriptor.DType != DType.F32 && descriptor.DType != DType.BF16)
+                return null;
+            if (descriptor.Name.EndsWith(".scale_weight", StringComparison.Ordinal)
+                || descriptor.Name.EndsWith(".weight_scale", StringComparison.Ordinal))
+                return null;
+        }
+        return SelectWeights(header.Tensors, out _);
+    }
 
     private static Dictionary<string, T> SelectWeights<T>(IReadOnlyDictionary<string, T> source, out string prefix)
     {

@@ -33,19 +33,9 @@ internal sealed record FastFramesLoadProfile(HostMemoryEstimate Estimate, bool I
         FastFramesEncoder? encoder = null, bool? cpuText = null)
     {
         DType target = FastFramesRecipe.GeneratorType(cpu);
-        long retained = 0;
-        long peak = 0;
+        (long retained, long peak) = ArchiveLoadPeak.Calculate(tensors, target);
         checked
         {
-            foreach (PytorchTensorDescriptor tensor in tensors)
-            {
-                long source = tensor.DType.ComputeByteCount(tensor.Shape.ElementCount);
-                long output = target.ComputeByteCount(tensor.Shape.ElementCount);
-                long temporary = tensor.RequiresReorder ? source : 0;
-                if (tensor.DType != target) temporary = Math.Max(temporary, output);
-                peak = Math.Max(peak, retained + source + temporary);
-                retained += output;
-            }
             List<HostMemoryPart> parts = [new("generator_ema " + target.Name, retained, 0, true)];
             long mapped = 0;
             long combined = peak;
@@ -85,13 +75,6 @@ internal sealed record FastFramesLoadProfile(HostMemoryEstimate Estimate, bool I
                 Parts = parts,
             }, encoder is not null);
         }
-    }
-
-    internal static MemoryReservation ReservePrompt(HostMemoryReading reading, long bytes, CancellationToken cancel)
-    {
-        List<MemoryClaim> claims = [new MemoryClaim("host", bytes, reading.LoadRoom(allowStorage: true))];
-        if (reading.AvailableCommitBytes is long commit) claims.Add(new MemoryClaim("commit", bytes, commit));
-        return MemoryReservation.Acquire(claims, cancel);
     }
 
     internal MemoryFit Preview(HostMemoryReading machine, MemoryPolicy memory, VramTier tier) =>
