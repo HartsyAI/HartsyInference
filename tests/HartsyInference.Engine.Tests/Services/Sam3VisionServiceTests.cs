@@ -30,6 +30,7 @@ public sealed class Sam3VisionServiceTests : IDisposable
     {
         string path = Path.Combine(_directory, "sam3.pt");
         File.WriteAllBytes(path, [1]);
+        _engine.VisionInternal.Sam3Header = _ => null;
         _engine.VisionInternal.Sam3Loader = (config, file) =>
         {
             Assert.Equal(path, file);
@@ -96,10 +97,11 @@ public sealed class Sam3VisionServiceTests : IDisposable
         ModelSpec spec = Local();
         using InferenceEngine auto = new("auto") { HostMemoryProbe = () => Room };
         auto.VisionInternal.Sam3Loader = _engine.VisionInternal.Sam3Loader;
+        auto.VisionInternal.Sam3Header = _engine.VisionInternal.Sam3Header;
         MemoryEstimateRequest work = new(2, 1) { Memory = new() { RamLimit = "1MiB" } };
         MemoryFit fit = await auto.MemoryEstimation.AssessAsync(spec, work);
         Assert.Equal(MemoryFitVerdict.Infeasible, fit.Verdict);
-        Assert.Equal((2L + 1008 * 1008) * 12, fit.Estimate!.PeakResidentBytes);
+        Assert.Equal((2L + 2 * 1008 * 1008) * 12, fit.Estimate!.PeakResidentBytes);
         Assert.Null(fit.Host!.Load);
         await Assert.ThrowsAsync<OutOfHostMemoryException>(() => auto.Vision.RunAsync(spec, Work with { Memory = work.Memory }));
         await Assert.ThrowsAsync<ArgumentException>(() => auto.Vision.RunAsync(spec, Work with { Memory = new() { CpuFallback = "off" } }));
@@ -108,6 +110,65 @@ public sealed class Sam3VisionServiceTests : IDisposable
         Assert.Empty(_loaded);
         await auto.Vision.RunAsync(spec, Work);
         Assert.Equal(1, Assert.Single(_loaded).Calls);
+    }
+
+    [Fact]
+    public async Task PreviewMatchesTheLoadedThresholdWithoutReplacingTheRunner()
+    {
+        ModelSpec spec = Local();
+        _engine.VisionInternal.Sam3Header = _ => new Sam3MemoryProfile(100, 0, 0, 100, 0);
+        _engine.HostMemoryProbe = () => Room;
+        await _engine.Vision.RunAsync(spec, Work with { Threshold = 0.6 });
+        MemoryEstimateRequest work = new(2, 1);
+        MemoryFit other = await _engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.False(other.Host!.Load!.Cached);
+        Assert.Contains("0.25", other.Reason);
+        MemoryFit same = await _engine.MemoryEstimation.AssessAsync(spec, work with { Threshold = 0.6 });
+        Assert.True(same.Host!.Load!.Cached);
+        Assert.DoesNotContain("0.25", same.Reason);
+        await Assert.ThrowsAsync<ArgumentException>(() => _engine.MemoryEstimation.AssessAsync(spec, work with { Threshold = double.NaN }));
+        Assert.Equal(0, Assert.Single(_loaded).Releases);
+    }
+
+    [Fact]
+    public async Task ColdClaimsIncludePrivateWeightsAndWarmCapsStillCountThem()
+    {
+        ModelSpec spec = Local();
+        Sam3MemoryProfile profile = new(100_000_000, 20_000_000, 5_308_416, 100_000_000, 0);
+        _engine.VisionInternal.Sam3Header = _ => profile;
+        MemoryEstimateRequest work = new(2, 1);
+        long input = (2L + 2 * 1008 * 1008) * 12;
+        long required = profile.RetainedBytes + input;
+        _engine.HostMemoryProbe = () => Room with { AvailableCommitBytes = required - 1 };
+        MemoryFit cold = await _engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Infeasible, cold.Verdict);
+        Assert.Equal(required, cold.Estimate!.PeakResidentBytes);
+        Assert.Equal(profile.RetainedBytes, cold.Host!.Load!.CommitBytes);
+        OutOfHostMemoryException error = await Assert.ThrowsAsync<OutOfHostMemoryException>(() => _engine.Vision.RunAsync(spec, Work));
+        Assert.Equal(required, error.RequiredBytes);
+        Assert.Empty(_loaded);
+
+        _engine.HostMemoryProbe = () => Room with { AvailableBytes = required };
+        await _engine.Vision.RunAsync(spec, Work);
+        _engine.VisionInternal.Sam3Header = _ => throw new InvalidOperationException("Unexpected warm metadata read.");
+        _engine.HostMemoryProbe = () => Room with { AvailableBytes = input - 1 };
+        MemoryFit shortfall = await _engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Infeasible, shortfall.Verdict);
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => _engine.Vision.RunAsync(spec, Work));
+        Assert.Equal(1, Assert.Single(_loaded).Calls);
+        _engine.HostMemoryProbe = () => Room with { AvailableBytes = input, AvailableCommitBytes = input };
+        MemoryFit warm = await _engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Unknown, warm.Verdict);
+        Assert.True(warm.Host!.Load!.Cached);
+        Assert.Equal(0, warm.Host.Load.RequiredBytes);
+        Assert.Equal(required, warm.Estimate!.PeakResidentBytes);
+        await _engine.Vision.RunAsync(spec, Work);
+        MemoryPolicy tight = new() { RamLimit = "64MiB" };
+        MemoryFit refused = await _engine.MemoryEstimation.AssessAsync(spec, work with { Memory = tight });
+        Assert.Equal(MemoryFitVerdict.Infeasible, refused.Verdict);
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => _engine.Vision.RunAsync(spec, Work with { Memory = tight }));
+        Assert.Equal(2, Assert.Single(_loaded).Calls);
+        Assert.Equal(0, _loaded[0].Releases);
     }
 
     [Fact]

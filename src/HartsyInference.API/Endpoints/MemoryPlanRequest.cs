@@ -32,6 +32,9 @@ public sealed class MemoryPlanRequest
     /// <summary>Memory policy when the nested request has none.</summary>
     public MemoryPolicy? Memory { get; init; }
 
+    /// <summary>SAM 3 score threshold for matching a cached runner.</summary>
+    public double? Threshold { get; init; }
+
     /// <summary>Image and video generation overrides.</summary>
     public VramOverrides? Vram { get; init; }
 
@@ -94,6 +97,7 @@ public sealed class MemoryPlanRequest
             VideoSwapModel = VideoSwapModel,
             VideoInput = VideoInputGeometry.Create(Modality, InitWidth, InitHeight, VideoResolution),
             Diarization = Diarization,
+            Threshold = Threshold,
             Duration = Duration,
             CfgScale = CfgScale,
         };

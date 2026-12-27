@@ -40,6 +40,9 @@ public readonly record struct MemoryEstimateRequest(int Width, int Height, int? 
     /// <summary>Resource limits supplied with the estimate.</summary>
     public MemoryPolicy? Memory { get; init; }
 
+    /// <summary>SAM 3 score threshold for matching a live runner. Null assumes the request default.</summary>
+    public double? Threshold { get; init; }
+
     /// <summary>Roles this request can execute, after resolving the recipe and any per-request fallbacks.</summary>
     internal Core.Backends.PlacementConfig? EffectivePlacement { get; init; }
 

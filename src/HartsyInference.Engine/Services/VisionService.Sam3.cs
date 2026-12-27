@@ -20,6 +20,9 @@ public sealed partial class VisionService
     /// <summary>Open the same text-grounded pipeline as HairDeck. The segmenter owns the checkpoint.</summary>
     internal Func<Sam3Config, string, ITextGroundedSegmenter> Sam3Loader { get; set; } = Sam3Pipeline.Load;
 
+    /// <summary>Inspect the file's tensor table without reading or converting checkpoint data.</summary>
+    internal Func<string, Sam3MemoryProfile?> Sam3Header { get; set; } = Sam3MemoryProfile.Read;
+
     /// <summary>Only the standalone SAM 3 selector or its canonical file selects this route.</summary>
     internal static bool IsSam3(ModelSpec spec) =>
         spec.Modality == Modality.Vision && (string.Equals(spec.Catalog?.Id ?? spec.Requested, "sam3", StringComparison.OrdinalIgnoreCase)
@@ -40,32 +43,52 @@ public sealed partial class VisionService
         return policy;
     }
 
-    private static PartialHostAdmission Sam3Input(int width, int height, Sam3Config config)
+    private static string? Sam3Path(ModelSpec spec)
     {
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
-        long pixels = checked((long)width * height);
-        long bytes = checked((pixels + (long)config.ImageSize * config.ImageSize) * 3 * sizeof(float));
-        HostMemoryEstimate unknown = new() { Declared = false, OwnedBytes = 0, MappedBytes = 0, Parts = [] };
-        return new PartialHostAdmission("SAM 3", unknown, bytes, "SAM 3 CPU preprocessing", false);
+        string? path = spec.LocalPath;
+        if (Directory.Exists(path)) path = Path.Combine(path, "sam3.pt");
+        return File.Exists(path) ? path : null;
     }
 
-    internal MemoryFit AssessSam3(MemoryEstimateRequest request, VramTier tier)
+    private Sam3MemoryProfile? Sam3Profile(Sam3Key key)
+    {
+        if (_sam3?.Key == key) return _sam3.Profile;
+        Sam3MemoryProfile? profile = Sam3Header(key.Path);
+        if (Sam3Key.For(key.Path, key.Threshold) != key)
+            throw new IOException("The SAM 3 checkpoint changed while reading its metadata. Retry with a stable file.");
+        return profile;
+    }
+
+    internal MemoryFit AssessSam3(ModelSpec spec, MemoryEstimateRequest request, VramTier tier)
     {
         MemoryPolicy policy = Sam3Policy(request.Memory, request.Vram);
-        PartialHostAdmission input = Sam3Input(request.Width, request.Height, new Sam3Config());
-        MemoryFit fit = input.Preview(_engine.HostMemoryProbe(), policy, tier, cached: false,
-            "SAM 3 runs on CPU. Only the source and normalized input are priced. Weight, encoder and output peaks are unknown.");
-        return fit with
+        lock (_sam3Lock)
         {
-            // There is no weight inventory. Do not report a zero-byte load or an inferred cache miss.
-            Host = fit.Host! with { Load = null, Estimate = input.Weights with { CpuWorkspaceBytes = input.WorkspaceBytes } },
-            Estimate = new MemoryEstimate
+            float threshold = (float)(request.Threshold ?? 0.25);
+            string? path = Sam3Path(spec);
+            Sam3Key? key = path is null ? null : Sam3Key.For(path, threshold);
+            bool cached = key.HasValue && _sam3?.Key == key;
+            Sam3MemoryProfile? profile = key is Sam3Key found ? Sam3Profile(found) : null;
+            PartialHostAdmission input = profile.GetValueOrDefault().Admission(request.Width, request.Height, cached);
+            string reason = profile is null
+                ? "SAM 3 runs on CPU. No local tensor table is available. Only preprocessing is priced."
+                : "SAM 3 CPU load and preprocessing minimum. Full forward and mask peaks are unknown.";
+            if (!request.Threshold.HasValue) reason += " Assumes the default threshold of 0.25.";
+            MemoryFit fit = input.Preview(_engine.HostMemoryProbe(), policy, tier, cached, reason);
+            return fit with
             {
-                FamilyId = "sam3", Accuracy = MemoryEstimateAccuracy.HeaderOnly,
-                Phases = [new MemoryPhase(MemoryComponent.Stage, 0, input.WorkspaceBytes, 0, false)],
-            },
-        };
+                Host = fit.Host! with
+                {
+                    Load = profile is null ? null : fit.Host!.Load,
+                    Estimate = input.Weights with { CpuWorkspaceBytes = input.WorkspaceBytes },
+                },
+                Estimate = new MemoryEstimate
+                {
+                    FamilyId = "sam3", Accuracy = MemoryEstimateAccuracy.HeaderOnly,
+                    Phases = [new MemoryPhase(MemoryComponent.Stage, input.Weights.OwnedBytes, input.WorkspaceBytes, 0, false)],
+                },
+            };
+        }
     }
 
     private Task<VisionResult> SegmentSam3Async(ModelSpec spec, VisionRequest request, CancellationToken cancel)
@@ -75,10 +98,7 @@ public sealed partial class VisionService
         if (string.IsNullOrWhiteSpace(request.Prompt))
             throw new ArgumentException("SAM 3 needs a text prompt describing the object to segment.");
         MemoryPolicy policy = Sam3Policy(request.Memory, request.Vram);
-        string? path = spec.LocalPath;
-        if (Directory.Exists(path)) path = Path.Combine(path, "sam3.pt");
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-            throw new FileNotFoundException("SAM 3 needs a local sam3.pt checkpoint. Specify its file with --model-path.");
+        string path = Sam3Path(spec) ?? throw new FileNotFoundException("SAM 3 needs a local sam3.pt checkpoint. Specify its file with --model-path.");
         return Task.Run(() =>
         {
             // The runner retains CPU tensors only. Leave the primary available to unrelated workloads.
@@ -94,22 +114,22 @@ public sealed partial class VisionService
         {
             cancel.ThrowIfCancellationRequested();
             Sam3Config config = new() { ScoreThreshold = threshold };
-            FileInfo file = new(path);
-            Sam3Key key = new(file.FullName, file.Length, file.LastWriteTimeUtc, threshold);
-            // SAM 3 preprocessing holds the planar input and the normalized image together.
-            PartialHostAdmission inputPlan = Sam3Input(image.Width, image.Height, config);
+            Sam3Key key = Sam3Key.For(path, threshold);
+            bool cached = _sam3?.Key == key;
+            Sam3MemoryProfile? profile = Sam3Profile(key);
+            PartialHostAdmission inputPlan = profile.GetValueOrDefault().Admission(image.Width, image.Height, cached);
             Sam3Entry? active = null;
             bool forwarding = false, completed = false;
             try
             {
                 TextGroundedPromptResult result;
-                using (inputPlan.Reserve(_engine.HostMemoryProbe(), policy, cancel, cached: false))
+                using (inputPlan.Reserve(_engine.HostMemoryProbe(), policy, cancel, cached))
                 {
                     using Tensor input = FeatureImaging.RgbToTensorZeroOne(image.Rgb, image.Width, image.Height);
                     // Threshold is fixed at construction. Replace only after admission, keeping one checkpoint at most.
                     cancel.ThrowIfCancellationRequested();
                     if (_sam3?.Key != key) ReleaseSam3();
-                    active = _sam3 ?? new Sam3Entry(key, Sam3Loader(config, key.Path));
+                    active = _sam3 ?? new Sam3Entry(key, Sam3Loader(config, key.Path), profile);
                     cancel.ThrowIfCancellationRequested();
                     using IDisposable gate = DeviceGate.Acquire(backend, cancel);
                     forwarding = true;
@@ -173,6 +193,13 @@ public sealed partial class VisionService
         entry?.Runner.Dispose();
     }
 
-    private readonly record struct Sam3Key(string Path, long Length, DateTime Written, float Threshold);
-    private sealed record Sam3Entry(Sam3Key Key, ITextGroundedSegmenter Runner);
+    private readonly record struct Sam3Key(string Path, long Length, DateTime Written, float Threshold)
+    {
+        internal static Sam3Key For(string path, float threshold)
+        {
+            FileInfo file = new(path);
+            return new(file.FullName, file.Length, file.LastWriteTimeUtc, threshold);
+        }
+    }
+    private sealed record Sam3Entry(Sam3Key Key, ITextGroundedSegmenter Runner, Sam3MemoryProfile? Profile);
 }

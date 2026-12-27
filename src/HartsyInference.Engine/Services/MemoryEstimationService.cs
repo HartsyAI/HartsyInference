@@ -43,6 +43,11 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     /// <summary>Vision previews take source pixels. An image-backed perception model admits the grid it actually generates.</summary>
     internal static (ModelSpec Spec, MemoryEstimateRequest Request) ResolveVision(ModelSpec spec, MemoryEstimateRequest request)
     {
+        if (request.Threshold is double threshold)
+        {
+            if (!VisionService.IsSam3(spec)) throw new ArgumentException("A score threshold requires a SAM 3 preview.");
+            VisionRequestValidator.CheckThreshold(threshold);
+        }
         if (request.VideoInput is not null && spec.Modality != Modality.Video)
             throw new ArgumentException("Initial image dimensions require a video preview.");
         if (spec.Modality != Modality.Vision) return (spec, request);
@@ -85,7 +90,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             });
         }
         if (VisionService.IsSam3(spec))
-            return Task.FromResult(_engine.VisionInternal.AssessSam3(request, PreviewTier(request.Vram)).Estimate!);
+            return Task.FromResult(_engine.VisionInternal.AssessSam3(spec, request, PreviewTier(request.Vram)).Estimate!);
         if (spec.Modality == Modality.Vision && _engine.VisionInternal.AssessDa3(spec, request, cancel) is { } da3)
             return Task.FromResult(da3.Estimate!);
         if (spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request))
@@ -132,7 +137,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (spec.Modality is Modality.Vision or Modality.Embedding)
         {
             if (VisionService.IsSam3(spec))
-                return Task.FromResult(_engine.VisionInternal.AssessSam3(request, PreviewTier(request.Vram)));
+                return Task.FromResult(_engine.VisionInternal.AssessSam3(spec, request, PreviewTier(request.Vram)));
             if (spec.Modality == Modality.Vision && _engine.VisionInternal.AssessDa3(spec, request, cancel) is { } da3)
                 return Task.FromResult(da3);
             bool profiled = spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request);

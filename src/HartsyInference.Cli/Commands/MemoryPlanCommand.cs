@@ -35,6 +35,10 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         [Description("Text (default), image, video, mesh, vision, embedding, transcribe or music.")]
         public Modality Modality { get; init; } = Modality.Text;
 
+        [CommandOption("--confidence")]
+        [Description("SAM 3 score threshold for matching a cached runner. Defaults to 0.25.")]
+        public double? Threshold { get; init; }
+
         [CommandOption("--device")]
         public string? Device { get; init; }
 
@@ -159,6 +163,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             {
                 Text = text,
                 Memory = policy,
+                Threshold = Threshold,
                 Duration = Duration,
                 CfgScale = CfgScale,
                 GridResolution = Grid ?? 0,

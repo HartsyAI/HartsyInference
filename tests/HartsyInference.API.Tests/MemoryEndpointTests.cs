@@ -19,6 +19,13 @@ namespace HartsyInference.API.Tests;
 /// <summary>Transport checks for per-request memory limits and the preview response.</summary>
 public sealed class MemoryEndpointTests
 {
+    [Fact]
+    public void Sam3PreviewCarriesTheThresholdThatSelectsTheRunner()
+    {
+        MemoryPlanRequest plan = new() { Model = "sam3", Modality = Modality.Vision, Width = 12, Height = 10, Threshold = 0.625 };
+        Assert.Equal(0.625, plan.ToEstimate().Threshold);
+    }
+
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     [Fact]

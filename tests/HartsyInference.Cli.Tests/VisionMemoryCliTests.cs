@@ -11,6 +11,13 @@ namespace HartsyInference.Cli.Tests;
 public sealed class VisionMemoryCliTests
 {
     [Fact]
+    public void Sam3ConfidenceMatchesTheRunnerThreshold()
+    {
+        MemoryPlanCommand.Settings plan = new() { Model = "sam3", Modality = Modality.Vision, Width = 12, Height = 10, Threshold = 0.625 };
+        Assert.Equal(0.625, plan.Estimate().Threshold);
+    }
+
+    [Fact]
     public void Dinov3IsAnImageEncoderIncludingWhenNamedByPath()
     {
         Assert.Equal("embed", VisionCommand.InferMode("dinov3-vitl16"));

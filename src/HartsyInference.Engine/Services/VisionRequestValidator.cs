@@ -225,7 +225,7 @@ public static class VisionRequestValidator
             throw new ArgumentException($"{name} must carry {image.Width}x{image.Height}x3 RGB bytes.");
     }
 
-    private static void CheckThreshold(double threshold)
+    internal static void CheckThreshold(double threshold)
     {
         if (!double.IsFinite(threshold) || threshold < 0 || threshold > 1)
             throw new ArgumentException($"Threshold must be in [0, 1]; got {threshold}.");
