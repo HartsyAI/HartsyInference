@@ -26,6 +26,8 @@ For Windows GPUs the inventory reads [NVML device memory](https://docs.nvidia.co
 
 On a single CUDA slot, the provisional replacement budget includes only weight bytes reported by that slot’s own backend while idle. The engine replans from live readings after release. It does not credit other models’ host allocations, split stages or a global GPU pool. A warm expert request reserves capacity for cache growth after subtracting actual device occupancy and owned pinned copies. A Windows commit shortage can select a smaller automatic GPU expert cache while leaving explicit GPU-only placement intact.
 
+On profiled CUDA text paths a cold Auto plan first selects a route with temporary casts. The engine then checks whether each participating device can retain its converted projections, including the final head on the logits stage. An explicit cache request includes widened weights during split selection. Expert offload uses temporary conversions. On a warm request the CUDA accounting separates live casts from other weights. It reserves the unfilled portion and can stop further automatic cache growth under pressure. Existing casts remain charged. Whole-stack grouped expert calls use the per-expert fallback when their additional temporary scratch would exceed half the standard workspace reserve.
+
 ## Executor and coverage limits
 
 | Route | Admission and execution | Evidence still needed |
@@ -83,4 +85,4 @@ The GPU integration filter includes both CUDA and Vulkan tests. The first parall
 
 The isolated Wan rerun on a 4090 completed all four forwards. The test measured 5,478 MiB of activation memory against its 6,753 MiB reserve at 33,390 tokens. This measurement covers activations only. The YuE2 swap still needs a completed isolated run.
 
-The GPU failure is `MovieRollVaeGpuTests.Cuda_PipelineDecode_ReadsNothingBackAndPrintsTheMaxErrorAgainstCpu`. Rerunning the same test assembly and tiny fixtures against both the base and the revised runtime produced the same maximum absolute error of 0.003169 at element 92187 of 96768. Both measured 0.124251232 on CPU and 0.12742044 on CUDA. The test threshold remains 0.0025. The numerical discrepancy is unresolved.
+The GPU failure is `MovieRollVaeGpuTests.Cuda_PipelineDecode_ReadsNothingBackAndPrintsTheMaxErrorAgainstCpu`. Rerunning the same test assembly and tiny fixtures against both the base and the revised runtime produced the same maximum absolute error of 0.003169 at element 92187 of 96768. Both measured 0.124251232 on CPU and 0.12742044 on CUDA. The test threshold remains 0.0025. The later [isolated CUDA tests](CUDA.md#measured-cuda-conversion-choices) passed on a 4090 and a 3060 with the original threshold. The earlier difference remains unexplained.

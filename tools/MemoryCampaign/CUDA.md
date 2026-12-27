@@ -88,3 +88,49 @@ A forbidden device raised a configuration error. With a 1 MiB VRAM limit both fo
 On the follow-up build `981af4998`, three cold and warm Llama requests produced identical greedy responses. The warm run retained one model slot with zero prefix tokens reused. These measurements show weight reuse only.
 
 On Windows the local review build ran Qwen3.5 4B Q8_0 on Auto after the earlier low-memory refusal. The 8.80 GiB plan saw 10.71 GiB available on CUDA. The same 17-token request completed with eight output tokens, 653 ms to first token and 30.8 decode tokens per second. The CUDA backend reported 3,471 MiB free before cleanup and 11,157 MiB free afterwards. These are snapshots on a shared machine.
+
+## Projection cache investigation
+
+On Linux at `1abe44c4` the released `.547` kernels matched 257 PTX and 215 SPIR-V files. Two cold and warm comparisons on an RTX 4090 and RTX 3060 retained identical output hashes within each model between the single GPU and 2 to 1 split. The actual Llama and Granite cuts matched their forecasts at 11 / 5 and 16 / 8. The isolated 4090 Qwen vision row and logit errors were 0.0001096 and 0.0002221. MovieRoll passed on that GPU with zero readbacks and a maximum error of 0.002482 against a threshold of 0.0025. This result applies to the tested 4090.
+
+The request-sized Llama 3.2 1B Q8_0 forecast at this revision underestimated GPU use. All quantities below are MiB. The process initially held zero, then 440 after preview, 4,374 after the first generation, 478 after unloading and 458 after disposal. Generation allocated 3,934 above the preview baseline against the 3,697.45 forecast including a 1,536 reserve. This exceeded even the reserved amount by 236.55. A post-call snapshot is a lower bound on the peak.
+
+The backend reported 1,898.41 fixed weights plus 1,856 cached conversions. Pool usage of 1,856.03 overlaps those conversions. Adding the two counts would double charge them. The projection profile in `c5c4d189a` predicts 16 × 116 MiB for the Llama trunk plus 501 MiB for the possible tied head. Packed single-row execution can skip that final conversion. The profile conservatively includes it because the cached model can serve later requests.
+
+### Measured CUDA conversion choices
+
+The Linux GPU agent ran `c5c4d189a` in .NET 10 Release with driver 595.112.07, a 4090 at ordinal 0, a 3060 at ordinal 1, and CUDA package 2.0.0-alpha.547. It verified all 257 PTX and 215 SPIR-V files before and after testing. These were existing checkpoints. Hashes below are SHA-256 prefixes. Text digests matched for cold and warm calls and across the corresponding placement variants.
+
+| GGUF | File | Text | Prompt / completion tokens |
+|---|---|---|---:|
+| Llama 3.2 1B Instruct Q8_0 | `432f310a77f4650a` | `a1b7eb2ee7a6aded` | 40 / 7 |
+| Granite 3.0 1B A400M Instruct Q4_K_M | `074f09e13484e54e` | `cebf035d86b664db` | 13 / 9 |
+| Qwen3.5 0.8B Q4_K_M | `bd258782e35f7f45` | `80a7a131de6b9a5f` | 17 / 12 |
+
+All arms used an 8,192-token plan, greedy sampling, seed 42 and a limit of 12 completion tokens. Each pair gives cold / warm values. Memory units are MiB. Deltas use free-memory readings taken after preview, then after the cold call and after the warm call. Sampled whole-card peaks include other processes and the CUDA baseline. The per-stage forecast is an allocation budget. The GPU reserve includes workspace and headroom. A large gap on Granite reflects capacity for expert conversions that this short prompt never visited. The warm runs reused weights with zero reused prefix tokens.
+
+| Placement | GPU | Forecast | Cast capacity | Measured delta | Whole-card peak |
+|---|---|---:|---:|---:|---:|
+| Llama single and Auto | 4090 | 6054.45 / 2045.69 | 2357 | 3934 / 0 | 5890 |
+| Llama split, 11 layers | 4090 | 3673.08 / 1544.17 | 1276 | 2026 / 0 | 3982 |
+| Llama split, 5 layers | 3060 | 3278.40 / 2044.55 | 1081 | 1339 / 0 | 1553 |
+| Granite single | 4090 | 7579.13 / 6241.68 | 4848.01 | 1026 / 0 | 2982 |
+| Granite split, 16 layers | 4090 | 5451.62 / 4636.27 | 3168 | 622 / 0 | 2578 |
+| Granite split, 8 layers | 3060 | 3635.42 / 3177.87 | 1680.01 | 511 / 0 | 725 |
+| Llama single and Auto, 3840 limit | 4090 | 3697.45 / 1544.69 | 0 | 2142 / 0 | 4098 |
+| Qwen3.5 single | 4090 | 4650.31 / 2022.53 | 1434.12 | 2760 / 18 | 4716 |
+
+The Llama runs with a 3,840 MiB limit selected on-demand conversion and the backend held zero cast bytes. Roomy runs held 1,856 MiB. The explicit cache request at the same limit refused before loading with a 6,054.45 MiB requirement. The split boundaries matched execution. First-token times below exclude loading. Process wall times include both calls, planning and cleanup. Sample sizes are too small to estimate a speedup. Host RSS, disk reads and expert hits were not sampled for these runs.
+
+| Placement | First token ms | Decode tokens/s | Process seconds |
+|---|---:|---:|---:|
+| Llama single | 217 / 12 | 126.3 / 116.4 | 6.048 |
+| Llama split | 237 / 11 | 111.6 / 120.7 | 6.554 |
+| Granite single | 279 / 14 | 73.2 / 76.0 | 5.259 |
+| Granite split | 330 / 18 | 70.6 / 89.6 | 5.852 |
+| Llama Auto | 227 / 10 | 131.3 / 133.4 | 6.015 |
+| Llama capped single | 207 / 11 | 120.4 / 119.6 | 5.927 |
+| Llama capped Auto | 243 / 10 | 118.4 / 136.0 | 5.649 |
+| Qwen3.5 single | 301 / 35 | 145.7 / 359.3 | 6.027 |
+
+The 3060 MovieRoll retest returned zero readbacks and maximum error 0.002360, below the unchanged 0.0025 threshold. The earlier failure remains in the historical results. The cause of the difference across those runs was not isolated.

@@ -1,0 +1,130 @@
+"""Summarize finished CPU replays in FOLLOWUP.csv without changing COVERAGE.csv.
+
+Run python tools/MemoryCampaign/followup.py after any batch. Positional paths
+replace the default CPU result directories. Each batch retains one current
+result per case, including preflight refusals. Completion counts deduplicate
+(modality, model, catalog variant) and certify nonempty output only.
+"""
+
+import argparse
+from collections import namedtuple
+import csv
+import json
+from pathlib import Path
+import re
+
+
+HERE = Path(__file__).resolve().parent
+RUNS = HERE.parents[1] / "artifacts/memory/raid-runs"
+BATCHES = {
+    RUNS / f"{name}-day2": name
+    for name in ("guarded", "additional", "retry", "streaming", "enhance", "deformer", "sdxl", "idle", "dinov3")
+}
+DEFAULTS = tuple(directory for directory in BATCHES if directory.is_dir())
+Row = namedtuple("Row", "Batch Case Modality Model CatalogVariant SelectorVariant "
+                        "OriginalWorktreeCLI Status ElapsedMs PeakWorkingSetBytes "
+                        "LaunchRamBytes LaunchCommitBytes")
+STATUSES = {
+    "completed", "failed", "missing-output", "missing-assets", "worker-error", "timeout",
+    "host-unknown", "host-unavailable", "host-pressure",
+    "commit-unknown", "commit-unavailable", "commit-pressure",
+}
+# Only publish reviewed selector hints. A variant may contain a path, repo or token.
+HINTS = set("""
+    libritts deformer_s htdemucs htdemucs_6s tiny tiny.en base base.en small small.en
+    medium medium.en large-v2 large-v3 large-v3.5 large-v3-turbo 1b-en-fr 2.6b-en
+    v1-base 1.4 1.5 v1_5 0.6B-CustomVoice 0.6B-Base 1.7B-CustomVoice 1.7B-Base
+    1.7B-VoiceDesign 0.5B 2-0.5b transformer 1.6b-en-fr 1b 1.5b 1.6b
+""".split())
+
+
+def catalog_key(catalog, modality, selector):
+    """Resolve exact IDs first, then named variants, then unversioned families."""
+    model, _, hint = selector.partition(":")
+    if (modality, selector, "") in catalog:
+        return (modality, selector, ""), ""
+    if (modality, model, hint) in catalog:
+        return (modality, model, hint), hint
+    key = modality, model, ""
+    if key not in catalog or any(m == modality and name == model and v for m, name, v in catalog):
+        raise ValueError("Unmatched catalog variant. Check the local selector before counting it.")
+    if model == "coheretranscribe":
+        leaf = hint.replace("\\", "/").rstrip("/").split("/")[-1]
+        if leaf in ("cohere-transcribe-2", "cohere-transcribe-2-nano"):
+            return key, leaf
+    return key, hint if hint in HINTS else "withheld"
+
+
+def number(value):
+    if value is None:
+        return "unknown"
+    if type(value) is not int or value < 0:
+        raise ValueError("Invalid replay metric.")
+    return value
+
+
+def observation(catalog, batch, case, result):
+    """Export only catalog labels, reviewed status values and counters."""
+    status = result["Status"]
+    if result["Backend"] != "cpu" or status not in STATUSES:
+        raise ValueError("Expected a CPU replay with a known status.")
+    if status == "completed" and (result.get("ExitCode") != 0 or not result.get("Outputs")):
+        raise ValueError("Completion lacks a successful exit or recorded output.")
+    key, hint = catalog_key(catalog, result["Modality"], result["Model"])
+    launch = result.get("LaunchCheck") or {}
+    commit = ("n/a" if launch.get("CommitApplicable") is False
+              else number(launch.get("AvailableCommitBytes")))
+    # A blocked launch has no worker peak, even though the runner serializes zero.
+    ran = result.get("ExitCode") is not None
+    return Row(batch, case, *key, hint, catalog[key], status,
+               number(result.get("Milliseconds")) if ran else "",
+               number(result.get("PeakWorkingSet")) if ran else "",
+               number(launch.get("AvailableRamBytes")), commit)
+
+
+def summarize(catalog, directories):
+    rows = []
+    pending = 0
+    for index, directory in enumerate(dict.fromkeys(d.resolve() for d in directories), 1):
+        batch = BATCHES.get(directory, f"batch-{index}")
+        for folder in sorted(directory.iterdir()):
+            if not folder.is_dir() or not re.fullmatch("[A-F0-9]{64}", folder.name):
+                continue
+            report = folder / "result.json"
+            if not report.is_file():
+                pending += 1
+                continue
+            # The opaque case fingerprint distinguishes explicit checkpoints with
+            # identical model IDs. Never open generated files or copy log messages.
+            result = json.loads(report.read_text(encoding="utf-8-sig"))
+            rows.append(observation(catalog, batch, "case-" + folder.name[:16], result))
+    return sorted(rows, key=lambda r: (r.Modality, r.Model, r.CatalogVariant, r.SelectorVariant, r.Batch, r.Case)), pending
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directories", type=Path, nargs="*", default=DEFAULTS)
+    args = parser.parse_args()
+    with (HERE / "COVERAGE.csv").open(encoding="utf-8-sig", newline="") as source:
+        catalog = {}
+        for row in csv.DictReader(source):
+            key = row["Modality"], row["Model"], row["Variant"]
+            if key in catalog:
+                raise ValueError("Duplicate original catalog key.")
+            catalog[key] = row["WorktreeCLI"]
+    rows, pending = summarize(catalog, args.directories)
+    if not rows:
+        parser.error("No finished cases found. Previous report left intact.")
+    with (HERE / "FOLLOWUP.csv").open("w", encoding="utf-8", newline="") as target:
+        writer = csv.writer(target, lineterminator="\n")
+        writer.writerow(Row._fields)
+        writer.writerows(rows)
+    prior = {key for key, status in catalog.items() if status == "completed"}
+    passed = [(r.Modality, r.Model, r.CatalogVariant) for r in rows if r.Status == "completed"]
+    print(f"Completed {len(passed)}/{len(rows)} reported attempts. {pending} case directories lack results.")
+    print(f"{len(set(passed))} distinct completed keys, {len(set(passed) - prior)} newly completed.")
+    print(f"Original {len(prior)}/{len(catalog)}. Combined {len(prior.union(passed))}/{len(catalog)}.")
+
+
+if __name__ == "__main__":
+    main()

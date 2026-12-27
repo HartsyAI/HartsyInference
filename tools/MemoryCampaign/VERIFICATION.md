@@ -146,3 +146,13 @@ both Budget3D variants loaded 79 adapter tensors each. UniRig passed separate sk
 checks. The direct pipeline reached its 425.3 s cap. No complete 3D output was verified by these tests.
 
 A later Hunyuan3D Mini CPU case used the 256 by 256 shapes fixture with one flow step, grid 16 and seed 42. The worker timed out after 360 seconds without producing a GLB. Its sampled peak working set was 10,197 MiB with 6,811 MiB private. The model still has no dedicated memory estimate.
+
+## Guarded CPU follow-up on December 27
+
+The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 82 results, 29 finished with an output, 49 could not start under current host pressure, three stopped when available RAM dropped during a run, and one timed out. The completed rows cover 16 catalog keys. Seven had no completed CLI run in the original snapshot, bringing combined coverage to 41 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
+
+StyleTTS2 LibriTTS completed in 17.726 s and Demucs HTDemucs in 57.597 s. The Deformer small run stopped at its 720 s timeout with a sampled peak working set of 1.51 GiB. The low-memory retries completed both the native ONNX and safetensors variants of Piper, multiple Whisper checkpoints, DA3 Small, PocketTTS and two Kokoro copies.
+
+The DINOv3 image route at `71a514169` reran the earlier failing CLI case with the existing ViT-L/16 weights and portrait. The CLI reported a 1,024-dimensional embedding. The worker ran for 21.010 s with 6.38 GiB free physical RAM and 16.31 GiB of available commit at launch. Its sampled peak working set was 1.19 GiB. This checks the dispatch, load and forward pass. Comparison to a reference vector remains open.
+
+A separate path audit found 32 primary GGUF checkpoint sets and 41 primary image sets after grouping shards. Five GGUF sets and one image set had local execution evidence. Two image GGUFs appear in both lists. These counts cover the scanned roots and available local run logs. They omit sidecars, fixtures, vocabularies and separate GPU-agent runs. Installation completeness and distinct product counts cannot be inferred from filenames.
