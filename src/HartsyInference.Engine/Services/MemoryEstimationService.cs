@@ -149,8 +149,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 Reason = $"The {directory.ModelType} directory has no memory forecast for {selector}.",
             });
         }
-        if (spec.Modality == Modality.Text && spec.LocalPath is string path
-            && path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
+        if (spec.Modality == Modality.Text && spec.LocalPath is string path && TextService.IsGgufCheckpoint(path))
             return Task.FromResult(GgufTextFit(path, request));
 
         if (spec.Modality == Modality.Mesh)

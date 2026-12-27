@@ -33,7 +33,7 @@ public sealed partial class TextService
             return request;
         if (_engine.Placement.ShardDevices.Count > 1)
             return ResolveVisionShard(path, request, device, policy, preview);
-        if (!path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return request;
+        if (!IsGgufCheckpoint(path)) return request;
         string architecture = PeekArchitecture(path);
         bool hybrid = HybridMemoryProfile.Handles(architecture);
         bool cpu = BackendFactory.Kind(_engine.RequestedBackend) == "auto" && policy.AllowsCpuCompute && policy.AllowsCpuFallback
@@ -100,8 +100,7 @@ public sealed partial class TextService
         if (first == device) return request;
         bool vision = Directory.Exists(path)
             ? HfTextDirectoryLoader.IsSingleDeviceVision(HfCheckpointDirectory.TryProbe(path)?.ModelType)
-            : path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && File.Exists(path)
-                && PeekArchitecture(path) == LLM.Models.MossVl.MossVlConfig.ModelType;
+            : IsGgufCheckpoint(path) && PeekArchitecture(path) == LLM.Models.MossVl.MossVlConfig.ModelType;
         if (!vision) return request;
         string[] keys = stages.Select(BackendFactory.CanonicalDeviceKey).ToArray();
         if (keys.Distinct().Count() != keys.Length) throw new ArgumentException("A split needs distinct devices.");

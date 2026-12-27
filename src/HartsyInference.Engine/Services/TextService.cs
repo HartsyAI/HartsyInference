@@ -2107,7 +2107,7 @@ public sealed partial class TextService : ITextService, IDisposable
         if (spec.LocalPath is string location)
         {
             bool warm = KeepsLoadedModel(slot, location, hfDirectory: Directory.Exists(location));
-            if (location.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && File.Exists(location))
+            if (IsGgufCheckpoint(location))
                 GgufRouteAdmission.ValidateCurrent(location, PeekArchitecture(location), deviceKey, ResolveShardDevices(deviceKey),
                     _engine.Placement.TensorParallelDegree, request, warm ? slot : null);
             if (warm && slot.Backend is { } active && slot.ExtraStageBackends is null)
@@ -2226,7 +2226,7 @@ public sealed partial class TextService : ITextService, IDisposable
         bool reforecast = HasTransformerWork(request) && (loaded.Hybrid is not null || fixedCache);
         bool profiled = loaded.Hybrid is not null || reforecast;
         long fixedReserve = loaded.Qwen4Stages is null ? TextPlacementPlanner.ReserveBytes : Qwen4PlanSlackBytes;
-        long requestedReserve = policy.VramReserveBytes ?? 0;
+        long requestedReserve = loaded.Mode == TextPlacementMode.Cpu ? 0 : policy.VramReserveBytes ?? 0;
         long admittedReserve = Math.Max(fixedReserve, previous.VramReserveBytes ?? 0);
         long extra = loaded.Qwen4Stages is null ? AdditionalReserve(policy) : 0;
         bool exceedsDevice = policy.VramLimitBytes is long cap && loaded.Mode != TextPlacementMode.Cpu
@@ -2380,8 +2380,11 @@ public sealed partial class TextService : ITextService, IDisposable
         if (placement is { Feasible: false }) throw new HartsyInferenceException(placement.Reason);
         TextPlacement? hybridPlan = hybrid ? placement : null;
         if (!qwen4 && placement?.Mode == TextPlacementMode.Offload) attempted = (placement, false);
-        using MemoryReservation? mossCopies = deviceKey == "cpu" && architecture0 == LLM.Models.MossVl.MossVlConfig.ModelType
-            ? MossVlCpuProfile.Reserve(path, _engine.HostMemoryProbe(), policy, cancel) : null;
+        bool cpuMoss = deviceKey == "cpu" && architecture0 == LLM.Models.MossVl.MossVlConfig.ModelType;
+        using MemoryReservation? mossCopies = cpuMoss ? MossVlCpuProfile.Reserve(path, _engine.HostMemoryProbe(), policy, cancel) : null;
+        // The decoder minimum excludes the tower and nonquantized weights. Preflight the
+        // remaining legacy check too, so a predictable refusal preserves the previous slot.
+        if (cpuMoss) EnsureRamHeadroomFor(path, dequantizesEverything: true);
         cancel.ThrowIfCancellationRequested();
         UnloadSlot(slot, reclaim: true);
         if (placement is not null && replaceable > 0)
@@ -2693,9 +2696,9 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Whether the placement planner decides this load: a GGUF on a single CUDA device key, with no layer split or
     /// tensor parallelism configured for it.</summary>
     private bool PlacementApplies(string deviceKey, string path) =>
-        path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && File.Exists(path)
-        && !deviceKey.Contains('+') && BackendFactory.Kind(deviceKey) == "cuda"
-        && ResolveShardDevices(deviceKey).Length < 2 && _engine.Placement.TensorParallelDegree <= 1;
+        !deviceKey.Contains('+') && BackendFactory.Kind(deviceKey) == "cuda"
+        && ResolveShardDevices(deviceKey).Length < 2 && _engine.Placement.TensorParallelDegree <= 1
+        && IsGgufCheckpoint(path);
 
     /// <summary>Plans where the GGUF at <paramref name="path"/> runs, from its header and the devices' free memory now. The
     /// request's own device comes first; the other CUDA devices follow, most free memory first.</summary>
@@ -3614,6 +3617,13 @@ public sealed partial class TextService : ITextService, IDisposable
     private static long ReadAvailableMemoryKb()
         => HostMemoryInfo.LoadRoomBytes() is { } bytes ? bytes / 1024 : -1;
 
+    /// <summary>The text loader accepts GGUF by content. Keep the usual filename fast path and its
+    /// corrupt-header diagnostics, and inspect the magic for explicit paths with other names.</summary>
+    internal static bool IsGgufCheckpoint(string path) =>
+        path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) ? File.Exists(path)
+        : !string.IsNullOrWhiteSpace(path) && CheckpointSource.TrySniff(path, out Core.Models.ModelFormat format)
+            && format == Core.Models.ModelFormat.Gguf;
+
     /// <summary>Cheap <c>general.architecture</c> read (metadata only) to route a GGUF to the transformer or SSM loader.</summary>
     internal static string PeekArchitecture(string path)
     {
@@ -3646,7 +3656,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     return new TextInputCapabilities(Images: true, Video: false, RealtimeSession: false);
                 return TextInputCapabilities.None;
             }
-            if (!File.Exists(localPath) || !localPath.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+            if (!IsGgufCheckpoint(localPath))
                 return TextInputCapabilities.None;
             string architecture = PeekArchitecture(localPath);
             if (architecture == LLM.Models.MossVl.MossVlConfig.ModelType)
