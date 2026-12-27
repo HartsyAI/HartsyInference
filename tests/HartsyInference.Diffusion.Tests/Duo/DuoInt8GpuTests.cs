@@ -44,16 +44,5 @@ public sealed class DuoInt8GpuTests(ITestOutputHelper output)
         Assert.True(drift.Max() / drift[0] <= DuoInt8DriftTests.GrowthBound, $"Drift grew {drift.Max() / drift[0]:F2}x over the rollout.");
     }
 
-    private static string PtxDirectory()
-    {
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-        throw new DirectoryNotFoundException("src/HartsyInference.Cuda/Ptx was not found above the test output.");
-    }
+    private static string PtxDirectory() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 }

@@ -66,13 +66,5 @@ public sealed class SsmChannelDecayPrefillGpuTests
         AssertClose(expectedState.AsReadOnlySpan<float>(), actualState.AsReadOnlySpan<float>(), "state");
     }
 
-    private static string PtxDir()
-    {
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate)) return candidate;
-        }
-        return Path.Combine(AppContext.BaseDirectory, "Ptx");
-    }
+    private static string PtxDir() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 }

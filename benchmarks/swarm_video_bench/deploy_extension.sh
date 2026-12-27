@@ -14,7 +14,7 @@ set -uo pipefail
 REPO=/home/hartsy/Desktop/HartsyInference
 EXT="/home/hartsy/Desktop/Swarm/SwarmUI.not too old/src/bin/extensions/SwarmExtensionSwarmUI-HartsyInference-Backend"
 BUILD="$REPO/src/HartsyInference.Cli/bin/Release/net8.0"
-PTX_SRC="$REPO/src/HartsyInference.Cuda/Ptx"
+PTX_SRC="$BUILD/Ptx"
 DRY=false
 [ "${1:-}" = "--dry-run" ] && DRY=true
 

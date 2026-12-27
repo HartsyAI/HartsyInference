@@ -147,17 +147,7 @@ public sealed class SumProductsGpuTests(ITestOutputHelper output)
         return t;
     }
 
-    private static CudaBackend Open()
-    {
-        string beside = Path.Combine(AppContext.BaseDirectory, "Ptx");
-        if (Directory.Exists(beside)) return new CudaBackend(0, beside);
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate)) return new CudaBackend(0, candidate);
-        }
-        throw new DirectoryNotFoundException("No CUDA PTX directory beside the test assembly or in the repository.");
-    }
+    private static CudaBackend Open() => new(0, Path.Combine(AppContext.BaseDirectory, "Ptx"));
 
     private sealed class CudaFactAttribute : FactAttribute
     {

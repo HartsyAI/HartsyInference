@@ -70,7 +70,10 @@ def assert_extension_matches_build():
             stale.append(f"{os.path.basename(built)}: MISSING from the deployed extension")
         elif _md5(built) != _md5(deployed):
             stale.append(f"{os.path.basename(built)}: deployed md5 != freshly built md5")
-    for ptx in sorted(glob.glob(os.path.join(os.path.dirname(BUILD_DIR.rstrip('/')), "../../../HartsyInference.Cuda/Ptx/*.ptx"))):
+    modules = sorted(glob.glob(os.path.join(BUILD_DIR, "Ptx", "*.ptx")))
+    if not modules:
+        stale.append("Missing PTX in the CLI output")
+    for ptx in modules:
         deployed = os.path.join(EXT_DIR, "Ptx", os.path.basename(ptx))
         if not os.path.exists(deployed):
             stale.append(f"Ptx/{os.path.basename(ptx)}: MISSING from the deployed extension")

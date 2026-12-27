@@ -72,13 +72,5 @@ public sealed class KimiK31ShardedCudaTests : IDisposable
         return checkpoint.Model.Forward(Tokens, state);
     }
 
-    private static string PtxDir()
-    {
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate)) return candidate;
-        }
-        throw new DirectoryNotFoundException("The PTX directory src/HartsyInference.Cuda/Ptx was not found above the test binary.");
-    }
+    private static string PtxDir() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 }

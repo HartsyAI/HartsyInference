@@ -263,17 +263,7 @@ public sealed class Ernie5ModelGpuParityTests : IDisposable
     }
 
     // The PTX beside the test assembly, else the repository's Cuda Ptx folder.
-    internal static string PtxDirectory()
-    {
-        string beside = Path.Combine(AppContext.BaseDirectory, "Ptx");
-        if (Directory.Exists(beside)) return beside;
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate)) return candidate;
-        }
-        throw new DirectoryNotFoundException("No CUDA PTX directory beside the test assembly or in the repository.");
-    }
+    internal static string PtxDirectory() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 
     // Probed once per test run; each attribute reads the cached result instead of opening a device during discovery.
     private static readonly Lazy<string?> CudaFailure = new(CudaProbe);

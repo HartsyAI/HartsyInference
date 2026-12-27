@@ -181,13 +181,6 @@ echo "[1/6] Capturing hardware + software fingerprints..."
         || echo "(settings snapshot unavailable)"
 } > "$STAGING/software.txt"
 
-{
-    echo "## PTX SHA-256"
-    find src/HartsyInference.Cuda/Ptx -name '*.ptx' 2>/dev/null | sort | xargs -r sha256sum
-    echo "## Native CUDA SHA-256"
-    find src/HartsyInference.Cuda/Kernels -name '*.cu' 2>/dev/null | sort | xargs -r sha256sum
-} > "$STAGING/digests.txt"
-
 # ── 2. C# build (Release) ───────────────────────────────────────────────────
 # The bench project multi-targets (net8.0;net10.0), so dotnet run/build must pin a framework or they
 # abort with "Your project targets multiple frameworks". net10.0 is the primary target (see CLAUDE.md).
@@ -195,6 +188,13 @@ BENCH_TFM="${BENCH_TFM:-net10.0}"
 echo "[2/6] Building HartsyInference.GpuBenchmarks (Release, $BENCH_TFM)..."
 dotnet build benchmarks/HartsyInference.GpuBenchmarks/HartsyInference.GpuBenchmarks.csproj -c Release \
     -f "$BENCH_TFM" -v minimal > "$STAGING/dotnet_build.log" 2>&1
+
+{
+    echo "## PTX SHA-256"
+    find "benchmarks/HartsyInference.GpuBenchmarks/bin/Release/$BENCH_TFM/Ptx" -name '*.ptx' 2>/dev/null | sort | xargs -r sha256sum
+    echo "## Native CUDA SHA-256"
+    find src/HartsyInference.Cuda/Kernels -name '*.cu' 2>/dev/null | sort | xargs -r sha256sum
+} > "$STAGING/digests.txt"
 
 # ── 3. C# microbenchmarks ───────────────────────────────────────────────────
 echo "[3/6] Running C# microbenchmarks ($TRIALS trials each)..."

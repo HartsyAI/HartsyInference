@@ -31,7 +31,7 @@ public sealed unsafe class MappedUploadStagingTests : IDisposable
             File.Delete(file);
     }
 
-    private static string PtxDirectory => Path.GetFullPath("../../../../../src/HartsyInference.Cuda/Ptx", AppContext.BaseDirectory);
+    private static string PtxDirectory => Path.Combine(AppContext.BaseDirectory, "Ptx");
 
     private sealed class CudaFactAttribute : FactAttribute
     {
