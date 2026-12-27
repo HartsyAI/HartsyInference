@@ -5,6 +5,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Tests.Services;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -81,6 +82,41 @@ public sealed class Sd15CpuProfileTests : IDisposable
         finally
         {
             foreach (Tensor tensor in copies) tensor.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task UnsupportedCheckpointExtraCannotBypassACpuRamLimit()
+    {
+        // An extra training tensor takes this file outside the ordinary floating-point profile.
+        // The converter ignores it, so losing that profile cannot grant a more permissive load.
+        string path = _path + ".extra.safetensors";
+        try
+        {
+            using (SafeTensorsLoader source = new())
+            using (Tensor extra = new(new TensorShape(1), DType.I64))
+            {
+                source.Load(_path);
+                Dictionary<string, Tensor> tensors = source.GetAllTensors();
+                tensors.Add("global_step", extra);
+                SafeTensorsWriter.Save(path, tensors);
+            }
+            ModelSpec spec = _spec with { LocalPath = path };
+            using InferenceEngine engine = new("cpu");
+            engine.HostMemoryProbe = () => new(8L << 30, 4L << 30, 6L << 30);
+            Assert.Null(CheckpointMemoryProfile.For(spec).Sd15Cpu);
+            MemoryPolicy memory = new() { RamLimit = "3 GiB" };
+            MemoryFit preview = await engine.MemoryEstimation.AssessAsync(spec, new(512, 512) { Memory = memory });
+            Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+            Assert.Contains("host memory policy cannot be guaranteed", preview.Reason);
+            NotSupportedException rejected = Assert.Throws<NotSupportedException>(() =>
+                engine.GetOrConstructRecipe(spec, new ImageRequest { Prompt = "", Memory = memory }));
+            Assert.Equal(preview.Reason, rejected.Message);
+            Assert.Empty(engine.LoadedPipelineKeys);
+        }
+        finally
+        {
+            File.Delete(path);
         }
     }
 

@@ -267,6 +267,10 @@ internal static class RecipeMemoryAdmission
     internal static bool HostBound(MemoryPolicy memory) =>
         memory.RamLimitBytes is not null || memory.RamReserveBytes is not null || !memory.AllowsStorage;
 
+    internal static string UnprofiledCpuGeneration(string family) =>
+        $"The CPU generation peak for {family} is unprofiled. The host estimate covers loading only. "
+        + "The requested host memory policy cannot be guaranteed.";
+
     private static bool DeviceBound(MemoryPolicy memory) =>
         memory.VramLimitBytes is not null || memory.VramReserveBytes is not null || !memory.AllowsCpuOffload || memory.Mode == "gpu";
 
@@ -320,6 +324,15 @@ internal static class RecipeMemoryAdmission
         }
         MemoryEstimate estimate = profile.Estimate(request, device.ResidentQuant, device.Policy);
         bool streamed = HostMemoryPreflight.Streams(profile, device, estimate);
+        // A fallback header can price the load while exposing no bound for CPU generation. Preserve
+        // a specific shortfall first. Neither a warm hit nor an optional tensor that disables a more
+        // precise profile should turn a load-only estimate into authorization for a hard host budget.
+        if (backend.Device.IsCpu && spec.Modality is (Modality.Image or Modality.Video)
+            && !profile.StagesAllWeights && HostBound(memory))
+        {
+            ValidateClaims(HostClaims(machine, memory, cached, host.Estimate, streamed));
+            throw new NotSupportedException(UnprofiledCpuGeneration(profile.FamilyId));
+        }
         RecipeDevicePlan plan = RecipeDevicePlan.Create(estimate, placement, profile.Capabilities, device.Primary,
             selector => profile.Estimate(request, resolve(selector).SupportsResidentQuant, device.Policy));
         if (backend.Device.IsGpu && profile.StagesAllWeights)

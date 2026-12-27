@@ -184,7 +184,9 @@ public sealed class HostMemoryPlanningTests : IDisposable
         engine.HostMemoryProbe = () => new HostMemoryReading(64 * GiB, ++reads == 1 ? 32 * GiB : 0, 64 * GiB);
         engine.HostDeviceProbe = (_, _) => Streaming;
         ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
-        ImageRequest request = new() { Prompt = "", Memory = new MemoryPolicy { RamLimit = "32GiB" } };
+        // The simulated streaming route already has a firm host claim. Do not ask an unprofiled CPU
+        // forward pass to enforce an explicit generation limit just to exercise the construction recheck.
+        ImageRequest request = new() { Prompt = "" };
 
         OutOfHostMemoryException error = Assert.Throws<OutOfHostMemoryException>(() => engine.GetOrConstructRecipe(spec, request));
 
@@ -213,6 +215,43 @@ public sealed class HostMemoryPlanningTests : IDisposable
         MemoryFit missing = await engine.MemoryEstimation.AssessAsync(spec, work);
         Assert.Equal(MemoryFitVerdict.Unknown, missing.Verdict);
         Assert.Contains("Available host RAM is unknown", missing.Reason);
+    }
+
+    [Theory]
+    [InlineData(false, "limit")]
+    [InlineData(false, "reserve")]
+    [InlineData(false, "storage")]
+    [InlineData(true, "limit")]
+    [InlineData(true, "reserve")]
+    [InlineData(true, "storage")]
+    public async Task CpuLoadAloneCannotAuthorizeAHostBoundGeneration(bool video, string constraint)
+    {
+        MemoryPolicy memory = constraint switch
+        {
+            "limit" => new() { RamLimit = "32 GiB" },
+            "reserve" => new() { RamReserve = "1 GiB" },
+            _ => new() { StorageOffload = "off" },
+        };
+        using InferenceEngine engine = new("cpu", new EngineOptions { Memory = memory });
+        HostMemoryReading machine = new(64 * GiB, 32 * GiB, 64 * GiB);
+        engine.HostMemoryProbe = () => machine;
+        string path = WriteTinyTransformer(DType.F32, out _);
+        ModelSpec spec = video ? new ModelSpec { Requested = "hunyuan-video", Modality = Modality.Video, LocalPath = path } : OvbSpec(path);
+        MemoryEstimateRequest work = new(512, 512);
+        MemoryFit preview = await engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+        Assert.Contains("host memory policy cannot be guaranteed", preview.Reason);
+        NotSupportedException refusal = video
+            ? Assert.Throws<NotSupportedException>(() => engine.GetOrConstructVideoRecipe(spec))
+            : Assert.Throws<NotSupportedException>(() => engine.GetOrConstructRecipe(spec));
+        Assert.Equal(preview.Reason, refusal.Message);
+        Assert.Empty(engine.LoadedPipelineKeys);
+
+        HostMemoryDevice cpu = HostMemoryDevice.Of(engine.Backend, 0, VramPolicy.For(VramTier.Auto));
+        NotSupportedException warm = Assert.Throws<NotSupportedException>(() =>
+            RecipeMemoryAdmission.Admit(spec, work, machine, cpu, engine.Backend, memory, engine.Placement,
+                cached: true, idleBytes: 0, CancellationToken.None, _ => engine.Backend));
+        Assert.Equal(preview.Reason, warm.Message);
     }
 
     [Fact]

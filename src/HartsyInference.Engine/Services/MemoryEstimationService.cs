@@ -370,8 +370,10 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (host.Verdict == HostMemoryVerdict.Infeasible) return WithHost(unknown, host);
         long? free = MemoryReservation.Available("host", machine.LoadRoom(memory.AllowsStorage));
         string reading = free.HasValue ? $"{MemoryReservation.Size(free.Value)} of host RAM available." : "Available host RAM is unknown.";
-        return RecipeMemoryAdmission.PreviewCpuLoad(machine, memory, policy.Tier, host.Estimate,
-            $"{unknown.Reason} {reading} The host estimate covers loading only.");
+        string reason = RecipeMemoryAdmission.HostBound(memory)
+            ? RecipeMemoryAdmission.UnprofiledCpuGeneration(profile.FamilyId)
+            : $"{unknown.Reason} {reading} The host estimate covers loading only.";
+        return RecipeMemoryAdmission.PreviewCpuLoad(machine, memory, policy.Tier, host.Estimate, reason);
     }
 
     private MemoryFit AssessStagedCpu(CheckpointMemoryProfile profile, MemoryEstimateRequest request, IBackend backend,
