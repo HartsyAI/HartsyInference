@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
@@ -95,6 +96,19 @@ public sealed class JitWorldBlockTests
         Assert.Throws<ArgumentException>(() => JitWorldSampler.Sample(backend, model, block, text, boxes, audio, null, noise[..3]));
         Assert.Throws<OperationCanceledException>(() =>
             JitWorldSampler.Sample(backend, model, block, text, boxes, audio, null, noise, new CancellationToken(true)));
+    }
+
+    [Fact]
+    public void StagingBudgetCountsReusablePoolPagesButReservesLiveBuffersAndScores()
+    {
+        const long gib = 1L << 30;
+        MiniMaxH3Config config = new MiniMaxH3Config();
+        MiniMaxH3Transformer.DuoRoute route = MiniMaxH3Transformer.ResolveDuoRoute(14020, int.MaxValue, 56);
+        DeviceMemoryUsage memory = new(3 * gib, 12 * gib, 8 * gib, gib, 0, 0);
+        Assert.True(MiniMaxH3Transformer.JitSession.CanStage(memory, config, 14020, route));
+        Assert.False(MiniMaxH3Transformer.JitSession.CanStage(memory with { PoolUsedBytes = 7 * gib }, config, 14020, route));
+        Assert.False(MiniMaxH3Transformer.JitSession.CanStage(memory with { PoolUsedBytes = -1 }, config, 14020, route));
+        Assert.False(MiniMaxH3Transformer.JitSession.CanStage(default, config, 14020, route));
     }
 
     [Fact]

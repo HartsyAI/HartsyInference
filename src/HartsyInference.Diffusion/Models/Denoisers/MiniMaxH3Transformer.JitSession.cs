@@ -43,9 +43,10 @@ public sealed unsafe partial class MiniMaxH3Transformer
 
         /// <summary>Reuses each tiled block's matrices and releases only this call's uploads, even on cancellation.</summary>
         internal void Run(ref Tensor stream, Tensor time, Tensor indices, Tensor cos, Tensor sin, DuoRoute route,
-            BlockAttention attention, int step, long freeBytes, CancellationToken cancel)
+            BlockAttention attention, int step, CancellationToken cancel)
         {
-            bool preload = _backend.StreamingCache is not null && HasRoom(freeBytes, (int)stream.Shape[0], route);
+            bool preload = _backend.StreamingCache is not null
+                && CanStage(_backend.GetDeviceMemoryUsage(), _model.Config, (int)stream.Shape[0], route);
             for (int i = 0; i < _layers.Length; i++)
             {
                 cancel.ThrowIfCancellationRequested();
@@ -80,14 +81,14 @@ public sealed unsafe partial class MiniMaxH3Transformer
             }
         }
 
-        private bool HasRoom(long freeBytes, int seq, DuoRoute route)
+        /// <summary>Include idle pool pages returned by earlier attention tiles, but never pages still in use.</summary>
+        internal static bool CanStage(DeviceMemoryUsage memory, MiniMaxH3Config config, int seq, DuoRoute route)
         {
-            MiniMaxH3Config config = _model.Config;
             long inner = (long)config.NumAttentionHeads * config.AttentionHeadDim;
             long scores = (long)config.NumAttentionHeads * seq * Math.Min(seq, route.ChunkRows) * sizeof(float);
             long activations = seq * (4L * config.HiddenSize + 3 * inner) * sizeof(float);
             // Reserve cast copies, workspace and the unchunked output projection as well as attention scores.
-            return freeBytes > scores + activations + (4L << 30);
+            return memory.AvailableBytes > scores + activations + (4L << 30);
         }
 
         private void Build(Layer layer, bool preload, CancellationToken cancel)

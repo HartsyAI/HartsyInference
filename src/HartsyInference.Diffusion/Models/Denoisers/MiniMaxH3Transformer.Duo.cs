@@ -201,7 +201,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
         {
             if (session is not null)
             {
-                session.Run(ref stream, tEmb, modIndex, cos, sin, route, attention, step, freeBytes, cancel);
+                session.Run(ref stream, tEmb, modIndex, cos, sin, route, attention, step, cancel);
             }
             else
             {
