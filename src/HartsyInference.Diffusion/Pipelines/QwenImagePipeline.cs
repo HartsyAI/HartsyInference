@@ -127,6 +127,29 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
         QwenImageLayeredOptions? layered = null,
         bool cfgNormalize = false)
     {
+        try
+        {
+            return GenerateCore(promptTokenIds, negativeTokenIds, request, onProgress, promptDropIndex, negativeDropIndex,
+                editRefImages, editRefTimestepZero, editRefVisionImages, controlNets, promptWeights, negativeWeights,
+                promptSchedule, layered, cfgNormalize);
+        }
+        catch (Exception error) when (_ditResident && IsDitSharded && OutOfVramException.FindIn(error) is not null)
+        {
+            // Engine recovery can sweep the primary after a late OOM. Never reuse a half-resident split.
+            _ditResident = false;
+            RollbackShards(Backend, DitShardStages!, DitShardStages!.Count, _transformer.EnumerateSharedWeights,
+                _transformer.EnumerateBlockRangeWeights);
+            throw;
+        }
+    }
+
+    private (byte[] rgbData, int width, int height, int seed) GenerateCore(
+        int[] promptTokenIds, int[] negativeTokenIds, TextToImageRequest request, Action<GenerationProgress>? onProgress,
+        int promptDropIndex, int negativeDropIndex, IReadOnlyList<Tensor>? editRefImages, bool editRefTimestepZero,
+        IReadOnlyList<Tensor>? editRefVisionImages, IReadOnlyList<Adapters.QwenImageControlNetConditioning>? controlNets,
+        WeightedTokenSequence? promptWeights, WeightedTokenSequence? negativeWeights, ScheduledPrompt? promptSchedule,
+        QwenImageLayeredOptions? layered, bool cfgNormalize)
+    {
         ThrowIfDisposed();
         // A schedule whose branches collapse to one text is not scheduled and stays on the single-encode path.
         bool scheduled = promptSchedule is { IsScheduled: true };
@@ -729,10 +752,8 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
                 Logs.Info("QwenImage: DiT sharding overrides low-VRAM block streaming for this generation.");
             if (!_ditResident)
             {
-                using IDisposable? admission = ReserveDitPreload?.Invoke();
-                Backend.PreloadWeights(_transformer.EnumerateSharedWeights());
-                foreach (DitShardStage stage in DitShardStages!)
-                    stage.Backend.PreloadWeights(_transformer.EnumerateBlockRangeWeights(stage.StartBlock, stage.EndBlock));
+                PreloadShards(Backend, DitShardStages!, _transformer.EnumerateSharedWeights,
+                    _transformer.EnumerateBlockRangeWeights, ReserveDitPreload);
             }
             _ditResident = true;
         }
@@ -1297,6 +1318,55 @@ public sealed unsafe class QwenImagePipeline : DiffusionPipelineBase
         long bytes = src.DType.ComputeByteCount(src.ElementCount);
         Buffer.MemoryCopy((void*)src.DataPointer, (void*)clone.DataPointer, bytes, bytes);
         return clone;
+    }
+
+    /// <summary>Preload all stages as one group, rolling the group back before releasing its reservation.</summary>
+    internal static void PreloadShards(IBackend primary, IReadOnlyList<DitShardStage> stages,
+        Func<IEnumerable<Tensor>> shared, Func<int, int, IEnumerable<Tensor>> blocks, Func<IDisposable?>? reserve)
+    {
+        // A backend can roll back its own failing batch, but earlier batches belong to this upload.
+        // Hold the reservation through the entire rollback and never touch an unattempted range.
+        using IDisposable? admission = reserve?.Invoke();
+        int attempted = 0;
+        try
+        {
+            primary.PreloadWeights(shared());
+            foreach (DitShardStage stage in stages)
+            {
+                attempted++;
+                stage.Backend.PreloadWeights(blocks(stage.StartBlock, stage.EndBlock));
+            }
+        }
+        catch
+        {
+            RollbackShards(primary, stages, attempted, shared, blocks);
+            throw;
+        }
+    }
+
+    private static void RollbackShards(IBackend primary, IReadOnlyList<DitShardStage> stages, int attempted,
+        Func<IEnumerable<Tensor>> shared, Func<int, int, IEnumerable<Tensor>> blocks)
+    {
+        // Keep the original failure. One broken backend must not prevent the remaining stages cleaning up.
+        static void Release(IBackend backend, Func<IEnumerable<Tensor>> weights)
+        {
+            try
+            {
+                backend.FreeWeights(weights());
+                backend.TrimMemoryPool();
+            }
+            catch (Exception error)
+            {
+                Logs.Warning($"[QwenImage] Releasing a sharded DiT upload failed: {error.Message}");
+            }
+        }
+
+        for (int i = attempted - 1; i >= 0; i--)
+        {
+            DitShardStage stage = stages[i];
+            Release(stage.Backend, () => blocks(stage.StartBlock, stage.EndBlock));
+        }
+        Release(primary, shared);
     }
 
     /// <summary>Syncs every distinct DiT-shard-stage backend beyond the primary (already synced by the caller); no-op when sharding is off.</summary>
