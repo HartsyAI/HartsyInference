@@ -9,7 +9,7 @@ using Spectre.Console.Cli;
 
 namespace HartsyInference.Cli.Commands;
 
-/// <summary>Runs a vision model on an image: CLIP embedding or YOLO detection, chosen by the model id.</summary>
+/// <summary>Runs a vision operation chosen by the model id or the requested mode.</summary>
 public sealed class VisionCommand : Command<VisionCommand.Settings>
 {
     /// <summary>Options for <c>hartsy vision</c>.</summary>
@@ -36,9 +36,9 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         [Description("Path to the input image, or a folder of .png/.bmp images (sorted by name): the frames for track/interpolate (and metric-depth with --fps), or the views for multi-view depth/metric-depth/geometry.")]
         public string Image { get; init; } = "";
 
-        /// <summary>Model id: clip (embed) or yolo8 / yolo11 (detect).</summary>
+        /// <summary>Model id for the requested vision operation.</summary>
         [CommandOption("-m|--model")]
-        [Description("Model id: clip (embed), yolo8 / yolo11 (detect), depthpro2-s / -b / -l / -h (metric depth; research-only weights), da3-s / da3-b (Depth Anything 3 relative depth and camera pose; a folder of images is one scene), da3-mono-l / da3-metric-l (Depth Anything 3 single-image depth with a sky mask; the metric one needs --focal-px for metres), or birefnet and its other checkpoints, such as birefnet-matting, birefnet-lite and birefnet-v2-dis5k (foreground matte).")]
+        [Description("Model id: clip (embed), dinov3-vitl16 (image-only embed), yolo8 / yolo11 (detect), depthpro2-s / -b / -l / -h (metric depth; research-only weights), da3-s / da3-b (Depth Anything 3 relative depth and camera pose; a folder of images is one scene), da3-mono-l / da3-metric-l (Depth Anything 3 single-image depth with a sky mask; the metric one needs --focal-px for metres), or birefnet and its other checkpoints, such as birefnet-matting, birefnet-lite and birefnet-v2-dis5k (foreground matte).")]
         public string Model { get; init; } = "clip";
 
         /// <summary>Path to the model .safetensors.</summary>
@@ -235,7 +235,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
             return "segment";
         }
         if (id.Contains("yolo") || id.Contains("rtdetr") || id.Contains("rt-detr")
-            || (id.Contains("dino") && !id.StartsWith("dinov", StringComparison.Ordinal)))
+            || (id.Contains("dino") && !id.StartsWith("dinov", StringComparison.Ordinal) && !id.Contains("dinov3")))
         {
             return "detect";
         }

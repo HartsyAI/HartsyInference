@@ -3081,11 +3081,11 @@ public static class ModelCatalog
                 },
             },
             // DINOv3 ViT-L/16 is under the DINOv3 License (Meta, custom; not MIT or Apache-2.0) and gated on the hub.
-            // The 448 px conditioning configuration loads through Dinov2Preset.FromDinov3Weights; no CLI or VisionService path yet.
+            // Standalone image embeddings use the released 224 px grid. The 3D conditioner uses a separate 448 px grid.
             new CatalogEntry
             {
                 Id = "dinov3-vitl16", Modality = vis, DisplayName = "DINOv3 ViT-L/16 (pretrain)",
-                Architecture = "ViT-L/16 with RoPE, 4 storage tokens, LayerScale, GELU MLP", Status = vp, CliDrivable = false,
+                Architecture = "ViT-L/16 with RoPE, 4 storage tokens, LayerScale, GELU MLP", Status = vp, CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
                     new() { Repo = "facebook/dinov3-vitl16-pretrain-lvd1689m", RepoPath = "model.safetensors",

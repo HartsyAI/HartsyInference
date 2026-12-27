@@ -24,6 +24,7 @@ using HartsyInference.Vision.DepthAnything;
 using HartsyInference.Vision.DepthAnything3;
 using HartsyInference.Vision.DepthPro2;
 using HartsyInference.Vision.Dinov2;
+using HartsyInference.Vision.Dinov3;
 using HartsyInference.Vision.Embeddings;
 using HartsyInference.Vision.Matting.BiRefNet;
 using HartsyInference.Vision.Rmbg;
@@ -32,7 +33,7 @@ using HartsyInference.Vision.Upscale;
 
 namespace HartsyInference.Engine.Services;
 
-/// <summary>Vision service: routes an embed/detect/segment request to the pure-C# detectors lifted from the SwarmUI extension (RT-DETR, YOLO, Grounding DINO, CLIPSeg, with SAM 2 box refinement) and to the standalone CLIP / SigLIP / DINOv2 image towers for embeddings, selected by the requested catalog id. Loaded models are cached per checkpoint path for the life of the service.</summary>
+/// <summary>Routes vision requests to detectors, segmenters and standalone CLIP, SigLIP, DINOv2 and DINOv3 image encoders. Loaded models are cached by checkpoint path.</summary>
 public sealed class VisionService : IVisionService, IDisposable
 {
     /// <summary>Aux key a caller may set on <see cref="ModelSpec"/> to point at a specific SAM 2 checkpoint.</summary>
@@ -48,6 +49,7 @@ public sealed class VisionService : IVisionService, IDisposable
     /// activations of one tile stay near a quarter gigabyte, and a 1024² source is 25 tiles rather than the 121 the
     /// pipeline's 128 px default would cut.</summary>
     private const int UpscaleTileSize = 256;
+    private const string Dinov3Id = "dinov3-vitl16";
 
     private readonly InferenceEngine _engine;
     private readonly RtDetrObjectDetector _rtDetr = new();
@@ -59,6 +61,8 @@ public sealed class VisionService : IVisionService, IDisposable
     private readonly Dictionary<string, ClipModelLoader> _clipCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SiglipVisionEncoder> _siglipCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dinov2VisionEncoder> _dinov2Cache = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dinov3VisionEncoder> _dinov3Cache = new(StringComparer.Ordinal);
+    private readonly object _dinov3Lock = new();
     // SigLIP/DINOv2 weights are mmap-backed non-owning views (F32(t) returns the source tensor unchanged when
     // it's already F32) — the loader must stay open for as long as the cached encoder is used, same lifecycle
     // ClipModelLoader keeps internally for its own mmap.
@@ -100,13 +104,15 @@ public sealed class VisionService : IVisionService, IDisposable
             return Rmbg3(spec, request, cancel);
         }
         PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory);
+        if (request.Mode != VisionMode.Embed && string.Equals(spec.Catalog?.Id ?? spec.Requested, Dinov3Id, StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("DINOv3 embeds images only. Select Embed mode.");
         return Task.Run(
             () =>
             {
                 cancel.ThrowIfCancellationRequested();
                 return request.Mode switch
                 {
-                    VisionMode.Embed => Embed(spec, request),
+                    VisionMode.Embed => Embed(spec, request, cancel),
                     VisionMode.Detect => Detect(spec, request, cancel),
                     VisionMode.Segment => Segment(spec, request, cancel),
                     VisionMode.Depth => Depth(spec, request, cancel),
@@ -205,14 +211,30 @@ public sealed class VisionService : IVisionService, IDisposable
     private static NotSupportedException NoModelFor(VisionMode mode, ModelSpec spec, string qualifier = "") =>
         new NotSupportedException($"No {qualifier}{mode} model is implemented for '{spec.Requested}' in this build.");
 
-    /// <summary>Embed: routes to the standalone CLIP / SigLIP / DINOv2 tower matching the requested catalog id (default CLIP ViT-L/14, matching <c>openai/clip-vit-large-patch14</c> — the family with a real-weight parity test).</summary>
-    private VisionResult Embed(ModelSpec spec, VisionRequest request)
+    /// <summary>A path supplied without a model id keeps the CLI's CLIP default. Recognize the standalone HF DINOv3
+    /// tower by its own keys, which exclude the prefixed backbones used by depth and matting models.</summary>
+    internal static bool IsDinov3Embedding(ModelSpec spec)
+    {
+        string id = spec.Catalog?.Id ?? spec.Requested;
+        if (string.Equals(id, Dinov3Id, StringComparison.OrdinalIgnoreCase)) return true;
+        if (spec.Catalog is not null && !string.Equals(id, "clip", StringComparison.OrdinalIgnoreCase)) return false;
+        string? path = spec.LocalPath;
+        return File.Exists(path) && string.Equals(Path.GetExtension(path), ".safetensors", StringComparison.OrdinalIgnoreCase)
+            && CheckpointProbe.Read(path).HasAllKeys(["embeddings.cls_token", "embeddings.register_tokens",
+                "embeddings.patch_embeddings.weight", "layer.0.mlp.up_proj.weight"]);
+    }
+
+    private VisionResult Embed(ModelSpec spec, VisionRequest request, CancellationToken cancel)
     {
         string id = (spec.Catalog?.Id ?? spec.Requested ?? "").ToLowerInvariant();
+        bool dinov3 = IsDinov3Embedding(spec);
+        if (dinov3 && !string.IsNullOrWhiteSpace(request.Prompt))
+            throw new ArgumentException("DINOv3 embeds images only. Omit the text prompt.");
         string path = spec.LocalPath
             ?? throw new FileNotFoundException(
                 $"No checkpoint found for model '{id}'. Supply its local path, or select a catalog id with "
                 + "auto-download assets.");
+        if (dinov3) return new VisionResult { Embedding = EmbedDinov3(path, request.Image, cancel) };
         return id switch
         {
             "siglip" => new VisionResult { Embedding = EmbedSiglip(path, request) },
@@ -295,7 +317,7 @@ public sealed class VisionService : IVisionService, IDisposable
             Tensor hidden = encoder.Encode(Backend, pixels);
             try
             {
-                return L2Normalize(SliceClsToken(hidden, encoder.HiddenSize).AsSpan());
+                return PoolImageCls(hidden);
             }
             finally
             {
@@ -305,6 +327,52 @@ public sealed class VisionService : IVisionService, IDisposable
         finally
         {
             pixels.Dispose();
+        }
+    }
+
+    /// <summary>The standalone ViT-L/16 uses its released 224 px grid and final normalized CLS token.
+    /// Register and patch tokens belong to the spatial features, not the pooled image vector.</summary>
+    private float[] EmbedDinov3(string path, ImageData image, CancellationToken cancel)
+    {
+        // Retain the mapping through the forward pass, without holding the shared vision cache lock at the device gate.
+        lock (_dinov3Lock)
+        {
+            cancel.ThrowIfCancellationRequested();
+            Dinov3VisionEncoder encoder = GetOrLoad(_dinov3Cache, path, () => LoadDinov3(path));
+            cancel.ThrowIfCancellationRequested();
+            IBackend backend = Backend;
+            using IDisposable gate = DeviceGate.Acquire(backend, cancel);
+            Dinov2ImagePreprocessor preprocessor = new(encoder.Preset.ImageSize);
+            using Tensor pixels = preprocessor.Preprocess(image.Rgb, image.Width, image.Height);
+            using Tensor hidden = encoder.Encode(backend, pixels);
+            backend.Sync();
+            cancel.ThrowIfCancellationRequested();
+            return PoolImageCls(hidden);
+        }
+    }
+
+    private Dinov3VisionEncoder LoadDinov3(string path)
+    {
+        SafeTensorsLoader loader = new();
+        Dinov3VisionEncoder? encoder = null;
+        try
+        {
+            loader.Load(path);
+            IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
+            Dinov2Preset expected = Dinov2Preset.V3Large16;
+            Dinov2Preset preset = Dinov2Preset.FromDinov3Weights(weights, expected.ImageSize);
+            if (preset != expected)
+                throw new NotSupportedException($"{Dinov3Id} requires DINOv3 ViT-L/16. This checkpoint is {preset.Name}.");
+            encoder = new Dinov3VisionEncoder(preset);
+            encoder.LoadWeights(weights);
+            _embedLoaders.Add(loader);
+            return encoder;
+        }
+        catch
+        {
+            encoder?.Dispose();
+            loader.Dispose();
+            throw;
         }
     }
 
@@ -1047,16 +1115,16 @@ public sealed class VisionService : IVisionService, IDisposable
     private static ImageData GrayscaleResult(float[] unit, int width, int height) =>
         new ImageData { Rgb = ImageTensor.UnitGrayscaleToRgb24(unit), Width = width, Height = height };
 
-    /// <summary>Copies the CLS token (sequence position 0) out of a <c>[1, seqLen, hidden]</c> tensor.</summary>
-    private static unsafe float[] SliceClsToken(Tensor hidden, int hiddenSize)
+    /// <summary>Normalizes the CLS token (sequence position 0) of a single <c>[1, seqLen, hidden]</c> image.</summary>
+    internal static float[] PoolImageCls(Tensor hidden)
     {
+        if (hidden.Shape.Rank != 3 || hidden.Shape[0] != 1 || hidden.Shape[1] < 1 || hidden.Shape[2] < 1)
+            throw new ArgumentException("Expected one image with at least one non-empty CLS token.", nameof(hidden));
+        int hiddenSize = checked((int)hidden.Shape[2]);
         Tensor f32 = hidden.DType == DType.F32 ? hidden : hidden.CastTo(DType.F32);
         try
         {
-            float[] result = new float[hiddenSize];
-            float* p = (float*)f32.DataPointer;
-            new ReadOnlySpan<float>(p, hiddenSize).CopyTo(result);
-            return result;
+            return L2Normalize(f32.AsReadOnlySpan<float>()[..hiddenSize]);
         }
         finally
         {
@@ -1239,8 +1307,10 @@ public sealed class VisionService : IVisionService, IDisposable
         _dino.Dispose();
         _clipSeg.Dispose();
         _sam2.Dispose();
+        lock (_dinov3Lock)
         lock (_embedLock)
         {
+            foreach (Dinov3VisionEncoder encoder in _dinov3Cache.Values) encoder.Dispose();
             foreach (BiRefNetMatter matter in _birefnetCache.Values) matter.Dispose();
             foreach (DepthPro2Model model in _depthPro2Cache.Values) model.Dispose();
             foreach (Da3Model model in _da3Cache.Values) model.Dispose();
@@ -1251,6 +1321,7 @@ public sealed class VisionService : IVisionService, IDisposable
             _clipCache.Clear();
             _siglipCache.Clear();
             _dinov2Cache.Clear();
+            _dinov3Cache.Clear();
             _depthCache.Clear();
             _hedCache.Clear();
             _lineartCache.Clear();
@@ -1273,7 +1344,7 @@ public sealed class VisionService : IVisionService, IDisposable
         {
             lock (_embedLock)
             {
-                return _clipCache.Count + _siglipCache.Count + _dinov2Cache.Count + _depthCache.Count + _hedCache.Count + _lineartCache.Count + _normalBaeCache.Count
+                return _clipCache.Count + _siglipCache.Count + _dinov2Cache.Count + _dinov3Cache.Count + _depthCache.Count + _hedCache.Count + _lineartCache.Count + _normalBaeCache.Count
                     + _upernetCache.Count + _rmbgCache.Count + _birefnetCache.Count + _upscaleCache.Count + _depthPro2Cache.Count + _depthPro2FocalCache.Count
                     + _embedLoaders.Count + _annotatorLoaders.Count;
             }

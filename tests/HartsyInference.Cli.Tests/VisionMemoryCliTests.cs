@@ -8,6 +8,14 @@ namespace HartsyInference.Cli.Tests;
 public sealed class VisionMemoryCliTests
 {
     [Fact]
+    public void Dinov3IsAnImageEncoderIncludingWhenNamedByPath()
+    {
+        Assert.Equal("embed", VisionCommand.InferMode("dinov3-vitl16"));
+        Assert.Equal("embed", VisionCommand.InferMode("Vision/Dinov3/model.safetensors"));
+        Assert.Equal("detect", VisionCommand.InferMode("grounding-dino"));
+    }
+
+    [Fact]
     public void VisionAndPreviewPassTheSamePolicyToTheEngine()
     {
         Assert.Null(new VisionCommand.Settings().Policy());
