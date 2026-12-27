@@ -87,7 +87,10 @@ public sealed class KyutaiTtsHostProfileTests
     public void StreamingChargesNewRowsAndTheLargerOfHistoryCopyAndDecoder()
     {
         const long growth = 2L * 512 * 2 * 8 * sizeof(float);
-        Assert.Equal(6 * growth + KyutaiTtsHostProfile.CodecBytes(6), KyutaiTtsHostProfile.StreamChunkBytes(0, 6));
+        const long residual = (3L * 64 * 11520 + 2 * 64 + 32 * 11520 + 12 * 512) * sizeof(float);
+        const long tails = (8L * 512 + 512 * 10 + 256 * 8 + 128 * 7 + 64 * 6) * sizeof(float);
+        Assert.Equal(6 * growth + residual + tails, KyutaiTtsHostProfile.StreamChunkBytes(0, 6));
+        Assert.Equal(6 * growth + residual, KyutaiTtsHostProfile.StreamChunkBytes(12, 6));
         // A one-frame tail after 480 frames re-copies 960 rows of one layer before freeing its old pair.
         const int previous = 960;
         const long append = (2L * 512 * previous + 5 * 2 * 512 + 2 * (previous + 2)) * sizeof(float);

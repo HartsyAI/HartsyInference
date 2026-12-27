@@ -17,6 +17,9 @@ internal sealed class AudioHostWindow(Func<HostMemoryReading> probe, Func<AudioL
 
     internal AudioLoadProfile? Weights { get; private set; }
 
+    /// <summary>Measure the current room before and after reclaiming an idle runner.</summary>
+    internal HostMemoryReading ReadHost() => probe();
+
     internal AudioLoadProfile? Project(AudioLoadProfile? weights) => weights is null ? null : project(weights);
 
     internal void Begin(AudioLoadProfile? weights, bool cached, Action<AudioLoadProfile>? publish, CancellationToken cancel)
@@ -83,14 +86,12 @@ internal sealed class AudioHostWindow(Func<HostMemoryReading> probe, Func<AudioL
             _reservation?.Dispose();
             _reservation = null;
             _pending = 0;
-            _reservation = MemoryReservation.AcquireHost(probe(), bytes, _cancel);
+            _reservation = MemoryReservation.AcquireHost(probe, bytes, _cancel);
         }
         else if (_reservation is { } lease)
         {
             RetireTo(bytes);
-            HostMemoryReading now = probe();
-            lease.Recheck("host", now.LoadRoom(allowStorage: true));
-            lease.Recheck("commit", now.AvailableCommitBytes);
+            lease.RecheckHost(probe, _cancel);
         }
         _pending = bytes;
     }

@@ -8,6 +8,7 @@ internal sealed class MemoryReservation : IDisposable
 {
     private static readonly object Sync = new();
     private static readonly Dictionary<string, long> Pending = new(StringComparer.OrdinalIgnoreCase);
+    private static (ulong Host, ulong Commit) _released;
     private readonly Dictionary<string, MemoryClaim> _claims = new(StringComparer.OrdinalIgnoreCase);
 
     private MemoryReservation() { }
@@ -36,6 +37,66 @@ internal sealed class MemoryReservation : IDisposable
     {
         return Acquire([new MemoryClaim("host", bytes, reading.LoadRoom(allowStorage: true)),
             new MemoryClaim("commit", bytes, reading.AvailableCommitBytes)], cancel);
+    }
+
+    /// <summary>Keep the claim pending until the sample and any concurrent retirements agree.</summary>
+    internal static MemoryReservation AcquireHost(Func<HostMemoryReading> probe, long bytes, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        (ulong Host, ulong Commit) before;
+        lock (Sync) before = _released;
+        HostMemoryReading first = probe();
+        MemoryReservation lease = AcquireHost(first, bytes, cancel);
+        try
+        {
+            lock (Sync)
+            {
+                if (before == _released) return lease;
+            }
+            lease.RecheckHost(probe, first, before, cancel);
+            return lease;
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Sample outside the ledger lock. On repeated overlap, conservatively charge releases since the last sample began.</summary>
+    internal void RecheckHost(Func<HostMemoryReading> probe, CancellationToken cancel) =>
+        RecheckHost(probe, default, default, cancel);
+
+    private void RecheckHost(Func<HostMemoryReading> probe, HostMemoryReading first,
+        (ulong Host, ulong Commit) sampled, CancellationToken cancel)
+    {
+        long? host = first.LoadRoom(allowStorage: true);
+        long? commit = first.AvailableCommitBytes;
+        for (int attempt = 0; ; attempt++)
+        {
+            cancel.ThrowIfCancellationRequested();
+            (ulong Host, ulong Commit) before;
+            lock (Sync) before = _released;
+            HostMemoryReading now = probe();
+            // A missing field on retry cannot invalidate a known constraint from an earlier sample.
+            if (now.LoadRoom(allowStorage: true) is long ram) (host, sampled.Host) = (ram, before.Host);
+            if (now.AvailableCommitBytes is long available) (commit, sampled.Commit) = (available, before.Commit);
+            lock (Sync)
+            {
+                cancel.ThrowIfCancellationRequested();
+                if (attempt == 0 && before != _released) continue;
+                Recheck("host", Remaining(host, unchecked(_released.Host - sampled.Host)));
+                Recheck("commit", Remaining(commit, unchecked(_released.Commit - sampled.Commit)));
+                return;
+            }
+        }
+
+        static long? Remaining(long? room, ulong released)
+        {
+            if (room is not long available) return null;
+            ArgumentOutOfRangeException.ThrowIfNegative(available);
+            return released >= (ulong)available ? 0 : available - (long)released;
+        }
     }
 
     /// <summary>Reserves all resources together or none. Give raw free readings, without subtracting other leases.</summary>
@@ -119,6 +180,9 @@ internal sealed class MemoryReservation : IDisposable
 
     private static void Release(string resource, long bytes)
     {
+        // A disposed claim may already have materialized. Its bytes can disappear from Pending during a free-memory probe.
+        if (resource.Equals("host", StringComparison.OrdinalIgnoreCase)) _released.Host = unchecked(_released.Host + (ulong)bytes);
+        if (resource.Equals("commit", StringComparison.OrdinalIgnoreCase)) _released.Commit = unchecked(_released.Commit + (ulong)bytes);
         long remaining = Pending[resource] - bytes;
         if (remaining == 0) Pending.Remove(resource);
         else Pending[resource] = remaining;

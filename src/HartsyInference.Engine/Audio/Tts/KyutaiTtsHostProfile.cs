@@ -123,7 +123,24 @@ internal readonly record struct KyutaiTtsHostProfile(long MappedBytes, long Owne
             // During the last layer's append, new K and V coexist with their old rows. The input,
             // current state, permuted Q/K/V and mask are still live. SEANet follows after append.
             long append = (2 * width * priorRows + 5 * rows * width + rows * (priorRows + rows)) * sizeof(float);
-            return growth + Math.Max(append, CodecBytes(frames));
+            // In the last streamed residual block x, ELU(x), its two-sample history extension
+            // and the half-width convolution output coexist. Bulk decoding instead pads virtually.
+            long samples = rows * codec.SampleRate / codec.FrameRate;
+            long residual = CodecBytes(frames) + (codec.EncoderDim / 2 * samples + 2L * codec.EncoderDim) * sizeof(float);
+            if (priorRows == 0)
+            {
+                // At this point in the first chunk we also own the upsampler overlap, initial
+                // k7 history and all four pairs of transpose tails and k3 residual histories.
+                long tails = (Mimi.UpStride + 6L) * codec.LatentDim;
+                int channels = codec.EncoderDim << codec.EncoderRates.Count;
+                foreach (int ratio in codec.EncoderRates)
+                {
+                    channels /= 2;
+                    tails += channels * (ratio + 2L);
+                }
+                residual += tails * sizeof(float);
+            }
+            return growth + Math.Max(append, residual);
         }
     }
 
