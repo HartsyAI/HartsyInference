@@ -1,10 +1,14 @@
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Tests.PlacementChecks;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ThreeD.Models.Hunyuan3D;
 
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
 
+[Collection(GlobalLogSink.Name)]
 public sealed class Hunyuan3DHostProfileTests
 {
     // Header inventory of the released F16 mini, original / multiview and guidance checkpoints.
@@ -88,6 +92,106 @@ public sealed class Hunyuan3DHostProfileTests
         tensors[name] = TensorInfo(name, DType.I8, new(3072, 1024));
         Assert.Null(Hunyuan3DHostProfile.FromHeaders(config, [file]));
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UnpricedWeightsStillRequireTheFieldOnLoadAndReuse(bool plain)
+    {
+        DirectoryInfo directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            string path = Path.Combine(directory.FullName, "shape.safetensors");
+            using Tensor marker = new(new TensorShape(1), DType.F32);
+            SafeTensorsWriter.Save(path, new Dictionary<string, Tensor> { ["model.training_counter"] = marker });
+            string yaml = Path.Combine(directory.FullName, "config.yaml");
+            if (plain) File.WriteAllText(yaml, PlainConfig);
+            Assert.Null(Hunyuan3DHostProfile.Read(path, null));
+            Hunyuan3DHostProfile profile = Assert.IsType<Hunyuan3DHostProfile>(Hunyuan3DHostProfile.ReadForAdmission(path, null));
+            Assert.True(profile.FieldOnly);
+            Assert.Equal(plain, profile.Config!.PlainDit is not null);
+            Assert.Equal(new FileInfo(path).Length, profile.MappedBytes);
+            const long field = 4L << 30;
+            HostMemoryReading exact = new(16L << 30, field, field);
+            foreach (bool cached in new[] { false, true })
+            {
+                MeshWorkspaceBudget work = Assert.IsType<MeshWorkspaceBudget>(profile.Workspace(1024, true, null, cached));
+                Assert.True(work.FieldOnly);
+                Assert.Equal(field, work.RequiredBytes);
+                MemoryFit preview = profile.Preview(exact, new(), VramTier.Auto, cached, work);
+                Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+                Assert.Contains("weight costs are unknown", preview.Reason);
+                Assert.Equal(field, preview.Host!.Estimate.FirmBytes);
+                Assert.DoesNotContain(preview.Host.Estimate.Parts, part => part.Name.Contains("F32 weights"));
+                using (MemoryReservation? lease = profile.Reserve(exact, new(), default, cached, work))
+                {
+                    Assert.NotNull(lease);
+                    Assert.Equal((field, field), MemoryReservation.PendingHost());
+                    MemoryFit competing = profile.Preview(exact, new(), VramTier.Auto, cached, work);
+                    Assert.Equal(MemoryFitVerdict.Infeasible, competing.Verdict);
+                    Assert.True(competing.Host!.Load!.BlockedByReservation);
+                }
+                HostMemoryReading shortByOne = cached ? exact with { AvailableBytes = field - 1 }
+                    : exact with { AvailableCommitBytes = field - 1 };
+                MemoryFit blocked = profile.Preview(shortByOne, new(), VramTier.Auto, cached, work);
+                Assert.Equal(MemoryFitVerdict.Infeasible, blocked.Verdict);
+                Assert.Contains("scalar field", blocked.Reason);
+                Assert.Equal(blocked.Reason, Assert.Throws<OutOfHostMemoryException>(
+                    () => profile.Reserve(shortByOne, new(), default, cached, work)).Message);
+                Assert.Throws<OutOfHostMemoryException>(() => profile.Reserve(exact, new() { RamLimit = "3GiB" }, default, cached, work));
+                Assert.Throws<NotSupportedException>(() => profile.Reserve(exact, new() { RamLimit = "8GiB" }, default, cached, work));
+                Assert.Throws<NotSupportedException>(() => profile.Reserve(exact, new() { VramLimit = "8GiB" }, default, cached, work));
+                Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+            }
+            File.WriteAllText(yaml, "model: unsupported");
+            Assert.Throws<UnsupportedModelException>(() => Hunyuan3DHostProfile.ReadForAdmission(path, null));
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    private const string PlainConfig = """
+        model:
+          target: hy3dshape.models.denoisers.hunyuandit.HunYuanDiTPlain
+          params:
+            input_size: 4096
+            in_channels: 64
+            hidden_size: 2048
+            context_dim: 1024
+            depth: 21
+            num_heads: 16
+            qk_norm: true
+            qk_norm_type: rms
+            qkv_bias: false
+            num_moe_layers: 6
+            num_experts: 8
+            moe_top_k: 2
+        vae:
+          params:
+            num_latents: 4096
+            num_freqs: 8
+            include_pi: false
+            heads: 16
+            width: 1024
+            num_decoder_layers: 16
+            qkv_bias: false
+            qk_norm: true
+            scale_factor: 1.0039506158752403
+        conditioner:
+          params:
+            main_image_encoder:
+              type: DinoImageEncoder
+              kwargs:
+                config:
+                  hidden_size: 1024
+                  num_hidden_layers: 24
+                  use_swiglu_ffn: false
+                image_size: 518
+        scheduler:
+          target: hy3dshape.schedulers.FlowMatchEulerDiscreteScheduler
+        image_processor:
+          params:
+            size: 512
+        """;
 
     private static SafeTensorHeader Header(Dictionary<string, SafeTensorDescriptor> tensors, long length) => new()
     {

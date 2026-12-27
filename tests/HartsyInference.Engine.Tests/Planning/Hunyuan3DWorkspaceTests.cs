@@ -91,4 +91,16 @@ public sealed class Hunyuan3DWorkspaceTests
     {
         Assert.Throws<ArgumentOutOfRangeException>(() => Hunyuan3DWorkspace.Estimate(Turbo, false, 256, false, int.MaxValue));
     }
+
+    [Theory]
+    [InlineData(false, 256)]
+    [InlineData(true, 253)]
+    public void UnprofiledWeightsStillRequireTheActualOutputField(bool flash, int axis)
+    {
+        long bytes = (long)axis * axis * axis * sizeof(float);
+        Hunyuan3DWorkspace expected = new(axis, flash ? 2 * bytes : bytes, bytes);
+        Assert.Equal(expected, Hunyuan3DWorkspace.Estimate(Turbo, flash, 0, true, fieldOnly: true));
+        Assert.Equal(expected, Hunyuan3DWorkspace.Estimate(Turbo, flash, 256, false, 1024, fieldOnly: true));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Hunyuan3DWorkspace.Estimate(Turbo, flash, int.MaxValue, false, fieldOnly: true));
+    }
 }

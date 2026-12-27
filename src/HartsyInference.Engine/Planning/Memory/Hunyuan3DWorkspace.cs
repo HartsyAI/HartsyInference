@@ -9,20 +9,32 @@ internal readonly record struct Hunyuan3DWorkspace(int FieldAxis, long DecodeByt
 {
     internal long PeakBytes => Math.Max(DecodeBytes, SurfaceBytes);
 
-    /// <summary>Use the effective ShapeVAE config and the dense decoder's chunk override, if set.</summary>
+    internal static bool ValidDimensions(Hunyuan3DConfig config) =>
+        config.LatentTokens > 0 && config.LatentChannels > 0 && config.VaeWidth > 0
+        && config.VaeNumHeads > 0 && config.GeoDownsample > 0 && config.GeoMlpRatio > 0
+        && config.VaeWidth % config.VaeNumHeads == 0 && config.VaeNumHeads % config.GeoDownsample == 0
+        && config.FourierBands >= 0;
+
+    /// <summary>Use the effective ShapeVAE config and the dense decoder's chunk override, if set.
+    /// For unprofiled weights only the actual scalar grids are independent of tensor representation.</summary>
     internal static Hunyuan3DWorkspace Estimate(Hunyuan3DConfig config, bool flashVdm, int gridResolution,
-        bool cpu, int? chunkOverride = null)
+        bool cpu, int? chunkOverride = null, bool fieldOnly = false)
     {
         int grid = gridResolution > 0 ? gridResolution : config.GridResolution;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(grid);
         Hunyuan3DShapePipeline.ValidateGrid(grid, flashVdm);
         int[] levels = flashVdm ? Hunyuan3DFlashVdm.Resolutions(grid) : [];
         int axis = flashVdm ? levels[^1] + 1 : grid;
-        if (config.LatentTokens <= 0 || config.LatentChannels <= 0 || config.VaeWidth <= 0
-            || config.VaeNumHeads <= 0 || config.GeoDownsample <= 0 || config.GeoMlpRatio <= 0
-            || config.VaeWidth % config.VaeNumHeads != 0 || config.VaeNumHeads % config.GeoDownsample != 0
-            || config.FourierBands < 0)
+        if (!ValidDimensions(config))
             throw new ArgumentOutOfRangeException(nameof(config), "Invalid ShapeVAE dimensions.");
+        if (!flashVdm && chunkOverride > Array.MaxLength / 3)
+            throw new ArgumentOutOfRangeException(nameof(chunkOverride), "The dense ShapeVAE coordinate chunk exceeds one array.");
+        if (fieldOnly)
+        {
+            // FlashVDM transposes its last grid into a second array. Only the result reaches extraction.
+            long bytes = checked(sizeof(float) * Cube(axis));
+            return new(axis, flashVdm ? checked(2 * bytes) : bytes, bytes);
+        }
 
         // Count F32 elements until the final conversion. ProcessLatents disposes the input to
         // each block only after Forward returns. At GELU it overlaps x1 and two 4x MLP buffers.
@@ -46,8 +58,6 @@ internal readonly record struct Hunyuan3DWorkspace(int FieldAxis, long DecodeByt
     private static long Dense(Hunyuan3DConfig config, bool cpu, long width, long field, int? chunkOverride)
     {
         long chunk = chunkOverride is > 0 ? chunkOverride.Value : 4096;
-        if (3 * chunk > Array.MaxLength)
-            throw new ArgumentOutOfRangeException(nameof(chunkOverride), "The dense ShapeVAE coordinate chunk exceeds one array.");
         checked
         {
             long rows = Math.Min(chunk, field);

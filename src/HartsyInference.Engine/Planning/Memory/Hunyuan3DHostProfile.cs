@@ -9,12 +9,13 @@ using HartsyInference.Vision.Dinov2;
 
 namespace HartsyInference.Engine.Planning.Memory;
 
-/// <summary>Cold host weight storage for the Flux shape pipeline. Only the owned F32 buffers
-/// need private commit. Activations, mesh extraction and device allocations are separate.</summary>
+/// <summary>Cold host weight storage for the Flux shape pipeline. A field-only admission
+/// profile knows the file sizes but cannot price the decoder's private weight representation.</summary>
 internal readonly record struct Hunyuan3DHostProfile(long MappedBytes, long OwnedBytes)
 {
     internal Hunyuan3DConfig? Config { get; init; }
     internal bool FlashVdm { get; init; }
+    internal bool FieldOnly { get; private init; }
     internal long PhysicalBytes => checked(MappedBytes + OwnedBytes);
 
     private HostMemoryEstimate WeightsEstimate => new()
@@ -23,24 +24,31 @@ internal readonly record struct Hunyuan3DHostProfile(long MappedBytes, long Owne
         StagedBytes = OwnedBytes,
         MappedBytes = MappedBytes,
         Declared = false,
-        Parts = [new HostMemoryPart("Hunyuan3D shape F32 weights", OwnedBytes, 0, true),
-            new HostMemoryPart("shape checkpoint mappings", 0, MappedBytes)],
+        Parts = FieldOnly ? [new HostMemoryPart("shape checkpoint mappings", 0, MappedBytes)]
+            : [new HostMemoryPart("Hunyuan3D shape F32 weights", OwnedBytes, 0, true),
+                new HostMemoryPart("shape checkpoint mappings", 0, MappedBytes)],
     };
 
     internal MeshWorkspaceBudget? Workspace(int grid, bool cpu, int? chunk, bool cached)
     {
         if (Config is null) return null;
-        Hunyuan3DWorkspace work = Hunyuan3DWorkspace.Estimate(Config, FlashVdm, grid, cpu, chunk);
+        Hunyuan3DWorkspace work = Hunyuan3DWorkspace.Estimate(Config, FlashVdm, grid, cpu, chunk, FieldOnly);
         return new MeshWorkspaceBudget(grid <= 0 ? Config.GridResolution : grid, grid <= 0, work.FieldAxis,
-            work.DecodeBytes, work.SurfaceBytes, checked((cached ? 0 : OwnedBytes) + work.PeakBytes));
+            work.DecodeBytes, work.SurfaceBytes, checked((cached ? 0 : OwnedBytes) + work.PeakBytes))
+        {
+            FieldOnly = FieldOnly,
+        };
     }
 
     internal MemoryFit Preview(HostMemoryReading machine, MemoryPolicy memory, VramTier tier, bool cached,
         MeshWorkspaceBudget? workspace = null)
     {
+        if (FieldOnly) workspace ??= Workspace(0, false, null, cached);
         string resident = cached ? "already retains" : "load requires";
-        string reason = $"Hunyuan3D {resident} {MemoryReservation.Size(OwnedBytes)} of private F32 weights "
-            + $"and {MemoryReservation.Size(MappedBytes)} of file mappings.";
+        string reason = FieldOnly
+            ? "Hunyuan3D private weight costs are unknown. Only the scalar field minimum is checked."
+            : $"Hunyuan3D {resident} {MemoryReservation.Size(OwnedBytes)} of private F32 weights "
+                + $"and {MemoryReservation.Size(MappedBytes)} of file mappings.";
         if (workspace is not null)
         {
             string source = workspace.CheckpointDefault ? "checkpoint default" : "requested";
@@ -56,6 +64,19 @@ internal readonly record struct Hunyuan3DHostProfile(long MappedBytes, long Owne
         MemoryFit fit = RecipeMemoryAdmission.PreviewHostLoad(machine, memory, tier, WeightsEstimate, reason, cached);
         if (workspace is null) return fit;
         HostMemoryFit host = fit.Host! with { Mesh = workspace };
+        if (FieldOnly)
+        {
+            // The load snapshot supplies free readings and competing claims. Its zero known
+            // conversion cost is not a measured weight size. Label the only known owned part.
+            host = host with
+            {
+                Estimate = host.Estimate with
+                {
+                    OwnedBytes = workspace.WorkspaceBytes,
+                    Parts = [.. host.Estimate.Parts, new HostMemoryPart("Hunyuan3D scalar field minimum", workspace.WorkspaceBytes, 0, true)],
+                },
+            };
+        }
         if (fit.Verdict != MemoryFitVerdict.Infeasible)
         {
             try
@@ -98,8 +119,9 @@ internal readonly record struct Hunyuan3DHostProfile(long MappedBytes, long Owne
             new MemoryClaim("commit", workspace.RequiredBytes, machine.AvailableCommitBytes)];
     }
 
-    private static string WorkspaceReason(MeshWorkspaceBudget workspace, Exception failure) =>
-        $"The {workspace.Phase} minimum for grid {workspace.GridResolution} exceeds the budget. {failure.Message}";
+    private string WorkspaceReason(MeshWorkspaceBudget workspace, Exception failure) =>
+        $"The {workspace.Phase} minimum for grid {workspace.GridResolution} exceeds the budget. {failure.Message}"
+        + (FieldOnly ? " Only the scalar field is included. Private weight costs are unknown." : "");
 
     /// <summary>Reserve the load plus its known generation window before conversion, then only the
     /// incremental window on a fresh reading after the weights are resident and the run gate is held.</summary>
@@ -107,6 +129,7 @@ internal readonly record struct Hunyuan3DHostProfile(long MappedBytes, long Owne
         bool cached = false, MeshWorkspaceBudget? workspace = null)
     {
         cancel.ThrowIfCancellationRequested();
+        if (FieldOnly) workspace ??= Workspace(0, false, null, cached);
         try
         {
             List<MemoryClaim> claims = Claims(machine, memory, cached, workspace);
@@ -115,6 +138,8 @@ internal readonly record struct Hunyuan3DHostProfile(long MappedBytes, long Owne
                 RecipeMemoryAdmission.ValidateClaims(claims);
                 throw new NotSupportedException("The full Hunyuan3D generation peak is unknown. The requested host memory policy cannot be guaranteed.");
             }
+            if (memory.VramLimitBytes.HasValue || memory.VramReserveBytes.HasValue)
+                throw new NotSupportedException("The Hunyuan3D GPU peak is unknown. The requested device memory policy cannot be guaranteed.");
             return claims.Count == 0 ? null : MemoryReservation.Acquire(claims, cancel);
         }
         catch (OutOfHostMemoryException failure) when (workspace is not null)
@@ -128,6 +153,15 @@ internal readonly record struct Hunyuan3DHostProfile(long MappedBytes, long Owne
         => Read(Hunyuan3DShapeFiles.Resolve(path, flashVdmVaeDir));
 
     internal static Hunyuan3DHostProfile? Read(Hunyuan3DShapeFiles files)
+        => Read(files, allowFieldOnly: false);
+
+    internal static Hunyuan3DHostProfile? ReadForAdmission(string path, string? flashVdmVaeDir)
+        => ReadForAdmission(Hunyuan3DShapeFiles.Resolve(path, flashVdmVaeDir));
+
+    internal static Hunyuan3DHostProfile? ReadForAdmission(Hunyuan3DShapeFiles files)
+        => Read(files, allowFieldOnly: true);
+
+    private static Hunyuan3DHostProfile? Read(Hunyuan3DShapeFiles files, bool allowFieldOnly)
     {
         Hunyuan3DConfig config;
         try
@@ -135,18 +169,28 @@ internal readonly record struct Hunyuan3DHostProfile(long MappedBytes, long Owne
             config = files.ReadConfig();
             // Only the plain 2.1 DiT selects a different weight representation on GPU.
             // Flux materializes the same F32 tensors before either backend takes ownership.
-            if (config.PlainDit is not null) return null;
+            if (config.PlainDit is not null && !allowFieldOnly) return null;
             Hunyuan3DConfig vae = files.ReadVaeConfig(config);
             if (vae.LatentTokens != config.LatentTokens) return null;
             config = vae;
         }
-        catch (UnsupportedModelException)
+        catch (UnsupportedModelException) when (!allowFieldOnly)
         {
             return null;
         }
 
         SafeTensorHeader? replacement = files.VaeFile is null ? null : SafeTensorHeaderReader.Read(files.VaeFile);
-        return FromHeaders(config, files.Files.Select(static file => SafeTensorHeaderReader.Read(file)), replacement);
+        SafeTensorHeader[] shards = [.. files.Files.Select(static file => SafeTensorHeaderReader.Read(file))];
+        Hunyuan3DHostProfile? weights = FromHeaders(config, shards, replacement);
+        if (weights.HasValue || !allowFieldOnly || !Hunyuan3DWorkspace.ValidDimensions(config)) return weights;
+        // A plain 2.1 denoiser or an additional tensor can defeat the exact weight inventory.
+        // Both pipelines still allocate the same host scalar grid for the chosen decoder.
+        return new Hunyuan3DHostProfile(checked(shards.Sum(s => s.FileLength) + (replacement?.FileLength ?? 0)), 0)
+        {
+            Config = config,
+            FlashVdm = replacement is not null,
+            FieldOnly = true,
+        };
     }
 
     internal static Hunyuan3DHostProfile? FromHeaders(Hunyuan3DConfig config, IEnumerable<SafeTensorHeader> shards,
