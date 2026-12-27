@@ -81,7 +81,9 @@ public sealed class FishAtdScorer : IVoiceInterruptionPolicy, IDisposable
         try
         {
             audio.LoadWeights(weights, DType.BF16);
-            language = Qwen35Model.FromHuggingFace(weights, text, maxSequenceLength: 2000 * Slots);
+            // Start with ten seconds of rows. The Qwen trunk grows the cache on demand up to
+            // decoder rollover instead of committing a full ten-minute conversation at startup.
+            language = Qwen35Model.FromHuggingFace(weights, text, maxSequenceLength: 32 * Slots);
             return new FishAtdScorer(backend, audio, language);
         }
         catch
