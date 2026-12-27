@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Gpu;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
@@ -121,14 +122,21 @@ public sealed class VulkanDispatchProfileTests
             long emptyCache = backend.MemoryStats.cachedTensorBytes;
             backend.PreloadWeights([bias]);
             long preloadedCache = backend.MemoryStats.cachedTensorBytes;
+            IBackend device = backend;
+            Assert.Equal(0, device.GetDeviceMemoryUsage().WeightCastBytes);
 
             CheckCall(-1f, expectCached: false);
             long convertedCache = backend.MemoryStats.cachedTensorBytes;
             Assert.Equal(preloadedCache + bias.ElementCount * (sizeof(float) + sizeof(ushort)), convertedCache);
             CheckCall(2f, expectCached: true);
             Assert.Equal(convertedCache, backend.MemoryStats.cachedTensorBytes);
+            backend.CacheWeightCasts = false;
+            DeviceMemoryUsage usage = device.GetDeviceMemoryUsage();
+            Assert.Equal(convertedCache - preloadedCache, usage.WeightCastBytes);
+            Assert.Equal(convertedCache - emptyCache, usage.WeightBytes);
             backend.FreeWeights([bias]);
             Assert.Equal(emptyCache, backend.MemoryStats.cachedTensorBytes);
+            Assert.Equal(0, device.GetDeviceMemoryUsage().WeightCastBytes);
 
             void CheckCall(float initial, bool expectCached)
             {
