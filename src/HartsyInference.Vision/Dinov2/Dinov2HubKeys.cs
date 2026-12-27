@@ -22,19 +22,38 @@ public static class Dinov2HubKeys
         ArgumentNullException.ThrowIfNull(weights);
         ArgumentNullException.ThrowIfNull(prefix);
         ArgumentNullException.ThrowIfNull(preset);
-        int d = preset.HiddenSize, ff = preset.IntermediateSize, patch = preset.PatchSize;
-        Tensor Get(string key, params long[] shape)
+        return Map<Tensor>(preset, key => weights.ContainsKey(prefix + key), Read, static (tensor, offset, rows) => tensor.SliceRows(offset, rows));
+
+        Tensor Read(string key, TensorShape expected)
         {
             if (!weights.TryGetValue(prefix + key, out Tensor? tensor))
                 throw new InvalidOperationException($"DINOv2 weight '{prefix + key}' is missing.");
             if (requireF32 && tensor.DType != DType.F32)
                 throw new InvalidOperationException($"DINOv2 weight '{prefix + key}' is {tensor.DType}; the module takes F32 weights, so widen 16-bit weights first.");
-            if (!tensor.Shape.Equals(new TensorShape(shape)))
-                throw new InvalidOperationException($"DINOv2 weight '{prefix + key}' has shape {tensor.Shape}, expected {new TensorShape(shape)}.");
+            if (tensor.Shape != expected)
+                throw new InvalidOperationException($"DINOv2 weight '{prefix + key}' has shape {tensor.Shape}, expected {expected}.");
             return tensor;
         }
+    }
 
-        Dictionary<string, Tensor> result = new(StringComparer.Ordinal)
+    /// <summary>Standalone DINOv2 source and encoder layouts. Describe fused QKV rows without slicing a tensor,
+    /// since even a view would access the source's data pointer. DA3-only Q/K norms are outside this layout.</summary>
+    internal static (Dictionary<string, TensorShape> Hub, Dictionary<string, TensorShape> Encoder) Layout(Dinov2Preset preset)
+    {
+        Dictionary<string, TensorShape> hub = new(StringComparer.Ordinal);
+        Dictionary<string, TensorShape> encoder = Map<TensorShape>(preset, static _ => false,
+            (key, shape) => hub[key] = shape,
+            static (shape, _, rows) => shape.Rank == 1 ? new(rows) : new(rows, shape[1]));
+        return (hub, encoder);
+    }
+
+    private static Dictionary<string, T> Map<T>(Dinov2Preset preset, Func<string, bool> contains,
+        Func<string, TensorShape, T> read, Func<T, int, int, T> sliceRows)
+    {
+        int d = preset.HiddenSize, ff = preset.IntermediateSize, patch = preset.PatchSize;
+        T Get(string key, params long[] shape) => read(key, new TensorShape(shape));
+
+        Dictionary<string, T> result = new(StringComparer.Ordinal)
         {
             ["embeddings.patch_embeddings.projection.weight"] = Get("patch_embed.proj.weight", d, 3, patch, patch),
             ["embeddings.patch_embeddings.projection.bias"] = Get("patch_embed.proj.bias", d),
@@ -62,7 +81,7 @@ public static class Dinov2HubKeys
             result[hf + "mlp.fc2.weight"] = Get(hub + "mlp.fc2.weight", d, ff);
             result[hf + "mlp.fc2.bias"] = Get(hub + "mlp.fc2.bias", d);
             // The per-head Q/K LayerNorm of Depth Anything 3's alternating-attention blocks; the other blocks have none.
-            if (weights.ContainsKey(prefix + hub + "attn.q_norm.weight"))
+            if (contains(hub + "attn.q_norm.weight"))
             {
                 int headDim = d / preset.NumHeads;
                 foreach (string name in new[] { "q_norm", "k_norm" })
@@ -71,12 +90,12 @@ public static class Dinov2HubKeys
                     result[$"{hf}attention.{name}.bias"] = Get($"{hub}attn.{name}.bias", headDim);
                 }
             }
-            Tensor qkvWeight = Get(hub + "attn.qkv.weight", 3 * d, d);
-            Tensor qkvBias = Get(hub + "attn.qkv.bias", 3 * d);
+            T qkvWeight = Get(hub + "attn.qkv.weight", 3 * d, d);
+            T qkvBias = Get(hub + "attn.qkv.bias", 3 * d);
             for (int part = 0; part < 3; part++)
             {
-                result[$"{hf}attention.attention.{QkvNames[part]}.weight"] = qkvWeight.SliceRows(part * d, d);
-                result[$"{hf}attention.attention.{QkvNames[part]}.bias"] = qkvBias.SliceRows(part * d, d);
+                result[$"{hf}attention.attention.{QkvNames[part]}.weight"] = sliceRows(qkvWeight, part * d, d);
+                result[$"{hf}attention.attention.{QkvNames[part]}.bias"] = sliceRows(qkvBias, part * d, d);
             }
         }
 
