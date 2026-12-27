@@ -15,6 +15,10 @@ public sealed class OutOfHostMemoryException : HartsyInferenceException
     /// total; null otherwise.</summary>
     public long? AvailableBytes { get; }
 
+    /// <summary>The request fit the last free reading before other in-flight reservations were deducted.
+    /// A later attempt may succeed once those requests finish.</summary>
+    public bool BlockedByReservation { get; init; }
+
     public OutOfHostMemoryException(string message, long requiredBytes, long totalBytes) : base(message)
     {
         RequiredBytes = requiredBytes;

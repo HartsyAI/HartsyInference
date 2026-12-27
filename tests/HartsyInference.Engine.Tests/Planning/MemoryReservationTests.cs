@@ -66,6 +66,20 @@ public sealed class MemoryReservationTests
     }
 
     [Fact]
+    public void OnlyCompetingHostClaimsThatPreventAnOtherwisePossibleFitAreTransient()
+    {
+        using MemoryReservation first = MemoryReservation.Acquire([new MemoryClaim("host", 60, 100)]);
+        OutOfHostMemoryException busy = Assert.Throws<OutOfHostMemoryException>(() =>
+            MemoryReservation.Acquire([new MemoryClaim("host", 41, 100)]));
+        Assert.True(busy.BlockedByReservation);
+        using MemoryReservation second = MemoryReservation.Acquire([new MemoryClaim("host", 40, 100)]);
+        Assert.True(Assert.Throws<OutOfHostMemoryException>(() => second.Recheck("host", 40)).BlockedByReservation);
+        Assert.False(Assert.Throws<OutOfHostMemoryException>(() => second.Recheck("host", 39)).BlockedByReservation);
+        first.Dispose();
+        second.Recheck("host", 40);
+    }
+
+    [Fact]
     public void ASharedPoolIsChargedOnceForAllOfItsConsumers()
     {
         string pool = Guid.NewGuid().ToString();

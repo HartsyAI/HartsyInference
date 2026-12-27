@@ -14,6 +14,8 @@ Choose placement by purpose and measure on the actual topology. Engine Placement
 
 DiT sharding, CFG parallelism and context parallelism are mutually exclusive. Explicit settings take priority over ParallelPlanner suggestions (--parallel auto); inspect the logged decision. Confirm ordinal-to-physical-GPU mapping; CUDA_DEVICE_ORDER=PCI_BUS_ID makes it explicit.
 
+For image and video, `--parallel auto` keeps the engine's primary CUDA card first. For example, `--devices cuda:1,cuda:0` starts on GPU 1. Use `--gpu 0` to start on GPU 0 while keeping both cards eligible.
+
 ## Memory planning in the CLI and API
 
 See the [engine support matrix](../tools/MemoryCampaign/AUTO_PLACEMENT.md) and [per-model evidence](../tools/MemoryCampaign/COVERAGE.csv).
@@ -66,7 +68,7 @@ The vision CLI accepts `--devices`, `--primary-device`, `--cpu-compute`, `--cpu-
 Standalone DINOv3 ViT-L/16 on CPU checks the mapped checkpoint, persistent F32 conversions and memory for one 224-pixel encoder input. Use the same host limits in both commands. A successful response to a native request with `request.memory.retention` set to `unload` releases that encoder and its mapping. This profile covers one image. It does not size GPU runs or 3D conditioning.
 
 ```shell
-hartsy memory plan --modality vision -m dinov3-vitl16 --model-path model.safetensors --backend cpu --ram-limit 2GiB --ram-reserve 256MiB
+hartsy memory plan --modality vision -m dinov3-vitl16 --model-path model.safetensors --width 224 --height 224 --backend cpu --ram-limit 2GiB --ram-reserve 256MiB
 hartsy vision image.png -m dinov3-vitl16 --model-path model.safetensors --mode embed --backend cpu --ram-limit 2GiB --ram-reserve 256MiB
 ```
 
@@ -144,6 +146,8 @@ Native image and video generation carry `request.memory` on `/v1/native/images` 
 ```json
 {"model":"./video.safetensors","modality":"video","width":832,"height":480,"frames":25,"batch":1,"memory":{"ramReserve":"4GiB"}}
 ```
+
+For generation requests, a host or commit admission that would fit without another in-flight reservation returns HTTP 503 before streaming begins. Wait for other work to finish before retrying. A host limit violation still returns HTTP 400. Repeating a request with an unchanged limit cannot resolve that failure.
 
 Use `memory` at the top level of `POST /admin/deployments`. Inspect the startup policy at `GET /admin/memory/policy`, allowed CUDA inventory and host readings at `GET /admin/memory/devices`, and loaded model placements at `GET /admin/memory/models` (alias `/admin/memory`). Loaded-model fields retain their existing snake_case names. For example, `host_required_bytes` and `host_peak_phase` describe the forecast made at load time.
 

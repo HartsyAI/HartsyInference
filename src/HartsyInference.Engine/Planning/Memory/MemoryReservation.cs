@@ -75,7 +75,7 @@ internal sealed class MemoryReservation : IDisposable
             if (!_claims.TryGetValue(resource, out MemoryClaim claim)) return;
             long pending = Pending[resource] - claim.RequiredBytes;
             if (claim.RequiredBytes > available - pending)
-                throw Refusal(claim, Math.Max(0, available - pending), pending);
+                throw Refusal(claim with { AvailableBytes = available }, Math.Max(0, available - pending), pending);
         }
     }
 
@@ -107,6 +107,9 @@ internal sealed class MemoryReservation : IDisposable
             + $"after {Size(pending)} pending. Free {Size(claim.RequiredBytes - available)} or wait for other work to finish.";
         return claim.Resource.ToLowerInvariant() is "host" or "pinned" or "commit"
             ? new OutOfHostMemoryException(reason, claim.RequiredBytes, 0, available)
+            {
+                BlockedByReservation = pending > 0 && claim.AvailableBytes >= claim.RequiredBytes,
+            }
             : new OutOfVramException(reason) { RetryCannotHelp = true };
     }
 
