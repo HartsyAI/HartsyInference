@@ -37,7 +37,7 @@ internal static class GgufRouteAdmission
     internal static string? Validate(string path, string architecture, string device, IReadOnlyList<string> stages,
         int tensorParallelDegree, TextRequest request, TextDeviceSlot? warm = null)
     {
-        if (warm?.LoadedPath != path) warm = null;
+        if (!TextDeviceSlot.SameModelPath(warm?.LoadedPath, path)) warm = null;
         MemoryPolicy policy = request.Memory ?? new MemoryPolicy();
         TextPlacementMode mode = TextPlacementModes.Parse(policy.Mode ?? request.Placement ?? EngineKnobs.TextPlacement.Value);
         bool moss = architecture == MossVlConfig.ModelType;

@@ -131,7 +131,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             TextRequest text = service.ResolveAuto(spec.LocalPath, input with { Memory = limits }, preview: true);
             string selector = service.NormalizeDeviceKey(text.Device);
             TextDeviceSlot? current = service.SlotFor(selector);
-            VramTier tier = TextTier(request.Vram, current is not null && current.LoadedPath == spec.LocalPath ? current.Backend : null);
+            VramTier tier = TextTier(request.Vram, current is not null && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath) ? current.Backend : null);
             if (HfTextDirectoryLoader.ValidateDirectoryPolicy(directory, limits, selector, text.Placement,
                 service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree))
             {
@@ -541,14 +541,14 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         input = service.ResolveAuto(path, input, preview: true);
         string device = service.NormalizeDeviceKey(input.Device);
         TextDeviceSlot? slot = service.SlotFor(device);
-        VramTier tier = TextTier(estimate.Vram, slot is not null && slot.LoadedPath == path ? slot.Backend : null);
+        VramTier tier = TextTier(estimate.Vram, slot is not null && TextDeviceSlot.SameModelPath(slot.LoadedPath, path) ? slot.Backend : null);
         string[] shards = service.ResolveShardDevices(device);
         string[] keys = shards.Length > 1 ? shards.Select(BackendFactory.CanonicalDeviceKey).ToArray() : [device];
         string arch = TextService.PeekArchitecture(path);
         if (GgufRouteAdmission.ValidateCurrent(path, arch, device, shards, _engine.Placement.TensorParallelDegree,
             input, slot) is string unsupported)
         {
-            if (device == "cpu" && arch == LLM.Models.MossVl.MossVlConfig.ModelType && slot?.LoadedPath != path
+            if (device == "cpu" && arch == LLM.Models.MossVl.MossVlConfig.ModelType && !TextDeviceSlot.SameModelPath(slot?.LoadedPath, path)
                 && MossVlCpuProfile.Read(path) is { } moss)
                 return moss.Preview(_engine.HostMemoryProbe(), input.Memory ?? new MemoryPolicy(), tier);
             return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Reason = unsupported };
@@ -565,7 +565,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         foreach (LoadedModelPlacement loaded in _engine.Text.LoadedPlacements)
         {
             if (loaded.DeviceKey == device &&
-                string.Equals(Path.GetFullPath(loaded.ModelPath), Path.GetFullPath(path), StringComparison.Ordinal))
+                TextDeviceSlot.SameModelPath(loaded.ModelPath, path))
             {
                 TextService.ValidateReuse(loaded.Placement, input.Memory ?? new MemoryPolicy(), input);
                 return FitFromPlacement(TextPlacementProbe.IncludeCpuRejection(service.PreviewLoaded(loaded, input), input.CpuRejection), tier);

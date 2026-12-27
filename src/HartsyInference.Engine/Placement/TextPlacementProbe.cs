@@ -116,7 +116,7 @@ public static class TextPlacementProbe
         bool generic = !SsmLanguageModel.IsSsmArchitecture(arch);
         bool canTokenize = hybrid || (generic && !images
             && (request?.RawTokenIds is not null || probe.Metadata.ContainsKey("tokenizer.ggml.tokens")));
-        bool assumed = !canTokenize || request is null || (request.Messages.Count == 0 && request.RawTokenIds is null && string.IsNullOrEmpty(request.SystemPrompt));
+        bool assumed = !canTokenize || request is null || !TextService.HasPromptInput(request);
         int prompt = 0;
         // GgufConfigFactory uses 32768 positions when no UInt32 context is declared.
         long limit = probe.Metadata.GetUInt32($"{arch}.context_length", cpu && generic ? 32_768u : uint.MaxValue);

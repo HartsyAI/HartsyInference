@@ -11,10 +11,14 @@ namespace HartsyInference.Engine.Services;
 
 public sealed partial class TextService
 {
+    /// <summary>A template can render tool schemas into the system turn even with no messages.</summary>
+    internal static bool HasPromptInput(TextRequest request) =>
+        request.RawTokenIds is not null || request.Messages.Count != 0 || !string.IsNullOrEmpty(request.SystemPrompt)
+        || request.Tools is { Count: > 0 };
+
     /// <summary>A load-only placeholder has neither prompt input nor an explicit sequence budget.</summary>
     internal static bool HasTransformerWork(TextRequest request) =>
-        request.RawTokenIds is not null || request.Messages.Count != 0 || !string.IsNullOrEmpty(request.SystemPrompt)
-        || request.HasMaxTokens || request.PrefixCacheCapacityHint.HasValue || request.ForcedTokenIds is not null;
+        HasPromptInput(request) || request.HasMaxTokens || request.PrefixCacheCapacityHint.HasValue || request.ForcedTokenIds is not null;
 
     /// <summary>Keep the optional host cache within the RAM and commit left over by generic GGUF load admission.</summary>
     internal static long TransformerCopyBudget(TextPlacement plan, long configured)

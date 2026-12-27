@@ -105,6 +105,13 @@ internal sealed class TextDeviceSlot
     /// <summary>Full path of the currently-loaded model (a GGUF file or a Hugging Face directory), or null if nothing is loaded.</summary>
     public string? LoadedPath { get; set; }
 
+    /// <summary>Compare checkpoint paths consistently before preview, reuse, lease waits and replacement.
+    /// Keep case and link spelling significant. A different path can select different adjacent sidecars.</summary>
+    internal static bool SameModelPath(string? loaded, string? requested) =>
+        !string.IsNullOrEmpty(loaded) && !string.IsNullOrEmpty(requested)
+        && (string.Equals(loaded, requested, StringComparison.Ordinal)
+            || string.Equals(Path.GetFullPath(loaded), Path.GetFullPath(requested), StringComparison.Ordinal));
+
     /// <summary>Splice vision encoder (gemma3 / qwen2.5-vl / siglip family), or null when text-only / mllama.</summary>
     public IVlmImageEncoder? SpliceVision { get; set; }
 

@@ -192,7 +192,7 @@ public sealed partial class TextService
     {
         if (slot.PlannedPlacement is not { Hybrid: not null } loaded || slot.SsmModel is not { Model: Qwen35Model model } ssm
             || slot.Backend is not IBackend backend) return null;
-        bool assumed = request.Messages.Count == 0 && request.RawTokenIds is null && string.IsNullOrEmpty(request.SystemPrompt);
+        bool assumed = !HasPromptInput(request);
         int prompt = request.RawTokenIds?.Count ?? 0;
         ImageData? image = LastImage(request);
         HybridMemoryProfile facts = loaded.Hybrid.Value;

@@ -126,6 +126,8 @@ public sealed class CpuReplacementTests
         TextResult baseline = await engine.Text.GenerateAsync(spec, work);
         TextPlacement fused = Assert.Single(engine.Text.LoadedPlacements).Placement;
         GgufLanguageModel original = AssertLoadedWeights(engine, fused);
+        // Preview and execution must agree about reuse even if a later request spells the same path differently.
+        spec = spec with { LocalPath = Path.Combine(Path.GetDirectoryName(fixture.Path)!, ".", Path.GetFileName(fixture.Path)) };
         CpuTransformerProfile profile = fused.CpuTransformer!.Value;
         long minimum = fused.HostRequiredBytes!.Value - profile.ProjectionCopyBytes;
         TextRequest Capped(long bytes, string? retention = null) => work with
@@ -165,6 +167,43 @@ public sealed class CpuReplacementTests
         Assert.Equal(Assert.Single(baseline.TokenScores!), Assert.Single(result.TokenScores!));
         Assert.NotSame(original, AssertLoadedWeights(engine, separate));
         Assert.Equal(0, Assert.Single(engine.Text.LoadedPlacements).Placement.ReplaceableHostBytes);
+    }
+
+    [Fact]
+    public async Task ToolsWithoutMessagesUseTheRenderedPromptBeforeCpuReplacement()
+    {
+        using IDisposable knobs = KnobProfile.Create("cpu-tools").With(EngineKnobs.ContinuousBatching, false)
+            .With(EngineKnobs.AllowDownloads, false).Push();
+        using Fixture fixture = new(false, false, tools: true);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = fixture.Path, LocalPath = fixture.Path, Modality = Modality.Text };
+        TextRequest request = new()
+        {
+            Messages = [], ForcedTokenIds = [67], MaxTokens = 1,
+            Tools = [new ToolDefinition { Name = "lookup", Description = new string('x', 97) }],
+            Memory = new MemoryPolicy { RamReserve = "0", RamLimit = "32MiB" },
+        };
+        Task<MemoryFit> Preview(TextRequest work) => engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = work });
+        MemoryFit cold = await Preview(request);
+        Assert.True(cold.Placement!.Feasible, cold.Reason);
+        Assert.False(cold.Placement.AssumedContext);
+        Assert.Equal(97, cold.Placement.PromptTokens);
+        TextResult result = await engine.Text.GenerateAsync(spec, request);
+        Assert.Equal(97, result.PromptTokens);
+        Assert.Equal(result.PromptTokens, (await Preview(request)).Placement!.PromptTokens);
+        GgufLanguageModel model = AssertLoadedWeights(engine, cold.Placement);
+
+        // Only the tool schema changes. Neither forecast may replace the old weights to try a default context.
+        TextRequest larger = request with
+        {
+            Tools = [new ToolDefinition { Name = "lookup", Description = new string('x', 9000) }],
+            Memory = request.Memory! with { RamLimit = cold.Placement.HostRequiredBytes!.Value.ToString(CultureInfo.InvariantCulture) },
+        };
+        MemoryFit refused = await Preview(larger);
+        Assert.Equal(9000, refused.Placement!.PromptTokens);
+        Assert.Equal(MemoryFitVerdict.Infeasible, refused.Verdict);
+        await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, larger));
+        Assert.Same(model, AssertLoadedWeights(engine, cold.Placement));
     }
 
     private static GgufLanguageModel AssertLoadedWeights(InferenceEngine engine, TextPlacement expected)
@@ -375,7 +414,7 @@ public sealed class CpuReplacementTests
         public string Path { get; }
         public TextDeviceSlot Slot { get; } = new();
 
-        public Fixture(bool separateHead, bool allFloat, string extension = ".gguf", bool granite = false)
+        public Fixture(bool separateHead, bool allFloat, string extension = ".gguf", bool granite = false, bool tools = false)
         {
             Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"hartsy-{Guid.NewGuid():N}{extension}");
             Slot.Lock.Wait();
@@ -399,6 +438,8 @@ public sealed class CpuReplacementTests
                     string[] tokens = new string[257];
                     for (int i = 0; i < 256; i++) tokens[i] = ByteLevelCodec.EncodeBytes([(byte)i]);
                     tokens[256] = "hi";
+                    if (tools)
+                        writer.SetMetadata("tokenizer.chat_template", "{% for tool in tools %}{{ tool.function.description }}{% endfor %}");
                     writer.SetMetadata("tokenizer.ggml.model", "gpt2");
                     writer.SetMetadata("tokenizer.ggml.tokens", tokens);
                     writer.SetMetadata("tokenizer.ggml.merges", new[] { "h i" });

@@ -431,7 +431,7 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         foreach (TextDeviceSlot slot in _slots.Values)
         {
-            if (preferredPath is not null && !string.Equals(slot.LoadedPath, preferredPath, StringComparison.OrdinalIgnoreCase))
+            if (preferredPath is not null && !TextDeviceSlot.SameModelPath(slot.LoadedPath, preferredPath))
                 continue;
             if (!slot.Lock.Wait(0))
                 continue;
@@ -2635,7 +2635,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// before a load uses it too (<see cref="ReplacesLoadedModel"/>), so the wait and the reload cannot disagree. A Hugging Face directory keeps only a host reference model
     /// loaded from it; a GGUF keeps any model loaded from it. Paths compare ordinally, since a case-only difference names another file on a case-sensitive filesystem.</summary>
     private static bool KeepsLoadedModel(TextDeviceSlot slot, string path, bool hfDirectory) =>
-        string.Equals(slot.LoadedPath, path, StringComparison.Ordinal) && (slot.MossVl is not null || slot.DeepseekOcr is not null || (hfDirectory
+        TextDeviceSlot.SameModelPath(slot.LoadedPath, path) && (slot.MossVl is not null || slot.DeepseekOcr is not null || (hfDirectory
             ? slot.HostReference is not null || slot.SsmModel is not null || slot.Model is not null
             : slot.Model is not null || slot.SsmModel is not null || slot.Looped is not null || slot.TpTransformer is not null || slot.HostReference is not null));
 
@@ -3184,7 +3184,7 @@ public sealed partial class TextService : ITextService, IDisposable
             DeploymentRecord? record = _deployedList.Find(r => r.DeploymentId == deploymentId);
             return record is { State: DeploymentState.Ready or DeploymentState.Degraded }
                 && _slots.TryGetValue(record.DeviceKey, out TextDeviceSlot? held) && ReferenceEquals(held, slot)
-                && string.Equals(slot.LoadedPath, record.Spec.LocalPath, StringComparison.Ordinal);
+                && TextDeviceSlot.SameModelPath(slot.LoadedPath, record.Spec.LocalPath);
         }
     }
 

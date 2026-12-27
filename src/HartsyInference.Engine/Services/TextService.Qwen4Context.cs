@@ -20,7 +20,7 @@ public sealed partial class TextService
     internal static (int? Prompt, int Context) Qwen4ContextForAdmission(GgufMetadata metadata, TextRequest request, int configured)
     {
         RequireQwen4TextOnly(request);
-        if (!HasQwen4Work(request)) return (null, configured);
+        if (!HasTransformerWork(request)) return (null, configured);
         long width = (long)metadata.GetInteger($"{Qwen4GgufArchitecture}.embedding_length")
             * metadata.GetInteger($"{Qwen4GgufArchitecture}.hyper_connection.count");
         if (width <= 0) throw new InvalidDataException("Missing Qwen4 state width in the GGUF header.");
@@ -34,9 +34,6 @@ public sealed partial class TextService
             throw new ArgumentException($"Qwen4 needs {rows:N0} context tokens including attention padding. The configured context is {configured:N0}.");
         return (prompt, ContextSetByUser ? configured : Math.Max(TextPlacementPlanner.MinContextTokens, rows));
     }
-
-    // The Qwen4 encoder renders a system turn containing the tool schemas even with no messages.
-    private static bool HasQwen4Work(TextRequest request) => HasTransformerWork(request) || request.Tools is { Count: > 0 };
 
     private static void RequireQwen4TextOnly(TextRequest request)
     {
@@ -89,7 +86,7 @@ public sealed partial class TextService
         IChatTemplate template, int window, int reserved, bool preview, out IReadOnlyList<int>? prompt)
     {
         prompt = null;
-        if (preview && !HasQwen4Work(request)) return loaded;
+        if (preview && !HasTransformerWork(request)) return loaded;
         RequireQwen4TextOnly(request);
         prompt = Qwen4Prompt(request, tokenizer, template);
         return CheckQwen4Context(loaded, prompt.Count, request.MaxTokens, window, reserved);
