@@ -40,11 +40,36 @@ extern "C" __global__ void block_quant_finalize_nvfp4(
     }
     if (tid == 0)
     {
-        float sf = sm[0] > 0.0f ? sm[0] / (448.0f * 6.0f) : 1.0f;
+        // A positive peak must not round to a zero tensor scale.
+        float sf = sm[0] > 0.0f ? fmaxf(sm[0] / (448.0f * 6.0f), __uint_as_float(1u)) : 1.0f;
         scalars[0] = sf;
         scalars[1] = weightScale * sf;
         scalars[2] = 0.0f;
     }
+}
+
+// A nonzero block can have an unrepresentable combined scale or reciprocal.
+// Divide by each stored factor separately in that case. The tensor scale already
+// bounds the first quotient. Keep the usual reciprocal rounding for ordinary blocks.
+__device__ __forceinline__ unsigned long long nvfp4_pack_block(
+    const float* values, float blockScale, float tensorScale)
+{
+    float dq = blockScale * tensorScale;
+    unsigned long long packed = 0ull;
+    if (blockScale > 0.0f && dq <= __uint_as_float(0x00200000u))
+    {
+        for (unsigned int i = 0; i < 16u; i += 2u)
+        {
+            float even = __fdiv_rn(__fdiv_rn(values[i], tensorScale), blockScale);
+            float odd = __fdiv_rn(__fdiv_rn(values[i + 1], tensorScale), blockScale);
+            packed |= (unsigned long long)e2m1x2_pack(even, odd) << (4u * i);
+        }
+        return packed;
+    }
+    float inv = dq > 0.0f ? 1.0f / dq : 0.0f;
+    for (unsigned int i = 0; i < 16u; i += 2u)
+        packed |= (unsigned long long)e2m1x2_pack(values[i] * inv, values[i + 1] * inv) << (4u * i);
+    return packed;
 }
 
 // Pass 3: one thread per 16-element block — its amax -> its E4M3 scale (blocked layout) -> one 8-byte store.
@@ -66,11 +91,7 @@ extern "C" __global__ void block_quant_finalize_nvfp4(
     float sf = scalars[0];                                                                                  \
     unsigned char scaleByte = f32_to_e4m3(amax / (6.0f * sf));                                              \
     blockScale[swizzled_scale_index(row, blockCol, paddedCols)] = scaleByte;                                \
-    float dq = nvfp4_e4m3_decode(scaleByte) * sf;                                                           \
-    float inv = dq > 0.0f ? 1.0f / dq : 0.0f;                                                               \
-    unsigned long long packed = 0ull;                                                                       \
-    for (unsigned int i = 0; i < 16u; i += 2u)                                                              \
-        packed |= (unsigned long long)e2m1x2_pack(v[i] * inv, v[i + 1] * inv) << (4u * i);                  \
+    unsigned long long packed = nvfp4_pack_block(v, nvfp4_e4m3_decode(scaleByte), sf);                       \
     *(unsigned long long*)(out + (base >> 1)) = packed;
 
 #define LOAD_F32(I) x[(I)]

@@ -25,23 +25,13 @@ internal static class GpuDevices
     /// <summary>Why Vulkan cannot run, or null when it can.</summary>
     public static string? VulkanFailure => Vulkan.Value;
 
-    /// <summary>A CUDA backend on device 0 over the PTX beside the tests or in the repository.</summary>
+    /// <summary>A CUDA backend on device 0 over the PTX beside the tests.</summary>
     public static CudaBackend OpenCuda() => new(0, PtxDirectory());
 
     /// <summary>A Vulkan backend on the default device.</summary>
     public static VulkanBackend OpenVulkan() => new();
 
-    private static string PtxDirectory()
-    {
-        string beside = Path.Combine(AppContext.BaseDirectory, "Ptx");
-        if (Directory.Exists(beside)) return beside;
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate)) return candidate;
-        }
-        throw new DirectoryNotFoundException("No CUDA PTX directory beside the test assembly or in the repository.");
-    }
+    private static string PtxDirectory() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 
     private static string? Probe(Action open)
     {

@@ -44,7 +44,17 @@ build_all "$@"
         patches = patch.multiple(ptx, CUDA=self.cuda, HANDWRITTEN={"manual.ptx": "70"})
         patches.start()
         self.addCleanup(patches.stop)
-        ptx.stage(self.stage, False)
+        # Simulate the compiler outputs without using the checkout as a release source.
+        def compile_fixture(root):
+            for item in (self.cuda / "Ptx").glob("*.ptx"):
+                if item.name != "manual.ptx":
+                    (root / "Ptx" / item.name).write_bytes(b"// release 13.0, V13.0.88\n" + ptx.lf(item))
+
+        compiler = patch.object(ptx, "compile_all", side_effect=compile_fixture)
+        self.compile = compiler.start()
+        self.addCleanup(compiler.stop)
+        ptx.stage(self.stage)
+        self.compile.assert_called_once()
 
     def bundle(self, corrupt=False):
         with zipfile.ZipFile(self.package, "w") as archive:
@@ -91,7 +101,19 @@ build_all "$@"
                 expected = list((stage / "Ptx").glob("*.ptx")) if project == cuda else []
                 self.assertCountEqual([Path(item["FullPath"]) for item in copies], expected)
                 for item in copies:
-                    self.assertEqual("IfDifferent", item["CopyToOutputDirectory"])
+                    self.assertEqual("Always", item["CopyToOutputDirectory"])
+                    self.assertEqual("Always", item["CopyToPublishDirectory"])
+
+    def test_tracked_snapshot_is_not_a_release(self):
+        path = self.stage / ptx.MANIFEST
+        document = json.loads(path.read_bytes())
+        document["mode"] = "tracked"
+        path.write_bytes(ptx.manifest_bytes(document))
+        with self.assertRaisesRegex(ValueError, "rebuilt"):
+            ptx.verify(self.stage, self.stage / "Ptx")
+        digest = self.bundle()
+        with self.assertRaisesRegex(ValueError, "Stale CUDA"):
+            ptx.restore(self.package, digest, self.output)
 
     def test_changed_include_fails_before_restore(self):
         digest = self.bundle()
@@ -117,17 +139,17 @@ build_all "$@"
         extra = files / "surprise.ptx"
         extra.write_bytes(b"\n")
         with self.assertRaisesRegex(ValueError, "surprise.ptx"):
-            ptx.stage(self.output, False)
+            ptx.stage(self.output)
         extra.unlink()
         tuned = files / "example.sm120.ptx"
         valid = tuned.read_text()
         for bad in (valid.replace("120a", "120"), valid.replace("9.0", "9.3")):
             tuned.write_text(bad)
             with self.assertRaisesRegex(ValueError, "example.sm120.ptx"):
-                ptx.stage(self.output, False)
+                ptx.stage(self.output)
         tuned.unlink()
         with self.assertRaisesRegex(ValueError, "example.sm120.ptx"):
-            ptx.stage(self.output, False)
+            ptx.stage(self.output)
         self.assertFalse(self.output.exists())
 
 

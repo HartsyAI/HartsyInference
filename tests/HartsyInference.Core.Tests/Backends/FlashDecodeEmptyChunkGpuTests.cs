@@ -75,15 +75,5 @@ public sealed class FlashDecodeEmptyChunkGpuTests
         }
     }
 
-    private static string PtxDir()
-    {
-        string output = Path.Combine(AppContext.BaseDirectory, "Ptx");
-        if (Directory.Exists(output)) return output;
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate)) return candidate;
-        }
-        throw new DirectoryNotFoundException("src/HartsyInference.Cuda/Ptx not found above the test output directory.");
-    }
+    private static string PtxDir() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 }

@@ -61,7 +61,7 @@ public sealed class BenchmarkFixture : IDisposable
             string ptxDir = Path.Combine(assemblyDir, "Ptx");
             if (!Directory.Exists(ptxDir))
             {
-                throw new DirectoryNotFoundException($"PTX directory not found at {ptxDir}. The csproj should copy `src/HartsyInference.Cuda/Ptx/*.ptx` here on build.");
+                throw new DirectoryNotFoundException($"PTX directory not found at {ptxDir}. Rebuild the benchmark with a validated CUDA package or stage.");
             }
             PtxDir = ptxDir;
             Backend = new CudaBackend(deviceOrdinal: 0, ptxDir: ptxDir);

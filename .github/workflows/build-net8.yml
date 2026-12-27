@@ -22,7 +22,8 @@ permissions:
   contents: read
 jobs:
   net8:
-    runs-on: ubuntu-latest
+    # CUDA 13.0.88 headers conflict with the rsqrt declarations on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -36,7 +37,18 @@ jobs:
       - name: Check CUDA inventory and stage release assets
         run: |
           python3 tools/ptx/test_ptx.py
-          python3 tools/ptx/ptx.py stage "$RUNNER_TEMP/cuda-stage"
+          bash tools/ptx/rebuild.sh "$RUNNER_TEMP/cuda-stage"
       - run: dotnet pack HartsyInference.sln -c Release -o "$RUNNER_TEMP/packages" -p:HartsyPtxStage="$RUNNER_TEMP/cuda-stage"
       - name: Check the packed CUDA payload
         run: python3 tools/ptx/ptx.py verify "$RUNNER_TEMP/cuda-stage" "$RUNNER_TEMP/packages"/HartsyInference.Cuda.*.nupkg
+      - name: Verify the source checkout can restore the same payload
+        env:
+          NUGET_PACKAGES: ${{ runner.temp }}/kernel-consumer-cache
+        run: |
+          # Use the candidate for a new kernel version or the existing NuGet pin on unrelated releases.
+          project=src/HartsyInference.Cuda
+          dotnet restore "$project" --source "$RUNNER_TEMP/packages" --source https://api.nuget.org/v3/index.json
+          dotnet build "$project" -c Release --no-restore
+          for framework in net8.0 net10.0; do
+            python3 tools/ptx/ptx.py verify "$RUNNER_TEMP/cuda-stage" "$project/bin/Release/$framework/Ptx"
+          done

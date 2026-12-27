@@ -111,19 +111,7 @@ public sealed class AttentionMergeHeadsModuleTests(ITestOutputHelper output)
         return property?.GetValue(null) as int?;
     }
 
-    private static string PtxDirectory()
-    {
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        throw new DirectoryNotFoundException("src/HartsyInference.Cuda/Ptx was not found above the test directory.");
-    }
+    private static string PtxDirectory() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 
     // ── Pocket-TTS Mimi decoder ─────────────────────────────────────────────────────────────────────────────────────
 

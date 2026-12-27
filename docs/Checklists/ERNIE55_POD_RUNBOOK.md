@@ -101,8 +101,8 @@ The test's own shard check (`RealShardsFact`) only checks that each named file e
 
 ## 5. PTX and architecture
 
-- **Shipped PTX.** `src/HartsyInference.Cuda/Ptx` holds 209 committed files. Check the ISA with
-  `src/HartsyInference.Cuda/Kernels/check_ptx_isa.sh`. The script runs it in the `ptx-check` stage, which also requires
+- **Shipped PTX.** The `ptx-check` stage builds the test project with the [validated CUDA payload](../../src/HartsyInference.Cuda/Kernels/README.md)
+  and checks its output directory for
   `fp8_block_linear.ptx`, `mul_mat_vec_f16_bf16_f32.ptx` and `lm_f32.ptx`.
 - **Arch targets that exist** (from the build lists in `src/HartsyInference.Cuda/Kernels`):
   - Baseline `sm_80`: the `KERNELS` lists, for example `lm/build.sh` (`lm_*`, `flash_attn_*`, `mul_mat_vec_*`). A `.target sm_80`

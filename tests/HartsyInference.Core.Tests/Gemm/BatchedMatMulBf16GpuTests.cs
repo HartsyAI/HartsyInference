@@ -52,13 +52,5 @@ public sealed class BatchedMatMulBf16GpuTests
 
     private static float FromBf16(ushort bits) => BitConverter.UInt32BitsToSingle((uint)bits << 16);
 
-    private static string PtxDir()
-    {
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate)) return candidate;
-        }
-        throw new DirectoryNotFoundException("src/HartsyInference.Cuda/Ptx not found above the test output directory.");
-    }
+    private static string PtxDir() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 }

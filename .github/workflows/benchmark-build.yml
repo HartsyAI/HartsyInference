@@ -6,7 +6,33 @@ on:
 permissions:
   contents: read
 jobs:
+  # A new kernel release does not exist on NuGet until its PR merges. Compile once for both runners.
+  kernels:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      staged: ${{ steps.sources.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: sources
+        if: github.event_name == 'pull_request'
+        run: |
+          if ! git diff --quiet HEAD^ HEAD -- src/HartsyInference.Cuda/Kernels src/HartsyInference.Cuda/Ptx; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            bash tools/ptx/rebuild.sh "$RUNNER_TEMP/kernels"
+          fi
+      - uses: actions/upload-artifact@v4
+        if: steps.sources.outputs.changed == 'true'
+        with:
+          name: cuda-stage
+          path: ${{ runner.temp }}/kernels
+          if-no-files-found: error
+          retention-days: 1
   portable:
+    needs: kernels
     strategy:
       matrix:
         include:
@@ -23,6 +49,14 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - uses: actions/download-artifact@v4
+        if: needs.kernels.outputs.staged == 'true'
+        with:
+          name: cuda-stage
+          path: ${{ runner.temp }}/kernels
+      - if: needs.kernels.outputs.staged == 'true'
+        shell: pwsh
+        run: '"HartsyPtxStage=$env:RUNNER_TEMP/kernels" >> $env:GITHUB_ENV'
       - run: node --test benchmarks/automation/policy.test.mjs
       - run: dotnet build benchmarks/HartsyInference.BenchmarkRunner -c Release
       - run: dotnet benchmarks/HartsyInference.BenchmarkRunner/bin/Release/net10.0/hartsy-bench.dll schema --output benchmarks/schemas

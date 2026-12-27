@@ -3,7 +3,9 @@
   <PropertyGroup>
     <PackageId>HartsyInference.Cuda</PackageId>
     <Description>CUDA GPU inference backend for HartsyInference with PTX kernels and cuBLAS integration.</Description>
-    <PtxRoot Condition="'$(HartsyPtxStage)' == ''">Ptx</PtxRoot>
+    <!-- Source builds restore only the PTX payload. This is independent of the engine version. -->
+    <CudaKernelVersion>2.0.0-alpha.547</CudaKernelVersion>
+    <PtxRoot Condition="'$(HartsyPtxStage)' == ''">$(NuGetPackageRoot)/hartsyinference.cuda/$(CudaKernelVersion)/ptx</PtxRoot>
     <PtxRoot Condition="'$(HartsyPtxStage)' != ''">$(HartsyPtxStage)/Ptx</PtxRoot>
     <RootNamespace>HartsyInference.Cuda</RootNamespace>
   </PropertyGroup>
@@ -20,18 +22,31 @@
     <InternalsVisibleTo Include="HartsyInference.GpuBenchmarks" />
   </ItemGroup>
 
+  <ItemGroup Condition="'$(HartsyPtxStage)' == ''">
+    <PackageDownload Include="HartsyInference.Cuda" Version="[$(CudaKernelVersion)]" />
+  </ItemGroup>
+
   <!-- PTX kernel files, loaded from disk at runtime (CudaBackend: BaseDirectory/Ptx). -->
   <ItemGroup>
     <!-- One item, two jobs: copy PTX next to THIS project's own output (local build/tests),
          AND pack it into the nupkg under ptx/. HartsyInference.Cuda.targets then copies it
-         into a *consumer's* output at build time. A restored stage can predate the
-         files in an incremental build, so compare file attributes in both directions. -->
+         into a consumer's output at build time. Restored kernels can have older timestamps. -->
     <Content Include="$(PtxRoot)/*.ptx" Link="Ptx/%(Filename)%(Extension)"
-             CopyToOutputDirectory="IfDifferent" Pack="true" PackagePath="ptx/" />
-    <None Include="$(HartsyPtxStage)/ptx-manifest.json" Condition="'$(HartsyPtxStage)' != ''"
+             CopyToOutputDirectory="Always" CopyToPublishDirectory="Always" Pack="true" PackagePath="ptx/" />
+    <None Include="$(PtxRoot)/../ptx-manifest.json"
           Pack="true" PackagePath="/" Visible="false" />
     <!-- Ship the copy logic. build/ = direct package refs; buildTransitive/ = via meta-package. -->
     <None Include="HartsyInference.Cuda.targets" Pack="true" PackagePath="build/;buildTransitive/" Visible="false" />
   </ItemGroup>
+
+  <!-- Source checkouts only. The targets shipped to NuGet users only copy files. -->
+  <Target Name="VerifyCudaKernels" BeforeTargets="PrepareForBuild;GenerateNuspec">
+    <PropertyGroup>
+      <PtxPython Condition="'$(PtxPython)' == '' and '$(OS)' == 'Windows_NT'">python</PtxPython>
+      <PtxPython Condition="'$(PtxPython)' == ''">python3</PtxPython>
+    </PropertyGroup>
+    <Error Condition="!Exists('$(PtxRoot)/../ptx-manifest.json')" Text="CUDA kernel manifest missing. Restore packages or set HartsyPtxStage to a complete kernel build." />
+    <Exec Command="&quot;$(PtxPython)&quot; &quot;$(MSBuildThisFileDirectory)../../tools/ptx/ptx.py&quot; verify &quot;$(PtxRoot)/..&quot; &quot;$(PtxRoot)&quot;" />
+  </Target>
 
 </Project>

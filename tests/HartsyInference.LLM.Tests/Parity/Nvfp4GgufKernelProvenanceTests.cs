@@ -14,6 +14,8 @@ public sealed class Nvfp4GgufKernelProvenanceTests
     private const string SourceSha256 = "78efed4cbc875f9dee8641a25a76d4b4c03571b001a81c7e38b45bbe0f84ede5";
     private const string PtxSha256 = "1de88749d1380a8723653c5329548680a82b88dbe294378d9cc485f7cf6d4c9d";
 
+    private static string ShippedPtx => Path.Combine(AppContext.BaseDirectory, "Ptx", "dequant_nvfp4_gguf_to_f16.ptx");
+
     private static string Cuda(params string[] parts)
     {
         for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
@@ -31,13 +33,13 @@ public sealed class Nvfp4GgufKernelProvenanceTests
     public void ShippedPtx_AndItsSource_AreThePinnedPair()
     {
         Assert.Equal(SourceSha256, Hash(Cuda("Kernels", "dequant", "dequant_nvfp4_gguf_to_f16.cu")));
-        Assert.Equal(PtxSha256, Hash(Cuda("Ptx", "dequant_nvfp4_gguf_to_f16.ptx")));
+        Assert.Equal(PtxSha256, Hash(ShippedPtx));
     }
 
     [Fact]
     public void ShippedPtx_DeclaresTheIsaTheFleetDriverLoads_TheTuringFloor_AndTheEntryTheBackendBinds()
     {
-        string ptx = File.ReadAllText(Cuda("Ptx", "dequant_nvfp4_gguf_to_f16.ptx"));
+        string ptx = File.ReadAllText(ShippedPtx);
         Assert.Contains(".version 9.0", ptx, StringComparison.Ordinal);
         Assert.Contains(".target sm_75", ptx, StringComparison.Ordinal);
         Assert.Contains(".visible .entry dequant_nvfp4_gguf_to_f16(", ptx, StringComparison.Ordinal);

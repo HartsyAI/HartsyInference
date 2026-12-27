@@ -20,13 +20,7 @@ public sealed class NcclRankCommTests
     private readonly ITestOutputHelper _output;
     public NcclRankCommTests(ITestOutputHelper output) => _output = output;
 
-    private static string PtxDir()
-    {
-        string ptxDir = Path.Combine(AppContext.BaseDirectory, "Ptx");
-        if (!Directory.Exists(ptxDir))
-            ptxDir = Path.Combine(HartsyInference.Tests.Common.RepoRoot.Path, "src", "HartsyInference.Cuda", "Ptx");
-        return ptxDir;
-    }
+    private static string PtxDir() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 
     private static int FreePort()
     {

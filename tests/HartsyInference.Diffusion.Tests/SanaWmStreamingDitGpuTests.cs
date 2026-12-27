@@ -170,17 +170,7 @@ public sealed class SanaWmStreamingDitGpuTests(ITestOutputHelper output)
         return (total - free) / (double)(1L << 30);
     }
 
-    private static string PtxDirectory()
-    {
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate))
-                return candidate;
-        }
-
-        throw new DirectoryNotFoundException("HartsyInference.Cuda/Ptx was not found above the test binary.");
-    }
+    private static string PtxDirectory() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 }
 
 /// <summary>Skips at discovery unless <c>HARTSYINFERENCE_MODELS_DIR</c> holds the converted streaming DiT at

@@ -136,13 +136,14 @@ stage_gpu_check() {
 }
 
 stage_ptx_check() {
-    local ptx_dir="${REPO_ROOT}/src/HartsyInference.Cuda/Ptx"
-    "${REPO_ROOT}/src/HartsyInference.Cuda/Kernels/check_ptx_isa.sh" >/dev/null || fail "a shipped PTX file is not ISA 9.0"
+    local project="${REPO_ROOT}/tests/HartsyInference.Engine.Tests"
+    dotnet build "$project" || fail "cannot build test runner with verified CUDA kernels"
+    local ptx_dir="$project/bin/Debug/net10.0/Ptx"
     local needed
     for needed in fp8_block_linear.ptx mul_mat_vec_f16_bf16_f32.ptx lm_f32.ptx; do
         [[ -f "${ptx_dir}/${needed}" ]] || fail "missing ${needed} in ${ptx_dir}"
     done
-    echo "ptx ok: ISA 9.0 throughout; targets: $(grep -h '^\.target' "${ptx_dir}/fp8_block_linear.ptx" "${ptx_dir}/lm_f32.ptx" | sort -u | tr '\n' ' ')"
+    echo "ptx ok: checked build payload; targets: $(grep -h '^\.target' "${ptx_dir}/fp8_block_linear.ptx" "${ptx_dir}/lm_f32.ptx" | sort -u | tr '\n' ' ')"
 }
 
 stage_test() {
