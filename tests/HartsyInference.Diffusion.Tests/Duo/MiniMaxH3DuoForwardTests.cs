@@ -242,16 +242,38 @@ public sealed class MiniMaxH3DuoForwardTests
     [InlineData(65536, int.MaxValue, true, 1024)]
     public void RouteIsDenseWhenItFitsAndTiledWithinTheBudgetOtherwise(int seq, int chunkRows, bool tiled, int expectedChunk)
     {
-        MiniMaxH3Transformer.DuoRoute route = MiniMaxH3Transformer.ResolveDuoRoute(seq, chunkRows);
+        MiniMaxH3Transformer.DuoRoute route = MiniMaxH3Transformer.ResolveDuoRoute(seq, chunkRows, heads: 1);
         Assert.Equal(tiled, route.Tiled);
         Assert.Equal(expectedChunk, route.ChunkRows);
+    }
+
+    [Theory]
+    [InlineData(8757, int.MaxValue, int.MaxValue)]
+    [InlineData(8758, int.MaxValue, 1094)]
+    [InlineData(10120, int.MaxValue, 947)]
+    [InlineData(12070, 4096, 794)]
+    [InlineData(14020, int.MaxValue, 683)]
+    [InlineData(10120, 256, 256)]
+    public void PackedRouteCountsAllHeadsAndPreservesSmallerChunks(int seq, int chunkRows, int expected)
+    {
+        // The park continuation has 10120 rows before adding up to two 1950-row memory blocks.
+        MiniMaxH3Transformer.DuoRoute route = MiniMaxH3Transformer.ResolveDuoRoute(seq, chunkRows, heads: 56);
+        Assert.Equal(expected, route.ChunkRows);
+        Assert.Equal(expected < seq, route.Tiled);
+    }
+
+    [Fact]
+    public void PackedRouteRejectsInvalidOrUnrepresentableScoreShapes()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => MiniMaxH3Transformer.ResolveDuoRoute(128, 128, heads: 0));
+        Assert.Throws<NotSupportedException>(() => MiniMaxH3Transformer.ResolveDuoRoute(int.MaxValue, 128, int.MaxValue));
     }
 
     [Fact]
     public void RouteRefusesALayoutWhoseBudgetLeavesTooFewTileRows()
     {
         // 2^21 rows: the 256 MiB budget leaves 32 rows per [tile, S] mask, below the 64-row minimum.
-        Assert.Throws<NotSupportedException>(() => MiniMaxH3Transformer.ResolveDuoRoute(1 << 21, int.MaxValue));
+        Assert.Throws<NotSupportedException>(() => MiniMaxH3Transformer.ResolveDuoRoute(1 << 21, int.MaxValue, heads: 1));
     }
 
     [Fact]
