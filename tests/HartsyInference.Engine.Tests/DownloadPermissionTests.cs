@@ -263,6 +263,19 @@ public sealed class DownloadPermissionTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData("safetensors", "safetensors")]
+    [InlineData("onnx", "safetensors")]
+    [InlineData("safetensors", "onnx")]
+    public void WakeBackboneRequiresBothStages(string mel, string embedding)
+    {
+        string dir = Directory.CreateDirectory(Path.Combine(_dir, "backbone")).FullName;
+        File.WriteAllText(Path.Combine(dir, $"melspectrogram.{mel}"), "");
+        Assert.False(WakeModelSet.HasBackbone(_dir));
+        File.WriteAllText(Path.Combine(dir, $"embedding_model.{embedding}"), "");
+        Assert.True(WakeModelSet.HasBackbone(_dir));
+    }
+
     [Fact]
     public void WakeInventoryReflectsFilesWhileStopped()
     {
