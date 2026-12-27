@@ -29,8 +29,8 @@ internal static class Program
     {
         if (args is ["warm-asr", string selector, string audioRoot, string audio, string device])
             return await WarmTranscriptionAsync(selector, audioRoot, audio, device);
-        if (args is ["warm", string checkpoint, string backend])
-            return await WarmAsync(checkpoint, backend);
+        if (args is ["warm" or "warm-stream", string checkpoint, string backend])
+            return await WarmAsync(checkpoint, backend, args[0] == "warm-stream");
         if (args is ["run", string executable, string manifest, string output])
         {
             using CancellationTokenSource interruption = new();
@@ -49,12 +49,12 @@ internal static class Program
                 return 130;
             }
         }
-        if (args.Length < 3 || args[0] is "run" or "warm" or "warm-asr" ||
+        if (args.Length < 3 || args[0] is "run" or "warm" or "warm-stream" or "warm-asr" ||
             (args[0] == "preview" && args.Length is not (4 or 5)))
         {
             Console.Error.WriteLine("usage: MemoryCampaign <inventory.csv> <results-dir> <model-root> [model-root ...]");
             Console.Error.WriteLine("       MemoryCampaign preview <paths.csv> <output.jsonl> <model-root> [backend]");
-            Console.Error.WriteLine("       MemoryCampaign warm <local.gguf> <backend>");
+            Console.Error.WriteLine("       MemoryCampaign warm|warm-stream <local.gguf> <backend>");
             Console.Error.WriteLine("       MemoryCampaign warm-asr <selector> <model-root> <audio> <backend>");
             Console.Error.WriteLine("       MemoryCampaign run <cli> <cases.json> <results-dir>");
             return 2;
@@ -120,7 +120,7 @@ internal static class Program
         return 0;
     }
 
-    private static async Task<int> WarmAsync(string checkpoint, string backend)
+    private static async Task<int> WarmAsync(string checkpoint, string backend, bool stream)
     {
         if (!File.Exists(checkpoint)) throw new FileNotFoundException("Local GGUF required.", checkpoint);
         using IDisposable offline = KnobProfile.Create("offline").With(EngineKnobs.AllowDownloads, false).Push();
@@ -133,7 +133,7 @@ internal static class Program
             Memory = new MemoryPolicy { Retention = "keep" },
         };
         string? first = null;
-        Console.WriteLine("Cycle,Pass,Mode,Device,ForecastHost,ForecastDevice,ForecastCommit,ElapsedMs,PrefillMs,DecodeMs,Tokens,Cached,WorkingSet,PrivateBytes,Digest");
+        Console.WriteLine("Cycle,Pass,Mode,Device,ForecastHost,ForecastDevice,ForecastCommit,ElapsedMs,PrefillMs,DecodeMs,Tokens,Cached,WorkingSet,PrivateBytes,Digest,FirstChunkMs,DecodeTokensPerSecond");
         for (int cycle = 0; cycle < 2; cycle++)
         {
             for (int pass = 0; pass < 2; pass++)
@@ -142,15 +142,41 @@ internal static class Program
                 if (fit.Placement is not { Feasible: true } plan)
                     throw new InvalidOperationException(fit.Reason);
                 Stopwatch watch = Stopwatch.StartNew();
-                TextResult result = await engine.Text.GenerateAsync(spec, request);
+                long? firstChunk = null;
+                string raw;
+                TextUsage usage;
+                if (stream)
+                {
+                    string? completion = null;
+                    TextUsage? accounting = null;
+                    await foreach (TextChunk item in engine.Text.StreamAsync(spec, request))
+                    {
+                        if (item.Fault is Exception failure)
+                            throw new InvalidOperationException("The text stream failed.", failure);
+                        if (item.Stop is StopReason.Cancelled or StopReason.Error)
+                            throw new InvalidOperationException($"The text stream stopped with {item.Stop}.");
+                        if (item.Kind == TextChunkKind.Chunk && !string.IsNullOrEmpty(item.Text))
+                            firstChunk ??= watch.ElapsedMilliseconds;
+                        if (item.Kind == TextChunkKind.Result) completion = item.RawText ?? item.Text;
+                        if (item.Usage is { } stats) accounting = stats;
+                    }
+                    raw = completion ?? throw new InvalidOperationException("No final reply in the stream.");
+                    usage = accounting ?? throw new InvalidOperationException("No token usage in the stream.");
+                }
+                else
+                {
+                    TextResult result = await engine.Text.GenerateAsync(spec, request);
+                    usage = result.Usage;
+                    raw = result.RawText ?? result.Text;
+                }
                 watch.Stop();
                 LoadedModelPlacement loaded = engine.Text.LoadedPlacements.Single();
                 if (plan.Mode != loaded.Placement.Mode || plan.DeviceKey != loaded.Placement.DeviceKey)
                     throw new InvalidOperationException("Placement disagrees with the preview.");
-                string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(result.RawText ?? result.Text)));
+                string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
                 first ??= digest;
                 using Process process = Process.GetCurrentProcess();
-                Console.WriteLine(FormattableString.Invariant($"{cycle},{pass},{plan.Mode},{plan.DeviceKey},{plan.HostRequiredBytes},{plan.RequiredBytes},{plan.CommitBytes},{watch.ElapsedMilliseconds},{result.PrefillMilliseconds:F2},{result.DecodeMilliseconds:F2},{result.CompletionTokens},{result.CachedPromptTokens},{process.WorkingSet64},{process.PrivateMemorySize64},{digest}"));
+                Console.WriteLine(FormattableString.Invariant($"{cycle},{pass},{plan.Mode},{plan.DeviceKey},{plan.HostRequiredBytes},{plan.RequiredBytes},{plan.CommitBytes},{watch.ElapsedMilliseconds},{usage.PrefillMilliseconds:F2},{usage.DecodeMilliseconds:F2},{usage.CompletionTokens},{usage.CachedPromptTokens},{process.WorkingSet64},{process.PrivateMemorySize64},{digest},{firstChunk},{usage.DecodeTokensPerSecond:F2}"));
                 if (digest != first) throw new InvalidOperationException("Repeated greedy output changed.");
             }
             if (!engine.Text.Unload() || engine.Text.LoadedPlacements.Count != 0)
@@ -270,9 +296,14 @@ internal static class Program
             {
                 FileInfo info = new(path);
                 if (info.Length != row.Bytes) throw new InvalidDataException("Length changed since inventory.");
-                row = row with { ModifiedTicks = info.LastWriteTimeUtc.Ticks };
+                row = row with
+                {
+                    ModifiedTicks = info.LastWriteTimeUtc.Ticks,
+                    SparseFile = OperatingSystem.IsWindows() ? info.Attributes.HasFlag(FileAttributes.SparseFile) : null,
+                };
                 if (previous.TryGetValue(id, out HeaderObservation? cached) && cached.Path == path &&
                     cached.ModifiedTicks == row.ModifiedTicks && cached.Bytes == row.Bytes && cached.Status == "header" &&
+                    cached.SparseFile == row.SparseFile &&
                     !path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) continue;
                 row = Inspect(row);
             }
@@ -304,6 +335,8 @@ internal static class Program
             {
                 Status = "header", Tensors = model.Descriptors.Count, TensorBytes = bytes,
                 Architecture = model.Metadata.GetString("general.architecture"),
+                DeclaresCacheSource = model.Metadata.ContainsKey("hartsy.cache.source"),
+                HasTokenTable = model.Metadata.ContainsKey("tokenizer.ggml.tokens"),
             };
         }
         if (row.Path.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase))
@@ -355,6 +388,9 @@ internal sealed record HeaderObservation(string Identity, string Path, long Byte
     public long ModifiedTicks { get; init; }
     public string? Status { get; init; }
     public string? Architecture { get; init; }
+    public bool? DeclaresCacheSource { get; init; }
+    public bool? HasTokenTable { get; init; }
+    public bool? SparseFile { get; init; }
     public int? Tensors { get; init; }
     public long? TensorBytes { get; init; }
     public string? Error { get; init; }

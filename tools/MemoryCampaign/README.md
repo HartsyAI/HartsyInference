@@ -15,6 +15,7 @@ The inventory keeps aliases and skips linked directories, Git, virtual environme
 
 - `catalog.jsonl` records each catalog ID and variant under each root, including missing declared assets. For image, video and mesh entries it requests the engine estimate at 512 by 512 with default frames and batch 1. Mesh uses its default profile. A resolved entry can still lack inputs or weights required for execution.
 - `headers.jsonl` records physical files once per scan. On resume use the **last row per Identity** for the current inventory. Unchanged successful single-file headers are reused by path, identity, length and write time. GGUF is rechecked because sibling shards can change. A GGUF descriptor count can cover several shards. ONNX counts graph initializers, TFLite counts graph tensors, and PyTorch ZIP uses the engine’s restricted lazy reader. Other binary layouts remain uninspected. The scanner exits with code 1 on reader errors and retains the evidence. Start a new output directory when changing reader implementations.
+- GGUF observations record whether the header declares a Hartsy cache source or a tokenizer token table. No metadata value from either key is exported. A cache may require its original model directory. Windows reports the sparse-file flag separately. This flag is a reason to verify the payload before counting the file as real weights. Other platforms leave this field unknown.
 - A file can have multiple names or hold a different format from its extension. The scanner checks for safetensors magic before falling back to format-specific readers. Neither the descriptor byte sum nor the file length is an allocation peak.
 
 ## Explicit path previews
@@ -119,10 +120,11 @@ Use the same local checkpoint and explicitly name the backend to run two load, r
 
 ```powershell
 dotnet run -c Release --project tools/MemoryCampaign -- warm <local.gguf> cpu
+dotnet run -c Release --project tools/MemoryCampaign -- warm-stream <local.gguf> cpu
 dotnet run -c Release --project tools/MemoryCampaign -- preview <paths.csv> <results.jsonl> <model-root> cuda
 ```
 
-The warm check compares the planned and loaded device and mode, requires a stable greedy output digest, and checks that no placement remains after unloading. Per-request memory samples are taken at completion. They are distinct from the process peaks reported by the separate case runner. The backend argument to preview defaults to CPU.
+The streaming variant records elapsed milliseconds to the first nonempty visible text chunk from the engine. This includes prompt setup and any model load after preview. It excludes preview and client transport. The model may sample a token before the first visible chunk. Missing chunks leave the field blank. Decode throughput uses the engine timing for tokens after the first. The warm check compares the planned and loaded device and mode, requires a stable greedy output digest, and checks that no placement remains after unloading. Per-request memory samples are taken at completion. They are distinct from the process peaks reported by the separate case runner. The backend argument to preview defaults to CPU.
 
 See [local verification](VERIFICATION.md), [CUDA evidence](CUDA.md) and the [Auto placement review](AUTO_PLACEMENT.md) for coverage and omissions.
 
