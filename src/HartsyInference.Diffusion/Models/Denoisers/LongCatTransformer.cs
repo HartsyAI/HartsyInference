@@ -233,39 +233,47 @@ public sealed unsafe partial class LongCatTransformer : IDisposable, IStreamable
         Probe?.Invoke("y_embedder", text);
         using LongCatSpeakerPass? speakerPass = speakers is null ? null : SpeakerPass(speakers, frames - conditioning.NumCondLatents);
 
-        Tensor hidden = PatchEmbed(backend, latent);
-        Probe?.Invoke("x_embedder", hidden);
-
-        int roperef = conditioning.NumRefLatents > 0 ? conditioning.RefImgIndex + 1 : 0;
-        LongCatConditioning ropeConditioning = conditioning;
-        (Tensor cos, Tensor sin) = _caches.RopeCosSin((frames, gridH, gridW, roperef), () => BuildRope(frames, gridH, gridW, ropeConditioning));
-        if (Probe is not null)
+        Tensor? cur = null;
+        try
         {
-            Probe("rope_cos", cos);
-            Probe("rope_sin", sin);
-        }
-        LongCatBlockInputs inputs = new(frames, hw, conditioning.NumCondLatents, cos, sin, segments, FrameRowIndex(frames, hw), sparse);
+            cur = PatchEmbed(backend, latent);
+            Probe?.Invoke("x_embedder", cur);
 
-        Tensor cur = hidden;
-        for (int i = 0; i < _blocks.Length; i++)
-        {
-            BeforeBlockForward?.Invoke(i);
-            Tensor next = _blocks[i].Forward(backend, cur, text, timeEmbed, in inputs, null, Probe, Probe is null ? "" : $"block{i}", audioTokens,
-                speakerPass);
+            int roperef = conditioning.NumRefLatents > 0 ? conditioning.RefImgIndex + 1 : 0;
+            LongCatConditioning ropeConditioning = conditioning;
+            (Tensor cos, Tensor sin) = _caches.RopeCosSin((frames, gridH, gridW, roperef), () => BuildRope(frames, gridH, gridW, ropeConditioning));
+            if (Probe is not null)
+            {
+                Probe("rope_cos", cos);
+                Probe("rope_sin", sin);
+            }
+            LongCatBlockInputs inputs = new(frames, hw, conditioning.NumCondLatents, cos, sin, segments, FrameRowIndex(frames, hw), sparse);
+
+            for (int i = 0; i < _blocks.Length; i++)
+            {
+                BeforeBlockForward?.Invoke(i);
+                Tensor next = _blocks[i].Forward(backend, cur, text, timeEmbed, in inputs, null, Probe, Probe is null ? "" : $"block{i}", audioTokens,
+                    speakerPass);
+                cur.Dispose();
+                cur = next;
+            }
+
+            using Tensor finalModulation = LongCatOps.AdaLnProjection(backend, timeEmbed, _finalAdaW!, _finalAdaB);
+            using Tensor modulated = LongCatOps.NormModulate(backend, cur, finalModulation, dim, 0, hw, _bf16Route);
             cur.Dispose();
-            cur = next;
+            cur = null;
+            // The final linear's output stays F32: autocast('cuda', float32) runs it in F32 (checked on CUDA). Its input is rounded above.
+            using Tensor projected = new(new TensorShape((long)frames * hw, _finalW!.Shape[0]), DType.F32);
+            backend.LinearF32Input(projected, modulated, _finalW!, _finalB);
+            Probe?.Invoke("final_layer", projected);
+            Tensor velocity = WanDitOps.Unpatchify(projected, _config.OutChannels, frames / pt, gridH, gridW, _config.PatchSize);
+            Probe?.Invoke("velocity", velocity);
+            return velocity;
         }
-
-        using Tensor finalModulation = LongCatOps.AdaLnProjection(backend, timeEmbed, _finalAdaW!, _finalAdaB);
-        using Tensor modulated = LongCatOps.NormModulate(backend, cur, finalModulation, dim, 0, hw, _bf16Route);
-        cur.Dispose();
-        // The final linear's output stays F32: autocast('cuda', float32) runs it in F32 (checked on CUDA). Its input is rounded above.
-        using Tensor projected = new(new TensorShape((long)frames * hw, _finalW!.Shape[0]), DType.F32);
-        backend.LinearF32Input(projected, modulated, _finalW!, _finalB);
-        Probe?.Invoke("final_layer", projected);
-        Tensor velocity = WanDitOps.Unpatchify(projected, _config.OutChannels, frames / pt, gridH, gridW, _config.PatchSize);
-        Probe?.Invoke("velocity", velocity);
-        return velocity;
+        finally
+        {
+            cur?.Dispose();
+        }
     }
 
     /// <summary>The patch embedding. On the BF16 route the latent is rounded before the projection and the output after it, as the reference's
