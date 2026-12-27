@@ -18,7 +18,7 @@ public sealed partial class VisionService
     private readonly Dictionary<(string Path, bool SingleView), Da3Entry> _da3Cache = new();
 
     private sealed record Da3Entry(IBackend Backend, IDisposable Model, SafeTensorsLoader Mapping, Da3HostProfile? Profile,
-        (long Length, DateTime Written) Stamp) : IDisposable
+        VisionCheckpointStamp Stamp) : IDisposable
     {
         public (int Width, int Height)? CachedPositionGrid => Model is Da3SingleViewModel mono
             ? mono.CachedPositionGrid : ((Da3Model)Model).CachedPositionGrid;
@@ -39,12 +39,6 @@ public sealed partial class VisionService
                 finally { Mapping.Dispose(); }
             }
         }
-    }
-
-    private static (long Length, DateTime Written) Da3Stamp(string path)
-    {
-        FileInfo file = new(path);
-        return (file.Length, file.LastWriteTimeUtc);
     }
 
     private static Da3HostProfile? ReadDa3(string path, SafeTensorsLoader? mapping = null)
@@ -79,7 +73,7 @@ public sealed partial class VisionService
         {
             cancel.ThrowIfCancellationRequested();
             Da3Entry? entry = _da3Cache.GetValueOrDefault((path, single));
-            if (entry is not null && entry.Stamp != Da3Stamp(path)) entry = null;
+            if (entry is not null && entry.Stamp != VisionCheckpointStamp.Read(path)) entry = null;
             Da3HostProfile? weights = entry is null ? ReadDa3(path) : entry.Profile;
             if (weights is null) return null;
             Da3CpuProfile plan = PlanDa3(weights.Value, single, request.Width, request.Height, request.Batch, entry);
@@ -108,7 +102,7 @@ public sealed partial class VisionService
             IBackend backend = Backend;
             MemoryPolicy policy = MemoryPolicy.Resolve(_engine.MemoryPolicy, memory);
             Da3Entry? entry = _da3Cache.GetValueOrDefault((path, single));
-            (long Length, DateTime Written) stamp = Da3Stamp(path);
+            VisionCheckpointStamp stamp = VisionCheckpointStamp.Read(path);
             if (entry is not null && entry.Stamp != stamp) entry = null;
             bool cached = entry is not null, completed = false;
             SafeTensorsLoader? mapping = null;
@@ -121,7 +115,7 @@ public sealed partial class VisionService
                     mapping = new SafeTensorsLoader();
                     // Validate payload extents for every backend before exposing borrowed tensor pointers.
                     Da3HostProfile? header = ReadDa3(path, mapping);
-                    if (Da3Stamp(path) != stamp)
+                    if (VisionCheckpointStamp.Read(path) != stamp)
                         throw new HartsyInferenceException("The DA3 checkpoint changed while opening it. Retry with the completed file.");
                     if (backend is CpuBackend) weights = header;
                 }
@@ -170,7 +164,7 @@ public sealed partial class VisionService
     }
 
     private static Da3Entry LoadDa3(IBackend backend, SafeTensorsLoader mapping, Da3HostProfile? profile, bool single,
-        (long Length, DateTime Written) stamp)
+        VisionCheckpointStamp stamp)
     {
         IReadOnlyDictionary<string, Tensor> weights = mapping.GetAllTensors();
         Da3Preset preset = profile?.Preset ?? Da3Preset.FromWeights(weights);

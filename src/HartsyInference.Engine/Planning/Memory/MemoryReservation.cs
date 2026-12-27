@@ -20,6 +20,41 @@ internal sealed class MemoryReservation : IDisposable
             return (Pending.GetValueOrDefault("host"), Pending.GetValueOrDefault("commit"));
     }
 
+    /// <summary>Subtract a single snapshot of outstanding promises from both physical readings and commit.</summary>
+    internal static HostMemoryReading AvailableHost(HostMemoryReading reading)
+    {
+        (long host, long commit) = PendingHost();
+        return Subtract(reading, (ulong)host, (ulong)commit);
+    }
+
+    /// <summary>Read-only forecast. As in RecheckHost, retry once if a promise retired during the probe.
+    /// Charge another overlap to the reading itself, since retired bytes cannot be recovered by waiting for a lease.</summary>
+    internal static (HostMemoryReading Raw, HostMemoryReading Available) SampleHost(
+        Func<HostMemoryReading> probe, CancellationToken cancel)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            cancel.ThrowIfCancellationRequested();
+            (ulong Host, ulong Commit) before;
+            lock (Sync) before = _released;
+            HostMemoryReading now = probe();
+            lock (Sync)
+            {
+                cancel.ThrowIfCancellationRequested();
+                if (attempt == 0 && before != _released) continue;
+                HostMemoryReading raw = Subtract(now, unchecked(_released.Host - before.Host), unchecked(_released.Commit - before.Commit));
+                return (raw, AvailableHost(raw));
+            }
+        }
+    }
+
+    private static HostMemoryReading Subtract(HostMemoryReading reading, ulong host, ulong commit) => reading with
+    {
+        AvailableBytes = Remaining(reading.AvailableBytes, host),
+        AnonymousRoomBytes = Remaining(reading.AnonymousRoomBytes, host),
+        AvailableCommitBytes = Remaining(reading.AvailableCommitBytes, commit),
+    };
+
     /// <summary>Against a live reading, subtract only unmaterialized claims. Null means telemetry is missing.</summary>
     internal static long? Available(string resource, long? availableBytes)
     {
@@ -90,13 +125,13 @@ internal sealed class MemoryReservation : IDisposable
                 return;
             }
         }
+    }
 
-        static long? Remaining(long? room, ulong released)
-        {
-            if (room is not long available) return null;
-            ArgumentOutOfRangeException.ThrowIfNegative(available);
-            return released >= (ulong)available ? 0 : available - (long)released;
-        }
+    private static long? Remaining(long? room, ulong released)
+    {
+        if (room is not long available) return null;
+        ArgumentOutOfRangeException.ThrowIfNegative(available);
+        return released >= (ulong)available ? 0 : available - (long)released;
     }
 
     /// <summary>Reserves all resources together or none. Give raw free readings, without subtracting other leases.</summary>

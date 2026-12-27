@@ -5,8 +5,11 @@ using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Tests.PlacementChecks;
+using HartsyInference.Tests.Shared;
 using HartsyInference.Vision.Segmentation;
+using HartsyInference.Vision.Segmentation.Sam3;
 
 namespace HartsyInference.Engine.Tests.Services;
 
@@ -110,6 +113,72 @@ public sealed class Sam3VisionServiceTests : IDisposable
         Assert.Empty(_loaded);
         await auto.Vision.RunAsync(spec, Work);
         Assert.Equal(1, Assert.Single(_loaded).Calls);
+    }
+
+    [Fact]
+    public void ChangingTheBlobBehindASnapshotInvalidatesEvenIdenticalSizesAndTimestamps()
+    {
+        string link = Path.Combine(_directory, "sam3.pt");
+        string first = Path.Combine(_directory, "first");
+        string second = Path.Combine(_directory, "second");
+        File.WriteAllBytes(first, [1]);
+        File.WriteAllBytes(second, [2]);
+        File.SetLastWriteTimeUtc(second, File.GetLastWriteTimeUtc(first));
+        string target = first;
+        string? Link(string path) => path == link ? Path.GetFileName(target) : null;
+
+        VisionCheckpointStamp original = VisionCheckpointStamp.Read(link, Link);
+        Assert.Equal(1, original.Length);
+        target = second;
+        VisionCheckpointStamp changed = VisionCheckpointStamp.Read(link, Link);
+        Assert.Equal(original.Length, changed.Length);
+        Assert.Equal(original.Written, changed.Written);
+        Assert.NotEqual(original, changed);
+        File.WriteAllBytes(second, [2, 3, 4]);
+        Assert.Equal(3, VisionCheckpointStamp.Read(link, Link).Length);
+    }
+
+    [SymbolicLinkFact]
+    public async Task ReplacingTheTargetBehindAnUnchangedLinkInvalidatesBothPreviewAndExecution()
+    {
+        ModelSpec spec = Local();
+        string path = Path.Combine(_directory, "sam3.pt");
+        string target = Path.Combine(_directory, "blob");
+        File.Move(path, target);
+        File.CreateSymbolicLink(path, target);
+        _engine.VisionInternal.Sam3Header = _ => new Sam3MemoryProfile(100, 0, 0, 100, 0);
+        MemoryEstimateRequest work = new(2, 1);
+        await _engine.Vision.RunAsync(spec, Work);
+        Runner first = Assert.Single(_loaded);
+        Assert.True((await _engine.MemoryEstimation.AssessAsync(spec, work)).Host!.Load!.Cached);
+
+        File.WriteAllBytes(target, [2, 3, 4]);
+        Assert.False((await _engine.MemoryEstimation.AssessAsync(spec, work)).Host!.Load!.Cached);
+        Assert.Equal(0, first.Releases);
+        await _engine.Vision.RunAsync(spec, Work);
+        Assert.Equal(1, first.Releases);
+        Assert.Equal(2, _loaded.Count);
+        Assert.True((await _engine.MemoryEstimation.AssessAsync(spec, work)).Host!.Load!.Cached);
+    }
+
+    [Fact]
+    public async Task CheckpointChangedDuringConstructionReleasesTheColdRunnerBeforeForward()
+    {
+        ModelSpec spec = Local();
+        Func<Sam3Config, string, ITextGroundedSegmenter> loader = _engine.VisionInternal.Sam3Loader;
+        _engine.VisionInternal.Sam3Loader = (config, path) =>
+        {
+            ITextGroundedSegmenter runner = loader(config, path);
+            File.WriteAllBytes(path, [2, 3, 4]);
+            return runner;
+        };
+        await Assert.ThrowsAsync<IOException>(() => _engine.Vision.RunAsync(spec, Work));
+        Runner abandoned = Assert.Single(_loaded);
+        Assert.Equal(0, abandoned.Calls);
+        Assert.Equal(1, abandoned.Releases);
+        _engine.VisionInternal.Sam3Loader = loader;
+        await _engine.Vision.RunAsync(spec, Work);
+        Assert.Equal(2, _loaded.Count);
     }
 
     [Fact]

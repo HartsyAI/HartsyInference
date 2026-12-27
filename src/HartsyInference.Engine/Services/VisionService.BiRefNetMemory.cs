@@ -17,7 +17,7 @@ public sealed partial class VisionService
     private readonly Dictionary<(string Path, BiRefNetInputSize Size), BiRefNetEntry> _biRefNetCpu = new();
 
     private sealed record BiRefNetEntry(BiRefNetMatter Matter, SafeTensorsLoader Mapping, BiRefNetHostProfile? Profile,
-        (long Length, DateTime Written) Stamp) : IDisposable
+        VisionCheckpointStamp Stamp) : IDisposable
     {
         public void Dispose()
         {
@@ -37,17 +37,11 @@ public sealed partial class VisionService
         finally { _biRefNetGate.Release(); }
     }
 
-    private static (long Length, DateTime Written) BiRefNetStamp(string path)
-    {
-        FileInfo file = new(path);
-        return (file.Length, file.LastWriteTimeUtc);
-    }
-
     // Open the mapping once. The cold caller keeps it for loading only if admission succeeds.
     private BiRefNetEntry? InspectBiRefNet(string path, BiRefNetInputSize size, SafeTensorsLoader mapping,
-        out BiRefNetHostProfile? profile, out (long Length, DateTime Written) stamp)
+        out BiRefNetHostProfile? profile, out VisionCheckpointStamp stamp)
     {
-        stamp = BiRefNetStamp(path);
+        stamp = VisionCheckpointStamp.Read(path);
         if (_biRefNetCpu.TryGetValue((path, size), out BiRefNetEntry? cached) && cached.Stamp == stamp)
         {
             profile = cached.Profile;
@@ -63,7 +57,7 @@ public sealed partial class VisionService
         {
             throw new HartsyInferenceException("Invalid BiRefNet tensor table or layout. Check the selected checkpoint.", ex);
         }
-        if (stamp != BiRefNetStamp(path))
+        if (stamp != VisionCheckpointStamp.Read(path))
             throw new IOException("The BiRefNet checkpoint changed while opening it. Retry with a stable file.");
         return null;
     }
@@ -114,7 +108,7 @@ public sealed partial class VisionService
             MemoryReservation? lease = null;
             try
             {
-                active = InspectBiRefNet(path, size, mapping, out BiRefNetHostProfile? profile, out (long, DateTime) stamp);
+                active = InspectBiRefNet(path, size, mapping, out BiRefNetHostProfile? profile, out VisionCheckpointStamp stamp);
                 cached = active is not null;
                 if (profile is null && BiRefNetCpuProfile.RequiresProfile(policy))
                     throw new NotSupportedException("No CPU memory profile for these BiRefNet weight types.");

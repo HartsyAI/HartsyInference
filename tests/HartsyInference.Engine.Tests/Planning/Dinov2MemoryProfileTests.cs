@@ -91,6 +91,80 @@ public sealed class Dinov2MemoryProfileTests
         Assert.Equal(2, samples);
     }
 
+    [Theory]
+    [InlineData("host")]
+    [InlineData("commit")]
+    public void PreviewRetriesWhenAnAllocationReplacesAPendingClaimDuringTheReading(string resource)
+    {
+        DinoMemoryProfile plan = DinoMemoryProfile.Read(Dinov2HubInventoryTests.Header(), v3: false);
+        HostMemoryReading exact = new(null, plan.PeakBytes, plan.WorkingBytes);
+        using MemoryReservation other = MemoryReservation.Acquire([new MemoryClaim(resource, 1, long.MaxValue)]);
+        int probes = 0;
+        (HostMemoryReading raw, HostMemoryReading available) = MemoryReservation.SampleHost(() =>
+        {
+            if (++probes == 1)
+            {
+                other.Materialized(resource, 1);
+                return exact;
+            }
+            return resource == "host" ? exact with { AvailableBytes = plan.PeakBytes - 1 }
+                : exact with { AvailableCommitBytes = plan.WorkingBytes - 1 };
+        }, default);
+
+        Assert.Equal(2, probes);
+        Assert.Equal(raw, available);
+        MemoryFit fit = plan.Assess(available, new(), VramTier.Auto, cached: false, requireCommit: true);
+        Assert.Equal(MemoryFitVerdict.Infeasible, fit.Verdict);
+        Assert.Equal(1L, fit.Host!.ImageEmbedding!.Shortfall!.DeficitBytes);
+    }
+
+    [Fact]
+    public void PreviewBoundsRetriesAndSeparatesOverlappingRetirementsFromPromisesStillPending()
+    {
+        using MemoryReservation other = MemoryReservation.Acquire(
+            [new MemoryClaim("host", 4, 10), new MemoryClaim("commit", 10, 10)]);
+        HostMemoryReading reading = new(100, 1, 9, PinnedBytes: 3) { AnonymousRoomBytes = 9 };
+        int probes = 0;
+        (HostMemoryReading raw, HostMemoryReading available) = MemoryReservation.SampleHost(() =>
+        {
+            ++probes;
+            other.Materialized("host", probes == 1 ? 1 : 2);
+            other.Materialized("commit", probes == 1 ? 2 : 6);
+            return reading;
+        }, default);
+
+        Assert.Equal(2, probes);
+        Assert.Equal(reading with { AvailableBytes = 0, AnonymousRoomBytes = 7, AvailableCommitBytes = 3 }, raw);
+        Assert.Equal(raw with { AnonymousRoomBytes = 6, AvailableCommitBytes = 1 }, available);
+        Assert.Equal((1L, 2L), MemoryReservation.PendingHost());
+    }
+
+    [Fact]
+    public void PreviewPreservesUnknownFieldsAndCancellationWithoutChangingClaims()
+    {
+        using MemoryReservation other = MemoryReservation.Acquire(
+            [new MemoryClaim("host", 1, 10), new MemoryClaim("commit", 1, 10)]);
+        HostMemoryReading missing = new(null, null, 0);
+        int probes = 0;
+        (HostMemoryReading raw, HostMemoryReading available) = MemoryReservation.SampleHost(() =>
+        {
+            ++probes;
+            return missing;
+        }, default);
+        Assert.Equal(1, probes);
+        Assert.Equal(missing, raw);
+        Assert.Equal(missing, available);
+        Assert.Null(MemoryReservation.AvailableHost(default).AvailableCommitBytes);
+
+        using CancellationTokenSource stop = new();
+        Assert.Throws<OperationCanceledException>(() => MemoryReservation.SampleHost(() =>
+        {
+            stop.Cancel();
+            return missing;
+        }, stop.Token));
+        Assert.Equal((1L, 1L), MemoryReservation.PendingHost());
+    }
+
     private static Dictionary<string, SafeTensorDescriptor> Header(Dinov2Preset preset, DType dtype) =>
         Dinov2InventoryTests.Shapes(preset).ToDictionary(pair => pair.Key,
             pair => Descriptor(pair.Key, pair.Value, dtype), StringComparer.Ordinal);

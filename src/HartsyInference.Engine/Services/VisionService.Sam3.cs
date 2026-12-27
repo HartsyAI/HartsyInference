@@ -54,8 +54,7 @@ public sealed partial class VisionService
     {
         if (_sam3?.Key == key) return _sam3.Profile;
         Sam3MemoryProfile? profile = Sam3Header(key.Path);
-        if (Sam3Key.For(key.Path, key.Threshold) != key)
-            throw new IOException("The SAM 3 checkpoint changed while reading its metadata. Retry with a stable file.");
+        key.RequireUnchanged();
         return profile;
     }
 
@@ -131,8 +130,10 @@ public sealed partial class VisionService
                     reservation?.Materialized("commit", input.OwnedHostBytes);
                     // Threshold is fixed at construction. Replace only after admission, keeping one checkpoint at most.
                     cancel.ThrowIfCancellationRequested();
-                    if (_sam3?.Key != key) ReleaseSam3();
+                    key.RequireUnchanged();
+                    if (!cached) ReleaseSam3();
                     active = _sam3 ?? new Sam3Entry(key, Sam3Loader(config, key.Path), profile);
+                    if (!cached) key.RequireUnchanged();
                     // Owned tensors and RoPE are now live. Any excess reorder scratch has been released.
                     // A warm reservation never included the resident weights.
                     reservation?.Materialized("host", coldLoadBytes);
@@ -206,12 +207,15 @@ public sealed partial class VisionService
         entry?.Runner.Dispose();
     }
 
-    private readonly record struct Sam3Key(string Path, long Length, DateTime Written, float Threshold)
+    private readonly record struct Sam3Key(string Path, VisionCheckpointStamp Stamp, float Threshold)
     {
-        internal static Sam3Key For(string path, float threshold)
+        internal static Sam3Key For(string path, float threshold) =>
+            new(System.IO.Path.GetFullPath(path), VisionCheckpointStamp.Read(path), threshold);
+
+        internal void RequireUnchanged()
         {
-            FileInfo file = new(path);
-            return new(file.FullName, file.Length, file.LastWriteTimeUtc, threshold);
+            if (Stamp != VisionCheckpointStamp.Read(Path))
+                throw new IOException("The SAM 3 checkpoint changed during admission or loading. Retry with a stable file.");
         }
     }
     private sealed record Sam3Entry(Sam3Key Key, ITextGroundedSegmenter Runner, Sam3MemoryProfile? Profile);

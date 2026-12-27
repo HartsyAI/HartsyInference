@@ -17,7 +17,7 @@ public sealed partial class VisionService
 
     /// <summary>F32 views borrow the mapping until all encoder storage has been released.</summary>
     private sealed record DinoEntry(IDinoVisionEncoder Encoder, SafeTensorsLoader Mapping, DinoMemoryProfile Profile,
-        (long Length, DateTime Written) Stamp) : IDisposable
+        VisionCheckpointStamp Stamp) : IDisposable
     {
         // Engine teardown releases promoted device copies in its own bounded sweep. Never queue
         // behind a sibling job to drop a mapping, especially after cancellation in the device queue.
@@ -34,12 +34,6 @@ public sealed partial class VisionService
     {
         PrimaryModelAdmission.Validate(_engine, Modality.Vision, memory, preview: true, deferBackend: true, vram: vram, profiledCpu: true);
         return BackendFactory.Kind(_engine.BackendSelector) is not ("cuda" or "vulkan") && Backend.Device.IsCpu;
-    }
-
-    private static (long Length, DateTime Written) DinoStamp(string path)
-    {
-        FileInfo file = new(path);
-        return (file.Length, file.LastWriteTimeUtc);
     }
 
     /// <summary>A path detected as DINOv3 can supply a smaller encoder, even under the CLI's default clip selector.
@@ -69,22 +63,19 @@ public sealed partial class VisionService
             string path = spec.LocalPath;
             bool v3 = family == "DINOv3";
             DinoEntry? loaded = _dinoCache.GetValueOrDefault(path);
-            if (loaded is not null && (loaded.Stamp != DinoStamp(path) || loaded.Profile.Preset.UsesRotaryPositionEmbedding != v3))
+            if (loaded is not null && (loaded.Stamp != VisionCheckpointStamp.Read(path) || loaded.Profile.Preset.UsesRotaryPositionEmbedding != v3))
                 loaded = null;
             DinoMemoryProfile profile = loaded?.Profile ?? DinoMemoryProfile.Read(SafeTensorHeaderReader.Read(path).Tensors, v3);
-            return Assess(SelectDinov3(spec, profile), policy, loaded is not null, _engine.HostMemoryProbe());
+            profile = SelectDinov3(spec, profile);
+            (HostMemoryReading raw, HostMemoryReading available) = MemoryReservation.SampleHost(_engine.HostMemoryProbe, cancel);
+            return Assess(profile, policy, loaded is not null, raw, available);
         }
         finally { _dinoGate.Release(); }
     }
 
-    private MemoryFit Assess(DinoMemoryProfile profile, MemoryPolicy policy, bool cached, HostMemoryReading raw)
+    private MemoryFit Assess(DinoMemoryProfile profile, MemoryPolicy policy, bool cached, HostMemoryReading raw,
+        HostMemoryReading available)
     {
-        HostMemoryReading available = raw with
-        {
-            AvailableBytes = MemoryReservation.Available("host", raw.AvailableBytes),
-            AnonymousRoomBytes = MemoryReservation.Available("host", raw.AnonymousRoomBytes),
-            AvailableCommitBytes = MemoryReservation.Available("commit", raw.AvailableCommitBytes),
-        };
         VramTier tier = VramPolicyRegistry.Resolve(Backend, null).Tier;
         bool requireCommit = OperatingSystem.IsWindows();
         MemoryFit fit = profile.Assess(available, policy, tier, cached, requireCommit);
@@ -114,7 +105,7 @@ public sealed partial class VisionService
             PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory, vram: request.Vram, profiledCpu: backend.Device.IsCpu);
             MemoryPolicy policy = MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory);
             string path = spec.LocalPath!;
-            (long Length, DateTime Written) stamp = DinoStamp(path);
+            VisionCheckpointStamp stamp = VisionCheckpointStamp.Read(path);
             DinoEntry? entry = _dinoCache.GetValueOrDefault(path);
             DinoEntry? stale = entry is not null && (entry.Stamp != stamp || entry.Profile.Preset.UsesRotaryPositionEmbedding != v3)
                 ? entry : null;
@@ -129,15 +120,15 @@ public sealed partial class VisionService
                 {
                     mapping = new SafeTensorsLoader();
                     mapping.Load(path);
-                    if (stamp != DinoStamp(path))
+                    if (stamp != VisionCheckpointStamp.Read(path))
                         throw new HartsyInferenceException("The DINO checkpoint changed while opening it. Retry with the completed file.");
                 }
                 // GPU execution also widens mapped tensors on the host. Validate their spans before taking any views.
                 DinoMemoryProfile profile = SelectDinov3(spec, entry?.Profile ?? DinoMemoryProfile.Read(mapping!.Descriptors, v3));
                 if (backend.Device.IsCpu)
                 {
-                    HostMemoryReading raw = _engine.HostMemoryProbe();
-                    MemoryFit fit = Assess(profile, policy, cached, raw);
+                    (HostMemoryReading raw, HostMemoryReading available) = MemoryReservation.SampleHost(_engine.HostMemoryProbe, cancel);
+                    MemoryFit fit = Assess(profile, policy, cached, raw, available);
                     if (fit.Host?.ImageEmbedding?.Shortfall is { } shortage)
                         throw new OutOfHostMemoryException(fit.Reason, shortage.RequiredBytes, raw.TotalBytes ?? 0, shortage.AvailableBytes)
                         {
@@ -227,7 +218,7 @@ public sealed partial class VisionService
     }
 
     private static DinoEntry LoadDino(SafeTensorsLoader loader, DinoMemoryProfile profile,
-        (long Length, DateTime Written) stamp)
+        VisionCheckpointStamp stamp)
     {
         IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
         if (profile.HubLayout)
