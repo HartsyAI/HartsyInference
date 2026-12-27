@@ -26,7 +26,9 @@ internal static class MemoryEndpoints
             try
             {
                 MemoryEstimateRequest estimate = req.ToEstimate();
-                ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, req.Modality);
+                ModelSpec spec = req.Modality == Modality.Mesh
+                    ? MeshEndpoints.ResolveMesh(req.Model, req.ModelPath)
+                    : ModelResolver.Resolve(req.Model, req.ModelPath, req.Modality);
                 MemoryFit fit = await queue.EnqueueAsync(() => engine.MemoryEstimation.AssessAsync(spec, estimate, ct), ct);
                 return Results.Json(fit, MemoryJsonContext.Default.MemoryFit);
             }
