@@ -393,6 +393,11 @@ public sealed class PrimaryModelMemoryEndpointTests
             Assert.Contains("DINOv2", reason);
             Assert.Contains("RAM limit", reason);
             JsonElement budget = fit.GetProperty("host").GetProperty("imageEmbedding");
+            JsonElement shortfall = budget.GetProperty("shortfall");
+            Assert.Equal("RAM limit", shortfall.GetProperty("resource").GetString());
+            Assert.Equal(1L << 20, shortfall.GetProperty("availableBytes").GetInt64());
+            Assert.Equal(budget.GetProperty("requiredBytes").GetInt64() - (1L << 20), shortfall.GetProperty("deficitBytes").GetInt64());
+            Assert.False(shortfall.GetProperty("blockedByReservation").GetBoolean());
             Assert.False(budget.GetProperty("cached").GetBoolean());
             Assert.Equal(518, budget.GetProperty("imageSize").GetInt32());
             Assert.Equal(1370, budget.GetProperty("tokens").GetInt32());

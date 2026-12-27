@@ -85,7 +85,21 @@ public sealed partial class VisionService
             AnonymousRoomBytes = MemoryReservation.Available("host", raw.AnonymousRoomBytes),
             AvailableCommitBytes = MemoryReservation.Available("commit", raw.AvailableCommitBytes),
         };
-        return profile.Assess(available, policy, VramPolicyRegistry.Resolve(Backend, null).Tier, cached, OperatingSystem.IsWindows());
+        VramTier tier = VramPolicyRegistry.Resolve(Backend, null).Tier;
+        bool requireCommit = OperatingSystem.IsWindows();
+        MemoryFit fit = profile.Assess(available, policy, tier, cached, requireCommit);
+        if (fit.Host?.ImageEmbedding is not { Shortfall: { } shortage } budget || raw == available
+            || profile.Assess(raw, policy, tier, cached, requireCommit).Verdict != MemoryFitVerdict.Resident)
+            return fit;
+        string reason = fit.Reason + " Waiting for pending reservations to clear would also cover this request.";
+        return fit with
+        {
+            Reason = reason,
+            Host = fit.Host with
+            {
+                Reason = reason, ImageEmbedding = budget with { Shortfall = shortage with { BlockedByReservation = true } },
+            },
+        };
     }
 
     /// <summary>Use one open mapping for the CPU header check and the actual weights. Keep the per-model
@@ -124,8 +138,12 @@ public sealed partial class VisionService
                 {
                     HostMemoryReading raw = _engine.HostMemoryProbe();
                     MemoryFit fit = Assess(profile, policy, cached, raw);
-                    if (fit.Verdict is MemoryFitVerdict.Infeasible or MemoryFitVerdict.Unknown)
-                        throw new HartsyInferenceException(fit.Reason);
+                    if (fit.Host?.ImageEmbedding?.Shortfall is { } shortage)
+                        throw new OutOfHostMemoryException(fit.Reason, shortage.RequiredBytes, raw.TotalBytes ?? 0, shortage.AvailableBytes)
+                        {
+                            BlockedByReservation = shortage.BlockedByReservation,
+                        };
+                    if (fit.Verdict != MemoryFitVerdict.Resident) throw new HartsyInferenceException(fit.Reason);
                     lease = MemoryReservation.Acquire(profile.Claims(raw, policy, cached), cancel);
                 }
                 if (entry is null)

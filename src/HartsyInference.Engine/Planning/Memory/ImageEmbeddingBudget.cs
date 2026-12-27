@@ -14,4 +14,22 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// <param name="WeightCopyBytes">Total F32 conversions, including cached copies.</param>
 /// <param name="WorkspaceBytes">Embedding workspace including allocator margin.</param>
 public sealed record ImageEmbeddingBudget(bool Cached, int ImageSize, int Tokens, string PeakPhase, long RequiredBytes,
-    long? AvailableBytes, long ReserveBytes, long CommitBytes, long? CommitAvailableBytes, long WeightCopyBytes, long WorkspaceBytes);
+    long? AvailableBytes, long ReserveBytes, long CommitBytes, long? CommitAvailableBytes, long WeightCopyBytes, long WorkspaceBytes)
+{
+    /// <summary>The first failed budget. Unknown telemetry has no measured deficit.</summary>
+    public HostMemoryShortfall? Shortfall { get; init; }
+}
+
+/// <summary>A CPU admission failure in one phase. Required and available refer to the same resource.</summary>
+/// <param name="Resource">RAM limit, physical RAM or commit.</param>
+/// <param name="Phase">The operation that needs this resource.</param>
+/// <param name="RequiredBytes">Peak bytes for the limiting resource.</param>
+/// <param name="AvailableBytes">Usable amount, or the cap when the cap itself was exceeded.</param>
+public sealed record HostMemoryShortfall(string Resource, string Phase, long RequiredBytes, long AvailableBytes)
+{
+    /// <summary>Amount to free or add to the cap.</summary>
+    public long DeficitBytes => RequiredBytes - AvailableBytes;
+
+    /// <summary>True only if every check passed before deducting other in-flight reservations.</summary>
+    public bool BlockedByReservation { get; init; }
+}

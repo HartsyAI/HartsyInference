@@ -177,7 +177,7 @@ public sealed class Dinov3ImageEmbeddingTests(ITestOutputHelper output)
         Assert.Equal(MemoryFitVerdict.Infeasible, denied.Verdict);
         async Task Refuse()
         {
-            HartsyInferenceException error = await Assert.ThrowsAsync<HartsyInferenceException>(() =>
+            HartsyInferenceException error = await Assert.ThrowsAsync<OutOfHostMemoryException>(() =>
                 engine.Vision.RunAsync(spec, Image with { Memory = tight }));
             Assert.Equal(denied.Reason, error.Message);
         }

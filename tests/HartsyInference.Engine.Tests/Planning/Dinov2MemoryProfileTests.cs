@@ -7,6 +7,7 @@ using HartsyInference.Vision.Dinov2;
 
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
 
+[Collection(HartsyInference.Engine.Tests.Services.HostMemoryCountersCollection.Name)]
 public sealed class Dinov2MemoryProfileTests
 {
     private const long Margin = 4L << 20;

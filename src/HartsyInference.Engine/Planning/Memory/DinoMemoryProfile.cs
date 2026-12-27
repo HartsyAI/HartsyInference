@@ -165,7 +165,7 @@ internal sealed class DinoMemoryProfile
         long commit = Commit(cached);
         string phase = !cached && _conversionPeak ? "conversion" : "embedding";
 
-        MemoryFit Result(MemoryFitVerdict verdict, string reason) => new()
+        MemoryFit Result(MemoryFitVerdict verdict, string reason, HostMemoryShortfall? shortfall = null) => new()
         {
             Verdict = verdict, EffectiveTier = tier, Estimate = estimate, Reason = reason,
             CapacityBytes = Math.Min(room ?? 0, cap ?? long.MaxValue),
@@ -179,16 +179,21 @@ internal sealed class DinoMemoryProfile
                 },
                 TotalBytes = machine.TotalBytes, Estimate = host, Reason = reason,
                 ImageEmbedding = new ImageEmbeddingBudget(cached, Preset.ImageSize, Preset.SequenceLength, phase,
-                    host.TotalBytes, room, limits.RamReserveBytes ?? 0, commit, machine.AvailableCommitBytes, OwnedBytes, WorkingBytes),
+                    host.TotalBytes, room, limits.RamReserveBytes ?? 0, commit, machine.AvailableCommitBytes, OwnedBytes, WorkingBytes)
+                { Shortfall = shortfall },
             },
         };
 
+        MemoryFit Denied(string operation, string resource, long required, long available, string action) =>
+            Result(MemoryFitVerdict.Infeasible, Shortfall(operation, resource, required, available, action),
+                new HostMemoryShortfall(resource, operation, required, available));
+
         if (cap is long maximum && estimate.PeakResidentBytes > maximum)
-            return Result(MemoryFitVerdict.Infeasible, Shortfall(phase, "RAM limit", estimate.PeakResidentBytes, maximum, "Raise the limit by"));
+            return Denied(phase, "RAM limit", estimate.PeakResidentBytes, maximum, "Raise the limit by");
         if (room is long free && host.TotalBytes > free)
-            return Result(MemoryFitVerdict.Infeasible, Shortfall(phase, "physical RAM", host.TotalBytes, free, "Free"));
+            return Denied(phase, "physical RAM", host.TotalBytes, free, "Free");
         if (machine.AvailableCommitBytes is long available && commit > available)
-            return Result(MemoryFitVerdict.Infeasible, Shortfall("embedding", "commit", commit, available, "Free"));
+            return Denied("embedding", "commit", commit, available, "Free");
         if (room is null || requireCommit && machine.AvailableCommitBytes is null)
         {
             string resource = room is null ? "physical RAM" : "commit";

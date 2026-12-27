@@ -15,6 +15,7 @@ using HartsyInference.Vision.Dinov2;
 namespace HartsyInference.Engine.Tests.Services;
 
 /// <summary>Exercise standalone DINOv2 admission with a complete header and a backend that cannot run inference.</summary>
+[Collection(HostMemoryCountersCollection.Name)]
 public sealed class Dinov2ServiceTests : IDisposable
 {
     private const string LastBias = "encoder.layer.11.mlp.fc2.bias";
@@ -46,11 +47,43 @@ public sealed class Dinov2ServiceTests : IDisposable
         Assert.True(fit.Estimate.PeakResidentBytes > mapped);
         MemoryEstimate resized = await engine.MemoryEstimation.EstimateAsync(spec, work with { Width = 1040, Height = 520 });
         Assert.Equal(fit.Estimate.PeakResidentBytes, resized.PeakResidentBytes);
-        HartsyInferenceException error = await Assert.ThrowsAsync<HartsyInferenceException>(() =>
+        OutOfHostMemoryException error = await Assert.ThrowsAsync<OutOfHostMemoryException>(() =>
             engine.Vision.RunAsync(spec, Image with { Memory = request }));
         Assert.Equal(fit.Reason, error.Message);
+        Assert.Equal(fit.Estimate.PeakResidentBytes, error.RequiredBytes);
+        Assert.Equal(1L << 20, error.AvailableBytes);
+        Assert.False(error.BlockedByReservation);
+        Assert.Equal(error.RequiredBytes - (1L << 20), fit.Host.ImageEmbedding!.Shortfall!.DeficitBytes);
         Assert.Equal(0, engine.VisionInternal.CachedModelCount);
         using FileStream released = File.Open(_path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+    }
+
+    [Theory]
+    [InlineData("host", "physical RAM")]
+    [InlineData("commit", "commit")]
+    public async Task ReservationShortfallIsTemporaryOnlyWhenEveryOtherConstraintFits(string pool, string resource)
+    {
+        WriteSmall();
+        using InferenceEngine engine = HeaderOnlyEngine();
+        ModelSpec spec = ModelResolver.Resolve("dinov2", _path, Modality.Vision);
+        MemoryEstimateRequest request = new(2, 1);
+        MemoryFit initial = await engine.MemoryEstimation.AssessAsync(spec, request);
+        Assert.Equal(MemoryFitVerdict.Resident, initial.Verdict);
+        using (MemoryReservation lease = MemoryReservation.Acquire([new MemoryClaim(pool, 8L << 30, long.MaxValue)]))
+        {
+            MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, request);
+            HostMemoryShortfall shortfall = Assert.IsType<HostMemoryShortfall>(fit.Host!.ImageEmbedding!.Shortfall);
+            Assert.Equal(resource, shortfall.Resource);
+            Assert.True(shortfall.BlockedByReservation);
+            OutOfHostMemoryException denied = await Assert.ThrowsAsync<OutOfHostMemoryException>(() => engine.Vision.RunAsync(spec, Image));
+            Assert.True(denied.BlockedByReservation);
+            Assert.Equal(0, denied.AvailableBytes);
+            Assert.Equal(denied.RequiredBytes, shortfall.DeficitBytes);
+            Assert.Equal(fit.Reason, denied.Message);
+            MemoryFit limited = await engine.MemoryEstimation.AssessAsync(spec, request with { Memory = new() { RamLimit = "1MiB" } });
+            Assert.False(limited.Host!.ImageEmbedding!.Shortfall!.BlockedByReservation);
+        }
+        Assert.Equal(MemoryFitVerdict.Resident, (await engine.MemoryEstimation.AssessAsync(spec, request)).Verdict);
     }
 
     [Fact]

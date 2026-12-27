@@ -45,7 +45,7 @@ public sealed class Dinov2MemoryIntegrationTests(ITestOutputHelper output)
             MemoryPolicy tight = limits with { RamLimit = "1MiB" };
             MemoryFit denied = await engine.MemoryEstimation.AssessAsync(spec, work with { Memory = tight });
             Assert.Equal(MemoryFitVerdict.Infeasible, denied.Verdict);
-            HartsyInferenceException failure = await Assert.ThrowsAsync<HartsyInferenceException>(() =>
+            HartsyInferenceException failure = await Assert.ThrowsAsync<OutOfHostMemoryException>(() =>
                 engine.Vision.RunAsync(spec, request with { Memory = tight }));
             Assert.Equal(denied.Reason, failure.Message);
             Assert.Equal(cached ? 1 : 0, engine.VisionInternal.CachedModelCount);
