@@ -10,6 +10,7 @@ using HartsyInference.Engine.Catalog;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
@@ -53,6 +54,9 @@ public sealed class InferenceEngine : IInferenceEngine
     private long _diagnosticSequence;
     private int _diagnosticsFailed;
 
+    /// <summary>Engine-wide resource restrictions applied to every supported planner.</summary>
+    internal MemoryPolicy? MemoryPolicy { get; }
+
     /// <summary>False after an observer failure or when diagnostics were not requested.</summary>
     internal bool DiagnosticsEnabled => _options?.Diagnostics is not null && _diagnosticsFailed == 0;
 
@@ -86,7 +90,7 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
-    private Audio.AudioRuntime? _audioRuntime;
+    private readonly Lazy<Audio.AudioRuntime> _audioRuntime;
     private PlacementConfig _placement = PlacementConfig.Single;
 
     /// <summary>Placement-resolved SECONDARY backends (text-encoder device, shard stages), keyed by canonical
@@ -119,10 +123,18 @@ public sealed class InferenceEngine : IInferenceEngine
     /// (<c>auto</c>/<c>cpu</c>/<c>cuda</c>/<c>vulkan</c>, optionally with a <c>:{ordinal}</c> device suffix) on first use.</summary>
     public InferenceEngine(string backendSelector = "auto", EngineOptions? options = null)
     {
-        _backendSelector = backendSelector;
         _options = options;
+        MemoryPolicy = options?.Memory is null ? null : MemoryPolicy.Resolve(options.Memory, null);
+        RequestedBackend = backendSelector;
+        _backendSelector = MemoryDevices.Primary(backendSelector, MemoryPolicy);
         _placement = options?.Placement ?? PlacementConfig.Single;
         PlacementPlanner.ValidatePlacement(_placement);
+        if (MemoryPolicy is not null && !_placement.IsSingle)
+            MemoryDevices.ValidatePlacement(MemoryPolicy, _backendSelector, _placement);
+        _audioRuntime = new Lazy<Audio.AudioRuntime>(() => new Audio.AudioRuntime(MemoryPolicy)
+        {
+            OtherPipelinesResident = HasCachedPipelines,
+        });
         _images = new Lazy<ImagesService>(() => new ImagesService(this));
         _video = new Lazy<VideoService>(() => new VideoService(this));
         _memoryEstimation = new Lazy<MemoryEstimationService>(() => new MemoryEstimationService(this));
@@ -149,7 +161,9 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <remarks>Equivalent to passing <c>"cuda:1"</c> to the single-argument constructor; ordinal 0 composes back to the plain selector, so
     /// the default path is byte-identical to what callers passed before device selection existed.</remarks>
     public InferenceEngine(string backendSelector, int deviceOrdinal, EngineOptions? options = null)
-        : this(BackendFactory.WithOrdinal(backendSelector, deviceOrdinal), options)
+        : this(options?.Memory is not null && deviceOrdinal == 0 && BackendFactory.Kind(backendSelector) is "cuda" or "vulkan" or "auto"
+            ? $"{BackendFactory.Kind(backendSelector)}:0"
+            : BackendFactory.WithOrdinal(backendSelector, deviceOrdinal), options)
     {
     }
 
@@ -163,6 +177,9 @@ public sealed class InferenceEngine : IInferenceEngine
 
     /// <inheritdoc/>
     public string BackendSelector => _backendSelector;
+
+    /// <summary>Original selector before an allow-list selected the initial device. Only an explicit ordinal pins it.</summary>
+    internal string RequestedBackend { get; private set; }
 
     /// <summary>The device ordinal this engine's selector ASKED for; 0 unless the selector carries a suffix.</summary>
     /// <remarks>A property of the string, not of the hardware, and it does not query anything. When no ordinal was
@@ -288,7 +305,10 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <inheritdoc/>
     public void SetBackend(string selector)
     {
-        _backendSelector = selector;
+        string selected = MemoryDevices.Primary(selector, MemoryPolicy);
+        if (MemoryPolicy is not null && !_placement.IsSingle) MemoryDevices.ValidatePlacement(MemoryPolicy, selected, _placement);
+        RequestedBackend = selector;
+        _backendSelector = selected;
         DisposeLoaded();
     }
 
@@ -314,6 +334,7 @@ public sealed class InferenceEngine : IInferenceEngine
     {
         ArgumentNullException.ThrowIfNull(placement);
         PlacementPlanner.ValidatePlacement(placement);
+        if (MemoryPolicy is not null) MemoryDevices.ValidatePlacement(MemoryPolicy, _backendSelector, placement);
         if (_placement == placement)
         {
             return;
@@ -334,7 +355,9 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <summary>This engine's audio runtime (generation lock + resident runner caches), created on first audio use.
     /// Per-engine so audio on two engines/GPUs runs concurrently and one engine's FreeMemory cannot unload another's
     /// models.</summary>
-    internal Audio.AudioRuntime AudioRuntime => _audioRuntime ??= new Audio.AudioRuntime();
+    internal Audio.AudioRuntime AudioRuntime => _audioRuntime.Value;
+
+    private bool HasResidentAudio => _audioRuntime.IsValueCreated && _audioRuntime.Value.HasResidentRunners;
 
     /// <summary>Detects the checkpoint architecture for <paramref name="spec"/>, resolves its recipe, and constructs
     /// (or returns a cached) pipeline. Throws when no recipe is registered for the detected family yet.</summary>
@@ -360,16 +383,38 @@ public sealed class InferenceEngine : IInferenceEngine
         // one carries it, so a family without a reference path never rebuilds its pipeline for a reference request.
         string? referenceAdapter = request is not null && recipe is IReferenceAdapterRecipe ? ReferenceAdapterSettings.RequestedAdapter(request) : null;
         string referenceKey = referenceAdapter is null ? "" : $"refadapter:{referenceAdapter};";
+        MemoryPolicy memory = MemoryPolicy.Resolve(MemoryPolicy, request?.Memory);
+        if (request?.Memory is not null || MemoryPolicy is not null)
+            RecipeMemoryAdmission.ValidatePlacement(memory, _backendSelector, _placement);
+        VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request?.Memory, request?.Vram);
+        ImageDefaults defaults = recipe.DefaultsFor(variant);
+        MemoryEstimateRequest geometry = new(request?.Width ?? defaults.Width, request?.Height ?? defaults.Height,
+            Batch: request?.Batch ?? 1, Vram: overrides) { Memory = memory };
         string key = $"recipe:{spec.LocalPath}|{variant?.CacheToken}{RecipeCacheKey.Describe(request)}{referenceKey}{_placement.CacheKey()}";
+        key += RecipeMemoryAdmission.CacheSuffix(overrides);
+        IBackend backend = EnsureBackend();
+        VramPolicy vram = VramPolicyRegistry.Resolve(backend, overrides);
+        LeasedRecipe? hit = null;
         lock (_pipelineCacheLock)
         {
             if (_recipePipelines.TryGetValue(key, out IRecipePipeline? cached))
+                hit = new LeasedRecipe(cached, AcquireLeaseUnderLock(key));
+        }
+        if (hit is { } warm)
+        {
+            try
             {
-                return new LeasedRecipe(cached, AcquireLeaseUnderLock(key));
+                if (request?.Memory is not null || MemoryPolicy is not null)
+                    ReserveRecipe(spec, backend, vram, geometry, memory, cached: true, cancel)?.Dispose();
+                return warm;
+            }
+            catch
+            {
+                warm.Lease.Dispose();
+                throw;
             }
         }
 
-        IBackend backend = EnsureBackend();
         RecipeContext context = new RecipeContext
         {
             CheckpointPath = spec.LocalPath,
@@ -386,14 +431,14 @@ public sealed class InferenceEngine : IInferenceEngine
             Components = request?.Components,
             Loras = request?.Loras,
             ReferenceAdapter = referenceAdapter,
-            VramPolicy = VramPolicyRegistry.Resolve(backend, request?.Vram),
+            VramPolicy = vram,
         };
         // Reported BEFORE construction, so a request that then runs out of VRAM has already said which of the
         // operator's memory settings this family was never going to act on.
         if (recipe.RefusesUnhonouredPlacements) UnhonouredBackends.Refuse(context, recipe.Name);
         MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupportsFor(variant), recipe.RefusesUnhonouredPlacements);
         // Before the construction turn, so a refused request evicts no cached pipeline and loads no weight.
-        CheckHostMemory(spec, backend, context.VramPolicy);
+        using MemoryReservation? reservation = ReserveRecipe(spec, backend, vram, geometry, memory, cached: false, cancel);
         // Victims leave the cache before the device gate is taken. A leased pipeline must never be disposed, and that
         // check runs outside ConstructWithVramCleanup, whose failure path frees every device buffer.
         using IDisposable constructionTurn = TakeConstructionTurn(spec.LocalPath, alsoKeepPath, cancel,
@@ -425,6 +470,7 @@ public sealed class InferenceEngine : IInferenceEngine
                     }
                 }
                 long freeBeforeBuild = FreeAfterTrim(backend);
+                RecheckRecipe(reservation, backend, freeBeforeBuild, memory, cancel);
                 IRecipePipeline constructed = recipe.Construct(context);
                 residentBytes = Math.Max(0, freeBeforeBuild - FreeAfterTrim(backend));
                 return constructed;
@@ -466,13 +512,14 @@ public sealed class InferenceEngine : IInferenceEngine
     /// *separate* ComfyUI process on the same card fail too. Scoped deliberately to capacity failures: a cancellation or
     /// a validation error must not evict a healthy resident model (vram.keepModels) and pay a re-upload for nothing.
     /// The reclaim is best-effort — an exception inside it must never replace the real one the caller needs to see.</remarks>
-    internal T GenerateWithVramCleanup<T>(Func<T> generate)
+    internal T GenerateWithVramCleanup<T>(Func<T> generate, ModelSpec? spec = null, MemoryEstimateRequest? work = null,
+        CancellationToken cancel = default)
     {
         // Per-device serialization: with two backends sharing one GPU (two SwarmUI backends, or image + LLM
         // slots), state is isolated per backend but concurrent same-device execution is not yet in contract.
         // ALL placement devices are gated (CFG-parallel/TE/VAE/shard stages), not just the primary — a sibling
         // engine gated on one of THOSE ordinals must not run concurrently with the branch/stage work there.
-        using IDisposable gate = DeviceGate.AcquireAll(GateBackends());
+        using IDisposable gate = EnterRecipeGeneration(spec, work, cancel);
         try
         {
             return generate();
@@ -487,12 +534,44 @@ public sealed class InferenceEngine : IInferenceEngine
                 // failing pipeline IS cached, so the guarded branch would never fire, and leaving a half-loaded
                 // pipeline's phases resident is the whole defect. Eviction is recoverable — weights re-upload from
                 // their host tensors on next use, the same cycle QwenImagePipeline.EvictResidentTransformer relies on.
-                _backend?.FreeAllDeviceMemory();
+                // A resident audio runner shares this backend and owns weights outside the failing recipe.
+                if (HasResidentAudio) _backend?.TrimMemoryPool();
+                else _backend?.FreeAllDeviceMemory();
             }
             catch (Exception cleanupEx)
             {
                 Logs.Error("[Engine] Post-OOM device cleanup itself failed — the process may still be holding VRAM.", cleanupEx);
             }
+            throw;
+        }
+    }
+
+    /// <summary>Entered on the thread driving the pipeline, so a dropped stream cannot release the gate while decoding continues.</summary>
+    internal IDisposable EnterRecipeGeneration(ModelSpec? spec, MemoryEstimateRequest? work, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        IDisposable gate = DeviceGate.AcquireAll(GateBackends(), cancel);
+        try
+        {
+            if (!_placement.IsSingle || spec is null || work is not MemoryEstimateRequest request) return gate;
+            MemoryPolicy memory = MemoryPolicy.Resolve(MemoryPolicy, request.Memory);
+            MemoryReservation? reservation = RecipeMemoryAdmission.ReserveActivations(spec, request, Backend, memory, cancel);
+            if (reservation is null) return gate;
+            return new PipelineLease(spec.Requested, _ =>
+            {
+                try
+                {
+                    reservation.Dispose();
+                }
+                finally
+                {
+                    gate.Dispose();
+                }
+            });
+        }
+        catch
+        {
+            gate.Dispose();
             throw;
         }
     }
@@ -585,7 +664,7 @@ public sealed class InferenceEngine : IInferenceEngine
             try
             {
                 // A cached pipeline keeps its weights on this device, and a full free would take them away: then only the pool is trimmed.
-                if (HasCachedPipelines())
+                if (HasCachedPipelines() || HasResidentAudio)
                 {
                     backend.TrimMemoryPool();
                 }
@@ -691,16 +770,39 @@ public sealed class InferenceEngine : IInferenceEngine
         IVideoRecipe recipe = resolvedRecipe
             ?? throw new RecipeNotRegisteredException(Modality.Video, familyId, VideoRecipeRegistry.RegisteredNames);
         string planKey = plan is null ? "" : plan.CacheIdentity;
+        MemoryPolicy memory = MemoryPolicy.Resolve(MemoryPolicy, request?.Memory);
+        if (request?.Memory is not null || MemoryPolicy is not null)
+            RecipeMemoryAdmission.ValidatePlacement(memory, _backendSelector, _placement);
+        VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request?.Memory, request?.Vram);
+        VideoDefaults defaults = recipe.DefaultsFor(variant);
+        MemoryEstimateRequest geometry = new(plan?.EffectiveSettings.Width ?? request?.Width ?? defaults.Width,
+            plan?.EffectiveSettings.Height ?? request?.Height ?? defaults.Height,
+            plan?.EffectiveSettings.Frames ?? request?.Frames ?? defaults.Frames, Vram: overrides) { Memory = memory };
         string key = $"video-recipe:{spec.LocalPath}|{planKey}{variant?.CacheToken}{RecipeCacheKey.Describe(request)}{_placement.CacheKey()}";
+        key += RecipeMemoryAdmission.CacheSuffix(overrides);
+        IBackend backend = EnsureBackend();
+        VramPolicy vram = VramPolicyRegistry.Resolve(backend, overrides);
+        LeasedVideoRecipe? hit = null;
         lock (_pipelineCacheLock)
         {
             if (_videoRecipePipelines.TryGetValue(key, out IVideoRecipePipeline? cached))
+                hit = new LeasedVideoRecipe(cached, AcquireLeaseUnderLock(key));
+        }
+        if (hit is { } warm)
+        {
+            try
             {
-                return new LeasedVideoRecipe(cached, AcquireLeaseUnderLock(key));
+                if (request?.Memory is not null || MemoryPolicy is not null)
+                    ReserveRecipe(spec, backend, vram, geometry, memory, cached: true, cancel)?.Dispose();
+                return warm;
+            }
+            catch
+            {
+                warm.Lease.Dispose();
+                throw;
             }
         }
 
-        IBackend backend = EnsureBackend();
         RecipeContext context = new RecipeContext
         {
             CheckpointPath = spec.LocalPath,
@@ -718,11 +820,11 @@ public sealed class InferenceEngine : IInferenceEngine
             VideoPlan = plan,
             VideoSwapModelPath = string.IsNullOrWhiteSpace(request?.VideoSwapModel) ? null : request!.VideoSwapModel,
             VideoSwapPercent = request?.VideoSwapPercent,
-            VramPolicy = VramPolicyRegistry.Resolve(backend, request?.Vram),
+            VramPolicy = vram,
         };
         if (recipe.RefusesUnhonouredPlacements) UnhonouredBackends.Refuse(context, recipe.Name);
         MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupports, recipe.RefusesUnhonouredPlacements);
-        CheckHostMemory(spec, backend, context.VramPolicy);
+        using MemoryReservation? reservation = ReserveRecipe(spec, backend, vram, geometry, memory, cached: false, cancel);
         using IDisposable constructionTurn = TakeConstructionTurn(spec.LocalPath, alsoKeepPath: null, cancel,
             () => _videoRecipePipelines.ContainsKey(key), out EvictedPipelines victims);
         lock (_pipelineCacheLock)
@@ -750,6 +852,7 @@ public sealed class InferenceEngine : IInferenceEngine
                     }
                 }
                 long freeBeforeBuild = FreeAfterTrim(backend);
+                RecheckRecipe(reservation, backend, freeBeforeBuild, memory, cancel);
                 IVideoRecipePipeline constructed = recipe.Construct(context);
                 residentBytes = Math.Max(0, freeBeforeBuild - FreeAfterTrim(backend));
                 return constructed;
@@ -865,8 +968,23 @@ public sealed class InferenceEngine : IInferenceEngine
     {
         if (_backend is null)
         {
-            _backend = BackendFactory.Create(_backendSelector);
-            ApplyVramPolicy(_backend);
+            IBackend created = BackendFactory.Create(_backendSelector);
+            try
+            {
+                if (MemoryPolicy is not null)
+                {
+                    MemoryDevices.RequireAllowed(created.DeviceKey, MemoryPolicy);
+                    if (created.Device.IsCpu && !MemoryPolicy.AllowsCpuFallback && BackendFactory.Kind(_backendSelector) == "auto")
+                        throw new ArgumentException("No GPU is available and CPU fallback is disabled.");
+                }
+                ApplyVramPolicy(created);
+                _backend = created;
+            }
+            catch
+            {
+                created.Dispose();
+                throw;
+            }
         }
         return _backend;
     }
@@ -898,14 +1016,21 @@ public sealed class InferenceEngine : IInferenceEngine
         {
             return EnsureBackend();
         }
-        string canonical = CanonicalSelector(selector);
-        if (canonical.Equals(CanonicalSelector(_backendSelector), StringComparison.OrdinalIgnoreCase))
+        string canonical = MemoryPolicy is null ? CanonicalSelector(selector) : BackendFactory.CanonicalDeviceKey(selector);
+        string primary = MemoryPolicy is null ? CanonicalSelector(_backendSelector) : BackendFactory.CanonicalDeviceKey(_backendSelector);
+        if (canonical.Equals(primary, StringComparison.OrdinalIgnoreCase))
         {
             return EnsureBackend();
         }
         if (_placementBackends.TryGetValue(canonical, out IBackend? existing))
         {
             return existing;
+        }
+        if (MemoryPolicy is not null)
+        {
+            MemoryDevices.RequireAllowed(canonical, MemoryPolicy);
+            if ((!MemoryPolicy.AllowsMultiGpu || MemoryPolicy.Mode == "gpu") && canonical != "cpu" && primary != "cpu")
+                throw new ArgumentException("This engine disallows a second GPU.");
         }
         IBackend created = BackendFactory.Create(canonical);
         ApplyVramPolicy(created);
@@ -1184,8 +1309,31 @@ public sealed class InferenceEngine : IInferenceEngine
 
     /// <summary>Refuses a streamed generation whose host copies cannot fit this machine, and warns when it will page, before any of its
     /// weights load (<see cref="Planning.Memory.HostMemoryPreflight"/>).</summary>
-    private void CheckHostMemory(ModelSpec spec, IBackend backend, VramPolicy policy) =>
-        Planning.Memory.HostMemoryPreflight.Check(spec, HostDeviceProbe(backend, policy), HostMemoryProbe(), EngineKnobs.HostRamRefuse.Value);
+    private MemoryReservation? ReserveRecipe(ModelSpec spec, IBackend backend, VramPolicy policy, MemoryEstimateRequest geometry,
+        MemoryPolicy memory, bool cached, CancellationToken cancel) =>
+        RecipeMemoryAdmission.Admit(spec, geometry, HostMemoryProbe(), HostDeviceProbe(backend, policy), backend,
+            memory, _placement.IsSingle, cached, IdleResidentBytes(), cancel);
+
+    /// <summary>Measured device allocations of idle recipe pipelines. A construction must verify how much was actually released.</summary>
+    internal long IdleResidentBytes()
+    {
+        lock (_pipelineCacheLock)
+        {
+            return _residentBytes.Where(pair => !IsLeasedUnderLock(pair.Key)).Sum(static pair => pair.Value);
+        }
+    }
+
+    private void RecheckRecipe(MemoryReservation? reservation, IBackend backend, long free, MemoryPolicy memory, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (reservation is null) return;
+        HostMemoryReading machine = HostMemoryProbe();
+        if (machine.LoadRoom(memory.AllowsStorage) is long available)
+            reservation.Recheck("host", Math.Max(0, available - (memory.RamReserveBytes ?? 0)));
+        reservation.Recheck("commit", machine.AvailableCommitBytes);
+        if (memory.PinnedRamLimitBytes is long limit) reservation.Recheck("pinned", Math.Max(0, limit - machine.PinnedBytes));
+        if (backend.Device.IsGpu) reservation.Recheck(backend.DeviceKey, Math.Max(0, free - (memory.VramReserveBytes ?? 0)));
+    }
 
     /// <summary><paramref name="backend"/>'s device with its usable memory; a device that does not report its memory reads as zero,
     /// which the check takes as resident.</summary>
@@ -1275,7 +1423,7 @@ public sealed class InferenceEngine : IInferenceEngine
         GC.Collect();
         try
         {
-            if (_recipePipelines.Count == 0 && _videoRecipePipelines.Count == 0)
+            if (_recipePipelines.Count == 0 && _videoRecipePipelines.Count == 0 && !HasResidentAudio)
             {
                 _backend?.FreeAllDeviceMemory();
             }
@@ -1294,7 +1442,7 @@ public sealed class InferenceEngine : IInferenceEngine
         {
             try
             {
-                if (_recipePipelines.Count == 0 && _videoRecipePipelines.Count == 0)
+                if (_recipePipelines.Count == 0 && _videoRecipePipelines.Count == 0 && !HasResidentAudio)
                 {
                     extra.FreeAllDeviceMemory();
                 }
@@ -1385,8 +1533,8 @@ public sealed class InferenceEngine : IInferenceEngine
             ReleaseLogged("the signal service", _signals.Value.Dispose, ref failures);
         // Audio pipelines are cached per-engine by the audio runtime; drop THIS engine's so none outlives the backend
         // it was constructed against. Other engines' resident audio models are untouched.
-        if (_audioRuntime is not null)
-            ReleaseLogged("the audio models", () => _audioRuntime.UnloadAll(AudioUnloadWaitSeconds), ref failures);
+        if (_audioRuntime.IsValueCreated)
+            ReleaseLogged("the audio models", () => _audioRuntime.Value.UnloadAll(AudioUnloadWaitSeconds), ref failures);
         // Before the teardown gate: a restore holds its service's slot and then the device gate, so waiting on the slot while
         // holding the gate would deadlock with it.
         if (disposeBackend && _restore.IsValueCreated)

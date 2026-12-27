@@ -1,0 +1,189 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+using HartsyInference.LLM.Multimodal;
+using HartsyInference.LLM.Ssm;
+using HartsyInference.ModelAssets.Gguf;
+
+namespace HartsyInference.Engine.Placement;
+
+/// <summary>Allocation lifetimes of the Qwen35 GGUF loader, before any tensor is materialized.</summary>
+internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion, long Execution, long Recurrent, long DeviceWeights,
+    long Experts, long AttentionKvPerToken, long HostKvPerToken, long LargestExpertLayer, long TowerDevice)
+{
+    /// <summary>The loader first reserves an empty cache, then grows a live cache by copying to a larger allocation.</summary>
+    internal static (long Initial, long Capacity, long CopyPeak) CacheRows(int built, long limit, int prompt, int reply)
+    {
+        long end = (long)prompt + Math.Max(0, reply);
+        if (end + 8 > limit) throw new ArgumentException($"The prompt and reply need {end + 8:N0} tokens with padding. Limit is {limit:N0}.");
+        long capacity = Math.Min(Math.Max(built, Round((long)prompt + 8)), Math.Max(built, limit));
+        long initial = capacity, peak = 0;
+        while (capacity < end)
+        {
+            long next = Math.Min(Math.Max(built, limit), Round(Math.Max(capacity + 1, capacity * 3 / 2)));
+            peak = capacity + next;
+            capacity = next;
+        }
+        return (initial, capacity, peak);
+
+        static long Round(long count) => (count + 1023) / 1024 * 1024;
+    }
+
+    /// <summary>Initial rows and largest pair of simultaneous cache buffers for this request.</summary>
+    internal (long Initial, long CopyPeak) Growth { get; init; }
+
+    /// <summary>Bytes in addition to the final cache. A decode resize and prompt scratch do not coexist.</summary>
+    internal long ExtraForPeak(long perRow, long context, long scratch)
+    {
+        if (Growth.CopyPeak == 0) return scratch;
+        return checked(Math.Max(Growth.Initial * perRow + scratch, Growth.CopyPeak * perRow) - context * perRow);
+    }
+
+    /// <summary>Only these loaders share the same GGUF conversion and ownership rules.</summary>
+    internal static bool Handles(string architecture) => architecture is "qwen35" or "qwen35moe";
+
+    /// <summary>Profiles an already parsed shard set, including the eager projector if present.</summary>
+    internal static HybridMemoryProfile Read(GgufLoader loader, BackendCapabilities backend, int context, Projector? projector, ImageData? image)
+    {
+        GgufMetadata m = loader.Metadata;
+        string arch = m.GetString("general.architecture")!;
+        long Get(string key, uint fallback = 0) => m.GetUInt32($"{arch}.{key}", fallback);
+        long blocks = Get("block_count") - Get("nextn_predict_layers", m.GetUInt32($"{arch}.nextn.predict_layers"));
+        long interval = Get("full_attention_interval", 4);
+        long groups = Get("ssm.group_count"), heads = Get("ssm.time_step_rank"), inner = Get("ssm.inner_size");
+        long width = Get("attention.key_length");
+        if (width == 0) width = Get("embedding_length") / Math.Max(1, Get("attention.head_count"));
+        long kvHeads = Get("attention.head_count_kv", (uint)Get("attention.head_count"));
+        if (blocks <= 0 || groups <= 0 || heads <= 0 || heads % groups != 0 || interval <= 0 || inner <= 0 || inner % heads != 0)
+            throw new InvalidDataException("Invalid hybrid attention dimensions in the GGUF header.");
+        long attention = blocks / interval;
+        bool[]? recurrent = m.GetBoolArray($"{arch}.attention.recurrent_layers");
+        if (recurrent is { Length: > 0 }) attention = recurrent.Take(checked((int)blocks)).LongCount(static x => !x);
+        long state = checked((blocks - attention) * sizeof(float) * (inner * (inner / heads)
+            + (Get("ssm.conv_kernel") - 1) * (inner + 2 * groups * Get("ssm.state_size"))));
+        long kv = checked(2 * width * kvHeads * sizeof(float));
+        HybridMemoryProfile profile = Measure(loader.Descriptors.Values, backend, heads != groups, state,
+            checked(blocks * kv), checked(attention * kv), context, Core.Configuration.EngineKnobs.SsmGraph.Value);
+        if (projector is not { } tower) return profile;
+        return profile with
+        {
+            Conversion = Math.Max(profile.Conversion, checked(profile.Execution + tower.Owned + tower.Temporary)),
+            Execution = checked(profile.Execution + tower.Owned),
+            Vision = tower.Memory,
+            TowerDevice = image is null ? 0 : tower.Memory.Weights,
+            TowerWorkspace = image is null ? 0 : tower.Memory.Project(image.Width, image.Height).Workspace,
+        };
+    }
+
+    internal readonly record struct Projector(Qwen3VlMemory Memory, long Owned, long Temporary);
+
+    internal Qwen3VlMemory? Vision { get; init; }
+    internal long TowerWorkspace { get; init; }
+
+    /// <summary>Read the sidecar before tokenization. The merged grid changes the cache reservation.</summary>
+    internal static Projector? ReadProjector(string path, bool images)
+    {
+        string? sidecar = TextService.FindMmproj(path);
+        if (sidecar is null) return null;
+        try
+        {
+            using GgufLoader projector = new();
+            projector.Load(sidecar, reuseHeaders: true);
+            if (projector.Metadata.GetString("clip.projector_type") != "qwen3vl_merger" && !TextService.IsQwen3Vl(sidecar))
+                return null;
+            long owned = 0, temporary = 0;
+            foreach (GgufTensorDescriptor d in projector.Descriptors.Values)
+            {
+                long bytes = checked(d.Shape.ElementCount * sizeof(float));
+                if (d.DType != DType.F32) owned = checked(owned + bytes);
+                if (d.Name.Contains("attn_qkv", StringComparison.Ordinal) || d.Name.StartsWith("v.patch_embd", StringComparison.Ordinal))
+                {
+                    owned = checked(owned + bytes);
+                    temporary = Math.Max(temporary, bytes);
+                }
+            }
+            return new Projector(Qwen3VlEncoder.Profile(projector), owned, temporary);
+        }
+        catch (Exception ex) when (!images && ex is IOException or InvalidDataException or NotSupportedException)
+        {
+            Core.Logging.Logs.Debug($"[Memory] Optional vision sidecar unavailable: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>Views borrow their source. A column permutation temporarily holds two F32 buffers beside its F16 result.</summary>
+    internal static HybridMemoryProfile Measure(IEnumerable<GgufTensorDescriptor> descriptors, BackendCapabilities backend,
+        bool untile, long recurrent, long hostKv, long attentionKv, int context, bool graph = false)
+    {
+        checked
+        {
+            long mapped = 0, owned = 0, device = 0, experts = 0, scratch = 0, largestRead = 0;
+            long embedding = 0, graphEmbedding = 0;
+            bool separateHead = false;
+            Dictionary<string, long> layers = new(StringComparer.Ordinal);
+            foreach (GgufTensorDescriptor d in descriptors)
+            {
+                long count = d.Shape.ElementCount, f32 = count * sizeof(float);
+                long stored = d.DType.ComputeByteCount(count);
+                mapped += stored;
+                string name = d.Name;
+                bool expert = name.Contains("_exps.", StringComparison.Ordinal);
+                if (name == "output.weight") separateHead = true;
+                bool expanded = Qwen35Model.ExpandProjection(d.DType, !backend.SupportsQuantized, backend.QuantizedTypes);
+                DType type = expanded ? DType.F32 : d.DType;
+                if (expanded) owned += f32;
+                if (Qwen35Model.NeedsHostFloat(name, d.Shape.Rank) && d.DType != DType.F32)
+                {
+                    if (!expanded || name.Contains("ssm_conv1d", StringComparison.Ordinal)) owned += f32;
+                    type = DType.F32;
+                }
+                long bytes = type.ComputeByteCount(count);
+                if (!expert || expanded) largestRead = Math.Max(largestRead, stored);
+                if (name == "token_embd.weight")
+                {
+                    embedding = bytes;
+                    graphEmbedding = bytes;
+                    if (Qwen35Model.NeedsEmbeddingCopy(type, false))
+                    {
+                        owned += f32;
+                        graphEmbedding = f32;
+                    }
+                    continue;
+                }
+                if (expert)
+                {
+                    experts += bytes;
+                    string layer = name[..name.IndexOf("_exps.", StringComparison.Ordinal)];
+                    int dot = layer.LastIndexOf('.');
+                    if (dot >= 0) layer = layer[..dot];
+                    layers[layer] = layers.GetValueOrDefault(layer) + bytes;
+                    continue;
+                }
+                if (untile && name.StartsWith("blk.", StringComparison.Ordinal))
+                {
+                    string key = name[(name.IndexOf('.', 4) + 1)..];
+                    if (key is "attn_qkv.weight" or "attn_gate.weight" or "attn_qkv_gate.weight" or "ssm_beta.weight"
+                        or "ssm_alpha.weight" or "ssm_beta_alpha.weight" or "ssm_a" or "ssm_dt.bias" or "ssm_conv1d.weight")
+                        owned += bytes;
+                    if (key == "ssm_out.weight")
+                    {
+                        if (type.IsQuantized)
+                        {
+                            scratch = Math.Max(scratch, f32 * 2);
+                            bytes = count * sizeof(ushort);
+                        }
+                        owned += bytes;
+                    }
+                }
+                device += bytes;
+            }
+            if (!separateHead) device += embedding;
+            if (backend.SupportsQuantized && graph && experts == 0
+                && (separateHead || graphEmbedding != embedding)) device += graphEmbedding;
+            long hostState = recurrent * 2 + hostKv * context;
+            return new HybridMemoryProfile(mapped, owned + Math.Max(scratch, largestRead), owned + hostState,
+                recurrent, device, experts, attentionKv, hostKv, layers.Values.DefaultIfEmpty().Max(), 0);
+        }
+    }
+}

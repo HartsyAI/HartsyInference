@@ -39,7 +39,13 @@ public static class TextPlacementDemandReader
     public static TextPlacementDemand FromGguf(string path, int contextTokens, bool includeRedundantSplits, bool kvF16)
     {
         using GgufLoader probe = new();
-        probe.Load(path);
+        probe.Load(path, reuseHeaders: true);
+        return FromProbe(probe, contextTokens, includeRedundantSplits, kvF16);
+    }
+
+    /// <summary>Uses the same parsed shard set for host, device and layer accounting.</summary>
+    internal static TextPlacementDemand FromProbe(GgufLoader probe, int contextTokens, bool includeRedundantSplits, bool kvF16)
+    {
         GgufMetadata meta = probe.Metadata;
         string arch = meta.GetString("general.architecture") ?? "";
         TextTensorInfo[] tensors = [.. probe.Descriptors.Values.Select(static d => new TextTensorInfo(d.Name, d.DType, d.Shape.ElementCount, d.Shape.Rank > 0 ? d.Shape[0] : 0))];
@@ -47,6 +53,43 @@ public static class TextPlacementDemandReader
         TextPlacementDemand demand = FromHeader(tensors,
             key => qwen4 && key == Qwen4CompressRatioKey ? Qwen4Config.GgufIndexerCompressRatio(meta) : ReadInteger(meta, $"{arch}.{key}"),
             contextTokens, includeRedundantSplits, kvF16, architecture: arch);
+        bool generic = !SsmLanguageModel.IsSsmArchitecture(arch);
+        if (generic && demand.LayerCount is > 0 and <= 65536)
+        {
+            long[] layers = new long[demand.LayerCount];
+            long firstStage = 0, head = 0;
+            bool validBlocks = true;
+            bool separateHead = probe.Descriptors.ContainsKey("output.weight");
+            foreach (TextTensorInfo tensor in tensors)
+            {
+                string name = tensor.Name;
+                // GenericTransformer adds absolute position rows on the host before entering the first stage.
+                if (name is "per_layer_token_embd.weight" or "position_embd.weight" || (separateHead && name == "token_embd.weight")) continue;
+                // EnumerateStageWeightGroups uploads fused groups without retaining the original projections.
+                long bytes = TransformerBytes(tensor);
+                if (name is "token_embd_norm.weight" or "token_embd_norm.bias")
+                    firstStage = checked(firstStage + bytes);
+                else if (name.StartsWith("blk.", StringComparison.Ordinal))
+                {
+                    int end = name.IndexOf('.', 4);
+                    if (end <= 4 || end == name.Length - 1 || !int.TryParse(name.AsSpan(4, end - 4), out int index)
+                        || (uint)index >= (uint)layers.Length)
+                    {
+                        validBlocks = false;
+                        break;
+                    }
+                    layers[index] = checked(layers[index] + bytes);
+                }
+                else head = checked(head + bytes);
+            }
+            // The embedding norm belongs to stage zero, but it cannot stand in for a missing block zero.
+            if (validBlocks && layers.All(static bytes => bytes > 0))
+            {
+                layers[0] = checked(layers[0] + firstStage);
+                demand = demand with { LayerBytes = layers, HeadBytes = head };
+            }
+        }
+        if (generic && demand.LayerBytes is null) demand = demand with { MissingLayerMap = true };
         ActivationKind activation = GgufConfigFactory.MoeExpertActivation(arch);
         if (demand.ExpertBytes == 0 || !demand.ExpertsHostRunnable || MoeFeedForward.HostRunsExpertActivation(activation)) return demand;
         return demand with
@@ -68,6 +111,7 @@ public static class TextPlacementDemandReader
         // A qwen4exp file's draft (MTP) blocks are not run, uploaded or planned: llama.cpp's trunk is block_count - nextn_predict_layers.
         bool qwen4 = string.Equals(architecture, SsmLanguageModel.Qwen4GgufArchitecture, StringComparison.Ordinal)
             || archValue("hyper_connection.count") is not null;
+        bool generic = architecture is not null && !qwen4 && !SsmLanguageModel.IsSsmArchitecture(architecture);
         int draft = qwen4 ? (int)Math.Max(0, archValue("nextn_predict_layers") ?? 0) : 0;
         int trunkLayers = (int)(archValue("block_count") ?? 0) - draft;
         long dense = 0, experts = 0;
@@ -78,8 +122,9 @@ public static class TextPlacementDemandReader
             if (IsQwen4AttentionKey(t.Name)) attentionLayers++;
             // A separate head leaves the token embedding on the host. qwen4exp moves it to the first stage only from what that stage has
             // left after its planned weights (Qwen4Model.PlaceResidentStages), so it is not charged here: charging it shrank the expert cache.
-            if (t.Name is "per_layer_token_embd.weight" || (separateHead && t.Name == "token_embd.weight")) continue;
-            long bytes = DeviceBytes(t);
+            if (t.Name is "per_layer_token_embd.weight" || (separateHead && t.Name == "token_embd.weight")
+                || (generic && t.Name == "position_embd.weight")) continue;
+            long bytes = generic ? TransformerBytes(t) : DeviceBytes(t);
             if (t.Name.Contains("_exps.", StringComparison.Ordinal))
             {
                 experts += bytes;
@@ -209,6 +254,11 @@ public static class TextPlacementDemandReader
     /// <summary>Whether <paramref name="name"/> is a qwen4exp block's key projection, which only its full-attention layers have.</summary>
     internal static bool IsQwen4AttentionKey(string name) =>
         name.StartsWith("blk.", StringComparison.Ordinal) && name.EndsWith(".attn_k.weight", StringComparison.Ordinal);
+
+    /// <summary>GenericTransformer widens normalization vectors and biases before preloading a stage.</summary>
+    private static long TransformerBytes(TextTensorInfo t) =>
+        t.Name.EndsWith("_norm.weight", StringComparison.Ordinal) || t.Name.EndsWith(".bias", StringComparison.Ordinal)
+            ? checked(t.Elements * sizeof(float)) : DeviceBytes(t);
 
     /// <summary>Bytes the device holds for one tensor: stored bytes, or F32 when the device cannot read the stored quant.</summary>
     private static long DeviceBytes(TextTensorInfo t) =>

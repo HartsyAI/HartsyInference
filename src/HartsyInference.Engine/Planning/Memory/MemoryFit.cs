@@ -8,6 +8,9 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// that decision under the tier the generation will actually run with.</remarks>
 public sealed record MemoryFit
 {
+    /// <summary>Executable placement projected for this request.</summary>
+    public Placement.TextPlacement? Placement { get; init; }
+
     /// <summary>How the generation fits this device.</summary>
     public required MemoryFitVerdict Verdict { get; init; }
 

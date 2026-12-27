@@ -177,6 +177,39 @@ public sealed class HostMemoryPlanningTests : IDisposable
     }
 
     [Fact]
+    public void TheEngineRechecksFreshHostRoomAndRollsBackItsColdReservation()
+    {
+        using InferenceEngine engine = new("cpu");
+        int reads = 0;
+        engine.HostMemoryProbe = () => new HostMemoryReading(64 * GiB, ++reads == 1 ? 32 * GiB : 0, 64 * GiB);
+        engine.HostDeviceProbe = (_, _) => Streaming;
+        ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
+        ImageRequest request = new() { Prompt = "", Memory = new MemoryPolicy { RamLimit = "32GiB" } };
+
+        OutOfHostMemoryException error = Assert.Throws<OutOfHostMemoryException>(() => engine.GetOrConstructRecipe(spec, request));
+
+        Assert.Equal(2, reads);
+        Assert.Equal(0L, error.AvailableBytes);
+        Assert.Empty(engine.LoadedPipelineKeys);
+        Assert.Equal(32 * GiB, MemoryReservation.Available("host", 32 * GiB));
+        Assert.Equal(64 * GiB, MemoryReservation.Available("commit", 64 * GiB));
+    }
+
+    [Fact]
+    public void ExplicitHostLimitIsCheckedEvenForResidentConstruction()
+    {
+        using InferenceEngine engine = new("cpu", new EngineOptions { Memory = new MemoryPolicy { RamLimit = "1MiB" } });
+        engine.HostMemoryProbe = () => new HostMemoryReading(64 * GiB, 32 * GiB, 64 * GiB);
+        engine.HostDeviceProbe = (_, _) => Resident;
+        ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
+
+        OutOfHostMemoryException error = Assert.Throws<OutOfHostMemoryException>(() => engine.GetOrConstructRecipe(spec));
+
+        Assert.Equal(1L << 20, error.TotalBytes);
+        Assert.Empty(engine.LoadedPipelineKeys);
+    }
+
+    [Fact]
     public void ARefusedRequestEvictsNoCachedPipeline()
     {
         const string family = "host-memory-cached-probe";

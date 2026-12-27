@@ -8,6 +8,7 @@ using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Audio.LiveMusic;
+using HartsyInference.Engine.Planning.Memory;
 
 namespace HartsyInference.Engine.Audio;
 
@@ -20,6 +21,18 @@ internal sealed class AudioRuntime
     /// <summary>Serializes inference across this engine's requests — one device per engine.</summary>
     private readonly SemaphoreSlim _genLock = new(1, 1);
 
+    /// <summary>Live host room on Windows and Linux. A missing reading does not imply zero free bytes.</summary>
+    internal Func<long?> HostRoomProbe { get; set; } = HostMemoryInfo.LoadRoomBytes;
+
+    /// <summary>An audio sweep may not free allocations held by the engine's other pipelines.</summary>
+    internal Func<bool> OtherPipelinesResident { get; init; } = static () => false;
+
+    /// <summary>Any cached runner may still own promoted weights on this engine's primary or stage devices.</summary>
+    internal bool HasResidentRunners => _caches.Any(static cache => !cache.IsEmpty);
+
+    private bool CanSweepDevice => !OtherPipelinesResident() && !HasResidentRunners;
+
+    private readonly MemoryPolicy? _memory;
     private readonly IAudioRunnerCache[] _caches;
 
     /// <summary>Model that ran most recently — switches trigger the memory-pressure eviction check.</summary>
@@ -74,8 +87,9 @@ internal sealed class AudioRuntime
     /// <summary>Resident Resemble-Enhance pipelines.</summary>
     internal AudioRunnerCache<EnhanceRunner> Enhance { get; }
 
-    internal AudioRuntime()
+    internal AudioRuntime(MemoryPolicy? memory = null)
     {
+        _memory = memory;
         Tts = new AudioRunnerCache<ITtsRunner>("tts");
         Stt = new AudioRunnerCache<ISttRunner>("stt");
         Music = new AudioRunnerCache<IMusicRunner>("music");
@@ -126,21 +140,19 @@ internal sealed class AudioRuntime
         await _genLock.WaitAsync(cancel).ConfigureAwait(false);
         // Device gate INSIDE the engine's audio lock (gate is always innermost, process-wide lock order).
         // A layer-split job passes its stage backends so EVERY stage device is gated, not just the primary.
-        IDisposable gate = stageBackends is { Count: > 0 }
-            ? await DeviceGate.AcquireAllAsync([backend, .. stageBackends], cancel).ConfigureAwait(false)
-            : await DeviceGate.AcquireAsync(backend, cancel).ConfigureAwait(false);
+        using IDisposable turn = await AcquireTurnAsync(backend, stageBackends, cancel).ConfigureAwait(false);
+        using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel);
         LoadProbe probe = default;
         bool succeeded = false;
         try
         {
-            EvictOthersUnderMemoryPressure(backend, job);
             probe = LoadProbe.Begin(backend, job);
             T result;
             try
             {
                 result = await work(cancel).ConfigureAwait(false);
             }
-            catch (Exception ex) when (IsUncancelledOutOfVram(ex, cancel))
+            catch (Exception ex) when (_memory?.AllowFallback != false && IsUncancelledOutOfVram(ex, cancel))
             {
                 if (!EvictForRetry(backend, job, ex))
                 {
@@ -171,8 +183,6 @@ internal sealed class AudioRuntime
         finally
         {
             FinishRun(backend, job, probe, succeeded);
-            gate.Dispose();
-            _genLock.Release();
         }
     }
 
@@ -184,15 +194,13 @@ internal sealed class AudioRuntime
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(work);
         await _genLock.WaitAsync(cancel).ConfigureAwait(false);
-        IDisposable gate = stageBackends is { Count: > 0 }
-            ? await DeviceGate.AcquireAllAsync([backend, .. stageBackends], cancel).ConfigureAwait(false)
-            : await DeviceGate.AcquireAsync(backend, cancel).ConfigureAwait(false);
+        using IDisposable turn = await AcquireTurnAsync(backend, stageBackends, cancel).ConfigureAwait(false);
         IAsyncEnumerator<T>? items = null;
+        using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel);
         LoadProbe probe = default;
         bool completed = false;
         try
         {
-            EvictOthersUnderMemoryPressure(backend, job);
             probe = LoadProbe.Begin(backend, job);
             items = work(cancel).GetAsyncEnumerator(cancel);
             bool yielded = false;
@@ -204,7 +212,7 @@ internal sealed class AudioRuntime
                 {
                     more = await items.MoveNextAsync().ConfigureAwait(false);
                 }
-                catch (Exception ex) when (!yielded && !retried && IsUncancelledOutOfVram(ex, cancel))
+                catch (Exception ex) when (!yielded && !retried && _memory?.AllowFallback != false && IsUncancelledOutOfVram(ex, cancel))
                 {
                     retried = true;
                     IAsyncEnumerator<T> failed = items;
@@ -239,8 +247,6 @@ internal sealed class AudioRuntime
             finally
             {
                 FinishRun(backend, job, probe, completed);
-                gate.Dispose();
-                _genLock.Release();
             }
         }
     }
@@ -335,13 +341,106 @@ internal sealed class AudioRuntime
             $"The engine released its audio models while the lease on '{lease.ModelKey}' was opening.");
     }
 
+    private async ValueTask<IDisposable> AcquireTurnAsync(IBackend backend, IReadOnlyList<IBackend>? stages, CancellationToken cancel)
+    {
+        try
+        {
+            IDisposable gate = stages is { Count: > 0 }
+                ? await DeviceGate.AcquireAllAsync([backend, .. stages], cancel).ConfigureAwait(false)
+                : await DeviceGate.AcquireAsync(backend, cancel).ConfigureAwait(false);
+            return new AudioTurn(gate, _genLock);
+        }
+        catch
+        {
+            // The audio lock is held even when cancellation prevents the device gate from being acquired.
+            _genLock.Release();
+            throw;
+        }
+    }
+
+    private sealed class AudioTurn(IDisposable gate, SemaphoreSlim generation) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try
+            {
+                gate.Dispose();
+            }
+            finally
+            {
+                generation.Release();
+            }
+        }
+    }
+
+    private MemoryReservation? PrepareLoad(IBackend backend, AudioJob job, IReadOnlyList<IBackend>? stages, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (_memory is not null)
+        {
+            ValidateDevice(backend, _memory);
+            if (backend.Device.IsGpu && (!_memory.AllowsCpuOffload || _memory.Mode == "gpu"))
+                throw new NotSupportedException("Audio runners cannot guarantee fully resident GPU weights.");
+            if (!_memory.AllowsStorage)
+                throw new NotSupportedException("Audio runners cannot guarantee that all file-backed weights remain in RAM.");
+            if (_memory.RamLimitBytes is not null || _memory.RamReserveBytes is not null || _memory.PinnedRamLimitBytes is not null)
+                throw new NotSupportedException("Audio runners do not yet expose a bounded host or pinned memory profile.");
+            if (_memory.Mode == "offload" || _memory.SplitMode is "expert" or "tensor" or "component" || _memory.SplitRatios is not null)
+                throw new NotSupportedException("This audio runner does not implement the requested device placement.");
+            if ((_memory.Mode == "split" || _memory.SplitMode == "layer")
+                && (!backend.Device.IsGpu || stages is null || !stages.Any(stage => stage.Device.IsGpu && stage.Device != backend.Device)))
+                throw new NotSupportedException("The requested audio split requires at least two distinct GPU stages.");
+            if (stages is { Count: > 0 } && (_memory.VramLimitBytes is not null || _memory.VramReserveBytes is not null))
+                throw new NotSupportedException("This audio runner does not expose per-stage device memory forecasts.");
+            if (stages is { Count: > 0 })
+            {
+                foreach (IBackend stage in stages)
+                {
+                    ValidateDevice(stage, _memory);
+                    if ((!_memory.AllowsMultiGpu || _memory.Mode == "gpu") && stage.DeviceKey != backend.DeviceKey)
+                        throw new ArgumentException("The audio placement uses multiple GPUs, which the engine policy disables.");
+                }
+            }
+        }
+        bool capped = backend.Device.IsGpu && (_memory?.VramLimitBytes is not null || _memory?.VramReserveBytes is not null);
+        if (capped && !job.Cache.IsResident(job.Key))
+        {
+            long estimate = EstimateNeedBytes(job);
+            if (estimate == 0 || SafeVramInfo(backend).TotalBytes <= 0)
+                throw new NotSupportedException("The requested audio device limit requires a runner weight forecast and free VRAM telemetry.");
+            if (_memory?.VramLimitBytes is long cap && estimate > cap)
+                throw MemoryReservation.Refusal(new MemoryClaim(backend.DeviceKey, estimate, cap), cap, 0);
+        }
+        long bytes = EvictOthersUnderMemoryPressure(backend, job);
+        if (stages is { Count: > 0 } || bytes == 0 || !backend.Device.IsGpu) return null;
+        (long free, long total) = SafeVramInfo(backend);
+        if (total <= 0 && capped) throw new NotSupportedException("The audio device stopped reporting free VRAM.");
+        if (total <= 0) return null;
+        long available = Math.Max(0, free - (_memory?.VramReserveBytes ?? 0));
+        long limit = Math.Min(available, _memory?.VramLimitBytes ?? long.MaxValue);
+        // Some runners stream from the checkpoint. Their full file size is an upper bound on device residency.
+        if (_memory?.VramLimitBytes is null && _memory?.VramReserveBytes is null && bytes > limit) return null;
+        return MemoryReservation.Acquire([new MemoryClaim(backend.DeviceKey, bytes, limit)], cancel);
+    }
+
+    private static void ValidateDevice(IBackend backend, MemoryPolicy policy)
+    {
+        if (backend.Device.IsCpu && (!policy.AllowsCpuCompute || policy.Mode == "gpu"))
+            throw new ArgumentException("CPU audio execution is disabled by the engine memory policy.");
+        if (backend.Device.IsGpu && policy.Devices is not null && !policy.Devices.Contains(backend.DeviceKey, StringComparer.OrdinalIgnoreCase))
+            throw new ArgumentException($"Audio device {backend.DeviceKey} is outside the permitted GPU list.");
+    }
+
     /// <summary>When switching to a different model, drops every other resident pipeline if free host RAM is under its floor or free VRAM is under <see cref="SwitchThresholdBytes"/> for the incoming model's estimated need, keeping the incoming runner (asked for by ITS cache's bare key) and every pinned runner. Same-model repeat requests never evict, so warm generation stays warm. The keep decision has to go through <see cref="AudioJob.Cache"/>: the caches store bare keys, and handing them the prefixed <see cref="AudioJob.ModelKey"/> used to match nothing, so under pressure every switch evicted the model about to run and reloaded it.</summary>
-    private void EvictOthersUnderMemoryPressure(IBackend backend, AudioJob job)
+    private long EvictOthersUnderMemoryPressure(IBackend backend, AudioJob job)
     {
         string modelKey = job.ModelKey;
         if (string.Equals(_lastKey, modelKey, StringComparison.Ordinal))
         {
-            return;
+            return backend.Device.IsGpu ? EstimateNeedBytes(job) : 0;
         }
         long availableKb = ReadAvailableMemoryKb();
         (long freeVramBytes, long totalVramBytes) = SafeVramInfo(backend);
@@ -350,7 +449,7 @@ internal sealed class AudioRuntime
         // testing free itself skipped eviction in precisely the case it was written for.
         long needBytes = totalVramBytes > 0 ? EstimateNeedBytes(job) : 0;
         bool vramLow = totalVramBytes > 0 && freeVramBytes < SwitchThresholdBytes(needBytes);
-        if (hostLow || vramLow)
+        if ((hostLow || vramLow) && _memory?.Retention != "keep")
         {
             IReadOnlyList<string> evicted = UnloadOthers(backend, job);
             string need = needBytes > 0 ? $"needs ~{ByteFormat.GbF1(needBytes)}, " : "";
@@ -359,6 +458,7 @@ internal sealed class AudioRuntime
         }
         // Set before the work runs, so a repeat after a failed load skips this check; the OOM retry makes room.
         _lastKey = modelKey;
+        return needBytes;
     }
 
     /// <summary>Device bytes the incoming model will add: none when it is already loaded, else the larger of what its
@@ -381,7 +481,7 @@ internal sealed class AudioRuntime
     /// <summary>Drops every resident runner but the job's own and the pinned ones, then forces their device memory back:
     /// disposal only drops host references, and the finalizers that free the promoted GPU copies otherwise drain lazily
     /// on the compute thread, leaving the card full for the model about to load. Returns the prefixed keys dropped.</summary>
-    private List<string> UnloadOthers(IBackend backend, AudioJob job)
+    private List<string> UnloadOthers(IBackend backend, AudioJob job, bool retry = false)
     {
         List<string> evicted = [];
         foreach (IAudioRunnerCache cache in _caches)
@@ -392,7 +492,7 @@ internal sealed class AudioRuntime
             }
         }
         // The one place the collect is load-bearing: see the summary.
-        ReturnDeviceMemory(backend);
+        if (retry || evicted.Count > 0) ReturnDeviceMemory(backend);
         return evicted;
     }
 
@@ -417,7 +517,7 @@ internal sealed class AudioRuntime
         GC.Collect();
         try
         {
-            if (_caches.All(c => c.IsEmpty))
+            if (CanSweepDevice)
             {
                 backend.FreeAllDeviceMemory();
             }
@@ -435,14 +535,15 @@ internal sealed class AudioRuntime
     }
 
     /// <summary>Collects what still holds device copies of the weights just dropped, then frees the device's pool.</summary>
-    private static void ReturnDeviceMemory(IBackend backend)
+    private void ReturnDeviceMemory(IBackend backend)
     {
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
         try
         {
-            backend.FreeAllDeviceMemory();
+            if (CanSweepDevice) backend.FreeAllDeviceMemory();
+            else backend.TrimMemoryPool();
         }
         catch (Exception ex)
         {
@@ -460,7 +561,8 @@ internal sealed class AudioRuntime
     /// memory plan (<see cref="OutOfVramException.RetryCannotHelp"/>) and no other runner was there to make room.</summary>
     private bool EvictForRetry(IBackend backend, AudioJob job, Exception error)
     {
-        IReadOnlyList<string> evicted = UnloadOthers(backend, job);
+        if (_memory?.Retention == "keep") return false;
+        IReadOnlyList<string> evicted = UnloadOthers(backend, job, retry: true);
         if (evicted.Count == 0 && OutOfVramException.FindIn(error) is { RetryCannotHelp: true })
         {
             Logs.Warning($"[Audio] '{job.ModelKey}' ran out of VRAM at its smallest memory plan and no other unpinned model was resident; not retrying.");
@@ -490,6 +592,8 @@ internal sealed class AudioRuntime
     {
         try
         {
+            if (_memory?.Retention == "unload" && job.Cache.UnloadIfUnpinned(job.Key))
+                _lastKey = null;
             backend.FreeActivations();
             backend.TrimMemoryPool();
         }
@@ -517,12 +621,10 @@ internal sealed class AudioRuntime
     private static string Describe(IReadOnlyList<string> evicted) =>
         evicted.Count == 0 ? "nothing (no other unpinned model was resident)" : string.Join(", ", evicted);
 
-    /// <summary>Free host memory in KiB on Linux (<see cref="HostMemoryInfo.AvailableBytes"/>, capped by the cgroup), or -1 elsewhere or
-    /// when unreadable (no host eviction). Zero is a known, exhausted budget and counts as low.</summary>
-    private static long ReadAvailableMemoryKb()
+    /// <summary>Host room in KiB after competing loads, or -1 for unknown. Zero is a known, exhausted budget.</summary>
+    private long ReadAvailableMemoryKb()
     {
-        if (!OperatingSystem.IsLinux()) return -1;
-        long? bytes = HostMemoryInfo.AvailableBytes();
+        long? bytes = MemoryReservation.Available("host", HostRoomProbe());
         if (bytes is null) Logs.Debug("[Audio] Free host memory is unreadable; host-memory eviction disabled.");
         return bytes is { } b ? b / 1024 : -1;
     }

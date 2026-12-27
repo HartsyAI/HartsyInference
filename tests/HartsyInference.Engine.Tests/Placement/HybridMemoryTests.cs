@@ -1,0 +1,280 @@
+using System.Reflection;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Engine.Services;
+using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.ModelAssets.Gguf;
+
+namespace HartsyInference.Engine.Tests.Placement;
+
+/// <summary>Header fixture from unsloth/Qwen3.6-35B-A3B-GGUF a483e9e6cbd595906af30beda3187c2663a1118c, UD-Q4_K_XL.</summary>
+public sealed class HybridMemoryTests
+{
+    private const long GiB = 1L << 30;
+    private const long FileBytes = 22_360_456_160;
+
+    [Fact]
+    public void PackedAdmissionDoesNotChargeFullExpansion()
+    {
+        HybridMemoryProfile packed = Profile(true);
+        Assert.Equal(FileBytes - 10_990_048, packed.Mapped);
+        Assert.Equal(52.1, Math.Round(FileBytes * 2.5 / GiB, 1));
+        long ram = (long)(36.4 * GiB);
+        TextPlacement fit = Plan(packed, ram);
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.Equal(TextPlacementMode.Offload, fit.Mode);
+        Assert.True(fit.HostRequiredBytes < ram);
+        Assert.True(fit.CpuExperts);
+        TextPlacement impossible = Plan(packed, GiB);
+        Assert.False(impossible.Feasible);
+        Assert.Contains("host RAM", impossible.Reason);
+        Assert.Contains("Free", impossible.Reason);
+        HybridMemoryProfile expanded = Profile(false);
+        Assert.True(expanded.Conversion > 129 * GiB);
+        Assert.False(Plan(expanded, ram).Feasible);
+    }
+
+    [Fact]
+    public void MappedMissesAndCpuExecutionAreIndependent()
+    {
+        HybridMemoryProfile packed = Profile(true);
+        TextPlacement plan = Plan(packed, 8 * GiB, new MemoryPolicy { CpuCompute = "off", ExpertCacheRam = "128MiB" });
+        Assert.True(plan.Feasible, plan.Reason);
+        Assert.True(plan.StorageBacked);
+        Assert.False(plan.CpuExperts);
+        Assert.Equal(0L, plan.ExpertHostBudgetBytes);
+        TextPlacement roomy = Plan(packed, 36 * GiB, new MemoryPolicy { ExpertCacheRam = "128MiB" });
+        Assert.Equal(128L << 20, roomy.ExpertHostBudgetBytes);
+        Assert.False(Plan(packed, 8 * GiB, new MemoryPolicy { StorageOffload = "off" }).Feasible);
+        Assert.False(Plan(packed, 36 * GiB, new MemoryPolicy { CpuOffload = "off" }).Feasible);
+        Assert.False(Plan(packed, 36 * GiB, new MemoryPolicy { VramLimit = "1GiB" }).Feasible);
+    }
+
+    [Fact]
+    public void AModelSwitchCreditsOnlyMeasuredWeightsOfAnIdleLocalSlot()
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, SwitchBackend>();
+        TextDeviceSlot slot = new() { Backend = backend, LoadedPath = "old.gguf" };
+        Assert.Equal(2 * GiB, TextService.ReplaceableWeights(slot, "cuda:0", "new.gguf"));
+        Assert.Equal(0, TextService.ReplaceableWeights(slot, "cuda:1", "new.gguf"));
+        slot.EnterLease();
+        try
+        {
+            Assert.Equal(0, TextService.ReplaceableWeights(slot, "cuda:0", "new.gguf"));
+        }
+        finally
+        {
+            slot.ExitLease();
+        }
+        ((SwitchBackend)backend).WeightBytes = -1;
+        Assert.Equal(0, TextService.ReplaceableWeights(slot, "cuda:0", "new.gguf"));
+    }
+
+    public class SwitchBackend : DispatchProxy
+    {
+        internal long WeightBytes { get; set; } = 2 * GiB;
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
+        {
+            "get_DeviceKey" => "cuda:0",
+            nameof(IBackend.GetDeviceMemoryUsage) => new DeviceMemoryUsage(GiB, 12 * GiB, 9 * GiB, 6 * GiB, WeightBytes, GiB),
+            _ => throw new InvalidOperationException(targetMethod?.Name),
+        };
+    }
+
+    [Fact]
+    public void AllowListDoesNotPinTheEngineToItsInitialDevice()
+    {
+        using InferenceEngine engine = new("auto", new EngineOptions { Memory = new MemoryPolicy { Devices = ["cuda:2", "cuda:1"] } });
+        Assert.Equal("cuda:2", engine.BackendSelector);
+        Assert.Equal("auto", engine.RequestedBackend);
+        engine.SetBackend("cuda:1");
+        Assert.Equal("cuda:1", engine.RequestedBackend);
+        Assert.Throws<ArgumentException>(() => engine.SetBackend("cuda:0"));
+        Assert.Equal("cuda:1", engine.RequestedBackend);
+    }
+
+    [Fact]
+    public void ResidentCandidatesBeatOffloadAndTiesRetainThePrimary()
+    {
+        TextPlacement streamed = Plan(Profile(true), 8 * GiB);
+        TextPlacement resident = streamed with { Mode = TextPlacementMode.Gpu, StorageBacked = false, CpuExperts = false };
+        TextPlacement split = resident with { Mode = TextPlacementMode.Split };
+        Assert.True(TextService.PreferCandidate(resident, split));
+        Assert.True(TextService.PreferCandidate(split, streamed));
+        Assert.False(TextService.PreferCandidate(resident with { Feasible = false }, streamed));
+        Assert.False(TextService.PreferCandidate(streamed, streamed));
+        Assert.False(TextService.PreferCandidate(split, resident));
+    }
+
+    [Fact]
+    public void PoliciesCannotRelaxServerRestrictions()
+    {
+        MemoryPolicy server = new() { Devices = ["cuda:1", "cuda:2"], CpuCompute = "off", RamLimit = "8GiB", VramReserve = "2GiB" };
+        MemoryPolicy request = new() { Devices = ["cuda:2"], RamLimit = "12GiB", VramReserve = "512MiB" };
+        MemoryPolicy combined = MemoryPolicy.Resolve(server, request);
+        Assert.Equal(8 * GiB, combined.RamLimitBytes);
+        Assert.Equal(2 * GiB, combined.VramReserveBytes);
+        Assert.False(combined.AllowsCpuCompute);
+        Assert.Throws<ArgumentException>(() => MemoryPolicy.Resolve(server, request with { Devices = ["cuda:0"] }));
+        Assert.Throws<ArgumentException>(() => MemoryPolicy.Resolve(server, request with { CpuCompute = "on" }));
+        Assert.Throws<ArgumentException>(() => MemoryPolicy.Resolve(server, request with { Devices = ["cuda:1", "cuda:01"] }));
+        Assert.Throws<ArgumentException>(() => MemoryPolicy.Resolve(server, request with { RamLimit = "-2GiB" }));
+    }
+
+    [Fact]
+    public void SingleLargeLayerFailsEvenWhenAggregateFits()
+    {
+        TextPlacementDemand demand = new(9 * GiB, 0, 3, 0, 1) { LayerBytes = [GiB, 7 * GiB, GiB] };
+        TextPlacement split = TextPlacementPlanner.Plan(demand, [new("cuda:0", 7 * GiB), new("cuda:1", 7 * GiB)],
+            16 * GiB, TextPlacementMode.Split);
+        Assert.False(split.Feasible);
+        Assert.Equal(2, split.Stages!.Count);
+        Assert.Equal(split.Stages[0].EndLayer, split.Stages[1].StartLayer);
+    }
+
+    [Fact]
+    public void OnlyAnAutomaticCacheCanShrinkAfterAnUploadFailure()
+    {
+        TextPlacement plan = Plan(Profile(true), 36 * GiB);
+        OutOfVramException failure = new("upload");
+        MemoryPolicy retry = Assert.IsType<MemoryPolicy>(TextService.SmallerExpertCache(plan, new(), failure));
+        Assert.True(retry.ExpertCacheVramBytes < plan.ExpertBudgetBytes);
+        Assert.True(retry.ExpertCacheVramBytes >= TextPlacementPlanner.MinExpertBudgetBytes);
+        Assert.Null(TextService.SmallerExpertCache(plan, retry, failure));
+        Assert.Null(TextService.SmallerExpertCache(plan, new() { AllowFallback = false }, failure));
+        Assert.Null(TextService.SmallerExpertCache(plan, new(), new OperationCanceledException()));
+        Assert.Null(TextService.SmallerExpertCache(plan, new(), new InvalidDataException()));
+        Assert.Null(TextService.SmallerExpertCache(plan with { Mode = TextPlacementMode.Gpu }, new(), failure));
+    }
+
+    [Fact]
+    public void MissingRamAndExhaustedRamHaveDifferentDiagnoses()
+    {
+        HybridMemoryProfile profile = Profile(true);
+        TextPlacement Check(long? free) => TextPlacementProbe.PlanSnapshot(new(0, 0, 40, 0, 8192, 131072),
+            profile, [new("cuda:0", 24 * GiB)], TextPlacementMode.Auto, new(), free, 80 * GiB, 128);
+        Assert.True(Check(null).TelemetryMissing);
+        TextPlacement zero = Check(0);
+        Assert.False(zero.TelemetryMissing);
+        Assert.False(zero.Feasible);
+        Assert.Contains("host RAM", zero.Reason);
+    }
+
+    [Fact]
+    public void MixedFormatsOnlyPromoteUnsupportedProjectionsAndTiedStorageIsCountedOnce()
+    {
+        GgufTensorDescriptor[] tensors =
+        [
+            new() { Name = "token_embd.weight", Shape = new TensorShape(256, 256), DType = DType.Q4_K, GgufTypeId = 0, RelativeOffset = 0 },
+            new() { Name = "blk.0.attn_q.weight", Shape = new TensorShape(256, 256), DType = DType.Q5_K, GgufTypeId = 0, RelativeOffset = 0 },
+        ];
+        BackendCapabilities caps = new() { Name = "fixture", SupportsQuantized = true, QuantizedTypes = new HashSet<DType> { DType.Q4_K } };
+        HybridMemoryProfile profile = HybridMemoryProfile.Measure(tensors, caps, false, 0, 0, 0, 8192);
+        Assert.Equal(2L * 256 * 256 * sizeof(float), profile.Execution);
+        Assert.Equal(DType.Q4_K.ComputeByteCount(256 * 256) + 256 * 256 * sizeof(float), profile.DeviceWeights);
+    }
+
+    [Fact]
+    public void GraphicsAllocationsCanExhaustCommitWhilePhysicalRamFits()
+    {
+        HybridMemoryProfile facts = new(8 * GiB, 2 * GiB, GiB, 0, 6 * GiB, 0, 0, 0, 0, 0);
+        TextPlacement Check(long? commit) => TextPlacementProbe.PlanSnapshot(new(0, 0, 4, 0, 8192), facts,
+            [new("cuda:0", 12 * GiB)], TextPlacementMode.Auto, new(), 24 * GiB, commit, 16);
+        Assert.True(Check(null).Feasible);
+        TextPlacement denied = Check(8 * GiB);
+        Assert.False(denied.Feasible);
+        Assert.Contains("commit", denied.Reason);
+        Assert.Equal(9 * GiB, denied.CommitBytes);
+        Assert.True(Check(9 * GiB).Feasible);
+    }
+
+    [Fact]
+    public void CommitLimitsTheGpuExpertCacheBeforeRefusingAnAutomaticLoad()
+    {
+        HybridMemoryProfile facts = new(12 * GiB, 3 * GiB, GiB, 0, 2 * GiB, 10 * GiB, 0, 0, GiB, 0);
+        TextPlacement PlanMode(TextPlacementMode mode) => TextPlacementProbe.PlanSnapshot(new(0, 0, 4, 0, 8192), facts,
+            [new("cuda:0", 16 * GiB)], mode, new(), 32 * GiB, 9 * GiB, 16);
+        TextPlacement fit = PlanMode(TextPlacementMode.Auto);
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.Equal(TextPlacementMode.Offload, fit.Mode);
+        Assert.Equal(4 * GiB, fit.ExpertBudgetBytes);
+        Assert.Equal(0L, fit.ExpertHostBudgetBytes);
+        Assert.Equal(9 * GiB, fit.CommitBytes);
+        Assert.False(PlanMode(TextPlacementMode.Gpu).Feasible);
+    }
+
+    [Fact]
+    public void ColdAndWarmCachePeaksUseTheSameGrowthSchedule()
+    {
+        (long initial, long final, long simultaneous) = HybridMemoryProfile.CacheRows(8192, 32768, 8100, 5000);
+        Assert.Equal(8192, initial);
+        Assert.Equal(18432, final);
+        Assert.Equal(12288 + 18432, simultaneous);
+        HybridMemoryProfile facts = new(0, 0, final * 32, 0, 0, 0, 8, 32, 0, 0)
+        {
+            Growth = (initial, simultaneous),
+        };
+        TextPlacement plan = TextPlacementProbe.PlanSnapshot(new(0, 0, 4, 0, (int)final, 1), facts,
+            [new("cuda:0", 12 * GiB)], TextPlacementMode.Auto, new MemoryPolicy { RamReserve = "0" }, GiB, null, 8100);
+        Assert.True(plan.Feasible, plan.Reason);
+        Assert.Equal("KV growth", plan.HostPeakPhase);
+        Assert.Equal(simultaneous * 32, plan.HostRequiredBytes);
+        Assert.Equal(simultaneous * 8 + TextPlacementPlanner.ReserveBytes, plan.RequiredBytes);
+        Assert.Throws<ArgumentException>(() => HybridMemoryProfile.CacheRows(8192, 32768, 32000, 1024));
+    }
+
+    private static TextPlacement Plan(HybridMemoryProfile profile, long free, MemoryPolicy? policy = null) =>
+        TextPlacementProbe.PlanSnapshot(new TextPlacementDemand(0, 0, 40, 0, 8192, 131072), profile,
+            [new("cuda:0", 11 * GiB)], TextPlacementMode.Auto, MemoryPolicy.Resolve(null, policy), free, 80 * GiB, 128);
+
+    private static HybridMemoryProfile Profile(bool packed)
+    {
+        List<GgufTensorDescriptor> tensors = [];
+        void Add(string name, DType type, params long[] dims) =>
+            tensors.Add(new() { Name = name, DType = type, Shape = new TensorShape(dims), GgufTypeId = 0, RelativeOffset = 0 });
+
+        Add("token_embd.weight", DType.Q8_0, 2048, 248320);
+        Add("output.weight", DType.Q8_0, 2048, 248320);
+        Add("output_norm.weight", DType.F32, 2048);
+        for (int i = 0; i < 40; i++)
+        {
+            string p = $"blk.{i}.";
+            Add(p + "attn_norm.weight", DType.F32, 2048);
+            Add(p + "post_attention_norm.weight", DType.F32, 2048);
+            Add(p + "ffn_gate_inp.weight", DType.F32, 2048, 256);
+            Add(p + "ffn_gate_inp_shexp.weight", DType.F32, 2048);
+            Add(p + "ffn_down_exps.weight", i is 1 or 34 or 38 or 39 ? DType.Q6_K : DType.Q5_K, 512, 2048, 256);
+            Add(p + "ffn_down_shexp.weight", DType.Q8_0, 512, 2048);
+            foreach (string key in new[] { "gate", "up" })
+            {
+                Add(p + $"ffn_{key}_exps.weight", i == 1 ? DType.Q5_K : DType.Q4_K, 2048, 512, 256);
+                Add(p + $"ffn_{key}_shexp.weight", DType.Q8_0, 2048, 512);
+            }
+            if (i % 4 == 3)
+            {
+                Add(p + "attn_q.weight", DType.Q8_0, 2048, 8192);
+                Add(p + "attn_k.weight", DType.Q8_0, 2048, 512);
+                Add(p + "attn_v.weight", DType.Q8_0, 2048, 512);
+                Add(p + "attn_output.weight", DType.Q8_0, 4096, 2048);
+                Add(p + "attn_q_norm.weight", DType.F32, 256);
+                Add(p + "attn_k_norm.weight", DType.F32, 256);
+                continue;
+            }
+            Add(p + "attn_qkv.weight", DType.Q8_0, 2048, 8192);
+            Add(p + "attn_gate.weight", DType.Q8_0, 2048, 4096);
+            Add(p + "ssm_a", DType.F32, 32);
+            Add(p + "ssm_alpha.weight", DType.F32, 2048, 32);
+            Add(p + "ssm_beta.weight", DType.F32, 2048, 32);
+            Add(p + "ssm_conv1d.weight", DType.F32, 4, 8192);
+            Add(p + "ssm_dt.bias", DType.F32, 32);
+            Add(p + "ssm_norm.weight", DType.F32, 128);
+            Add(p + "ssm_out.weight", DType.Q8_0, 4096, 2048);
+        }
+        Assert.Equal(733, tensors.Count);
+        BackendCapabilities caps = new() { Name = "fixture", SupportsQuantized = packed };
+        return HybridMemoryProfile.Measure(tensors, caps, true, 30 * (4096 * 128 + 3 * 8192) * 4, 40 * 4096, 10 * 4096, 8192);
+    }
+}

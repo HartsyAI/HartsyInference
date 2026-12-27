@@ -54,7 +54,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Free-RAM-to-file-size ratio for the part of a GGUF a quantized-capable backend keeps compressed: those weights are read through
     /// the mmap, so only the file's own pages plus runtime overhead are needed. Quantized tensors outside the backend's supported set are
     /// dequantized to F32 and are added on top (<see cref="DequantizedHostBytes"/>).</summary>
-    private const double QuantizedResidentHeadroomMultiplier = 1.15;
+    internal const double QuantizedResidentHeadroomMultiplier = 1.15;
 
     /// <summary>How long <see cref="Unload"/> waits for an in-flight generation before giving up on a slot. Long enough to cover a full completion, bounded so a host's "free memory" call can never hang forever.</summary>
     private const int UnloadWaitSeconds = 120;
@@ -108,7 +108,9 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.DeploymentId);
-        string deviceKey = NormalizeDeviceKey(request.Device);
+        TextRequest loadRequest = ResolveAuto(request.Model.LocalPath,
+            new TextRequest { Messages = [], Device = request.Device, Memory = request.Memory }, preview: false);
+        string deviceKey = NormalizeDeviceKey(loadRequest.Device);
         DeploymentRecord record = BeginDeployment(request.DeploymentId, request.Model, deviceKey, out int attempt);
         TextDeviceSlot slot = _slots.GetOrAdd(deviceKey, static _ => new TextDeviceSlot());
         bool holdsDevice = false;
@@ -140,8 +142,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 {
                     await Task.Run(() =>
                     {
-                        using IDisposable gate = DeviceGate.AcquireAllOrdinals(LoadGateOrdinalsFor(slot, deviceKey, request.Model.LocalPath), cancel);
-                        LoadInto(slot, deviceKey, request.Model, new TextRequest { Messages = [] });
+                        using IDisposable gate = DeviceGate.AcquireAllOrdinals(LoadGateOrdinalsFor(slot, deviceKey, request.Model.LocalPath, loadRequest.Memory), cancel);
+                        LoadInto(slot, deviceKey, request.Model, loadRequest, cancel);
                     }, cancel).ConfigureAwait(false);
                 }
                 finally
@@ -461,7 +463,7 @@ public sealed partial class TextService : ITextService, IDisposable
         // Before the slot lock and the load: a request the image-to-SVG model cannot honour is refused without reading its weights.
         RefuseUnsupportedBeforeLoad(spec, request);
         // The tenant comes from the caller's identity when the request names none, so per-tenant state is keyed the same way for every route.
-        request = request with { TenantId = TenantContext.Resolve(request.TenantId) };
+        request = ResolveAuto(spec.LocalPath, request, preview: false) with { TenantId = TenantContext.Resolve(request.TenantId) };
         long diagnosticId = _engine.StartDiagnostics();
         string deviceKey = NormalizeDeviceKey(request.Device);
         TextDeviceSlot slot = _slots.GetOrAdd(deviceKey, static _ => new TextDeviceSlot());
@@ -529,8 +531,8 @@ public sealed partial class TextService : ITextService, IDisposable
         // have to construct a throwaway backend just to name its device.
         // Device gate INSIDE slot.Lock (gate is always innermost): an LLM slot and an image generation on the
         // same GPU are two backends on one device, state-isolated but not yet audited for concurrent execution.
-        using IDisposable gate = DeviceGate.AcquireAllOrdinals(LoadGateOrdinalsFor(slot, deviceKey, spec.LocalPath), cancel);
-        LoadInto(slot, deviceKey, spec, request);
+        using IDisposable gate = DeviceGate.AcquireAllOrdinals(LoadGateOrdinalsFor(slot, deviceKey, spec.LocalPath, request.Memory), cancel);
+        LoadInto(slot, deviceKey, spec, request, cancel);
         _engine.ReportDiagnostic(diagnosticId, Diagnostics.InferenceDiagnosticKind.ModelReady, backend: slot.Backend);
         // Refused before the route is chosen: the scheduler builds text-only input and would drop a video silently.
         if (slot.MossVl is null) RequireNoVideo(request);
@@ -569,6 +571,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 if ((request.ForcedTokenIds is not null || request.ReturnTokenScores) && (image is not null || slot.SsmPipeline is not null))
                     throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
                 if (slot.MossVl is null) RequireNoVideo(request);
+                using MemoryReservation? running = ReserveHybridRun(slot, request, cancel);
                 outcome = slot.DeepseekOcr is not null ? RunDeepseekOcr(slot, request, sink, cancel)
                     : slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
                     : image is not null && slot.HostReference is KimiK31TextModel kimi ? RunKimiVision(kimi, request, sink, cancel)
@@ -794,7 +797,7 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>Device bytes the plan keeps back from every stage's budget: the checkpoint's own sizes undercount what a load uploads (a packed
     /// matrix the trunk widens, the backend's scratch), so a stage that only just fits would be refused at placement instead of caching.</summary>
-    private const long Qwen4PlanSlackBytes = 512L << 20;
+    internal const long Qwen4PlanSlackBytes = 512L << 20;
 
     /// <summary>The device bytes of a qwen4exp checkpoint, split into each layer's dense weights, each layer's routed experts and lm_head. Skips what never
     /// goes to a device (the token embedding, read by row, and the per-layer table). The gated-residual tensors (<c>hc_*</c>, <c>output_hc_*</c>) are
@@ -1314,9 +1317,7 @@ public sealed partial class TextService : ITextService, IDisposable
             Qwen3VlEncoder vision = slot.SpliceVision as Qwen3VlEncoder ?? throw new InvalidOperationException("The SSM backbone's vision tower must be Qwen3-VL; LoadVisionInto refuses any other projector.");
             using Tensor px = vision.PreprocessImage(image.Rgb, image.Width, image.Height);
             // The turn tail comes from the loaded model's own template, so its switch decides the think prefix (no constant here).
-            string turnTail = slot.SsmModel.Template is JinjaChatTemplate jinja
-                ? jinja.TurnTailAfterUser(slot.SsmModel.Tokenizer, request.EnableThinking)
-                : "<|im_end|>\n<|im_start|>assistant\n";
+            string turnTail = VisionTail(slot.SsmModel.Template, slot.SsmModel.Tokenizer, request);
             reasoningOpen = Qwen35VlGenerator.ReasoningOpen(turnTail);
             gen = new Qwen35VlGenerator((Qwen35Model)slot.SsmModel.Model, slot.SsmModel.Tokenizer, vision, slot.Backend!)
                 .Generate(px, question, maxTokens, sampling, turnTail);
@@ -1565,7 +1566,8 @@ public sealed partial class TextService : ITextService, IDisposable
     /// weights resident and attaches one <see cref="MoeExpertOffload"/> sized from its budget: the experts fill the VRAM the dense weights leave, the rest
     /// run on the host from the mapped checkpoint (page cache, so host RAM first, then storage). No expert is ever uploaded per call. Each stage also
     /// keeps room for its full-attention layers' caches, which every new sequence preallocates for <paramref name="contextTokens"/>.</summary>
-    private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices, int contextTokens)
+    private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices, int contextTokens, MemoryPolicy policy,
+        TextPlacement? selected = null)
     {
         DisposeStageBackends(slot);
         using GgufLoader header = new();
@@ -1584,9 +1586,31 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             foreach (string device in shardDevices) backends.Add(CreateBackendFor(device));
             budgets = BudgetsFor(backends);
-            (plan, offloaded, expertBudgets, perLayerDense, perLayerExpert, headBytes) = PlanQwen4SplitFor(header, layers, shardDevices, budgets, contextTokens);
+            for (int i = 0; i < budgets.Length; i++)
+            {
+                budgets[i] = Math.Min(budgets[i], policy.VramLimitBytes ?? long.MaxValue);
+                budgets[i] -= Math.Max(0, (policy.VramReserveBytes ?? 0) - Qwen4PlanSlackBytes);
+                if (budgets[i] <= 0) throw new OutOfVramException($"No usable VRAM on {shardDevices[i]} after the requested reserve.");
+            }
+            if (selected?.Qwen4Stages is { } stagesSelected)
+            {
+                (plan, offloaded, expertBudgets, perLayerDense, perLayerExpert, headBytes) = stagesSelected;
+                for (int i = 0; i < budgets.Length; i++)
+                {
+                    TextDeviceBudget cost = selected.DeviceBudgets![i];
+                    long current = backends[i].FreeMemoryBytes();
+                    if (cost.RequiredBytes > current)
+                        throw new OutOfVramException($"Qwen4 stage {cost.Device} needs {cost.RequiredBytes - current:N0} more bytes after opening the backend.");
+                }
+            }
+            else
+            {
+                (plan, offloaded, expertBudgets, perLayerDense, perLayerExpert, headBytes) = PlanQwen4SplitFor(header, layers, shardDevices, budgets, contextTokens);
+            }
             if (offloaded.Any(static b => b))
             {
+                if (!policy.AllowsCpuOffload || !policy.AllowsCpuCompute || !policy.AllowsStorage)
+                    throw new NotSupportedException("These Qwen4 stages require mapped expert offload with CPU misses.");
                 // Fail before any weight is read: the planner's route refuses this combination, and an explicit device
                 // list must not discover it at the first host miss, after a multi-GB load across every card.
                 string? hostReason = TextPlacementDemandReader.ExpertsHostReason(
@@ -1665,8 +1689,11 @@ public sealed partial class TextService : ITextService, IDisposable
         string[] stageLines = Qwen4StageLines(plan, offloaded, expertBudgets, budgets, perLayerDense, perLayerExpert, headBytes, out long cacheBytes,
             out long requiredBytes);
         foreach (string line in stageLines) Logs.Info($"[TextService] Qwen4 {line}");
-        slot.PlannedPlacement = new TextPlacement(TextPlacementMode.Split, Feasible: true, shardDevices, cacheBytes, requiredBytes, budgets.Sum(),
-            $"Split across {string.Join(" and ", shardDevices)}: {string.Join("; ", stageLines)}.");
+        slot.PlannedPlacement = selected ?? new TextPlacement(TextPlacementMode.Split, Feasible: true, shardDevices, cacheBytes, requiredBytes, budgets.Sum(),
+            $"Split across {string.Join(" and ", shardDevices)}: {string.Join("; ", stageLines)}.")
+        {
+            CpuExperts = expertsOffloaded, StorageBacked = expertsOffloaded, Stages = plan, ContextTokens = contextTokens,
+        };
         string ranges = string.Join(", ", plan.Select(s => $"{s.Device} [{s.StartLayer},{s.EndLayer})"));
         Logs.Info($"[TextService] Loaded GGUF Qwen4 '{Path.GetFileName(path)}' split across {ranges}"
             + (expertsOffloaded ? ", resident stages routed on the device, others with per-stage expert offload." : ", every routed expert resident."));
@@ -2026,7 +2053,97 @@ public sealed partial class TextService : ITextService, IDisposable
         return plan;
     }
 
-    private void LoadInto(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request)
+    private void LoadInto(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, CancellationToken cancel = default)
+    {
+        MemoryPolicy policy = request.Memory ?? MemoryPolicy.Resolve(_engine.MemoryPolicy, null);
+        request = request with { Memory = policy };
+        foreach (string key in ResolveShardDevices(deviceKey)) MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(key), policy);
+        foreach (string key in deviceKey.Split('+')) MemoryDevices.RequireAllowed(key, policy);
+        if (!policy.AllowsMultiGpu && ResolveShardDevices(deviceKey).Length > 1)
+            throw new ArgumentException("The requested placement uses multiple devices while multi-GPU is disabled.");
+        if (spec.LocalPath is string location && KeepsLoadedModel(slot, location, hfDirectory: Directory.Exists(location)) && slot.PlannedPlacement is { } loaded)
+        {
+            ValidateReuse(loaded, policy, request);
+        }
+        for (int attempt = 0; ; attempt++)
+        {
+            TextPlacement? attempted = null;
+            try
+            {
+                cancel.ThrowIfCancellationRequested();
+                LoadCore(slot, deviceKey, spec, request, policy, cancel, ref attempted);
+                return;
+            }
+            catch (Exception error)
+            {
+                // Nothing has generated a token yet. Refuse to retry a warm model or a scheduler with outstanding work.
+                if (slot.LoadedPath is not null || slot.HasLeases) throw;
+                UnloadSlot(slot, reclaim: true);
+                cancel.ThrowIfCancellationRequested();
+                if (attempt != 0 || SmallerExpertCache(attempted, policy, error) is not { } retry) throw;
+                policy = retry;
+                request = request with { Memory = retry };
+                Logs.Warning($"[TextService] Expert upload ran out of VRAM. Replanning once with {retry.ExpertCacheVramBytes >> 20} MiB of expert cache.");
+            }
+        }
+    }
+
+    /// <summary>Resolve before choosing a slot, and use the same selection for request-aware previews.</summary>
+    internal static TextRequest ResolveMemory(TextRequest request, MemoryPolicy? server, string primary)
+    {
+        if (request.Memory is null && server is null) return request;
+        MemoryPolicy policy = MemoryPolicy.Resolve(server, request.Memory);
+        string device = request.Device ?? policy.PrimaryDevice
+            ?? (policy.Devices is { } permitted && !permitted.Contains(BackendFactory.CanonicalDeviceKey(primary))
+                ? permitted[0] : primary);
+        string[] devices = device.Split('+').Select(BackendFactory.CanonicalDeviceKey).ToArray();
+        foreach (string key in devices) MemoryDevices.RequireAllowed(key, policy);
+        if (devices.Length > 1 && (!policy.AllowsMultiGpu || policy.Mode == "gpu"))
+            throw new ArgumentException("A composite device conflicts with single-GPU placement.");
+        if (policy.PrimaryDevice is not null && policy.PrimaryDevice != devices[0])
+            throw new ArgumentException("Device selection conflicts with the requested primary GPU.");
+        if (request.AlwaysFreeMemory is bool free && (free && policy.Retention == "keep" || !free && policy.Retention == "unload"))
+            throw new ArgumentException("AlwaysFreeMemory conflicts with the requested retention policy.");
+        string? mode = policy.Mode;
+        if (policy.SplitRatios is not null || policy.SplitMode == "layer") mode = "split";
+        if (mode is not null && request.Placement is not null && TextPlacementModes.Parse(request.Placement) != TextPlacementMode.Auto
+            && TextPlacementModes.Parse(request.Placement) != TextPlacementModes.Parse(mode))
+            throw new ArgumentException("The requested placement conflicts with the memory policy.");
+        return request with
+        {
+            Memory = policy,
+            Device = device,
+            Placement = mode ?? request.Placement,
+            AlwaysFreeMemory = policy.Retention switch { "unload" => true, "keep" => false, _ => request.AlwaysFreeMemory },
+        };
+    }
+
+    internal static void ValidateReuse(TextPlacement loaded, MemoryPolicy policy, TextRequest request)
+    {
+        foreach (string key in loaded.Devices) MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(key), policy);
+        TextPlacementMode mode = TextPlacementModes.Parse(request.Placement);
+        if ((!policy.AllowsMultiGpu && loaded.Devices.Count > 1) || (!policy.AllowsCpuCompute && loaded.CpuExperts)
+            || (!policy.AllowsCpuOffload && loaded.Mode == TextPlacementMode.Offload) || (!policy.AllowsStorage && loaded.StorageBacked)
+            || (mode != TextPlacementMode.Auto && mode != loaded.Mode) || loaded.ExpertBudgetBytes > policy.ExpertCacheVramBytes
+            || loaded.HostRequiredBytes > policy.RamLimitBytes
+            || (loaded.Mode != TextPlacementMode.Cpu && (loaded.DeviceBudgets is { } budgets
+                ? budgets.Any(b => b.RequiredBytes > policy.VramLimitBytes) : loaded.RequiredBytes > policy.VramLimitBytes))
+            || loaded.ExpertHostBudgetBytes > policy.PinnedRamLimitBytes
+            || loaded.ExpertHostBudgetBytes > policy.ExpertCacheRamBytes)
+            throw new HartsyInferenceException("The loaded placement conflicts with this request. Unload the idle model before changing placement.");
+    }
+
+    internal static MemoryPolicy? SmallerExpertCache(TextPlacement? plan, MemoryPolicy policy, Exception error)
+    {
+        if (error is not OutOfVramException { RetryCannotHelp: false } || policy.AllowFallback == false || policy.ExpertCacheVram is not null
+            || plan is not { Mode: TextPlacementMode.Offload, Feasible: true }
+            || plan.ExpertBudgetBytes <= TextPlacementPlanner.MinExpertBudgetBytes) return null;
+        long limit = Math.Max(TextPlacementPlanner.MinExpertBudgetBytes, plan.ExpertBudgetBytes / 2);
+        return policy with { ExpertCacheVram = limit.ToString(CultureInfo.InvariantCulture) };
+    }
+
+    private void LoadCore(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, MemoryPolicy policy,
+        CancellationToken cancel, ref TextPlacement? attempted)
     {
         string? path = spec.LocalPath;
         if (string.IsNullOrEmpty(path))
@@ -2071,8 +2188,38 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         string[] shardDevices = ResolveShardDevices(deviceKey);
         ValidateShardDevices(shardDevices);
-        UnloadSlot(slot, reclaim: true);
         string architecture0 = PeekArchitecture(path);
+        bool hybrid = HybridMemoryProfile.Handles(architecture0);
+        bool qwen4 = string.Equals(architecture0, Qwen4GgufArchitecture, StringComparison.Ordinal);
+        bool singleDeviceOnly = SingleDeviceOnly(architecture0);
+        if (hybrid && (shardDevices.Length > 1 || _engine.Placement.TensorParallelDegree > 1))
+            throw new NotSupportedException($"{architecture0} has no multi-device executor.");
+        if (qwen4 && (shardDevices.Length > 1 || policy.Mode == "split")
+            && (policy.SplitRatios is not null || policy.ExpertCacheRam is not null || policy.ExpertCacheVram is not null || policy.PinnedRamLimit is not null))
+            throw new NotSupportedException("The Qwen4 stage planner sizes its own expert caches and layer ratios.");
+        bool genericSplit = !singleDeviceOnly && shardDevices.Length >= 2
+            && _engine.Placement.TensorParallelDegree <= 1 && shardDevices.All(static d => BackendFactory.Kind(d) == "cuda");
+        long replaceable = genericSplit ? 0 : ReplaceableWeights(slot, deviceKey, path);
+        TextPlacement? placement = genericSplit
+            ? PlanFixedSplit(path, request, shardDevices, deviceKey.Contains('+') ? null : _engine.Placement.ShardRatios)
+            : (hybrid && deviceKey == "cpu") || ((hybrid || !singleDeviceOnly)
+                && architecture0 != LLM.Models.MossVl.MossVlConfig.ModelType && PlacementApplies(deviceKey, path))
+                ? PlanPlacement(deviceKey, path, request, replaceable: replaceable) : null;
+        if (placement is { Feasible: false }) throw new HartsyInferenceException(placement.Reason);
+        TextPlacement? hybridPlan = hybrid ? placement : null;
+        if (!qwen4) attempted = placement;
+        cancel.ThrowIfCancellationRequested();
+        UnloadSlot(slot, reclaim: true);
+        if (placement is not null && replaceable > 0)
+        {
+            // The previous estimate was conditional on releasing this slot. The driver may keep
+            // allocations or another process may take the freed memory. Only live readings can admit.
+            cancel.ThrowIfCancellationRequested();
+            placement = PlanPlacement(deviceKey, path, request);
+            if (!placement.Feasible) throw new HartsyInferenceException(placement.Reason);
+            if (hybrid) hybridPlan = placement;
+            if (!qwen4) attempted = placement;
+        }
         // MOSS-VL's cross-attention decoder and in-file vision tower have their own loader; it runs on one device.
         if (string.Equals(architecture0, LLM.Models.MossVl.MossVlConfig.ModelType, StringComparison.Ordinal))
         {
@@ -2084,8 +2231,6 @@ public sealed partial class TextService : ITextService, IDisposable
         // TP config would silently layer-split, pass token parity AND the both-cards VRAM check, and read
         // as green while testing nothing (the DiT-mosaic lesson).
         int tpDegree = _engine.Placement.TensorParallelDegree;
-        bool singleDeviceOnly = SingleDeviceOnly(architecture0);
-        bool qwen4 = string.Equals(architecture0, Qwen4GgufArchitecture, StringComparison.Ordinal);
         if (tpDegree > 1 && !deviceKey.Contains('+') && shardDevices.Length == tpDegree && !singleDeviceOnly
             && !SsmLanguageModel.IsSsmArchitecture(architecture0))
         {
@@ -2093,12 +2238,12 @@ public sealed partial class TextService : ITextService, IDisposable
             LoadTensorParallel(slot, path, request, shardDevices);
             return;
         }
-        if (shardDevices.Length >= 2 && qwen4)
+        if (shardDevices.Length >= 2 && qwen4 && !genericSplit)
         {
-            LoadQwen4Split(slot, path, shardDevices, PlannedContextTokens(request));
+            LoadQwen4Split(slot, path, shardDevices, PlannedContextTokens(request), policy);
             return;
         }
-        if (shardDevices.Length >= 2 && tpDegree <= 1 && !singleDeviceOnly)
+        if (shardDevices.Length >= 2 && tpDegree <= 1 && !singleDeviceOnly && !genericSplit)
         {
             EnsureRamHeadroomFor(path, dequantizesEverything: false);
             LoadSharded(slot, deviceKey, path, request, shardDevices);
@@ -2106,25 +2251,25 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         // The placement planner decides a GGUF on one CUDA device before any backend is built, so a split or a refusal never
         // creates a backend it then throws away.
-        TextPlacement? placement = null;
-        if (PlacementApplies(deviceKey, path) && !singleDeviceOnly)
+        if (placement is not null)
         {
-            placement = PlanPlacement(deviceKey, path, request);
             Logs.Info($"[TextService] Placement for '{Path.GetFileName(path)}': {placement.Mode} on {placement.DeviceKey}. {placement.Reason}");
             if (!placement.Feasible)
                 throw new HartsyInferenceException($"Cannot load '{Path.GetFileName(path)}': {placement.Reason}");
             if (placement.Mode == TextPlacementMode.Split)
             {
+                using MemoryReservation splitReservation = ReserveSplit(placement, policy, cancel);
                 if (qwen4)
                 {
-                    LoadQwen4Split(slot, path, [.. placement.Devices], PlannedContextTokens(request));
+                    if (placement.CpuExperts) Logs.Warning($"[TextService] Qwen4 may read cold experts from storage. {placement.Reason}");
+                    LoadQwen4Split(slot, path, [.. placement.Devices], PlannedContextTokens(request), policy, placement);
                 }
                 else
                 {
-                    EnsureRamHeadroomFor(path, dequantizesEverything: false);
-                    LoadSharded(slot, placement.DeviceKey, path, request, [.. placement.Devices], preloadPlannedStages: true);
+                    LoadSharded(slot, placement.DeviceKey, path, request, [.. placement.Devices], preloadPlannedStages: true,
+                        plannedStages: placement.Stages);
                 }
-                slot.PlannedPlacement = placement;
+                if (!qwen4) slot.PlannedPlacement = placement;
                 slot.PlacementRequested = request.Placement;
                 return;
             }
@@ -2171,7 +2316,17 @@ public sealed partial class TextService : ITextService, IDisposable
         bool ssmCpuExpansion = ssm && !backend.Capabilities.SupportsQuantized;
         // The Qwen4 trunk keeps its quantized matrices packed on a CUDA device and its PLE table packed on the host, so it is not dequantized
         // on the way in: only the CPU route expands it, and that expansion is what the guard reads.
-        if (qwen4 && !ssmCpuExpansion) EnsureRamHeadroomForQwen4(path);
+        if (hybrid && hybridPlan is null && deviceKey.StartsWith("vulkan:", StringComparison.Ordinal))
+        {
+            placement = hybridPlan = PlanPlacement(deviceKey, path, request, backend);
+            if (!hybridPlan.Feasible) throw new HartsyInferenceException(hybridPlan.Reason);
+        }
+        using MemoryReservation? reservation = placement is null ? null : ReserveSingle(placement, policy, backend, cancel);
+        if (placement is not null)
+        {
+            if (placement.Mode == TextPlacementMode.Offload) Logs.Warning($"[TextService] {placement.Reason}");
+        }
+        else if (qwen4 && !ssmCpuExpansion) EnsureRamHeadroomForQwen4(path);
         else EnsureRamHeadroomFor(path, dequantizesEverything: (dequantize && keepQuantized is null) || (ssm && !ssmCpuExpansion), keepQuantized, expandQuantizedToF32: ssmCpuExpansion);
         if (LoopedLanguageModel.IsLoopedArchitecture(architecture))
         {
@@ -2183,13 +2338,25 @@ public sealed partial class TextService : ITextService, IDisposable
             // A backend with no quantized multiply (the CPU) takes the F32 expansion; quantized backends keep the packed weights.
             // A device load preallocates each sequence's attention caches for the planned context; the CPU grows them as it goes.
             int reservedContext = qwen4 && !backend.Device.IsCpu ? PlannedContextTokens(request) : 0;
-            SsmLanguageModel? residentQwen4 = qwen4 ? TryLoadQwen4Resident(path, backend, placement, reservedContext) : null;
+            SsmLanguageModel? residentQwen4 = qwen4 ? TryLoadQwen4Resident(path, backend, placement, reservedContext,
+                policy.AllowFallback != false && policy.AllowsCpuOffload && policy.AllowsCpuCompute && policy.AllowsStorage
+                    && TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value) == TextPlacementMode.Auto) : null;
             bool qwen4Resident = residentQwen4 is not null;
             slot.SsmModel = residentQwen4 ?? (qwen4
                 ? SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions { ReservedContextTokens = reservedContext, ContextSetByUser = ContextSetByUser })
                 : SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend));
             if (slot.SsmModel.Model is Qwen4SsmModel qwen4Model) Logs.Info($"[TextService] {qwen4Model.Trunk.DescribeContextReserve()}");
-            slot.SsmPipeline = new SsmGenerationPipeline(slot.SsmModel.Model, slot.SsmModel.Tokenizer, backend, slot.SsmModel.Template);
+            if (hybridPlan is not null && !backend.Device.IsCpu && slot.SsmModel.Model is Qwen35Model trunk)
+            {
+                if (hybridPlan.Mode == TextPlacementMode.Offload)
+                {
+                    slot.CacheWeightCastsApplied = false;
+                    slot.ExpertOffloads.Add(AttachPlannedExperts(backend, trunk, trunk.EnumerateWeightGroups(false), hybridPlan));
+                }
+                else backend.PreloadWeightGroups(trunk.EnumerateWeightGroups());
+            }
+            slot.SsmPipeline = new SsmGenerationPipeline(slot.SsmModel.Model, slot.SsmModel.Tokenizer, backend,
+                slot.SsmModel.Template, preload: hybridPlan is null);
             // SSM has its own loader with no EnumerateWeights/redundant-split concept at all.
             slot.PreloadRedundantWeightSplitsApplied = null;
             slot.LoadedPath = path;
@@ -2276,11 +2443,13 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>The ordinals a load gates. A load the placement planner decides may land on any CUDA device, so it gates them
     /// all for the load; generations afterwards gate only the devices the model ended up on.</summary>
-    private IEnumerable<int> LoadGateOrdinalsFor(TextDeviceSlot slot, string deviceKey, string? path)
+    private IEnumerable<int> LoadGateOrdinalsFor(TextDeviceSlot slot, string deviceKey, string? path, MemoryPolicy? policy)
     {
         if (path is null || !PlacementApplies(deviceKey, path) || KeepsLoadedModel(slot, path, hfDirectory: false))
             return GateOrdinalsFor(slot, deviceKey);
         int primary = GateOrdinalFor(deviceKey);
+        if (policy is { AllowsMultiGpu: false } or { Mode: "gpu" or "offload" }) return [primary];
+        if (policy?.Devices is { } allowed) return allowed.Select(GateOrdinalFor).Append(primary).Distinct();
         int count;
         try
         {
@@ -2305,9 +2474,75 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>Plans where the GGUF at <paramref name="path"/> runs, from its header and the devices' free memory now. The
     /// request's own device comes first; the other CUDA devices follow, most free memory first.</summary>
-    private static TextPlacement PlanPlacement(string deviceKey, string path, TextRequest request) =>
+    internal static TextPlacement PlanPlacement(string deviceKey, string path, TextRequest request, IBackend? backend = null, long replaceable = 0) =>
         TextPlacementProbe.PlanGguf(path, deviceKey, TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value),
-            PlannedContextTokens(request), request.PreloadRedundantWeightSplits ?? true);
+            PlannedContextTokens(request), request.PreloadRedundantWeightSplits ?? true, request, request.Memory ?? new MemoryPolicy(), backend,
+            replaceable: replaceable) with { ReplaceableDeviceBytes = replaceable };
+
+    private static long AdditionalReserve(MemoryPolicy memory) =>
+        Math.Max(0, (memory.VramReserveBytes ?? 0) - TextPlacementPlanner.ReserveBytes);
+
+    private static MemoryReservation ReserveSplit(TextPlacement plan, MemoryPolicy policy, CancellationToken cancel)
+    {
+        List<MemoryClaim> claims =
+        [
+            new("host", plan.HostRequiredBytes ?? 0, HostMemoryInfo.LoadRoomBytes()),
+            new("commit", OperatingSystem.IsWindows() ? plan.CommitBytes : 0, HostMemoryInfo.AvailableCommitBytes()),
+        ];
+        foreach (TextDeviceBudget stage in plan.DeviceBudgets ?? [])
+        {
+            long? free = CudaTopology.ProbeDevice(BackendFactory.ParseOrdinal(stage.Device))?.FreeMemoryBytes;
+            claims.Add(new MemoryClaim(stage.Device, checked(stage.RequiredBytes + (plan.Qwen4Stages is null ? AdditionalReserve(policy) : 0)), free));
+        }
+        return MemoryReservation.Acquire(claims, cancel);
+    }
+
+    internal static TextPlacement PlanFixedSplit(string path, TextRequest request, string[] devices, IReadOnlyList<float>? ratios)
+    {
+        MemoryPolicy policy = request.Memory ?? new MemoryPolicy();
+        if (TextPlacementModes.Parse(request.Placement) is TextPlacementMode.Gpu or TextPlacementMode.Offload)
+            throw new ArgumentException("A composite selector requires a layer split.");
+        string[] keys = devices.Select(BackendFactory.CanonicalDeviceKey).ToArray();
+        foreach (string key in keys) MemoryDevices.RequireAllowed(key, policy);
+        if (policy.SplitRatios is not null && policy.Devices?.SequenceEqual(keys) != true)
+            throw new ArgumentException("The stage order must match the devices specified for the ratios.");
+        return TextPlacementProbe.PlanGguf(path, keys[0], TextPlacementMode.Split, PlannedContextTokens(request),
+            false, request, policy with { Devices = keys, SplitRatios = policy.SplitRatios ?? ratios }, requireAllDevices: true);
+    }
+
+    private static MemoryReservation ReserveSingle(TextPlacement plan, MemoryPolicy policy, IBackend backend, CancellationToken cancel) =>
+        MemoryReservation.Acquire([
+            new MemoryClaim("host", plan.HostRequiredBytes ?? 0, HostMemoryInfo.LoadRoomBytes()),
+            new MemoryClaim("commit", OperatingSystem.IsWindows() ? plan.CommitBytes : 0, HostMemoryInfo.AvailableCommitBytes()),
+            new MemoryClaim(plan.DeviceKey, backend.Device.IsCpu ? 0 : checked(plan.RequiredBytes + AdditionalReserve(policy)), backend.Device.IsCpu ? null : backend.FreeMemoryBytes()),
+        ], cancel);
+
+    private static MoeExpertOffload AttachPlannedExperts(IBackend backend, IExpertOffloadTarget target,
+        IEnumerable<IReadOnlyList<Tensor>> dense, TextPlacement plan)
+    {
+        if (!plan.CpuExperts)
+        {
+            backend.CacheWeightCasts = false;
+            backend.PreloadWeightGroups(dense);
+        }
+        MoeExpertOffload offload = plan.CpuExperts
+            ? ExpertOffloadSetup.Attach(backend, target, dense, plan.ExpertBudgetBytes, "[TextService]")
+            : ExpertOffloadSetup.AttachDeviceOnly(backend, target, plan.ExpertBudgetBytes, "[TextService]");
+        try
+        {
+            if (plan.ExpertHostBudgetBytes is long cap && offload.CacheBase is CudaExpertCache cache)
+            {
+                if (!plan.CpuExperts) cache.HostCopyCapBytes = cap;
+                cache.LimitHostCopies(cap);
+            }
+            return offload;
+        }
+        catch
+        {
+            offload.Dispose();
+            throw;
+        }
+    }
 
     /// <summary>Whether the load's context is the user's <c>vram.textContextTokens</c> rather than planned from the loading request.</summary>
     private static bool ContextSetByUser => EngineKnobs.TextContextTokens.Value > 0;
@@ -2325,7 +2560,7 @@ public sealed partial class TextService : ITextService, IDisposable
         int set = EngineKnobs.TextContextTokens.Value;
         if (set > 0) return set;
         long chars = (request.SystemPrompt?.Length ?? 0) + request.Messages.Sum(static m => (long)(m.Content?.Length ?? 0));
-        long tokens = chars / 3 + 64 + Math.Clamp(request.MaxTokens, 0, PlannedReplyAllowance);
+        long tokens = (request.RawTokenIds?.Count ?? (chars / 3 + 64)) + Math.Clamp(request.MaxTokens, 0, PlannedReplyAllowance);
         return (int)Math.Clamp(tokens, TextPlacementPlanner.MinContextTokens, 1 << 20);
     }
 
@@ -2399,8 +2634,8 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         GenericTransformer transformer = slot.Model!.Transformer;
         slot.CacheWeightCastsApplied = false;
-        return ExpertOffloadSetup.Attach(backend, transformer, transformer.EnumerateWeightGroups(preloadRedundantSplits, includeExperts: false),
-            placement.ExpertBudgetBytes, "[TextService]");
+        return AttachPlannedExperts(backend, transformer,
+            transformer.EnumerateWeightGroups(preloadRedundantSplits, includeExperts: false), placement);
     }
 
     /// <summary>Rounds an expert cache size down to a multiple of 256 MiB so two loads of one model split experts between device and host alike.</summary>
@@ -2425,7 +2660,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// says so. The load checks the device budget over every weight, the gated-residual tensors included, before it uploads anything; a refusal or a failed upload frees
     /// what reached the device, and this returns null (after logging why) so the caller loads with the expert offload instead. Returns the
     /// model when the resident load took.</summary>
-    private static SsmLanguageModel? TryLoadQwen4Resident(string path, IBackend backend, TextPlacement? placement, int reservedContext)
+    private static SsmLanguageModel? TryLoadQwen4Resident(string path, IBackend backend, TextPlacement? placement, int reservedContext, bool fallback)
     {
         if (!UsesResidentQwen4Experts(placement?.Mode, EngineKnobs.Qwen4ExpertCacheMb.Value, backend is CudaBackend)) return null;
         try
@@ -2434,7 +2669,7 @@ public sealed partial class TextService : ITextService, IDisposable
             Logs.Info("[TextService] Qwen4 load: resident weights, device-routed experts (no expert offload).");
             return model;
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (fallback && ex is not OperationCanceledException && OutOfVramException.FindIn(ex) is not null)
         {
             Logs.Warning($"[TextService] Qwen4 resident load refused ({ex.Message}); loading with the expert offload instead.");
             return null;
@@ -2496,6 +2731,8 @@ public sealed partial class TextService : ITextService, IDisposable
             MoeExpertOffload offload = ExpertOffloadSetup.Attach(backend, trunk,
                 trunk.EnumerateStageDenseGroups(0, trunk.Config.NumLayers, last: true), budget, "[TextService] Qwen4");
             slot.ExpertOffloads.Add(offload);
+            if (placement?.ExpertHostBudgetBytes is long cap && offload.CacheBase is CudaExpertCache cache)
+                cache.LimitHostCopies(cap);
             slot.CacheWeightCastsApplied = false;
         }
         catch
@@ -2532,7 +2769,7 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>Layer-split load: plans layer ranges across <paramref name="shardDevices"/> (explicit engine ratios win, else free-VRAM proportional), builds one backend per stage (slot-owned), and hands the placement to the pipeline. VRAM pooling — a model larger than any single card runs across them. The vision sidecar loads the same as the unsharded path (<see cref="LoadVisionInto"/>): both VLM generators (<see cref="MllamaGenerator"/>'s per-stage cross-attention-state peer copy, <see cref="MultimodalGenerator"/>'s plain staged embeds handoff) drive <see cref="GenericTransformer.ForwardEmbedsStaged"/> across the full placement rather than the single last-stage backend, so the split is preserved for image questions too. SSM never reaches here (layer-split isn't offered for recurrent architectures).</summary>
     private void LoadSharded(TextDeviceSlot slot, string deviceKey, string path, TextRequest request, string[] shardDevices,
-        bool preloadPlannedStages = false)
+        bool preloadPlannedStages = false, IReadOnlyList<LlmStagePlan>? plannedStages = null)
     {
         DisposeStageBackends(slot);
         bool lowVram = !string.IsNullOrEmpty(request.LowVramQuant);
@@ -2544,13 +2781,19 @@ public sealed partial class TextService : ITextService, IDisposable
             totalBytes += Tensor.ComputeByteSize(t.Shape, t.DType);
         }
         IReadOnlyList<float>? ratios = deviceKey.Contains('+') ? null : _engine.Placement.ShardRatios;
-        IReadOnlyList<LlmStagePlan> plan = PlacementPlanner.LlmSplitPlan(
+        IReadOnlyList<LlmStagePlan> plan = plannedStages ?? PlacementPlanner.LlmSplitPlan(
             shardDevices, ratios, layers, totalBytes / Math.Max(1, layers));
 
         List<LlmStage> stages = new(plan.Count);
-        foreach (LlmStagePlan stagePlan in plan)
+        try
         {
-            stages.Add(new LlmStage(CreateBackendFor(stagePlan.Device), stagePlan.StartLayer, stagePlan.EndLayer));
+            foreach (LlmStagePlan stagePlan in plan)
+                stages.Add(new LlmStage(CreateBackendFor(stagePlan.Device), stagePlan.StartLayer, stagePlan.EndLayer));
+        }
+        catch
+        {
+            foreach (LlmStage stage in stages) stage.Backend.Dispose();
+            throw;
         }
         LlmPlacement placement = new([.. stages]);
         slot.Placement = placement;
@@ -3150,10 +3393,10 @@ public sealed partial class TextService : ITextService, IDisposable
         => HostMemoryInfo.LoadRoomBytes() is { } bytes ? bytes / 1024 : -1;
 
     /// <summary>Cheap <c>general.architecture</c> read (metadata only) to route a GGUF to the transformer or SSM loader.</summary>
-    private static string PeekArchitecture(string path)
+    internal static string PeekArchitecture(string path)
     {
         using GgufLoader probe = new GgufLoader();
-        probe.Load(path);
+        probe.Load(path, reuseHeaders: true);
         return probe.Metadata.GetString("general.architecture") ?? "";
     }
 
@@ -3279,7 +3522,7 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>True if the mmproj is a Qwen3-VL / Qwen3.5-VL merger — <c>clip.projector_type = qwen3vl_merger</c>. Probed BEFORE <see cref="IsQwen25Vl"/> (whose "qwen" substring test would otherwise claim it).</summary>
-    private static bool IsQwen3Vl(string mmprojPath)
+    internal static bool IsQwen3Vl(string mmprojPath)
     {
         try
         {
@@ -3315,7 +3558,7 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>True when the model has no usable chat template (ChatML fallback but the tokenizer never registered the <c>&lt;|im_start|&gt;</c> special token — base/non-instruct checkpoints), so generation must feed the latest user text straight to the tokenizer instead of applying a template that would throw.</summary>
-    private static bool NeedsRawCompletion(IChatTemplate template, ILlmTokenizer tokenizer)
+    internal static bool NeedsRawCompletion(IChatTemplate template, ILlmTokenizer tokenizer)
         => template is ChatMlTemplate && tokenizer.SpecialId("<|im_start|>") is null;
 
     /// <summary>Refuses a pre-tokenized request that supplies no ids: an empty list would otherwise reach the pipeline and fail there with a less specific message.</summary>
@@ -3515,7 +3758,7 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>The most recent user-message image attachment, or null. The VLM generators take one image.</summary>
-    private static ImageData? LastImage(TextRequest request)
+    internal static ImageData? LastImage(TextRequest request)
     {
         for (int i = request.Messages.Count - 1; i >= 0; i--)
         {
@@ -3574,7 +3817,7 @@ public sealed partial class TextService : ITextService, IDisposable
     private string NormalizeDeviceKey(string? device)
     {
         if (string.IsNullOrWhiteSpace(device))
-            return PrimaryDeviceKey();
+            return BackendFactory.CanonicalDeviceKey(PrimaryDeviceKey());
         return BackendFactory.CanonicalDeviceKey(device);
     }
 

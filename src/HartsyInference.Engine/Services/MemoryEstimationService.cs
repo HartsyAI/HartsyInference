@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
@@ -16,9 +17,8 @@ namespace HartsyInference.Engine.Services;
 
 /// <summary>Answers <see cref="IMemoryEstimationService"/> for one engine: estimates from cached checkpoint profiles,
 /// fit judged against this engine's device, placement and effective VRAM policy.</summary>
-/// <remarks><para>Capacity is TOTAL VRAM less <see cref="PlacementPlanner.PerDeviceReserveBytes"/>, never free VRAM:
-/// free VRAM counts this engine's own evictable weight cache as used and moves with every allocation, so a routing
-/// decision taken on it would change between two identical requests.</para>
+/// <remarks><para>Capacity is total VRAM less the reserve and configured limits. A cold admission also checks free bytes
+/// and competing reservations for profiled workloads.</para>
 /// <para>This class gathers the device facts; <see cref="MemoryFitJudge"/> turns them into the verdict. Only levers
 /// the engine actually acts on earn capacity — block streaming when the model wires it and the
 /// backend has a streaming cache, phase unload unless the policy pins it off, DiT sharding and component placement
@@ -55,7 +55,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         {
             return Task.FromResult(TextMemoryProfile.Estimate(spec.LocalPath!));
         }
-        return Task.FromResult(CheckpointMemoryProfile.For(spec).Estimate(request, static _ => true));
+        return Task.FromResult(CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec)).Estimate(request, static _ => true));
     }
 
     /// <inheritdoc/>
@@ -69,8 +69,14 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (spec.Modality == Modality.Text && TextMemoryProfile.Handles(spec.LocalPath))
             return Task.FromResult(TextFit(spec.LocalPath!, policy));
         if (spec.Modality == Modality.Text && GgufPlacementDevice(spec.LocalPath) is string device)
-            return Task.FromResult(GgufTextFit(spec.LocalPath!, device, policy));
+            return Task.FromResult(GgufTextFit(spec.LocalPath!, device, policy, request));
 
+        MemoryPolicy memory = MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory);
+        if (_engine.MemoryPolicy is not null || request.Memory is not null)
+        {
+            RecipeMemoryAdmission.ValidatePlacement(memory, _engine.BackendSelector, _engine.Placement);
+            policy = VramPolicyRegistry.Resolve(backend, RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, request.Memory, request.Vram));
+        }
         long totalBytes = TotalBytes(backend);
         if (totalBytes <= 0)
         {
@@ -82,22 +88,53 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             });
         }
 
-        CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(spec);
+        CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec));
         MemoryEstimate estimate = profile.Estimate(request, backend.SupportsResidentQuant);
         PlacementConfig placement = _engine.Placement;
-        long primary = Math.Max(0, totalBytes - PlacementPlanner.PerDeviceReserveBytes);
+        long? room = RecipeMemoryAdmission.DeviceRoom(backend, memory, placement.IsSingle, _engine.IdleResidentBytes());
+        long primary = RecipeMemoryAdmission.Capacity(Math.Max(0, totalBytes - PlacementPlanner.PerDeviceReserveBytes), memory,
+            backend.DeviceKey, room);
         bool canStream = profile.Capabilities.HasFlag(MemoryCapabilities.BlockStreaming) && backend.StreamingCache is not null;
         MemoryFit onDevice = MemoryFitJudge.Judge(estimate, policy, canStream, primary,
             primary + PooledShardBytes(placement, profile.Capabilities), OnPrimary(placement, profile.Capabilities));
-        return Task.FromResult(WithHost(onDevice, HostFit(profile, HostMemoryDevice.Of(backend, primary, policy))));
+        HostMemoryDevice target = HostMemoryDevice.Of(backend, primary, policy);
+        HostMemoryReading machine = _engine.HostMemoryProbe();
+        HostMemoryFit? host = HostFit(profile, target, machine, request);
+        if (host is null && RecipeMemoryAdmission.RequiresProfile(memory))
+            return Task.FromResult(onDevice with
+            {
+                Verdict = MemoryFitVerdict.Unknown,
+                Reason = $"No host memory profile is available to enforce the requested limits for {profile.FamilyId}.",
+            });
+        if (host is not null)
+        {
+            bool streamed = HostMemoryPreflight.Streams(profile, target, estimate);
+            if (streamed && policy.WeightStreaming == LeverState.On && onDevice.Verdict == MemoryFitVerdict.Resident)
+                onDevice = onDevice with { Verdict = MemoryFitVerdict.Streamed, Reason = "Weight streaming is enabled by the selected policy." };
+            try
+            {
+                RecipeMemoryAdmission.Preview(machine, target, backend, memory, placement.IsSingle, host, estimate, streamed,
+                    room);
+            }
+            catch (Exception failure) when (failure is OutOfHostMemoryException or OutOfVramException or NotSupportedException)
+            {
+                onDevice = onDevice with
+                {
+                    Verdict = failure is NotSupportedException ? MemoryFitVerdict.Unknown : MemoryFitVerdict.Infeasible,
+                    Reason = failure.Message,
+                };
+            }
+        }
+        return Task.FromResult(WithHost(onDevice, host));
     }
 
     /// <summary>The host fit on this machine, or null when it could not be worked out: the device verdict then stands alone.</summary>
-    private static HostMemoryFit? HostFit(CheckpointMemoryProfile profile, HostMemoryDevice device)
+    private static HostMemoryFit? HostFit(CheckpointMemoryProfile profile, HostMemoryDevice device,
+        HostMemoryReading machine, MemoryEstimateRequest request)
     {
         try
         {
-            return HostMemoryPreflight.Assess(profile, device, HostMemoryReading.Read(), EngineKnobs.HostRamRefuse.Value);
+            return HostMemoryPreflight.Assess(profile, device, machine, EngineKnobs.HostRamRefuse.Value, request);
         }
         catch (Exception unread) when (unread is not OperationCanceledException)
         {
@@ -170,7 +207,11 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     private string? GgufPlacementDevice(string? path)
     {
         if (path is null || !path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return null;
-        if (BackendFactory.Kind(BackendFactory.Resolve(_engine.BackendSelector)) != "cuda") return null;
+        if (BackendFactory.Kind(BackendFactory.Resolve(_engine.BackendSelector)) != "cuda")
+        {
+            if (!HybridMemoryProfile.Handles(TextService.PeekArchitecture(path))) return null;
+            return BackendFactory.CanonicalDeviceKey(_engine.BackendSelector);
+        }
         return BackendFactory.WithOrdinal("cuda", BackendFactory.ParseOrdinal(_engine.BackendSelector));
     }
 
@@ -178,22 +219,41 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     /// <see cref="TextPlacementPlanner.MinContextTokens"/> of context. A model already loaded fits as it was placed, since its own
     /// weights are already out of the free memory a fresh plan would read. A planning failure (no CUDA device, an unreadable
     /// header) reads as <see cref="MemoryFitVerdict.Unknown"/> rather than an exception.</summary>
-    private MemoryFit GgufTextFit(string path, string device, VramPolicy policy)
+    private MemoryFit GgufTextFit(string path, string device, VramPolicy policy, MemoryEstimateRequest estimate)
     {
+        TextRequest input = estimate.Text ?? new TextRequest { Messages = [] };
+        input = ((TextService)_engine.Text).ResolveAuto(path, input with { Memory = input.Memory ?? estimate.Memory }, preview: true);
+        string[] keys = (input.Device ?? device).Split('+').Select(BackendFactory.CanonicalDeviceKey).ToArray();
+        device = string.Join('+', keys);
+        string arch = TextService.PeekArchitecture(path);
+        if (keys.Length == 1 && _engine.Placement.ShardDevices.Count >= 2)
+            keys = _engine.Placement.ShardDevices.Select(BackendFactory.CanonicalDeviceKey).ToArray();
+        if (keys.Length > 1 && (LLM.Ssm.SsmLanguageModel.IsSsmArchitecture(arch) && !LLM.Ssm.SsmLanguageModel.SupportsLayerSplit(arch) || _engine.Placement.TensorParallelDegree > 1
+            || keys.Any(static key => BackendFactory.Kind(key) != "cuda")))
+            return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier,
+                Reason = $"This forecast does not support the configured split for {arch}." };
+        if (BackendFactory.Kind(keys[0]) != "cuda" && !HybridMemoryProfile.Handles(arch))
+            return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier,
+                Reason = "A CUDA single-device selector is required for this GGUF forecast." };
         foreach (LoadedModelPlacement loaded in _engine.Text.LoadedPlacements)
         {
-            if (string.Equals(Path.GetFullPath(loaded.ModelPath), Path.GetFullPath(path), StringComparison.Ordinal))
+            if (loaded.DeviceKey == device &&
+                string.Equals(Path.GetFullPath(loaded.ModelPath), Path.GetFullPath(path), StringComparison.Ordinal))
             {
-                return FitFromPlacement(loaded.Placement with { Reason = $"Already loaded. {loaded.Placement.Reason}" }, policy.Tier);
+                TextService.ValidateReuse(loaded.Placement, input.Memory ?? new MemoryPolicy(), input);
+                return FitFromPlacement(((TextService)_engine.Text).PreviewLoaded(loaded, input), policy.Tier);
             }
         }
         try
         {
-            TextPlacement plan = TextPlacementProbe.PlanGguf(path, device, TextPlacementModes.Parse(EngineKnobs.TextPlacement.Value),
-                TextPlacementPlanner.MinContextTokens, includeRedundantSplits: true);
+            TextPlacement plan = keys.Length > 1
+                ? TextService.PlanFixedSplit(path, input, keys, device.Contains('+') ? null : _engine.Placement.ShardRatios)
+                : ((TextService)_engine.Text).PreviewSlot(device, path, input,
+                device.StartsWith("vulkan:", StringComparison.Ordinal) ? _engine.Backend : null);
+            if (input.Messages.Count == 0 && input.RawTokenIds is null) plan = plan with { AssumedContext = true, Reason = $"Default context. {plan.Reason}" };
             return FitFromPlacement(plan, policy.Tier);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (Exception ex) when (ex is not (OperationCanceledException or ArgumentException))
         {
             return new MemoryFit
             {
@@ -209,10 +269,12 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     /// <see cref="MemoryFitVerdict.Infeasible"/>.</summary>
     internal static MemoryFit FitFromPlacement(TextPlacement plan, VramTier tier) => new()
     {
-        Verdict = !plan.Feasible ? MemoryFitVerdict.Infeasible
-            : plan.Mode == TextPlacementMode.Offload ? MemoryFitVerdict.Streamed
+        Verdict = plan.TelemetryMissing ? MemoryFitVerdict.Unknown
+            : !plan.Feasible ? MemoryFitVerdict.Infeasible
+            : plan.Mode == TextPlacementMode.Offload || plan.StorageBacked || plan.CpuExperts ? MemoryFitVerdict.Streamed
             : MemoryFitVerdict.Resident,
         CapacityBytes = plan.AvailableBytes,
+        Placement = plan,
         EffectiveTier = tier,
         Reason = plan.Reason,
     };

@@ -381,6 +381,8 @@ public sealed class MusicScoreStepsTests : IDisposable
     [Fact]
     public async Task A_music_model_that_is_already_resident_is_kept_while_memory_allows()
     {
+        // This case models ample host room regardless of competing jobs on the test machine.
+        _engine.AudioRuntime.HostRoomProbe = static () => long.MaxValue;
         ModelSpec spec = await Spec();
         await SeedTranscriber();
         await _engine.Music.GenerateAsync(spec, Cover());

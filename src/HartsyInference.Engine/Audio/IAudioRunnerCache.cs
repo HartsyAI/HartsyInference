@@ -9,6 +9,9 @@ internal interface IAudioRunnerCache
     /// <summary>Whether a runner for <paramref name="key"/> is loaded, so a job knows whether it is about to load one.</summary>
     bool IsResident(string key);
 
+    /// <summary>Releases one runner after generation, preserving any explicit pins or user leases.</summary>
+    bool UnloadIfUnpinned(string key);
+
     /// <summary>Whether no runner is resident.</summary>
     bool IsEmpty { get; }
 

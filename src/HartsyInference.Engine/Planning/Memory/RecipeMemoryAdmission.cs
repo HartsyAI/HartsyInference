@@ -1,0 +1,219 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Engine.Dispatch;
+
+namespace HartsyInference.Engine.Planning.Memory;
+
+/// <summary>Applies request restrictions and accounts for construction alongside other loads in this process.</summary>
+internal static class RecipeMemoryAdmission
+{
+    /// <summary>Translates request constraints into the levers consumed by the construction and generation scopes.</summary>
+    internal static VramOverrides? Overrides(MemoryPolicy? server, MemoryPolicy? request, VramOverrides? current)
+    {
+        if (server is null && request is null) return current;
+        MemoryPolicy policy = MemoryPolicy.Resolve(server, request);
+        bool resident = !policy.AllowsCpuOffload || policy.Mode == "gpu";
+        if (resident && (current?.WeightStreaming == LeverState.On || current?.ActivationOffload == LeverState.On))
+            throw new ArgumentException("The requested streaming or activation offload conflicts with resident GPU execution.");
+        VramOverrides result = (current ?? new VramOverrides()) with
+        {
+            WeightStreaming = resident ? LeverState.Off : current?.WeightStreaming,
+            ActivationOffload = resident ? LeverState.Off : current?.ActivationOffload,
+            HeadroomBytes = policy.VramReserveBytes is long reserve ? Math.Max(current?.HeadroomBytes ?? 0, reserve) : current?.HeadroomBytes,
+            PrefetchAhead = policy.Prefetch == "off" ? 0 : current?.PrefetchAhead,
+            KeepResident = policy.Retention switch
+            {
+                "keep" => LeverState.On,
+                "unload" => LeverState.Off,
+                _ => current?.KeepResident,
+            },
+            FreeAfterGeneration = policy.Retention switch
+            {
+                "unload" => LeverState.On,
+                "keep" => LeverState.Off,
+                _ => current?.FreeAfterGeneration,
+            },
+        };
+        return result.IsEmpty ? null : result;
+    }
+
+    /// <summary>Disambiguates construction settings that cannot be changed by pushing a generation scope on a warm pipeline.</summary>
+    internal static string CacheSuffix(VramOverrides? overrides) =>
+        overrides is null || overrides.IsEmpty ? "" : $"memory:{overrides};";
+
+    /// <summary>Validate the selected route before constructing any secondary backend or returning a cache hit.</summary>
+    internal static void ValidatePlacement(MemoryPolicy memory, string primary, PlacementConfig placement)
+    {
+        if (memory.Mode == "offload" || memory.SplitMode is "expert" or "tensor" || memory.SplitRatios is not null)
+            throw new NotSupportedException("This recipe does not implement the requested text or expert split. Use component or block placement.");
+        int gpus = MemoryDevices.ValidatePlacement(memory, primary, placement);
+        if ((memory.Mode == "split" || memory.SplitMode is not null) && gpus < 2)
+            throw new NotSupportedException("A split requires an engine with multiple configured GPUs.");
+        if (memory.SplitMode == "component" && placement.TextEncoderDevice is null && placement.VaeDevice is null)
+            throw new NotSupportedException("Select a text encoder or VAE device for component placement.");
+        if (memory.SplitMode == "layer" && !placement.EnableDitSharding)
+            throw new NotSupportedException("Layer placement requires DiT sharding for this recipe.");
+        if (!placement.IsSingle && (memory.VramLimitBytes is not null || memory.VramReserveBytes is not null))
+            throw new NotSupportedException("This recipe cannot enforce per-device memory limits on a component or multi-device placement.");
+    }
+
+    /// <summary>Raw device room before subtracting pending claims. Only measured idle bytes can be recovered on a model switch.</summary>
+    internal static long? DeviceRoom(IBackend backend, MemoryPolicy memory, bool singleDevice, long idleBytes)
+    {
+        if (!singleDevice || !backend.Device.IsGpu) return null;
+        long free, total;
+        try
+        {
+            (free, total) = backend.GetVramInfo();
+        }
+        catch (NotSupportedException)
+        {
+            return null;
+        }
+        if (total <= 0) return null;
+        free = Math.Clamp(free, 0, total);
+        long reclaimable = Math.Min(idleBytes, Math.Max(0, total - free));
+        return Math.Max(0, free + reclaimable - (memory.VramReserveBytes ?? 0));
+    }
+
+    /// <summary>Apply competing reservations before choosing resident or streaming. Acquisition independently rechecks the raw room.</summary>
+    internal static long Capacity(long usable, MemoryPolicy memory, string device, long? room)
+    {
+        long reserve = memory.VramReserveBytes ?? 0;
+        long additional = Math.Max(0, reserve - Placement.PlacementPlanner.PerDeviceReserveBytes);
+        long ceiling = Math.Min(Math.Max(0, usable - additional), memory.VramLimitBytes ?? long.MaxValue);
+        return Math.Min(ceiling, MemoryReservation.Available(device, room) ?? long.MaxValue);
+    }
+
+    /// <summary>Validates the same construction claims as a live admission, without reserving anything.</summary>
+    internal static void Preview(HostMemoryReading machine, HostMemoryDevice device, IBackend backend, MemoryPolicy memory,
+        bool singleDevice, HostMemoryFit host, MemoryEstimate estimate, bool streamed, long? rawRoom)
+    {
+        foreach (MemoryClaim claim in Claims(machine, device, backend, memory, singleDevice, false, host, estimate, streamed, rawRoom))
+        {
+            if (MemoryReservation.Available(claim.Resource, claim.AvailableBytes) is long free && claim.RequiredBytes > free)
+                throw MemoryReservation.Refusal(claim, free, claim.AvailableBytes!.Value - free);
+        }
+    }
+
+    private static bool HostBound(MemoryPolicy memory) =>
+        memory.RamLimitBytes is not null || memory.RamReserveBytes is not null || !memory.AllowsStorage;
+
+    private static bool DeviceBound(MemoryPolicy memory) =>
+        memory.VramLimitBytes is not null || memory.VramReserveBytes is not null || !memory.AllowsCpuOffload || memory.Mode == "gpu";
+
+    /// <summary>An unprofiled recipe cannot claim to enforce a user-specified limit.</summary>
+    internal static bool RequiresProfile(MemoryPolicy memory) =>
+        HostBound(memory) || DeviceBound(memory) || memory.PinnedRamLimitBytes is not null;
+
+    /// <summary>Reserves known allocations before a cold load. A cached pipeline is only checked against the request caps.</summary>
+    internal static MemoryReservation? Admit(ModelSpec spec, MemoryEstimateRequest request, HostMemoryReading machine,
+        HostMemoryDevice device, IBackend backend, MemoryPolicy memory, bool singleDevice, bool cached, long idleBytes, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (memory.Devices is not null || memory.PrimaryDevice is not null)
+        {
+            MemoryDevices.RequireAllowed(backend.DeviceKey, memory);
+            if (memory.PrimaryDevice is string selected && selected != backend.DeviceKey)
+                throw new ArgumentException($"This engine is bound to {backend.DeviceKey}, not the requested {selected}.");
+        }
+        bool limits = RequiresProfile(memory);
+        if (cached && !limits) return null;
+        long? rawRoom = cached ? null : DeviceRoom(backend, memory, singleDevice, idleBytes);
+        if (!cached && DeviceBound(memory) && backend.Device.IsGpu && singleDevice && rawRoom is null)
+            throw new NotSupportedException("The requested VRAM budget requires device telemetry.");
+        device = device with { UsableBytes = Capacity(device.UsableBytes, memory, backend.DeviceKey, rawRoom) };
+        HostMemoryFit? host = HostMemoryPreflight.Check(spec, device, machine, EngineKnobs.HostRamRefuse.Value, request);
+        if (host is null)
+        {
+            if (limits) throw new NotSupportedException($"Cannot enforce memory limits for {spec.Requested}. Its memory profile is unavailable.");
+            return null;
+        }
+
+        CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec));
+        MemoryEstimate estimate = profile.Estimate(request, device.ResidentQuant);
+        bool streamed = HostMemoryPreflight.Streams(profile, device, estimate);
+        List<MemoryClaim> claims = Claims(machine, device, backend, memory, singleDevice, cached, host, estimate, streamed, rawRoom);
+        return claims.Count == 0 ? null : MemoryReservation.Acquire(claims, cancel);
+    }
+
+    /// <summary>After construction the weights already affect free readings. Hold the largest phase's incremental work
+    /// through generation, including streamed frames, and account for actual dimensions on cache hits.</summary>
+    internal static MemoryReservation? ReserveActivations(ModelSpec spec, MemoryEstimateRequest request, IBackend backend,
+        MemoryPolicy memory, CancellationToken cancel)
+    {
+        if (!backend.Device.IsGpu) return null;
+        bool capped = memory.VramLimitBytes is not null || memory.VramReserveBytes is not null;
+        MemoryEstimate estimate;
+        try
+        {
+            estimate = CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec)).Estimate(request, backend.SupportsResidentQuant);
+        }
+        catch (Exception unreadable) when (!capped && unreadable is not (OperationCanceledException or OutOfMemoryException))
+        {
+            // Unprofiled recipes retain their existing runtime checks.
+            return null;
+        }
+        if (!capped && estimate.Accuracy == MemoryEstimateAccuracy.HeaderOnly) return null;
+        long activation = estimate.Phases.Select(static phase => phase.ActivationBytes).DefaultIfEmpty().Max();
+        if (activation == 0) return null;
+        long? available = DeviceRoom(backend, memory, true, 0);
+        if (activation > available)
+        {
+            backend.TrimMemoryPool();
+            available = DeviceRoom(backend, memory, true, 0);
+        }
+        if (available is not long free)
+        {
+            if (capped) throw new NotSupportedException("Free VRAM is unknown during generation.");
+            return null;
+        }
+        long room = Math.Min(free, memory.VramLimitBytes ?? long.MaxValue);
+        return MemoryReservation.Acquire([new MemoryClaim(backend.DeviceKey, activation, room)], cancel);
+    }
+
+    private static List<MemoryClaim> Claims(HostMemoryReading machine, HostMemoryDevice device, IBackend backend, MemoryPolicy memory,
+        bool singleDevice, bool cached, HostMemoryFit host, MemoryEstimate estimate, bool streamed, long? rawRoom)
+    {
+        bool hostBound = HostBound(memory);
+        bool gpuBound = DeviceBound(memory);
+        long usable = device.UsableBytes;
+        long hostBytes = hostBound ? host.Estimate.OwnedBytes : EngineKnobs.HostRamRefuse.Value && streamed ? host.Estimate.FirmBytes : 0;
+        if (!memory.AllowsStorage) hostBytes = checked(hostBytes + host.Estimate.MappedBytes);
+        if (memory.RamLimitBytes is long ramLimit && hostBytes > ramLimit)
+            throw new OutOfHostMemoryException($"Host RAM needs {hostBytes:N0} bytes, exceeding its {ramLimit:N0} byte limit.", hostBytes, ramLimit);
+        List<MemoryClaim> claims = [];
+        if (memory.PinnedRamLimitBytes is long pinLimit && streamed)
+        {
+            long staging = host.Estimate.Parts.Where(static p => p.Name == "streaming staging").Sum(static p => p.OwnedBytes);
+            if (staging == 0 || staging > Math.Max(0, pinLimit - machine.PinnedBytes))
+                throw new NotSupportedException("The streaming staging window cannot be guaranteed within the pinned RAM limit.");
+            if (!cached) claims.Add(new MemoryClaim("pinned", staging, pinLimit - machine.PinnedBytes));
+        }
+        if (!cached && hostBytes > 0)
+        {
+            long? room = machine.LoadRoom(memory.AllowsStorage) is long free
+                ? Math.Max(0, free - (memory.RamReserveBytes ?? 0)) : null;
+            if (hostBound && room is null) throw new NotSupportedException("Available RAM is unknown. Cannot enforce the requested host budget.");
+            claims.Add(new MemoryClaim("host", hostBytes, room));
+            if (machine.AvailableCommitBytes is long commit)
+                claims.Add(new MemoryClaim("commit", Math.Min(hostBytes, host.Estimate.OwnedBytes), commit));
+        }
+        if (singleDevice && backend.Device.IsGpu)
+        {
+            bool unload = device.Policy.PhaseUnload != LeverState.Off;
+            long bytes = streamed ? estimate.FloorBytes(unload, static _ => true) : estimate.PeakBytes(unload, static _ => true);
+            if (gpuBound && bytes > usable)
+                throw new OutOfVramException($"The {estimate.FamilyId} peak needs {bytes:N0} bytes, exceeding its {usable:N0} byte budget.")
+                    { RetryCannotHelp = true };
+            if (!cached && (gpuBound || estimate.Accuracy != MemoryEstimateAccuracy.HeaderOnly))
+            {
+                if (rawRoom is null && gpuBound) throw new NotSupportedException("The requested VRAM budget requires device telemetry.");
+                if (rawRoom is not null) claims.Add(new MemoryClaim(backend.DeviceKey, bytes, rawRoom));
+            }
+        }
+        return claims;
+    }
+}

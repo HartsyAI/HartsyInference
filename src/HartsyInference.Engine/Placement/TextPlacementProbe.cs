@@ -1,8 +1,17 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Cuda;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Ssm;
+using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Transformer;
+using HartsyInference.ModelAssets.Gguf;
 
 namespace HartsyInference.Engine.Placement;
 
@@ -21,21 +30,347 @@ public static class TextPlacementProbe
     public static TextPlacement PlanGguf(string path, string deviceKey, TextPlacementMode mode, int contextTokens,
         bool includeRedundantSplits)
     {
-        TextPlacementDemand demand = TextPlacementDemandReader.FromGguf(path, contextTokens, includeRedundantSplits, KvCaches.F16ForCudaPlacement);
+        return PlanGguf(path, deviceKey, mode, contextTokens, includeRedundantSplits, null, new MemoryPolicy());
+    }
+
+    /// <summary>Projects actual request settings before the loader constructs a backend.</summary>
+    internal static TextPlacement PlanGguf(string path, string deviceKey, TextPlacementMode mode, int contextTokens,
+        bool includeRedundantSplits, TextRequest? request, MemoryPolicy policy, IBackend? singleBackend = null, bool requireAllDevices = false, long replaceable = 0)
+    {
+        using GgufLoader probe = new();
+        probe.Load(path, reuseHeaders: true);
+        string arch = probe.Metadata.GetString("general.architecture") ?? "";
+        bool hybrid = HybridMemoryProfile.Handles(arch);
+        bool images = request?.Messages.Any(static m => m.Images?.Count > 0 || m.VideoFrames?.Count > 0) == true;
+        ImageData? image = hybrid && request is not null ? TextService.LastImage(request) : null;
+        HybridMemoryProfile.Projector? projector = hybrid ? HybridMemoryProfile.ReadProjector(path, image is not null) : null;
+        bool canTokenize = hybrid || (!SsmLanguageModel.IsSsmArchitecture(arch) && !images
+            && (request?.RawTokenIds is not null || probe.Metadata.ContainsKey("tokenizer.ggml.tokens")));
+        bool assumed = !canTokenize || request is null || (request.Messages.Count == 0 && request.RawTokenIds is null);
+        int prompt = 0;
+        (long initial, long copied) = (0, 0);
+        if (!assumed && request is not null)
+        {
+            prompt = PromptLength(probe.Metadata, request, arch, image, projector);
+            long needed = checked((long)prompt + request.MaxTokens + (hybrid ? 8 : 0));
+            long limit = probe.Metadata.GetUInt32($"{arch}.context_length", uint.MaxValue);
+            if (needed > limit || (EngineKnobs.TextContextTokens.Value > 0 && needed > contextTokens))
+                throw new ArgumentException($"The prompt and reply need {needed} context tokens including any padding.");
+            if (hybrid)
+            {
+                (long initialRows, long finalRows, long peakRows) = HybridMemoryProfile.CacheRows(
+                    TextPlacementPlanner.MinContextTokens, limit, prompt, request.MaxTokens);
+                (initial, copied) = (initialRows, peakRows);
+                contextTokens = checked((int)finalRows);
+            }
+            else if (EngineKnobs.TextContextTokens.Value <= 0)
+            {
+                contextTokens = checked((int)Math.Max(TextPlacementPlanner.MinContextTokens, needed));
+            }
+        }
+        if (hybrid) contextTokens = Math.Max(TextPlacementPlanner.MinContextTokens, contextTokens);
+        TextPlacementDemand demand = TextPlacementDemandReader.FromProbe(probe, contextTokens,
+            includeRedundantSplits, KvCaches.F16ForCudaPlacement) with
+        {
+            Ratios = policy.SplitRatios,
+            RequireAllDevices = requireAllDevices,
+            ExpertLimit = policy.ExpertCacheVramBytes,
+        };
+        long hostCopyMb = EngineKnobs.MoeExpertHostCopyMb.Value;
+        long? host = MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes());
+        long? commit = MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes());
+        if (commit.HasValue) commit = checked(commit + replaceable);
+        bool cpu = deviceKey == "cpu";
+        BackendCapabilities capabilities = singleBackend?.Capabilities
+            ?? new BackendCapabilities { Name = cpu ? "cpu" : "cuda", SupportsQuantized = !cpu };
+        HybridMemoryProfile? profile = hybrid ? HybridMemoryProfile.Read(probe, capabilities, contextTokens, projector, image)
+            with { Growth = (initial, copied) } : null;
+        if (cpu && profile is { } hostModel)
+        {
+            if (!policy.AllowsCpuCompute || mode != TextPlacementMode.Auto || policy.SplitMode is not null)
+                throw new NotSupportedException("The CPU backend cannot execute a forced GPU placement.");
+            long load = checked(hostModel.Conversion + hostModel.Mapped);
+            long run = checked(hostModel.Execution + hostModel.Mapped
+                + hostModel.ExtraForPeak(hostModel.HostKvPerToken, contextTokens, Math.Max(hostModel.TowerWorkspace, demand.PrefillBytesPerToken * Math.Max(1, prompt))));
+            long required = checked(Math.Max(load, run) + (policy.RamReserveBytes ?? (512L << 20)));
+            long owned = required - hostModel.Mapped;
+            long? available = host is long ram ? Math.Min(ram, policy.RamLimitBytes ?? long.MaxValue) : policy.RamLimitBytes;
+            bool fits = host.HasValue && available >= required && !(owned > commit);
+            string phase = run > load ? "prefill" : "conversion";
+            string reason = host is null || available is null ? "Free host RAM is unknown. Cannot confirm CPU expansion."
+                : owned > commit ? $"CPU expansion needs {GiB(owned)} of commit. Only {GiB(commit!.Value)} available."
+                : fits ? $"CPU {phase} fits with F32 expansion, {GiB(required)} of {GiB(available.Value)}."
+                : $"CPU {phase} needs {GiB(required)} including F32 expansion. Free {GiB(required - available.Value)} more host RAM.";
+            if (request?.AutoFallbackReason is string rejected)
+                reason = $"Using slower CPU execution. {reason} GPU placement failed. {rejected}";
+            return new TextPlacement(TextPlacementMode.Cpu, fits, ["cpu"], 0, required, available ?? 0, reason)
+            {
+                PromptTokens = assumed ? null : prompt, MaxNewTokens = request?.MaxTokens,
+                AutoFallbackReason = request?.AutoFallbackReason,
+                TelemetryMissing = !host.HasValue, ContextTokens = contextTokens, HostRequiredBytes = required, HostAvailableBytes = available,
+                HostPeakPhase = phase, CommitBytes = owned, CommitAvailableBytes = commit, AssumedContext = assumed,
+                Hybrid = hostModel, HybridPrefillBytesPerToken = demand.PrefillBytesPerToken,
+            };
+        }
+        if (singleBackend is not null && deviceKey.StartsWith("vulkan:", StringComparison.Ordinal))
+        {
+            if (!hybrid || mode is TextPlacementMode.Split or TextPlacementMode.Offload || policy.SplitMode is not null)
+                throw new NotSupportedException("Only resident Qwen35 placement is profiled on Vulkan.");
+            long free = singleBackend.FreeMemoryBytes();
+            if (free < 0) throw new NotSupportedException("Vulkan device memory is unknown.");
+            return PlanSnapshot(demand, profile, [new TextPlacementDevice(deviceKey, free)], TextPlacementMode.Gpu,
+                policy, host, commit, prompt, hostCopyMb) with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = request?.MaxTokens };
+        }
+        if (policy.SplitMode is "expert" or "component" or "tensor")
+            throw new NotSupportedException($"This GGUF planner has no {policy.SplitMode} split executor.");
+        if (policy.SplitMode == "layer" || policy.SplitRatios is not null) mode = TextPlacementMode.Split;
+        if (!policy.AllowsCpuOffload && mode == TextPlacementMode.Offload)
+            throw new ArgumentException("Offload was requested but host weight placement is disabled.");
+        if (mode == TextPlacementMode.Split && !policy.AllowsMultiGpu)
+            throw new ArgumentException("A layer split needs multi-GPU execution enabled.");
+        if (policy.Devices is not null && !policy.Devices.Contains(deviceKey))
+            throw new ArgumentException($"Device {deviceKey} is outside the allowed device list.");
         int primary = BackendFactory.ParseOrdinal(deviceKey);
-        CudaContext.EnsureProvisioned();   // the caller asked for CUDA: fetch a missing cuBLAS before counting devices
+        CudaContext.EnsureProvisioned();
         if (CudaTopology.ProbeDevice(primary) is not GpuTopologyInfo first)
             throw new HartsyInferenceException($"CUDA device '{deviceKey}' was not found; no placement can be planned." +
                 (CudaContext.LastUnavailableReason is { } why ? $" {why}" : string.Empty));
-        List<TextPlacementDevice> devices = [new(BackendFactory.WithOrdinal("cuda", primary), first.FreeMemoryBytes)];
-        long? hostFree = HostMemoryInfo.AvailableBytes();
-        // The other devices are probed only when one GPU is not the answer: probing opens a context on each, which a model that
-        // fits its own GPU should not pay for.
-        TextPlacement single = TextPlacementPlanner.Plan(demand, devices, hostFree, mode);
-        if (mode == TextPlacementMode.Gpu || (mode == TextPlacementMode.Auto && single.Feasible && single.Mode == TextPlacementMode.Gpu))
+        List<TextPlacementDevice> devices = [Read(first)];
+        // Keep the existing unprofiled-transformer host guard in both callers. Account for every part
+        // when the first GGUF is just one shard, and never add mapped weights a second time for misses.
+        long residentHost = 0, expandedHost = 0;
+        if (!hybrid)
+        {
+            if (arch == SsmLanguageModel.Qwen4GgufArchitecture)
+            {
+                IEnumerable<GgufTensorDescriptor> tensors = TextService.Qwen4TrunkDescriptors(probe.Descriptors.Values,
+                    Qwen4MtpLayout.TrunkLayers(probe.Metadata));
+                residentHost = checked((long)Math.Ceiling(TextService.Qwen4HostRamBytes(tensors, out _, out double expanded)));
+                expandedHost = checked((long)expanded);
+            }
+            else
+            {
+                long packed = Math.Max(LinkedFileLength.Of(path),
+                    probe.Descriptors.Values.Sum(static d => d.DType.ComputeByteCount(d.Shape.ElementCount)));
+                expandedHost = checked((long)TextService.DequantizedHostBytes(probe.Descriptors.Values));
+                residentHost = checked((long)Math.Ceiling(packed * TextService.QuantizedResidentHeadroomMultiplier) + expandedHost);
+            }
+        }
+        TextPlacement Evaluate()
+        {
+            bool specialized = arch == SsmLanguageModel.Qwen4GgufArchitecture && devices.Count > 1;
+            TextPlacement result = PlanSnapshot(demand, profile, specialized ? [devices[0]] : devices, mode, policy, host, commit, prompt, hostCopyMb)
+                with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = request?.MaxTokens };
+            if (hybrid) return result;
+            if (arch == SsmLanguageModel.Qwen4GgufArchitecture && EngineKnobs.Qwen4ExpertCacheMb.Value >= 0
+                && result.Mode != TextPlacementMode.Split && !specialized)
+            {
+                long fixedBytes = (long)EngineKnobs.Qwen4ExpertCacheMb.Value << 20;
+                if (mode == TextPlacementMode.Gpu || !policy.AllowsCpuOffload || !policy.AllowsCpuCompute
+                    || fixedBytes > policy.ExpertCacheVramBytes)
+                    throw new ArgumentException("The configured Qwen4 expert cache conflicts with this placement. Unset vram.qwen4ExpertCacheMb.");
+                if (result.Feasible)
+                {
+                    long need = checked(result.RequiredBytes - (result.Mode == TextPlacementMode.Gpu ? demand.ExpertBytes : result.ExpertBudgetBytes) + fixedBytes);
+                    if (need > result.AvailableBytes)
+                        return result with { Feasible = false, Reason = "The fixed Qwen4 expert cache exceeds the device budget." };
+                    result = result with
+                    {
+                        Mode = TextPlacementMode.Offload, CpuExperts = true, ExpertBudgetBytes = fixedBytes,
+                        RequiredBytes = need, Reason = $"Qwen4 uses a fixed {GiB(fixedBytes)} cache. Expert misses run on the CPU.",
+                        DeviceBudgets = [new(deviceKey, need, result.AvailableBytes, TextPlacementPlanner.ReserveBytes)],
+                    };
+                }
+            }
+            if (specialized) result = Qwen4StagePlacement.Select(probe, demand, devices, policy, mode, result);
+            if (result.Mode == TextPlacementMode.Offload && (policy.ExpertCacheRamBytes.HasValue || policy.PinnedRamLimitBytes.HasValue))
+                result = result with { ExpertHostBudgetBytes = Math.Min(policy.ExpertCacheRamBytes ?? long.MaxValue, policy.PinnedRamLimitBytes ?? long.MaxValue) };
+            if (result is { Mode: TextPlacementMode.Split, Stages: null, Feasible: true } && arch != SsmLanguageModel.Qwen4GgufArchitecture)
+                return result with { Feasible = false, Reason = $"The {arch} header has no complete layer map for a safe split." };
+            long reserve = policy.RamReserveBytes ?? 0;
+            long needed = checked(residentHost + reserve);
+            long commitNeed = checked(expandedHost + GraphicsCommit(result, commit));
+            long? capacity = host is long measured ? Math.Min(measured, policy.RamLimitBytes ?? long.MaxValue) : null;
+            result = result with
+            {
+                HostAvailableBytes = capacity, HostRequiredBytes = needed, HostPeakPhase = "load", CommitBytes = commitNeed, CommitAvailableBytes = commit,
+            };
+            if (!capacity.HasValue && policy.RamLimitBytes.HasValue)
+                return result with { Feasible = false, TelemetryMissing = true, Reason = "Cannot check the RAM limit without free host RAM." };
+            if (capacity is long room && needed > room)
+                return result with { Feasible = false, Reason = $"Load needs {GiB(needed)} host RAM, {GiB(room)} available. Free {GiB(needed - room)}." };
+            if (result.Feasible && commit is long availableCommit && commitNeed > availableCommit)
+                return result with { Feasible = false, Reason = $"Upload needs {GiB(commitNeed)} commit, {GiB(availableCommit)} available. Free {GiB(commitNeed - availableCommit)}." };
+            return result;
+        }
+        TextPlacement single = Evaluate();
+        if (hybrid || !policy.AllowsMultiGpu || mode is TextPlacementMode.Gpu or TextPlacementMode.Offload
+            || (arch == SsmLanguageModel.Qwen4GgufArchitecture && EngineKnobs.Qwen4ExpertCacheMb.Value >= 0 && mode == TextPlacementMode.Auto && single.Feasible)
+            || (mode == TextPlacementMode.Auto && single.Feasible && single.Mode == TextPlacementMode.Gpu))
             return single;
-        foreach (GpuTopologyInfo gpu in CudaTopology.Probe().Where(g => g.Ordinal != primary).OrderByDescending(static g => g.FreeMemoryBytes))
-            devices.Add(new TextPlacementDevice(BackendFactory.WithOrdinal("cuda", gpu.Ordinal), gpu.FreeMemoryBytes));
-        return TextPlacementPlanner.Plan(demand, devices, hostFree, mode);
+        if (policy.Devices is { } allowed)
+        {
+            foreach (string key in allowed)
+            {
+                if (key == deviceKey) continue;
+                if (BackendFactory.Kind(key) != "cuda") throw new NotSupportedException("A CUDA split requires CUDA devices.");
+                if (CudaTopology.ProbeDevice(BackendFactory.ParseOrdinal(key)) is not GpuTopologyInfo gpu)
+                    throw new ArgumentException($"Device {key} is unavailable.");
+                devices.Add(Read(gpu));
+            }
+        }
+        else
+        {
+            foreach (GpuTopologyInfo gpu in CudaTopology.Probe().Where(g => g.Ordinal != primary)
+                .OrderByDescending(static g => g.FreeMemoryBytes).ThenBy(static g => g.Ordinal))
+                devices.Add(Read(gpu));
+        }
+        return Evaluate();
+
+        TextPlacementDevice Read(GpuTopologyInfo gpu)
+        {
+            string key = $"cuda:{gpu.Ordinal}";
+            long released = gpu.Ordinal == primary ? replaceable : 0;
+            long available = Math.Min(gpu.TotalMemoryBytes, checked(gpu.FreeMemoryBytes + released));
+            return new TextPlacementDevice(key, MemoryReservation.Available(key, available) ?? 0)
+            {
+                TotalBytes = gpu.TotalMemoryBytes,
+            };
+        }
     }
+
+    private static int PromptLength(GgufMetadata metadata, TextRequest request, string architecture,
+        ImageData? image, HybridMemoryProfile.Projector? projector)
+    {
+        if (request.RawTokenIds is not null) return request.RawTokenIds.Count;
+        ModelAssets.Tokenizers.ILlmTokenizer tokenizer = GgufLanguageModel.BuildTokenizer(metadata);
+        LLM.ChatTemplates.IChatTemplate template = GgufLanguageModel.BuildTemplate(metadata, tokenizer);
+        if (image is not null)
+            return TextService.VisionPromptLength(template, tokenizer, request, image, projector?.Memory);
+        bool raw = TextService.NeedsRawCompletion(template, tokenizer);
+        GenerationRequest generation = TextService.BuildRequest(request, raw, tokenizer,
+            TextService.ShouldInjectToolPrompt(request, raw, template), architecture);
+        return PromptBuilder.BuildPromptIds(generation, tokenizer, template).Length;
+    }
+
+    /// <summary>Applies host and device caps to the same demand consumed by the loader.</summary>
+    internal static TextPlacement PlanSnapshot(TextPlacementDemand demand, HybridMemoryProfile? hybrid,
+        IReadOnlyList<TextPlacementDevice> devices, TextPlacementMode mode, MemoryPolicy policy, long? host, long? commit, int prompt, long hostCopyMb = -1)
+    {
+        long extra = Math.Max(0, (policy.VramReserveBytes ?? 0) - TextPlacementPlanner.ReserveBytes);
+        if (!policy.AllowsMultiGpu) devices = devices.Take(1).ToArray();
+        TextPlacementDevice[] budgets = devices.Select(d => d with
+        {
+            FreeBytes = Math.Max(0, Math.Min(d.FreeBytes, policy.VramLimitBytes ?? long.MaxValue) - extra),
+        }).ToArray();
+        long? hostBudget = host is long free ? Math.Min(free, policy.RamLimitBytes ?? long.MaxValue) : policy.RamLimitBytes;
+        long required = 0, conversion = 0, execution = 0;
+        string? phase = null;
+        if (hybrid is { } h)
+        {
+            long scratch = checked(demand.PrefillBytesPerToken * Math.Max(1, prompt));
+            long runtime = checked(h.Execution + h.ExtraForPeak(h.HostKvPerToken, demand.ContextTokens, scratch));
+            long deviceScratch = Math.Max(h.TowerWorkspace, scratch);
+            long deviceExtra = h.ExtraForPeak(h.AttentionKvPerToken, demand.ContextTokens, deviceScratch);
+            phase = h.Conversion > runtime ? "conversion"
+                : h.Growth.CopyPeak * h.HostKvPerToken > h.Growth.Initial * h.HostKvPerToken + scratch ? "KV growth" : "prefill";
+            long headroom = policy.RamReserveBytes ?? (512L << 20);
+            conversion = checked(h.Conversion + headroom);
+            execution = checked(runtime + headroom);
+            required = Math.Max(conversion, execution);
+            demand = demand with
+            {
+                SingleDeviceOnly = true,
+                SplitExpertOffload = false,
+                MappedExperts = policy.AllowsStorage,
+                DenseBytes = checked(h.DeviceWeights + h.Recurrent + h.TowerDevice),
+                ExpertBytes = h.Experts,
+                KvBytesPerToken = h.AttentionKvPerToken,
+                KvFixedBytes = Math.Max(0, deviceExtra - scratch),
+                PrefillBytesBound = prompt > 0 ? Math.Min(deviceExtra, scratch) : long.MaxValue,
+            };
+        }
+        if (!policy.AllowsCpuOffload)
+            demand = demand with { ExpertsHostRunnable = false, ExpertsHostReason = "host offload is disabled.", SplitExpertOffload = false };
+        if (!policy.AllowsStorage) demand = demand with { SplitExpertOffload = false };
+        if (!policy.AllowsCpuCompute && hybrid is null)
+            demand = demand with { ExpertsHostRunnable = false, ExpertsHostReason = "CPU computation is disabled.", SplitExpertOffload = false };
+        long? spare = hostBudget is long budget ? Math.Max(0, budget - required) : null;
+        if (policy.ExpertCacheVramBytes.HasValue) demand = demand with { ExpertLimit = policy.ExpertCacheVramBytes };
+        TextPlacement plan = TextPlacementPlanner.Plan(demand, budgets, spare, mode);
+        // System commit can be tighter than CUDA free memory on Windows. Try the largest
+        // executable expert cache under both ceilings before refusing an otherwise safe load.
+        if (plan.Feasible && hybrid is { Experts: > 0 } && commit is long ceiling
+            && ceiling >= conversion && ceiling - execution < plan.RequiredBytes
+            && mode is TextPlacementMode.Auto or TextPlacementMode.Offload && policy.AllowsCpuOffload)
+        {
+            long fixedNeed = checked(demand.DenseBytes + demand.KvBytes + demand.PrefillBytes + TextPlacementPlanner.ReserveBytes);
+            long room = ceiling - execution - fixedNeed;
+            if (room >= TextPlacementPlanner.MinExpertBudgetBytes)
+            {
+                TextPlacement smaller = TextPlacementPlanner.Plan(demand with { ExpertLimit = Math.Min(room, demand.ExpertLimit ?? long.MaxValue) },
+                    budgets, spare, TextPlacementMode.Offload);
+                if (smaller.Feasible) plan = smaller with { Reason = $"{smaller.Reason} Host commit limits the GPU cache." };
+            }
+        }
+        if (plan.Feasible && plan.Mode == TextPlacementMode.Offload && !policy.AllowsCpuCompute)
+        {
+            plan = plan with
+            {
+                CpuExperts = false,
+                Reason = $"Offload on {plan.DeviceKey}: expert misses upload for GPU execution."
+                    + (plan.StorageBacked ? " Cold experts stream from storage." : ""),
+            };
+        }
+        if (hybrid is { } model)
+        {
+            if (plan.Mode == TextPlacementMode.Offload && plan.Feasible)
+            {
+                long misses = Math.Max(0, model.Experts - plan.ExpertBudgetBytes);
+                long copyCap = Math.Min(policy.ExpertCacheRamBytes ?? long.MaxValue, policy.PinnedRamLimitBytes ?? long.MaxValue);
+                if (hostCopyMb >= 0) copyCap = Math.Min(copyCap, hostCopyMb << 20);
+                // Miss copies survive between layers. A cold read can arrive with the copy cache full.
+                // When the entire mapping was charged already, its window is part of that charge.
+                long window = policy.AllowsStorage ? Math.Min(model.LargestExpertLayer, misses) : 0;
+                long fileRoom = policy.AllowsStorage ? window : model.Mapped;
+                long copyRoom = Math.Max(0, (hostBudget ?? 0) - execution - fileRoom - CudaMoeOffload.HostCopyReserveBytes);
+                long commitRoom = Math.Max(0, (commit ?? long.MaxValue) - GraphicsCommit(plan, commit));
+                long copies = Math.Min(Math.Min(misses, copyCap), Math.Min(copyRoom, Math.Max(0, commitRoom - execution)));
+                plan = plan with { ExpertHostBudgetBytes = copies };
+                long runtime = checked(execution + copies + window);
+                if (runtime > required && phase == "conversion") phase = "expert execution";
+                required = Math.Max(required, runtime);
+            }
+            // Windows charges device allocations against system commit. Conversion scratch has
+            // gone by upload, so compare the two peaks instead of adding their high-water marks.
+            long retained = checked(execution + (plan.ExpertHostBudgetBytes ?? 0));
+            long owned = Math.Max(conversion, checked(retained + GraphicsCommit(plan, commit)));
+            if (!policy.AllowsStorage) required = checked(required + model.Mapped);
+            long? room = hostBudget;
+            plan = plan with
+            {
+                HostPeakPhase = phase, HostAvailableBytes = room, HostRequiredBytes = required, CommitBytes = owned, CommitAvailableBytes = commit,
+                Hybrid = model, HybridPrefillBytesPerToken = demand.PrefillBytesPerToken,
+            };
+            if (plan.Feasible && commit is long availableCommit && owned > availableCommit)
+                return plan with { Feasible = false, Reason = $"Upload needs {GiB(owned)} commit, {GiB(availableCommit)} available. Free {GiB(owned - availableCommit)}." };
+            if (host is null)
+                return plan with { Feasible = false, TelemetryMissing = true, Reason = "Host RAM is unknown. Check host memory telemetry before loading." };
+            if (room is long available && required > available)
+            {
+                string resource = "host RAM";
+                plan = plan with
+                {
+                    Feasible = false,
+                    Reason = $"{phase} needs {GiB(required)} of {resource}, {GiB(available)} available. Free {GiB(required - available)}.",
+                };
+            }
+        }
+        return plan with { ContextTokens = demand.ContextTokens };
+    }
+
+    private static long GraphicsCommit(TextPlacement plan, long? commit) =>
+        commit is null || !plan.Feasible ? 0 : plan.DeviceBudgets?.Sum(static stage => stage.RequiredBytes) ?? plan.RequiredBytes;
+
+    private static string GiB(long bytes) => FormattableString.Invariant($"{bytes / (double)(1L << 30):0.00} GiB");
 }

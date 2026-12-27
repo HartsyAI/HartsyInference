@@ -89,6 +89,9 @@ internal sealed class AudioRunnerCache<TRunner>(string category) : IAudioRunnerC
     }
 
     /// <inheritdoc/>
+    bool IAudioRunnerCache.UnloadIfUnpinned(string key) => Unload(key);
+
+    /// <inheritdoc/>
     public bool IsEmpty => _entries.IsEmpty;
 
     /// <summary>Removes the entry and disposes its runner; false when there was none.</summary>

@@ -20,20 +20,20 @@ public sealed partial class TextService
     {
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(request);
-        string deviceKey = NormalizeDeviceKey(request.Device);
+        TextRequest load = ResolveMemory(new TextRequest
+        {
+            Messages = [], Device = request.Device, LowVramQuant = request.LowVramQuant, WeightPrecision = request.WeightPrecision,
+        }, _engine.MemoryPolicy, PrimaryDeviceKey());
+        string deviceKey = NormalizeDeviceKey(load.Device);
         TextDeviceSlot slot = _slots.GetOrAdd(deviceKey, static _ => new TextDeviceSlot());
         await slot.Lock.WaitAsync(cancel).ConfigureAwait(false);
         try
         {
-            TextRequest load = new()
-            {
-                Messages = [], Device = request.Device, LowVramQuant = request.LowVramQuant, WeightPrecision = request.WeightPrecision,
-            };
             await Task.Run(() =>
             {
                 if (slot.HasLeases && ReplacesLoadedModel(slot, spec.LocalPath) && !slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds)))
                     throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadWaitSeconds}s; retry.");
-                using IDisposable gate = DeviceGate.AcquireAllOrdinals(LoadGateOrdinalsFor(slot, deviceKey, spec.LocalPath), cancel);
+                using IDisposable gate = DeviceGate.AcquireAllOrdinals(LoadGateOrdinalsFor(slot, deviceKey, spec.LocalPath, load.Memory), cancel);
                 LoadInto(slot, deviceKey, spec, load);
             }, cancel).ConfigureAwait(false);
             if (slot.MossVl is not { } runtime)

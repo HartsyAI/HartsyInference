@@ -1,0 +1,213 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Host;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
+using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
+using HartsyInference.LLM.ChatTemplates;
+using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Multimodal;
+using HartsyInference.ModelAssets.Tokenizers;
+using HartsyInference.LLM.Ssm;
+
+namespace HartsyInference.Engine.Services;
+
+public sealed partial class TextService
+{
+    /// <summary>Preview an existing slot without touching its state or waiting behind the active generation.</summary>
+    internal TextPlacement PreviewLoaded(LoadedModelPlacement loaded, TextRequest request)
+    {
+        TextPlacement plan = loaded.Placement;
+        if (plan.Hybrid is null) return plan with { Reason = $"Already loaded. {plan.Reason}" };
+        if (!_slots.TryGetValue(loaded.DeviceKey, out TextDeviceSlot? slot) || !slot.Lock.Wait(0))
+            return Unavailable();
+        try
+        {
+            if (!ReferenceEquals(slot.PlannedPlacement, plan)) return Unavailable();
+            return HybridRunPlan(slot, request) ?? Unavailable();
+        }
+        finally
+        {
+            slot.Lock.Release();
+        }
+
+        TextPlacement Unavailable() => plan with
+        {
+            Feasible = false, TelemetryMissing = true, Reason = "The loaded model is busy or changed. Retry the forecast when it is idle.",
+        };
+    }
+
+    /// <summary>The slot lock and device gate are held. The load reservation has ended and weights already affect live free readings.</summary>
+    private static MemoryReservation? ReserveHybridRun(TextDeviceSlot slot, TextRequest request, CancellationToken cancel)
+    {
+        TextPlacement? plan = HybridRunPlan(slot, request);
+        if (plan is null) return null;
+        if (!plan.Feasible) throw new HartsyInferenceException(plan.Reason);
+        // The incremental forecast already includes the full requested GPU headroom.
+        return ReserveSingle(plan, new MemoryPolicy(), slot.Backend!, cancel);
+    }
+
+    private static string VisionTail(IChatTemplate template, ILlmTokenizer tokenizer, TextRequest request) =>
+        template is JinjaChatTemplate jinja ? jinja.TurnTailAfterUser(tokenizer, request.EnableThinking) : Qwen35VlGenerator.DefaultTurnTail;
+
+    internal static int VisionPromptLength(IChatTemplate template, ILlmTokenizer tokenizer, TextRequest request,
+        ImageData image, Qwen3VlMemory? vision)
+    {
+        if (vision is not { } tower)
+            throw new NotSupportedException("Qwen35 image input needs a compatible Qwen3-VL mmproj sidecar.");
+        (int[] before, int[] after) = Qwen35VlGenerator.PromptParts(tokenizer, VisionQuestion(request), VisionTail(template, tokenizer, request));
+        return checked(before.Length + tower.Project(image.Width, image.Height).Tokens + after.Length);
+    }
+
+    private static TextPlacement? HybridRunPlan(TextDeviceSlot slot, TextRequest request)
+    {
+        if (slot.PlannedPlacement is not { Hybrid: not null } loaded || slot.SsmModel is not { Model: Qwen35Model model } ssm
+            || slot.Backend is not IBackend backend) return null;
+        bool assumed = request.Messages.Count == 0 && request.RawTokenIds is null;
+        int prompt = request.RawTokenIds?.Count ?? 0;
+        ImageData? image = LastImage(request);
+        HybridMemoryProfile facts = loaded.Hybrid.Value;
+        if (image is not null)
+            prompt = VisionPromptLength(ssm.Template, ssm.Tokenizer, request, image, facts.Vision);
+        else if (!assumed && request.RawTokenIds is null)
+        {
+            bool raw = NeedsRawCompletion(ssm.Template, ssm.Tokenizer);
+            GenerationRequest generation = BuildRequest(request, raw, ssm.Tokenizer,
+                ShouldInjectToolPrompt(request, raw, ssm.Template), ssm.Architecture);
+            prompt = PromptBuilder.BuildPromptIds(generation, ssm.Tokenizer, ssm.Template).Length;
+        }
+        loaded = loaded with
+        {
+            Hybrid = facts with
+            {
+                TowerDevice = image is null ? 0 : facts.Vision!.Value.Weights,
+                TowerWorkspace = image is null ? 0 : facts.Vision!.Value.Project(image.Width, image.Height).Workspace,
+            },
+        };
+        int limit = Math.Max(model.BuiltContext, model.ContextLimit);
+        if (ContextSetByUser && (long)prompt + Math.Max(0, request.MaxTokens) + 8 > PlannedContextTokens(request))
+            return loaded with { Feasible = false, Reason = $"Prompt and reply exceed the configured {PlannedContextTokens(request):N0} tokens." };
+        // An explicit context constrains the request. It does not change the alignment of the actual cache allocation.
+        bool f16 = backend.SupportsF16KvCache && EngineKnobs.TextKvF16.Value != false
+            && ((long)prompt + 8 > model.BuiltContext || EngineKnobs.TextKvF16.Value == true);
+        long? free = null;
+        if (!backend.Device.IsCpu)
+        {
+            (long available, long total) = backend.GetVramInfo();
+            if (total > 0) free = MemoryReservation.Available(backend.DeviceKey, available);
+        }
+        HybridExpertUsage? experts = null;
+        if (loaded.Mode == TextPlacementMode.Offload && slot.ExpertOffloads.FirstOrDefault()?.CacheBase is CudaExpertCache cache
+            && backend.StreamingCache is CudaStreamingWeightCache streaming)
+        {
+            experts = new HybridExpertUsage(cache.BudgetBytes, cache.ResidentBytes, cache.HostCopyCapBytes, streaming.HostCopyBytesHeld);
+        }
+        TextPlacement forecast = ForecastHybridRun(loaded, request.Memory ?? new MemoryPolicy(), prompt, request.MaxTokens,
+            model.BuiltContext, limit, model.ContextCapacity, model.KvStorageDType == DType.F16, model.CurrentPosition > 0, f16,
+            MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()),
+            MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), free, experts);
+        return assumed ? forecast with { AssumedContext = true, PromptTokens = null, Reason = $"{forecast.Reason} Prompt length is unknown." } : forecast;
+    }
+
+    /// <summary>Expert cache limits and actual occupancy while the slot is idle, just before a request.</summary>
+    internal readonly record struct HybridExpertUsage(long DeviceLimit, long DeviceHeld, long CopyLimit, long CopiesHeld);
+
+    /// <summary>Models Qwen35Model.ReserveContext and EnsureRoom. A reset replaces an empty cache after freeing its predecessor.
+    /// Decode growth instead copies live rows before releasing the old allocation. Prefill scratch does not survive into that copy.</summary>
+    internal static TextPlacement ForecastHybridRun(TextPlacement loaded, MemoryPolicy policy, int prompt, int reply,
+        int built, int limit, int current, bool currentF16, bool populated, bool nextF16, long? host, long? commit, long? device,
+        HybridExpertUsage? experts = null)
+    {
+        HybridMemoryProfile facts = loaded.Hybrid ?? throw new ArgumentException("Missing hybrid profile.", nameof(loaded));
+        checked
+        {
+            long needed = (long)prompt + Math.Max(0, reply) + 8;
+            if (needed > limit)
+            {
+                return loaded with
+                {
+                    Feasible = false,
+                    Reason = $"Prompt and reply need {needed:N0} tokens including padding. Limit is {limit:N0}.",
+                };
+            }
+            (long initial, long capacity, long copyPeak) = HybridMemoryProfile.CacheRows(built, limit, prompt, reply);
+            long scratch = loaded.HybridPrefillBytesPerToken * Math.Max(1, prompt);
+            bool cpu = loaded.Mode == TextPlacementMode.Cpu;
+            // The load lease has ended. Device-only caches start empty, and page-locked copies are allocated on misses.
+            // Only occupied bytes are reflected in live free readings. Without a snapshot assume both caches are empty.
+            bool offload = loaded.Mode == TextPlacementMode.Offload;
+            HybridExpertUsage usage = offload
+                ? experts ?? new HybridExpertUsage(loaded.ExpertBudgetBytes, 0, loaded.ExpertHostBudgetBytes ?? 0, 0)
+                : default;
+            long gpuGrowth = Math.Max(0, usage.DeviceLimit - usage.DeviceHeld);
+            long copyGrowth = Math.Max(0, usage.CopyLimit - usage.CopiesHeld);
+            // A cold expert layer can be read while copies are full. Mapped pages consume physical RAM only.
+            long window = offload && policy.AllowsStorage ? Math.Min(facts.LargestExpertLayer, Math.Max(0, facts.Experts - usage.DeviceHeld)) : 0;
+            (long hostDelta, long hostTotal, string phase) = Peak(facts.HostKvPerToken, current, cpu, copyGrowth + window);
+            (long gpuDelta, long gpuTotal, string gpuPhase) = Peak(facts.AttentionKvPerToken, populated ? current : 0, !cpu, gpuGrowth);
+            gpuDelta += facts.TowerDevice;
+            gpuTotal += facts.TowerDevice;
+            if (!populated) gpuDelta += facts.Recurrent;
+            long ramReserve = policy.RamReserveBytes ?? (512L << 20);
+            long vramReserve = Math.Max(policy.VramReserveBytes ?? 0, TextPlacementPlanner.ReserveBytes);
+            long committedHost = window == 0 ? hostDelta : Peak(facts.HostKvPerToken, current, cpu, copyGrowth).Incremental;
+            long commitDelta = committedHost + (cpu || commit is null ? 0 : gpuDelta);
+            string commitPhase = phase;
+            if (offload && commit is not null && facts.TowerWorkspace > 0)
+            {
+                // The vision workspace is gone when the first expert miss allocates a host copy.
+                long textGpu = Peak(facts.AttentionKvPerToken, populated ? current : 0, false, gpuGrowth).Incremental
+                    + facts.TowerDevice + (populated ? 0 : facts.Recurrent);
+                commitDelta = Math.Max(gpuDelta, textGpu + committedHost);
+                if (gpuDelta > textGpu + committedHost) commitPhase = gpuPhase;
+            }
+            long ramNeed = hostDelta + ramReserve;
+            long gpuNeed = cpu ? 0 : gpuDelta + vramReserve;
+            long residentHost = Math.Max(0, facts.Execution - facts.HostKvPerToken * (loaded.ContextTokens ?? built))
+                + (cpu || !policy.AllowsStorage ? facts.Mapped : 0) + usage.CopiesHeld;
+            long residentDevice = facts.DeviceWeights + facts.Recurrent + (offload ? usage.DeviceHeld : facts.Experts);
+            bool unknown = host is null || (!cpu && device is null);
+            string? reason = unknown ? "Missing live RAM or device memory reading for this loaded model."
+                : Shortfall("host RAM limit", phase, residentHost + hostTotal + ramReserve, policy.RamLimitBytes)
+                ?? (cpu ? null : Shortfall("VRAM limit", gpuPhase, residentDevice + gpuTotal + vramReserve, policy.VramLimitBytes))
+                ?? Shortfall("host commit", commitPhase, commitDelta, commit)
+                ?? Shortfall("host RAM", phase, ramNeed, host)
+                ?? (cpu ? null : Shortfall(loaded.DeviceKey, gpuPhase, gpuNeed, device));
+            return loaded with
+            {
+                Feasible = reason is null, TelemetryMissing = unknown, HostPeakPhase = phase, ContextTokens = (int)capacity,
+                HostRequiredBytes = ramNeed, HostAvailableBytes = host, CommitBytes = commitDelta, CommitAvailableBytes = commit,
+                AssumedContext = false, PromptTokens = prompt, MaxNewTokens = reply,
+                RequiredBytes = cpu ? ramNeed : gpuNeed, AvailableBytes = (cpu ? host : device) ?? 0,
+                DeviceBudgets = cpu ? null : [new TextDeviceBudget(loaded.DeviceKey, gpuNeed, device ?? 0, vramReserve)],
+                Reason = reason ?? $"Already loaded. Incremental request peak fits at {capacity:N0} context tokens.",
+            };
+
+            (long Incremental, long Total, string Phase) Peak(long f32Row, int creditedTokens, bool runsTower, long expertGrowth)
+            {
+                long row = nextF16 ? f32Row / 2 : f32Row;
+                long live = (currentF16 ? f32Row / 2 : f32Row) * creditedTokens;
+                long vision = runsTower ? facts.TowerWorkspace : 0;
+                long prefill = initial * row + scratch;
+                long growth = copyPeak * row;
+                long peak = Math.Max(prefill, growth) + expertGrowth;
+                // The tower runs with the old cache, before the text model's reset and reserve.
+                if (live + vision > peak && vision > 0) return (vision, live + vision, "vision");
+                return (Math.Max(0, peak - live), peak, growth > prefill ? "KV growth" : "prefill");
+            }
+        }
+
+        static string? Shortfall(string resource, string phase, long needed, long? room)
+        {
+            if (room is not long available || needed <= available) return null;
+            string change = resource.EndsWith("limit", StringComparison.Ordinal) ? "Raise the limit by" : "Free";
+            return $"{phase} needs {Size(needed)} of {resource}. {Size(available)} available. {change} {Size(needed - available)}.";
+
+            static string Size(long value) => value >= 1L << 30 ? $"{value / (double)(1L << 30):N2} GiB"
+                : value >= 1L << 20 ? $"{value / (double)(1L << 20):N2} MiB" : $"{value:N0} B";
+        }
+    }
+}

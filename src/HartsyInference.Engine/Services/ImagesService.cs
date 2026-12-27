@@ -5,6 +5,7 @@ using HartsyInference.Engine.Catalog;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Core.Memory.Vram;
@@ -35,6 +36,8 @@ public sealed class ImagesService : IImagesService
         ArgumentNullException.ThrowIfNull(request);
         ImageFeatures supported = _engine.SupportedFeatures(spec);
         request = ResolveAutoInitMode(request, supported);
+        if (request.Memory is not null || _engine.MemoryPolicy is not null)
+            request = request with { Vram = RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, request.Memory, request.Vram) };
         RejectUnsupported(spec, request, supported);
         BackgroundRemovalStage.ModelIdFor(request);
         if (PromptUpsamplingStage.IsRequested(request))
@@ -95,8 +98,13 @@ public sealed class ImagesService : IImagesService
                 // A declined crop runs as a plain full-canvas inpaint; the mask resolver refuses a lingering crop request.
                 ImageRequest fullCanvas = InpaintOnlyMasked.WithoutCrop(basePass);
                 ImageRequest cropped = cropPlan is null ? fullCanvas : InpaintOnlyMasked.Apply(basePass, cropPlan);
+                ImageEffectiveSettings settings = ImageEffectiveSettings.Of(cropped);
+                MemoryEstimateRequest work = new(settings.Width, settings.Height, Batch: cropped.Batch, Vram: cropped.Vram)
+                {
+                    Memory = cropped.Memory,
+                };
                 ImageResult generated = _engine.GenerateWithVramCleanup(
-                    () => pipeline.Generate(cropped, ImageEffectiveSettings.Of(cropped), progress, cancel));
+                    () => pipeline.Generate(cropped, settings, progress, cancel), spec, work, cancel);
                 if (generated.Layers is not null)
                 {
                     if ((promptFeatures & ImageFeatures.LayeredOutput) == 0)

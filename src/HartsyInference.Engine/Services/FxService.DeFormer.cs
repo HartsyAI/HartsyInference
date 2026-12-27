@@ -57,7 +57,7 @@ public sealed partial class FxService
         if (!file.Exists) throw new FileNotFoundException("Missing local DeFormer checkpoint.", path);
         string key = $"{variant.Id}:{file.Length}:{file.LastWriteTimeUtc.Ticks}:{path}";
         AudioRunnerCache<DeFormerPipeline> cache = _engine.AudioRuntime.DeFormer;
-        return WithCpuFallbackAsync(_engine.Backend, _cpuBackend.Value, Run, cancel);
+        return WithCpuFallbackAsync(_engine.Backend, _cpuBackend.Value, Run, cancel, _engine.MemoryPolicy);
 
         Task<(float[] Left, float[] Right)[]> Run(IBackend backend) =>
             _engine.AudioRuntime.RunAsync(backend, new AudioJob(cache, key), async ct =>
@@ -66,6 +66,6 @@ public sealed partial class FxService
                 DeFormerPipeline runner = await cache.GetOrLoadAsync(key,
                     _ => Task.FromResult(new DeFormerPipeline(path, variant.Id)), ct).ConfigureAwait(false);
                 return runner.Separate(backend, left, right, overlap, ct);
-            }, cancel, callerFallsBackFromOutOfVram: HasCpuFallback(backend));
+            }, cancel, callerFallsBackFromOutOfVram: HasCpuFallback(backend, _engine.MemoryPolicy));
     }
 }
