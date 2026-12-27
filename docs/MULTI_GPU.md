@@ -55,7 +55,14 @@ For CUDA GGUF text, `--cache-weight-casts auto` keeps converted projections only
 
 Use `auto`, `on` or `off` for permissions. `on` permits a route when the loader supports it. Sizes are strings in bytes, KiB, MiB or GiB, for example `"512MiB"`. Image and video generation accept the common flags through `--retention` in the table and `--prefetch`. Use existing component or block placement flags for those models. Explicit multi-GPU image and video recipes cannot enforce per-device VRAM caps or reserves. Automatic parallelism stays on one GPU when such a budget is supplied.
 
-The vision CLI accepts `--devices`, `--primary-device`, `--cpu-compute`, `--cpu-fallback`, `--vram-limit` and `--vram-reserve`. For HTTP, use `request.memory` on native vision, vision sequence and embeddings requests, or `hartsy.memory` on `/v1/embeddings`. Vision and embedding models that use the engine's primary device validate that device against the request. To select a different primary backend on a running server, configure the engine before loading the model. These paths reject forced split or offload modes. Without a memory profile they return `Unknown` in a preview and refuse execution under a budget they cannot check. Open Vision Banana and RMBG 3.0 forward the budget to the image pipeline.
+The vision CLI accepts `--devices`, `--primary-device`, `--cpu-compute`, `--cpu-fallback`, `--ram-limit`, `--ram-reserve`, `--vram-limit` and `--vram-reserve`. For HTTP, use `request.memory` on native vision, vision sequence and embeddings requests, or `hartsy.memory` on `/v1/embeddings`. Vision and embedding models that use the engine's primary device validate that device against the request. To select a different primary backend on a running server, configure the engine before loading the model. These paths reject forced split or offload modes. Without a memory profile they return `Unknown` in a preview and refuse execution under a budget they cannot check. Open Vision Banana and RMBG 3.0 forward the budget to the image pipeline.
+
+Standalone DINOv3 ViT-L/16 on CPU checks the mapped checkpoint, persistent F32 conversions and memory for one 224-pixel encoder input. Use the same host limits in both commands. A successful response to a native request with `request.memory.retention` set to `unload` releases that encoder and its mapping. This profile covers one image. It does not size GPU runs or 3D conditioning.
+
+```shell
+hartsy memory plan --modality vision -m dinov3-vitl16 --model-path model.safetensors --backend cpu --ram-limit 2GiB --ram-reserve 256MiB
+hartsy vision image.png -m dinov3-vitl16 --model-path model.safetensors --mode embed --backend cpu --ram-limit 2GiB --ram-reserve 256MiB
+```
 
 The 3D CLI accepts `--devices`, `--primary-device`, `--vram-limit` and `--vram-reserve`. Native mesh requests can set the same fields in `memory`. The engine checks measured whole-card peaks against explicit device budgets. It refuses unprofiled models when a GPU limit cannot be checked. Mesh loaders cannot enforce host or retention limits yet.
 

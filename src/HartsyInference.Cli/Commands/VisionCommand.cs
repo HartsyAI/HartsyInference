@@ -25,9 +25,25 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         [Description("Allow automatic fallback to CPU (auto, on or off).")]
         public string? CpuFallback { get; init; }
 
+        /// <summary>Maximum planned host memory for a profiled vision model.</summary>
+        [CommandOption("--ram-limit")]
+        [Description("Maximum planned host memory, e.g. 24GiB. Requires a memory profile for the model.")]
+        public string? RamLimit { get; init; }
+
+        /// <summary>Host memory to keep free during a profiled vision operation.</summary>
+        [CommandOption("--ram-reserve")]
+        [Description("Leave this much host memory free, e.g. 4GiB. Requires a memory profile for the model.")]
+        public string? RamReserve { get; init; }
+
         internal MemoryPolicy? Policy()
         {
-            MemoryPolicy memory = DevicePolicy() with { CpuCompute = CpuCompute, CpuFallback = CpuFallback };
+            MemoryPolicy memory = DevicePolicy() with
+            {
+                CpuCompute = CpuCompute,
+                CpuFallback = CpuFallback,
+                RamLimit = RamLimit,
+                RamReserve = RamReserve,
+            };
             return memory == new MemoryPolicy() ? null : memory;
         }
 

@@ -64,6 +64,11 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     {
         cancel.ThrowIfCancellationRequested();
         (spec, request) = ResolveVision(spec, request);
+        if (spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request))
+        {
+            PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true, vram: request.Vram, profiledCpu: true);
+            return Task.FromResult(_engine.VisionInternal.Dinov3Estimate(spec.LocalPath!));
+        }
         if (spec.Modality is Modality.Vision or Modality.Embedding)
             throw new NotSupportedException(PrimaryModelAdmission.MissingProfile(spec.Modality));
         if (spec.Modality == Modality.Mesh)
@@ -86,7 +91,12 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         (spec, request) = ResolveVision(spec, request);
         if (spec.Modality is Modality.Vision or Modality.Embedding)
         {
-            PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true);
+            bool profiled = spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request);
+            PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true,
+                vram: request.Vram, profiledCpu: profiled);
+            if (profiled)
+                return Task.FromResult(_engine.VisionInternal.AssessDinov3(spec.LocalPath!,
+                    MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory), cancel));
             return Task.FromResult(new MemoryFit
             {
                 Verdict = MemoryFitVerdict.Unknown, Reason = PrimaryModelAdmission.MissingProfile(spec.Modality),

@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Memory.Vram;
 
 namespace HartsyInference.Engine.Planning.Memory;
 
@@ -12,14 +13,16 @@ internal static class PrimaryModelAdmission
     /// <summary>Check a request before opening a checkpoint or reusing its weights. A streaming transport can
     /// validate known restrictions outside its queue, then check the live backend when the producer starts.</summary>
     internal static void Validate(InferenceEngine engine, Modality modality, MemoryPolicy? request,
-        bool preview = false, bool deferBackend = false)
+        bool preview = false, bool deferBackend = false, VramOverrides? vram = null, bool profiledCpu = false)
     {
+        if (vram is { IsEmpty: false })
+            throw new NotSupportedException($"Standalone {modality} does not use diffusion VRAM overrides. Use memory limits or reserves on a supported route.");
         if (request is null && engine.MemoryPolicy is null) return;
 
         MemoryPolicy policy = MemoryPolicy.Resolve(engine.MemoryPolicy, request);
         if (policy.Mode is "split" or "offload" || policy.SplitMode is not null || policy.SplitRatios is not null)
             throw new NotSupportedException($"{modality} runs on the primary device only. Split and expert offload are unavailable.");
-        if (policy.Retention == "unload")
+        if (policy.Retention == "unload" && !profiledCpu)
             throw new NotSupportedException($"{modality} does not support per-request unload. Release the engine's loaded models when idle.");
 
         // Bare CUDA is device zero. Bare Vulkan ranks devices, so only its kind is known before opening it.
@@ -31,7 +34,7 @@ internal static class PrimaryModelAdmission
             _ = MemoryDevices.Primary(selector, policy);
         bool hostBound = policy.RamLimitBytes is not null || policy.RamReserveBytes > 0 || policy.PinnedRamLimitBytes is not null;
         bool gpuBound = policy.VramLimitBytes is not null || policy.VramReserveBytes > 0;
-        if (!preview && (hostBound || gpuBound && (kind is "cuda" or "vulkan")))
+        if (!preview && !profiledCpu && (hostBound || gpuBound && (kind is "cuda" or "vulkan")))
             throw new NotSupportedException(MissingProfile(modality));
         if (deferBackend) return;
 
