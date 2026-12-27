@@ -132,7 +132,7 @@ internal sealed record MusicGenHostProfile(long MappedBytes, long FusedBytes, IR
             MappedBytes = MappedBytes, OwnedBytes = OwnedBytes, StagedBytes = OwnedBytes, Declared = false,
             Parts = [new HostMemoryPart(part, OwnedBytes, MappedBytes, Firm: true)],
         };
-        string phase = name + " decoder KV cache" + (DecoderCastBytes == 0 ? "" : " and FFN cast");
+        string phase = DecoderCastBytes == 0 ? name + " decoder KV cache" : name + " decoder workspace (KV cache and FFN cast)";
         return (batch, capacity, new PartialHostAdmission(name, weights, workspace, phase, false));
     }
 
@@ -156,7 +156,7 @@ internal sealed record MusicGenHostProfile(long MappedBytes, long FusedBytes, IR
             Estimate = new MemoryEstimate
             {
                 FamilyId = AudioGen ? "audiogen" : "musicgen", Accuracy = MemoryEstimateAccuracy.HeaderOnly,
-                Phases = [new MemoryPhase(MemoryComponent.Stage, checked(MappedBytes + OwnedBytes), admission.WorkspaceBytes, OwnedBytes, true)],
+                Phases = [new MemoryPhase(MemoryComponent.Stage, checked(MappedBytes + OwnedBytes), admission.WorkspaceBytes, OwnedBytes, Streamable: MappedBytes > 0)],
             },
         };
     }

@@ -150,6 +150,9 @@ public sealed class AudioGenAdmissionTests
         MemoryFit fit = await engine.MemoryEstimation.AssessAsync(Spec, new(1, 1) { Duration = 1, CfgScale = 1, Memory = cap });
         Assert.Equal(MemoryFitVerdict.Infeasible, fit.Verdict);
         Assert.Equal("audiogen", fit.Estimate!.FamilyId);
+        MemoryPhase phase = Assert.Single(fit.Estimate.Phases);
+        Assert.False(phase.Streamable);
+        Assert.Equal(phase.ResidentBytes, phase.FloorBytes);
         Assert.Equal(total, fit.Host!.Music!.RequiredBytes);
         OutOfHostMemoryException error = await Assert.ThrowsAsync<OutOfHostMemoryException>(() =>
             engine.Music.GenerateAsync(Spec, Work with { Memory = cap }));
