@@ -2,7 +2,7 @@
 // even on a code-only PR. gh evaluates --jq once per page and emits one JSON array per line.
 export function pullFiles(gh, endpoint, pr) {
   const output = gh('api', endpoint + '/files?per_page=100', '--paginate', '--jq',
-    'map({filename, previous_filename, status, sha})');
+    'map({filename, previous_filename, status, sha}) | @json');
   const files = output.trim().split(/\r?\n/).flatMap(line => {
     const page = JSON.parse(line);
     if (!Array.isArray(page)) throw new Error('Expected a page of PR files');
