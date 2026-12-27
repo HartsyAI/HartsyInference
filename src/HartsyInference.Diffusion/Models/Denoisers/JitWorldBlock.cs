@@ -2,10 +2,14 @@ using HartsyInference.Diffusion.Models.Duo;
 
 namespace HartsyInference.Diffusion.Models.Denoisers;
 
-/// <summary>First pruned JiT-World block. The video input stacks box rows, noisy target rows and the optional
-/// first frame. There is no clean history yet. Omit private label padding since no live row can read it.</summary>
+/// <summary>Packed JiT-World conditioning for one target and optional scene history.
+/// Omit private label padding since no live row can read it.</summary>
 internal sealed class JitWorldBlock
 {
+    private (int Height, int Width) Grid { get; }
+    internal bool IsContinuation { get; }
+    internal int HistoryCount { get; }
+    internal int FrameRows { get; }
     internal DuoLayout Layout { get; }
     internal IReadOnlyList<DuoGroup> Prompts { get; }
     internal IReadOnlyList<DuoMaskRect> Attention { get; }
@@ -20,6 +24,8 @@ internal sealed class JitWorldBlock
         if (height <= 0 || width <= 0 || (height | width) % 2 != 0)
             throw new ArgumentException("Expected positive even H3 latent dimensions.");
         int frame = checked(height / 2 * (width / 2));
+        Grid = (height, width);
+        FrameRows = firstFrame ? frame : 0;
         int patches = checked(5 * frame);
         int tracks = lengths.Length - 1;
         if (tracks < 0 || tracks > 512 || regions.Length != (long)patches * tracks)
@@ -68,6 +74,78 @@ internal sealed class JitWorldBlock
         Prompts = prompts;
         OutputRows = Enumerable.Range(target, patches).ToArray();
         Attention = BuildAttention(prompts, regions, text, audio, target, memory, end);
+    }
+
+    /// <summary>Keep the previous clean output and current noisy output. Only the current condition
+    /// supplies first-frame memory. Older scenes use separate slots independent of source age.</summary>
+    internal JitWorldBlock(JitWorldBlock previous, JitWorldBlock current, int historyCount)
+    {
+        ArgumentNullException.ThrowIfNull(previous);
+        ArgumentNullException.ThrowIfNull(current);
+        ArgumentOutOfRangeException.ThrowIfNegative(historyCount);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(historyCount, 2);
+        if (previous.IsContinuation || current.IsContinuation || previous.Grid != current.Grid)
+            throw new ArgumentException("Expected two individual conditions on the same patch grid.");
+        Grid = current.Grid;
+        IsContinuation = true;
+        HistoryCount = historyCount;
+        FrameRows = current.FrameRows;
+        DuoLayout a = previous.Layout;
+        DuoLayout b = current.Layout;
+        int patches = current.OutputRows.Length;
+        int offset = a.Length - previous.FrameRows;
+        int memory = checked(offset + b.Length);
+        int end = checked(memory + patches * historyCount);
+        int clean = previous.OutputRows[0];
+        int target = offset + current.OutputRows[0];
+        OutputRows = Enumerable.Range(target, patches).ToArray();
+
+        // Translate the complete current condition as a unit, including its prompt and audio.
+        double origin = a.Positions[clean * 3];
+        double span = origin - a.TextRows.Length;
+        double delta = origin + span - b.Positions[current.OutputRows[0] * 3];
+        double[] positions = new double[checked(end * 3)];
+        a.Positions.AsSpan(0, offset * 3).CopyTo(positions);
+        b.Positions.CopyTo(positions, offset * 3);
+        for (int i = offset; i < memory - FrameRows; i++) positions[i * 3] += delta;
+        for (int i = memory - FrameRows; i < memory; i++) positions[i * 3] = origin - 1;
+
+        int[] tags = new int[end];
+        a.Tags.AsSpan(0, offset).CopyTo(tags);
+        b.Tags.CopyTo(tags, offset);
+        int[] times = new int[end];
+        a.TimeIds.AsSpan(0, clean).CopyTo(times);
+        b.TimeIds.CopyTo(times, offset);
+        Array.Fill(times, 1, memory, end - memory);
+        int[] text = [.. a.TextRows, .. b.TextRows.Select(i => offset + i)];
+        int[] audio = [.. a.AudioRows, .. b.AudioRows.Select(i => offset + i)];
+        int[] video = [.. a.VideoRows.Take(patches * 2), .. b.VideoRows.Select(i => offset + i),
+            .. Enumerable.Range(memory, end - memory)];
+        Layout = new DuoLayout([], end, end, positions, tags, times, video, audio, text,
+            Enumerable.Range(0, text.Length).ToArray(), []);
+        Prompts = [.. previous.Prompts, .. current.Prompts.Select(p => p with
+        {
+            Sample = 1, Start = p.Start + a.TextRows.Length, End = p.End + a.TextRows.Length,
+        })];
+
+        List<DuoMaskRect> rects = [];
+        foreach (DuoMaskRect r in previous.Attention)
+        {
+            if (r.QStart < offset && r.KStart < offset)
+                rects.Add(r with { KEnd = Math.Min(r.KEnd, offset) });
+        }
+        foreach (DuoMaskRect r in current.Attention)
+            rects.Add(new(offset + r.QStart, offset + r.QEnd, offset + r.KStart, offset + r.KEnd));
+        rects.Add(new(target, target + patches, clean, offset));
+        for (int slot = 0; slot < historyCount; slot++)
+        {
+            int start = memory + slot * patches;
+            a.Positions.AsSpan(clean * 3, patches * 3).CopyTo(positions.AsSpan(start * 3));
+            for (int i = start; i < start + patches; i++) positions[i * 3] += (slot - 3) * span;
+            rects.Add(new(start, start + patches, start, start + patches));
+            rects.Add(new(target, target + patches, start, start + patches));
+        }
+        Attention = rects;
     }
 
     private static List<DuoMaskRect> BuildAttention(List<DuoGroup> prompts, ReadOnlySpan<bool> regions,
