@@ -143,17 +143,7 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
             projector.Load(sidecar, reuseHeaders: true);
             if (projector.Metadata.GetString("clip.projector_type") != "qwen3vl_merger" && !TextService.IsQwen3Vl(sidecar))
                 return null;
-            long owned = 0, temporary = 0;
-            foreach (GgufTensorDescriptor d in projector.Descriptors.Values)
-            {
-                long bytes = checked(d.Shape.ElementCount * sizeof(float));
-                if (d.DType != DType.F32) owned = checked(owned + bytes);
-                if (d.Name.Contains("attn_qkv", StringComparison.Ordinal) || d.Name.StartsWith("v.patch_embd", StringComparison.Ordinal))
-                {
-                    owned = checked(owned + bytes);
-                    temporary = Math.Max(temporary, bytes);
-                }
-            }
+            (long owned, long temporary) = Qwen3VlEncoder.HostProfile(projector);
             return new Projector(Qwen3VlEncoder.Profile(projector), owned, temporary);
         }
         catch (Exception ex) when (!images && ex is IOException or InvalidDataException or NotSupportedException)
