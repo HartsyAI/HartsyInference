@@ -9,10 +9,10 @@ namespace HartsyInference.Engine.Placement;
 /// only owned storage. KV, token-dependent scratch and process headroom are separate admission costs.</summary>
 internal readonly record struct CpuTransformerProfile(long Mapped, long Conversion, long Execution)
 {
-    internal static bool Handles(string arch) => arch is "llama" or "granitemoe";
+    internal static bool Handles(string arch) => arch is "llama" or "granitemoe" or "qwen2" or "qwen3";
 
     /// <summary>Mirrors GgufLanguageModel.PrepareWeights and GenericTransformer.LoadWeights for the plain
-    /// dense Llama and routed Granite layouts. Do not infer a layout solely from the architecture string.</summary>
+    /// dense Llama/Qwen and routed Granite layouts. Do not infer a layout solely from the architecture string.</summary>
     internal static CpuTransformerProfile Read(GgufLoader probe)
     {
         GgufMetadata metadata = probe.Metadata;
@@ -58,7 +58,7 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
             Add("output_norm.weight", hidden);
             // Without an output matrix the head aliases the already widened embedding.
             if (probe.Descriptors.ContainsKey("output.weight")) Add("output.weight", hidden, vocab);
-            if (probe.Descriptors.ContainsKey("rope_freqs.weight"))
+            if ((arch is "llama" or "granitemoe") && probe.Descriptors.ContainsKey("rope_freqs.weight"))
                 copies += Add("rope_freqs.weight", dim / 2); // BuildRopeScaling retains a float[] of frequency factors.
 
             for (int layer = 0; layer < layers; layer++)
@@ -72,6 +72,19 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
                 copies += Add(prefix + "attn_k.weight", hidden, kv);
                 copies += Add(prefix + "attn_v.weight", hidden, kv);
                 Add(prefix + "attn_output.weight", q, hidden);
+                if (arch == "qwen2")
+                {
+                    // GenericTransformer fuses a complete set of Q/K/V biases alongside the matrices.
+                    copies += AttentionVector(prefix + "attn_q.bias", q);
+                    copies += AttentionVector(prefix + "attn_k.bias", kv);
+                    copies += AttentionVector(prefix + "attn_v.bias", kv);
+                }
+                else if (arch == "qwen3")
+                {
+                    // Per-head RMSNorm consumes the widened vectors in place. QDim may exceed hidden.
+                    AttentionVector(prefix + "attn_q_norm.weight", dim);
+                    AttentionVector(prefix + "attn_k_norm.weight", dim);
+                }
                 if (experts == 0)
                 {
                     copies += Add(prefix + "ffn_gate.weight", hidden, intermediate);
@@ -88,7 +101,10 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
                 }
             }
         }
-        if (visited != probe.Descriptors.Count || parts.Count != metadata.GetInteger("split.count", 1))
+        // GgufSplitDetector opens one mapping for a missing split.count or any count <= 1.
+        // Some single-file exporters explicitly write zero along with the total tensor count.
+        int expectedParts = Math.Max(1, metadata.GetInteger("split.count", 1));
+        if (visited != probe.Descriptors.Count || parts.Count != expectedParts)
             throw new NotSupportedException($"CPU GGUF profile for '{arch}' does not cover additional tensors or empty shards.");
 
         // CastTo and DequantizeToF32 write directly into final storage, and ConcatRows copies directly
@@ -99,6 +115,16 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         int Width(string name, int rank) =>
             probe.Descriptors.TryGetValue(name, out GgufTensorDescriptor? tensor) && tensor.Shape.Rank == rank
                 ? checked((int)tensor.Shape[1]) : throw new InvalidDataException($"Missing or malformed {arch} tensor '{name}'.");
+
+        long AttentionVector(string name, int width)
+        {
+            // The config factory detects the attention dialect on layer zero. Validate it on every layer
+            // before attributing copies, including the difference between per-head and full-width norms.
+            if (!probe.Descriptors.TryGetValue(name, out GgufTensorDescriptor? tensor) || tensor.Shape.Rank != 1
+                || tensor.Shape[0] != width || tensor.DType.IsQuantized)
+                throw new NotSupportedException($"The {arch} CPU profile requires a floating-point '{name}' of width {width}.");
+            return Add(name, width);
+        }
 
         long Add(string name, params int[] dimensions)
         {

@@ -13,14 +13,18 @@ namespace HartsyInference.Engine.Tests.Placement;
 public sealed class CpuTransformerProfileTests
 {
     [Theory]
-    [InlineData("llama", false, false, false)]
-    [InlineData("llama", false, true, true)]
-    [InlineData("llama", true, false, false)]
-    [InlineData("granitemoe", false, false, true)]
-    [InlineData("granitemoe", true, true, false)]
-    public void HeaderMatchesPreparedCpuStorage(string arch, bool allFloat, bool separateHead, bool split)
+    [InlineData("llama", false, false, false, false)]
+    [InlineData("llama", false, true, true, false)]
+    [InlineData("llama", true, false, false, false)]
+    [InlineData("granitemoe", false, false, true, false)]
+    [InlineData("granitemoe", true, true, false, false)]
+    [InlineData("qwen2", false, true, false, false)]
+    [InlineData("qwen2", false, false, true, true)]
+    [InlineData("qwen3", false, false, false, false)]
+    [InlineData("qwen3", false, true, true, true)]
+    public void HeaderMatchesPreparedCpuStorage(string arch, bool allFloat, bool separateHead, bool split, bool halfVectors)
     {
-        using Fixture fixture = new(arch, allFloat, separateHead, split);
+        using Fixture fixture = new(arch, allFloat, separateHead, split, halfVectors: halfVectors);
         using GgufLoader probe = new();
         probe.Load(fixture.Path);
         CpuTransformerProfile profile = CpuTransformerProfile.Read(probe);
@@ -37,18 +41,23 @@ public sealed class CpuTransformerProfileTests
             live.UnionWith(model.EnumerateWeights());
             Assert.All(live, tensor => Assert.Equal(DType.F32, tensor.DType));
             Assert.Equal(!separateHead, config.TieWordEmbeddings);
+            Assert.Equal(arch == "qwen2", config.AttentionBias);
+            Assert.Equal(arch == "qwen3", config.QkNorm);
+            Assert.False(config.QkNormFullDim);
             // Each sliced expert contributes its own rows once. The stack itself is no longer in the
             // dictionary. F32 file views are already represented in Mapped and do not require commit.
             long measured = live.Where(tensor => !MappedTensorReads.IsMappedView(tensor)).Sum(tensor => tensor.ElementCount);
             measured += config.RopeScaling.InvFreqFactors?.Count ?? 0;
             Assert.Equal(measured * sizeof(float), profile.Conversion);
             Assert.Equal(profile.Conversion, profile.Execution);
-            long qkv = 32 * (32 + 16 + 16);
-            long ffn = arch == "llama" ? 2 * 32 * 64 : 0;
+            long query = arch == "qwen3" ? 64 : 32;
+            long qkv = 32 * (query + query / 2 + query / 2);
+            long biases = arch == "qwen2" ? 32 + 16 + 16 : 0;
+            long ffn = arch == "granitemoe" ? 0 : 2 * 32 * 64;
             long factors = arch == "llama" ? 4 : 0;
-            long widened = allFloat ? 0 : 64 * 32 + (separateHead ? 64 * 32 : 0) + qkv + 32 * 32
-                + 3 * 32 * 64 * (arch == "llama" ? 1 : 3);
-            Assert.Equal((widened + qkv + ffn + factors) * sizeof(float), profile.Execution);
+            long widened = allFloat ? 0 : 64 * 32 + (separateHead ? 64 * 32 : 0) + qkv + query * 32
+                + 3 * 32 * 64 * (arch == "granitemoe" ? 3 : 1) + (halfVectors ? 2 * 16 : 0);
+            Assert.Equal((widened + qkv + biases + ffn + factors) * sizeof(float), profile.Execution);
         }
         finally
         {
@@ -59,13 +68,15 @@ public sealed class CpuTransformerProfileTests
     [Theory]
     [InlineData("llama")]
     [InlineData("granitemoe")]
+    [InlineData("qwen2")]
+    [InlineData("qwen3")]
     public void CpuProbeUsesF32CacheForTheActualRequestAndIdentifiesAPolicyRefusal(string arch)
     {
         using Fixture fixture = new(arch, split: true);
         TextRequest input = new() { Messages = [], RawTokenIds = [1, 2, 3], MaxTokens = 5 };
         TextPlacement preview = TextService.PlanPlacement("cpu", fixture.Path, input);
         Assert.Equal(9, preview.ContextTokens);
-        Assert.Equal(2 * 2 * 8 * sizeof(float), preview.Transformer!.Value.KvPerRow);
+        Assert.Equal(2 * 2 * (arch == "qwen3" ? 16 : 8) * sizeof(float), preview.Transformer!.Value.KvPerRow);
         Assert.Equal(fixture.Mapped, preview.CpuTransformer!.Value.Mapped);
         TextPlacement refused = TextService.PlanPlacement("cpu", fixture.Path, input with { Memory = new() { RamLimit = "1MiB" } });
         Assert.False(refused.Feasible);
@@ -74,9 +85,39 @@ public sealed class CpuTransformerProfileTests
     }
 
     [Fact]
+    public void ZeroSplitCountDeclaresOneMappedQwen2File()
+    {
+        using Fixture fixture = new("qwen2", separateHead: true);
+        using GgufLoader probe = new();
+        probe.Load(fixture.Path, reuseHeaders: true);
+        Assert.Equal(0, probe.Metadata.GetInteger("split.count", -1));
+        Assert.Equal(probe.Descriptors.Count, probe.Metadata.GetInteger("split.tensors.count"));
+        Assert.Equal(fixture.Mapped, CpuTransformerProfile.Read(probe).Mapped);
+
+        TextRequest request = new() { Messages = [], RawTokenIds = [1, 2, 3], MaxTokens = 5 };
+        TextPlacement plan = TextService.PlanPlacement("cpu", fixture.Path, request);
+        Assert.Equal(fixture.Mapped, plan.CpuTransformer!.Value.Mapped);
+    }
+
+    [Theory]
+    [InlineData("qwen2", "attn_v.bias")]
+    [InlineData("qwen3", "attn_q_norm.weight")]
+    public void RejectsPartialBiasOrFullWidthNorm(string arch, string vector)
+    {
+        using Fixture fixture = new(arch, unsupportedAttention: true);
+        using GgufLoader probe = new();
+        probe.Load(fixture.Path);
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => CpuTransformerProfile.Read(probe));
+        Assert.Contains(vector, error.Message);
+    }
+
+    [Fact]
     public void RejectsExtraProjectionsAndUnsupportedArchitecture()
     {
         Assert.False(CpuTransformerProfile.Handles("llama4"));
+        Assert.False(CpuTransformerProfile.Handles("qwen2moe"));
+        Assert.False(CpuTransformerProfile.Handles("qwen3moe"));
+        Assert.False(CpuTransformerProfile.Handles("qwen35"));
         using Fixture fixture = new("llama", extra: true);
         using GgufLoader probe = new();
         probe.Load(fixture.Path);
@@ -125,7 +166,7 @@ public sealed class CpuTransformerProfileTests
         public long Mapped => _paths.Sum(path => new FileInfo(path).Length);
 
         public Fixture(string arch, bool allFloat = false, bool separateHead = false, bool split = false,
-            bool extra = false, bool badKey = false, bool fusedExperts = false)
+            bool extra = false, bool badKey = false, bool fusedExperts = false, bool halfVectors = false, bool unsupportedAttention = false)
         {
             string stem = System.IO.Path.Combine(Directory.CreateTempSubdirectory("hartsy-cpu-").FullName, "model");
             _paths = split ? [stem + "-00001-of-00002.gguf", stem + "-00002-of-00002.gguf"] : [stem + ".gguf"];
@@ -138,9 +179,12 @@ public sealed class CpuTransformerProfileTests
                     writer.SetMetadata($"{arch}.block_count", 1u);
                     writer.SetMetadata($"{arch}.embedding_length", 32u);
                     writer.SetMetadata($"{arch}.attention.head_count", 4u);
-                    writer.SetMetadata($"{arch}.attention.key_length", 0u);
+                    // Qwen3's query width exceeds hidden. Use its explicit head width for every projection.
+                    int dim = arch == "qwen3" ? 16 : 8;
+                    writer.SetMetadata($"{arch}.attention.key_length", arch == "qwen3" ? 16u : 0u);
+                    if (arch == "qwen3") writer.SetMetadata($"{arch}.attention.value_length", 16u);
                     writer.SetMetadata($"{arch}.attention.head_count_kv", 2u);
-                    writer.SetMetadata($"{arch}.feed_forward_length", arch == "llama" ? 64u : 32u);
+                    writer.SetMetadata($"{arch}.feed_forward_length", arch == "granitemoe" ? 32u : 64u);
                     if (arch == "granitemoe")
                     {
                         writer.SetMetadata($"{arch}.expert_count", 3u);
@@ -169,11 +213,22 @@ public sealed class CpuTransformerProfileTests
                     {
                         Add("blk.0.attn_norm.weight", DType.F32, 32);
                         Add("blk.0.ffn_norm.weight", DType.F32, 32);
-                        Add("blk.0.attn_q.weight", DType.Q8_0, 32, 32);
-                        Add("blk.0.attn_k.weight", DType.F16, badKey ? 32 : 16, 32);
-                        Add("blk.0.attn_v.weight", DType.Q4_0, 16, 32);
-                        Add("blk.0.attn_output.weight", DType.Q8_0, 32, 32);
-                        if (arch == "llama")
+                        Add("blk.0.attn_q.weight", DType.Q8_0, 4 * dim, 32);
+                        Add("blk.0.attn_k.weight", DType.F16, badKey ? 4 * dim : 2 * dim, 32);
+                        Add("blk.0.attn_v.weight", DType.Q4_0, 2 * dim, 32);
+                        Add("blk.0.attn_output.weight", DType.Q8_0, 32, 4 * dim);
+                        if (arch == "qwen2")
+                        {
+                            Add("blk.0.attn_q.bias", DType.F32, 4 * dim);
+                            Add("blk.0.attn_k.bias", halfVectors ? DType.F16 : DType.F32, 2 * dim);
+                            if (!unsupportedAttention) Add("blk.0.attn_v.bias", halfVectors ? DType.BF16 : DType.F32, 2 * dim);
+                        }
+                        if (arch == "qwen3")
+                        {
+                            Add("blk.0.attn_q_norm.weight", halfVectors ? DType.F16 : DType.F32, unsupportedAttention ? 4 * dim : dim);
+                            Add("blk.0.attn_k_norm.weight", halfVectors ? DType.BF16 : DType.F32, dim);
+                        }
+                        if (arch != "granitemoe")
                         {
                             Add("blk.0.ffn_gate.weight", DType.Q4_0, 64, 32);
                             Add("blk.0.ffn_up.weight", DType.BF16, 64, 32);
@@ -191,6 +246,13 @@ public sealed class CpuTransformerProfileTests
                             }
                             Add("blk.0.ffn_down_exps.weight", DType.Q4_0, 3, 32, 64);
                         }
+                    }
+                    if (!split && arch == "qwen2")
+                    {
+                        // Both RAID Qwen2.5 Coder files carry these markers even though they are unsplit.
+                        writer.SetMetadata("split.no", (ushort)0);
+                        writer.SetMetadata("split.count", (ushort)0);
+                        writer.SetMetadata("split.tensors.count", writer.TensorCount);
                     }
                     writer.Flush();
                 }
