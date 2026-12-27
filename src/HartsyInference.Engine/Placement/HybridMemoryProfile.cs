@@ -2,7 +2,9 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Multimodal;
+using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.ModelAssets.Gguf;
 
@@ -33,11 +35,25 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
     /// <summary>Initial rows and largest pair of simultaneous cache buffers for this request.</summary>
     internal (long Initial, long CopyPeak) Growth { get; init; }
 
-    /// <summary>Bytes in addition to the final cache. A decode resize and prompt scratch do not coexist.</summary>
-    internal long ExtraForPeak(long perRow, long context, long scratch)
+    /// <summary>Routing dimensions from the same metadata as Qwen35Model. Each projection has equally sized expert slices.</summary>
+    internal (long Count, long TopK) Routing { get; init; }
+
+    /// <summary>All trunk layers have the three gated expert projections as device-readable GGUF slices.</summary>
+    internal bool DeviceExpertMisses { get; init; }
+
+    private long LargestStack { get; init; }
+    private long Hidden { get; init; }
+
+    internal RoutedExpertWindow ExpertWindow => new(Experts, LargestExpertLayer, Routing.Count, Routing.TopK)
     {
-        if (Growth.CopyPeak == 0) return scratch;
-        return checked(Math.Max(Growth.Initial * perRow + scratch, Growth.CopyPeak * perRow) - context * perRow);
+        LargestStackElements = LargestStack, Hidden = Hidden,
+    };
+
+    /// <summary>Bytes in addition to the final cache. A decode resize and prompt scratch do not coexist.</summary>
+    internal long ExtraForPeak(long perRow, long context, long scratch, long decode = 0)
+    {
+        if (Growth.CopyPeak == 0) return Math.Max(scratch, decode);
+        return checked(Math.Max(decode, Math.Max(Growth.Initial * perRow + scratch, Growth.CopyPeak * perRow) - context * perRow));
     }
 
     /// <summary>Only these loaders share the same GGUF conversion and ownership rules.</summary>
@@ -64,7 +80,13 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
             + (Get("ssm.conv_kernel") - 1) * (inner + 2 * groups * Get("ssm.state_size"))));
         long kv = checked(2 * width * kvHeads * sizeof(float));
         HybridMemoryProfile profile = Measure(loader.Descriptors.Values, backend, heads != groups, state,
-            checked(blocks * kv), checked(attention * kv), context, Core.Configuration.EngineKnobs.SsmGraph.Value);
+            checked(blocks * kv), checked(attention * kv), context, Core.Configuration.EngineKnobs.SsmGraph.Value, checked((int)blocks))
+            with
+            {
+                Routing = (Get("expert_count"), Get("expert_used_count", 8)),
+                Hidden = Get("embedding_length"),
+                DeviceExpertMisses = CanUploadExperts(loader.Descriptors, checked((int)blocks), Get("expert_count"), backend),
+            };
         if (projector is not { } tower) return profile;
         return profile with
         {
@@ -74,6 +96,31 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
             TowerDevice = image is null ? 0 : tower.Memory.Weights,
             TowerWorkspace = image is null ? 0 : tower.Memory.Project(image.Width, image.Height).Workspace,
         };
+    }
+
+    /// <summary>Qwen35Model.BuildMoeLayerWeights splits these three tensors into ordinary device projections.
+    /// Other layouts and packed formats still need a compatible host runner or a resident plan.</summary>
+    internal static bool CanUploadExperts(IReadOnlyDictionary<string, GgufTensorDescriptor> tensors,
+        int blocks, long count, BackendCapabilities backend)
+    {
+        if (!backend.SupportsQuantized || count <= 0 || blocks <= 0 || blocks > tensors.Count / 3) return false;
+        for (int layer = 0; layer < blocks; layer++)
+        {
+            if (!Supports($"blk.{layer}.ffn_gate_exps.weight") || !Supports($"blk.{layer}.ffn_up_exps.weight")
+                || !Supports($"blk.{layer}.ffn_down_exps.weight"))
+                return false;
+        }
+        return true;
+
+        bool Supports(string name)
+        {
+            if (!tensors.TryGetValue(name, out GgufTensorDescriptor? tensor) || tensor.Shape.Rank != 3 || tensor.Shape[2] != count)
+                return false;
+            DType type = tensor.DType;
+            if (!type.IsQuantized) return type == DType.F32 || type == DType.F16 || type == DType.BF16;
+            return GgufLanguageModel.KeepsQuantizedOnGpu(type.Name) && tensor.Shape[0] % type.BlockElementCount == 0
+                && (backend.QuantizedTypes is null || backend.QuantizedTypes.Contains(type));
+        }
     }
 
     internal readonly record struct Projector(Qwen3VlMemory Memory, long Owned, long Temporary);
@@ -114,12 +161,12 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
 
     /// <summary>Views borrow their source. A column permutation temporarily holds two F32 buffers beside its F16 result.</summary>
     internal static HybridMemoryProfile Measure(IEnumerable<GgufTensorDescriptor> descriptors, BackendCapabilities backend,
-        bool untile, long recurrent, long hostKv, long attentionKv, int context, bool graph = false)
+        bool untile, long recurrent, long hostKv, long attentionKv, int context, bool graph = false, int trunkLayers = int.MaxValue)
     {
         checked
         {
             long mapped = 0, owned = 0, device = 0, experts = 0, scratch = 0, largestRead = 0;
-            long embedding = 0, graphEmbedding = 0;
+            long embedding = 0, graphEmbedding = 0, largestStack = 0;
             bool separateHead = false;
             Dictionary<string, long> layers = new(StringComparer.Ordinal);
             foreach (GgufTensorDescriptor d in descriptors)
@@ -151,16 +198,21 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                     }
                     continue;
                 }
+                // Draft tensors are mapped and may have been widened, but only trunk experts get views and only
+                // trunk linear-attention projections are untiled. Other draft weights remain in EnumerateWeights.
+                bool draft = Qwen4MtpLayout.IsDraftTensor(name, trunkLayers);
                 if (expert)
                 {
+                    if (draft) continue;
                     experts += bytes;
+                    if (type.IsQuantized && type != DType.NVFP4) largestStack = Math.Max(largestStack, count);
                     string layer = name[..name.IndexOf("_exps.", StringComparison.Ordinal)];
                     int dot = layer.LastIndexOf('.');
                     if (dot >= 0) layer = layer[..dot];
                     layers[layer] = layers.GetValueOrDefault(layer) + bytes;
                     continue;
                 }
-                if (untile && name.StartsWith("blk.", StringComparison.Ordinal))
+                if (untile && !draft && name.StartsWith("blk.", StringComparison.Ordinal))
                 {
                     string key = name[(name.IndexOf('.', 4) + 1)..];
                     if (key is "attn_qkv.weight" or "attn_gate.weight" or "attn_qkv_gate.weight" or "ssm_beta.weight"
@@ -183,7 +235,8 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                 && (separateHead || graphEmbedding != embedding)) device += graphEmbedding;
             long hostState = recurrent * 2 + hostKv * context;
             return new HybridMemoryProfile(mapped, owned + Math.Max(scratch, largestRead), owned + hostState,
-                recurrent, device, experts, attentionKv, hostKv, layers.Values.DefaultIfEmpty().Max(), 0);
+                recurrent, device, experts, attentionKv, hostKv, layers.Values.DefaultIfEmpty().Max(), 0)
+                { LargestStack = largestStack };
         }
     }
 }

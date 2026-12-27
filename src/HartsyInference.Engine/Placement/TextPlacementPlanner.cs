@@ -60,7 +60,10 @@ public readonly record struct TextPlacementDemand(long DenseBytes, long ExpertBy
     /// <summary>Prefill activation bytes at the full context. A prompt as long as the context runs in one prefill pass, and its
     /// activations are live on the device while the KV cache fills, so they count beside the cache rather than after it. A model
     /// that runs a long prompt in bounded passes holds at most <see cref="PrefillBytesBound"/>.</summary>
-    public long PrefillBytes => Math.Min(PrefillBytesPerToken * ContextTokens, PrefillBytesBound);
+    public long PrefillBytes => checked(Math.Min(PrefillBytesPerToken * ContextTokens, PrefillBytesBound) + GroupedWorkspaceBytes);
+
+    /// <summary>Temporary storage for the routed device kernels on a generic transformer.</summary>
+    internal long GroupedWorkspaceBytes { get; init; }
 
     /// <summary>The most prefill activation bytes the model holds on the device whatever the prompt length, for a model whose prefill
     /// runs in passes of bounded size (qwen4exp). Unbounded by default.</summary>
@@ -101,6 +104,15 @@ public readonly record struct TextPlacementDemand(long DenseBytes, long ExpertBy
 
     /// <summary>Optional upper bound on the auto-sized expert cache.</summary>
     internal long? ExpertLimit { get; init; }
+
+    /// <summary>All misses use the device-only executor, which does not depend on CPU expert kernels.</summary>
+    internal bool DeviceExpertMisses { get; init; }
+
+    /// <summary>Per-layer expert routing for the generic GGUF pipeline.</summary>
+    internal RoutedExpertWindow ExpertWindow { get; init; }
+
+    /// <summary>Additional peak device bytes for temporary expert uploads alongside a full cache.</summary>
+    internal ExpertUploads Uploads { get; init; }
 
     /// <summary>Whether the loader implements layer placement.</summary>
     internal bool SingleDeviceOnly { get; init; }
@@ -194,6 +206,9 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
 
     /// <summary>Device peaks in execution order, including the fixed reserve on each GPU.</summary>
     public IReadOnlyList<TextDeviceBudget>? DeviceBudgets { get; init; }
+
+    /// <summary>Additional device bytes reserved at peak for expert uploads that bypass the resident cache.</summary>
+    public long ExpertUploadBytes { get; init; }
 
     /// <summary>Maximum bytes for host copies of missed experts.</summary>
     public long? ExpertHostBudgetBytes { get; init; }
@@ -523,35 +538,46 @@ public static class TextPlacementPlanner
             return new TextPlacement(TextPlacementMode.Offload, false, [device.Device], 0, fixedNeed, device.FreeBytes,
                 "Expert offload needs a mixture-of-experts model; this one is dense.");
         }
-        if (!demand.ExpertsHostRunnable)
+        if (!demand.ExpertsHostRunnable && !demand.DeviceExpertMisses)
         {
             return new TextPlacement(TextPlacementMode.Offload, false, [device.Device], 0, fixedNeed, device.FreeBytes,
                 $"Expert offload runs missed experts on the CPU, and {demand.ExpertsHostReason}");
         }
-        long budget = Math.Min(device.FreeBytes - fixedNeed, Math.Min(demand.ExpertBytes, demand.ExpertLimit ?? long.MaxValue));
+        // A stream of distinct misses can arrive with a full cache. An expert already in the cache needs no second copy.
+        long room = device.FreeBytes - fixedNeed;
+        long cacheRoom = demand.Uploads.CacheRoom(room, demand.ExpertBytes);
+        long budget = Math.Min(cacheRoom, Math.Min(demand.ExpertBytes, demand.ExpertLimit ?? long.MaxValue));
         if (budget < MinExpertBudgetBytes)
         {
-            return new TextPlacement(TextPlacementMode.Offload, false, [device.Device], 0, fixedNeed + MinExpertBudgetBytes,
-                device.FreeBytes,
-                $"{device.Device} has {Gb(device.FreeBytes)} free; the dense weights and KV cache alone need {Gb(fixedNeed)}, "
-                + $"plus at least {Gb(MinExpertBudgetBytes)} for experts.");
+            long uploads = demand.Uploads.Peak(Math.Max(0, demand.ExpertBytes - MinExpertBudgetBytes));
+            long required = checked(fixedNeed + MinExpertBudgetBytes + uploads);
+            string reason = demand.ExpertLimit < MinExpertBudgetBytes
+                ? $"Expert cache limit is below the {Gb(MinExpertBudgetBytes)} minimum."
+                : $"{device.Device} has {Gb(device.FreeBytes)} free. Offload needs {Gb(required)} including at least {Gb(MinExpertBudgetBytes)} for experts"
+                    + (uploads == 0 ? "." : $" and {Gb(uploads)} for temporary uploads.")
+                    + (required > device.FreeBytes ? $" Free {Gb(required - device.FreeBytes)}." : "");
+            return new TextPlacement(TextPlacementMode.Offload, false, [device.Device], 0, required,
+                device.FreeBytes, reason) { ExpertUploadBytes = uploads };
         }
         long hostExperts = demand.ExpertBytes - budget;
+        long upload = demand.Uploads.Peak(hostExperts);
+        long peak = checked(fixedNeed + budget + upload);
         if (!demand.MappedExperts && hostFreeBytes is long host && hostExperts > host)
         {
-            return new TextPlacement(TextPlacementMode.Offload, false, [device.Device], budget, fixedNeed + budget, device.FreeBytes,
+            return new TextPlacement(TextPlacementMode.Offload, false, [device.Device], budget, peak, device.FreeBytes,
                 $"The {Gb(hostExperts)} of experts left on the CPU do not fit the {Gb(host)} of free host RAM.");
         }
         bool storage = hostFreeBytes is long free && hostExperts > free;
         string experts = budget >= demand.ExpertBytes
             ? $"every expert ({Gb(budget)}) cached there"
             : $"{(double)budget / demand.ExpertBytes:P0} of the experts ({Gb(budget)}) cached there, the rest run on the CPU";
-        return new TextPlacement(TextPlacementMode.Offload, true, [device.Device], budget, fixedNeed + budget, device.FreeBytes,
+        return new TextPlacement(TextPlacementMode.Offload, true, [device.Device], budget, peak, device.FreeBytes,
             $"Offload on {device.Device}: dense weights and KV cache on the GPU, {experts}."
             + (storage ? " Cold experts stream from storage and may slow generation." : ""))
         {
             StorageBacked = storage,
-            CpuExperts = true,
+            ExpertUploadBytes = upload,
+            CpuExperts = !demand.DeviceExpertMisses,
         };
     }
 

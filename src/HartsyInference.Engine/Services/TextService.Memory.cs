@@ -31,7 +31,7 @@ public sealed partial class TextService
             if (plan.Transformer is not null)
             {
                 if (slot.HasLeases) return Unavailable();
-                return TransformerRunPlan(slot, request) ?? plan with
+                return TransformerRunPlan(slot, request, preview: true) ?? plan with
                 {
                     Feasible = false, TelemetryMissing = true, Reason = "This route does not use the fixed text cache forecast.",
                 };
@@ -53,7 +53,7 @@ public sealed partial class TextService
     private static MemoryReservation? ReserveTextRun(TextDeviceSlot slot, TextRequest request, CancellationToken cancel)
     {
         TextPlacement? plan = HybridRunPlan(slot, request) ?? TransformerRunPlan(slot, request);
-        if (plan is null || plan.AssumedContext && plan.Transformer is not null) return null;
+        if (plan is null) return null;
         if (!plan.Feasible) throw new HartsyInferenceException(plan.Reason);
         // The incremental forecast already includes the full requested GPU headroom.
         if (plan.Devices.Count == 1) return ReserveSingle(plan, new MemoryPolicy(), slot.Backend!, cancel);
@@ -171,9 +171,17 @@ public sealed partial class TextService
             long gpuGrowth = Math.Max(0, usage.DeviceLimit - usage.DeviceHeld);
             long copyGrowth = Math.Max(0, usage.CopyLimit - usage.CopiesHeld);
             // A cold expert layer can be read while copies are full. Mapped pages consume physical RAM only.
-            long window = offload && policy.AllowsStorage ? Math.Min(facts.LargestExpertLayer, Math.Max(0, facts.Experts - usage.DeviceHeld)) : 0;
-            (long hostDelta, long hostTotal, string phase) = Peak(facts.HostKvPerToken, current, cpu, copyGrowth + window);
-            (long gpuDelta, long gpuTotal, string gpuPhase) = Peak(facts.AttentionKvPerToken, populated ? current : 0, !cpu, gpuGrowth);
+            int rows = Math.Max(1, prompt);
+            RoutedExpertWindow routed = offload ? facts.ExpertWindow : default;
+            long window = policy.AllowsStorage ? routed.RoutedBytes(rows) : 0;
+            long decodeWindow = window > 0 ? routed.RoutedBytes(1) : 0;
+            long workspace = loaded.DeviceKey.StartsWith("cuda:", StringComparison.Ordinal) ? facts.ExpertWindow.GroupedWorkspace(rows) : 0;
+            long upload = routed.UploadBytes(rows, loaded.CpuExperts, usage.DeviceLimit);
+            long decodeUpload = routed.UploadBytes(1, loaded.CpuExperts, usage.DeviceLimit);
+            (long hostDelta, long hostTotal, string phase) = Peak(facts.HostKvPerToken, current, cpu, copyGrowth, window, decodeWindow);
+            (long gpuDelta, long gpuTotal, string gpuPhase) = Peak(facts.AttentionKvPerToken, populated ? current : 0, !cpu,
+                gpuGrowth, workspace + upload, decodeUpload);
+            long uploadPeak = upload == 0 ? 0 : gpuTotal - Peak(facts.AttentionKvPerToken, populated ? current : 0, !cpu, gpuGrowth, workspace).Total;
             gpuDelta += facts.TowerDevice;
             gpuTotal += facts.TowerDevice;
             if (!populated) gpuDelta += facts.Recurrent;
@@ -185,7 +193,7 @@ public sealed partial class TextService
             if (offload && commit is not null && facts.TowerWorkspace > 0)
             {
                 // The vision workspace is gone when the first expert miss allocates a host copy.
-                long textGpu = Peak(facts.AttentionKvPerToken, populated ? current : 0, false, gpuGrowth).Incremental
+                long textGpu = Peak(facts.AttentionKvPerToken, populated ? current : 0, false, gpuGrowth, workspace + upload, decodeUpload).Incremental
                     + facts.TowerDevice + (populated ? 0 : facts.Recurrent);
                 commitDelta = Math.Max(gpuDelta, textGpu + committedHost);
                 if (gpuDelta > textGpu + committedHost) commitPhase = gpuPhase;
@@ -208,21 +216,25 @@ public sealed partial class TextService
                 HostRequiredBytes = ramNeed, HostAvailableBytes = host, CommitBytes = commitDelta, CommitAvailableBytes = commit,
                 AssumedContext = false, PromptTokens = prompt, MaxNewTokens = reply,
                 RequiredBytes = cpu ? ramNeed : gpuNeed, AvailableBytes = (cpu ? host : device) ?? 0,
+                ExpertUploadBytes = uploadPeak,
                 DeviceBudgets = cpu ? null : [new TextDeviceBudget(loaded.DeviceKey, gpuNeed, device ?? 0, vramReserve)],
                 Reason = reason ?? $"Already loaded. Incremental request peak fits at {capacity:N0} context tokens.",
             };
 
-            (long Incremental, long Total, string Phase) Peak(long f32Row, int creditedTokens, bool runsTower, long expertGrowth)
+            (long Incremental, long Total, string Phase) Peak(long f32Row, int creditedTokens, bool runsTower, long expertGrowth,
+                long prefillWindow = 0, long decodeWindow = 0)
             {
                 long row = nextF16 ? f32Row / 2 : f32Row;
                 long live = (currentF16 ? f32Row / 2 : f32Row) * creditedTokens;
                 long vision = runsTower ? facts.TowerWorkspace : 0;
-                long prefill = initial * row + scratch;
+                long prefill = initial * row + scratch + prefillWindow;
                 long growth = copyPeak * row;
-                long peak = Math.Max(prefill, growth) + expertGrowth;
+                long decode = capacity * row + decodeWindow;
+                long peak = Math.Max(Math.Max(prefill, growth), decode) + expertGrowth;
                 // The tower runs with the old cache, before the text model's reset and reserve.
                 if (live + vision > peak && vision > 0) return (vision, live + vision, "vision");
-                return (Math.Max(0, peak - live), peak, growth > prefill ? "KV growth" : "prefill");
+                string phase = decode > Math.Max(prefill, growth) ? "decode" : growth > prefill ? "KV growth" : "prefill";
+                return (Math.Max(0, peak - live), peak, phase);
             }
         }
 

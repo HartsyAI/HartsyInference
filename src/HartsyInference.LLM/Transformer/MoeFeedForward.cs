@@ -50,7 +50,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
 
     /// <summary>Largest batch the device-resident routed stage serves: every (token, slot) pair reads its expert's rows once, which only
     /// beats the grouped per-expert path while few tokens share an expert.</summary>
-    internal const int IndexedMaxTokens = 16;
+    public const int IndexedMaxTokens = 16;
 
     /// <summary>Largest batch the fused expert stage (<see cref="MoeConfig.FusedDecode"/>) serves: decode and short draft-verify blocks.</summary>
     internal const int FusedMaxTokens = 8;

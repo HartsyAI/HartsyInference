@@ -223,10 +223,117 @@ public sealed class HybridMemoryTests
         TextPlacement fit = PlanMode(TextPlacementMode.Auto);
         Assert.True(fit.Feasible, fit.Reason);
         Assert.Equal(TextPlacementMode.Offload, fit.Mode);
-        Assert.Equal(4 * GiB, fit.ExpertBudgetBytes);
+        Assert.Equal(3 * GiB, fit.ExpertBudgetBytes);
+        Assert.Equal(GiB, fit.ExpertUploadBytes);
         Assert.Equal(0L, fit.ExpertHostBudgetBytes);
         Assert.Equal(9 * GiB, fit.CommitBytes);
         Assert.False(PlanMode(TextPlacementMode.Gpu).Feasible);
+    }
+
+    [Theory]
+    [InlineData(1, "on", 0)]
+    [InlineData(1, "off", 4)]
+    [InlineData(16, "on", 4)]
+    [InlineData(15, "on", 0)]
+    [InlineData(17, "on", 544)]
+    [InlineData(32, "on", 1024)]
+    [InlineData(1024, "off", 1024)]
+    public void ColdPrefillMakesRoomForDistinctMissesWithoutChargingTheCacheTwice(int prompt, string cpu, int uploadMiB)
+    {
+        HybridMemoryProfile facts = new(12 * GiB, GiB, GiB, 0, 2 * GiB, 10 * GiB, 0, 0, GiB, 0)
+        {
+            Routing = (256, 8),
+        };
+        MemoryPolicy policy = new() { CpuCompute = cpu, PinnedRamLimit = "0" };
+        TextPlacement Forecast(long room) => TextPlacementProbe.PlanSnapshot(new(0, 0, 10, 0, 8192), facts,
+            [new("cuda:0", room)], TextPlacementMode.Auto, policy, 12 * GiB, null, prompt);
+        long upload = (long)uploadMiB << 20;
+        long room = 2 * GiB + TextPlacementPlanner.ReserveBytes + TextPlacementPlanner.MinExpertBudgetBytes + upload;
+        TextPlacement fit = Forecast(room);
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.Equal(upload, fit.ExpertUploadBytes);
+        Assert.Equal(room, fit.RequiredBytes);
+        Assert.Equal(TextPlacementPlanner.MinExpertBudgetBytes, fit.ExpertBudgetBytes);
+        Assert.Equal(GiB + GiB / 2 + Math.Min(GiB, (long)prompt * (32L << 20)), fit.HostRequiredBytes);
+        Assert.False(Forecast(room - 1).Feasible);
+        TextPlacement resident = Forecast(20 * GiB);
+        Assert.Equal(TextPlacementMode.Gpu, resident.Mode);
+        Assert.Equal(0L, resident.ExpertUploadBytes);
+    }
+
+    [Fact]
+    public void GrowthSlackAbsorbsTheUncachedPartOfAnExpertLayer()
+    {
+        long cache = 4 * GiB - GiB / 8;
+        long row = 65536;
+        long basePeak = (8192 + 12288) * row + TextPlacementPlanner.ReserveBytes;
+        HybridMemoryProfile facts = new(4 * GiB, 0, 0, 0, 0, 4 * GiB, row, 0, GiB, 0)
+        {
+            Routing = (128, 8), Growth = (8192, 8192 + 12288),
+        };
+        TextPlacement cold = TextPlacementProbe.PlanSnapshot(new(0, 0, 4, 0, 12288), facts,
+            [new("cuda:0", basePeak + cache)], TextPlacementMode.Auto, new(), 16 * GiB, null, 8100, 0);
+        Assert.True(cold.Feasible, cold.Reason);
+        Assert.Equal(cache, cold.ExpertBudgetBytes);
+        Assert.Equal(0L, cold.ExpertUploadBytes);
+        Assert.Equal(basePeak + cache, cold.RequiredBytes);
+        TextPlacement warm = TextService.ForecastHybridRun(cold, new(), 8100, 2000, 8192, 32768, 8192,
+            false, false, false, 16 * GiB, null, cold.RequiredBytes);
+        Assert.True(warm.Feasible, warm.Reason);
+        Assert.Equal(cold.RequiredBytes, warm.RequiredBytes);
+        Assert.Equal(0L, warm.ExpertUploadBytes);
+    }
+
+    [Fact]
+    public void DeviceOnlyOffloadRequiresAnExecutableExpertLayoutWhenTheCpuCannotReadTheFormat()
+    {
+        Dictionary<string, GgufTensorDescriptor> tensors = [];
+        foreach (string part in new[] { "gate", "up", "down" })
+        {
+            string name = $"blk.0.ffn_{part}_exps.weight";
+            tensors.Add(name, new GgufTensorDescriptor
+            {
+                Name = name, DType = DType.Q3_K, Shape = new TensorShape(256, 256, 128), GgufTypeId = 0, RelativeOffset = 0,
+            });
+        }
+        BackendCapabilities caps = new() { Name = "cuda", SupportsQuantized = true };
+        bool supports = HybridMemoryProfile.CanUploadExperts(tensors, 1, 128, caps);
+        Assert.True(supports);
+        Assert.False(HybridMemoryProfile.CanUploadExperts(tensors, 1, 64, caps));
+        Assert.False(HybridMemoryProfile.CanUploadExperts(tensors, 2, 128, caps));
+        tensors.Remove("blk.0.ffn_down_exps.weight");
+        Assert.False(HybridMemoryProfile.CanUploadExperts(tensors, 1, 128, caps));
+        TextPlacementDemand demand = new(0, 0, 4, 0, 8192) { ExpertsHostRunnable = false, ExpertsHostReason = "No CPU kernel." };
+        TextPlacement Plan(bool device, MemoryPolicy policy) => TextPlacementProbe.PlanSnapshot(demand,
+            new HybridMemoryProfile(8 * GiB, GiB, GiB, 0, GiB, 8 * GiB, 0, 0, GiB, 0)
+            {
+                Routing = (128, 4), DeviceExpertMisses = device,
+            }, [new("cuda:0", 5 * GiB)], TextPlacementMode.Auto, policy, 12 * GiB, null, 1);
+
+        TextPlacement fit = Plan(supports, new MemoryPolicy { CpuCompute = "off" });
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.Equal(TextPlacementMode.Offload, fit.Mode);
+        Assert.False(fit.CpuExperts);
+        Assert.Equal(GiB / 128, fit.ExpertUploadBytes);
+        Assert.False(Plan(false, new MemoryPolicy { CpuCompute = "off" }).Feasible);
+        Assert.False(Plan(supports, new MemoryPolicy { CpuOffload = "off" }).Feasible);
+    }
+
+    [Fact]
+    public void DraftExpertWeightsStayMappedAndExpandedButHaveNoDeviceCacheEntries()
+    {
+        GgufTensorDescriptor Tensor(string name) => new()
+        {
+            Name = name, DType = DType.Q4_K, Shape = new TensorShape(256, 256, 2), GgufTypeId = 0, RelativeOffset = 0,
+        };
+        GgufTensorDescriptor[] tensors = [Tensor("blk.0.ffn_gate_exps.weight"), Tensor("blk.1.ffn_gate_exps.weight")];
+        BackendCapabilities caps = new() { Name = "fixture", SupportsQuantized = false };
+        HybridMemoryProfile facts = HybridMemoryProfile.Measure(tensors, caps, false, 0, 0, 0, 8192, trunkLayers: 1);
+        const long elements = 256 * 256 * 2;
+        Assert.Equal(2 * DType.Q4_K.ComputeByteCount(elements), facts.Mapped);
+        Assert.Equal(2 * elements * sizeof(float), facts.Execution);
+        Assert.Equal(elements * sizeof(float), facts.Experts);
+        Assert.Equal(facts.Experts, facts.LargestExpertLayer);
     }
 
     [Fact]
@@ -298,6 +405,7 @@ public sealed class HybridMemoryTests
         }
         Assert.Equal(733, tensors.Count);
         BackendCapabilities caps = new() { Name = "fixture", SupportsQuantized = packed };
-        return HybridMemoryProfile.Measure(tensors, caps, true, 30 * (4096 * 128 + 3 * 8192) * 4, 40 * 4096, 10 * 4096, 8192);
+        return HybridMemoryProfile.Measure(tensors, caps, true, 30 * (4096 * 128 + 3 * 8192) * 4, 40 * 4096, 10 * 4096, 8192)
+            with { Routing = (256, 8) };
     }
 }

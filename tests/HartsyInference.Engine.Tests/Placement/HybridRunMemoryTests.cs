@@ -74,8 +74,9 @@ public sealed class HybridRunMemoryTests
         long copyGrowth = usage.CopyLimit - usage.CopiesHeld;
         long scratch = 128 * 16;
         long host = scratch + copyGrowth + GiB / 4;
-        long gpu = scratch + gpuGrowth + Reserve;
-        long commit = 2 * scratch + gpuGrowth + copyGrowth;
+        long upload = GiB / 4;
+        long gpu = scratch + gpuGrowth + upload + Reserve;
+        long commit = 2 * scratch + gpuGrowth + upload + copyGrowth;
         TextPlacement Plan(long ram, long committed, long device) =>
             TextService.ForecastHybridRun(Offloaded, new MemoryPolicy { RamReserve = "0" }, 128, 32, 8192, 32768,
                 8192, false, true, false, ram, committed, device, usage);
@@ -88,6 +89,22 @@ public sealed class HybridRunMemoryTests
         Assert.Contains("host RAM", Plan(host - 1, commit, gpu).Reason);
         Assert.Contains("host commit", Plan(host, commit - 1, gpu).Reason);
         Assert.Contains("cuda:0", Plan(host, commit, gpu - 1).Reason);
+    }
+
+    [Fact]
+    public void WarmCopyPeakDoesNotAddTheDisjointGroupedMissUpload()
+    {
+        HybridMemoryProfile facts = Offloaded.Hybrid!.Value with
+        {
+            AttentionKvPerToken = 65536, Routing = (256, 8),
+        };
+        TextPlacement loaded = Offloaded with { Hybrid = facts, CpuExperts = true };
+        TextService.HybridExpertUsage usage = new(2 * GiB, 2 * GiB, 0, 0);
+        TextPlacement fit = TextService.ForecastHybridRun(loaded, new MemoryPolicy(), 8100, 5000, 8192, 32768,
+            8192, false, true, false, 4 * GiB, 4 * GiB, 4 * GiB, usage);
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.Equal((12288L + 18432 - 8192) * 65536 + Reserve, fit.RequiredBytes);
+        Assert.Equal(0, fit.ExpertUploadBytes);
     }
 
     [Fact]
@@ -115,7 +132,7 @@ public sealed class HybridRunMemoryTests
         TextPlacement fit = TextService.ForecastHybridRun(Offloaded, policy, 128, 32, 8192, 32768, 8192, false,
             true, false, 2 * GiB, 4 * GiB, 4 * GiB);
         Assert.True(fit.Feasible, fit.Reason);
-        Assert.Equal(2 * GiB + 128 * 16 + Reserve, fit.RequiredBytes);
+        Assert.Equal(2 * GiB + GiB / 4 + 128 * 16 + Reserve, fit.RequiredBytes);
         Assert.Equal(GiB + 128 * 16, fit.HostRequiredBytes);
     }
 

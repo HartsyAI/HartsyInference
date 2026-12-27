@@ -98,8 +98,11 @@ public sealed class MoeExpertOffload : IDisposable
     /// <summary>Resident experts on the device, misses elsewhere; the planner never uploads.</summary>
     public IMissExecutionPolicy Policy => ResidentFirstPolicy.Instance;
 
+    /// <summary>First row count for device execution of a miss with the standard CPU runner.</summary>
+    public const int DefaultStreamRowThreshold = 16;
+
     /// <summary>Rows at or above which a miss runs on the device from a copy uploaded for that call.</summary>
-    public int StreamRowThreshold { get; init; } = 16;
+    public int StreamRowThreshold { get; init; } = DefaultStreamRowThreshold;
 
     /// <summary>Decayed accesses a miss needs before it may displace a resident expert.</summary>
     public double AdmitMinScore { get; init; } = 8.0;

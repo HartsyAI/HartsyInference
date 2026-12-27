@@ -91,8 +91,11 @@ public static class TextPlacementProbe
             // The extra rows requested for retention or teacher forcing are not prompt activations.
             demand = demand with { PrefillBytesBound = checked(demand.PrefillBytesPerToken * Math.Max(1, prompt)) };
         }
+        if (generic)
+            demand = demand with { GroupedWorkspaceBytes = demand.ExpertWindow.GroupedWorkspace(assumed ? contextTokens : prompt) };
         TransformerContext? transformer = generic ? new TransformerContext(limit, demand.LayerCount, contextTokens,
-            demand.KvBytesPerToken, demand.PrefillBytesPerToken, demand.PrefillBytes) : null;
+            demand.KvBytesPerToken, demand.PrefillBytesPerToken, demand.PrefillBytes)
+            { ExpertWindow = demand.ExpertWindow } : null;
         long hostCopyMb = EngineKnobs.MoeExpertHostCopyMb.Value;
         long? host = MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes());
         long? commit = MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes());
@@ -282,14 +285,27 @@ public static class TextPlacementProbe
             FreeBytes = Math.Max(0, Math.Min(d.FreeBytes, policy.VramLimitBytes ?? long.MaxValue) - extra),
         }).ToArray();
         long? hostBudget = host is long free ? Math.Min(free, policy.RamLimitBytes ?? long.MaxValue) : policy.RamLimitBytes;
-        long required = 0, conversion = 0, execution = 0;
+        long required = 0, conversion = 0, execution = 0, mappedWindow = 0;
         string? phase = null;
         if (hybrid is { } h)
         {
-            long scratch = checked(demand.PrefillBytesPerToken * Math.Max(1, prompt));
-            long runtime = checked(h.Execution + h.ExtraForPeak(h.HostKvPerToken, demand.ContextTokens, scratch));
-            long deviceScratch = Math.Max(h.TowerWorkspace, scratch);
-            long deviceExtra = h.ExtraForPeak(h.AttentionKvPerToken, demand.ContextTokens, deviceScratch);
+            int rows = prompt == 0 && h.Growth.Initial == 0 ? demand.ContextTokens : Math.Max(1, prompt);
+            long scratch = checked(demand.PrefillBytesPerToken * rows);
+            long hostExtra = h.ExtraForPeak(h.HostKvPerToken, demand.ContextTokens, scratch);
+            long runtime = checked(h.Execution + hostExtra);
+            long prefill = checked(scratch + (budgets[0].Device.StartsWith("cuda:", StringComparison.Ordinal)
+                ? h.ExpertWindow.GroupedWorkspace(rows) : 0));
+            long deviceExtra = h.ExtraForPeak(h.AttentionKvPerToken, demand.ContextTokens, Math.Max(h.TowerWorkspace, prefill));
+            // The per-call upload, mapped source and hot caches can coexist. Copying a growing KV cache happens between calls.
+            bool deviceMisses = policy.AllowsCpuOffload && budgets[0].Device.StartsWith("cuda:", StringComparison.Ordinal)
+                && (!policy.AllowsCpuCompute || !demand.ExpertsHostRunnable)
+                && (h.DeviceExpertMisses || demand.ExpertsHostRunnable);
+            long uploads = h.ExpertWindow.UploadBytes(rows, !deviceMisses);
+            long initialRows = h.Growth.CopyPeak == 0 ? demand.ContextTokens : h.Growth.Initial;
+            long prefillSlack = checked((demand.ContextTokens - initialRows) * h.AttentionKvPerToken + deviceExtra - prefill);
+            if (policy.AllowsStorage)
+                mappedWindow = h.ExtraForPeak(h.HostKvPerToken, demand.ContextTokens, checked(scratch + h.ExpertWindow.RoutedBytes(rows)),
+                    h.ExpertWindow.RoutedBytes(1)) - hostExtra;
             phase = h.Conversion > runtime ? "conversion"
                 : h.Growth.CopyPeak * h.HostKvPerToken > h.Growth.Initial * h.HostKvPerToken + scratch ? "KV growth" : "prefill";
             long headroom = policy.RamReserveBytes ?? (512L << 20);
@@ -305,8 +321,15 @@ public static class TextPlacementProbe
                 ExpertBytes = h.Experts,
                 KvBytesPerToken = h.AttentionKvPerToken,
                 KvFixedBytes = Math.Max(0, deviceExtra - scratch),
-                PrefillBytesBound = prompt > 0 ? Math.Min(deviceExtra, scratch) : long.MaxValue,
+                PrefillBytesBound = Math.Min(deviceExtra, scratch),
+                DeviceExpertMisses = deviceMisses,
+                Uploads = new ExpertUploads(uploads, prefillSlack, h.ExpertWindow.UploadBytes(1, !deviceMisses), deviceExtra),
             };
+        }
+        else if (demand.ExpertWindow.TotalBytes > 0)
+        {
+            int rows = prompt > 0 ? prompt : demand.ContextTokens;
+            demand = demand with { Uploads = new ExpertUploads(demand.ExpertWindow.UploadBytes(rows, cpuExperts: true)) };
         }
         if (!policy.AllowsCpuOffload)
             demand = demand with { ExpertsHostRunnable = false, ExpertsHostReason = "host offload is disabled.", SplitExpertOffload = false };
@@ -323,7 +346,7 @@ public static class TextPlacementProbe
             && mode is TextPlacementMode.Auto or TextPlacementMode.Offload && policy.AllowsCpuOffload)
         {
             long fixedNeed = checked(demand.DenseBytes + demand.KvBytes + demand.PrefillBytes + TextPlacementPlanner.ReserveBytes);
-            long room = ceiling - execution - fixedNeed;
+            long room = demand.Uploads.CacheRoom(ceiling - execution - fixedNeed, demand.ExpertBytes);
             if (room >= TextPlacementPlanner.MinExpertBudgetBytes)
             {
                 TextPlacement smaller = TextPlacementPlanner.Plan(demand with { ExpertLimit = Math.Min(room, demand.ExpertLimit ?? long.MaxValue) },
@@ -331,7 +354,7 @@ public static class TextPlacementProbe
                 if (smaller.Feasible) plan = smaller with { Reason = $"{smaller.Reason} Host commit limits the GPU cache." };
             }
         }
-        if (plan.Feasible && plan.Mode == TextPlacementMode.Offload && !policy.AllowsCpuCompute)
+        if (plan.Feasible && plan.Mode == TextPlacementMode.Offload && demand.DeviceExpertMisses)
         {
             plan = plan with
             {
@@ -349,7 +372,8 @@ public static class TextPlacementProbe
                 if (hostCopyMb >= 0) copyCap = Math.Min(copyCap, hostCopyMb << 20);
                 // Miss copies survive between layers. A cold read can arrive with the copy cache full.
                 // When the entire mapping was charged already, its window is part of that charge.
-                long window = policy.AllowsStorage ? Math.Min(model.LargestExpertLayer, misses) : 0;
+                // A device-only cache starts empty. Its budget is not a count of the experts already uploaded.
+                long window = mappedWindow;
                 long fileRoom = policy.AllowsStorage ? window : model.Mapped;
                 long copyRoom = Math.Max(0, (hostBudget ?? 0) - execution - fileRoom - CudaMoeOffload.HostCopyReserveBytes);
                 long commitRoom = Math.Max(0, (commit ?? long.MaxValue) - GraphicsCommit(plan, commit));

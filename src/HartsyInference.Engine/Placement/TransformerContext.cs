@@ -6,6 +6,9 @@ namespace HartsyInference.Engine.Placement;
 internal readonly record struct TransformerContext(long Limit, int Layers, int PlannedRows, long KvPerRow,
     long PrefillPerToken, long PlannedPrefill)
 {
+    /// <summary>Recalculate the upload window for each new prompt on a warm offloaded model.</summary>
+    internal RoutedExpertWindow ExpertWindow { get; init; }
+
     /// <summary>Matches TextGenerationPipeline.Generate and AcquireCache, including the final row and a fresh prefix allocation.</summary>
     internal static int Capacity(TextRequest request, int prompt, long limit, int configured)
     {

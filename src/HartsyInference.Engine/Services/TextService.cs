@@ -2185,9 +2185,11 @@ public sealed partial class TextService : ITextService, IDisposable
             || previous.SplitRatios is not { } applied || !SameRatios(applied, ratios)))
             throw new HartsyInferenceException("The loaded split has different devices or ratios. Unload it before changing the split.");
 
-        // The hybrid executor rechecks incremental allocations and current headroom in ForecastHybridRun.
-        // A cached static estimate cannot prove that an increase in headroom fits without a new admission.
-        bool profiled = loaded.Hybrid is not null;
+        // Only the fixed text pipeline will replace the old request's KV, prefill and reserve costs with
+        // current ones. Keep the static checks for deployments, image requests and unprofiled loaders.
+        bool reforecast = loaded.Transformer is not null && loaded.DeviceBudgets?.Count == loaded.Devices.Count
+            && HasTransformerWork(request) && LastImage(request) is null;
+        bool profiled = loaded.Hybrid is not null || reforecast;
         long fixedReserve = loaded.Qwen4Stages is null ? TextPlacementPlanner.ReserveBytes : Qwen4PlanSlackBytes;
         long requestedReserve = policy.VramReserveBytes ?? 0;
         long admittedReserve = Math.Max(fixedReserve, previous.VramReserveBytes ?? 0);
@@ -2199,7 +2201,7 @@ public sealed partial class TextService : ITextService, IDisposable
             || (!policy.AllowsCpuOffload && offload) || (!policy.AllowsStorage && loaded.StorageBacked)
             || (policy.PrimaryDevice is { } primary && loaded.Devices[0] != primary) || (policy.SplitMode == "layer" && !split)
             || (mode != TextPlacementMode.Auto && mode != loaded.Mode) || loaded.ExpertBudgetBytes > policy.ExpertCacheVramBytes
-            || loaded.HostRequiredBytes > policy.RamLimitBytes || exceedsDevice
+            || (!reforecast && (loaded.HostRequiredBytes > policy.RamLimitBytes || exceedsDevice))
             || (!profiled && (requestedReserve > admittedReserve || (policy.RamReserveBytes ?? 0) > (previous.RamReserveBytes ?? 0)))
             || copies > policy.PinnedRamLimitBytes || copies > policy.ExpertCacheRamBytes)
             throw new HartsyInferenceException("The loaded placement conflicts with this request. Unload the idle model before changing placement.");
@@ -2501,7 +2503,17 @@ public sealed partial class TextService : ITextService, IDisposable
         if (placement?.Mode == TextPlacementMode.Offload)
         {
             MoeExpertOffload? transformerOffload = AttachExpertOffload(slot, backend, placement, preloadRedundantSplits);
-            if (transformerOffload is not null) slot.ExpertOffloads.Add(transformerOffload);
+            if (transformerOffload is not null)
+            {
+                slot.ExpertOffloads.Add(transformerOffload);
+                if (placement.Transformer is not null && transformerOffload.CacheBase is CudaExpertCache cache)
+                {
+                    // Miss copies are lazy and optional. Do not let the CUDA auto cap exceed this placement's remaining room.
+                    long cap = TransformerCopyBudget(placement, cache.HostCopyCapBytes);
+                    cache.LimitHostCopies(cap);
+                    placement = placement with { ExpertHostBudgetBytes = cap };
+                }
+            }
         }
         else
         {

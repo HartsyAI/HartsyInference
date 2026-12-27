@@ -1,4 +1,6 @@
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
@@ -52,6 +54,163 @@ public sealed class TransformerContextTests
         Assert.Contains("host commit", Forecast(need, kvAndScratch - 1).Reason);
         Assert.True(Forecast(null, null).TelemetryMissing);
         Assert.False(Forecast(0, null).TelemetryMissing);
+    }
+
+    [Fact]
+    public void WarmShortRequestReplacesColdContextAndOldReservesBeforeCheckingCaps()
+    {
+        TextPlacement loaded = Loaded with
+        {
+            HostRequiredBytes = 10 * GiB,
+            AdmissionPolicy = new MemoryPolicy { RamReserve = "2GiB" },
+        };
+        MemoryPolicy policy = new() { RamReserve = "1GiB", RamLimit = "9GiB", VramReserve = "2GiB", VramLimit = "6400MiB" };
+        TextRequest request = Request with { RawTokenIds = new int[Prompt], Memory = policy, PrefixCacheCapacityHint = null };
+        // The old context with today's reserve needs over 6.5 GiB. The short request needs just over 6 GiB.
+        long run = 17 * Row + Prompt * Scratch;
+        TextService.ValidateReuse(loaded, policy, request);
+        Assert.False(TextService.ScheduledRouteAllowed(request, false));
+        TextPlacement fit = TextService.ForecastTransformerRun(loaded, request, Prompt, 0, [2 * GiB + run], run, host: GiB);
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.Equal(2 * GiB + run, fit.RequiredBytes);
+        Assert.Equal(GiB, fit.HostRequiredBytes);
+        Assert.Equal(8192, loaded.ContextTokens);
+
+        TextPlacement shortByOne = TextService.ForecastTransformerRun(loaded, request, Prompt, 0, [2 * GiB + run - 1], run, host: GiB);
+        Assert.False(shortByOne.Feasible);
+        Assert.Contains("cuda:0", shortByOne.Reason);
+        Assert.Throws<HartsyInferenceException>(() => TextService.ValidateReuse(loaded, policy, request with { Placement = "offload" }));
+        Assert.Throws<HartsyInferenceException>(() => TextService.ValidateReuse(loaded, policy, new TextRequest { Messages = [] }));
+    }
+
+    [Fact]
+    public void WarmLargerRamReserveMustFitBothTheCapAndLiveRoom()
+    {
+        TextPlacement loaded = Loaded with { HostRequiredBytes = 8 * GiB };
+        MemoryPolicy policy = new() { RamLimit = "9GiB", RamReserve = "2GiB" };
+        TextPlacement Forecast(string cap, long? host)
+        {
+            MemoryPolicy memory = policy with { RamLimit = cap };
+            TextRequest request = Request with { Memory = memory };
+            TextService.ValidateReuse(loaded, memory, request);
+            return TextService.ForecastTransformerRun(loaded, request, Prompt, 0, [8 * GiB], null, host: host);
+        }
+        Assert.Contains("RAM limit", Forecast("9GiB", 8 * GiB).Reason);
+        Assert.True(Forecast("10GiB", 2 * GiB).Feasible);
+        Assert.Contains("host RAM", Forecast("10GiB", 2 * GiB - 1).Reason);
+        Assert.True(Forecast("10GiB", null).TelemetryMissing);
+    }
+
+    [Fact]
+    public void GroupedFallbackBudgetIncludesThreeProjectionMatricesAndPermutedRows()
+    {
+        const long hidden = 4096, inter = 14336, experts = 128;
+        RoutedExpertWindow window = new(4 * GiB, GiB, experts, 2)
+        {
+            LargestStackElements = experts * hidden * inter, Hidden = hidden,
+        };
+        Assert.Equal(0, window.GroupedWorkspace(16));
+        Assert.Equal(3 * hidden * inter * 2 + 17 * 2 * (hidden * 6 + 4), window.GroupedWorkspace(17));
+        Assert.Equal(GiB / experts, window.UploadBytes(16, true));
+        Assert.Equal(GiB * 34 / experts, window.UploadBytes(17, true));
+    }
+
+    [Fact]
+    public void RoutedHeaderUsesTheLargestPhysicalLayerAndBoundsDistinctMisses()
+    {
+        TextTensorInfo[] tensors =
+        [
+            new("blk.0.ffn_gate_exps.weight", DType.F32, 512),
+            new("blk.0.ffn_down_exps.weight", DType.F32, 256),
+            new("blk.1.ffn_gate_exps.weight", DType.F32, 256),
+            new("blk.1.ffn_down_exps.weight", DType.F32, 256),
+            new("blk.0.ffn_gate_shexp.weight", DType.F32, 4096),
+        ];
+        TextPlacementDemand demand = TextPlacementDemandReader.FromHeader(tensors, key => key switch
+        {
+            "block_count" => 2, "expert_count" => 128, "expert_used_count" => 2, "embedding_length" => 256, _ => null,
+        }, 8192, false, false, "llama");
+        RoutedExpertWindow window = demand.ExpertWindow;
+        Assert.Equal(5120, window.TotalBytes);
+        Assert.Equal(3072, window.LargestExpertLayer);
+        Assert.Equal(48, window.RoutedBytes(1));
+        Assert.Equal(0, window.UploadBytes(1, true));
+        Assert.Equal(24, window.UploadBytes(1, false));
+        Assert.Equal(1536, window.UploadBytes(32, true));
+        Assert.Equal(3072, window.UploadBytes(128, true));
+        Assert.Equal(120, window.UploadBytes(128, true, 5000));
+    }
+
+    [Theory]
+    [InlineData(1, 0)]
+    [InlineData(32, 512)]
+    [InlineData(512, 1024)]
+    public void WarmOffloadReplacesTheColdUploadWindowWithTheNewPromptsWindow(int prompt, long uploadMiB)
+    {
+        TextPlacement loaded = Loaded with
+        {
+            Mode = TextPlacementMode.Offload, CpuExperts = true, ExpertBudgetBytes = GiB, ExpertUploadBytes = GiB,
+            Transformer = Loaded.Transformer!.Value with { ExpertWindow = new RoutedExpertWindow(4 * GiB, GiB, 128, 2) },
+            DeviceBudgets = [new("cuda:0", 5 * GiB + Before + Reserve, 12 * GiB, Reserve)],
+        };
+        long upload = uploadMiB << 20;
+        long run = 65536 * Row + prompt * Scratch + upload;
+        long total = 4 * GiB + run + Reserve;
+        TextRequest request = Request with
+        {
+            Memory = new MemoryPolicy { VramLimit = total.ToString(System.Globalization.CultureInfo.InvariantCulture) },
+        };
+        TextPlacement Forecast(long available) =>
+            TextService.ForecastTransformerRun(loaded, request, prompt, 0, [available], run);
+        TextPlacement fit = Forecast(run + Reserve);
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.Equal(upload, fit.ExpertUploadBytes);
+        Assert.Equal(run, fit.CommitBytes);
+        Assert.False(Forecast(run + Reserve - 1).Feasible);
+    }
+
+    [Fact]
+    public void LazyCopiesUseOnlySpareRoomAtLoadAndOnlyUnfilledBytesAtRuntime()
+    {
+        TextPlacement loaded = Loaded with
+        {
+            Mode = TextPlacementMode.Offload, CpuExperts = true, ExpertBudgetBytes = GiB,
+            HostRequiredBytes = 8 * GiB, HostAvailableBytes = 10 * GiB, CommitBytes = 20 * GiB, CommitAvailableBytes = 21 * GiB,
+        };
+        Assert.Equal(GiB, TextService.TransformerCopyBudget(loaded, 4 * GiB));
+        Assert.Equal(2 * GiB, TextService.TransformerCopyBudget(loaded with { CommitAvailableBytes = null }, 4 * GiB));
+        Assert.Equal(0, TextService.TransformerCopyBudget(loaded with { ExpertHostBudgetBytes = 0 }, 4 * GiB));
+        loaded = loaded with { ExpertHostBudgetBytes = GiB };
+        long run = 65536 * Row + Prompt * Scratch;
+        TextPlacement Forecast(string limit, long host, long commit)
+        {
+            MemoryPolicy policy = new() { RamLimit = limit, PinnedRamLimit = "1GiB" };
+            TextRequest request = Request with { Memory = policy };
+            TextService.ValidateReuse(loaded, policy, request);
+            return TextService.ForecastTransformerRun(loaded, request, Prompt, 0, [8 * GiB], commit, host: host, copiesHeld: GiB / 2);
+        }
+        TextPlacement fit = Forecast("9GiB", GiB / 2, run + GiB / 2);
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.Equal(GiB / 2, fit.HostRequiredBytes);
+        Assert.Equal(run + GiB / 2, fit.CommitBytes);
+        Assert.Contains("RAM limit", Forecast("8GiB", GiB, run + GiB).Reason);
+        Assert.Contains("host RAM", Forecast("9GiB", GiB / 2 - 1, run + GiB).Reason);
+        Assert.Contains("host commit", Forecast("9GiB", GiB, run + GiB / 2 - 1).Reason);
+    }
+
+    [Fact]
+    public void DefaultWarmPreviewAccountsForRetainedBuffersWithoutInventingPromptTokens()
+    {
+        MemoryPolicy policy = new() { VramLimit = "7GiB" };
+        TextRequest preview = new() { Messages = [], Memory = policy };
+        TextService.ValidateReuse(Loaded, policy, preview);
+        TextPlacement plan = TextService.ForecastTransformerRun(Loaded, preview, 0, 0, [8 * GiB], null, retainedBytes: GiB, assumed: true);
+        Assert.False(plan.Feasible);
+        Assert.Contains("VRAM limit", plan.Reason);
+        Assert.True(plan.AssumedContext);
+        Assert.Null(plan.PromptTokens);
+        Assert.Null(plan.MaxNewTokens);
+        Assert.Equal(Before + Reserve, plan.RequiredBytes);
     }
 
     [Fact]

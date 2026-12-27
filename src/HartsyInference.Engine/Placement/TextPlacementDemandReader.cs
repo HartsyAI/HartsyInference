@@ -115,6 +115,8 @@ public static class TextPlacementDemandReader
         int draft = qwen4 ? (int)Math.Max(0, archValue("nextn_predict_layers") ?? 0) : 0;
         int trunkLayers = (int)(archValue("block_count") ?? 0) - draft;
         long dense = 0, experts = 0;
+        Dictionary<string, long>? expertLayers = null;
+        long largestStack = 0;
         int attentionLayers = 0;
         foreach (TextTensorInfo t in tensors)
         {
@@ -127,7 +129,15 @@ public static class TextPlacementDemandReader
             long bytes = generic ? TransformerBytes(t) : DeviceBytes(t);
             if (t.Name.Contains("_exps.", StringComparison.Ordinal))
             {
-                experts += bytes;
+                experts = checked(experts + bytes);
+                if (generic)
+                {
+                    if (t.DType.IsQuantized && t.DType != DType.NVFP4) largestStack = Math.Max(largestStack, t.Elements);
+                    expertLayers ??= new(StringComparer.Ordinal);
+                    int end = t.Name.StartsWith("blk.", StringComparison.Ordinal) ? t.Name.IndexOf('.', 4) : -1;
+                    string layer = end < 0 ? string.Empty : t.Name[..end];
+                    expertLayers[layer] = checked(expertLayers.GetValueOrDefault(layer) + bytes);
+                }
                 continue;
             }
             dense += bytes;
@@ -159,6 +169,10 @@ public static class TextPlacementDemandReader
             hostPle: qwen4);
         return new TextPlacementDemand(dense, experts, layers, kvPerToken, contextTokens, prefillPerToken)
         {
+            ExpertWindow = expertLayers is null ? default : new RoutedExpertWindow(experts,
+                expertLayers.ContainsKey(string.Empty) ? experts : expertLayers.Values.Max(),
+                archValue("expert_count") ?? 0, archValue("expert_used_count") ?? 2)
+                { LargestStackElements = largestStack, Hidden = hidden },
             ExpertsHostRunnable = hostReason is null,
             ExpertsHostReason = hostReason,
             SplitExpertOffload = qwen4 && experts > 0,
