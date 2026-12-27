@@ -5,8 +5,9 @@ You are working on HartsyInference, a pure C# inference library targeting net8.0
 resolution, loading, caching, placement and generation. The CLI, the HTTP API and SwarmUI are consumers of that service
 layer, so new behaviour goes into the engine's service contract, not into a consumer.
 
-Code lives in `src/` (one folder per package), with `tests/` and `benchmarks/`. CUDA sources and artifacts are in
-`HartsyInference.Cuda/Kernels` and `Ptx`; Vulkan sources and artifacts are in `Shaders` and `Spirv`.
+Code lives in `src/` (one folder per package), with `tests/` and `benchmarks/`. CUDA sources are in
+[`HartsyInference.Cuda/Kernels`](src/HartsyInference.Cuda/Kernels/README.md). Vulkan sources and artifacts are in
+`Shaders` and `Spirv`.
 </role>
 
 <reading_order>

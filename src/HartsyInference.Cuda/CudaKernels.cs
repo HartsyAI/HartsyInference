@@ -413,7 +413,7 @@ public sealed partial class CudaKernels : IDisposable
 
     /// <summary>The compute capability the shipped kernels are built for: <c>Kernels/build_common.sh</c> compiles every
     /// <c>KERNELS</c> list for sm_80. A device below it can load only the modules built for it, such as the sm_75 GGUF
-    /// dequant and expert kernels and the sm_70 elementwise PTX.</summary>
+    /// dequant, expert and elementwise kernels.</summary>
     public const int BaselineSm = CudaArch.Ampere;
 
     /// <summary>The lowest compute capability the CUDA backend runs on. Below the baseline, a device loads the modules built

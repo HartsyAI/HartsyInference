@@ -16,16 +16,6 @@ import zipfile
 CUDA = Path(__file__).resolve().parents[2] / "src/HartsyInference.Cuda"
 MANIFEST = "ptx-manifest.json"
 VERSION = "13.0.88"
-# These are sources. Missing generated modules must never be inferred to be handwritten.
-HANDWRITTEN = {
-    name + ".ptx": "70" for name in """
-    broadcast_add_bf16 broadcast_add_f16 broadcast_add_f32 cast_bf16_f32 cast_f32_f16
-    elementwise_bf16 elementwise_f16 elementwise_f32 groupnorm_bf16 groupnorm_f16 groupnorm_f32
-    groupnorm_silu_bf16 groupnorm_silu_f16 groupnorm_silu_f32 layernorm_bf16 layernorm_f16 layernorm_f32
-    softmax_f16 softmax_f32 spatial_bf16 spatial_f16 spatial_f32 transpose_f16 transpose_f32
-    """.split()
-}
-HANDWRITTEN["hgemm_mma_sm80.ptx"] = "80"
 
 
 def sha(data):
@@ -66,8 +56,6 @@ def source_tree(root=None):
             if src.suffix == ".sh":
                 dest.chmod(0o755)
         inputs[name] = sha(data)
-    for name in HANDWRITTEN:
-        inputs["Ptx/" + name] = sha(lf(CUDA / "Ptx" / name))
     return inputs
 
 
@@ -80,7 +68,7 @@ def shell():
 
 
 def plan(root):
-    modules = {name: ("Ptx/" + name, arch, "handwritten") for name, arch in HANDWRITTEN.items()}
+    modules = {}
     kernels = root / "Kernels"
     for script in sorted(kernels.glob("*/build.sh")):
         result = subprocess.check_output([shell(), "build.sh", "--list-release"], cwd=script.parent, text=True)
@@ -88,7 +76,7 @@ def plan(root):
             name, source, arch, compiler = line.split("\t")
             require(name not in modules and re.fullmatch(r"\w+(?:\.sm[0-9]+)?\.ptx", name), f"invalid or duplicate {name}")
             modules[name] = ((script.parent / source).relative_to(root).as_posix(), arch, compiler)
-    same_files([p.relative_to(root).as_posix() for p in kernels.rglob("*.cu")], [s for s, _, c in modules.values() if c != "handwritten"])
+    same_files([p.relative_to(root).as_posix() for p in kernels.rglob("*.cu")], [spec[0] for spec in modules.values()])
     return modules
 
 
@@ -124,9 +112,9 @@ def describe(root, name, spec, data):
             layout.append(match[1] + (match[2] or ""))
         entries[symbol] = layout
     require(entries and len(entries) == len(re.findall(r"\.entry\b", text)), f"{name}: invalid exports")
-    includes = [] if compiler == "handwritten" else dependencies(root, source)
+    includes = dependencies(root, source)
     flags = {"nvcc": ["-ptx", "-arch=sm_" + arch], "nvrtc": ["--gpu-architecture=compute_" + arch]}
-    return dict(sha256=sha(data), source=source, includes=includes, compiler=compiler, flags=flags.get(compiler, []),
+    return dict(sha256=sha(data), source=source, includes=includes, compiler=compiler, flags=flags[compiler],
                 isa=versions[0], target=targets[0], entries=entries)
 
 
@@ -140,10 +128,6 @@ def compile_all(root):
     for tool in (nvcc, assembler):
         version = subprocess.check_output([tool, "--version"], text=True)
         require(f"release 13.0, V{VERSION}" in version, f"{tool}: expected CUDA {VERSION}")
-    for name, arch in HANDWRITTEN.items():
-        # CUDA 13 cannot assemble for sm_70. Test those sources on the Turing floor.
-        target = "75" if arch == "70" else arch
-        subprocess.run([assembler, f"-arch=sm_{target}", root / "Ptx" / name, "-o", os.devnull], check=True)
     for script in sorted((root / "Kernels").glob("*/build.sh")):
         result = subprocess.run(["bash", "build.sh", "--release"], cwd=script.parent,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -158,10 +142,7 @@ def catalog(root, outputs, inputs, modules):
     artifacts = {}
     for name, spec in modules.items():
         data = files[name].read_bytes()
-        if spec[2] == "handwritten":
-            require(sha(data) == inputs[spec[0]], f"{name}: handwritten source changed")
-        else:
-            require(f"release 13.0, V{VERSION}\n".encode() in data[:400], f"{name}: wrong compiler")
+        require(f"release 13.0, V{VERSION}\n".encode() in data[:400], f"{name}: wrong compiler")
         artifacts[name] = describe(root, name, spec, data)
     return dict(format=1, mode="rebuilt", inputs=inputs, modules=artifacts)
 
@@ -177,8 +158,6 @@ def stage(destination):
         modules = plan(root)
         outputs = root / "Ptx"
         outputs.mkdir()
-        for name in HANDWRITTEN:
-            (outputs / name).write_bytes(lf(CUDA / "Ptx" / name))
         compile_all(root)
         document = catalog(root, outputs, inputs, modules)
         destination.mkdir(parents=True)
@@ -202,9 +181,10 @@ def verify(stage_dir, target):
             "Stale CUDA source inputs. Run bash tools/ptx/rebuild.sh NEW_DIRECTORY on Linux "
             "and pass -p:HartsyPtxStage=ABSOLUTE_DIRECTORY to dotnet.")
     modules = document["modules"]
-    same_files(HANDWRITTEN, [n for n, spec in modules.items() if spec["compiler"] == "handwritten"])
+    require(all(spec["compiler"] in {"nvcc", "nvrtc"} for spec in modules.values()),
+            "Only compiled CUDA modules are supported")
     same_files([key for key in document["inputs"] if key.endswith(".cu")],
-               [spec["source"] for spec in modules.values() if spec["compiler"] != "handwritten"])
+               [spec["source"] for spec in modules.values()])
     if target.is_dir():
         files = ptx_files(target)
         same_files(modules, files)
