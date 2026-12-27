@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
@@ -44,6 +45,38 @@ public sealed class TextSchedulerAdmissionTests
             Assert.False(TextService.ScheduledRouteAllowed(cold, false));
             Assert.False(TextService.ScheduledRouteAllowed(warm, false));
         }
+    }
+
+    [Fact]
+    public void FreeMemoryKeepsTheServingSlotUntilItsLeaseDrainsAndReusesTheLockAfterRelease()
+    {
+        using InferenceEngine engine = new("cpu");
+        TextService text = (TextService)engine.Text;
+        text.UnloadLeaseWait = TimeSpan.Zero;
+        TextDeviceSlot slot = text.EnsureSlot("cpu");
+        CpuBackend backend = new();
+        slot.Backend = backend;
+        slot.LoadedPath = "busy.gguf";
+        slot.PlannedPlacement = new(TextPlacementMode.Cpu, true, ["cpu"], 0, 0, 0, "loaded");
+        slot.EnterLease();
+        try
+        {
+            engine.FreeMemory();
+            Assert.Same(slot, text.EnsureSlot("cpu"));
+            Assert.True(slot.HasLeases);
+            Assert.Same(backend, slot.Backend);
+            Assert.Equal("busy.gguf", Assert.Single(text.LoadedPlacements).ModelPath);
+        }
+        finally
+        {
+            slot.ExitLease();
+        }
+
+        engine.FreeMemory();
+        Assert.Same(slot, text.EnsureSlot("cpu"));
+        Assert.Null(slot.Backend);
+        Assert.Null(slot.LoadedPath);
+        Assert.Empty(text.LoadedPlacements);
     }
 
     [Fact]

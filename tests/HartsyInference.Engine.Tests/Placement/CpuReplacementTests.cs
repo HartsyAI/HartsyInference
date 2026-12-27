@@ -15,12 +15,14 @@ namespace HartsyInference.Engine.Tests.Placement;
 
 public sealed class CpuReplacementTests
 {
-    [Fact]
-    public async Task ModelSwitchUsesConditionalCreditOnlyUntilThePreviousLoadIsReleased()
+    [Theory]
+    [InlineData(".gguf")]
+    [InlineData(".bin")]
+    public async Task ModelSwitchUsesConditionalCreditOnlyUntilThePreviousLoadIsReleased(string extension)
     {
         using IDisposable knobs = KnobProfile.Create("cpu-switch").With(EngineKnobs.ContinuousBatching, false)
             .With(EngineKnobs.AllowDownloads, false).Push();
-        using Fixture first = new(false, false);
+        using Fixture first = new(false, false, extension);
         using Fixture second = new(true, true);
         using InferenceEngine engine = new("cpu");
         TextRequest work = new()
@@ -133,11 +135,12 @@ public sealed class CpuReplacementTests
     /// <summary>One real CPU GGUF load, including tokenizer, optional output and both layer fusions.</summary>
     private sealed class Fixture : IDisposable
     {
-        public string Path { get; } = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"hartsy-{Guid.NewGuid():N}.gguf");
+        public string Path { get; }
         public TextDeviceSlot Slot { get; } = new();
 
-        public Fixture(bool separateHead, bool allFloat)
+        public Fixture(bool separateHead, bool allFloat, string extension = ".gguf")
         {
+            Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"hartsy-{Guid.NewGuid():N}{extension}");
             Slot.Lock.Wait();
             try
             {
@@ -198,8 +201,9 @@ public sealed class CpuReplacementTests
         {
             if (Slot.Model is { } model)
             {
-                foreach (Tensor tensor in model.Transformer.EnumerateWeights()) tensor.Dispose();
-                model.Transformer.EmbeddingTable?.Dispose();
+                Slot.Pipeline = null;
+                TextService.ReleaseCpuWeights(Slot);
+                if (!model.Config.TieWordEmbeddings) model.Transformer.EmbeddingTable?.Dispose();
                 model.Dispose();
             }
             Slot.Backend?.Dispose();

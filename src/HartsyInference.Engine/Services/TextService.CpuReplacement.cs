@@ -27,11 +27,12 @@ public sealed partial class TextService
 
     /// <summary>Only the profiled single CPU GGUF load constructs these private F32 copies.
     /// Enumerating both projections and their fusions includes a tied embedding once. Untied host-only
-    /// embeddings, mapped tensors and borrowed views of expert stacks get no credit.</summary>
+    /// embeddings, mapped tensors and borrowed views of expert stacks get no credit. The loaded
+    /// profile establishes the format even if the file has a different name or is no longer on disk.</summary>
     private static IEnumerable<Tensor> OwnedCpuWeights(TextDeviceSlot slot)
     {
         if (slot.Lock.CurrentCount != 0 || slot.HasLeases || slot.Backend is not CpuBackend
-            || slot.LoadedPath is not { } loaded || !loaded.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)
+            || string.IsNullOrEmpty(slot.LoadedPath)
             || slot.Placement is not null || slot.ExtraStageBackends is not null || slot.ExpertOffloads.Count != 0
             || slot.SpliceVision is not null || slot.MllamaVision is not null || slot.VisionPath is not null
             || slot.Model is not { } model || slot.PlannedPlacement is not

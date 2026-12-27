@@ -3237,11 +3237,9 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <inheritdoc/>
-    public void Dispose()
-    {
-        Unload();
-        _slots.Clear();
-    }
+    /// <remarks>FreeMemory reuses this service. A timed-out slot is still serving, and even a successfully
+    /// unloaded slot can already have a waiter on its lock. Keep one lock per device across releases.</remarks>
+    public void Dispose() => Unload();
 
     /// <summary>A fresh prefix-cache store sized from the <c>vram.prefixCache*</c> knobs, for a slot's first request that opts in.</summary>
     private static RetainedSequenceStore NewPrefixCacheStore() =>
