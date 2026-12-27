@@ -262,7 +262,6 @@ public sealed class Ernie5ModelGpuParityTests : IDisposable
         return summary;
     }
 
-    // The PTX beside the test assembly, else the repository's Cuda Ptx folder.
     internal static string PtxDirectory() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 
     // Probed once per test run; each attribute reads the cached result instead of opening a device during discovery.
