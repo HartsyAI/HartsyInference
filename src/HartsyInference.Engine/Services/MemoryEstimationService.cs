@@ -269,7 +269,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             {
                 IEnumerable<MemoryClaim> secondary = plan.SecondaryClaims(policy,
                     selector => (selector, RecipeDevicePlan.ProbeRoom(selector, CudaTopology.ProbeDevice)), activationsOnly: false);
-                RecipeMemoryAdmission.Preview(machine, target, backend, memory, host, plan.ForAdmission(sharding), streamed, room, secondary);
+                RecipeMemoryAdmission.Preview(machine, target, backend, memory, host, plan.ForAdmission(sharding), streamed, room, secondary,
+                    profile.UsesPixVidEncoder);
             }
             catch (Exception failure) when (failure is OutOfHostMemoryException or OutOfVramException or NotSupportedException)
             {
@@ -393,7 +394,25 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (profile.UsesPixVidEncoder)
             reason = $"{unknown.Reason} {reading} The host minimum includes umT5 through the first prompt."
                 + (RecipeMemoryAdmission.HostBound(memory) ? " The requested host memory policy cannot be guaranteed." : "");
-        return RecipeMemoryAdmission.PreviewHostLoad(machine, memory, policy.Tier, host.Estimate, reason);
+        MemoryFit result = RecipeMemoryAdmission.PreviewHostLoad(machine, memory, policy.Tier, host.Estimate, reason);
+        if (!profile.UsesPixVidEncoder || placement.IsSingle || result.Verdict == MemoryFitVerdict.Infeasible
+            || RecipeMemoryAdmission.HostBound(memory)) return result;
+        RecipeDevicePlan plan = RecipeDevicePlan.Create(profile.Estimate(request, backend.SupportsResidentQuant, policy),
+            placement, profile.Capabilities, "cpu");
+        try
+        {
+            RecipeMemoryAdmission.ValidateClaims(plan.SecondaryClaims(policy,
+                selector => (selector, RecipeDevicePlan.ProbeRoom(selector, CudaTopology.ProbeDevice)), activationsOnly: false));
+            return result;
+        }
+        catch (Exception failure) when (failure is OutOfVramException or NotSupportedException)
+        {
+            return result with
+            {
+                Verdict = failure is NotSupportedException ? MemoryFitVerdict.Unknown : MemoryFitVerdict.Infeasible,
+                Reason = failure.Message,
+            };
+        }
     }
 
     private MemoryFit AssessStagedCpu(CheckpointMemoryProfile profile, MemoryEstimateRequest request, IBackend backend,

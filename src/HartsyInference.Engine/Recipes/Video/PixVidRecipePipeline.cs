@@ -55,7 +55,7 @@ public sealed class PixVidRecipePipeline : IVideoRecipePipeline
         cancel.ThrowIfCancellationRequested();
         CheckSize(settings, _release, _patch);
 
-        (Tensor prompt, Tensor negative) = EncodePrompts(request.Prompt, request.NegativePrompt, cancel);
+        (Tensor prompt, Tensor negative) = EncodePrompts(request.Prompt, request.NegativePrompt, request.Memory, cancel);
         using (prompt)
         using (negative)
         {
@@ -93,7 +93,7 @@ public sealed class PixVidRecipePipeline : IVideoRecipePipeline
     }
 
     /// <summary>The umT5 features of the prompt pair, padded rows zeroed. Without a negative prompt upstream's own is used.</summary>
-    private (Tensor Prompt, Tensor Negative) EncodePrompts(string prompt, string? negative, CancellationToken cancel)
+    private (Tensor Prompt, Tensor Negative) EncodePrompts(string prompt, string? negative, MemoryPolicy? memory, CancellationToken cancel)
     {
         string negativeText = string.IsNullOrWhiteSpace(negative) ? WanVideoRecipe.DefaultNegativePrompt : negative;
         int[] promptTokens = PixVidRecipe.Tokenize(_tokenizer, prompt), negativeTokens = PixVidRecipe.Tokenize(_tokenizer, negativeText);
@@ -101,11 +101,35 @@ public sealed class PixVidRecipePipeline : IVideoRecipePipeline
         long missing = FastFramesEncoder.PromptClaim(_umt5, _textBackend.Device.IsCpu);
         using MemoryReservation? reservation = missing > 0
             ? MemoryReservation.AcquireHost(HostMemoryReading.Read(), missing, cancel) : null;
-        if (ReferenceEquals(_textBackend, _backend))
-            _pipeline.MakeRoom(_umt5.EnumerateWeights().Sum(static w => w.DType.ComputeByteCount(w.ElementCount)) + EncoderActivationBytes);
+        using MemoryReservation? preload = ReservePreload(_textBackend, _umt5.EnumerateWeights(),
+            ReferenceEquals(_textBackend, _backend) ? _pipeline.MakeRoom : null, memory, cancel);
         Tensor[] pair = VideoRecipeUtils.EncodeUmT5PromptBatch(_textBackend, _umt5, PixVidRecipe.TextDim,
             WanVideoRecipe.TokenLength, zeroPaddedRows: true, [promptTokens, negativeTokens], preload: true);
         return (pair[0], pair[1]);
+    }
+
+    /// <summary>Recheck the actual encoder device after freeing a retained denoiser, including on warm runs.
+    /// A capped generation already holds the working allowance in ReserveActivations.</summary>
+    internal static MemoryReservation? ReservePreload(IBackend backend, IEnumerable<Tensor> weights,
+        Action<long>? makeRoom, MemoryPolicy? memory, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (!backend.Device.IsGpu) return null;
+        long missing = weights.Where(w => !backend.IsWeightResident(w)).Sum(static w => w.DType.ComputeByteCount(w.ElementCount));
+        bool capped = memory?.VramLimitBytes is not null || memory?.VramReserveBytes is not null;
+        makeRoom?.Invoke(checked(missing + EncoderActivationBytes + (memory?.VramReserveBytes ?? 0)));
+        long required = checked(missing + (capped ? 0 : EncoderActivationBytes));
+        long? Room() => makeRoom is null ? RecipeMemoryAdmission.SecondaryRoom(backend).Room
+            : RecipeMemoryAdmission.DeviceRoom(backend, memory ?? new(), 0);
+        long? room = Room();
+        if (MemoryReservation.Available(backend.DeviceKey, room) < required)
+        {
+            backend.TrimMemoryPool();
+            room = Room();
+        }
+        if (room is null && capped)
+            throw new NotSupportedException($"Cannot verify the PixVid umT5 VRAM budget on {backend.DeviceKey} without free memory telemetry.");
+        return MemoryReservation.Acquire([new MemoryClaim(backend.DeviceKey, required, room)], cancel);
     }
 
     /// <inheritdoc/>

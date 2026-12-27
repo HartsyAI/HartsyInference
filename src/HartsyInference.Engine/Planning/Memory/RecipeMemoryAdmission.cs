@@ -245,9 +245,10 @@ internal static class RecipeMemoryAdmission
 
     /// <summary>Validates the same construction claims as a live admission, without reserving anything.</summary>
     internal static void Preview(HostMemoryReading machine, HostMemoryDevice device, IBackend backend, MemoryPolicy memory,
-        HostMemoryFit host, MemoryEstimate estimate, bool streamed, long? rawRoom, IEnumerable<MemoryClaim>? secondary = null)
+        HostMemoryFit host, MemoryEstimate estimate, bool streamed, long? rawRoom, IEnumerable<MemoryClaim>? secondary = null,
+        bool pixVid = false)
     {
-        List<MemoryClaim> claims = Claims(machine, device, backend, memory, false, host, estimate, streamed, rawRoom);
+        List<MemoryClaim> claims = Claims(machine, device, backend, memory, false, host, estimate, streamed, rawRoom, pixVid);
         if (secondary is not null) claims.AddRange(secondary);
         ValidateClaims(claims);
     }
@@ -350,15 +351,8 @@ internal static class RecipeMemoryAdmission
         if (backend.Device.IsGpu && profile.StagesAllWeights)
             device = device with { UsableBytes = StagedCapacity(originalUsable, memory, backend.DeviceKey, rawRoom, plan.Primary, device.Policy) };
         bool sharded = placement.EnableDitSharding && profile.Capabilities.HasFlag(MemoryCapabilities.DitSharding);
-        List<MemoryClaim> claims = Claims(machine, device, backend, memory, cached, host, plan.ForAdmission(sharded), streamed, rawRoom);
-        if (!cached)
-        {
-            foreach (MemoryClaim claim in plan.SecondaryClaims(device.Policy, selector => SecondaryRoom(resolve(selector)), activationsOnly: false))
-            {
-                if (DeviceBound(memory) || estimate.Accuracy != MemoryEstimateAccuracy.HeaderOnly || claim.AvailableBytes is null or 0)
-                    claims.Add(claim);
-            }
-        }
+        List<MemoryClaim> claims = Claims(machine, device, backend, memory, cached, host, plan.ForAdmission(sharded), streamed, rawRoom,
+            profile.UsesPixVidEncoder, plan.SecondaryClaims(device.Policy, selector => SecondaryRoom(resolve(selector)), activationsOnly: false));
         return claims.Count == 0 ? null : MemoryReservation.Acquire(claims, cancel);
     }
 
@@ -551,8 +545,9 @@ internal static class RecipeMemoryAdmission
         return claims;
     }
 
-    private static List<MemoryClaim> Claims(HostMemoryReading machine, HostMemoryDevice device, IBackend backend, MemoryPolicy memory,
-        bool cached, HostMemoryFit host, MemoryEstimate estimate, bool streamed, long? rawRoom)
+    internal static List<MemoryClaim> Claims(HostMemoryReading machine, HostMemoryDevice device, IBackend backend, MemoryPolicy memory,
+        bool cached, HostMemoryFit host, MemoryEstimate estimate, bool streamed, long? rawRoom, bool pixVid,
+        IEnumerable<MemoryClaim>? secondary = null)
     {
         List<MemoryClaim> claims = HostClaims(machine, memory, cached, host.Estimate, streamed);
         bool gpuBound = DeviceBound(memory);
@@ -560,14 +555,29 @@ internal static class RecipeMemoryAdmission
         if (backend.Device.IsGpu)
         {
             long bytes = DeviceClaimBytes(estimate, device.Policy, memory, streamed, usable);
-            // A profiled host component (PixVid umT5) does not certify the generic GPU activation estimate.
-            if (host.Estimate.StagedBytes > 0 && estimate.Accuracy != MemoryEstimateAccuracy.HeaderOnly && rawRoom is not null && bytes > usable)
+            // PixVid's DiT has a generic estimate, but umT5 must preload the entire encoder.
+            // Charge its phase only on the GPU that runs it, including the activation allowance.
+            long preload = pixVid && !gpuBound && estimate.Accuracy == MemoryEstimateAccuracy.HeaderOnly
+                ? estimate.Phases.SingleOrDefault(static p => p.Component == MemoryComponent.TextEncoder).ResidentBytes : 0;
+            if (!cached && preload > 0)
+            {
+                if (rawRoom is not null && preload > usable)
+                    throw MemoryReservation.Refusal(new MemoryClaim(backend.DeviceKey, preload, usable), usable, 0);
+                claims.Add(new MemoryClaim(backend.DeviceKey, preload, rawRoom));
+            }
+            else if (host.Estimate.StagedBytes > 0 && estimate.Accuracy != MemoryEstimateAccuracy.HeaderOnly && rawRoom is not null && bytes > usable)
                 throw MemoryReservation.Refusal(new MemoryClaim(backend.DeviceKey, bytes, usable), usable, 0);
-            if (!cached && (gpuBound || rawRoom == 0 || estimate.Accuracy != MemoryEstimateAccuracy.HeaderOnly))
+            else if (!cached && (gpuBound || rawRoom == 0 || estimate.Accuracy != MemoryEstimateAccuracy.HeaderOnly))
             {
                 if (rawRoom is null && gpuBound) throw new NotSupportedException("The requested VRAM budget requires device telemetry.");
                 if (rawRoom is not null) claims.Add(new MemoryClaim(backend.DeviceKey, bytes, rawRoom));
             }
+        }
+        if (!cached && secondary is not null)
+        {
+            foreach (MemoryClaim claim in secondary)
+                if (pixVid || gpuBound || estimate.Accuracy != MemoryEstimateAccuracy.HeaderOnly || claim.AvailableBytes is null or 0)
+                    claims.Add(claim);
         }
         return claims;
     }

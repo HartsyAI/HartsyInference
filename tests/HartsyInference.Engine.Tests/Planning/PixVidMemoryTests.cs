@@ -1,9 +1,12 @@
+using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Registry;
@@ -72,6 +75,22 @@ public sealed class PixVidMemoryTests : IDisposable
         Assert.True(fit.Host.Estimate.MappedBytes >= Mapped + 2_950_000_000L);
         Assert.Contains("commit", fit.Reason, StringComparison.OrdinalIgnoreCase);
         Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+
+        using IBackend gpu = DispatchProxy.Create<IBackend, EncoderBackend>();
+        EncoderBackend probe = (EncoderBackend)gpu;
+        HostMemoryReading roomy = new(64L << 30, 48L << 30, 48L << 30);
+        foreach (bool secondary in new[] { false, true })
+        {
+            PlacementConfig placement = new() { TextEncoderDevice = secondary ? gpu.DeviceKey : null };
+            HostMemoryDevice target = new(true, 14L << 30, static _ => true, VramPolicy.For(VramTier.Auto), false) { IsCpu = secondary };
+            MemoryReservation? Admit() => RecipeMemoryAdmission.Admit(spec, work, roomy, target, secondary ? engine.Backend : gpu,
+                new(), placement, false, 0, CancellationToken.None, _ => gpu);
+            probe.Free = device.PeakResidentBytes + (secondary ? PlacementPlanner.PerDeviceReserveBytes : 0) - 1;
+            Assert.Throws<OutOfVramException>(() => Admit());
+            probe.Free++;
+            using (Admit()) Assert.Equal(0, MemoryReservation.Available(gpu.DeviceKey, device.PeakResidentBytes));
+            Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+        }
     }
 
     private CheckpointMemoryProfile Resolved()
@@ -80,6 +99,110 @@ public sealed class PixVidMemoryTests : IDisposable
         FastFramesEncoder encoder = Assert.IsType<FastFramesEncoder>(
             FastFramesEncoder.FromDescriptors(FastFramesEncoderTests.Layout(config), Mapped, config));
         return CheckpointMemoryProfile.For(_spec).WithPixVidEncoder(encoder);
+    }
+
+    public class EncoderBackend : DispatchProxy
+    {
+        internal long? Free { get; set; }
+        internal Tensor? Resident { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
+        {
+            "get_Device" => DeviceKind.Cuda(61065),
+            "get_DeviceKey" => "cuda:61065",
+            nameof(IBackend.GetVramInfo) => (Free ?? 0L, Free.HasValue ? 16L << 30 : 0L),
+            nameof(IBackend.IsWeightResident) => ReferenceEquals(Resident, args![0]),
+            nameof(IBackend.TrimMemoryPool) or nameof(IDisposable.Dispose) => null,
+            _ => throw new NotSupportedException(targetMethod?.Name),
+        };
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AutoChecksOnlyTheEncoderGpuInBothPreviewAndColdAdmission(bool secondary)
+    {
+        const long required = 9_905_848_320;
+        using IBackend backend = DispatchProxy.Create<IBackend, EncoderBackend>();
+        string key = secondary ? "cuda:61066" : backend.DeviceKey;
+        PlacementConfig placement = new() { TextEncoderDevice = secondary ? key : null };
+        CheckpointMemoryProfile profile = Resolved();
+        VramPolicy policy = VramPolicy.For(VramTier.Auto);
+        RecipeDevicePlan plan = RecipeDevicePlan.Create(profile.Estimate(_work, static _ => true), placement,
+            profile.Capabilities, backend.DeviceKey);
+        HostMemoryReading machine = new(64L << 30, 48L << 30, 48L << 30);
+        MemoryReservation? Check(long? free, bool preview)
+        {
+            long? primary = secondary ? 4L << 30 : free;
+            HostMemoryDevice device = new(true, primary ?? 0, static _ => true, policy, false)
+            {
+                Placement = placement, Primary = backend.DeviceKey,
+            };
+            HostMemoryFit host = HostMemoryPreflight.Assess(profile, device, machine, true, _work);
+            IEnumerable<MemoryClaim> other = plan.SecondaryClaims(policy, selector => (selector, free), false);
+            if (preview)
+            {
+                RecipeMemoryAdmission.Preview(machine, device, backend, new(), host, plan.Primary, true, primary, other, profile.UsesPixVidEncoder);
+                return null;
+            }
+            return MemoryReservation.Acquire(RecipeMemoryAdmission.Claims(machine, device, backend, new(), false, host,
+                plan.Primary, true, primary, profile.UsesPixVidEncoder, other));
+        }
+
+        foreach (long free in new[] { 0L, required - 1 })
+        {
+            string reason = Assert.Throws<OutOfVramException>(() => Check(free, true)).Message;
+            Assert.Contains(key, reason);
+            Assert.Equal(reason, Assert.Throws<OutOfVramException>(() => Check(free, false)).Message);
+        }
+        Assert.Throws<NotSupportedException>(() => Check(null, true));
+        // Uncapped Auto records an unverified pending claim even without a free reading.
+        using (Check(null, false)) Assert.Equal(0, MemoryReservation.Available(key, required));
+        Check(required, true);
+        using (Check(required, false))
+        {
+            Assert.Equal(0, MemoryReservation.Available(key, required));
+            if (secondary) Assert.Equal(required, MemoryReservation.Available(backend.DeviceKey, required));
+            Assert.Throws<OutOfVramException>(() => Check(required, false));
+        }
+        Assert.Equal(required, MemoryReservation.Available(key, required));
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+    }
+
+    [Fact]
+    public void EveryPromptRechecksAfterMakeRoomAndChargesOnlyMissingWeights()
+    {
+        using IBackend gpu = DispatchProxy.Create<IBackend, EncoderBackend>();
+        EncoderBackend probe = (EncoderBackend)gpu;
+        using Tensor cached = new(new TensorShape(16), DType.F32);
+        using Tensor upload = new(new TensorShape(4), DType.F32);
+        probe.Resident = cached;
+        const long phase = PixVidRecipePipeline.EncoderActivationBytes + 16;
+        MemoryReservation? Reserve(Action<long>? makeRoom = null, MemoryPolicy? policy = null) =>
+            PixVidRecipePipeline.ReservePreload(gpu, [cached, upload], makeRoom ?? (_ => { }), policy, CancellationToken.None);
+        probe.Free = 0;
+        Assert.Throws<OutOfVramException>(() => Reserve());
+        using (Reserve(bytes => probe.Free = bytes))
+        {
+            Assert.Equal(phase, probe.Free);
+            Assert.Equal(0, MemoryReservation.Available(gpu.DeviceKey, phase));
+        }
+        Assert.Equal(phase, MemoryReservation.Available(gpu.DeviceKey, phase));
+        probe.Free = phase - 1;
+        Assert.Throws<OutOfVramException>(() => Reserve());
+        probe.Free = phase + PlacementPlanner.PerDeviceReserveBytes - 1;
+        Assert.Throws<OutOfVramException>(() => PixVidRecipePipeline.ReservePreload(gpu, [cached, upload], null, null, CancellationToken.None));
+        probe.Free = null;
+        using (Reserve()) Assert.Equal(0, MemoryReservation.Available(gpu.DeviceKey, phase));
+        MemoryPolicy capped = new() { VramReserve = "1" };
+        Assert.Throws<NotSupportedException>(() => Reserve(policy: capped));
+        using MemoryReservation gate = MemoryReservation.Acquire([
+            new MemoryClaim(gpu.DeviceKey, PixVidRecipePipeline.EncoderActivationBytes, phase)]);
+        probe.Free = phase;
+        Assert.Throws<OutOfVramException>(() => Reserve(policy: capped));
+        probe.Free = phase + 1;
+        using (Reserve(policy: capped)) Assert.Equal(0, MemoryReservation.Available(gpu.DeviceKey, phase));
+        Assert.Equal(16, MemoryReservation.Available(gpu.DeviceKey, phase));
     }
 
     [Fact]

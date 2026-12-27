@@ -13,6 +13,7 @@ using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
 
@@ -452,8 +453,12 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
                     executionPlan.Model, effectiveRequest, executionPlan, cancel);
                 using IDisposable videoLease = leased.Lease;
                 IVideoRecipePipeline pipeline = leased.Pipeline;
+                // Only the PixVid preload needs to know whether the generation gate holds an activation claim.
+                VideoRequest run = pipeline is PixVidRecipePipeline && _engine.MemoryPolicy is not null
+                    ? effectiveRequest with { Memory = MemoryPolicy.Resolve(_engine.MemoryPolicy, effectiveRequest.Memory) }
+                    : effectiveRequest;
                 VideoGenerationResult result = _engine.GenerateWithVramCleanup(
-                    () => pipeline.Generate(effectiveRequest, executionPlan.EffectiveSettings, progress, cancel),
+                    () => pipeline.Generate(run, executionPlan.EffectiveSettings, progress, cancel),
                     executionPlan.Model, GenerationWork(executionPlan.EffectiveSettings, effectiveRequest, leased), cancel);
                 // An explicit request fps always wins; else a pipeline-pinned rate (e.g. a decoded driving clip's,
                 // so motion speed matches the driving video); else the family default the resolver applied.
