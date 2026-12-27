@@ -18,6 +18,9 @@ public sealed record HostMemoryEstimate
     /// <summary>Owned and mapped bytes per part, for the message a refusal or warning gives.</summary>
     public required IReadOnlyList<HostMemoryPart> Parts { get; init; }
 
+    /// <summary>Known per-clip host buffers, when the recipe can resolve the requested geometry.</summary>
+    public HostVideoBudget? Video { get; init; }
+
     /// <summary>Coexisting owned weight copies required even on a resident route.</summary>
     internal long StagedBytes { get; init; }
 

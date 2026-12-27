@@ -9,6 +9,9 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// Both byte counts are additional to the generator. The text encoder and the frame caches load separately.</summary>
 internal sealed record FastFramesTransformer(long Retained, long Peak)
 {
+    internal int Width { get; init; }
+    internal int Layers { get; init; }
+
     internal static FastFramesTransformer Read(IReadOnlyList<PytorchTensorDescriptor> descriptors, bool cpu)
     {
         Dictionary<string, TensorShape> shapes = ConvertedShapes(descriptors);
@@ -43,7 +46,7 @@ internal sealed record FastFramesTransformer(long Retained, long Peak)
             Add(prefix + "norm2.weight", width);
             if (shapes.ContainsKey(prefix + "norm2.bias")) Add(prefix + "norm2.bias", width);
         }
-        return new(retained, Math.Max(retained, patchPeak));
+        return new(retained, Math.Max(retained, patchPeak)) { Width = width, Layers = layers };
 
         void Add(string key, long elements)
         {

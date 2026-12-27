@@ -5,6 +5,7 @@ using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Image;
+using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Requests;
 
@@ -325,10 +326,19 @@ internal static class RecipeMemoryAdmission
         cancel.ThrowIfCancellationRequested();
         MemoryDevices.ValidateBackend(backend, memory);
         bool limits = RequiresProfile(memory);
+        if (FastFramesLoadProfile.RecipeFor(spec) is { } fastFrames)
+        {
+            int frames = fastFrames.ResolveFrames(request);
+            if (cached && !limits) return null;
+            if (FastFramesRecipe.IsTrainingCheckpoint(spec.LocalPath!))
+                return FastFramesLoadProfile.Read(spec.LocalPath!, backend.Device.IsCpu,
+                    RecipeDevicePlan.RunsOnCpu(placement.TextEncoderDevice, backend.Device.IsCpu), frames)
+                    .Admit(machine, memory, cached, cancel);
+            if (FastFramesLoadProfile.UnsupportedPolicy(memory, backend.Device.IsCpu) is string unsupportedPolicy)
+                throw new NotSupportedException(unsupportedPolicy);
+            request = request with { Frames = frames };
+        }
         if (cached && !limits) return null;
-        if (FastFramesLoadProfile.RecipeFor(spec) is not null)
-            return FastFramesLoadProfile.Read(spec.LocalPath!, backend.Device.IsCpu,
-                RecipeDevicePlan.RunsOnCpu(placement.TextEncoderDevice, backend.Device.IsCpu)).Admit(machine, memory, cached, cancel);
         if (backend.Device.IsCpu && placement.IsSingle && spec.Modality == Modality.Image
             && CheckpointMemoryProfile.ForCpu(spec)?.Sd15Cpu is { } minimum)
             return minimum.Admit(machine, memory, cached, cancel);
@@ -487,13 +497,21 @@ internal static class RecipeMemoryAdmission
 
     /// <summary>Fitting the minimum cannot establish a fit for generation.</summary>
     internal static MemoryFit PreviewHostLoad(HostMemoryReading machine, MemoryPolicy memory, VramTier tier,
-        HostMemoryEstimate estimate, string reason, bool cached = false)
+        HostMemoryEstimate estimate, string reason, bool cached = false, long cachedWorkBytes = 0)
     {
         bool refused = false, competing = false;
         (long host, long commit) = MemoryReservation.PendingHost();
         try
         {
-            ValidateClaims(HostClaims(machine, memory, cached, estimate, streamed: false), (host, commit));
+            List<MemoryClaim> claims = HostClaims(machine, memory, cached, estimate, streamed: false);
+            if (cached && cachedWorkBytes > 0)
+            {
+                long? roomLeft = machine.LoadRoom(memory.AllowsStorage) is long live
+                    ? Math.Max(0, live - (memory.RamReserveBytes ?? 0)) : null;
+                claims.Add(new MemoryClaim("host", cachedWorkBytes, roomLeft));
+                claims.Add(new MemoryClaim("commit", cachedWorkBytes, machine.AvailableCommitBytes));
+            }
+            ValidateClaims(claims, (host, commit));
         }
         catch (Exception failure) when (failure is OutOfHostMemoryException or NotSupportedException)
         {
@@ -504,7 +522,7 @@ internal static class RecipeMemoryAdmission
         long reserve = memory.RamReserveBytes ?? 0;
         long? free = machine.LoadRoom(memory.AllowsStorage) is long room ? Math.Max(0, room - reserve) : null;
         // A rejected load still reports its minimum. Retained weights reduce current free memory already.
-        long required = cached ? 0 : HostLoadBytes(estimate, memory, streamed: false, cached: false);
+        long required = cached ? cachedWorkBytes : HostLoadBytes(estimate, memory, streamed: false, cached: false);
         return new MemoryFit
         {
             Verdict = refused ? MemoryFitVerdict.Infeasible : MemoryFitVerdict.Unknown,
@@ -543,7 +561,8 @@ internal static class RecipeMemoryAdmission
         long hostBytes = HostLoadBytes(estimate, memory, streamed, cached);
         if (memory.RamLimitBytes is long ramLimit && hostBytes > ramLimit)
         {
-            string resource = estimate.FirstPromptBytes > 0 ? "Host RAM through the first prompt" : "Host RAM";
+            string resource = estimate.Video is not null ? "Host RAM through video rollout"
+                : estimate.FirstPromptBytes > 0 ? "Host RAM through the first prompt" : "Host RAM";
             throw new OutOfHostMemoryException(MemoryReservation.LimitReason(resource, hostBytes, ramLimit, loadOnly: !estimate.Declared),
                 hostBytes, ramLimit, ramLimit);
         }

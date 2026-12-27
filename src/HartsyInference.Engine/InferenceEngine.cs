@@ -800,6 +800,26 @@ public sealed class InferenceEngine : IInferenceEngine
             ?? throw new RecipeNotRegisteredException(Modality.Image, familyId, RecipeRegistry.RegisteredNames);
     }
 
+    private string VideoRecipeKey(ModelSpec spec, string planKey, ResolvedModelVariant? variant, VideoRequest? request,
+        VramOverrides? overrides, string? retention) =>
+        $"video-recipe:{spec.LocalPath}|{planKey}{variant?.CacheToken}{RecipeCacheKey.Describe(request)}{_placement.CacheKey()}"
+        + RecipeMemoryAdmission.CacheSuffix(overrides, retention);
+
+    /// <summary>A preview without adapters or overrides can reuse only the exact default-component pipeline.
+    /// Read the idle encoder under the eviction lock, without leasing or changing retention.</summary>
+    internal long? FastFramesMissingBias(ModelSpec spec, MemoryEstimateRequest request, MemoryPolicy memory, long firstPrompt)
+    {
+        string profile = VideoProfileResolver.GenericCacheIdentity(RecipeResolution.VideoFamilyIdFor(spec));
+        VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request.Memory, request.Vram);
+        string key = VideoRecipeKey(spec, profile, RecipeResolution.ResolveVideo(spec).Variant, null, overrides, memory.Retention);
+        lock (_pipelineCacheLock)
+        {
+            if (!_videoRecipePipelines.TryGetValue(key, out IVideoRecipePipeline? cached) || cached is not FastFramesRecipePipeline pipeline)
+                return null;
+            return IsLeasedUnderLock(key) ? firstPrompt : pipeline.MissingPromptBytes;
+        }
+    }
+
     /// <summary>Resolves the video recipe for <paramref name="spec"/> and constructs (or returns a cached) pipeline.
     /// Throws when no video recipe is registered for the family yet.</summary>
     internal IVideoRecipePipeline GetOrConstructVideoRecipe(ModelSpec spec, VideoRequest? request = null,
@@ -872,8 +892,7 @@ public sealed class InferenceEngine : IInferenceEngine
             VideoInput = recipe is WanVideoRecipe && (variant is null || WanVideoRecipe.IsPlainBackbone(variant))
                 ? VideoInputGeometry.From(request) : null,
         };
-        string key = $"video-recipe:{spec.LocalPath}|{planKey}{variant?.CacheToken}{RecipeCacheKey.Describe(request)}{_placement.CacheKey()}";
-        key += RecipeMemoryAdmission.CacheSuffix(overrides, memory.Retention);
+        string key = VideoRecipeKey(spec, planKey, variant, request, overrides, memory.Retention);
         IBackend backend = EnsureBackend();
         VramPolicy vram = VramPolicyRegistry.Resolve(backend, overrides);
         // A swapped Wan pair bypasses the block streaming scope even when the base model can stream.

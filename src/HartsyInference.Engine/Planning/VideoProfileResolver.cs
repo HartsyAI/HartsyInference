@@ -47,6 +47,10 @@ internal static class VideoProfileResolver
         return await ResolveH3Async(spec, request, recipe, cancel).ConfigureAwait(false);
     }
 
+    private static string DefaultProfile(string familyId) => $"{familyId}-default";
+
+    internal static string GenericCacheIdentity(string familyId) => $"profile:{DefaultProfile(familyId)};";
+
     private static VideoPlan ResolveGeneric(ModelSpec spec, VideoRequest request, VideoRecipeDeclaration recipe)
     {
         string familyId = recipe.FamilyId;
@@ -71,7 +75,7 @@ internal static class VideoProfileResolver
         }
         VideoModelProfile profile = new VideoModelProfile
         {
-            Id = $"{familyId}-default",
+            Id = DefaultProfile(familyId),
             DisplayName = $"{familyId} default",
             FamilyId = familyId,
             Task = VideoTaskFamily.Unknown,
@@ -100,7 +104,7 @@ internal static class VideoProfileResolver
             Recipe = recipe.Identity,
             Provenance = ParameterProvenance.ForVideo(request, settings, ParameterSource.RecipeDefault),
             Issues = issues,
-            CacheIdentity = $"profile:{profile.Id};",
+            CacheIdentity = GenericCacheIdentity(familyId),
             ComponentPaths = spec.LocalPath is null
                 ? new Dictionary<string, string>(StringComparer.Ordinal)
                 : new Dictionary<string, string>(StringComparer.Ordinal) { ["checkpoint"] = spec.LocalPath },

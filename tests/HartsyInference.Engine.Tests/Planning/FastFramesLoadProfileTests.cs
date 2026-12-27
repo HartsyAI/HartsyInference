@@ -108,6 +108,126 @@ public sealed class FastFramesLoadProfileTests
         Assert.Equal((cpu ? 8 : 4) + 400 + (cpuText ? 200 : 0), profile.Estimate.OwnedBytes);
     }
 
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(5, 2)]
+    [InlineData(81, 21)]
+    public void ClipIncludesActualCpuRowsAndTheLastPixelCopyButNotTheEarlierCast(int frames, int latents)
+    {
+        FastFramesTransformer transformer = new(60, 70) { Layers = 30, Width = 1536 };
+        FastFramesLoadProfile profile = FastFramesLoadProfile.FromDescriptors([Descriptor(DType.F32, 10)], true,
+            new(50, 100, 900), new(1000, 200, 220), transformer, new(100, 80, 90, 40, 160L << 20), frames: frames);
+        HostMemoryEstimate plan = profile.Estimate;
+        HostVideoBudget clip = Assert.IsType<HostVideoBudget>(plan.Video);
+        const long rgb = 832L * 480 * 3;
+        const long decoded = 4 * rgb * sizeof(float);
+        const long prompt = 512L * 4096 * sizeof(float);
+        const long clean = 16L * 60 * 104 * sizeof(float);
+        long rows = 2L * 30 * latents * 30 * 52 * 1536 * sizeof(float);
+        long output = clean + 2 * decoded + Math.Max(0, frames - 4) * rgb;
+        Assert.Equal(new HostVideoBudget(frames, latents, rows, output, prompt), clip);
+        Assert.Equal(520 + rows + output + prompt, plan.OwnedBytes);
+        Assert.Equal(plan.OwnedBytes, plan.FirmBytes);
+        Assert.Equal(plan.OwnedBytes + 1150, plan.TotalBytes);
+        Assert.Equal(plan.OwnedBytes, RecipeMemoryAdmission.CheckHostLimit(plan, new(), false, true));
+        Assert.DoesNotContain(plan.Parts, part => part.Name.Contains("projection cast", StringComparison.Ordinal));
+
+        long bytes = plan.OwnedBytes;
+        HostMemoryReading machine = new(bytes * 2, bytes, bytes);
+        MemoryFit preview = profile.Preview(machine, new(), VramTier.Auto);
+        Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+        Assert.Contains("CPU frame K/V", preview.Reason);
+        Assert.Equal(clip, preview.Host!.Estimate.Video);
+        using (profile.Admit(machine, new(), false, default))
+            Assert.Equal((bytes, bytes), MemoryReservation.PendingHost());
+        HostMemoryReading shortfall = machine with { AvailableCommitBytes = bytes - 1 };
+        MemoryFit blocked = profile.Preview(shortfall, new(), VramTier.Auto);
+        Assert.Equal(MemoryFitVerdict.Infeasible, blocked.Verdict);
+        Assert.Equal(blocked.Reason, Assert.Throws<OutOfHostMemoryException>(() =>
+            profile.Admit(shortfall, new(), false, default)).Message);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(40)]
+    public void WarmFitChargesMissingBiasAndFreshRowsWithoutReacquiringWeights(long missing)
+    {
+        FastFramesTransformer transformer = new(60, 70) { Layers = 30, Width = 1536 };
+        FastFramesLoadProfile profile = FastFramesLoadProfile.FromDescriptors([Descriptor(DType.F32, 10)], true,
+            new(50, 100, 900), new(1000, 200, 220), transformer, new(100, 80, 90, 40, 160L << 20), frames: 5);
+        long work = profile.Estimate.Video!.RequiredBytes + missing;
+        HostMemoryReading machine = new(work * 2, work, work);
+        Assert.Equal(MemoryFitVerdict.Infeasible, profile.Preview(machine, new(), VramTier.Auto).Verdict);
+        MemoryFit warm = profile.Preview(machine, new(), VramTier.Auto, missing);
+        Assert.Equal(MemoryFitVerdict.Unknown, warm.Verdict);
+        Assert.Contains("Cached default components", warm.Reason);
+        Assert.True(warm.Host!.Load!.Cached);
+        Assert.Equal(work, warm.Host.Load.RequiredBytes);
+        Assert.Equal(work, warm.Host.Load.CommitBytes);
+        using MemoryReservation other = MemoryReservation.AcquireHost(machine, 1, default);
+        MemoryFit shortfall = profile.Preview(machine, new(), VramTier.Auto, missing);
+        Assert.Equal(MemoryFitVerdict.Infeasible, shortfall.Verdict);
+        Assert.True(shortfall.Host!.Load!.BlockedByReservation);
+    }
+
+    [Fact]
+    public void ExplicitCpuOffloadStagesTwoAdditionalLayers()
+    {
+        FastFramesTransformer transformer = new(60, 70) { Layers = 40, Width = 5120 };
+        HostVideoBudget clip = FastFramesClip.Estimate(81, true, transformer, offload: true);
+        Assert.Equal(2L * 42 * 21 * 1560 * 5120 * sizeof(float), clip.FrameCacheBytes);
+    }
+
+    [Fact]
+    public void GpuRowsRemainUnknownUntilPlacementAndTheCpuEncoderCastCanDominate()
+    {
+        FastFramesTransformer transformer = new(60, 70) { Layers = 30, Width = 1536 };
+        const long cast = 160L << 20;
+        FastFramesLoadProfile profile = FastFramesLoadProfile.FromDescriptors([Descriptor(DType.F32, 10)], false,
+            new(0), new(0), transformer, new(0, 100, 100, 40, cast), cpuText: true, frames: 5);
+        HostVideoBudget clip = Assert.IsType<HostVideoBudget>(profile.Estimate.Video);
+        Assert.Null(clip.FrameCacheBytes);
+        Assert.True(clip.RequiredBytes < cast);
+        Assert.Equal(20 + 60 + 100 + 40 + cast, profile.Estimate.OwnedBytes);
+        Assert.Contains("GPU placement determines", profile.Preview(new(null, null, null), new(), VramTier.Auto).Reason);
+    }
+
+    [Fact]
+    public void RolloutRechecksLiveCommitAndReleasesOnlyMaterializedRowsAndRgb()
+    {
+        HostMemoryReading reading = new(1200, 1000, 1000);
+        using CancellationTokenSource cancel = new();
+        using (FastFramesHostWindow window = new(() => reading, 200, cancel.Token))
+        {
+            Assert.Throws<OutOfHostMemoryException>(() => window.ReserveCache(801));
+            Assert.Equal((200L, 200L), MemoryReservation.PendingHost());
+            window.ReserveCache(800);
+            Assert.Throws<InvalidOperationException>(() => window.ReserveCache(1));
+            window.Recheck();
+            window.Materialized(300);
+            reading = new(1200, 700, 700);
+            window.Recheck();
+            Assert.Throws<OutOfHostMemoryException>(() => MemoryReservation.AcquireHost(reading, 1, default));
+            window.Materialized(500);
+            window.Buffered(10);
+            Assert.Equal((190L, 190L), MemoryReservation.PendingHost());
+            reading = new(1200, 0, 190) { AnonymousRoomBytes = 190 };
+            window.Recheck();
+            reading = reading with { AvailableCommitBytes = 189 };
+            Assert.Throws<OutOfHostMemoryException>(window.Recheck);
+            cancel.Cancel();
+            Assert.Throws<OperationCanceledException>(window.Recheck);
+        }
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+        // Resident GPU. No host K/V to retire, only buffered output.
+        using (FastFramesHostWindow warm = new(() => reading, 189, default))
+        {
+            warm.Recheck();
+            Assert.Equal((189L, 189L), MemoryReservation.PendingHost());
+        }
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+    }
+
     [Fact]
     public void AConversionPeaksWithEarlierOutputsAndReleasesItsSource()
     {

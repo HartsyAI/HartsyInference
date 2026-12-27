@@ -40,6 +40,8 @@ public sealed class FastFramesRecipePipeline : IVideoRecipePipeline
         _loaders = loaders ?? throw new ArgumentNullException(nameof(loaders));
     }
 
+    internal long MissingPromptBytes => FastFramesEncoder.MissingPromptBytes(_umt5);
+
     /// <inheritdoc/>
     public VideoGenerationResult Generate(VideoRequest request, VideoEffectiveSettings settings, IProgress<StepPreview>? progress,
         CancellationToken cancel)
@@ -49,22 +51,25 @@ public sealed class FastFramesRecipePipeline : IVideoRecipePipeline
         cancel.ThrowIfCancellationRequested();
         ObjectDisposedException.ThrowIf(_disposed, this);
         CheckSettings(settings);
-        int latentFrames = (settings.Frames - 1) / 4 + 1;
+        int latentFrames = FastFramesClip.Latents(settings.Frames);
+        HostVideoBudget clip = FastFramesClip.Budget(_config, settings.Frames, _pipeline.RequiredHostRows(latentFrames));
         int seed = (int)(settings.Seed & 0x7FFF_FFFF);
         IFastFramesNoise noise = new FastFramesSeededNoise(seed, _config);
 
-        Tensor promptEmbeds = EncodePrompt(request.Prompt, cancel);
+        Tensor promptEmbeds = EncodePrompt(request.Prompt, clip, cancel);
         try
         {
+            using FastFramesHostWindow window = new(HostMemoryReading.Read, clip.OutputPeakBytes, cancel);
             // Progress counts latent frames done out of latentFrames, not denoising steps.
             Action<int, int>? report = progress is null
                 ? null
                 : (done, total) => progress.Report(new StepPreview { Step = done, TotalSteps = total });
             List<byte[]> frames = new List<byte[]>(latentFrames * 4);
             int width = FastFramesRecipe.OutputWidth, height = FastFramesRecipe.OutputHeight;
-            foreach (HartsyInference.Video.VideoFrame frame in _pipeline.GenerateFrames(promptEmbeds, noise, latentFrames, report, cancel))
+            foreach (HartsyInference.Video.VideoFrame frame in _pipeline.GenerateWithBudget(promptEmbeds, noise, latentFrames, window, report, cancel))
             {
                 frames.Add(frame.Rgb);
+                window.Buffered(frame.Rgb.LongLength);
                 width = frame.Width;
                 height = frame.Height;
             }
@@ -103,14 +108,14 @@ public sealed class FastFramesRecipePipeline : IVideoRecipePipeline
     }
 
     /// <summary>The umT5 embedding of <paramref name="prompt"/>, zero-padded to 512 rows as upstream's <c>embed_text</c> does.</summary>
-    private Tensor EncodePrompt(string prompt, CancellationToken cancel)
+    private Tensor EncodePrompt(string prompt, HostVideoBudget clip, CancellationToken cancel)
     {
         // Upstream cleans the prompt (ftfy, HTML unescape, whitespace) before tokenizing.
         int[] tokens = _tokenizer.Encode(PythonTextClean.PromptClean(PromptTagFlattening.Flatten(prompt)));
-        // Construction released its reservation. Recheck missing biases and any recurring CPU cast.
-        long missing = FastFramesEncoder.PromptClaim(_umt5, _textBackend.Device.IsCpu);
-        using MemoryReservation? reservation = missing > 0
-            ? MemoryReservation.AcquireHost(HostMemoryReading.Read(), missing, cancel) : null;
+        // Warm clips reuse biases, never rows. The final prompt cast is released before the clip starts.
+        long promptBytes = FastFramesEncoder.PromptClaim(_umt5, _textBackend.Device.IsCpu);
+        long rolloutBytes = checked(MissingPromptBytes + clip.RequiredBytes);
+        using MemoryReservation reservation = MemoryReservation.AcquireHost(HostMemoryReading.Read, Math.Max(promptBytes, rolloutBytes), cancel);
         Tensor[] embeds = VideoRecipeUtils.EncodeUmT5PromptBatch(_textBackend, _umt5, FastFramesRecipe.TextDim,
             WanVideoRecipe.TokenLength, zeroPaddedRows: true, [tokens], preload: true);
         return embeds[0];

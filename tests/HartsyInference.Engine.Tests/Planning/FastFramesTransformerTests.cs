@@ -53,9 +53,9 @@ public sealed class FastFramesTransformerTests
         FastFramesTransformer gpu = FastFramesTransformer.Read(descriptors, cpu: false);
         // Patch rows, final modulation, then six modulation rows and six norm vectors per layer.
         long retained = (64L + 2 + 30 * 12) * Width * sizeof(float);
-        Assert.Equal(new FastFramesTransformer(retained, retained), gpu);
+        Assert.Equal(new FastFramesTransformer(retained, retained) { Width = Width, Layers = 30 }, gpu);
         long patch = 64L * Width * sizeof(float);
-        Assert.Equal(new FastFramesTransformer(patch, patch), FastFramesTransformer.Read(descriptors, cpu: true));
+        Assert.Equal(new FastFramesTransformer(patch, patch) { Width = Width, Layers = 30 }, FastFramesTransformer.Read(descriptors, cpu: true));
     }
 
     [Theory]

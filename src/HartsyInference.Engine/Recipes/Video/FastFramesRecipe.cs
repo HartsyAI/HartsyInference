@@ -3,6 +3,9 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.FastFrames;
 using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -95,6 +98,35 @@ public sealed class FastFramesRecipe : IVideoRecipe
     {
         Frames = FrameGrid.StepPlusOne(4, FrameNormalization.SnapNearest, MaxFrames),
     };
+
+    /// <summary>Use the generation plan's pixel-frame grid, including its default, tie breaking and clip cap.</summary>
+    internal int ResolveFrames(MemoryEstimateRequest request)
+    {
+        if (request.Batch != 1)
+            throw new NotSupportedException("FastFrames generates one clip at a time. Use batch 1.");
+        if (request.VideoInput is not null)
+            throw new NotSupportedException("FastFrames generates video from text only and cannot use an initial image.");
+        if (GeometryRefusal(request.Width, request.Height, request.VideoSwapModel, null) is { } refusal)
+            throw new NotSupportedException(refusal);
+        int frames = request.Frames ?? Defaults.Frames;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frames);
+        return Constraints.Frames.Normalize(frames)
+            ?? throw new NotSupportedException($"FastFrames requires {Constraints.Frames} frames.");
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>The generic video planner already checks conditioning features and applies the frame grid.</remarks>
+    public string? RequestRefusal(VideoRequest request, VideoEffectiveSettings settings) =>
+        GeometryRefusal(settings.Width, settings.Height, request.VideoSwapModel, request.VideoSwapPercent);
+
+    private static string? GeometryRefusal(int width, int height, string? swapModel, double? swapPercent)
+    {
+        if (width != OutputWidth || height != OutputHeight)
+            return $"FastFrames generates {OutputWidth}x{OutputHeight} only; the request asked for {width}x{height}.";
+        if (!string.IsNullOrWhiteSpace(swapModel) || swapPercent.HasValue)
+            return "FastFrames uses a single generator and cannot apply a swap model or swap percentage.";
+        return null;
+    }
 
     /// <inheritdoc/>
     /// <remarks>The generator's blocks are placed per clip by <see cref="HartsyInference.Core.Memory.Vram.Streaming.BlockStreamingScope"/>

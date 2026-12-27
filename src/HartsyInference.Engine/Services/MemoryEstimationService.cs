@@ -121,8 +121,12 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         {
             return Task.FromResult(TextMemoryProfile.Estimate(spec.LocalPath!));
         }
-        if (FastFramesLoadProfile.RecipeFor(spec) is not null)
-            throw new NotSupportedException("FastFrames training checkpoints have a host load profile only. Use AssessAsync to inspect it.");
+        if (FastFramesLoadProfile.RecipeFor(spec) is { } fastFrames)
+        {
+            request = request with { Frames = fastFrames.ResolveFrames(request) };
+            if (FastFramesRecipe.IsTrainingCheckpoint(spec.LocalPath!))
+                throw new NotSupportedException("FastFrames training checkpoints have a host load profile only. Use AssessAsync to inspect it.");
+        }
         CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec));
         if (profile.UsesPixVidEncoder && profile.MissingStagedComponent is string missing)
             throw new NotSupportedException(RecipeMemoryAdmission.MissingComponent(missing));
@@ -208,9 +212,17 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         {
             if (memory.Mode == "split" || memory.SplitMode is not null)
                 RecipeMemoryAdmission.ValidateSplit(memory, _engine.PlacementSelector, placement, fastFrames.MemorySupports, nWay: false);
-            FastFramesLoadProfile generator = FastFramesLoadProfile.Read(spec.LocalPath!, backend.Device.IsCpu,
-                RecipeDevicePlan.RunsOnCpu(placement.TextEncoderDevice, backend.Device.IsCpu));
-            return Task.FromResult(generator.Preview(_engine.HostMemoryProbe(), memory, policy.Tier));
+            int frames = fastFrames.ResolveFrames(request);
+            if (FastFramesRecipe.IsTrainingCheckpoint(spec.LocalPath!))
+            {
+                FastFramesLoadProfile generator = FastFramesLoadProfile.Read(spec.LocalPath!, backend.Device.IsCpu,
+                    RecipeDevicePlan.RunsOnCpu(placement.TextEncoderDevice, backend.Device.IsCpu), frames);
+                long? missingBias = _engine.FastFramesMissingBias(spec, request, memory, generator.Estimate.FirstPromptBytes);
+                return Task.FromResult(generator.Preview(_engine.HostMemoryProbe(), memory, policy.Tier, missingBias));
+            }
+            if (FastFramesLoadProfile.UnsupportedPolicy(memory, backend.Device.IsCpu) is string unsupportedPolicy)
+                return Task.FromResult(new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier, Reason = unsupportedPolicy });
+            request = request with { Frames = frames };
         }
         if (backend.Device.IsCpu && spec.Modality is Modality.Image or Modality.Video)
         {
