@@ -205,7 +205,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix) =>
         LoadWeights(w, prefix, owned: null);
 
-    /// <summary>The enclosing loader owns only newly widened routers, including on a later shape failure.
+    /// <summary>The enclosing loader owns new F32 routing and norm tensors, including on a later shape failure.
     /// F32 inputs and the expert projections remain borrowed.</summary>
     internal void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, List<Tensor>? owned)
     {
@@ -247,7 +247,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         Tensor? routedScaleT = _moe.LearnedRoutedScale ? RouterF32(w[$"{block}.gate.routed_scaling_factor_param"], $"{block}.gate.routed_scaling_factor_param", owned) : null;
         _routedScale = routedScaleT is null ? null : HostVector(routedScaleT, _moe.NumExperts, $"{block}.gate.routed_scaling_factor_param");
         _routedScaleT = routedScaleT;
-        LoadLatentAndExpertNorm(w, block);
+        LoadLatentAndExpertNorm(w, block, owned);
         int e = _localExperts;
         _packed = null;
         if (w.ContainsKey($"{block}.experts.{_firstExpert}.up_proj.weight"))
@@ -285,7 +285,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             _shDownW = w[$"{sp}.down_proj.weight"];
             if (_moe.SharedExpertOutputNorm)
             {
-                _shNorm = GenericTransformer.EnsureF32(w[$"{sp}.norm.weight"]);
+                _shNorm = Widen(w[$"{sp}.norm.weight"], owned);
                 if (_shNorm.ElementCount != _modelHidden)
                     throw new InvalidDataException($"{sp}.norm.weight must hold {_modelHidden} values, got {_shNorm.Shape}.");
             }
@@ -325,6 +325,18 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         _downW = [];
     }
 
+    private static Tensor Widen(Tensor source, List<Tensor>? owned)
+    {
+        Tensor result = GenericTransformer.EnsureF32(source);
+        if (!ReferenceEquals(result, source)) owned?.Add(result);
+        return result;
+    }
+
+    /// <summary>Routing projections run in single precision even on a backend with packed expert kernels.</summary>
+    internal static bool IsGgufRouter(string name) =>
+        name.EndsWith(".ffn_gate_inp.weight", StringComparison.Ordinal)
+        || name.EndsWith(".ffn_gate_inp_shexp.weight", StringComparison.Ordinal);
+
     /// <summary>A router or router-vector weight as F32, through the same <see cref="GenericTransformer.EnsureF32"/> the rest of the engine uses:
     /// F32 passes through, F16 and BF16 cast, and quantized GGUF formats (Q8_0, the K-quants) dequantize at load. A dtype that cannot convert
     /// to F32 is refused by name, with the tensor key and its dtype.</summary>
@@ -332,9 +344,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     {
         try
         {
-            Tensor result = GenericTransformer.EnsureF32(t);
-            if (!ReferenceEquals(result, t)) owned?.Add(result);
-            return result;
+            return Widen(t, owned);
         }
         catch (HartsyInferenceException ex)
         {
@@ -435,7 +445,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     }
 
     /// <summary>Loads the optional latent entry/exit projections and the per-expert output norm the config asks for.</summary>
-    private void LoadLatentAndExpertNorm(IReadOnlyDictionary<string, Tensor> w, string block)
+    private void LoadLatentAndExpertNorm(IReadOnlyDictionary<string, Tensor> w, string block, List<Tensor>? owned)
     {
         _latentDown = _latentNorm = _latentUp = _postExpertNorm = _postExpertOnes = null;
         _expertScaleRows = null;
@@ -443,25 +453,28 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         {
             // The latent norm weight keeps its Muse Spark name wherever MoeConfig.LatentNorm places it.
             _latentDown = w[$"{block}.pre_expert_proj.weight"];
-            _latentNorm = _moe.LatentNorm == MoeLatentNorm.None ? null : GenericTransformer.EnsureF32(w[$"{block}.pre_expert_norm.weight"]);
+            _latentNorm = _moe.LatentNorm == MoeLatentNorm.None ? null : Widen(w[$"{block}.pre_expert_norm.weight"], owned);
             _latentUp = w[$"{block}.post_expert_proj.weight"];
             RequireShape(_latentDown, $"{block}.pre_expert_proj.weight", _hidden, _modelHidden);
             RequireShape(_latentUp, $"{block}.post_expert_proj.weight", _modelHidden, _hidden);
         }
         if (_moe.ExpertOutputNorm == ExpertOutputNorm.ScaleThenRms)
         {
-            _postExpertNorm = GenericTransformer.EnsureF32(w[$"{block}.post_expert_norm.weight"]);
-            _postExpertOnes = GenericTransformer.Ones(_hidden);
+            _postExpertNorm = Widen(w[$"{block}.post_expert_norm.weight"], owned);
         }
         else if (_moe.ExpertOutputNorm == ExpertOutputNorm.RmsThenExpertScale)
         {
             // One [hidden] row per expert; each local expert keeps a zero-copy view of its own row.
-            Tensor scales = GenericTransformer.EnsureF32(w[$"{block}.post_expert_norm.weight"]);
+            Tensor scales = Widen(w[$"{block}.post_expert_norm.weight"], owned);
             RequireShape(scales, $"{block}.post_expert_norm.weight", _moe.NumExperts, _hidden);
             _postExpertNorm = scales;
-            _postExpertOnes = GenericTransformer.Ones(_hidden);
             _expertScaleRows = new Tensor[_localExperts];
             for (int i = 0; i < _localExperts; i++) _expertScaleRows[i] = scales.SliceRows(_firstExpert + i, 1).Reshape(new TensorShape(_hidden));
+        }
+        if (_postExpertNorm is not null)
+        {
+            _postExpertOnes = GenericTransformer.Ones(_hidden);
+            owned?.Add(_postExpertOnes);
         }
     }
 

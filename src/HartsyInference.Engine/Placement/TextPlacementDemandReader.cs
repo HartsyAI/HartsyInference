@@ -363,9 +363,10 @@ public static class TextPlacementDemandReader
     private static long TransformerBytes(TextTensorInfo tensor, DType type) =>
         type.IsQuantized ? type.ComputeByteCount(tensor.Elements) : checked(tensor.Elements * type.SizeInBytes);
 
-    /// <summary>GenericTransformer widens normalization vectors and biases before preloading a stage.</summary>
+    /// <summary>GenericTransformer widens normalization vectors, biases and routing gates before preloading a stage.</summary>
     private static DType TransformerType(TextTensorInfo t) =>
-        t.Name.EndsWith("_norm.weight", StringComparison.Ordinal) || t.Name.EndsWith(".bias", StringComparison.Ordinal)
+        MoeFeedForward.IsGgufRouter(t.Name) || t.Name.EndsWith("_norm.weight", StringComparison.Ordinal)
+            || t.Name.EndsWith(".bias", StringComparison.Ordinal)
             ? DType.F32 : DeviceType(t);
 
     /// <summary>The loader widens unsupported quantizations to F32 before upload.</summary>

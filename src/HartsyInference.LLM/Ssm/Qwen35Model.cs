@@ -419,8 +419,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     /// <summary>Host math reads vectors, convolution kernels and MoE routing projections as single precision.</summary>
     public static bool NeedsHostFloat(string name, int rank) =>
         name.Contains("ssm_conv1d", StringComparison.Ordinal)
-        || name.EndsWith(".ffn_gate_inp.weight", StringComparison.Ordinal)
-        || name.EndsWith(".ffn_gate_inp_shexp.weight", StringComparison.Ordinal)
+        || MoeFeedForward.IsGgufRouter(name)
         || (rank != 2 && !name.Contains("_exps", StringComparison.Ordinal));
 
     /// <summary>Whether the embedding gather needs a second, host-side table.</summary>

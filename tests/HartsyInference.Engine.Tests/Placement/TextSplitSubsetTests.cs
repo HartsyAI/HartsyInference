@@ -48,6 +48,17 @@ public sealed class TextSplitSubsetTests
     }
 
     [Fact]
+    public void HalfPrecisionMoeGatesUseF32BytesOnTheStageThatOwnsThem()
+    {
+        TextPlacementDemand plain = ReadHeader(false, [0, 1]);
+        TextPlacementDemand routed = ReadHeader(false, [0, 1], routers: true);
+        const int added = (2 * 4 + 4) * sizeof(float);
+        Assert.Equal(new long[] { 80, 48 + added }, routed.LayerBytes);
+        Assert.Equal(plain.DenseBytes + added, routed.DenseBytes);
+        Assert.Equal(plain.ExpertBytes, routed.ExpertBytes);
+    }
+
+    [Fact]
     public void AbsolutePositionRowsStayOnHost()
     {
         TextPlacementDemand demand = ReadHeader(false, [0, 1], positions: true);
@@ -65,7 +76,7 @@ public sealed class TextSplitSubsetTests
         Assert.Contains("distinct GPUs", plan.Reason);
     }
 
-    private static TextPlacementDemand ReadHeader(bool separate, int[] blocks, bool positions = false)
+    private static TextPlacementDemand ReadHeader(bool separate, int[] blocks, bool positions = false, bool routers = false)
     {
         string path = Path.Combine(Path.GetTempPath(), $"hartsy-stage-{Guid.NewGuid():N}.gguf");
         try
@@ -90,6 +101,11 @@ public sealed class TextSplitSubsetTests
                 {
                     Add($"blk.{layer}.attn_q.weight", new TensorShape(4, 4));
                     Add($"blk.{layer}.attn_norm.weight", new TensorShape(4));
+                }
+                if (routers)
+                {
+                    Add("blk.1.ffn_gate_inp.weight", new TensorShape(2, 4));
+                    Add("blk.1.ffn_gate_inp_shexp.weight", new TensorShape(1, 4));
                 }
                 Add("output_norm.weight", new TensorShape(4));
                 Add("output_norm.bias", new TensorShape(4));
