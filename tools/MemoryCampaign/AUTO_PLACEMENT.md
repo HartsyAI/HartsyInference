@@ -58,6 +58,7 @@ Preview, reuse, replacement and lease checks now compare absolute checkpoint pat
 | Batch transcription | Whisper and DistilWhisper use local tensor headers to separate mapped weights, converted weights, tied storage and decoder caches. Admission on warm hits charges missing uploads and another decode window. The native request can narrow the engine policy. | The device credit uses a free-memory delta that other activity can affect. The waveform, alignment and forward workspace are unprofiled. A partial fit remains unknown. Capped GPU jobs reject unprofiled diarization, score checkpoints or missing Whisper inventories. |
 | Hunyuan3D Part | Host admission checks F32 convolution and MLP copies. CPU also reserves the peak of head preparation and mask prediction and retires claims as the buffers become live. [Component measurements](VERIFICATION.md#hunyuan3d-part-on-cpu) matched masks, scores and native byte counts at the tested sizes. | The full 400-prompt CPU retry exported a one-part GLB after 60 min 41 s. GPU execution, segmentation quality and the full process forecast remain unverified. |
 | Hunyuan3D-2 Flux shape | The loader and planner select the same shards, DINO, DiT and bundled or FlashVDM decoder. F32 copies count against RAM and commit. The grid, latent buffer and decode workspace have explicit lower bounds. Reuse checks the variant and only claims incremental space. See [measurements](VERIFICATION.md#hunyuan3d-shape-memory). | Complete generation peaks, GPU runs, high-resolution execution, 2.1 PlainDiT private weight accounting and mesh extraction output. The scalar field still sets a minimum on unprofiled layouts. A fitting minimum stays unknown. |
+| Idol, Idol Turbo, Budget3D and Budget3D Turbo | The CPU loader reads DINOv3 and FLUX.2 VAE headers. It checks physical RAM and commit at admission, after matting and after opening the VAE. [Conditioning minima](VERIFICATION.md#idol-conditioning-on-cpu) price only the file pages live in each phase. | A fitting minimum stays unknown. Full encoder, matte, denoiser, splat decoder and device peaks are unverified. Hard host constraints fail closed. |
 | Fish Realtime1-Mini Thinker | Local BF16 CPU opens retain borrowed expert views. The Qwen35 trunk owns widened router copies. [Two open/close cycles](VERIFICATION.md#fish-realtime1-mini-thinker-and-qwen35-routing-weights) released native buffers and mappings immediately. | A one-row context exercised refusal before decoding. Full reply peak, expert I/O and GPU placement remain unverified. |
 | Other audio and services | Duo checks the speech, aligner and Intent devices against the server policy. Known audio runner sizes participate in admission. Existing specialized profiles and fallback paths remain. Unsupported restrictions on participating paths are rejected. | Dedicated profiles and executor integration for the rest of the catalog, real runs per checkpoint and all backends. |
 
@@ -80,7 +81,7 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | Core | 1,194 | 2 |
 | ModelAssets | 663 | 4 |
 | LLM | 2,058 | 15 |
-| Engine | 3,908 | 33 |
+| Engine | 3,925 | 34 |
 | API | 365 | 10 |
 | CLI | 293 | 9 |
 | Diffusion | 1,832 | 19 |
@@ -92,7 +93,7 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | World | 93 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **13,495** | **115** |
+| **Total** | **13,512** | **116** |
 
 With continuous batching enabled, a request with a memory budget uses the fixed pipeline after scheduled work drains. The warm forecast counts both retained prefixes and allocated scheduler buffers against the limit. Freeing the page indices leaves those buffers allocated. A regression grows two unequal layers, returns every page, and checks admission at the exact limit and one byte below it. Host-only directory executors validate the resolved policy before switching models.
 

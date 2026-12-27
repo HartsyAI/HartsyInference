@@ -323,6 +323,23 @@ The default cold minimum is 2,462,411,812 private bytes. The retained weights co
 
 With the same real P3-SAM checkpoint and Mini GLB, the API tests checked a one-byte cap deficit and a competing commit reservation. Both blocked the plan with HTTP 422. Generation and the streaming endpoint returned HTTP 400 for the cap and 503 for the pending claim. After release, the partial forecast returned to unknown. The five local shape variants also passed the grid and budget comparison again.
 
+### Idol conditioning on CPU
+
+The four Idol and Budget3D variants share the local DINOv3 Huge Plus and FLUX.2 VAE files. These figures are header and allocation estimates for the CPU path. The generic GPU path has no equivalent profile.
+
+| Stage | Private minimum in bytes | Mapped file bytes | What survives |
+|---|---:|---:|---|
+| DINOv3 weight load | 3,362,365,440 | 1,681,247,696 | 20,997,120 bytes of F32 features survive encoder disposal |
+| First VAE residual convolution | 6,476,030,976 | 336,211,292 | The minimum includes those features, the RGB tensor, three full-resolution planes of 128 channels and 4,831,838,208 bytes of im2col scratch |
+
+With storage disabled each mapping joins only its own stage. The minimum physical requirement is then 6,812,242,268 bytes. Private commit still peaks at 6,476,030,976 bytes. The engine removes the DINOv3 copies from the pending ledger when they become live. It checks the new VAE claim against fresh RAM and commit readings, excluding features already reflected in the readings. The VAE claim remains until encoding finishes because scratch recurs. Another simultaneous admission can therefore be deferred while scratch is live.
+
+The pre-admission Windows CPU worker for `budget3d-idol` reported build `07586d823`. One denoising step used the prior 256 by 256 BiRefNet cutout, guidance 0, seed 42, token budget 0.0625 and 32,768 splats. At launch RAM had 20,387,614,720 bytes available and commit had 46,016,905,216. The run completed in 1,150.466 s under an 8 GiB sampled process guard. Peak working set was 6,542,307,328 bytes. Sampled private bytes reached 6,515,949,568, exceeding the conditioning floor by 39,918,592 bytes. That floor excludes the process baseline and unpriced stages. Process sampling cannot attribute the gap to individual allocations or establish a whole-run upper bound.
+
+The binary PLY contained 32,768 vertices with 17 finite float properties each. The file SHA-256 was `7a1e9411a3765cecb1cfe4929863123d38e856bc4486c08d6666a850bbbae366`. This checks structure only. The run predates the admission changes. Excluding the build stamp and other header metadata, the vertex data SHA-256 was `197d30f87a4c581a04ce81def1948b603b9858f0a21dcd5dd03d68f2c2d9fcfc`.
+
+The local Budget3D service test checks both preview entry points and generation. One byte below the private minimum fails before image preparation. A generous 12 GiB cap still cannot be guaranteed because the whole pipeline is unpriced. Under Auto a fitting minimum permits execution. Model-free cases exercise unequal physical and commit peaks, both supported VAE layouts, cancellation, competing reservations, pressure after opening the VAE and corrupt sidecars.
+
 ### Fish Realtime1-Mini Thinker and Qwen35 routing weights
 
 The pinned local BF16 Thinker (`ef956067ef3ec89fc59d9391719b5472854d8a59`) uses Qwen35 and borrows expert slices from 15 safetensors shards. A fresh CPU service with a one-row context mapped 72,339,113,016 bytes and allocated 107,684,864 native bytes. Before the fix, the first close left 84,213,760 native bytes pending finalization. That exactly matches 40 layers × (256 routed logits + 1 shared gate) × 2,048 channels × 4 bytes per F32 weight.
@@ -410,9 +427,9 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 204 recorded attempts. Of those, 100 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, three timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 47 distinct catalog keys, including 31 without a completed CLI run in the original snapshot. Combined coverage is 65 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 205 recorded attempts. Of those, 101 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, three timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 48 distinct catalog keys, including 32 without a completed CLI run in the original snapshot. Combined coverage is 66 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
-The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 244 untried keys, the original scanner found 38 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
+The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 243 untried keys, the original scanner found 37 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
 | Modality | Output | Unsuccessful | Preflight only | Untried | Total |
 |---|---:|---:|---:|---:|---:|
@@ -421,7 +438,7 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Fx | 5 | 1 | 0 | 0 | 6 |
 | Image | 1 | 0 | 2 | 53 | 56 |
 | LiveMusic | 0 | 0 | 0 | 1 | 1 |
-| Mesh | 2 | 0 | 4 | 16 | 22 |
+| Mesh | 3 | 0 | 4 | 15 | 22 |
 | Music | 0 | 0 | 0 | 12 | 12 |
 | Restore | 0 | 0 | 0 | 15 | 15 |
 | Signal | 1 | 0 | 0 | 0 | 1 |
