@@ -56,25 +56,28 @@ public sealed class P3SamAutoMask(IBackend backend, P3SamFeatures features, P3Sa
 
         float[] unitFloat = [.. unit.Select(v => (float)v)];
         int[] prompts = SurfaceSampler.FarthestPointIndices(unitFloat, options.PromptCount);
-        using P3SamHeads.Prepared prepared = heads.Prepare(backend, feature, unitFloat, options.PointCount);
-        Stage("prompts and head setup");
-
         bool[][] masks = new bool[prompts.Length][];
         float[] iou = new float[prompts.Length];
-        for (int k = 0; k < prompts.Length; k++)
+        // Labelling needs only the selected masks and scores. Release the per-point head buffers before it starts.
+        using (P3SamHeads.Prepared prepared = heads.Prepare(backend, feature, unitFloat, options.PointCount))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            P3SamHeads.Result r = heads.Segment(backend, prepared, unitFloat.AsSpan(prompts[k] * 3, 3));
-            int best = 0;
-            for (int m = 1; m < 3; m++)
-                if (r.Iou[m] > r.Iou[best])
-                    best = m;
-            masks[k] = [.. r.Masks[best].Select(p => p > 0.5f)];
-            iou[k] = r.Iou[best];
-            if ((k + 1) % 50 == 0)
-                StageLog?.Invoke($"  prompt {k + 1}/{prompts.Length}: {clock.Elapsed.TotalSeconds:F2} s into the mask stage");
+            Stage("prompts and head setup");
+            for (int k = 0; k < prompts.Length; k++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                P3SamHeads.Result r = heads.Segment(backend, prepared, unitFloat.AsSpan(prompts[k] * 3, 3));
+                int best = 0;
+                for (int m = 1; m < 3; m++)
+                    if (r.Iou[m] > r.Iou[best])
+                        best = m;
+                masks[k] = [.. r.Masks[best].Select(p => p > 0.5f)];
+                iou[k] = r.Iou[best];
+                if ((k + 1) % 50 == 0)
+                    StageLog?.Invoke($"  prompt {k + 1}/{prompts.Length}: {clock.Elapsed.TotalSeconds:F2} s into the mask stage");
+            }
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         Stage($"masks for {prompts.Length} prompts");
         P3SamPartLabeler.Result result = P3SamPartLabeler.Label(vertices, faces, unitFloat, pointFace, masks, iou, options.PostProcess, options.Threshold);
         Stage("labels and boxes");

@@ -25,10 +25,21 @@ public sealed class P3SamFeatures : IDisposable
         UtoniaConfig sonata = config ?? UtoniaConfig.Sonata;
         _backend = backend;
         _sonata = new UtoniaEncoder(backend, sonata, P3SamCheckpoint.SonataWeights(state, sonata));
-        _mlp = new P3SamMlp(state, "mlp");
-        _gathered = sonata.EncChannels.Sum();
-        if (_mlp.In != _gathered)
-            throw new HartsyInferenceException($"P3-SAM mlp expects {_mlp.In} input channels, the encoder stages give {_gathered}.");
+        try
+        {
+            _gathered = sonata.EncChannels.Sum();
+            _mlp = new P3SamMlp(state, "mlp");
+            if (_mlp.In != _gathered)
+            {
+                _mlp.Dispose();
+                throw new HartsyInferenceException($"P3-SAM mlp expects {_mlp.In} input channels, the encoder stages give {_gathered}.");
+            }
+        }
+        catch
+        {
+            _sonata.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Feature width of <see cref="Extract"/> (512).</summary>

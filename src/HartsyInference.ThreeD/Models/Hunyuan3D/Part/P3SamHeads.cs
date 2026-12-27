@@ -42,10 +42,11 @@ public sealed class P3SamHeads : IDisposable
             _iouOut = Make("iou_mlp_out");
             _featureDim = _seg1.In - PointWidth - PromptWidth;
             _hidden2 = _g.Out;
+            Expect(_featureDim > 0 && _seg2.In == _seg1.In && _seg3.In == _seg1.In && _seg1.Out == 1 && _seg2.Out == 1 && _seg3.Out == 1, "seg_mlp input and output");
             Expect(_g.In == _featureDim + PointWidth + PromptWidth + Masks, "seg_s2_mlp_g input");
             foreach (P3SamMlp s2 in new[] { _s21, _s22, _s23 })
                 Expect(s2.In == _hidden2 + _featureDim + PointWidth + PromptWidth + Masks && s2.Out == 1, "seg_s2_mlp input");
-            Expect(_iou.In == _hidden2 + _featureDim + PointWidth + PromptWidth + Masks && _iouOut.Out == Masks, "iou head input");
+            Expect(_iou.In == _hidden2 + _featureDim + PointWidth + PromptWidth + Masks && _iouOut.In == _iou.Out && _iouOut.Out == Masks, "iou head input");
         }
         catch
         {
@@ -66,13 +67,13 @@ public sealed class P3SamHeads : IDisposable
     public int FeatureDim => _featureDim;
 
     /// <summary>The prompt-independent first-layer terms of every head for one mesh, with the work buffers a prompt needs, as backend tensors. Dispose it
-    /// when the mesh is done. At 100,000 points it holds about 2.3 GB on the device (8 first-layer terms and 3 work buffers of <c>[points, 512]</c> in F32).
+    /// when the mesh is done. The released model has 3 first-layer terms of width 512 and 5 of width 256. Work buffers are keyed by slot and width.
     /// The work buffers are shared, so one instance serves one <see cref="Segment"/> call at a time.</summary>
     public sealed class Prepared : IDisposable
     {
         internal Tensor Seg1 = null!, Seg2 = null!, Seg3 = null!, G = null!, S21 = null!, S22 = null!, S23 = null!, Iou = null!;
         // The logit columns of the first layer of g, s21, s22, s23 and iou, and a column of ones for the heads that have no logits.
-        internal Tensor[] LogitWeights = [];
+        internal readonly List<Tensor> LogitWeights = new(5);
         internal Tensor Ones = null!;
         internal readonly int Count;
         private readonly Dictionary<(int Slot, int Width), Tensor> _buffers = [];
@@ -129,7 +130,9 @@ public sealed class P3SamHeads : IDisposable
             p.S23 = FirstLayer(backend, _s23, columns, count, _hidden2, width, temporaries);
             p.Iou = FirstLayer(backend, _iou, columns, count, _hidden2, width, temporaries);
             int logitStart = _featureDim + PointWidth + PromptWidth;
-            p.LogitWeights = [LogitWeights(_g, logitStart), .. new[] { _s21, _s22, _s23, _iou }.Select(s2 => LogitWeights(s2, _hidden2 + logitStart))];
+            p.LogitWeights.Add(FirstColumns(_g, logitStart, Masks));
+            foreach (P3SamMlp head in new[] { _s21, _s22, _s23, _iou })
+                p.LogitWeights.Add(FirstColumns(head, _hidden2 + logitStart, Masks));
             p.Ones = new Tensor(new TensorShape(count, 1), DType.F32);
             P3SamMlp.Fill(p.Ones, 1f);
             backend.Sync();
@@ -215,10 +218,7 @@ public sealed class P3SamHeads : IDisposable
     // plus the bias. Returns [count, hidden].
     private static Tensor FirstLayer(IBackend backend, P3SamMlp mlp, Tensor columns, int count, int featureStart, int width, List<Tensor> temporaries)
     {
-        float[] slice = new float[(long)mlp.Hidden * width];
-        for (int r = 0; r < mlp.Hidden; r++)
-            Array.Copy(mlp.W0, (long)r * mlp.In + featureStart, slice, (long)r * width, width);
-        Tensor weight = P3SamMlp.Own(slice, mlp.Hidden, width);
+        Tensor weight = FirstColumns(mlp, featureStart, width);
         temporaries.Add(weight);
         Tensor result = new(new TensorShape(count, mlp.Hidden), DType.F32);
         try
@@ -233,13 +233,23 @@ public sealed class P3SamHeads : IDisposable
         }
     }
 
-    // The columns [start, start + 3) of the first layer of `mlp` as a [hidden, 3] weight, which multiplies the stage logits.
-    private static Tensor LogitWeights(P3SamMlp mlp, int start)
+    // Copy the selected columns directly into the backend tensor. The complete first layer already has an owned host buffer.
+    private static Tensor FirstColumns(P3SamMlp mlp, int start, int width)
     {
-        float[] slice = new float[mlp.Hidden * Masks];
-        for (int r = 0; r < mlp.Hidden; r++)
-            Array.Copy(mlp.W0, (long)r * mlp.In + start, slice, (long)r * Masks, Masks);
-        return P3SamMlp.Own(slice, mlp.Hidden, Masks);
+        ReadOnlySpan<float> source = mlp.T0.AsReadOnlySpan<float>();
+        Tensor tensor = new(new TensorShape(mlp.Hidden, width), DType.F32) { ForceF32Gemm = true };
+        try
+        {
+            Span<float> slice = tensor.AsSpan<float>();
+            for (int r = 0; r < mlp.Hidden; r++)
+                source.Slice(r * mlp.In + start, width).CopyTo(slice[(r * width)..]);
+            return tensor;
+        }
+        catch
+        {
+            tensor.Dispose();
+            throw;
+        }
     }
 
     // base + W_logits . logits + shift, then layers 2 and 3 of `mlp`. `shift` carries the prompt term (and the global-vector term).
@@ -270,8 +280,8 @@ public sealed class P3SamHeads : IDisposable
     private static Tensor Small(float[] values, List<Tensor> temporaries, params long[] shape)
     {
         Tensor tensor = new(new TensorShape(shape), DType.F32) { ForceF32Gemm = true };
-        P3SamMlp.Copy(values, tensor);
         temporaries.Add(tensor);
+        P3SamMlp.Copy(values, tensor);
         return tensor;
     }
 
@@ -279,8 +289,8 @@ public sealed class P3SamHeads : IDisposable
     private static Tensor Columns(float[] values, int n, List<Tensor> temporaries)
     {
         Tensor tensor = new(new TensorShape(n, Masks), DType.F32);
-        P3SamMlp.Copy(values, tensor);
         temporaries.Add(tensor);
+        P3SamMlp.Copy(values, tensor);
         return tensor;
     }
 
@@ -297,9 +307,10 @@ public sealed class P3SamHeads : IDisposable
     private static float[] Prompt(P3SamMlp mlp, int promptStart, ReadOnlySpan<float> prompt)
     {
         float[] term = new float[mlp.Hidden];
+        ReadOnlySpan<float> weights = mlp.T0.AsReadOnlySpan<float>();
         for (int r = 0; r < mlp.Hidden; r++)
             for (int c = 0; c < PromptWidth; c++)
-                term[r] += mlp.W0[(long)r * mlp.In + promptStart + c] * prompt[c];
+                term[r] += weights[r * mlp.In + promptStart + c] * prompt[c];
         return term;
     }
 
@@ -307,9 +318,10 @@ public sealed class P3SamHeads : IDisposable
     private float[] PromptTerm(P3SamMlp mlp, float[] globalVector, ReadOnlySpan<float> prompt)
     {
         float[] term = Prompt(mlp, _hidden2 + _featureDim + PointWidth, prompt);
+        ReadOnlySpan<float> weights = mlp.T0.AsReadOnlySpan<float>();
         for (int r = 0; r < mlp.Hidden; r++)
             for (int c = 0; c < _hidden2; c++)
-                term[r] += mlp.W0[(long)r * mlp.In + c] * globalVector[c];
+                term[r] += weights[r * mlp.In + c] * globalVector[c];
         return term;
     }
 

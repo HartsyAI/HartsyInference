@@ -4,49 +4,85 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.ThreeD.Models.Hunyuan3D.Part;
 
-/// <summary>A P3-SAM MLP: <c>Linear, GELU, Linear, GELU, Linear</c> (state-dict keys <c>{prefix}.0</c>, <c>.2</c>, <c>.4</c>), held as host arrays, with the matrix
+/// <summary>A P3-SAM MLP: <c>Linear, GELU, Linear, GELU, Linear</c> (state-dict keys <c>{prefix}.0</c>, <c>.2</c>, <c>.4</c>), held as owned F32 tensors, with the matrix
 /// products going through the backend.</summary>
 internal sealed class P3SamMlp : IDisposable
 {
-    public readonly float[] W0, B0;
-    public readonly Tensor T0, TB0, T1, TB1, T2, TB2;
+    private readonly Tensor[] _layers = new Tensor[6];
+    public Tensor T0 => _layers[0];
+    public Tensor TB0 => _layers[1];
+    public Tensor T1 => _layers[2];
+    public Tensor TB1 => _layers[3];
+    public Tensor T2 => _layers[4];
+    public Tensor TB2 => _layers[5];
     public readonly int In, Hidden, Out;
 
     public P3SamMlp(IReadOnlyDictionary<string, Tensor> weights, string prefix)
     {
-        Tensor w0 = Get(weights, prefix, 0, "weight"), w1 = Get(weights, prefix, 2, "weight"), w2 = Get(weights, prefix, 4, "weight");
+        // Validate all six descriptors before touching a mapped page or allocating a copy.
+        Tensor w0 = Get(weights, prefix, 0, "weight"), w2 = Get(weights, prefix, 4, "weight");
         Hidden = (int)w0.Shape[0];
         In = (int)w0.Shape[1];
         Out = (int)w2.Shape[0];
-        if (w1.Shape[0] != Hidden || w1.Shape[1] != Hidden || w2.Shape[1] != Hidden)
-            throw new HartsyInferenceException($"P3-SAM MLP '{prefix}' has inconsistent layer shapes.");
-        // The first layer stays as host arrays too (the heads split its columns); every layer lives as a tensor made once, so a forward pass does not copy
-        // the weights into a fresh tensor on every call.
-        W0 = ToArray(w0);
-        B0 = ToArray(Get(weights, prefix, 0, "bias"));
-        (T0, TB0) = (Own(W0, Hidden, In), Own(B0, Hidden));
-        (T1, TB1) = (Own(ToArray(w1), Hidden, Hidden), Own(ToArray(Get(weights, prefix, 2, "bias")), Hidden));
-        (T2, TB2) = (Own(ToArray(w2), Out, Hidden), Own(ToArray(Get(weights, prefix, 4, "bias")), Out));
+        if (w2.Shape[1] != Hidden)
+            throw new HartsyInferenceException($"P3-SAM weight '{prefix}.4.weight' must have {Hidden} columns.");
+        Tensor[] source =
+        [
+            w0, Get(weights, prefix, 0, "bias", new TensorShape(Hidden)),
+            Get(weights, prefix, 2, "weight", new TensorShape(Hidden, Hidden)), Get(weights, prefix, 2, "bias", new TensorShape(Hidden)),
+            w2, Get(weights, prefix, 4, "bias", new TensorShape(Out)),
+        ];
+        try
+        {
+            for (int i = 0; i < source.Length; i++)
+                _layers[i] = Own(source[i].AsReadOnlySpan<float>(), source[i].Shape);
+        }
+        catch
+        {
+            Release(failed: true);
+            throw;
+        }
     }
 
     /// <summary>Releases the layer tensors.</summary>
-    public void Dispose()
+    public void Dispose() => Release(failed: false);
+
+    private void Release(bool failed)
     {
-        foreach (Tensor tensor in new[] { T0, TB0, T1, TB1, T2, TB2 })
-            tensor.Dispose();
+        Exception? first = null;
+        foreach (Tensor? tensor in _layers)
+        {
+            try { tensor?.Dispose(); }
+            catch (Exception error) { first ??= error; }
+        }
+        if (!failed && first is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(first).Throw();
     }
 
     // A weight tensor made once. ForceF32Gemm keeps its matrix products in F32 on a GPU backend (the default path casts both operands to F16).
-    internal static Tensor Own(float[] values, params long[] shape)
+    internal static Tensor Own(float[] values, params long[] shape) => Own(values, new TensorShape(shape));
+
+    private static Tensor Own(ReadOnlySpan<float> values, TensorShape shape)
     {
-        Tensor tensor = new(new TensorShape(shape), DType.F32) { ForceF32Gemm = true };
-        Copy(values, tensor);
-        return tensor;
+        if (values.Length != shape.ElementCount)
+            throw new ArgumentException($"Expected {shape.ElementCount} values for {shape}, got {values.Length}.", nameof(values));
+        Tensor tensor = new(shape, DType.F32) { ForceF32Gemm = true };
+        try
+        {
+            values.CopyTo(tensor.AsSpan<float>());
+            return tensor;
+        }
+        catch
+        {
+            tensor.Dispose();
+            throw;
+        }
     }
 
     /// <summary>The per-column maximum over the rows of <paramref name="source"/> <c>[rows, width]</c> (reads it back to the host), split over cores.</summary>
     internal static unsafe float[] MaxRows(Tensor source, int rows, int width)
     {
+        if (rows <= 0 || width <= 0 || source.DType != DType.F32 || source.Shape != new TensorShape(rows, width))
+            throw new ArgumentException("Max pooling requires an F32 tensor of the specified row count and width.", nameof(source));
         float* data = (float*)source.DataPointer;
         int chunks = Math.Max(1, Math.Min(Environment.ProcessorCount, rows / 1024));
         float[][] partial = new float[chunks][];
@@ -65,6 +101,7 @@ internal sealed class P3SamMlp : IDisposable
 
             partial[chunk] = max;
         });
+        GC.KeepAlive(source);
         float[] result = partial[0];
         for (int k = 1; k < chunks; k++)
             for (int c = 0; c < width; c++)
@@ -108,42 +145,55 @@ internal sealed class P3SamMlp : IDisposable
         return result;
     }
 
-    internal static unsafe void Copy(float[] source, Tensor destination) =>
-        new ReadOnlySpan<float>(source).CopyTo(new Span<float>((float*)destination.DataPointer, source.Length));
+    internal static void Copy(float[] source, Tensor destination)
+    {
+        if (destination.DType != DType.F32 || source.Length != destination.ElementCount)
+            throw new ArgumentException("The destination must be F32 and match the source length.", nameof(destination));
+        source.AsSpan().CopyTo(destination.AsSpan<float>());
+    }
 
     /// <summary>Writes rows of <paramref name="left"/> (<paramref name="leftWidth"/> values each) followed by rows of <paramref name="right"/> into <paramref name="destination"/>.</summary>
-    internal static unsafe void CopyRows(float[] left, int leftWidth, float[] right, int rightWidth, int rows, Tensor destination)
+    internal static void CopyRows(float[] left, int leftWidth, float[] right, int rightWidth, int rows, Tensor destination)
     {
-        float* target = (float*)destination.DataPointer;
-        int width = leftWidth + rightWidth;
+        int width = checked(leftWidth + rightWidth);
+        if (rows < 0 || leftWidth < 0 || rightWidth < 0 || left.Length != (long)rows * leftWidth || right.Length != (long)rows * rightWidth
+            || destination.DType != DType.F32 || destination.Shape != new TensorShape(rows, width) || destination.ElementCount > int.MaxValue)
+            throw new ArgumentException("The input rows and F32 output must match the specified widths and row count.");
+        Span<float> target = destination.AsSpan<float>();
         for (int i = 0; i < rows; i++)
         {
-            new ReadOnlySpan<float>(left, i * leftWidth, leftWidth).CopyTo(new Span<float>(target + (long)i * width, leftWidth));
-            new ReadOnlySpan<float>(right, i * rightWidth, rightWidth).CopyTo(new Span<float>(target + (long)i * width + leftWidth, rightWidth));
+            left.AsSpan(i * leftWidth, leftWidth).CopyTo(target.Slice(i * width, leftWidth));
+            right.AsSpan(i * rightWidth, rightWidth).CopyTo(target.Slice(i * width + leftWidth, rightWidth));
         }
     }
 
-    internal static unsafe void Fill(Tensor destination, float value) =>
-        new Span<float>((float*)destination.DataPointer, (int)destination.ElementCount).Fill(value);
+    internal static void Fill(Tensor destination, float value)
+    {
+        if (destination.DType != DType.F32)
+            throw new ArgumentException("F32 destination required.", nameof(destination));
+        destination.AsSpan<float>().Fill(value);
+    }
 
-    internal static unsafe void Read(Tensor source, float[] destination) =>
-        new ReadOnlySpan<float>((float*)source.DataPointer, destination.Length).CopyTo(destination);
+    internal static void Read(Tensor source, float[] destination)
+    {
+        if (source.DType != DType.F32 || source.ElementCount != destination.Length)
+            throw new ArgumentException("The source must be F32 and match the destination length.", nameof(source));
+        source.AsReadOnlySpan<float>().CopyTo(destination);
+    }
 
-
-    private static Tensor Get(IReadOnlyDictionary<string, Tensor> weights, string prefix, int layer, string kind)
+    private static Tensor Get(IReadOnlyDictionary<string, Tensor> weights, string prefix, int layer, string kind, TensorShape? expected = null)
     {
         string key = $"{prefix}.{layer}.{kind}";
         if (!weights.TryGetValue(key, out Tensor? tensor))
             throw new HartsyInferenceException($"P3-SAM weight '{key}' is missing.");
         if (tensor.DType != DType.F32)
             throw new HartsyInferenceException($"P3-SAM weight '{key}' must be F32, got {tensor.DType.Name}.");
+        if (expected is TensorShape shape && tensor.Shape != shape)
+            throw new HartsyInferenceException($"P3-SAM weight '{key}' has shape {tensor.Shape}, expected {shape}.");
+        if (expected is null && (tensor.Shape.Rank != 2 || tensor.Shape[0] is <= 0 or > int.MaxValue || tensor.Shape[1] is <= 0 or > int.MaxValue))
+            throw new HartsyInferenceException($"P3-SAM weight '{key}' must be a nonempty matrix with supported dimensions, got {tensor.Shape}.");
+        if (tensor.ElementCount > int.MaxValue)
+            throw new HartsyInferenceException($"P3-SAM weight '{key}' exceeds the supported span length.");
         return tensor;
-    }
-
-    private static unsafe float[] ToArray(Tensor t)
-    {
-        float[] values = new float[t.ElementCount];
-        new ReadOnlySpan<float>((float*)t.DataPointer, values.Length).CopyTo(values);
-        return values;
     }
 }
