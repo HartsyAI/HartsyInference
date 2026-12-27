@@ -195,20 +195,55 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
     public Result Encode(IBackend backend, MiniMaxH3TextEncoding.Encoded presentation,
         IReadOnlyList<Tensor>? referenceImages = null, CancellationToken cancel = default)
     {
-        ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(presentation);
+        IReadOnlyList<(int Start, int Stop, int Tag)> runs = ToTupleRuns(presentation.TagRuns);
+        Tensor states = EncodeCore(backend, presentation.TokenIds, null, presentation, referenceImages, cancel);
+        return new Result { HiddenStates = states, TagRuns = runs };
+    }
+
+    /// <summary>Encode independent, unweighted text labels in one pass over the Qwen weights. Each
+    /// sequence starts at position zero. Causal attention keeps the right padding invisible. Returns
+    /// the real rows concatenated in label order, with shape [sum of token counts, hidden size].</summary>
+    internal Tensor EncodeLabels(IBackend backend, IReadOnlyList<int[]> labels, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(labels);
+        cancel.ThrowIfCancellationRequested();
+        if (labels.Count is < 1 or > 16)
+            throw new ArgumentException("An H3 label batch holds one to sixteen sequences.", nameof(labels));
+        int[][] items = labels.ToArray();
+        int[] lengths = new int[items.Length];
+        for (int i = 0; i < items.Length; i++)
+        {
+            if (items[i] is not { Length: > 0 } || items[i].Contains(_imageTokenId))
+                throw new ArgumentException("Each label needs at least one text token and no image placeholders.", nameof(labels));
+            lengths[i] = items[i].Length;
+        }
+        int width = lengths.Max();
+        int[] ids = new int[checked(width * lengths.Length)];
+        for (int i = 0; i < items.Length; i++)
+        {
+            items[i].CopyTo(ids, i * width);
+            ids.AsSpan(i * width + lengths[i], width - lengths[i]).Fill(items[i][^1]);
+        }
+        return EncodeCore(backend, ids, lengths, null, null, cancel);
+    }
+
+    private Tensor EncodeCore(IBackend backend, int[] tokenIds, int[]? lengths, MiniMaxH3TextEncoding.Encoded? presentation,
+        IReadOnlyList<Tensor>? referenceImages, CancellationToken cancel)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
         ThrowIfDisposed();
         cancel.ThrowIfCancellationRequested();
         if (_embedWeight is null)
             throw new InvalidOperationException("MiniMaxH3TextEncoder.LoadWeights must run before Encode.");
 
-        int[] tokenIds = presentation.TokenIds;
-        int seqLen = tokenIds.Length;
+        int batch = lengths?.Length ?? 1;
+        int seqLen = tokenIds.Length / batch;
         Tensor hidden = LookupEmbeddings(tokenIds);
         VisionResult[] visionOut;
         try
         {
-            visionOut = RunVisionTower(backend, presentation, referenceImages);
+            visionOut = presentation is null ? [] : RunVisionTower(backend, presentation, referenceImages);
         }
         catch
         {
@@ -228,7 +263,7 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
             if (visionOut.Length > 0) SpliceVisionTokens(hidden, visionOut, visualMask, seqLen);
 
             // One full-width table pair per encode, copied to the backend once and shared by every layer.
-            (Tensor hostCos, Tensor hostSin) = BuildRopeTables(tokenIds, _imageTokenId, ImageGrids(visionOut),
+            (Tensor hostCos, Tensor hostSin) = BuildRopeTables(batch == 1 ? tokenIds : tokenIds[..seqLen], _imageTokenId, ImageGrids(visionOut),
                 _headDim, _ropeTheta, _mropeSection);
             try
             {
@@ -240,6 +275,13 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
                 throw;
             }
             ropeSin = TextEncoderTensorHelpers.MakeResidentCopy(backend, hostSin);
+            if (batch > 1)
+            {
+                // Rank-two tables broadcast the same zero-based positions across the batch.
+                TensorShape shared = new TensorShape(seqLen, _headDim);
+                ropeCos = ropeCos.IntoShape(shared);
+                ropeSin = ropeSin.IntoShape(shared);
+            }
 
             for (int i = 0; i < _blocks.Count; i++)
             {
@@ -251,22 +293,29 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
                     InjectDeepstack(hidden, visionOut, visualMask, seqLen, i);
             }
 
-            Tensor states = new Tensor(new TensorShape(seqLen, _hiddenSize), DType.F32);
+            Tensor states = new Tensor(new TensorShape(lengths?.Sum() ?? seqLen, _hiddenSize), DType.F32);
             try
             {
-                long bytes = (long)seqLen * _hiddenSize * sizeof(float);
-                Buffer.MemoryCopy((void*)hidden.DataPointer, (void*)states.DataPointer, bytes, bytes);
+                long stride = (long)seqLen * _hiddenSize;
+                long offset = 0;
+                for (int i = 0; i < batch; i++)
+                {
+                    long count = (long)(lengths?[i] ?? seqLen) * _hiddenSize;
+                    long bytes = count * sizeof(float);
+                    Buffer.MemoryCopy((float*)hidden.DataPointer + i * stride, (float*)states.DataPointer + offset, bytes, bytes);
+                    offset += count;
+                }
                 // SwarmUI's CondScale: encode at weight 1, then scale each token's row, right-aligned
                 // (SwarmText.py:256-271). Right-alignment is exactly right here because MiniMaxH3TextEncoding appends
                 // the user prompt LAST — every condition label and vision block precedes it — so the weights land on
                 // the prompt's own rows and the conditioning ahead of them is left at 1.
-                if (presentation.PromptWeights is float[] promptWeights
+                if (presentation?.PromptWeights is float[] promptWeights
                     && Prompting.CondTokenWeights.ScaleRightAligned(backend, states, promptWeights) is Tensor scaled)
                 {
                     states.Dispose();
                     states = scaled;
                 }
-                return new Result { HiddenStates = states, TagRuns = ToTupleRuns(presentation.TagRuns) };
+                return states;
             }
             catch
             {
@@ -649,11 +698,15 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
             int queryHeads = owner._queryHeads;
             int kvHeads = owner._kvHeads;
             int headDim = owner._headDim;
-            TensorShape hiddenShape = new TensorShape(1, seqLen, hiddenSize);
-            TensorShape queryShape = new TensorShape(1, seqLen, queryHeads * headDim);
-            TensorShape kvShape = new TensorShape(1, seqLen, kvHeads * headDim);
-            TensorShape queryHeadShape = new TensorShape(1, queryHeads, seqLen, headDim);
-            TensorShape kvHeadShape = new TensorShape(1, kvHeads, seqLen, headDim);
+            // The projection kernels take one flattened row stream. Restore separate batch
+            // lanes for RoPE and causal attention so labels never share a prefix.
+            int rows = (int)hidden.Shape[1];
+            int batch = rows / seqLen;
+            TensorShape hiddenShape = new TensorShape(1, rows, hiddenSize);
+            TensorShape queryShape = new TensorShape(1, rows, queryHeads * headDim);
+            TensorShape kvShape = new TensorShape(1, rows, kvHeads * headDim);
+            TensorShape queryHeadShape = new TensorShape(batch, queryHeads, seqLen, headDim);
+            TensorShape kvHeadShape = new TensorShape(batch, kvHeads, seqLen, headDim);
 
             // Each temporary is released where it always was; a slot is cleared at that point, so a fault anywhere in the layer
             // releases exactly the temporaries still held (the catch below) and none twice. The success path is unchanged.
@@ -731,7 +784,7 @@ public sealed unsafe class MiniMaxH3TextEncoder : IDisposable
                 preMlp = new Tensor(hiddenShape, DType.F32);
                 backend.RmsNorm(preMlp, afterAttn, _postAttnNorm!, owner._rmsNormEps);
 
-                TensorShape mlpShape = new TensorShape(1, seqLen, owner._intermediateSize);
+                TensorShape mlpShape = new TensorShape(1, rows, owner._intermediateSize);
                 gate = new Tensor(mlpShape, DType.F32);
                 up = new Tensor(mlpShape, DType.F32);
                 _gate!.Forward(backend, gate, preMlp, dequantScratch);

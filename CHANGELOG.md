@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.542
+
+- Added four-step sampling and batched object label encoding for the first JiT-World block.
+
 ## alpha.541
 
 - Added region-aware H3 denoising for the first JiT-World block.
