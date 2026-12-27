@@ -7,8 +7,7 @@ and offline instruction hashes are diagnostic. Use exact output bits for a sourc
 
 ## Device comparison
 
-
-Run the tensor kernel comparison, on an isolated GPU with the approved scheduler. Build the host tool with CUDA driver headers
+Run the tensor kernel comparison on an isolated GPU with the approved scheduler. Build the host tool with CUDA driver headers
 and the driver import library. For example, on Linux with CUDA on the include and library search paths, run
 
 ```bash
