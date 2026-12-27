@@ -59,6 +59,9 @@ internal sealed class TextDeviceSlot
     /// <summary>The KV pool <see cref="Scheduler"/> draws from, or null when the model keeps its own sequence storage.</summary>
     public PagedKvPool? SchedulerPool { get; set; }
 
+    /// <summary>The fixed pipeline can run while the drained scheduler still holds its page buffers. Read under the slot lock with no leases.</summary>
+    public long RetainedKvBytes => checked((PrefixCache?.BytesUsed ?? 0) + (SchedulerPool?.AllocatedBytes ?? 0));
+
     private readonly object _leaseGate = new();
     private int _leases;
 

@@ -30,6 +30,22 @@ public sealed class PagedKvPool : IDisposable
     private int _highWaterPages;
     private int _disposed;
 
+    /// <summary>Storage held by the current key and value tensors, including unused capacity. Read between scheduler rounds.</summary>
+    public long AllocatedBytes
+    {
+        get
+        {
+            ThrowIfDisposed();
+            long bytes = 0;
+            // A regrow can replace the key before the value allocation fails. Count each live tensor independently.
+            for (int layer = 0; layer < NumLayers; layer++)
+                bytes = checked(bytes + Size(_kPages[layer]) + Size(_vPages[layer]));
+            return bytes;
+
+            static long Size(Tensor? tensor) => tensor is null ? 0 : tensor.DType.ComputeByteCount(tensor.Shape.ElementCount);
+        }
+    }
+
     /// <summary>Free pages remaining (for observability/logging — not load-bearing for correctness).</summary>
     public int FreePageCount { get { lock (_freeList) return _freeList.Count; } }
 

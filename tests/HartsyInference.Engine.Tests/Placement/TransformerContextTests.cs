@@ -1,7 +1,9 @@
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.LLM.Transformer;
 
 namespace HartsyInference.Engine.Tests.Placement;
 
@@ -50,6 +52,38 @@ public sealed class TransformerContextTests
         Assert.Contains("host commit", Forecast(need, kvAndScratch - 1).Reason);
         Assert.True(Forecast(null, null).TelemetryMissing);
         Assert.False(Forecast(0, null).TelemetryMissing);
+    }
+
+    [Fact]
+    public void DrainedSchedulerCountsAgainstWarmLimitButNotLiveFreeMemory()
+    {
+        using PagedKvPool pool = new(4, 2, [8, 16, 8, 16], 32, 64);
+        TextDeviceSlot slot = new() { SchedulerPool = pool };
+        Assert.Equal(0, slot.RetainedKvBytes);
+        int page = pool.AllocatePage();
+        CpuBackend backend = new();
+        pool.Prepare(backend, 0);
+        pool.Prepare(backend, 1);
+        pool.FreePage(page);
+        Assert.Equal(pool.MaxPages, pool.FreePageCount);
+        // Two layers grew to five pages each. The other two have no buffers.
+        const long held = 2L * sizeof(float) * 2 * (8 + 16) * 32 * 5;
+        Assert.Equal(held, slot.RetainedKvBytes);
+
+        const long run = 65536 * Row + Prompt * Scratch;
+        const long cap = 4 * GiB + run + Reserve + held;
+        TextPlacement Forecast(long limit)
+        {
+            TextRequest request = Request with { Memory = new MemoryPolicy { VramLimit = limit.ToString(System.Globalization.CultureInfo.InvariantCulture) } };
+            return TextService.ForecastTransformerRun(Loaded, request, Prompt, 0, [run + Reserve], run, retainedBytes: slot.RetainedKvBytes);
+        }
+
+        Assert.True(Forecast(cap).Feasible);
+        TextPlacement shortByOne = Forecast(cap - 1);
+        Assert.False(shortByOne.Feasible);
+        Assert.Contains("VRAM limit", shortByOne.Reason);
+        Assert.Equal(run + Reserve, shortByOne.RequiredBytes);
+        Assert.Equal(run, shortByOne.CommitBytes);
     }
 
     [Fact]

@@ -40,7 +40,7 @@ public sealed partial class TextService
         if (slot.ExpertOffloads.FirstOrDefault()?.CacheBase is { } cache)
             growth = Math.Max(0, cache.BudgetBytes - cache.ResidentBytes);
         return ForecastTransformerRun(loaded, request, prompt, EngineKnobs.TextContextTokens.Value, free,
-            MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), growth, slot.PrefixCache?.BytesUsed ?? 0,
+            MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), growth, slot.RetainedKvBytes,
             MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()));
     }
 
