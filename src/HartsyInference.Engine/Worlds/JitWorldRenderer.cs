@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Music;
@@ -51,6 +52,9 @@ internal static class JitWorldRenderer
     internal static void Render(IBackend backend, JitWorldRequest request, Action<JitWorldOutput> publish,
         WorldPhaseLedger ledger, CancellationToken cancel)
     {
+        // The streamed H3 weights must leave space for attention and the video decoder on every pass.
+        using IDisposable streaming = (KnobProfileScope.Current ?? KnobProfile.Create("jit-world"))
+            .With(EngineKnobs.NoAutopromote, true).Push();
         GpuLaunchLimits limits = backend.LaunchLimits
             ?? throw new NotSupportedException("Recorded JiT-World requires CUDA noise geometry.");
         string root = request.Ref2VaDirectory;
@@ -72,6 +76,7 @@ internal static class JitWorldRenderer
         if (!config.HasAudio || config.UseAdalnCurves || config.VideoPatchDim != 96 || config.NumLayers != 50)
             throw new InvalidDataException("Expected the full JiT-World H3 Ref2VA transformer.");
         model.LoadWeights(weights);
+        backend.TrimMemoryPool();
         using Tensor silence = Silence(backend, audio, config);
         using WorldPhase codecs = new WorldPhase("JiT-World video", ledger);
         List<IDisposable> loaders = [];
@@ -101,6 +106,7 @@ internal static class JitWorldRenderer
         encoding.Release();
         List<Condition> conditions = EncodePrompts(backend, request, text, tokenizer, masks, pairs, run, cancel);
         pairs.Clear();
+        backend.TrimMemoryPool();
         TorchCudaNoise.Stream rng = new TorchCudaNoise.Stream(request.Seed,
             new TorchCudaNoise.Geometry(limits.MultiprocessorCount, limits.MaxThreadsPerMultiprocessor));
         List<Tensor> archive = [];
@@ -124,6 +130,7 @@ internal static class JitWorldRenderer
             backend.FreeWeights(model.EnumerateWeights());
         }
 
+        backend.TrimMemoryPool();
         using DuoVideoStreamDecoder stream = new DuoVideoStreamDecoder(backend,
             window => decoder.Decode(backend, window, cancel: cancel));
         foreach (Tensor rows in archive)

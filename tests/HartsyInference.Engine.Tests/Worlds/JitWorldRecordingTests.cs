@@ -1,3 +1,4 @@
+using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Worlds;
@@ -38,10 +39,12 @@ public sealed class JitWorldRecordingTests
     {
         using InferenceEngine engine = new InferenceEngine("cpu");
         WorldService service = Assert.IsType<WorldService>(engine.World);
+        using IDisposable options = KnobProfile.Create("other-run").With(EngineKnobs.NoAutopromote, false).Push();
         bool published = false;
         await Assert.ThrowsAsync<NotSupportedException>(() =>
             service.RenderJitWorldAsync(Recording(), _ => published = true));
         Assert.False(published);
+        Assert.False(EngineKnobs.NoAutopromote.Value);
         Assert.False(service.RunInFlight);
         Assert.Equal(0, service.RunLedger.Outstanding);
     }
