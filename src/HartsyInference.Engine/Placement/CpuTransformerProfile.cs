@@ -1,3 +1,4 @@
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Gguf;
@@ -13,18 +14,25 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
     internal int HiddenSize { get; init; }
     internal int VocabSize { get; init; }
 
-    internal static bool Handles(string arch) => arch is "llama" or "granitemoe" or "qwen2" or "qwen3";
+    internal bool Looped => Architecture == "nanbeige";
+
+    internal static bool Handles(string arch) => arch is "llama" or "granitemoe" or "qwen2" or "qwen3" or "nanbeige";
 
     /// <summary>Mirrors GgufLanguageModel.PrepareWeights and GenericTransformer.LoadWeights for the plain
-    /// dense Llama/Qwen and routed Granite layouts. Do not infer a layout solely from the architecture string.</summary>
+    /// dense Llama/Qwen/Nanbeige and routed Granite layouts. Do not infer a layout solely from the architecture string.</summary>
     internal static CpuTransformerProfile Read(GgufLoader probe)
     {
         GgufMetadata metadata = probe.Metadata;
         string arch = metadata.GetString("general.architecture") ?? "";
         int ReadInt(string key, uint fallback = 0) => checked((int)metadata.GetUInt32($"{arch}.{key}", fallback));
         int experts = ReadInt("expert_count");
+        bool looped = arch == "nanbeige";
+        // An exported scratch GGUF pads every dimension to rank four. The dense CPU executor
+        // requires matrices and vectors. This is invalid input, not a reason to try the legacy guard.
+        if (looped && probe.Descriptors.Values.Any(static tensor => tensor.Shape.Rank > 2))
+            throw new UnsupportedModelException("The nanbeige CPU loader requires rank-2 matrices and rank-1 norms. Use the original quantized GGUF.", arch, "GGUF");
         if (!Handles(arch) || (experts > 0) != (arch == "granitemoe")
-            || metadata.GetInteger($"{arch}.num_loops", 1) != 1 || ReadInt("nextn_predict_layers") != 0
+            || (!looped && metadata.GetInteger($"{arch}.num_loops", 1) != 1) || ReadInt("nextn_predict_layers") != 0
             || ReadInt("leading_dense_block_count") != 0 || ReadInt("expert_shared_count") != 0
             || ReadInt("expert_shared_feed_forward_length") != 0 || ReadInt("moe_latent_size") != 0)
             throw new NotSupportedException($"No CPU GGUF weight profile for this '{arch}' layout.");
@@ -56,6 +64,15 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         long widened = 0, copies = 0;
         int visited = 0;
         int vocab = Width("token_embd.weight", 2);
+        // Only the two-visit dense layout has a CPU profile. The loop visits share every
+        // original, widened and fused weight. Their KV slots are distinct (TextPlacementDemandReader).
+        if (looped && (ReadInt("num_loops") != 2 || metadata.GetBool($"{arch}.skip_loop_final_norm")
+            || ReadInt("attention.key_length") != dim || ReadInt("attention.value_length") != dim
+            || ReadInt("attention.head_count_kv") != kvHeads || ReadInt("rope.dimension_count") != dim
+            || ReadInt("vocab_size") != vocab || !probe.Descriptors.ContainsKey("output.weight")
+            || metadata.ContainsKey($"{arch}.attention.key_length_mla") || metadata.ContainsKey($"{arch}.attention.value_length_mla")
+            || metadata.ContainsKey($"{arch}.hyper_connection.count")))
+            throw new NotSupportedException("The nanbeige CPU profile requires two full dense visits with separate output and standard attention.");
         checked
         {
             Add("token_embd.weight", hidden, vocab);
@@ -145,6 +162,9 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
                 elements = checked(elements * dimensions[axis]);
             }
             DType type = tensor.DType;
+            if (looped && (dimensions.Length == 1 ? type != DType.F32
+                : type != DType.Q8_0 && type != DType.Q4_K && type != DType.Q5_K && type != DType.Q6_K))
+                throw new NotSupportedException($"Unprofiled nanbeige CPU storage {type} for '{name}'.");
             if (type.IsQuantized ? !GgufCodecRegistry.Supports(type) : type != DType.F32 && type != DType.F16 && type != DType.BF16)
                 throw new NotSupportedException($"No CPU GGUF conversion for {type} tensor '{name}'.");
             if (type.IsQuantized && dimensions[0] % type.BlockElementCount != 0)

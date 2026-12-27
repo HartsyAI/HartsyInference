@@ -30,6 +30,17 @@ internal static class CpuTransformerAdmission
     internal static TextPlacement Plan(CpuTransformerProfile weights, TransformerContext context, MemoryPolicy policy,
         long? host, long? commit, int? prompt, int? reply, string? fallback, long retentionCopyBytes = 0, TextRequest? request = null)
     {
+        if (weights.Looped)
+        {
+            // LoopedStackModel keeps its original embeds until ForwardLooped returns. During the
+            // second visit, the first result is also live. Store this cost for later warm requests.
+            long carry = (long)weights.HiddenSize * sizeof(float);
+            context = context with
+            {
+                PrefillPerToken = checked(context.PrefillPerToken + carry),
+                PlannedPrefill = checked(context.PlannedPrefill + carry * Math.Max(1, prompt ?? context.PlannedRows)),
+            };
+        }
         (long work, string phase) = ExecutionPeak(weights, context, request ?? new TextRequest
         {
             Messages = [], MaxTokens = reply ?? TextRequest.DefaultMaxTokens,
@@ -98,7 +109,7 @@ internal static class CpuTransformerAdmission
             output += ((long)count + (forced ? 0 : 1)) * Unsafe.SizeOf<TokenScore>();
         SamplingOptions options = TextService.BuildSampling(request, weights.Architecture);
         long sampler = forced ? 0 : SamplerChain.NumericWorkspaceBytes(options, weights.VocabSize);
-        bool speculative = !forced && !request.ReturnTokenScores && options.Greedy
+        bool speculative = !weights.Looped && !forced && !request.ReturnTokenScores && options.Greedy
             && (request.SpeculativeDecode ?? EngineKnobs.SpecDecode.Value);
         int rows = speculative ? TextGenerationPipeline.MaximumVerificationRows(count) : 1;
         long vocab = (long)weights.VocabSize * sizeof(float);
