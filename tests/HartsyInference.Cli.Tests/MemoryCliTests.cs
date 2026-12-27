@@ -19,6 +19,14 @@ public sealed class MemoryCliTests
     }
 
     [Fact]
+    public void MeshUsesTheSameDeviceConstraintsAsPreview()
+    {
+        ThreeDCommand.Settings mesh = new() { Devices = "cuda:1", VramLimit = "4GiB", VramReserve = "1GiB" };
+        MemoryPlanCommand.Settings preview = new() { Devices = mesh.Devices, VramLimit = mesh.VramLimit, VramReserve = mesh.VramReserve };
+        Assert.Equal(JsonSerializer.Serialize(preview.Policy()), JsonSerializer.Serialize(mesh.DevicePolicy()));
+    }
+
+    [Fact]
     public void PreviewUsesTheTextCommandsCompletionBudgetAndTemplateSwitches()
     {
         MemoryPlanCommand.Settings preview = new() { Prompt = "test", NoThinking = true, SystemPrompt = "short" };

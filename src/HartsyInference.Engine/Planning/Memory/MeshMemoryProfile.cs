@@ -33,6 +33,35 @@ internal static class MeshMemoryProfile
         request.Image is { } image && !MeshPreparationService.HasUsableAlpha(image)
         && (id == MeshModelIds.Trellis2 || id == MeshModelIds.Pixal3D || MeshModelIds.IsIdol(id) || (request.Preprocess == MeshPreprocess.Auto && MeshPreparationService.UsesPreparation(id)));
 
+    internal static void ValidatePolicy(MemoryPolicy limits)
+    {
+        if (limits.Mode is "offload" or "split" || limits.SplitMode is not null || limits.SplitRatios is not null
+            || limits.RamLimitBytes.HasValue || limits.RamReserveBytes.HasValue || limits.PinnedRamLimitBytes.HasValue
+            || !limits.AllowsStorage || !limits.AllowsCpuOffload || limits.Retention is not null)
+            throw new NotSupportedException("The 3D loader supports device limits on models with a recorded peak. It cannot enforce the requested host, split, offload or retention restrictions.");
+    }
+
+    /// <summary>Recorded peaks include the desktop. Restore only that baseline to free device room, never to a user cap.</summary>
+    internal static MemoryFit BoundedFit(MemoryEstimate estimate, long total, VramTier tier, MemoryPolicy limits, long? room)
+    {
+        long capacity = Math.Min(Math.Max(0, total - (limits.VramReserveBytes ?? 0)), limits.VramLimitBytes ?? long.MaxValue);
+        if (room is long free)
+            capacity = free == 0 ? 0 : Math.Min(capacity, free + Math.Min(DesktopBaselineBytes, Math.Max(0, total - free)));
+        if (estimate.PeakResidentBytes > capacity)
+            return new MemoryFit
+            {
+                Verdict = MemoryFitVerdict.Infeasible, EffectiveTier = tier, Estimate = estimate, CapacityBytes = capacity,
+                Reason = $"The recorded 3D peak needs {ByteFormat.GbF1(estimate.PeakResidentBytes)}. The usable GPU budget is {ByteFormat.GbF1(capacity)}. Increase it by {ByteFormat.GbF1(estimate.PeakResidentBytes - capacity)}.",
+            };
+        if (!room.HasValue)
+            return new MemoryFit
+            {
+                Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Estimate = estimate, CapacityBytes = capacity,
+                Reason = "Cannot check the 3D GPU budget without a free device memory reading.",
+            };
+        return Judge(estimate, capacity, tier, OperatingSystem.IsWindows(), constrained: true);
+    }
+
     /// <summary>The video memory Windows gives one process before it pages the rest, about 8 GiB (see <c>vram.preloadHeadroomMb</c>).</summary>
     public const long WindowsProcessBudgetBytes = 8L << 30;
 
@@ -44,7 +73,8 @@ internal static class MeshMemoryProfile
         Judge(estimate, totalBytes, tier, OperatingSystem.IsWindows());
 
     /// <param name="windows">Whether the paging warning applies; the public overload passes the running OS.</param>
-    internal static MemoryFit Judge(MemoryEstimate estimate, long totalBytes, VramTier tier, bool windows)
+    /// <param name="constrained">When true, the caller checked live room and the requested limits.</param>
+    internal static MemoryFit Judge(MemoryEstimate estimate, long totalBytes, VramTier tier, bool windows, bool constrained = false)
     {
         long peak = estimate.PeakResidentBytes;
         bool fits = peak <= totalBytes;
@@ -57,7 +87,9 @@ internal static class MeshMemoryProfile
             Estimate = estimate,
             CapacityBytes = totalBytes,
             EffectiveTier = tier,
-            Reason = fits
+            Reason = constrained && fits
+                ? $"The recorded peak of {ByteFormat.GbF1(peak)} fits the {ByteFormat.GbF1(totalBytes)} GPU budget including the desktop baseline.{paging}"
+                : fits
                 ? $"The recorded peak, with the matting model when the engine mattes the image, is {ByteFormat.GbF1(peak)} of {ByteFormat.GbF1(totalBytes)} on the card; free memory is not checked, so other programs on the card can still make it fail.{paging}"
                 : $"The recorded peak, with the matting model when the engine mattes the image, is {ByteFormat.GbF1(peak)}; this card has {ByteFormat.GbF1(totalBytes)}.",
         };

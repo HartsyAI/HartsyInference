@@ -1,8 +1,10 @@
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.PyTorch;
 using HartsyInference.ThreeD.Document;
@@ -268,6 +270,16 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
     private Task<MeshResult> GenerateRawAsync(string id, ModelSpec spec, MeshRequest request, IProgress<StepPreview>? progress, CancellationToken cancel)
     {
         MeshRequestValidator.Validate(id, request, MatterAvailable());
+        if (request.Memory is not null || _engine.MemoryPolicy is not null)
+        {
+            MemoryPolicy limits = MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory);
+            MemoryFit fit = ((MemoryEstimationService)_engine.MemoryEstimation).AssessMesh(id, request, request.Vram);
+            if (limits.VramLimitBytes.HasValue || limits.VramReserveBytes.HasValue)
+            {
+                if (fit.Verdict == MemoryFitVerdict.Unknown) throw new NotSupportedException(fit.Reason);
+                if (fit.Verdict == MemoryFitVerdict.Infeasible) throw new HartsyInferenceException(fit.Reason);
+            }
+        }
         return RunsGated(id, spec) ? DispatchAsync(id, spec, request, progress, cancel) : RunCounted(RunKeyOf(id, spec, request), () => DispatchAsync(id, spec, request, progress, cancel), cancel);
     }
 

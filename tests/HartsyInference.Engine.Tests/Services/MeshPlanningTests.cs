@@ -11,7 +11,7 @@ namespace HartsyInference.Engine.Tests.Services;
 public sealed class MeshPlanningTests
 {
     private static readonly string[] NonTunableProperties =
-        [nameof(MeshRequest.Prompt), nameof(MeshRequest.Image), nameof(MeshRequest.SceneMesh), nameof(MeshRequest.ScenePrompt), nameof(MeshRequest.Vram), nameof(MeshRequest.Settings)];
+        [nameof(MeshRequest.Prompt), nameof(MeshRequest.Image), nameof(MeshRequest.SceneMesh), nameof(MeshRequest.ScenePrompt), nameof(MeshRequest.Vram), nameof(MeshRequest.Memory), nameof(MeshRequest.Settings)];
 
     public static TheoryData<string> Ids()
     {

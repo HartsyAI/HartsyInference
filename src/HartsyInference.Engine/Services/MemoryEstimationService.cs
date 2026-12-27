@@ -65,9 +65,9 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         IBackend backend = _engine.Backend;
         VramPolicy policy = VramPolicyRegistry.Resolve(backend, request.Vram);
         if (spec.Modality == Modality.Mesh)
-            return Task.FromResult(AssessMesh(MeshService.IdOf(spec), new MeshRequest(), request.Vram));
+            return Task.FromResult(AssessMesh(MeshService.IdOf(spec), new MeshRequest { Memory = request.Memory }, request.Vram));
         if (spec.Modality == Modality.Text && TextMemoryProfile.Handles(spec.LocalPath))
-            return Task.FromResult(TextFit(spec.LocalPath!, policy));
+            return Task.FromResult(TextFit(spec.LocalPath!, policy, ResolveTextLimits(_engine.MemoryPolicy, request)));
         if (spec.Modality == Modality.Text && GgufPlacementDevice(spec.LocalPath) is string device)
             return Task.FromResult(GgufTextFit(spec.LocalPath!, device, policy, request));
 
@@ -156,6 +156,12 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     {
         IBackend backend = _engine.Backend;
         VramTier tier = VramPolicyRegistry.Resolve(backend, vram).Tier;
+        MemoryPolicy limits = MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory);
+        if (request.Memory is not null || _engine.MemoryPolicy is not null)
+        {
+            MemoryDevices.ValidatePlacement(limits, _engine.BackendSelector, _engine.Placement);
+            MeshMemoryProfile.ValidatePolicy(limits);
+        }
         MemoryEstimate? estimate = MeshMemoryProfile.Estimate(id, request);
         if (estimate is null)
         {
@@ -172,16 +178,20 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 Reason = $"{backend.Capabilities.Name} does not report its memory.",
             };
         }
-        return MeshMemoryProfile.Judge(estimate, totalBytes, tier);
+        if (limits.VramLimitBytes is null && limits.VramReserveBytes is null)
+            return MeshMemoryProfile.Judge(estimate, totalBytes, tier);
+        long? room = RecipeMemoryAdmission.DeviceRoom(backend, limits, singleDevice: true, idleBytes: 0);
+        return MeshMemoryProfile.BoundedFit(estimate, totalBytes, tier, limits, MemoryReservation.Available(backend.DeviceKey, room));
     }
 
     /// <summary>A language model's fit: its checkpoint's residency plan against free host RAM, read from headers before anything is mapped.</summary>
-    private static MemoryFit TextFit(string path, VramPolicy policy)
+    private static MemoryFit TextFit(string path, VramPolicy policy, MemoryPolicy limits)
     {
         using DeepSeekV41Checkpoint checkpoint = DeepSeekV41Checkpoint.Open(path);
         MemoryEstimate estimate = TextMemoryProfile.Estimate(checkpoint);
         // Null is unreadable; zero is a full cgroup, a known fit question the planner answers.
-        if (HostMemoryInfo.AvailableBytes() is not { } availableBytes)
+        DeepSeekV41HostPlanner.DemandSupported(limits);
+        if (MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()) is not { } availableBytes)
         {
             return new MemoryFit
             {
@@ -191,7 +201,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 Reason = "Host memory is not readable, so the fit is unknown.",
             };
         }
-        ResidencyPlan plan = ResidencyPlanner.Plan(DeepSeekV41HostPlanner.Demand(checkpoint), availableBytes);
+        ResidencyPlan plan = DeepSeekV41HostPlanner.Plan(DeepSeekV41HostPlanner.Demand(checkpoint), availableBytes, limits);
         return new MemoryFit
         {
             Verdict = plan.Verdict,
@@ -201,6 +211,10 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             Reason = plan.Reason,
         };
     }
+
+    /// <summary>Nested text options may narrow the estimate or server limits, never replace them.</summary>
+    internal static MemoryPolicy ResolveTextLimits(MemoryPolicy? server, MemoryEstimateRequest estimate) =>
+        MemoryPolicy.Resolve(MemoryPolicy.Resolve(server, estimate.Memory), estimate.Text?.Memory);
 
     /// <summary>The CUDA device a GGUF text model would be planned on: the engine's own ordinal. Null when the checkpoint is not a
     /// GGUF file or the engine does not run on CUDA, so the generic estimate applies.</summary>
@@ -222,7 +236,9 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     private MemoryFit GgufTextFit(string path, string device, VramPolicy policy, MemoryEstimateRequest estimate)
     {
         TextRequest input = estimate.Text ?? new TextRequest { Messages = [] };
-        input = ((TextService)_engine.Text).ResolveAuto(path, input with { Memory = input.Memory ?? estimate.Memory }, preview: true);
+        if (estimate.Memory is not null)
+            input = input with { Memory = MemoryPolicy.Resolve(estimate.Memory, input.Memory) };
+        input = ((TextService)_engine.Text).ResolveAuto(path, input, preview: true);
         string[] keys = (input.Device ?? device).Split('+').Select(BackendFactory.CanonicalDeviceKey).ToArray();
         device = string.Join('+', keys);
         string arch = TextService.PeekArchitecture(path);

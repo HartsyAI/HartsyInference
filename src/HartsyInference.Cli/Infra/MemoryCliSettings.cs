@@ -6,18 +6,8 @@ using Spectre.Console.Cli;
 namespace HartsyInference.Cli.Infra;
 
 /// <summary>Shared text and memory preview controls.</summary>
-public abstract class MemoryCliSettings : CommandSettings
+public abstract class MemoryCliSettings : DeviceMemoryCliSettings
 {
-    /// <summary>Allowed GPU selectors separated by commas, e.g. cuda:0,cuda:2.</summary>
-    [CommandOption("--devices")]
-    [Description("Allowed GPU selectors separated by commas, e.g. cuda:0,cuda:2.")]
-    public string? Devices { get; init; }
-
-    /// <summary>Preferred device within the allowed set.</summary>
-    [CommandOption("--primary-device")]
-    [Description("Preferred device within the allowed set.")]
-    public string? PrimaryDevice { get; init; }
-
     /// <summary>Allow multiple GPUs (auto, on or off).</summary>
     [CommandOption("--multi-gpu")]
     [Description("Allow multiple GPUs (auto, on or off).")]
@@ -68,20 +58,10 @@ public abstract class MemoryCliSettings : CommandSettings
     [Description("RAM budget for copies of routed experts, e.g. 2GiB.")]
     public string? ExpertCacheRam { get; init; }
 
-    /// <summary>Maximum planned GPU memory, e.g. 10GiB.</summary>
-    [CommandOption("--vram-limit")]
-    [Description("Maximum planned GPU memory, e.g. 10GiB.")]
-    public string? VramLimit { get; init; }
-
     /// <summary>Maximum planned host memory, e.g. 24GiB.</summary>
     [CommandOption("--ram-limit")]
     [Description("Maximum planned host memory, e.g. 24GiB.")]
     public string? RamLimit { get; init; }
-
-    /// <summary>Leave this much GPU memory free, e.g. 2GiB.</summary>
-    [CommandOption("--vram-reserve")]
-    [Description("Leave this much GPU memory free, e.g. 2GiB.")]
-    public string? VramReserve { get; init; }
 
     /// <summary>Leave this much host memory free, e.g. 4GiB.</summary>
     [CommandOption("--ram-reserve")]
@@ -91,10 +71,8 @@ public abstract class MemoryCliSettings : CommandSettings
     /// <summary>Preserve the unset policy so runs without these options inherit the engine defaults.</summary>
     internal MemoryPolicy? Policy()
     {
-        MemoryPolicy policy = new()
+        MemoryPolicy policy = DevicePolicy() with
         {
-            Devices = MemoryCliSettings.DeviceList(Devices),
-            PrimaryDevice = PrimaryDevice,
             MultiGpu = MultiGpu,
             SplitMode = SplitMode,
             SplitRatios = SplitRatios?.Split(',').Select(ParseRatio).ToArray(),
@@ -105,18 +83,11 @@ public abstract class MemoryCliSettings : CommandSettings
             StorageOffload = StorageOffload,
             ExpertCacheVram = ExpertCacheVram,
             ExpertCacheRam = ExpertCacheRam,
-            VramLimit = VramLimit,
             RamLimit = RamLimit,
-            VramReserve = VramReserve,
             RamReserve = RamReserve,
         };
         return policy == new MemoryPolicy() ? null : policy;
     }
-
-    /// <summary>An automatic selection leaves the set of allowed devices to the engine.</summary>
-    internal static string[]? DeviceList(string? devices) =>
-        devices is null || devices.Trim().Equals("auto", StringComparison.OrdinalIgnoreCase)
-            ? null : devices.Split(',', StringSplitOptions.TrimEntries);
 
     private static float ParseRatio(string value) =>
         float.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out float ratio) && float.IsFinite(ratio) && ratio > 0

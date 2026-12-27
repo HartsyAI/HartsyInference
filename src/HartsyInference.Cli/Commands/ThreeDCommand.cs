@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Globalization;
 using HartsyInference.Cli.Infra;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Services;
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -11,7 +12,7 @@ namespace HartsyInference.Cli.Commands;
 public sealed class ThreeDCommand : Command<ThreeDCommand.Settings>
 {
     /// <summary>Options for <c>hartsy 3d</c>.</summary>
-    public sealed class Settings : CommandSettings
+    public sealed class Settings : DeviceMemoryCliSettings
     {
         /// <summary>Path to the input: a PNG image, or a .obj/.glb mesh for cola3d, unirig, hunyuan3d-part, hunyuan3d-xpart and the paint models.</summary>
         [CommandArgument(0, "<input>")]
@@ -253,7 +254,9 @@ public sealed class ThreeDCommand : Command<ThreeDCommand.Settings>
             parameters.Put("quality", settings.Quality);
         string label = CommandRunner.ResolveLabel(spec, settings.Model);
 
+        MemoryPolicy memory = settings.DevicePolicy();
         return CommandRunner.Run(Modality.Mesh, spec, settings.Input, parameters, settings.Backend, settings.Quiet,
-            settings.Output, label, showResponseRule: false);
+            settings.Output, label, showResponseRule: false,
+            engineOptions: memory == new MemoryPolicy() ? null : new EngineOptions { Memory = memory });
     }
 }
