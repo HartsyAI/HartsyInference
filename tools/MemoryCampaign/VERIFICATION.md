@@ -241,7 +241,7 @@ configuration and header checks passed. Five Hunyuan3D checkpoints matched three
 both Budget3D variants loaded 79 adapter tensors each. UniRig passed separate skeleton and skin checkpoint
 checks. The direct pipeline reached its 425.3 s cap. No complete 3D output was verified by these tests.
 
-A later Hunyuan3D Mini CPU case used the 256 by 256 shapes fixture with one flow step, grid 16 and seed 42. The worker timed out after 360 seconds without producing a GLB. Its sampled peak working set was 10,197 MiB with 6,811 MiB private. The model still has no dedicated memory estimate.
+A later Hunyuan3D Mini CPU case used the 256 by 256 shapes fixture with one flow step, grid 16 and seed 42. The worker timed out after 360 seconds without producing a GLB. Its sampled peak working set was 10,197 MiB with 6,811 MiB private. That revision had no dedicated memory estimate.
 
 The extended Hunyuan3D Mini retry at `a3d8a8162` exposed a default CPU failure after 171.059 s. F16 activations reached an F32-only linear operation. Peak working set was 11,642,978,304 bytes and sampled private memory reached 7,805,366,272 bytes. A small double-stream and single-stream block fixture reproduced the same failure with `numerics.ditF16` enabled and passed with it disabled. Both settings passed after gating the fast path on the backend's F16 activation capability.
 
@@ -257,6 +257,35 @@ The Grog3D CPU preprocessing check matched all 1,900,498 O-Voxel cells and 5,701
 
 Two CPU checks used the installed music model components without generating audio. The Magenta RT3 MusicCoCa tokenizer, mapping stages and discrete style tokens passed three upstream comparisons. Maximum raw, mapped and normalized embedding differences were 1.91 × 10⁻⁵, 1.03 × 10⁻⁵ and 6.85 × 10⁻⁷. Peak working set was 801,808,384 bytes. YuE2 native and Comfy adapter layouts produced identical deltas for 196 split weights and identical BF16 results on 21 merged projections from layers 0, 13 and 27. Peak working set was 955,269,120 bytes.
 
+### Hunyuan3D shape memory
+
+On December 27, five local F16 shape checkpoints ran through the file loader twice each in a separate .NET 10 testhost per model on Windows CPU. The first load used whatever file pages the OS already held. The second reloaded the weights after explicit disposal. The test ran no forced collection between loads. It validated every owned tensor's F32 shape and byte count. The mapped and owned columns give the header forecasts, which matched both the live mappings and the native allocation deltas exactly on both cycles. Both counters returned to baseline after every disposal.
+
+| Shape checkpoint | F32 tensors | Mapped bytes | Private weight bytes | Load s | Dispose s | Peak testhost working set | Sampled private bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Mini | 1,357 | 3,819,958,234 | 7,639,553,284 | 5.502 / 3.838 | 1.066 / 1.017 | 11,554,045,952 | 7,700,779,008 |
+| Base | 1,677 | 4,928,151,562 | 9,855,866,116 | 41.139 / 5.605 | 1.581 / 1.429 | 14,876,446,720 | 9,867,616,256 |
+| Fast | 1,681 | 4,930,777,530 | 9,861,117,188 | 41.261 / 5.108 | 1.522 / 1.375 | 14,884,868,096 | 9,929,031,680 |
+| Multi-View | 1,677 | 4,928,151,562 | 9,855,866,116 | 41.132 / 5.136 | 1.538 / 1.510 | 14,875,774,976 | 9,871,740,928 |
+| Turbo with FlashVDM | 1,677 | 5,338,187,932 | 9,819,027,716 | 83.806 / 4.835 | 1.409 / 1.384 | 14,821,736,448 | 9,833,865,216 |
+
+The testhost numbers cover both cycles, the runtime, test adapter and allocator. A mapped byte need not be resident. Turbo keeps the main mapping, skips converting its embedded decoder, and maps the separate 407,410,402-byte FlashVDM decoder. Fast fell to 7,345,284 KiB of available RAM during the run. The guard would stop a job below 7 GiB. These figures do not establish a safe generation budget for the larger builds.
+
+The Mini generation replay after the loader and projection changes took 249.856 s, with 11,679,899,648 bytes peak working set and 7,843,938,304 sampled private bytes. It started with 21,580,980,224 bytes of RAM and 40,502,145,024 bytes of commit available. The one-step, grid-16, seed-42 GLB matched the earlier fixed run byte for byte except for the embedded build identifier. Both binary chunks had SHA-256 `6d8c2b8821bd5c2de20008142d05b9620697e26b48aeae6337b62f6ea13906c5`. The conversion now writes directly to the final projection buffers. The overall process peak did not materially change. This single replay was slower than the earlier run. The machine also ran other work, so the timing does not isolate a loader difference.
+
+With the grid forecast enabled, each of the five shape checkpoints was checked at grid 16 on CPU with three hard limits. Preview and the CLI generation command gave the same reason in all 15 pairs, before loading weights. A 1 MiB cap ruled out the private F32 copies. One byte below the known generation minimum identified mesh decode as the limiting phase. At exactly that minimum the forecast remained unknown and execution could not guarantee the hard limit. There was no output file on these deliberately bounded requests.
+
+The CPU HTTP integration test used the same five local paths at grid 16 and a 1 MiB limit. For each checkpoint, memory preview returned HTTP 200 with an infeasible verdict. Mesh preflight returned 422 with the same reason and byte counts. The generation route returned 400 with that reason. A separate missing-image request with an invalid grid returned a field issue. With simulated free RAM and commit equal to each model's grid minimum, one competing commit byte caused a retryable HTTP 503. Releasing the competing reservation restored the unknown verdict. Run the opt-in tests with `HARTSY_HY3D_SHAPE` set to the model file. For a direct Turbo loader test also set `HARTSY_HY3D_FLASH_VAE` to the external VAE directory.
+
+| Checkpoint | Known decode workspace bytes | Cold private minimum bytes |
+|---|---:|---:|
+| Mini | 155,385,856 | 7,794,939,140 |
+| Base and Multi-View | 177,012,736 | 10,032,878,852 |
+| Fast | 177,012,736 | 10,038,129,924 |
+| Turbo | 126,615,552 | 9,945,643,268 |
+
+For the Mini replay the minimum is 48,999,164 bytes below the process's sampled private peak. It omits the runtime, allocator overhead, unprofiled stages and data-dependent output. The 3,819,958,234 bytes of file mappings are separate from the private minimum. A warm forecast still includes the weights when checking a cap but asks for only the additional workspace from current free RAM and commit.
+
 ## Refreshed inventory on December 27
 
 A new walk at `b16a2da55` found 8,377 supported-extension paths and 7,646 physical files, with no traversal errors. Compared with the first snapshot, 196 identities were new or changed in size and 224 build artifacts were absent. The 13 new JiT-World Ref2VA-r128 shards all passed header inspection. The scanner reused matching successful non-GGUF entries by identity, path, length and modification time. It re-read every GGUF. For each identity below only its last result counts.
@@ -270,6 +299,8 @@ A new walk at `b16a2da55` found 8,377 supported-extension paths and 7,646 physic
 The 12 errors include four empty files, three 3-byte test files, two truncated benchmark files, two files with an invalid header length and one SpectroStream state file with non-object metadata. An accepted header can describe one component, one shard or a test fixture and does not establish that the file holds usable weights.
 
 Across three roots the catalog returned 877 unresolved entries, 8 with incomplete assets, 35 resolved without an estimate, 30 estimates and 25 unavailable estimates. Twenty-three unavailable estimates were for mesh models. Bernini lacked a profile for conditioning and merged adapters. FastFrames-S used an archive that the generic weight estimator could not read. The later host load check below uses its actual generator loader.
+
+The same 136 paths were checked again while P3-SAM and CPU tests were running. The result was 11 resident, 15 infeasible, 101 unknown and 9 resolution-only. Only Llama 3.2 3B Q4_K_M changed verdict. Its separate-projection CPU prefill still needed 17.72 GiB. Available RAM moved from 18.59 to 16.09 GiB, so the later request reported a 1.63 GiB shortfall. This was a live preview only.
 
 ### SAM 3 on CPU
 
@@ -324,7 +355,7 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 198 recorded attempts. Of those, 95 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, two timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 45 distinct catalog keys, including 29 without a completed CLI run in the original snapshot. Combined coverage is 63 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 199 recorded attempts. Of those, 96 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, two timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 45 distinct catalog keys, including 29 without a completed CLI run in the original snapshot. Combined coverage is 63 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
 The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 245 untried keys, the original scanner found 39 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 

@@ -54,6 +54,7 @@ Preview, reuse, replacement and lease checks now compare absolute checkpoint pat
 | Vision and embeddings | Primary-device services check GPU allowlists, CPU execution and fallback before loading. Generative perception forwards memory settings to its image pipeline. | DINOv3 ViT-L/16 CPU has a single-image profile. Other primary-only encoders lack verified byte profiles. Hard limits that cannot be checked get an unsupported diagnostic. |
 | Directory checkpoints and specialized GGUF loaders | Directory preview and load check the same policy before reuse or eviction. DeepSeek retains its dedicated host plan. Unsupported hard limits on unprofiled paths are refused. | Model-specific byte profiles for the remaining directory loaders, tensor parallelism and nonhybrid Vulkan. |
 | Batch transcription | Whisper and DistilWhisper use local tensor headers to separate mapped weights, converted weights, tied storage and decoder caches. Admission on warm hits charges missing uploads and another decode window. The native request can narrow the engine policy. | The device credit uses a free-memory delta that other activity can affect. The waveform, alignment and forward workspace are unprofiled. A partial fit remains unknown. Capped GPU jobs reject unprofiled diarization, score checkpoints or missing Whisper inventories. |
+| Hunyuan3D-2 Flux shape | The loader and planner select the same shards, DINO, DiT and bundled or FlashVDM decoder. F32 copies count against RAM and commit. The grid, latent buffer and decode workspace have explicit lower bounds. Reuse checks the variant and only claims incremental space. See [measurements](VERIFICATION.md#hunyuan3d-shape-memory). | Complete generation peaks, GPU runs, high-resolution execution, 2.1 PlainDiT accounting and mesh extraction output. A fitting minimum stays unknown. |
 | Other audio and services | Duo checks the speech, aligner and Intent devices against the server policy. Known audio runner sizes participate in admission. Existing specialized profiles and fallback paths remain. Unsupported restrictions on participating paths are rejected. | Dedicated profiles and executor integration for the rest of the catalog, real runs per checkpoint and all backends. |
 
 Before the vocabulary and sampler accounting change, a CPU Granite 3.0 1B A400M Instruct Q4_K_M request on Windows had 14 prompt tokens and an 8-token output budget. Preview and a load with a 1 MiB limit reported 6.42 GiB required. This includes the 821,845,024-byte mapping, F32 storage, 23 KV rows, prefill and 512 MiB headroom. The preview saw 4.98 GiB free. This was a real header and an early refusal. No generation was attempted under that limit.
@@ -75,19 +76,19 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | Core | 1,194 | 2 |
 | ModelAssets | 663 | 4 |
 | LLM | 2,052 | 15 |
-| Engine | 3,799 | 33 |
-| API | 349 | 10 |
-| CLI | 283 | 9 |
+| Engine | 3,857 | 33 |
+| API | 352 | 10 |
+| CLI | 287 | 9 |
 | Diffusion | 1,832 | 19 |
 | Audio | 1,190 | 21 |
-| ThreeD | 1,459 | 1 |
+| ThreeD | 1,485 | 1 |
 | Vision | 217 | 1 |
 | Vision.Dinov3 | 55 | 0 |
 | Voice | 63 | 0 |
 | World | 93 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **13,286** | **115** |
+| **Total** | **13,377** | **115** |
 
 With continuous batching enabled, a request with a memory budget uses the fixed pipeline after scheduled work drains. The warm forecast counts both retained prefixes and allocated scheduler buffers against the limit. Freeing the page indices leaves those buffers allocated. A regression grows two unequal layers, returns every page, and checks admission at the exact limit and one byte below it. Host-only directory executors validate the resolved policy before switching models.
 
