@@ -10,9 +10,11 @@ namespace HartsyInference.Voice.Tests.Parity;
 
 public sealed class FishAtdScorerParityTests
 {
-    [Fact]
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     [Trait("Category", "SyntheticSmoke")]
-    public void StreamAndRolloverMatchTheFullSequenceReference()
+    public void StreamAndRolloverMatchTheFullSequenceReference(bool warmUp)
     {
         // NumPy F64, one continuous STFT including the initial 1.28 s silence. Run the entire
         // causal text sequence from scratch at every step, clearing it before the third window.
@@ -27,17 +29,23 @@ public sealed class FishAtdScorerParityTests
         try
         {
             using FishAtdScorer scorer = Build(cpu, weights);
+            if (warmUp)
+            {
+                Assert.Throws<OperationCanceledException>(() => scorer.WarmUp(new CancellationToken(true)));
+                scorer.WarmUp();
+            }
             float[] samples = Signal();
             float[] output = new float[8];
             for (int step = 0; step <= 3; step++)
             {
                 int index = step % 3;
                 int offset = index * 5120;
-                VoiceInterruptionWindow window = new(Guid.Empty, offset, 1, index == 0, samples.AsMemory(offset, 5120))
+                VoiceInterruptionWindow window = new(Guid.Empty, offset, 1, index == 0 && (step != 0 || !warmUp), samples.AsMemory(offset, 5120))
                 {
                     Lookahead = samples.AsMemory(offset + 5120, 240)
                 };
                 scorer.Score(window, index == 2 ? FishTurnToken.ThirdParty : null, output, default);
+                if (step == 0) Assert.Throws<InvalidOperationException>(() => scorer.WarmUp());
                 for (int k = 0; k < output.Length; k++)
                 {
                     Assert.InRange(MathF.Abs(expected[index][k] - output[k]), 0f, 1e-5f);
@@ -99,7 +107,8 @@ public sealed class FishAtdScorerParityTests
         Add(layer + "mlp.gate_proj.weight", "gate", 12, 8);
         Add(layer + "mlp.up_proj.weight", "up", 12, 8);
         Add(layer + "mlp.down_proj.weight", "down", 8, 12);
-        return new FishAtdScorer(cpu, audio, Qwen35Model.FromHuggingFace(weights, config, 128));
+        // A 40-row cache fits only the initial prefill. The second window exercises growth.
+        return new FishAtdScorer(cpu, audio, Qwen35Model.FromHuggingFace(weights, config, 40));
 
         void Add(string key, string seed, params long[] shape)
         {
