@@ -238,9 +238,14 @@ public sealed unsafe partial class Qwen35Model
         }
         ResetState();
         Tensor h = new(new TensorShape(1, seq, d), DType.F32);
-        for (int s = 0; s < seq; s++)
+        try
         {
-            CopyEmbeddingRow(W("token_embd.weight"), ids[s], d, (float*)h.DataPointer + (long)s * d);
+            EmbedLookup(h, ids);
+        }
+        catch
+        {
+            h.Dispose();
+            throw;
         }
         Tensor normed = RunTrunk(backend, h, seq);
         float[] result = new Span<float>((void*)normed.DataPointer, seq * d).ToArray();
