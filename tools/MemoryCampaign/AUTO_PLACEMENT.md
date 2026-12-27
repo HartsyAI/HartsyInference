@@ -16,7 +16,7 @@ These are source comparisons. No upstream timing measurements were made on match
 
 The [public header](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/tree/a483e9e6cbd595906af30beda3187c2663a1118c) for UD-Q4_K_XL describes `qwen35moe`, 40 blocks, 256 routed experts per layer and top 8 routing. The 22,360,456,160 byte file rounds to 20.8 GiB. The earlier 2.5 multiplier predicts 52.1 GiB. This is a representative file. The original reporter's exact file and GPU configuration remain unknown.
 
-`HybridMemoryTests` reconstructs 733 tensor descriptors, including Q4_K, Q5_K, Q6_K, Q8_0 and F32. Its 11 GiB GPU and 36.4 GiB RAM readings are synthetic. The CPU route widens quantized projections. A packed backend retains supported blocks. The loader and profile share the promotion rules for projections, host vectors, convolutions and embedding gathers. The host check compares conversion with execution, charging copied untiled projections, widening scratch, recurrent state, KV and optional projector copies. An offloaded plan also accounts for missed expert layers and pinned copies. A storage-disabled plan reserves space for the mapped weights. On Windows, commit is checked independently. File-backed reads may fault and the OS still controls page residency.
+`HybridMemoryTests` reconstructs 733 tensor descriptors, including Q4_K, Q5_K, Q6_K, Q8_0 and F32. Its 11 GiB GPU and 36.4 GiB RAM readings are synthetic. The CPU route widens quantized projections. A packed backend retains supported blocks. The loader and profile share the promotion rules for projections, host vectors, MoE routing gates, convolutions and embedding gathers. The host check compares conversion with execution, charging copied untiled projections, widening scratch, recurrent state, KV and optional projector copies. An offloaded plan also accounts for missed expert layers and pinned copies. A storage-disabled plan reserves space for the mapped weights. On Windows, commit is checked independently. File-backed reads may fault and the OS still controls page residency.
 
 ## Preview and model replacement
 
@@ -56,8 +56,9 @@ Preview, reuse, replacement and lease checks now compare absolute checkpoint pat
 | Live MOSS-VL | The session keeps its slot through loop shutdown. With unload enabled, cleanup acquires the device gates before releasing the model and preserves active leases. | Model-free tests. Live video and GPU timing remain open. |
 | Directory checkpoints and specialized GGUF loaders | Directory preview and load check the same policy before reuse or eviction. DeepSeek retains its dedicated host plan. Unsupported hard limits on unprofiled paths are refused. | Model-specific byte profiles for the remaining directory loaders, tensor parallelism and nonhybrid Vulkan. |
 | Batch transcription | Whisper and DistilWhisper use local tensor headers to separate mapped weights, converted weights, tied storage and decoder caches. Admission on warm hits charges missing uploads and another decode window. The native request can narrow the engine policy. | The device credit uses a free-memory delta that other activity can affect. The waveform, alignment and forward workspace are unprofiled. A partial fit remains unknown. Capped GPU jobs reject unprofiled diarization, score checkpoints or missing Whisper inventories. |
-| Hunyuan3D Part | CPU feature extraction and segmentation heads retain one F32 copy per MLP parameter and release per-point buffers before labeling. [Component comparison](VERIFICATION.md#hunyuan3d-part-on-cpu) matched masks and scores. | Full 400-prompt CPU run timed out. GPU execution, the complete segmentation profile and end-to-end output remain unverified. |
+| Hunyuan3D Part | Host admission checks F32 convolution and MLP copies. CPU also reserves the peak of head preparation and mask prediction and retires claims as the buffers become live. [Component measurements](VERIFICATION.md#hunyuan3d-part-on-cpu) matched masks, scores and native byte counts at the tested sizes. | Full 400-prompt CPU run timed out. GPU execution, the complete segmentation profile and end-to-end output remain unverified. |
 | Hunyuan3D-2 Flux shape | The loader and planner select the same shards, DINO, DiT and bundled or FlashVDM decoder. F32 copies count against RAM and commit. The grid, latent buffer and decode workspace have explicit lower bounds. Reuse checks the variant and only claims incremental space. See [measurements](VERIFICATION.md#hunyuan3d-shape-memory). | Complete generation peaks, GPU runs, high-resolution execution, 2.1 PlainDiT private weight accounting and mesh extraction output. The scalar field still sets a minimum on unprofiled layouts. A fitting minimum stays unknown. |
+| Fish Realtime1-Mini Thinker | Local BF16 CPU opens retain borrowed expert views. The Qwen35 trunk owns widened router copies. [Two open/close cycles](VERIFICATION.md#fish-realtime1-mini-thinker-and-qwen35-routing-weights) released native buffers and mappings immediately. | A one-row context exercised refusal before decoding. Full reply peak, expert I/O and GPU placement remain unverified. |
 | Other audio and services | Duo checks the speech, aligner and Intent devices against the server policy. Known audio runner sizes participate in admission. Existing specialized profiles and fallback paths remain. Unsupported restrictions on participating paths are rejected. | Dedicated profiles and executor integration for the rest of the catalog, real runs per checkpoint and all backends. |
 
 Before the vocabulary and sampler accounting change, a CPU Granite 3.0 1B A400M Instruct Q4_K_M request on Windows had 14 prompt tokens and an 8-token output budget. Preview and a load with a 1 MiB limit reported 6.42 GiB required. This includes the 821,845,024-byte mapping, F32 storage, 23 KV rows, prefill and 512 MiB headroom. The preview saw 4.98 GiB free. This was a real header and an early refusal. No generation was attempted under that limit.
@@ -78,20 +79,20 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 |---|---:|---:|
 | Core | 1,194 | 2 |
 | ModelAssets | 663 | 4 |
-| LLM | 2,053 | 15 |
-| Engine | 3,884 | 33 |
-| API | 354 | 10 |
+| LLM | 2,056 | 15 |
+| Engine | 3,896 | 33 |
+| API | 360 | 10 |
 | CLI | 287 | 9 |
 | Diffusion | 1,832 | 19 |
 | Audio | 1,190 | 21 |
-| ThreeD | 1,506 | 1 |
+| ThreeD | 1,513 | 1 |
 | Vision | 217 | 1 |
 | Vision.Dinov3 | 55 | 0 |
 | Voice | 63 | 0 |
 | World | 93 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **13,428** | **115** |
+| **Total** | **13,456** | **115** |
 
 With continuous batching enabled, a request with a memory budget uses the fixed pipeline after scheduled work drains. The warm forecast counts both retained prefixes and allocated scheduler buffers against the limit. Freeing the page indices leaves those buffers allocated. A regression grows two unequal layers, returns every page, and checks admission at the exact limit and one byte below it. Host-only directory executors validate the resolved policy before switching models.
 

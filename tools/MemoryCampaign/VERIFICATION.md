@@ -306,6 +306,31 @@ The next change removed duplicate managed first-layer weights and biases from th
 
 The before and after CPU builds each loaded 513 tensors, extracted features on the same 6,000-point ellipsoid, then computed all three masks and IoU scores for one prompt. The raw F32 outputs gave identical SHA-256 `04e08336d59829d3ede53c1e154ff0de626283b192e81e3ae08dcc756ea85450`. This checks a component only. The model-free lane injected an allocation failure at each of the six parameter copies and verified release without collection.
 
+The header-based CPU profile now measures a lower bound on mask prediction. Both checks below used the local 513-tensor F32 checkpoint and two prompts over synthetic features. The loader retained exactly 308,783,140 private bytes (291,714,048 of convolution slices and 17,069,092 of MLP weights) and mapped 450,968,044 bytes. The checkpoint reader itself added no live tensor storage. Both counters returned to their original values after disposal.
+
+| Surface points | Native bytes reused after each prompt | Peak head bytes predicted | Peak head bytes observed |
+| ---: | ---: | ---: | ---: |
+| 6,000 | 129,087,360 | 129,244,672 | 129,244,672 |
+| 100,000 | 2,151,215,360 | 2,153,628,672 | 2,153,628,672 |
+
+The default cold minimum is 2,462,411,812 private bytes. The retained weights count toward a hard cap on a warm request too. A warm request needs only the workspace from current free RAM and commit. The engine retires pending claims as the prepared tensors become live and releases the rest before labeling. The head counters exclude encoder scratch, managed input and mask arrays, labeling and output. They cannot establish a whole-process peak or validate device memory. To repeat, point `HARTSY_P3SAM` and `HARTSY_P3SAM_FULL` at the checkpoint and select `P3SamMemoryTests` in the ThreeD tests.
+
+### Fish Realtime1-Mini Thinker and Qwen35 routing weights
+
+The pinned local BF16 Thinker (`ef956067ef3ec89fc59d9391719b5472854d8a59`) uses Qwen35 and borrows expert slices from 15 safetensors shards. A fresh CPU service with a one-row context mapped 72,339,113,016 bytes and allocated 107,684,864 native bytes. Before the fix, the first close left 84,213,760 native bytes pending finalization. That exactly matches 40 layers × (256 routed logits + 1 shared gate) × 2,048 channels × 4 bytes per F32 weight.
+
+After the ownership change, two opens each showed the same mapping and native deltas. Both closes returned both counters to baseline immediately without a collection between calls. Each cycle checked that an overlong prefix failed before the first full projection and that the closed service refused reuse. To repeat, set `HARTSY_FISH_THINKER_DIR` to the existing checkpoint and select `FishThinkerReplyTests.LocalCheckpointOpensAndClosesTwiceWithoutRunningTheFullDecoder` in the Audio tests. The mapped length is virtual address space. This test did not measure resident pages or run a full decoder pass.
+
+A separate two-layer GGUF fixture uses four F16, BF16 and Q8_0 routing matrices. Both the packed and expanded paths predicted and held exactly 768 bytes of F32 routing weights. The routed experts kept their chosen representation. Every widened gate became unreadable on disposal. A SenseNova Loop fixture also checked that temporary casts are gone on return and after a malformed final router.
+
+### CoLa3D on CPU
+
+The three local q20 decomposers loaded 251 tensors for the free variant, 273 for the mask variant and 256 for the point variant. Each ran a forward on six synthetic cells, produced the expected point, query and mask shapes and returned finite mask logits. The geometry decoder also loaded with no skipped tensors and matched every required shape. These checks cover the decomposer forwards and decoder layout only. The complete pipeline and its memory peak still need a run.
+
+### LongCat Avatar video weights on CPU
+
+The Avatar 1.5 and 1.6 INT8 release tests each checked 22 first-block and shared projections against the BF16 release. Neither the released values nor the engine conversion exceeded the half-step bound. Four FP8 feed-forward matrices in blocks 6 and 9 also stayed within their rounding bounds. The Avatar 1.5 Q4_0 GGUF reports `wan` in its metadata. Its loader produced 48 layers and 1,608 tensors, including 528 Q4_0 tensors. The sample covered 57 of 57 names with 49 unquantized matches bit-for-bit and no out-of-bound values across the 14 quantized parts. The worst error reached 0.990 of the bound. These are CPU weight checks. Full video generation, VRAM peaks and end-to-end numerical parity remain unverified by these checks.
+
 ## Refreshed inventory on December 27
 
 A new walk at `b16a2da55` found 8,377 supported-extension paths and 7,646 physical files, with no traversal errors. Compared with the first snapshot, 196 identities were new or changed in size and 224 build artifacts were absent. The 13 new JiT-World Ref2VA-r128 shards all passed header inspection. The scanner reused matching successful non-GGUF entries by identity, path, length and modification time. It re-read every GGUF. For each identity below only its last result counts.
