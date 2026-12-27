@@ -24,7 +24,7 @@ __device__ __forceinline__ float silu(float x)
 __device__ __forceinline__ float gelu(float x)
 {
     float cube = x * x * x;
-    // The handwritten multiply/add pairs contract when assembled.
+    // Preserve the fused rounding of the original GELU implementation.
     float corrected = __fmaf_rn(__uint_as_float(0x3d372713u), cube, x);
     float inner = __fmul_rn(__uint_as_float(0x3f4c422au), corrected);
     float tanhValue = __fmaf_rn(2.0f, reciprocal(expApprox(-(2.0f * inner)) + 1.0f), -1.0f);

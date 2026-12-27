@@ -11,8 +11,6 @@ src/**/NOTICE text eol=lf
 src/**/*LICENSE*.txt text eol=lf
 src/**/*-HEADER-*.txt text eol=lf
 
-# These are handwritten CUDA assembly sources.
-src/HartsyInference.Cuda/Ptx/*.ptx text eol=lf
 src/HartsyInference.Cuda/Kernels/**/*.sh text eol=lf
 
 # The container build scripts run under bash on Linux and Git Bash; CRLF breaks them.

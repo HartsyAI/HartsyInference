@@ -38,17 +38,16 @@ build_all "$@"
         (domain / "common.cuh").write_text('#include "inner.cuh"\n')
         self.header = domain / "inner.cuh"
         self.header.write_text("// shared input\n")
-        for name, target in (("example", "80"), ("example.sm75", "75"), ("example.sm120", "120a"), ("manual", "70")):
+        for name, target in (("example", "80"), ("example.sm75", "75"), ("example.sm120", "120a")):
             (self.cuda / "Ptx" / (name + ".ptx")).write_text(
                 f".version 9.0\n.target sm_{target}\n.visible .entry run(.param .align 8 .b8 x[16], .param .u32 y) {{ ret; }}\n")
-        patches = patch.multiple(ptx, CUDA=self.cuda, HANDWRITTEN={"manual.ptx": "70"})
+        patches = patch.object(ptx, "CUDA", self.cuda)
         patches.start()
         self.addCleanup(patches.stop)
         # Simulate the compiler outputs without using the checkout as a release source.
         def compile_fixture(root):
             for item in (self.cuda / "Ptx").glob("*.ptx"):
-                if item.name != "manual.ptx":
-                    (root / "Ptx" / item.name).write_bytes(b"// release 13.0, V13.0.88\n" + ptx.lf(item))
+                (root / "Ptx" / item.name).write_bytes(b"// release 13.0, V13.0.88\n" + ptx.lf(item))
 
         compiler = patch.object(ptx, "compile_all", side_effect=compile_fixture)
         self.compile = compiler.start()
@@ -71,7 +70,7 @@ build_all "$@"
         self.assertEqual("nvcc", modules["example.ptx"]["compiler"])
         self.assertEqual("nvrtc", modules["example.sm75.ptx"]["compiler"])
         self.assertEqual("sm_120a", modules["example.sm120.ptx"]["target"])
-        self.assertEqual("handwritten", modules["manual.ptx"]["compiler"])
+        self.assertEqual({"example.ptx", "example.sm75.ptx", "example.sm120.ptx"}, set(modules))
         self.assertIn("Kernels/test/inner.cuh", modules["example.ptx"]["includes"])
         self.assertEqual([".align 8 .b8[16]", ".u32"], modules["example.ptx"]["entries"]["run"])
         digest = self.bundle()
@@ -103,6 +102,21 @@ build_all "$@"
                 for item in copies:
                     self.assertEqual("Always", item["CopyToOutputDirectory"])
                     self.assertEqual("Always", item["CopyToPublishDirectory"])
+
+    def test_unlisted_source_refuses_staging(self):
+        (self.cuda / "Kernels/test/orphan.cu").write_text("// missing build entry")
+        with self.assertRaisesRegex(ValueError, "orphan.cu"):
+            ptx.stage(self.output)
+        self.compile.assert_called_once()
+        self.assertFalse(self.output.exists())
+
+    def test_noncompiler_module_refuses_verification(self):
+        path = self.stage / ptx.MANIFEST
+        document = json.loads(path.read_bytes())
+        document["modules"]["example.ptx"]["compiler"] = "handwritten"
+        path.write_bytes(ptx.manifest_bytes(document))
+        with self.assertRaisesRegex(ValueError, "compiled CUDA"):
+            ptx.verify(self.stage, self.stage / "Ptx")
 
     def test_tracked_snapshot_is_not_a_release(self):
         path = self.stage / ptx.MANIFEST
