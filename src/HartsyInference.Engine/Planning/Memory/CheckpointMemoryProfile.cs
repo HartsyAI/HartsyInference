@@ -75,6 +75,9 @@ internal sealed class CheckpointMemoryProfile
 
     internal bool StagesAllWeights => Model?.StagedWeightType is not null;
 
+    /// <summary>The CPU-only load minimum for the single-file SD1.5 recipe.</summary>
+    internal Sd15CpuProfile? Sd15Cpu { get; private init; }
+
     internal bool HasWanSideModels => Model is not null && Vae?.Has(MemoryComponent.Vae) == true
         && TextEncoder?.Has(MemoryComponent.TextEncoder) == true;
 
@@ -101,17 +104,21 @@ internal sealed class CheckpointMemoryProfile
     private CheckpointWeightInventory HostCheckpoint { get; }
 
     /// <summary>Return a host-only route only when the recipe declares the storage for every component.</summary>
-    internal static CheckpointMemoryProfile? ForStagedCpu(ModelSpec spec)
+    internal static CheckpointMemoryProfile? ForStagedCpu(ModelSpec spec) =>
+        ForCpu(spec) is { StagesAllWeights: true } profile ? profile : null;
+
+    /// <summary>Return a complete CPU profile or a verified load minimum.</summary>
+    internal static CheckpointMemoryProfile? ForCpu(ModelSpec spec)
     {
         if (spec.Modality != Modality.Image || string.IsNullOrEmpty(spec.LocalPath)) return null;
         try
         {
             CheckpointMemoryProfile profile = For(HostMemoryPreflight.ShardSetSpec(spec));
-            return profile.StagesAllWeights ? profile : null;
+            return profile.StagesAllWeights || profile.Sd15Cpu is not null ? profile : null;
         }
         catch (Exception unreadable) when (unreadable is not (OperationCanceledException or OutOfMemoryException))
         {
-            Core.Logging.Logs.Debug($"[HostMemory] No staged CPU estimate for {spec.Requested}: {unreadable.Message}");
+            Core.Logging.Logs.Debug($"[HostMemory] No CPU estimate for {spec.Requested}: {unreadable.Message}");
             return null;
         }
     }
@@ -372,6 +379,8 @@ internal sealed class CheckpointMemoryProfile
             SideInventory(model?.Vae is null || model.StagedWeightType is not null ? null : SideModelSet.Of(model.Vae),
                 MemoryComponent.Vae), model, hostModel, ShardSet(layout) ?? checkpoint)
         {
+            Sd15Cpu = !video && layout.Kind == ModelLayoutKind.SingleFile && familyId.Equals("sd15", StringComparison.OrdinalIgnoreCase)
+                ? Sd15CpuProfile.Read(representative, new FileInfo(layout.RepresentativeFile).Length) : null,
             DitStages = !video && layout.Kind == ModelLayoutKind.SingleFile && capabilities.HasFlag(MemoryCapabilities.DitSharding)
                 ? DitStageProfile.Read(familyId, representative) : null,
         };

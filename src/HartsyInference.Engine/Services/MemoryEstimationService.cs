@@ -150,8 +150,13 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 engineSelector: _engine.BackendSelector, pinSecondaries: _engine.MemoryPolicy is not null);
             policy = VramPolicyRegistry.Resolve(backend, RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, request.Memory, request.Vram));
         }
-        if (backend.Device.IsCpu && CheckpointMemoryProfile.ForStagedCpu(spec) is { } staged)
-            return Task.FromResult(AssessStagedCpu(staged, request, backend, policy, memory, placement));
+        if (backend.Device.IsCpu && CheckpointMemoryProfile.ForCpu(spec) is { } cpuProfile)
+        {
+            if (placement.IsSingle && cpuProfile.Sd15Cpu is { } minimum)
+                return Task.FromResult(minimum.Preview(_engine.HostMemoryProbe(), memory, policy.Tier));
+            if (cpuProfile.StagesAllWeights)
+                return Task.FromResult(AssessStagedCpu(cpuProfile, request, backend, policy, memory, placement));
+        }
         long totalBytes = TotalBytes(backend);
         if (totalBytes <= 0)
         {

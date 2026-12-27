@@ -249,6 +249,12 @@ internal static class RecipeMemoryAdmission
     {
         List<MemoryClaim> claims = Claims(machine, device, backend, memory, false, host, estimate, streamed, rawRoom);
         if (secondary is not null) claims.AddRange(secondary);
+        ValidateClaims(claims);
+    }
+
+    /// <summary>Check the same pending claims used by admission without acquiring them.</summary>
+    internal static void ValidateClaims(IEnumerable<MemoryClaim> claims)
+    {
         foreach (MemoryClaim claim in claims)
         {
             if (claim.AvailableBytes is null && claim.Resource != "host")
@@ -258,7 +264,7 @@ internal static class RecipeMemoryAdmission
         }
     }
 
-    private static bool HostBound(MemoryPolicy memory) =>
+    internal static bool HostBound(MemoryPolicy memory) =>
         memory.RamLimitBytes is not null || memory.RamReserveBytes is not null || !memory.AllowsStorage;
 
     private static bool DeviceBound(MemoryPolicy memory) =>
@@ -280,6 +286,8 @@ internal static class RecipeMemoryAdmission
         MemoryDevices.ValidateBackend(backend, memory);
         bool limits = RequiresProfile(memory);
         if (cached && !limits) return null;
+        if (backend.Device.IsCpu && placement.IsSingle && CheckpointMemoryProfile.ForCpu(spec)?.Sd15Cpu is { } minimum)
+            return minimum.Admit(machine, memory, cached, cancel);
         long? rawRoom = cached ? null : DeviceRoom(backend, memory, idleBytes);
         if (!cached && DeviceBound(memory) && backend.Device.IsGpu && rawRoom is null)
             throw new NotSupportedException("The requested VRAM budget requires device telemetry.");
@@ -439,17 +447,16 @@ internal static class RecipeMemoryAdmission
         return hostBytes;
     }
 
-    private static List<MemoryClaim> Claims(HostMemoryReading machine, HostMemoryDevice device, IBackend backend, MemoryPolicy memory,
-        bool cached, HostMemoryFit host, MemoryEstimate estimate, bool streamed, long? rawRoom)
+    /// <summary>Host RAM and commit claims for owned copies and any required file-backed inputs.</summary>
+    internal static List<MemoryClaim> HostClaims(HostMemoryReading machine, MemoryPolicy memory, bool cached,
+        HostMemoryEstimate estimate, bool streamed)
     {
         bool hostBound = HostBound(memory);
-        bool gpuBound = DeviceBound(memory);
-        long usable = device.UsableBytes;
-        long hostBytes = CheckHostLimit(host.Estimate, memory, streamed, cached);
+        long hostBytes = CheckHostLimit(estimate, memory, streamed, cached);
         List<MemoryClaim> claims = [];
         if (memory.PinnedRamLimitBytes is long pinLimit && streamed)
         {
-            long staging = host.Estimate.Parts.Where(static p => p.Name == "streaming staging").Sum(static p => p.OwnedBytes);
+            long staging = estimate.Parts.Where(static p => p.Name == "streaming staging").Sum(static p => p.OwnedBytes);
             if (staging == 0 || staging > Math.Max(0, pinLimit - machine.PinnedBytes))
                 throw new NotSupportedException("The streaming staging window cannot be guaranteed within the pinned RAM limit.");
             if (!cached) claims.Add(new MemoryClaim("pinned", staging, pinLimit - machine.PinnedBytes));
@@ -461,8 +468,17 @@ internal static class RecipeMemoryAdmission
             if (hostBound && room is null) throw new NotSupportedException("Available RAM is unknown. Cannot enforce the requested host budget.");
             claims.Add(new MemoryClaim("host", hostBytes, room));
             if (machine.AvailableCommitBytes is long commit)
-                claims.Add(new MemoryClaim("commit", Math.Min(hostBytes, host.Estimate.OwnedBytes), commit));
+                claims.Add(new MemoryClaim("commit", Math.Min(hostBytes, estimate.OwnedBytes), commit));
         }
+        return claims;
+    }
+
+    private static List<MemoryClaim> Claims(HostMemoryReading machine, HostMemoryDevice device, IBackend backend, MemoryPolicy memory,
+        bool cached, HostMemoryFit host, MemoryEstimate estimate, bool streamed, long? rawRoom)
+    {
+        List<MemoryClaim> claims = HostClaims(machine, memory, cached, host.Estimate, streamed);
+        bool gpuBound = DeviceBound(memory);
+        long usable = device.UsableBytes;
         if (backend.Device.IsGpu)
         {
             long bytes = DeviceClaimBytes(estimate, device.Policy, memory, streamed, usable);
