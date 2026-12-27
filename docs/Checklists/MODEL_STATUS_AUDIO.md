@@ -304,6 +304,14 @@ removed from the card and from memory before the music model loads, also after a
 already resident stays unless memory is short. A transcription cut at the decoder's token limit goes on, and says so in the
 result notes (`transcriptionTruncated`, `transcriptionWarning`) next to the score that was rendered (`abc`) and the window
 count (`transcriptionWindows`). A cover is refused, naming the field to change, with `--abc` or with `--cot off`.
+Before rendering either ABC score, the engine checks for a consistent octave-high prediction. The upstream
+decoder at `fc5537d` returned MIDI 60 for the first note of both C3 and C4 synthetic scales with the merged
+BF16 weights. For a single non-overlapping instrumental line spanning at least four pitch classes, the engine
+samples two 80 ms blocks inside every note. Only if the octave below accounts for at least 75% of each block's
+energy and the decoded pitch at most 10% does it lower the line. Short notes (under 240 ms), ambiguous evidence
+or other voices keep the original prediction. A clipped tail shorter than the stitcher's 40 ms minimum is
+left unchanged and excluded from the check. This does not change the tokens replayed between windows.
+
 `--score-only` with `--cover` writes the transcription and loads no music model. `hartsy transcribe <audio> -m sheetsage2`
 writes the whole score as `<name>-0001.abc` and `<name>-0001.melody.abc` (never over an earlier pair) and prints the window
 count and whether it was cut; `--json` prints all of it, and the API route `POST /v1/native/transcribe/score` returns it.

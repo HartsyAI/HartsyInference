@@ -81,7 +81,14 @@ public sealed class WindowStitcher(ScoreTokenizer tokenizer)
     /// <param name="stitched">Accepted events, in time order.</param>
     public List<TimedScoreEvent> ToTimedEvents(IReadOnlyList<StitchedScoreEvent> stitched)
     {
+        return ToTimedEvents(stitched, []);
+    }
+
+    /// <summary>Checks the register against the recording only after all prompt replay has finished.</summary>
+    internal List<TimedScoreEvent> ToTimedEvents(IReadOnlyList<StitchedScoreEvent> stitched, ReadOnlySpan<float> audio)
+    {
         ArgumentNullException.ThrowIfNull(stitched);
+        int offset = MelodyRegister.OctaveOffset(stitched, audio);
         List<TimedScoreEvent> timed = new(stitched.Count);
         foreach (StitchedScoreEvent item in stitched)
         {
@@ -91,7 +98,8 @@ public sealed class WindowStitcher(ScoreTokenizer tokenizer)
                 melody = new List<TimedScoreNote>(notes.Count);
                 foreach (StitchedNote note in notes)
                 {
-                    melody.Add(new TimedScoreNote(note.Note.Pitch, note.Note.Track, note.EndSeconds));
+                    int shift = note.EndSeconds - item.Seconds < MinimumNoteSeconds ? 0 : offset;
+                    melody.Add(new TimedScoreNote(note.Note.Pitch + shift, note.Note.Track, note.EndSeconds));
                 }
             }
             timed.Add(new TimedScoreEvent
