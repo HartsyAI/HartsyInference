@@ -82,6 +82,7 @@ additional,case-041BFDE1C8DDF416,Text,llama3,,,unexecuted,host-unavailable,,,773
 additional,case-2AF6979A28D89CDA,Text,llama3,,,unexecuted,host-unavailable,,,7721373696,31053283328
 idle,case-B6DBBA62F731ECDB,Text,llama3,,,unexecuted,host-unavailable,,,12796878848,31945117696
 idle,case-F663470E1C921D95,Text,llama3,,,unexecuted,host-unavailable,,,12804206592,32047558656
+llama12q,case-9E5E28F5465DA5CF,Text,llama3,,,unexecuted,completed,30642,14990008320,22491488256,40740294656
 additional,case-0915E778B6358497,Text,qwen2,,,unexecuted,host-unavailable,,,7713325056,31035838464
 additional,case-465F53C21EDCAC42,Text,qwen2,,,unexecuted,host-unavailable,,,7714000896,31036923904
 idle,case-13BB40CC459DF7F7,Text,qwen2,,,unexecuted,host-unavailable,,,16080625664,34159288320
@@ -160,6 +161,7 @@ guarded,case-5184C4D030B662D3,Vision,birefnet,,,timeout,host-unavailable,,,44841
 vision-day7k,case-85374F85AFA1FF95,Vision,birefnet,,,timeout,completed,127757,5286887424,16155361280,35377258496
 vision-day7k,case-86877B791F8B66D0,Vision,birefnet,,,timeout,completed,189551,5287755776,15005536256,33661472768
 guarded,case-34B51A23AE250290,Vision,birefnet-hr,,,timeout,host-unavailable,,,4481691648,16049295360
+hr12n,case-41A1D4C43462596C,Vision,birefnet-hr,,,timeout,host-pressure,361066,14261547008,21779685376,39936888832
 guarded,case-C687050B52BB130A,Vision,birefnet-lite-2k,,,host-pressure,host-unavailable,,,5606658048,15222484992
 vision-day7k,case-7C6BBE539FB52819,Vision,birefnet-lite-2k,,,host-pressure,completed,206876,11905302528,21186396160,42303975424
 guarded,case-4D150EA1F3C4527F,Vision,birefnet-lucida,,,timeout,host-unavailable,,,6484185088,16955637760

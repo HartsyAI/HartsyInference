@@ -267,6 +267,10 @@ The 12 errors include four empty files, three 3-byte test files, two truncated b
 
 Across three roots the catalog returned 877 unresolved entries, 8 with incomplete assets, 35 resolved without an estimate, 30 estimates and 25 unavailable estimates. Twenty-three unavailable estimates were for mesh models. Bernini lacked a profile for conditioning and merged adapters. FastFrames-S used an archive that the generic weight estimator could not read. The later host load check below uses its actual generator loader.
 
+### BiRefNet HR on CPU
+
+A retry with a longer deadline launched with 21,779,685,376 available physical bytes and 39,936,888,832 available commit bytes. It ran for 361.066 s. The harness stopped only this worker when available RAM dropped to 7,958,278,144 bytes, below its 7.5 GiB floor. Working set reached 14,261,547,008 bytes and sampled private memory reached 16,554,696,704 bytes. This run did not produce a matte or establish the full peak.
+
 ### BiRefNet Lite on CPU
 
 A separate attempt to compare all 14 stages of the local Swin Tiny checkpoint to the saved upstream tensors reached the RAM stop at 74.89 seconds. Remaining physical memory sampled at 5,885,928 KiB on the shared host. The harness stopped its worker before a parity result. This is neither a failed numerical comparison nor a measured peak for the model.
@@ -305,7 +309,7 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 194 recorded attempts. Of those, 93 finished with an output, 95 could not start under host pressure, four stopped when available RAM dropped during a run, and two timed out. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 43 distinct catalog keys, including 27 without a completed CLI run in the original snapshot. Combined coverage is 61 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 196 recorded attempts. Of those, 94 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, and two timed out. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 44 distinct catalog keys, including 28 without a completed CLI run in the original snapshot. Combined coverage is 62 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
 The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 245 untried keys, the original scanner found 39 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
@@ -321,15 +325,27 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Restore | 0 | 0 | 0 | 15 | 15 |
 | Signal | 1 | 0 | 0 | 0 | 1 |
 | Speech | 16 | 0 | 5 | 9 | 30 |
-| Text | 4 | 0 | 3 | 71 | 78 |
+| Text | 5 | 0 | 2 | 71 | 78 |
 | Transcribe | 7 | 0 | 0 | 2 | 9 |
 | Video | 1 | 0 | 1 | 28 | 30 |
 | Vision | 24 | 1 | 0 | 27 | 52 |
 | VoiceConvert | 2 | 0 | 0 | 0 | 2 |
 | World | 0 | 0 | 0 | 7 | 7 |
-| Total | 61 | 3 | 15 | 245 | 324 |
+| Total | 62 | 3 | 14 | 245 | 324 |
 
 Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
+
+### CPU projections under an 18 GiB limit
+
+On Windows, both offline CLI builds used the same local GGUF paths, rendered input, CPU backend, greedy sampling and eight-token budget. The earlier build always created extra projection copies. It refused all three requests at preview. The planner at `8fdb3e2ad` could omit those copies on all three. These figures include the checkpoint mappings and 512 MiB of headroom. The runs shared the machine with other work. Free memory varied between readings.
+
+| Checkpoint | Prompt / KV rows | Earlier forecast (bytes) | Separate projections (bytes) | Copies avoided (bytes) | Peak phase |
+|---|---:|---:|---:|---:|---|
+| Llama 3.2 3B Instruct Q4_K_M | 41 / 50 | 22,825,501,504 | 15,426,749,248 | 7,398,752,256 | Prefill |
+| Llama 3.2 3B Instruct Q8_0 | 41 / 50 | 24,228,023,104 | 16,829,270,848 | 7,398,752,256 | Prefill |
+| Qwen3 4B Q4_K_M | 14 / 23 | 28,572,078,368 | 19,134,894,368 | 9,437,184,000 | Logits and sampling |
+
+The Q4 Llama request launched with 22,491,488,256 bytes of RAM and 40,740,294,656 bytes of commit available. Execution reported the same 14.37 GiB peak and 6.89 GiB savings as preview. It returned seven tokens before a stop in 30.642 s. The CLI reported 6,204 ms to the first token and 1.3 decode tokens/s. Working set reached 14,990,008,320 bytes and sampled private memory reached 12,957,048,832 bytes against a 13,407,371,552-byte commit forecast. The working set exceeded the estimate before headroom by 100,129,984 bytes. Process measurements include runtime overhead and can miss transient peaks. This verifies completion and a nonempty text file. There was no full-size fused reference. The other two rows are forecasts only.
 
 ### Kim Vocal 2 on December 27
 

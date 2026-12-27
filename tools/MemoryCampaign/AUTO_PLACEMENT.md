@@ -32,12 +32,16 @@ On a single CUDA slot, the provisional replacement budget includes only weight b
 
 On profiled CUDA text paths a cold Auto plan first selects a route with temporary casts. The engine then checks whether each participating device can retain its converted projections, including the final head on the logits stage. An explicit cache request includes widened weights during split selection. Expert offload uses temporary conversions. On a warm request the CUDA accounting separates live casts from other weights. It reserves the unfilled portion and can stop further automatic cache growth under pressure. Existing casts remain charged. Whole-stack grouped expert calls use the per-expert fallback when their additional temporary scratch would exceed half the standard workspace reserve.
 
+For Llama, Qwen2, Qwen3 and Granite MoE CPU GGUF, the load normally keeps concatenated QKV and gate/up weights alongside the source matrices. When necessary, Auto can omit those copies and use the individual projections. The plan keeps all F32 conversions and rotary factors, bounds both projection and KV reordering scratch, and uses the fixed pipeline without a paged scheduler. Native fused tensors are never separated. CPU tests compare prefill and decode logits, teacher-forced scores, retained tensors and one-byte admission boundaries. The [18 GiB trials](VERIFICATION.md#cpu-projections-under-an-18-gib-limit) include a full local Llama 3.2 3B Q4_K_M generation.
+
+A tighter request can replace an idle fused model if the measured private weights and current readings admit a separate load. Preview leaves the slot untouched. Execution checks again after release and before generating. A deployment, active lease, paged scheduler or retained KV excludes this replacement. Explicit retention keeps the loaded model and a feasible alternative after unload is reported only after pricing it.
+
 ## Executor and coverage limits
 
 | Route | Admission and execution | Evidence still needed |
 |---|---|---|
 | Qwen35 dense and MoE GGUF | Single CUDA device, profiled CPU expansion, resident Vulkan with the backend's packed format list. Auto can choose an allowed GPU and can fall back to CPU on an unpinned Auto backend. A recoverable CUDA upload failure before generation can retry once with bounded expert offload or a smaller automatic cache. The 35B retry uses synthetic readings and a typed error. | Real 35B and other mixed-quant MoE loads, cache hit ratios, storage bandwidth, sustained concurrent traffic, F16 KV growth and large media prompts. No recurrent multi-device split. |
-| Plain CPU Llama, Qwen2, Qwen3 and Granite MoE GGUF | Read all shard lengths and tensor shapes. Charge widened weights, projection copies, F32 KV and the peak of prefill, decode, logits and sampling, and prefix retention. Granite considers the concurrent router copies, top-k selection, token lists and expert gather separately from dense workspace. Score buffers and teacher forcing use the effective output length. The loader checks physical memory and Windows commit separately. An unpinned Auto backend may use this slower path. | Mixed-format, tied and sharded synthetic fixtures execute the loader's real weight preparation. Local Granite preview and refusal agree. Additional layouts, fused Granite stacks and attached projectors have no CPU transformer profile. |
+| Plain CPU Llama, Qwen2, Qwen3 and Granite MoE GGUF | Read all shard lengths and tensor shapes. Charge widened weights, projection copies, F32 KV and the peak of prefill, decode, logits and sampling, and prefix retention. Granite considers the concurrent router copies, top-k selection, token lists and expert gather separately from dense workspace. Score buffers and teacher forcing use the effective output length. The loader checks physical memory and Windows commit separately. An unpinned Auto backend may use this slower path. If fused projections exceed RAM or commit, test the separate F32 projection path with the same KV rows and attention workspace. | Mixed-format, tied and sharded synthetic fixtures execute the loader's real weight preparation. Local Granite preview and refusal agree. Additional layouts, fused Granite stacks and attached projectors have no CPU transformer profile. |
 | Nanbeige 4.3 two-visit CPU GGUF | Count the shared expanded matrices once. Keep distinct F32 KV for both visits and the additional live hidden rows on the second visit. A capped Auto request can use this CPU path if an unpinned GPU executor cannot verify its limits. | Mixed Q4_K, Q5_K, Q6_K and Q8_0 with F32 norms. The local 3B checkpoints were refused at measured headroom. Full-size CPU generation and a GPU profile remain unverified. No split. |
 | MOSS-VL CPU GGUF | Reserve at least the widened text decoder matrices and simultaneous F32 fusions before releasing a previous model. Check live RAM and commit again before load. Ignore partial caches. | A minimum can prove infeasibility. The unprofiled vision tower, prompt, workspace and KV prevent a positive fit verdict or certification of a hard budget. |
 | Ordinary CUDA transformers | Single, supported MoE CPU offload and contiguous byte-weighted layer splits. Exact profiles charge the final head, KV and a full prefill per stage. Forced devices and ratios constrain selection. | Two-card Llama and Granite checked on the initial draft. Remaining gaps include live peak sampling, shared memory, peer-link scoring and tensor-parallel forecasts. Conservative packed host guard retained. |
@@ -68,9 +72,9 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 |---|---:|---:|
 | Core | 1,194 | 2 |
 | ModelAssets | 663 | 4 |
-| LLM | 2,047 | 15 |
-| Engine | 3,788 | 33 |
-| API | 348 | 10 |
+| LLM | 2,052 | 15 |
+| Engine | 3,798 | 33 |
+| API | 349 | 10 |
 | CLI | 283 | 9 |
 | Diffusion | 1,832 | 19 |
 | Audio | 1,190 | 21 |
@@ -81,7 +85,7 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | World | 93 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **13,267** | **115** |
+| **Total** | **13,283** | **115** |
 
 With continuous batching enabled, a request with a memory budget uses the fixed pipeline after scheduled work drains. The warm forecast counts both retained prefixes and allocated scheduler buffers against the limit. Freeing the page indices leaves those buffers allocated. A regression grows two unequal layers, returns every page, and checks admission at the exact limit and one byte below it. Host-only directory executors validate the resolved policy before switching models.
 
