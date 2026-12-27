@@ -42,6 +42,9 @@ public static class GenerationDispatch
         {
             engine.Music.Validate(spec, BuildMusicRequest(prompt, parameters), parameters.GetBool("score-only", false));
         }
+        bool chained = spec.Modality == Modality.Video && parameters.GetStringOrNull("restore") is not null;
+        if ((spec.Modality == Modality.Restore || chained) && engine.Restore is RestoreService restore)
+            restore.ValidateMemory(BuildRestoreRequest(parameters, chained));
     }
 
     /// <summary>Runs one generation for <paramref name="spec"/>.</summary>
@@ -1105,12 +1108,9 @@ public static class GenerationDispatch
         if (parameters.GetStringOrNull("restore") is { } restoreModel && frames.Count > 0)
         {
             ModelSpec restoreSpec = ModelResolver.Resolve(restoreModel, null, Modality.Restore);
-            RestoreRequest restoreRequest = new RestoreRequest
+            RestoreRequest restoreRequest = BuildRestoreRequest(parameters, chained: true) with
             {
-                Vram = ParseVramOverrides(parameters),
                 Frames = frames.Select(f => new ImageData { Rgb = f.Rgb, Width = f.Width, Height = f.Height }).ToList(),
-                TargetWidth = parameters.GetIntOrNull("restore-width"),
-                TargetHeight = parameters.GetIntOrNull("restore-height"),
             };
             ConsoleStepProgress? restoreProgress = quiet ? null : new ConsoleStepProgress("restore");
             List<VideoFrame> restored = new List<VideoFrame>();
@@ -1602,6 +1602,27 @@ public static class GenerationDispatch
             ? ["fire", "right", "right", "right", "right", "left", "left", "left", "left"] : ["forward"];
     }
 
+    /// <summary>Keep an omitted restore area unset. A chained restore never inherits generation dimensions or sampling controls.</summary>
+    internal static RestoreRequest BuildRestoreRequest(ParamState parameters, bool chained)
+    {
+        RestoreRequest restore = new()
+        {
+            Memory = parameters.Memory,
+            Vram = ParseVramOverrides(parameters),
+            Device = parameters.GetStringOrNull("restore-device"),
+            TargetWidth = parameters.GetIntOrNull(chained ? "restore-width" : "width"),
+            TargetHeight = parameters.GetIntOrNull(chained ? "restore-height" : "height"),
+        };
+        return chained ? restore : restore with
+        {
+            ClipFrames = parameters.GetIntOrNull("clip-frames"),
+            Overlap = parameters.GetIntOrNull("overlap"),
+            Strength = parameters.GetFloatOrNull("strength"),
+            Fps = parameters.GetDoubleOrNull("fps"),
+            Seed = parameters.GetIntOrNull("seed") is int s and >= 0 ? s : null,
+        };
+    }
+
     /// <summary>Video/image restoration through <see cref="IRestoreService"/>; video inputs are decoded ONCE here (ffmpeg subprocess) so the source fps is known for the MP4 remux.</summary>
     private static async Task<GeneratedArtifact> RestoreAsync(
         IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, string? outputDir,
@@ -1616,18 +1637,7 @@ public static class GenerationDispatch
 
         double sourceFps = 25.0;
         RestoreRequest request;
-        RestoreRequest baseRequest = new RestoreRequest
-        {
-            Vram = ParseVramOverrides(parameters),
-            Device = parameters.GetStringOrNull("restore-device"),
-            TargetWidth = parameters.GetIntOrNull("width"),
-            TargetHeight = parameters.GetIntOrNull("height"),
-            ClipFrames = parameters.GetIntOrNull("clip-frames"),
-            Overlap = parameters.GetIntOrNull("overlap"),
-            Strength = parameters.GetFloatOrNull("strength"),
-            Fps = parameters.GetDoubleOrNull("fps"),
-            Seed = parameters.GetIntOrNull("seed") is int s and >= 0 ? s : null,
-        };
+        RestoreRequest baseRequest = BuildRestoreRequest(parameters, chained: false);
         if (isImage)
         {
             request = baseRequest with { Image = LoadImage(inputPath) };

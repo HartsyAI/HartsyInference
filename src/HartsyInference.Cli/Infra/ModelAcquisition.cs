@@ -151,6 +151,8 @@ public static class ModelAcquisition
 
         string? primary = isFolderFamily ? null : ModelDownloader.PrimaryLocalPath(cat);
         AnsiConsole.MarkupLine("[green]✓ model files ready.[/]");
+        // Fetching a missing VAE or embedding must not replace an explicit SeedVR2 transformer.
+        if (spec.Modality == Modality.Restore && spec.LocalPath is not null) return spec;
         return primary is not null ? spec with { LocalPath = primary } : spec;
     }
 

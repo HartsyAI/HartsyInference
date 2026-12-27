@@ -32,6 +32,35 @@ public sealed class RecipeRetentionTests : IDisposable
     }
 
     [Fact]
+    public async Task MissingRestoreEmbeddingPreservesTheResidentImage()
+    {
+        using InferenceEngine engine = new("cpu");
+        LeasedRecipe image = engine.GetOrConstructRecipeLeased(_image, new ImageRequest { Prompt = "" });
+        image.Lease.Dispose();
+        Probe resident = Assert.IsType<Probe>(image.Pipeline);
+        string folder = Directory.CreateTempSubdirectory("hartsy-restore-missing-").FullName;
+        try
+        {
+            string path = Path.Combine(folder, "dit.safetensors");
+            File.WriteAllBytes(path, [1]);
+            File.WriteAllBytes(Path.Combine(folder, "vae.safetensors"), [1]);
+            File.WriteAllBytes(Path.Combine(folder, "neg_emb.pt"), [1]);
+            ModelSpec spec = new() { Modality = Modality.Restore, Requested = path, LocalPath = path };
+            RestoreRequest request = new() { Image = new ImageData { Width = 16, Height = 16, Rgb = new byte[16 * 16 * 3] } };
+            await Assert.ThrowsAsync<FileNotFoundException>(async () =>
+            {
+                await foreach (VideoFrame _ in engine.Restore.RestoreAsync(spec, request)) { }
+            });
+            Assert.Equal(0, resident.Disposals);
+            Assert.Single(engine.LoadedPipelineKeys);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Fact]
     public void UnloadWaitsForFinalImageLeaseAndRebuildsOnNextRequest()
     {
         using InferenceEngine engine = new("cpu");

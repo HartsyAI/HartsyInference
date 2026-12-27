@@ -7,7 +7,9 @@ using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.PyTorch;
@@ -17,12 +19,12 @@ using HartsyInference.Video.Pipelines;
 
 namespace HartsyInference.Engine.Services;
 
-/// <summary>SeedVR2 restoration service: decodes the input (ffmpeg subprocess for containers, passthrough for frames/stills), constructs and caches the pipeline per checkpoint, and streams restored frames. The three weight files (DiT / VAE / frozen embeddings) resolve from catalog asset roles when the spec carries a catalog entry, else from safetensors siblings of the explicit --model-path file.</summary>
+/// <summary>Decodes input, caches the SeedVR2 pipeline by its transformer, VAE and positive embedding, and streams restored frames.</summary>
 public sealed class RestoreService : IRestoreService
 {
     private readonly InferenceEngine _engine;
     private readonly object _lock = new();
-    private string? _loadedPath;
+    private SeedVr2Files? _loadedFiles;
     private DType? _loadedPacking;
     private IBackend? _loadedBackend;
     // Backends for restores placed on another device, created on first use and kept for the process: a device context is expensive to rebuild.
@@ -52,19 +54,17 @@ public sealed class RestoreService : IRestoreService
         // The DiT streams its blocks through the shared scope and packs to Q8_0 on the policy's QuantizedCompute lever, so both
         // levers are honoured here. Any other lever a posture asks for is still reported, so a tier never quietly does less than
         // it says (`video --vram-mode ... --restore` carries the video phase's override into this one).
+        request = ResolveRequest(request);
         IBackend backend = BackendFor(request);
+        VramPolicy requestPolicy = VramPolicyRegistry.Resolve(backend, request.Vram);
         MemorySupportReport.ReportService(
-            "seedvr2-restore", backend, VramPolicyRegistry.Resolve(_engine.Backend, request.Vram),
+            "seedvr2-restore", backend, requestPolicy,
             MemoryCapabilities.BlockStreaming | MemoryCapabilities.QuantizedCompute);
 
         (List<byte[]> frames, int width, int height) = await DecodeInputAsync(request, cancel).ConfigureAwait(false);
-        // The request's overrides, on top of the engine's posture. Pushed for the restore so the levers decided mid-restore
-        // (the streaming scope's) see this request, and not whatever the device's registry last held.
-        VramPolicy requestPolicy = VramPolicyRegistry.Resolve(_engine.Backend, request.Vram);
 
         SeedVr2RestoreOptions options = new()
         {
-            TargetArea = (long)(request.TargetWidth ?? 1280) * (request.TargetHeight ?? 720),
             ClipFrames = request.ClipFrames ?? 25,
             Overlap = request.Overlap ?? 4,
             Strength = request.Strength ?? 1.0f,
@@ -72,10 +72,19 @@ public sealed class RestoreService : IRestoreService
             Seed = request.Seed ?? 666,
         };
 
+        if (request.TargetWidth.HasValue || request.TargetHeight.HasValue)
+            options = options with { TargetArea = (long)(request.TargetWidth ?? 1280) * (request.TargetHeight ?? 720) };
+
+        long capacity = backend.Device.IsGpu ? backend.GetVramInfo().TotalBytes : 0;
+        if (capacity > 0)
+            SeedVr2RestorePipeline.SelectArea(options, frames.Count, width, height, UsesBf16Vae(backend), capacity, backend.DeviceKey);
+
         (List<byte[]> restored, int outW, int outH) = await Task.Run(() =>
         {
             // Before the service's own lock: this can release the engine's models, which waits on the same lock.
-            FreeEngineBeforeLoad(spec, backend);
+            SeedVr2Files files = SeedVr2Files.Resolve(spec);
+            cancel.ThrowIfCancellationRequested();
+            FreeEngineBeforeLoad(files, backend);
             _execution.Wait(cancel);
             try
             {
@@ -83,24 +92,34 @@ public sealed class RestoreService : IRestoreService
                 // Under the device gate like every other job, so an engine-wide release waits for the restore instead of
                 // emptying the device under it. Taken after the free above, which takes the gate itself.
                 using IDisposable gate = DeviceGate.AcquireAll([backend], cancel);
-                SeedVr2RestorePipeline pipeline = GetOrLoadPipeline(spec, request, backend);
-                if (progress is null)
+                try
                 {
-                    return pipeline.Restore(frames, width, height, options);
-                }
-                return pipeline.RestoreWithPreviews(frames, width, height, options, (p, previewFrames) =>
-                {
-                    byte[][] rgbFrames = [.. previewFrames.Select(frame => frame.Rgb)];
-                    progress.Report(new StepPreview
+                    SeedVr2RestorePipeline pipeline = GetOrLoadPipeline(files, request, backend);
+                    if (progress is null)
                     {
-                        Step = p.Step,
-                        TotalSteps = p.TotalSteps,
-                        PreviewRgb = rgbFrames.Length > 0 ? rgbFrames[rgbFrames.Length / 2] : null,
-                        PreviewFramesRgb = rgbFrames.Length > 1 ? rgbFrames : null,
-                        PreviewWidth = previewFrames.Count > 0 ? previewFrames[0].Width : 0,
-                        PreviewHeight = previewFrames.Count > 0 ? previewFrames[0].Height : 0,
+                        return pipeline.Restore(frames, width, height, options);
+                    }
+                    return pipeline.RestoreWithPreviews(frames, width, height, options, (p, previewFrames) =>
+                    {
+                        byte[][] rgbFrames = [.. previewFrames.Select(frame => frame.Rgb)];
+                        progress.Report(new StepPreview
+                        {
+                            Step = p.Step,
+                            TotalSteps = p.TotalSteps,
+                            PreviewRgb = rgbFrames.Length > 0 ? rgbFrames[rgbFrames.Length / 2] : null,
+                            PreviewFramesRgb = rgbFrames.Length > 1 ? rgbFrames : null,
+                            PreviewWidth = previewFrames.Count > 0 ? previewFrames[0].Width : 0,
+                            PreviewHeight = previewFrames.Count > 0 ? previewFrames[0].Height : 0,
+                        });
                     });
-                });
+                }
+                catch
+                {
+                    // A failed construction or forward may leave partially initialized state.
+                    try { ReleasePipelineCore(); }
+                    catch (Exception error) { Logs.Warning($"SeedVR2 cleanup failed: {error.Message}"); }
+                    throw;
+                }
             }
             finally
             {
@@ -134,77 +153,104 @@ public sealed class RestoreService : IRestoreService
         return ([.. frames.Select(f => f.Rgb)], frames[0].Width, frames[0].Height);
     }
 
-    /// <summary>Frees the engine's other models when <paramref name="spec"/> is not the loaded restore model: a resident
+    /// <summary>Frees the engine's other models when <paramref name="files"/> do not match the loaded restore model: a resident
     /// video DiT and SeedVR2's VAE peak cannot share 24 GB.</summary>
     /// <remarks>Outside the device gate and outside <c>_lock</c>: the free takes the gate, and it releases this
     /// service's pipeline under <c>_lock</c>.</remarks>
-    private void FreeEngineBeforeLoad(ModelSpec spec, IBackend backend)
+    private void FreeEngineBeforeLoad(SeedVr2Files files, IBackend backend)
     {
         bool loaded;
         lock (_lock)
         {
-            loaded = _pipeline is not null && _loadedPath == spec.LocalPath && ReferenceEquals(_loadedBackend, backend);
+            loaded = _pipeline is not null && _loadedFiles == files && ReferenceEquals(_loadedBackend, backend);
         }
         // A restore on another device leaves the engine's own card alone: its resident model is not competing for that memory.
-        if (!loaded && ReferenceEquals(backend, _engine.Backend))
+        if (!loaded && !IsRestoreSecondary(backend))
         {
             _engine.FreeMemory();
         }
     }
 
-    /// <summary>The backend this restore runs on: the engine's own, or the device the request names (created once, then reused).</summary>
+    /// <summary>Validate placement before acquiring assets or running a preceding video generation. No model or input is required.</summary>
+    public void ValidateMemory(RestoreRequest request) => _ = ResolveRequest(request);
+
+    private RestoreRequest ResolveRequest(RestoreRequest request)
+    {
+        RestoreRequest resolved = RestoreMemoryAdmission.Resolve(_engine.MemoryPolicy, request);
+        if (resolved.Device is null) _engine.ResolvePrimaryMemory(request.Memory);
+        // WeightStreaming controls DiT blocks only. The VAE and DiT still leave the GPU between chunks.
+        if (resolved.Memory is { } policy && (!policy.AllowsCpuOffload || policy.Mode == "gpu")
+            && BackendFactory.CanonicalDeviceKey(resolved.Device ?? _engine.BackendSelector) != "cpu")
+            throw new NotSupportedException("SeedVR2 stages the encoder, DiT and decoder from RAM. "
+                + "A fully GPU-resident restore is unavailable. Allow CPU offload for this stage.");
+        return resolved;
+    }
+
+    private bool IsRestoreSecondary(IBackend backend)
+    {
+        lock (_lock)
+            return _deviceBackends.Values.Any(candidate => ReferenceEquals(candidate, backend));
+    }
+
+    /// <summary>Look up the actual device only after checking this request. Comparing selectors avoids opening
+    /// an unrelated engine GPU when the restore is restricted to a secondary device.</summary>
     private IBackend BackendFor(RestoreRequest request)
     {
-        string? selector = request.Device?.Trim();
-        if (string.IsNullOrEmpty(selector))
-            return _engine.Backend;
-        // Compared by the concrete device, not the text: "cuda", "auto" and "cuda:0" all name the engine's card when it is GPU 0.
-        DeviceKind wanted = DeviceFor(selector);
-        if (wanted == _engine.Backend.Device)
-            return _engine.Backend;
-        string key = wanted.ToString();
+        if (request.Device is not string key || MatchesPrimary(key))
+            return Checked(_engine.Backend);
         lock (_lock)
         {
             if (_deviceBackends.TryGetValue(key, out IBackend? existing))
-                return existing;
+                return Checked(existing);
             IBackend created = BackendFactory.Create(key);
-            // The posture comes from VramPolicyScope per request, not from the device's registry, so a later request's
-            // overrides are not held back by this first one.
-            Logs.Info($"SeedVR2 restore placed on {created.Device} (request Device '{selector}').");
-            _deviceBackends[key] = created;
-            return created;
+            try
+            {
+                Checked(created);
+                _engine.ApplyVramPolicy(created);
+                Logs.Info($"SeedVR2 restore placed on {created.Device}.");
+                _deviceBackends[key] = created;
+                return created;
+            }
+            catch
+            {
+                created.Dispose();
+                throw;
+            }
+        }
+
+        IBackend Checked(IBackend backend)
+        {
+            MemoryDevices.ValidateBackend(backend, request.Memory!);
+            if (request.Device is { } expected && backend.Device.ToString() != expected)
+                throw new ArgumentException($"Requested restore device {expected} resolved to {backend.Device}.");
+            return backend;
+        }
+
+        bool MatchesPrimary(string target)
+        {
+            string selector = _engine.BackendSelector;
+            string primary = BackendFactory.CanonicalDeviceKey(selector);
+            if (primary == "vulkan:0" && !BackendFactory.HasExplicitOrdinal(selector))
+                return BackendFactory.Kind(target) == "vulkan" && target == $"vulkan:{Vulkan.VulkanContext.RankedOrdinal()}";
+            return target == primary;
         }
     }
 
-    /// <summary>The concrete device a selector names: <c>auto</c> resolves the way the engine's own backend does, and a missing ordinal is 0.</summary>
-    private static DeviceKind DeviceFor(string selector)
-    {
-        string kind = BackendFactory.Resolve(selector);
-        int ordinal = BackendFactory.HasExplicitOrdinal(selector) ? BackendFactory.ParseOrdinal(selector) : 0;
-        return kind switch
-        {
-            "cuda" => DeviceKind.Cuda(ordinal),
-            "vulkan" => DeviceKind.Vulkan(ordinal),
-            _ => DeviceKind.Cpu,
-        };
-    }
+    private static bool UsesBf16Vae(IBackend backend) =>
+        backend.Capabilities.SupportsBF16 && !EngineKnobs.Seedvr2VaeF32.Value;
 
-    private SeedVr2RestorePipeline GetOrLoadPipeline(ModelSpec spec, RestoreRequest request, IBackend backend)
+    private SeedVr2RestorePipeline GetOrLoadPipeline(SeedVr2Files files, RestoreRequest request, IBackend backend)
     {
-        string ditPath = spec.LocalPath
-            ?? throw new FileNotFoundException(
-                $"No checkpoint found for model '{spec.Requested}'. Supply its local path, or select a SeedVR2 "
-                + "catalog id so its assets download first.");
+        (string ditPath, string vaePath, string embPath) = files;
         // The packing is decided from the checkpoint's size and the free memory now, before any weight is read, so a
         // cached pipeline is only reused when it was packed the same way.
         DType? packing = ChoosePacking(request, backend);
         lock (_lock)
         {
-            if (_pipeline is not null && _loadedPath == ditPath && _loadedPacking == packing && ReferenceEquals(_loadedBackend, backend))
+            if (_pipeline is not null && _loadedFiles == files && _loadedPacking == packing && ReferenceEquals(_loadedBackend, backend))
                 return _pipeline;
             ReleasePipelineCore();
 
-            (string vaePath, string embPath) = ResolveSideAssets(spec, ditPath);
             Logs.Info($"Loading SeedVR2: dit={ditPath} vae={vaePath} emb={embPath}");
 
             // ByteDance's official checkpoint is a PyTorch .pth; the Comfy-Org repack is safetensors. Both load to the same keys.
@@ -247,8 +293,7 @@ public sealed class RestoreService : IRestoreService
             // OOMs 24 GB at 720p-area. numerics.seedvr2VaeF32=true is the kill-switch back to full precision.
             // The question is whether the backend computes in BF16, which is what the capability says. Keying on
             // the device kind meant a backend that gained BF16 would keep paying the fp32 activation peak.
-            bool vaeBf16 = backend.Capabilities.SupportsBF16
-                && !EngineKnobs.Seedvr2VaeF32.Value;
+            bool vaeBf16 = UsesBf16Vae(backend);
             SeedVr2VaeConfig vaeConfig = SeedVr2VaeConfig.Default with
             {
                 ActivationDType = vaeBf16 ? DType.BF16 : DType.F32,
@@ -261,7 +306,7 @@ public sealed class RestoreService : IRestoreService
             _posEmb = LoadPositiveEmbedding(embPath);
 
             _pipeline = new SeedVr2RestorePipeline(backend, dit, encoder, decoder, _posEmb);
-            _loadedPath = ditPath;
+            _loadedFiles = files;
             _loadedPacking = packing;
             _loadedBackend = backend;
             return _pipeline;
@@ -309,29 +354,6 @@ public sealed class RestoreService : IRestoreService
         if (raw.Shape.Rank != 2)
             throw new InvalidOperationException($"SeedVR2 positive embedding must be [tokens, dim]; '{embPath}' is rank {raw.Shape.Rank}.");
         return raw.CastTo(DType.F32);
-    }
-
-    private static (string Vae, string Emb) ResolveSideAssets(ModelSpec spec, string ditPath)
-    {
-        if (spec.Catalog is not null)
-        {
-            ModelAsset? vae = spec.Catalog.Assets.FirstOrDefault(a => a.Role == "vae");
-            ModelAsset? emb = spec.Catalog.Assets.FirstOrDefault(a => a.Role == "embeddings");
-            if (vae is not null && emb is not null)
-                return (ModelDownloader.TargetPath(vae), ModelDownloader.TargetPath(emb));
-        }
-        string dir = Path.GetDirectoryName(ditPath)!;
-        // Ordered: EnumerateFiles order is filesystem-dependent.
-        string? vaeSibling = Directory.EnumerateFiles(dir, "*.safetensors").Order()
-            .FirstOrDefault(f => Path.GetFileName(f).Contains("vae", StringComparison.OrdinalIgnoreCase));
-        string? embSibling = Directory.EnumerateFiles(dir).Order()
-            .FirstOrDefault(f => (f.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".pt", StringComparison.OrdinalIgnoreCase))
-                && Path.GetFileName(f).Contains("emb", StringComparison.OrdinalIgnoreCase));
-        if (vaeSibling is null || embSibling is null)
-            throw new InvalidOperationException(
-                $"SeedVR2 needs a VAE safetensors and a positive embedding (pos_emb.pt or *emb*.safetensors) beside the DiT " +
-                $"checkpoint in '{dir}', or a catalog entry with vae/embeddings asset roles.");
-        return (vaeSibling, embSibling);
     }
 
     /// <summary>Releases the cached pipeline and its mmap-backed weights (called from ReleaseLoaded). Waits for a running restore.</summary>
@@ -397,21 +419,21 @@ public sealed class RestoreService : IRestoreService
             foreach (IDisposable loader in _loaders)
                 loader.Dispose();
             _loaders.Clear();
-            _loadedPath = null;
+            _loadedFiles = null;
             _loadedPacking = null;
             _loadedBackend = null;
         }
     }
 
     /// <summary>The DiT packing this request runs with: the knob if set, else the policy's <c>QuantizedCompute</c> lever.</summary>
-    private DType? ChoosePacking(RestoreRequest request, IBackend backend)
+    private static DType? ChoosePacking(RestoreRequest request, IBackend backend)
     {
         string? forced = EngineKnobs.Seedvr2Packing.Value?.Trim().ToLowerInvariant();
         if (forced is "off")
             return null;
         DType? packing = forced is "q8"
             ? DType.Q8_0
-            : SeedVr2WeightPacking.Choose(VramPolicyRegistry.Resolve(_engine.Backend, request.Vram).QuantizedCompute);
+            : SeedVr2WeightPacking.Choose(VramPolicyRegistry.Resolve(backend, request.Vram).QuantizedCompute);
         // A packed projection runs only where the backend's Linear reads the packed dtype. Elsewhere (the CPU backend today)
         // the restore would fail at its first projection, so it keeps fp16 and says so.
         if (packing is { } target && !backend.SupportsResidentQuant(target))
