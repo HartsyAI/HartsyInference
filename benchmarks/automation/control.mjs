@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {pullFiles} from './pull-files.mjs';
 import {submissionIdFor, matchesMergedHead, hasSubmissionChanges} from './policy.mjs';
 const repository = 'HartsyAI/HartsyInference';
 const temporary = process.env.RUNNER_TEMP || '/tmp';
@@ -23,7 +24,7 @@ function reviewStatus(sha, state, description) {
 async function pullData(number) {
   if (!/^[0-9]+$/.test(number)) throw new Error('Invalid PR number');
   const pr = api(`repos/${repository}/pulls/${number}`);
-  const files = JSON.parse(gh('api', `repos/${repository}/pulls/${number}/files`, '--paginate', '--slurp')).flat();
+  const files = pullFiles(gh, `repos/${repository}/pulls/${number}`, pr);
   const id = submissionIdFor(files);
   const root = rootFor(id); fs.mkdirSync(root, {recursive: true});
   let bytes = 0;
@@ -71,7 +72,7 @@ if (mode === 'scope') {
   const number = process.env.PR_NUMBER || '';
   if (!/^[0-9]+$/.test(number)) throw new Error('Invalid PR number');
   const pr = api(`repos/${repository}/pulls/${number}`);
-  const files = JSON.parse(gh('api', `repos/${repository}/pulls/${number}/files`, '--paginate', '--slurp')).flat();
+  const files = pullFiles(gh, `repos/${repository}/pulls/${number}`, pr);
   const changed = hasSubmissionChanges(files);
   reviewStatus(pr.head.sha, changed ? 'pending' : 'success', changed ? 'Awaiting benchmark evidence review' : 'No benchmark results changed');
   fs.appendFileSync(process.env.GITHUB_OUTPUT, `has_submissions=${changed}\n`);
@@ -127,7 +128,7 @@ if (mode === 'scope') {
   if (!/^https:\/\/github\.com\/HartsyAI\/HartsyInference\/pull\/[0-9]+$/.test(process.env.REVIEW_PR || '')) throw new Error('Invalid review PR');
   const pr = api(`repos/${repository}/pulls/${process.env.REVIEW_PR.split('/').at(-1)}`);
   if (!matchesMergedHead(pr, {verifiedHead: process.env.REVIEW_HEAD})) throw new Error('Withdrawal must identify the merged reviewed head');
-  const files = JSON.parse(gh('api', `repos/${repository}/pulls/${pr.number}/files`, '--paginate', '--slurp')).flat();
+  const files = pullFiles(gh, `repos/${repository}/pulls/${pr.number}`, pr);
   if (submissionIdFor(files) !== id) throw new Error('Withdrawal PR does not contain this submission');
   const root = path.resolve('benchmarks/submissions', id), receipt = path.join(temporary, `${id}.${process.env.GITHUB_RUN_ID}${process.env.GITHUB_RUN_ATTEMPT || 1}.review.json`);
   bench('review', '--input', root, '--output', receipt, '--status', 'withdrawn', '--reviewer', process.env.GITHUB_ACTOR,
