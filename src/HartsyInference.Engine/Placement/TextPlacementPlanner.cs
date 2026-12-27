@@ -154,6 +154,9 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
     /// <summary>Effective CUDA weight cast retention. Null for a loader without a cast profile.</summary>
     public bool? CacheWeightCasts { get; init; }
 
+    /// <summary>Extra scratch for the validated on-demand alternative. Null when retention is fixed.</summary>
+    internal long? AutoCastWorkspace { get; init; }
+
     /// <summary>Reason the automatic GPU choice was rejected before CPU fallback.</summary>
     public string? AutoFallbackReason { get; init; }
 

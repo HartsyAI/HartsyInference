@@ -56,7 +56,34 @@ public sealed partial class TextService
         if (plan is null) return null;
         if (!plan.Feasible) throw new HartsyInferenceException(plan.Reason);
         // The incremental forecast already includes the full requested GPU headroom.
-        if (plan.Devices.Count == 1) return ReserveSingle(plan, new MemoryPolicy(), slot.Backend!, cancel);
+        cancel.ThrowIfCancellationRequested();
+        MemoryReservation lease = plan.Devices.Count == 1
+            ? ReserveSingle(plan, new MemoryPolicy(), slot.Backend!, cancel)
+            : ReserveSplitRun(slot, plan, cancel);
+        try
+        {
+            // The slot lock excludes scheduler work. Leave existing copies resident and visible to
+            // telemetry. A preview must never change this flag and a failed lease changes nothing.
+            if (plan.CacheWeightCasts == false && slot.PlannedPlacement is { AutoCastWorkspace: not null } loaded)
+            {
+                TextPlacement smaller = StopCastGrowth(loaded, i => plan.DeviceBudgets![i].WeightCastBytes);
+                foreach (IBackend backend in slot.ExtraStageBackends ?? []) backend.CacheWeightCasts = false;
+                slot.Backend!.CacheWeightCasts = false;
+                slot.CacheWeightCastsApplied = false;
+                slot.PlannedPlacement = smaller;
+                Logs.Warning($"[TextService] {smaller.Reason}");
+            }
+            return lease;
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
+    private static MemoryReservation ReserveSplitRun(TextDeviceSlot slot, TextPlacement plan, CancellationToken cancel)
+    {
         List<MemoryClaim> claims =
         [
             new("host", plan.HostRequiredBytes ?? 0, HostMemoryInfo.LoadRoomBytes()),
@@ -68,6 +95,34 @@ public sealed partial class TextService
             claims.Add(new MemoryClaim(stage.Device, stage.RequiredBytes, AdmissionRoom(slot.Placement!.Stages[i].Backend, plan)));
         }
         return MemoryReservation.Acquire(claims, cancel);
+    }
+
+    /// <summary>Replace unallocated cache allowance with scratch for the same layers. Existing casts still
+    /// count toward per-device limits. Clearing the fallback prevents a second attempt or a forced override.</summary>
+    internal static TextPlacement StopCastGrowth(TextPlacement loaded, Func<int, long> held)
+    {
+        long workspace = loaded.AutoCastWorkspace ?? throw new InvalidOperationException("Weight cast retention is fixed.");
+        TextDeviceBudget[] stages = [.. loaded.DeviceBudgets!.Select((stage, i) =>
+        {
+            long resident = held(i);
+            return stage with
+            {
+                RequiredBytes = checked(stage.RequiredBytes - stage.WeightCastBytes - stage.ExtraCastWorkspaceBytes + resident + workspace),
+                WeightCastBytes = resident,
+                ExtraCastWorkspaceBytes = workspace,
+            };
+        })];
+        TextDeviceBudget worst = stages.MaxBy(static stage => stage.RequiredBytes - stage.AvailableBytes)!;
+        long saved = loaded.DeviceBudgets!.Sum(static stage => stage.RequiredBytes) - stages.Sum(static stage => stage.RequiredBytes);
+        long conversion = loaded.Hybrid is { } hybrid
+            ? checked(hybrid.Conversion + (loaded.AdmissionPolicy?.RamReserveBytes ?? (512L << 20))) : 0;
+        return loaded with
+        {
+            CacheWeightCasts = false, AutoCastWorkspace = null, DeviceBudgets = stages,
+            RequiredBytes = worst.RequiredBytes, AvailableBytes = worst.AvailableBytes,
+            CommitBytes = loaded.CommitAvailableBytes is null ? loaded.CommitBytes : Math.Max(conversion, checked(loaded.CommitBytes - saved)),
+            Reason = "Memory is tight. Keep existing CUDA weight copies and convert new projections on demand. Prefill may be slower.",
+        };
     }
 
     private static string VisionTail(IChatTemplate template, ILlmTokenizer tokenizer, TextRequest request) =>
@@ -136,7 +191,7 @@ public sealed partial class TextService
         TextPlacement forecast = ForecastHybridRun(loaded, request.Memory ?? new MemoryPolicy(), prompt, request.MaxTokens,
             model.BuiltContext, limit, model.ContextCapacity, model.KvStorageDType == DType.F16, model.CurrentPosition > 0, f16,
             MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()),
-            MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), free, experts, castsHeld);
+            MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), free, experts, castsHeld, request.CacheWeightCasts);
         return assumed ? forecast with { AssumedContext = true, PromptTokens = null, Reason = $"{forecast.Reason} Prompt length is unknown." } : forecast;
     }
 
@@ -147,7 +202,7 @@ public sealed partial class TextService
     /// Decode growth instead copies live rows before releasing the old allocation. Prefill scratch does not survive into that copy.</summary>
     internal static TextPlacement ForecastHybridRun(TextPlacement loaded, MemoryPolicy policy, int prompt, int reply,
         int built, int limit, int current, bool currentF16, bool populated, bool nextF16, long? host, long? commit, long? device,
-        HybridExpertUsage? experts = null, long castsHeld = 0)
+        HybridExpertUsage? experts = null, long castsHeld = 0, bool? cacheWeightCasts = null)
     {
         HybridMemoryProfile facts = loaded.Hybrid ?? throw new ArgumentException("Missing hybrid profile.", nameof(loaded));
         checked
@@ -171,7 +226,7 @@ public sealed partial class TextService
                 ? experts ?? new HybridExpertUsage(loaded.ExpertBudgetBytes, 0, loaded.ExpertHostBudgetBytes ?? 0, 0)
                 : default;
             TextDeviceBudget? stage = loaded.DeviceBudgets?.FirstOrDefault();
-            long castGrowth = Math.Max(0, (stage?.WeightCastBytes ?? 0) - castsHeld);
+            long castGrowth = loaded.CacheWeightCasts == true ? Math.Max(0, (stage?.WeightCastBytes ?? 0) - castsHeld) : 0;
             long gpuGrowth = Math.Max(0, usage.DeviceLimit - usage.DeviceHeld) + castGrowth + (stage?.ExtraCastWorkspaceBytes ?? 0);
             long copyGrowth = Math.Max(0, usage.CopyLimit - usage.CopiesHeld);
             // A cold expert layer can be read while copies are full. Mapped pages consume physical RAM only.
@@ -214,6 +269,13 @@ public sealed partial class TextService
                 ?? Shortfall("host commit", commitPhase, commitDelta, commit)
                 ?? Shortfall("host RAM", phase, ramNeed, host)
                 ?? (cpu ? null : Shortfall(loaded.DeviceKey, gpuPhase, gpuNeed, device));
+            if (reason is not null && !unknown && cacheWeightCasts is null && loaded.AutoCastWorkspace.HasValue)
+            {
+                TextPlacement smaller = StopCastGrowth(loaded, _ => castsHeld);
+                TextPlacement retry = ForecastHybridRun(smaller, policy, prompt, reply, built, limit, current, currentF16,
+                    populated, nextF16, host, commit, device, experts, castsHeld);
+                if (retry.Feasible) return retry with { Reason = $"{retry.Reason} {smaller.Reason}" };
+            }
             return loaded with
             {
                 Feasible = reason is null, TelemetryMissing = unknown, HostPeakPhase = phase, ContextTokens = (int)capacity,

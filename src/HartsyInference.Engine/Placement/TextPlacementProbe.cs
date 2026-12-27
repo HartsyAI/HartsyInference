@@ -295,7 +295,7 @@ public static class TextPlacementProbe
         TextPlacement cached = EvaluateSnapshot(demand with { RequireAllDevices = selected.Length > 1 }, hybrid, selected,
             transient.Mode, policy, host, commit, prompt, hostCopyMb, casts, true);
         if (cached.Feasible && (hybrid is not null || commit is null || checked(expandedHost + GraphicsCommit(cached, commit)) <= commit))
-            return cached;
+            return cached with { AutoCastWorkspace = transient.DeviceBudgets![0].ExtraCastWorkspaceBytes };
         return transient with { Reason = $"{transient.Reason} Convert weights on demand to save memory. Prefill may be slower." };
     }
 

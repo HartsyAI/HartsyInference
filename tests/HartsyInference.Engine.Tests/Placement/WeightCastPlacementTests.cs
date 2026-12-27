@@ -82,7 +82,7 @@ public sealed class WeightCastPlacementTests
     [Fact]
     public void WarmRunChargesOnlyMissingCastsButEnforcesWholeResidentCap()
     {
-        TextPlacement loaded = Plan(16 * GiB) with { Transformer = new TransformerContext(8192, 16, 512, 0, 0, 0) };
+        TextPlacement loaded = Plan(16 * GiB, cache: true) with { Transformer = new TransformerContext(8192, 16, 512, 0, 0, 0) };
         TextRequest request = new() { Messages = [], MaxTokens = 8 };
         long all = Dense.WeightCasts!.Total;
         TextPlacement Run(long casts, long free, long commit, long extra = 0) =>
@@ -99,11 +99,44 @@ public sealed class WeightCastPlacementTests
     }
 
     [Fact]
-    public void WarmHybridAdmissionIncludesUnallocatedWeightCache()
+    public void WarmAutoCanStopNewCastsWithoutFreeingHeldCopiesOrMutatingThePreview()
+    {
+        TextPlacement loaded = Plan(16 * GiB) with { Transformer = new TransformerContext(8192, 16, 512, 0, 0, 0) };
+        TextPlacement Run(long held, bool? force = null) => TextService.ForecastTransformerRun(loaded,
+            new TextRequest { Messages = [], MaxTokens = 8, Memory = new MemoryPolicy { VramLimit = "4GiB" }, CacheWeightCasts = force },
+            8, 0, [Reserve], 0, usage: [new DeviceMemoryUsage(Reserve, 16 * GiB, 0, 0, 2 * GiB + held, 0) { WeightCastBytes = held }]);
+        TextPlacement fit = Run(512 * MiB);
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.False(fit.CacheWeightCasts);
+        Assert.True(loaded.CacheWeightCasts);
+        Assert.Equal(512 * MiB, fit.DeviceBudgets![0].WeightCastBytes);
+        Assert.Equal(Reserve, fit.RequiredBytes);
+        Assert.False(Run(512 * MiB + 1).Feasible);
+        Assert.False(Run(0, true).Feasible);
+        Assert.Contains("on demand", fit.Reason);
+    }
+
+    [Fact]
+    public void WarmHybridCanDeferOnlyTheOptionalGrowth()
     {
         HybridMemoryProfile facts = new(0, 0, 0, 0, 2 * GiB, 0, 0, 0, 0, 0) { WeightCasts = Dense.WeightCasts };
         TextPlacement loaded = TextPlacementProbe.PlanSnapshot(Dense, facts, [new("cuda:0", 12 * GiB)],
             TextPlacementMode.Gpu, new MemoryPolicy(), 12 * GiB, null, 1);
+        TextPlacement Run(long held, bool? force = null) => TextService.ForecastHybridRun(loaded,
+            new MemoryPolicy { VramLimit = "4GiB" }, 8, 8, 512, 8192, 512, false, true, false, 4 * GiB, 0, Reserve,
+            castsHeld: held, cacheWeightCasts: force);
+        Assert.True(Run(512 * MiB).Feasible);
+        Assert.False(Run(512 * MiB).CacheWeightCasts);
+        Assert.False(Run(512 * MiB + 1).Feasible);
+        Assert.False(Run(0, true).Feasible);
+    }
+
+    [Fact]
+    public void WarmHybridAdmissionIncludesUnallocatedWeightCache()
+    {
+        HybridMemoryProfile facts = new(0, 0, 0, 0, 2 * GiB, 0, 0, 0, 0, 0) { WeightCasts = Dense.WeightCasts };
+        TextPlacement loaded = TextPlacementProbe.PlanSnapshot(Dense, facts, [new("cuda:0", 12 * GiB)],
+            TextPlacementMode.Gpu, new MemoryPolicy(), 12 * GiB, null, 1, cacheWeightCasts: true);
         Assert.True(loaded.CacheWeightCasts);
         TextPlacement Run(long held) => TextService.ForecastHybridRun(loaded, new MemoryPolicy(), 8, 8, 512, 8192,
             512, false, true, false, 4 * GiB, MiB, Reserve + MiB, castsHeld: held);

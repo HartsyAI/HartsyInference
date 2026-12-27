@@ -95,7 +95,7 @@ public sealed partial class TextService
                 long before = profile.StageBytes(loaded, i, profile.PlannedRows, profile.PlannedPrefill) + loaded.ExpertUploadBytes;
                 TextDeviceBudget stage = loaded.DeviceBudgets![i];
                 long casts = Math.Max(0, usage?[i].WeightCastBytes ?? 0);
-                long pending = Math.Max(0, stage.WeightCastBytes - casts);
+                long pending = loaded.CacheWeightCasts == true ? Math.Max(0, stage.WeightCastBytes - casts) : 0;
                 long workspace = stage.ExtraCastWorkspaceBytes;
                 long fixedBytes = Math.Max(0, stage.RequiredBytes - before - TextPlacementPlanner.ReserveBytes - workspace);
                 // A later prefill can lazily promote more weights than the first. Include actual resident
@@ -143,6 +143,14 @@ public sealed partial class TextService
         }
         if (host is long ram && hostNeed > ram)
             reason ??= $"Prefill needs {Size(hostNeed)} of host RAM. {Size(ram)} available. Free {Size(hostNeed - ram)}.";
+        if (reason is not null && !unknown && request.CacheWeightCasts is null && loaded.AutoCastWorkspace.HasValue
+            && usage is not null && usage.All(static d => d.WeightCastBytes >= 0))
+        {
+            TextPlacement smaller = StopCastGrowth(loaded, i => usage[i].WeightCastBytes);
+            TextPlacement retry = ForecastTransformerRun(smaller, request, prompt, configured, free, commit, expertGrowth,
+                retainedBytes, host, copiesHeld, assumed, usage);
+            if (retry.Feasible) return retry with { Reason = $"{retry.Reason} {smaller.Reason}" };
+        }
         TextDeviceBudget worst = costs.MaxBy(static c => c.RequiredBytes - c.AvailableBytes)!;
         return loaded with
         {
