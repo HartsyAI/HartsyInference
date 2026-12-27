@@ -18,6 +18,57 @@ public sealed class FishThinkerReplyTests
         """);
 
     [Fact]
+    public void LocalLoadChecksBoundsCancellationAndConfigurationBeforeMapping()
+    {
+        using CpuBackend cpu = new();
+        DirectoryInfo directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => FishThinkerReplyService.OpenLocal(cpu, directory.FullName, 0));
+            Assert.Throws<ArgumentOutOfRangeException>(() => FishThinkerReplyService.OpenLocal(cpu, directory.FullName, 262145));
+            Assert.Throws<OperationCanceledException>(() => FishThinkerReplyService.OpenLocal(cpu, directory.FullName, 128, new CancellationToken(true)));
+            string config = Path.Combine(directory.FullName, "config.json");
+            File.WriteAllText(config, "{}");
+            Assert.Throws<InvalidDataException>(() => FishThinkerReplyService.OpenLocal(cpu, directory.FullName, 128));
+            File.WriteAllBytes(config, new byte[5041]);
+            Assert.Throws<InvalidDataException>(() => FishThinkerReplyService.OpenLocal(cpu, directory.FullName, 128));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [LocalThinkerFact]
+    [Trait("Category", "Integration")]
+    public void LocalCheckpointOpensAndClosesTwiceWithoutRunningTheFullDecoder()
+    {
+        using CpuBackend cpu = new();
+        for (int i = 0; i < 2; i++)
+        {
+            using FishThinkerReplyService service = FishThinkerReplyService.OpenLocal(cpu, Environment.GetEnvironmentVariable(LocalThinkerFactAttribute.Variable)!, 1);
+            // The user prefix alone exceeds this context. Fail before the first full-model projection.
+            InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => service.Generate([new float[320]], new()));
+            Assert.Contains("context is full", error.Message);
+            service.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => service.Generate([new float[320]], new()));
+        }
+    }
+
+    private sealed class LocalThinkerFactAttribute : FactAttribute
+    {
+        internal const string Variable = "HARTSY_FISH_THINKER_DIR";
+
+        public LocalThinkerFactAttribute()
+        {
+            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(Variable)))
+            {
+                Skip = $"Set {Variable} to the pinned Realtime1-Mini Thinker directory.";
+            }
+        }
+    }
+
+    [Fact]
     public void OnlySpokenTextStreamsAndOnlyDistinctOfferedCallsSurvive()
     {
         StringBuilder speech = new();
@@ -160,6 +211,7 @@ public sealed class FishThinkerReplyTests
         Assert.Throws<OperationCanceledException>(() => service.Generate(audio, options, _ =>
         {
             Assert.Throws<InvalidOperationException>(() => service.Generate(audio, options));
+            Assert.Throws<InvalidOperationException>(() => service.Dispose());
             stop.Cancel();
         }, stop.Token));
         Assert.Equal(0, session.Position);
@@ -170,6 +222,10 @@ public sealed class FishThinkerReplyTests
         Assert.Throws<ArgumentException>(() => service.Generate([new float[] { float.NaN }], options));
         Assert.Equal(0, session.Position);
         Assert.Equal(2, service.Generate(audio, options).TokenCount);
+        service.Dispose();
+        service.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => service.Generate(audio, options));
+        session.Reset();
     }
 
     [Fact]
