@@ -54,7 +54,7 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
     /// <summary>Apply placement first. A CPU shape or segmentation pipeline has no device allocations
     /// against a GPU-only cap or reserve, but still has to respect every host restriction.</summary>
     internal static MemoryPolicy ForMeshBackend(string id, MemoryPolicy memory, bool cpu) =>
-        cpu && (id == MeshModelIds.P3Sam || MeshModelIds.Hunyuan3D.Contains(id))
+        cpu && (id == MeshModelIds.P3Sam || MeshModelIds.Hunyuan3D.Contains(id) || MeshModelIds.IsIdol(id))
             ? memory with { VramLimit = null, VramReserve = null }
             : memory;
 
@@ -291,7 +291,8 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
     {
         MeshRequestValidator.Validate(id, request, MatterAvailable());
         if (request.Memory is not null || _engine.MemoryPolicy is not null || MeshModelIds.Hunyuan3D.Contains(id)
-            || id == MeshModelIds.P3Sam && spec.LocalPath is not null)
+            || spec.LocalPath is not null && (id == MeshModelIds.P3Sam
+                || MeshModelIds.IsIdol(id) && _engine.Backend is HartsyInference.Core.Backends.Cpu.CpuBackend))
         {
             cancel.ThrowIfCancellationRequested();
             MemoryEstimationService planner = (MemoryEstimationService)_engine.MemoryEstimation;
@@ -1141,17 +1142,44 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
             async () =>
             {
                 await _idolGate.WaitAsync(cancel).ConfigureAwait(false);
+                MemoryReservation? vae = null;
                 try
                 {
                     cancel.ThrowIfCancellationRequested();
                     if (Volatile.Read(ref _disposals) != disposalsWhenQueued)
                         throw new ModelUnloadedException("The service was disposed while this Idol request was queued; retry the request.");
-                    IdolImageTo3DPipeline pipeline = new(_engine.Backend, directory, MeshPreparationInternalMatter(), LoadFlux2Vae);
+                    IdolHostAdmission? admission = _engine.Backend is HartsyInference.Core.Backends.Cpu.CpuBackend
+                        ? IdolAdmission(directory) : null;
+                    MemoryPolicy policy = RunMemory(modelId, request);
+                    if (admission is null && RecipeMemoryAdmission.HostBound(policy)) MeshMemoryProfile.ValidatePolicy(policy);
+                    using MemoryReservation? encoding = admission?.Reserve(_engine.HostMemoryProbe(), policy, cancel);
+                    IdolImageTo3DPipeline pipeline = new(_engine.Backend, directory, MeshPreparationInternalMatter(), path =>
+                    {
+                        vae = admission?.BeforeVae(encoding!, _engine.HostMemoryProbe(), cancel);
+                        return LoadFlux2Vae(path);
+                    })
+                    {
+                        OnDinoLoaded = () => admission?.DinoLoaded(encoding!),
+                        OnVaeLoaded = () =>
+                        {
+                            if (vae is not null) IdolHostAdmission.Recheck(vae, _engine.HostMemoryProbe());
+                        },
+                    };
                     HartsyInference.ThreeD.Geometry.GaussianSplatCloud splats = pipeline.Generate(
                         image.Rgb, image.Alpha, image.Width, image.Height, options,
                         (phase, stage, step, total) =>
                         {
                             cancel.ThrowIfCancellationRequested();
+                            if (phase == IdolStage.Encoding && encoding is not null)
+                            {
+                                // Matting can change free room between admission and opening the encoder.
+                                IdolHostAdmission.Recheck(encoding, _engine.HostMemoryProbe());
+                            }
+                            if (phase == IdolStage.Denoising && vae is not null)
+                            {
+                                vae.Dispose();
+                                vae = null;
+                            }
                             int index = (int)phase;
                             progress?.Report(MeshProgress.Plain(phase == IdolStage.Denoising ? step : phase < IdolStage.Denoising ? 0 : steps, steps, stage, step, total, index, 4));
                         },
@@ -1162,10 +1190,24 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
                 }
                 finally
                 {
+                    vae?.Dispose();
                     _idolGate.Release();
                 }
             },
             cancel);
+    }
+
+    internal static IdolHostAdmission? IdolAdmission(string directory)
+    {
+        try
+        {
+            return IdolConditioningProfile.Read(directory) is { } profile ? new IdolHostAdmission(profile) : null;
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException
+            or FormatException or OverflowException or System.Text.Json.JsonException or UnsupportedModelException)
+        {
+            throw new MeshCheckpointReadException(ex, idol: true);
+        }
     }
 
     /// <summary>The engine's shared matting model for images without alpha, or null when its checkpoint is not installed.</summary>

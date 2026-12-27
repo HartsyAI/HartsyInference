@@ -57,11 +57,11 @@ internal static class MeshMemoryProfile
         };
     }
 
-    internal static void ValidatePolicy(MemoryPolicy limits, bool hostLoad = false)
+    internal static void ValidatePolicy(MemoryPolicy limits, bool hostLoad = false, bool mappedPhases = false)
     {
         if (limits.Mode is "offload" or "split" || limits.SplitMode is not null || limits.SplitRatios is not null
             || (!hostLoad && (limits.RamLimitBytes.HasValue || limits.RamReserveBytes.HasValue)) || limits.PinnedRamLimitBytes.HasValue
-            || !limits.AllowsStorage || !limits.AllowsCpuOffload || limits.Retention is not null)
+            || (!mappedPhases && !limits.AllowsStorage) || !limits.AllowsCpuOffload || limits.Retention is not null)
             throw new NotSupportedException("The 3D loader supports device limits on models with a recorded peak. It cannot enforce the requested host, split, offload or retention restrictions.");
     }
 

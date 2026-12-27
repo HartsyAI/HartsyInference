@@ -60,8 +60,18 @@ internal sealed class Dinov3MemoryProfile
         return Read(loader.Descriptors);
     }
 
-    /// <summary>Uses the encoder's own key, preset and shape checks on lazy tensors without reading any weight data.</summary>
+    /// <summary>Standalone embedding accepts only the native ViT-L/16 preset.</summary>
     internal static Dinov3MemoryProfile Read(IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors)
+    {
+        Dinov2Preset preset = Dinov2Preset.V3Large16;
+        (long mapped, long borrowed, long owned) = ReadWeights(descriptors, preset, Family, "ViT-L/16");
+        return new Dinov3MemoryProfile(mapped, borrowed, owned, preset);
+    }
+
+    /// <summary>Uses the encoder's own key, preset and shape checks on lazy tensors without reading any weight data.
+    /// Consumers with different forward passes share only the weight accounting.</summary>
+    internal static (long Mapped, long Borrowed, long Owned) ReadWeights(
+        IReadOnlyDictionary<string, SafeTensorDescriptor> descriptors, Dinov2Preset expected, string family, string variant)
     {
         ArgumentNullException.ThrowIfNull(descriptors);
         Dictionary<string, Tensor> shapes = new(StringComparer.Ordinal);
@@ -73,16 +83,15 @@ internal sealed class Dinov3MemoryProfile
                 // SafeTensorsLoader accepts header stubs, but the CPU kernels need complete extents.
                 if (source.ByteLength != Tensor.ComputeByteSize(source.Shape, source.DType))
                     throw new InvalidDataException($"DINOv3 tensor '{name}' has an invalid byte length.");
-                SafeTensorDTypes.ThrowIfNotMaterialisable(source.DType, name, Family);
+                SafeTensorDTypes.ThrowIfNotMaterialisable(source.DType, name, family);
                 Tensor shape = new(source.Shape, DType.F32);
                 shapes.Add(name, shape);
                 sources.Add(shape, source);
             }
 
-            Dinov2Preset expected = Dinov2Preset.V3Large16;
             Dinov2Preset preset = Dinov2Preset.FromDinov3Weights(shapes, expected.ImageSize);
             if (preset != expected)
-                throw new NotSupportedException($"{Family} requires DINOv3 ViT-L/16. This checkpoint is {preset.Name}.");
+                throw new NotSupportedException($"{family} requires DINOv3 {variant}. This checkpoint is {preset.Name}.");
 
             using Dinov3VisionEncoder encoder = new(preset);
             encoder.LoadWeights(shapes);
@@ -98,7 +107,7 @@ internal sealed class Dinov3MemoryProfile
                 else
                     throw new NotSupportedException($"DINOv3 CPU memory planning cannot verify '{source.Name}' in {source.DType}.");
             }
-            return new Dinov3MemoryProfile(mapped, borrowed, owned, preset);
+            return (mapped, borrowed, owned);
         }
         finally
         {

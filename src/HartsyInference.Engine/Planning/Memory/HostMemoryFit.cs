@@ -24,6 +24,9 @@ public sealed record HostMemoryFit
     /// <summary>Known CPU allocations during a standalone vision request.</summary>
     public VisionWorkspaceBudget? Vision { get; init; }
 
+    /// <summary>Disjoint encoder and VAE stages of a mesh image conditioner.</summary>
+    public ConditioningWorkspaceBudget? Conditioning { get; init; }
+
     /// <summary>A one-line, user-facing explanation that names the requirement.</summary>
     public required string Reason { get; init; }
 }

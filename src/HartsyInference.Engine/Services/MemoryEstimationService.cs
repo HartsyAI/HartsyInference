@@ -490,6 +490,12 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             if (device.Verdict == MemoryFitVerdict.Resident) requiresFit = hostBound;
             return PartFit(host, device, deviceBound);
         }
+        if (backend is HartsyInference.Core.Backends.Cpu.CpuBackend && MeshModelIds.IsIdol(id)
+            && spec.LocalPath is { } path && MeshService.IdolAdmission(MeshService.IdolFolder(path)) is { } admission)
+        {
+            if (constrained) MeshMemoryProfile.ValidatePolicy(limits, hostLoad: true, mappedPhases: true);
+            return admission.Preview(_engine.HostMemoryProbe(), limits, tier);
+        }
         if (constrained) MeshMemoryProfile.ValidatePolicy(limits);
         return MeshDeviceFit(id, request, limits, backend, tier);
     }
