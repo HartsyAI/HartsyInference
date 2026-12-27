@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Layers.Attention;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.ThreeD.Models.Hunyuan3D;
@@ -20,7 +21,7 @@ internal sealed unsafe class Hunyuan3DVaeResBlock
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string p)
     {
         _ln1W = F(w, $"{p}.ln_1.weight"); _ln1B = F(w, $"{p}.ln_1.bias");
-        (_qW, _kW, _vW) = Hunyuan3DVaeOps.SplitInterleavedWeight(F(w, $"{p}.attn.c_qkv.weight"), 3, _heads, _headDim);
+        (_qW, _kW, _vW) = Hunyuan3DVaeOps.SplitInterleavedWeight(w[$"{p}.attn.c_qkv.weight"], 3, _heads, _headDim);
         _projW = F(w, $"{p}.attn.c_proj.weight"); _projB = F(w, $"{p}.attn.c_proj.bias");
         _qnW = F(w, $"{p}.attn.attention.q_norm.weight"); _qnB = F(w, $"{p}.attn.attention.q_norm.bias");
         _knW = F(w, $"{p}.attn.attention.k_norm.weight"); _knB = F(w, $"{p}.attn.attention.k_norm.bias");
@@ -97,7 +98,7 @@ internal sealed unsafe class Hunyuan3DGeoDecoder
         _ln2W = F(w, $"{c}.ln_2.weight"); _ln2B = F(w, $"{c}.ln_2.bias");
         _ln3W = F(w, $"{c}.ln_3.weight"); _ln3B = F(w, $"{c}.ln_3.bias");
         _cqW = F(w, $"{c}.attn.c_q.weight");
-        (_ckW, _cvW, _) = Hunyuan3DVaeOps.SplitInterleavedWeight(F(w, $"{c}.attn.c_kv.weight"), 2, _heads, _headDim);
+        (_ckW, _cvW, _) = Hunyuan3DVaeOps.SplitInterleavedWeight(w[$"{c}.attn.c_kv.weight"], 2, _heads, _headDim);
         _cprojW = F(w, $"{c}.attn.c_proj.weight"); _cprojB = F(w, $"{c}.attn.c_proj.bias");
         if (_lnPost)
         {
@@ -207,28 +208,51 @@ internal sealed unsafe class Hunyuan3DGeoDecoder
 }
 
 /// <summary>Host helpers for the ShapeVAE: one-time head-interleaved weight split so fused <c>c_qkv</c>/<c>c_kv</c> become plain head-major Linears.</summary>
-internal static unsafe class Hunyuan3DVaeOps
+internal static class Hunyuan3DVaeOps
 {
-    /// <summary>Splits a fused, head-interleaved projection weight <c>[k·W, W]</c> into <paramref name="k"/> head-major weights <c>[W, W]</c>; a one-time load-path transform.</summary>
+    /// <summary>Split contiguous head slices directly into F32 destinations. The source belongs to the checkpoint.
+    /// KV callers discard the third return value, which aliases the second.</summary>
     public static (Tensor, Tensor, Tensor) SplitInterleavedWeight(Tensor fused, int k, int heads, int headDim)
     {
-        int w = heads * headDim, inDim = (int)fused.Shape[1];
-        Tensor[] outs = new Tensor[k];
-        float* fp = (float*)fused.DataPointer;
-        for (int t = 0; t < k; t++)
+        if (k is not (2 or 3) || heads <= 0 || headDim <= 0 || fused.Shape.Rank != 2
+            || fused.Shape[0] != checked((long)k * heads * headDim) || fused.Shape[1] <= 0)
+            throw new InvalidDataException($"Invalid interleaved projection {fused.Shape} for {k} streams of {heads} heads × {headDim}.");
+        int width = checked(heads * headDim), columns = checked((int)fused.Shape[1]);
+        int slice = checked(headDim * columns);
+        // Preserve the shared cast path for less common formats outside the shape memory profile.
+        using Tensor? converted = fused.DType == DType.F32 || fused.DType == DType.F16 || fused.DType == DType.BF16
+            ? null : TensorCasts.EnsureF32(fused);
+        Tensor source = converted ?? fused;
+        Tensor[] outputs = new Tensor[k];
+        try
         {
-            Tensor o = new(new TensorShape(w, inDim), DType.F32);
-            float* op = (float*)o.DataPointer;
-            for (int h = 0; h < heads; h++)
-                for (int d = 0; d < headDim; d++)
+            for (int t = 0; t < k; t++)
+            {
+                outputs[t] = new Tensor(new TensorShape(width, columns), DType.F32);
+                Span<float> destination = outputs[t].AsSpan<float>();
+                for (int h = 0; h < heads; h++)
                 {
-                    long src = ((long)(h * k * headDim + t * headDim + d)) * inDim;
-                    long dst = ((long)(h * headDim + d)) * inDim;
-                    new ReadOnlySpan<float>(fp + src, inDim).CopyTo(new Span<float>(op + dst, inDim));
+                    int start = checked((h * k + t) * slice);
+                    Span<float> target = destination.Slice(h * slice, slice);
+                    if (source.DType == DType.F16)
+                    {
+                        ReadOnlySpan<Half> values = source.AsReadOnlySpan<Half>().Slice(start, slice);
+                        for (int i = 0; i < slice; i++) target[i] = (float)values[i];
+                    }
+                    else if (source.DType == DType.BF16)
+                    {
+                        ReadOnlySpan<ushort> values = source.AsReadOnlySpan<ushort>().Slice(start, slice);
+                        for (int i = 0; i < slice; i++) target[i] = BFloat16Bits.ToFloat(values[i]);
+                    }
+                    else source.AsReadOnlySpan<float>().Slice(start, slice).CopyTo(target);
                 }
-            outs[t] = o;
+            }
+            return (outputs[0], outputs[1], k == 3 ? outputs[2] : outputs[1]);
         }
-        return (outs[0], outs[1], k > 2 ? outs[2] : outs[1]);
+        catch
+        {
+            foreach (Tensor? tensor in outputs) tensor?.Dispose();
+            throw;
+        }
     }
-
 }

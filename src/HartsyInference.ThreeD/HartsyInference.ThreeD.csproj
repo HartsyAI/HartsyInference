@@ -16,6 +16,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="HartsyInference.ThreeD.Tests" />
+    <InternalsVisibleTo Include="HartsyInference.Engine" />
   </ItemGroup>
 
   <!-- Idol's token positions: a 98,304-byte slice of speridlabs/idol's denoiser.safetensors (Apache-2.0), see IdolWeights. -->

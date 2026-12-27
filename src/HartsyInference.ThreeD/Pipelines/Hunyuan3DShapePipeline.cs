@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using HartsyInference.Core.Backends.Guidance;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
@@ -10,6 +11,7 @@ using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ThreeD.Geometry;
 using HartsyInference.ThreeD.Geometry.Ops;
 using HartsyInference.ThreeD.Models.Hunyuan3D;
+using HartsyInference.ThreeD.Models.Hunyuan3D.Paint;
 using HartsyInference.ThreeD.Pipelines.Requests;
 using HartsyInference.Vision.Dinov2;
 
@@ -24,7 +26,12 @@ public sealed unsafe class Hunyuan3DShapePipeline : ThreeDPipelineBase
     private readonly Hunyuan3DShapeVae _vae;
     private readonly Hunyuan3DConfig _cfg;
     private readonly bool _flashVdm;
-    private readonly List<IDisposable> _ownedLoaders = [];
+    private List<IDisposable> _owned = [];
+
+    /// <summary>Only file loads own their converted weights. Injected components and mapped views stay borrowed.</summary>
+    internal IEnumerable<Tensor> OwnedWeights() => _owned.Count == 0 ? [] :
+        _dino.EnumerateWeights().Concat(_dit.EnumerateWeights()).Concat(_vae.EnumerateWeights())
+            .Where(t => t.Device.IsCpu && t.OwnsMemory).Distinct<Tensor>(ReferenceEqualityComparer.Instance);
 
     /// <param name="flashVdm">Decode with FlashVDM hierarchical volume decoding; <paramref name="vae"/> must then be the turbo VAE.</param>
     public Hunyuan3DShapePipeline(
@@ -51,75 +58,115 @@ public sealed unsafe class Hunyuan3DShapePipeline : ThreeDPipelineBase
     {
         ArgumentNullException.ThrowIfNull(backend);
 
-        string[] files = Directory.Exists(modelPath)
-            ? Directory.GetFiles(modelPath, "*.safetensors", SearchOption.AllDirectories) : [modelPath];
-        if (files.Length == 0)
-            throw new FileNotFoundException($"No .safetensors found under '{modelPath}'.");
-        // The checkpoint's own config.yaml decides the architecture; a bare checkpoint without one is Hunyuan3D-2.
-        string weightsDir = Path.GetDirectoryName(Path.GetFullPath(files.OrderBy(f => f, StringComparer.Ordinal).First()))!;
-        string configPath = Path.Combine(weightsDir, "config.yaml");
-        Hunyuan3DConfig config = cfg ?? (File.Exists(configPath)
-            ? Hunyuan3DConfigFile.Parse(File.ReadAllText(configPath)) : Hunyuan3DConfig.Hunyuan3D2);
+        return LoadFromFiles(backend, Hunyuan3DShapeFiles.Resolve(modelPath, flashVdmVaeDir), cfg, dinoPreset);
+    }
 
-        List<IDisposable> loaders = [];
-        Dictionary<string, Tensor> all = [];
-        foreach (string f in files.OrderBy(s => s, StringComparer.Ordinal))
+    /// <summary>Loads the exact shard selection used for admission, even if the directory has changed.</summary>
+    internal static Hunyuan3DShapePipeline LoadFromFiles(
+        IBackend backend, Hunyuan3DShapeFiles files, Hunyuan3DConfig? cfg = null, Dinov2Preset? dinoPreset = null)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(files);
+        List<IDisposable> owned = [];
+        try
+        {
+            Hunyuan3DShapePipeline pipeline = LoadComponents(backend, files, cfg ?? files.ReadConfig(), dinoPreset, owned);
+            pipeline._owned = owned;
+            return pipeline;
+        }
+        catch
+        {
+            Release(owned, failed: true);
+            throw;
+        }
+    }
+
+    private static Hunyuan3DShapePipeline LoadComponents(IBackend backend, Hunyuan3DShapeFiles files, Hunyuan3DConfig config,
+        Dinov2Preset? dinoPreset, List<IDisposable> owned)
+    {
+        Dictionary<string, Tensor> Read(string path)
         {
             SafeTensorsLoader loader = new();
-            loader.Load(f);
-            loaders.Add(loader);
-            foreach ((string k, Tensor t) in loader.GetAllTensors()) all[k] = t;
+            // Load opens the mapping before validating the header. Even a malformed shard needs disposal.
+            owned.Add(loader);
+            loader.Load(path);
+            return loader.GetAllTensors();
         }
 
+        // DINO and Flux use only F32. Track conversions on lookup, before a later missing key
+        // can interrupt a multi-argument assignment (e.g. the four weights of each Flux MLP).
+        HunyuanPaintF32Weights F32(IReadOnlyDictionary<string, Tensor> source)
+        {
+            HunyuanPaintF32Weights weights = new(source);
+            owned.Add(weights);
+            return weights;
+        }
+
+        // The plain DiT and VAE need the original dtype for regrouping and splitting. Collect
+        // their direct allocations even if loading stops after only some fields are assigned.
+        HashSet<Tensor> seen = new(ReferenceEqualityComparer.Instance);
+        void Load(Action assign, Func<IEnumerable<Tensor>> weights)
+        {
+            bool complete = false;
+            try
+            {
+                assign();
+                complete = true;
+            }
+            finally
+            {
+                try
+                {
+                    foreach (Tensor tensor in weights())
+                        if (tensor.Device.IsCpu && tensor.OwnsMemory && seen.Add(tensor)) owned.Add(tensor);
+                }
+                catch (Exception) when (!complete) { /* Preserve the original component load error. */ }
+            }
+        }
+
+        Dictionary<string, Tensor> all = [];
+        foreach (string file in files.Files)
+            foreach ((string key, Tensor tensor) in Read(file))
+                all[key] = tensor;
         Hunyuan3DCheckpointConverter.ConvertedWeights w = Hunyuan3DCheckpointConverter.Convert(all);
         // Hunyuan3D-2 conditions on DINOv2-giant (1536-dim); 2.1 on DINOv2-large (1024-dim).
         Dinov2Preset dp = dinoPreset ?? (config.CondDim == 1024 ? Dinov2Preset.Large : Dinov2Preset.Giant);
-        Dinov2VisionEncoder dino = new(dp); dino.LoadWeights(w.Dinov2);
+        Dinov2VisionEncoder dino = new(dp);
+        dino.LoadWeights(F32(w.Dinov2));
         IHunyuan3DDenoiser dit;
         if (config.PlainDit is not null)
         {
             Hunyuan3DPlainDit plain = new(config);
-            plain.LoadWeights(w.Dit, halfWeights: backend.Device != DeviceKind.Cpu);
+            Load(() => plain.LoadWeights(w.Dit, halfWeights: backend.Device != DeviceKind.Cpu), plain.EnumerateWeights);
             dit = plain;
         }
         else
         {
             Hunyuan3DDit flux = new(config);
-            flux.LoadWeights(w.Dit);
+            flux.LoadWeights(F32(w.Dit));
             dit = flux;
         }
 
-        Hunyuan3DShapeVae vae;
-        if (flashVdmVaeDir is null)
-        {
-            vae = new(config);
-            vae.LoadWeights(w.ShapeVae);
-        }
-        else
-        {
-            // FlashVDM decodes with its own VAE checkpoint (a narrower geo decoder); the bundled one is never loaded.
-            string vaeYaml = Path.Combine(flashVdmVaeDir, "config.yaml"), vaeWeights = Path.Combine(flashVdmVaeDir, "model.fp16.safetensors");
-            if (!File.Exists(vaeYaml) || !File.Exists(vaeWeights))
-                throw new FileNotFoundException($"FlashVDM needs the turbo VAE (config.yaml and model.fp16.safetensors) in '{flashVdmVaeDir}'.");
-            SafeTensorsLoader vaeLoader = new();
-            vaeLoader.Load(vaeWeights);
-            loaders.Add(vaeLoader);
-            Dictionary<string, Tensor> vaeTensors = [];
-            foreach ((string k, Tensor t) in vaeLoader.GetAllTensors()) vaeTensors[k] = t;
-            vae = new Hunyuan3DShapeVae(Hunyuan3DConfigFile.ParseVae(File.ReadAllText(vaeYaml), config));
-            vae.LoadWeights(vaeTensors);
-        }
-
-        Hunyuan3DShapePipeline pipeline = new(backend, dino, dit, vae, config, flashVdm: flashVdmVaeDir is not null);
-        pipeline._ownedLoaders.AddRange(loaders);
-        return pipeline;
+        // FlashVDM decodes with a separate, narrower VAE instead of the bundled VAE.
+        Dictionary<string, Tensor> vaeTensors = files.VaeFile is null ? w.ShapeVae : Read(files.VaeFile);
+        Hunyuan3DShapeVae vae = new(files.ReadVaeConfig(config));
+        Load(() => vae.LoadWeights(vaeTensors), vae.EnumerateWeights);
+        return new(backend, dino, dit, vae, config, flashVdm: files.VaeFile is not null);
     }
 
     /// <inheritdoc/>
-    protected override void DisposeCore()
+    protected override void DisposeCore() => Release(_owned, failed: false);
+
+    private static void Release<T>(List<T> owned, bool failed) where T : IDisposable
     {
-        foreach (IDisposable d in _ownedLoaders) d.Dispose();
-        _ownedLoaders.Clear();
+        Exception? first = null;
+        for (int i = owned.Count - 1; i >= 0; i--)
+        {
+            try { owned[i].Dispose(); }
+            catch (Exception error) { first ??= error; }
+        }
+        owned.Clear();
+        if (!failed && first is not null) ExceptionDispatchInfo.Capture(first).Throw();
     }
 
     /// <summary>Generates a mesh from a single conditioning image; <paramref name="cancel"/> stops the denoising loop between steps and the VAE decode between chunks.</summary>
@@ -166,35 +213,48 @@ public sealed unsafe class Hunyuan3DShapePipeline : ThreeDPipelineBase
     /// <summary>DINOv2 tokens of each view (plus the view embedding when the checkpoint is multiview), concatenated in view order into <c>[1, views * tokens, condDim]</c>.</summary>
     private Tensor EncodeViews(IReadOnlyList<Hunyuan3DViewImage> views)
     {
-        Backend.PreloadWeights(_dino.EnumerateWeights());
         List<Tensor> tokens = [];
+        bool encodedAll = false;
         try
         {
+            Backend.PreloadWeights(_dino.EnumerateWeights());
             foreach (Hunyuan3DViewImage view in views.OrderBy(v => (int)v.View))
             {
-                Tensor pixels = _preprocessor.Preprocess(view.Rgb, view.Width, view.Height);
-                Tensor encoded = _dino.Encode(Backend, pixels);
-                pixels.Dispose();
+                Tensor encoded;
+                using (Tensor pixels = _preprocessor.Preprocess(view.Rgb, view.Width, view.Height))
+                    encoded = _dino.Encode(Backend, pixels);
+                tokens.Add(encoded);
                 if (_cfg.ViewCount > 1)
                 {
                     int count = (int)encoded.Shape[1], width = (int)encoded.Shape[2];
                     float[] embedding = Hunyuan3DViewEmbedding.Create((int)view.View, width);
-                    Tensor full = new(encoded.Shape, DType.F32);
+                    using Tensor full = new(encoded.Shape, DType.F32);
                     float* fp = (float*)full.DataPointer;
                     for (int t = 0; t < count; t++)
                         embedding.AsSpan().CopyTo(new Span<float>(fp + (long)t * width, width));
                     Tensor sum = new(encoded.Shape, DType.F32);
-                    Backend.Add(sum, encoded, full);
-                    encoded.Dispose(); full.Dispose();
-                    encoded = sum;
+                    try { Backend.Add(sum, encoded, full); }
+                    catch
+                    {
+                        tokens.Add(sum);
+                        throw;
+                    }
+                    tokens[^1] = sum;
+                    encoded.Dispose();
                 }
-
-                tokens.Add(encoded);
             }
+            encodedAll = true;
         }
         finally
         {
-            Backend.FreeWeights(_dino.EnumerateWeights());
+            try { Backend.FreeWeights(_dino.EnumerateWeights()); }
+            catch (Exception) when (!encodedAll) { /* Preserve the failed preload or encode. */ }
+            catch
+            {
+                Release(tokens, failed: true);
+                throw;
+            }
+            if (!encodedAll) Release(tokens, failed: true);
         }
 
         if (tokens.Count == 1)
@@ -202,8 +262,17 @@ public sealed unsafe class Hunyuan3DShapePipeline : ThreeDPipelineBase
         int condDim = (int)tokens[0].Shape[2];
         long total = tokens.Sum(t => t.Shape[1]);
         Tensor joined = new(new TensorShape(1, total, condDim), DType.F32);
-        Backend.Concat(joined, [.. tokens], 1);
-        foreach (Tensor t in tokens) t.Dispose();
+        try
+        {
+            Backend.Concat(joined, [.. tokens], 1);
+            Release(tokens, failed: false);
+        }
+        catch
+        {
+            tokens.Add(joined);
+            Release(tokens, failed: true);
+            throw;
+        }
         return joined;
     }
 
