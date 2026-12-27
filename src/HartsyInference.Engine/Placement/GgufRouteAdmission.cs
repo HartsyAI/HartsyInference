@@ -18,7 +18,7 @@ internal static class GgufRouteAdmission
         int tensorParallelDegree, TextRequest request, TextDeviceSlot? warm = null, Func<int, string?>? cudaRefusal = null)
     {
         string? unsupported = Validate(path, architecture, device, stages, tensorParallelDegree, request, warm);
-        bool split = stages.Count >= 2 && !TextService.SingleDeviceOnly(architecture) && architecture != MossVlConfig.ModelType;
+        bool split = stages.Count >= 2 && !TextService.SingleDeviceOnly(architecture);
         if (split)
         {
             foreach (string stage in stages) TextPlacementProbe.RequireCudaKernels(stage, cudaRefusal);
@@ -63,7 +63,7 @@ internal static class GgufRouteAdmission
             throw new ArgumentException($"The first GGUF stage must run on {primary}.");
         // Engine-wide layer placement may be best-effort for a one-device loader. A composite
         // explicitly requests every stage, and configured TP ranks must never turn into layers.
-        bool singleOnly = TextService.SingleDeviceOnly(architecture) || moss;
+        bool singleOnly = TextService.SingleDeviceOnly(architecture);
         bool tp = multi && tensorParallelDegree > 1;
         if (tp && (composite || stages.Count != tensorParallelDegree))
             throw new NotSupportedException($"Tensor parallelism requires {tensorParallelDegree} configured ranks. Omit the composite selector or disable tensor parallelism for a layer split.");

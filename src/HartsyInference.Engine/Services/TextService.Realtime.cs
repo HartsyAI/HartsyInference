@@ -20,10 +20,11 @@ public sealed partial class TextService
     {
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(request);
-        TextRequest load = ResolveMemory(new TextRequest
+        cancel.ThrowIfCancellationRequested();
+        TextRequest load = ResolveAuto(spec.LocalPath, new TextRequest
         {
             Messages = [], Device = request.Device, LowVramQuant = request.LowVramQuant, WeightPrecision = request.WeightPrecision,
-        }, _engine.MemoryPolicy, PrimaryDeviceKey());
+        }, preview: false);
         string deviceKey = NormalizeDeviceKey(load.Device);
         TextDeviceSlot slot = _slots.GetOrAdd(deviceKey, static _ => new TextDeviceSlot());
         await slot.Lock.WaitAsync(cancel).ConfigureAwait(false);
@@ -34,8 +35,9 @@ public sealed partial class TextService
                 if (slot.HasLeases && ReplacesLoadedModel(slot, spec.LocalPath) && !slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds)))
                     throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadWaitSeconds}s; retry.");
                 using IDisposable gate = DeviceGate.AcquireAllOrdinals(LoadGateOrdinalsFor(slot, deviceKey, spec.LocalPath, load.Memory), cancel);
-                LoadInto(slot, deviceKey, spec, load);
+                LoadInto(slot, deviceKey, spec, load, cancel);
             }, cancel).ConfigureAwait(false);
+            cancel.ThrowIfCancellationRequested();
             if (slot.MossVl is not { } runtime)
                 throw new NotSupportedException(
                     $"Live vision sessions are served for MOSS-VL-Realtime; '{spec.Requested}' is not a streaming vision-language model.");
@@ -59,7 +61,9 @@ public sealed partial class TextService
                 c => DeviceGate.AcquireAllOrdinals(ordinals, c));
             try
             {
+                cancel.ThrowIfCancellationRequested();
                 session.Start(request.SystemPrompt, request.InitialPrompt);
+                cancel.ThrowIfCancellationRequested();
             }
             catch
             {

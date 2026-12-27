@@ -27,10 +27,13 @@ namespace HartsyInference.Engine.Services;
 /// <summary>Opens a Hugging Face safetensors directory for the Text path; the host reference models (DeepSeek-V4.1, ERNIE-5.5, Maxwell, Kimi K3.1, Hy4 Flash, glm5_next), stateful families (LFM3, Spark-X) and MiniMax-M3 are recognised.</summary>
 internal static class HfTextDirectoryLoader
 {
+    internal static bool IsSingleDeviceVision(string? type) =>
+        type is LLM.Models.MossVl.MossVlConfig.ModelType or LLM.Models.DeepseekOcr.DeepseekOcrConfig.ModelType;
+
     /// <summary>Check the actual directory executor before a warm return or replacement. Returns true for
     /// the dedicated CPU routes whose admission is handled by <see cref="ValidateHostRoute"/>.</summary>
     internal static bool ValidateDirectoryPolicy(HfCheckpointInfo info, MemoryPolicy limits, string device,
-        string? placement, IReadOnlyList<string> stages, Func<int, string?> cudaRefusal)
+        string? placement, IReadOnlyList<string> stages, Func<int, string?> cudaRefusal, int tensorParallelDegree = 1)
     {
         IReadOnlyList<string> selectors = device.Contains('+') ? device.Split('+') : stages.Count >= 2 ? stages : [device];
         string[] keys = [.. selectors.Select(BackendFactory.CanonicalDeviceKey)];
@@ -41,6 +44,14 @@ internal static class HfTextDirectoryLoader
         if (limits.PrimaryDevice is string primary && keys[0] != primary)
             throw new ArgumentException($"The first directory stage must run on {primary}.");
         if (ValidateHostRoute(info, limits, device, placement)) return true;
+        // These loaders have no rank executor. The engine's layer hints are best effort only.
+        if (split && (IsSingleDeviceVision(info.ModelType) || IsStatefulFamily(info) || IsNanbeige(info)))
+        {
+            if (device.Contains('+') || tensorParallelDegree > 1 || limits.AllowFallback == false || IsNanbeige(info))
+                throw new NotSupportedException($"The {info.ModelType} directory has no split executor. Select one device.");
+            if (device == "cpu")
+                throw new ArgumentException("CPU execution cannot use GPU stages. Select CPU without a split.");
+        }
 
         // ERNIE's split preloads every routed expert. Its single GPU path and Maxwell instead upload
         // mapped experts on demand. A GPU selector alone cannot establish a resident execution path.

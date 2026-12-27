@@ -56,6 +56,17 @@ public static class TextPlacementProbe
         CudaRefusal(gpu) is string reason
             ? new TextPlacement(mode, false, [$"cuda:{gpu.Ordinal}"], 0, 0, gpu.FreeMemoryBytes, reason) : null;
 
+    /// <summary>Only Auto's candidate search may move on when a GPU cannot be probed. A selected primary must be visible.</summary>
+    internal static TextPlacement UnavailablePrimary(string key, TextPlacementMode mode, bool autoCandidate, string? detail, string? cpuRejection = null)
+    {
+        string reason = $"CUDA device '{key}' was not found; no placement can be planned." +
+            (detail is null ? string.Empty : $" {detail}");
+        TextPlacement failed = IncludeCpuRejection(new TextPlacement(mode, false, [key], 0, 0, 0, reason)
+            { TelemetryMissing = true }, cpuRejection);
+        if (!autoCandidate || mode != TextPlacementMode.Auto) throw new HartsyInferenceException(failed.Reason);
+        return failed;
+    }
+
     /// <summary>An allowlist can lose an optional GPU. Dropping a named rank would silently remap a forced split.</summary>
     internal static bool AllowsCudaStage(GpuTopologyInfo gpu, bool required)
     {
@@ -64,9 +75,32 @@ public static class TextPlacementProbe
         return false;
     }
 
+    /// <summary>Preserve rank order. Only an unweighted allowlist permits dropping unavailable or incompatible stages.</summary>
+    internal static IEnumerable<GpuTopologyInfo> AllowedCudaStages(MemoryPolicy policy, string primary, bool requireAllDevices,
+        Func<int, GpuTopologyInfo?> probe)
+    {
+        bool required = requireAllDevices || policy.SplitRatios is not null;
+        foreach (string key in policy.Devices ?? [])
+        {
+            if (key == primary) continue;
+            if (BackendFactory.Kind(key) != "cuda")
+            {
+                if (required) throw new NotSupportedException("A CUDA split requires CUDA devices.");
+                continue;
+            }
+            if (probe(BackendFactory.ParseOrdinal(key)) is not GpuTopologyInfo gpu)
+            {
+                if (required) throw new ArgumentException($"Device {key} is unavailable.");
+                continue;
+            }
+            if (AllowsCudaStage(gpu, required)) yield return gpu;
+        }
+    }
+
     /// <summary>Projects actual request settings before the loader constructs a backend.</summary>
     internal static TextPlacement PlanGguf(string path, string deviceKey, TextPlacementMode mode, int contextTokens,
-        bool includeRedundantSplits, TextRequest? request, MemoryPolicy policy, IBackend? singleBackend = null, bool requireAllDevices = false, long replaceable = 0)
+        bool includeRedundantSplits, TextRequest? request, MemoryPolicy policy, IBackend? singleBackend = null,
+        bool requireAllDevices = false, long replaceable = 0, bool autoCandidate = false)
     {
         using GgufLoader probe = new();
         probe.Load(path, reuseHeaders: true);
@@ -200,8 +234,8 @@ public static class TextPlacementProbe
         int primary = BackendFactory.ParseOrdinal(deviceKey);
         CudaContext.EnsureProvisioned();
         if (CudaTopology.ProbeDevice(primary) is not GpuTopologyInfo first)
-            throw new HartsyInferenceException($"CUDA device '{deviceKey}' was not found; no placement can be planned." +
-                (CudaContext.LastUnavailableReason is { } why ? $" {why}" : string.Empty));
+            return UnavailablePrimary(deviceKey, mode, autoCandidate && !requireAllDevices && policy.PrimaryDevice is null,
+                CudaContext.LastUnavailableReason, request?.CpuRejection);
         if (UnsupportedPrimary(first, mode) is { } unsupported)
             return IncludeCpuRejection(unsupported, request?.CpuRejection);
         List<TextPlacementDevice> devices = [Read(first)];
@@ -278,16 +312,10 @@ public static class TextPlacementProbe
             || (arch == SsmLanguageModel.Qwen4GgufArchitecture && EngineKnobs.Qwen4ExpertCacheMb.Value >= 0 && mode == TextPlacementMode.Auto && single.Feasible)
             || (mode == TextPlacementMode.Auto && single.Feasible && single.Mode == TextPlacementMode.Gpu))
             return single;
-        if (policy.Devices is { } allowed)
+        if (policy.Devices is not null)
         {
-            foreach (string key in allowed)
-            {
-                if (key == deviceKey) continue;
-                if (BackendFactory.Kind(key) != "cuda") throw new NotSupportedException("A CUDA split requires CUDA devices.");
-                if (CudaTopology.ProbeDevice(BackendFactory.ParseOrdinal(key)) is not GpuTopologyInfo gpu)
-                    throw new ArgumentException($"Device {key} is unavailable.");
-                if (AllowsCudaStage(gpu, requireAllDevices || policy.SplitRatios is not null)) devices.Add(Read(gpu));
-            }
+            foreach (GpuTopologyInfo gpu in AllowedCudaStages(policy, deviceKey, requireAllDevices, CudaTopology.ProbeDevice))
+                devices.Add(Read(gpu));
         }
         else
         {

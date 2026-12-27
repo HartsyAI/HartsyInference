@@ -109,7 +109,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             TextDeviceSlot? current = service.SlotFor(selector);
             VramTier tier = TextTier(request.Vram, current is not null && current.LoadedPath == spec.LocalPath ? current.Backend : null);
             if (HfTextDirectoryLoader.ValidateDirectoryPolicy(directory, limits, selector, text.Placement,
-                service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal))
+                service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree))
             {
                 if (directory.ModelType == DeepSeekV41Config.ModelType)
                     return Task.FromResult(TextFit(spec.LocalPath, tier, limits));

@@ -70,7 +70,7 @@ public sealed partial class TextService
     /// <summary>Loads a DeepSeek-OCR-family checkpoint folder onto <paramref name="slot"/>. Caller has already unloaded what the slot held.</summary>
     private void LoadDeepseekOcr(TextDeviceSlot slot, string deviceKey, string path, TextRequest request)
     {
-        IBackend backend = BackendForSingleDeviceLoad(slot, ref deviceKey, request, "Unlimited-SVG");
+        IBackend backend = BackendForSingleDeviceLoad(slot, deviceKey, request, "Unlimited-SVG");
         // The CPU keeps every projection as F32, twice the BF16 shards; the model is 6.7 GB on disk.
         if (backend is Core.Backends.Cpu.CpuBackend)
             EnsureRamHeadroomForWidenedShardsOnCpu(path, ReadAvailableMemoryKb(), "Unlimited-SVG", widen: 2, "Use a GPU device.");

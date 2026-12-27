@@ -6,6 +6,7 @@ using HartsyInference.Cuda;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
+using HartsyInference.ModelAssets.Checkpoints;
 
 namespace HartsyInference.Engine.Services;
 
@@ -26,13 +27,16 @@ public sealed partial class TextService
         ValidateCpuSelection(input.Device, _engine.RequestedBackend, device, policy);
         if (input.Device is not null || policy.PrimaryDevice is not null || device.Contains('+')
             || BackendFactory.HasExplicitOrdinal(_engine.RequestedBackend) || BackendFactory.Kind(device) != "cuda"
-            || _engine.Placement.ShardDevices.Count > 1 || _engine.Placement.TensorParallelDegree > 1
+            || _engine.Placement.TensorParallelDegree > 1
             || TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value) != TextPlacementMode.Auto
-            || path is null || !path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
+            || path is null)
             return request;
+        if (_engine.Placement.ShardDevices.Count > 1)
+            return ResolveVisionShard(path, request, device, policy, preview);
+        if (!path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return request;
         string architecture = PeekArchitecture(path);
         bool hybrid = HybridMemoryProfile.Handles(architecture);
-        if (!hybrid && (SingleDeviceOnly(architecture) || architecture == LLM.Models.MossVl.MossVlConfig.ModelType)) return request;
+        if (!hybrid && SingleDeviceOnly(architecture)) return request;
         bool cpu = BackendFactory.Kind(_engine.RequestedBackend) == "auto" && policy.AllowsCpuCompute && policy.AllowsCpuFallback
             && (hybrid || CpuTransformerAdmission.Supports(architecture, path, request));
         if (!cpu && policy.Devices is { Count: 1 }) return request;
@@ -66,12 +70,34 @@ public sealed partial class TextService
         return request with { Device = "cpu", AutoFallbackReason = best.Reason };
     }
 
+    /// <summary>Keep the historical first-stage preference for unpinned MOSS-VL and Unlimited-SVG.
+    /// Resolve it before locking so the slot, gate, capability probe and backend name the same GPU.</summary>
+    private TextRequest ResolveVisionShard(string path, TextRequest request, string device, MemoryPolicy policy, bool preview)
+    {
+        if (!policy.AllowsMultiGpu || policy.AllowFallback == false) return request;
+        string[] stages = ResolveShardDevices(device);
+        if (stages.Length < 2 || stages.Any(static key => !BackendFactory.IsValidSelector(key) || BackendFactory.Kind(key) != "cuda"))
+            return request;
+        string first = BackendFactory.CanonicalDeviceKey(stages[0]);
+        if (first == device) return request;
+        bool vision = Directory.Exists(path)
+            ? HfTextDirectoryLoader.IsSingleDeviceVision(HfCheckpointDirectory.TryProbe(path)?.ModelType)
+            : path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && File.Exists(path)
+                && PeekArchitecture(path) == LLM.Models.MossVl.MossVlConfig.ModelType;
+        if (!vision) return request;
+        string[] keys = stages.Select(BackendFactory.CanonicalDeviceKey).ToArray();
+        if (keys.Distinct().Count() != keys.Length) throw new ArgumentException("A split needs distinct devices.");
+        foreach (string key in keys) MemoryDevices.RequireAllowed(key, policy);
+        if (!preview) Logs.Warning($"[TextService] This vision-language model loads on one device. Using '{first}' only.");
+        return request with { Device = first };
+    }
+
     /// <summary>A warm slot must satisfy this request's policy, context and incremental costs. A busy slot
     /// remains queued on its current device and is checked again under the slot lock before execution.</summary>
     private TextPlacement AutoCandidate(string key, string path, TextRequest request, MemoryPolicy policy)
     {
         if (!_slots.TryGetValue(key, out TextDeviceSlot? slot) || slot.LoadedPath != path || slot.PlannedPlacement is not { } loaded)
-            return PreviewSlot(key, path, request);
+            return PreviewSlot(key, path, request, autoCandidate: true);
         try
         {
             ValidateReuse(loaded, policy, request);
@@ -129,7 +155,7 @@ public sealed partial class TextService
     }
 
     /// <summary>Consult an idle slot without waiting behind a generation. Never credit another engine or a global pool.</summary>
-    internal TextPlacement PreviewSlot(string key, string path, TextRequest request, IBackend? backend = null)
+    internal TextPlacement PreviewSlot(string key, string path, TextRequest request, IBackend? backend = null, bool autoCandidate = false)
     {
         long replaceable = 0;
         if (BackendFactory.Kind(key) == "cuda" && _slots.TryGetValue(key, out TextDeviceSlot? slot) && slot.Lock.Wait(0))
@@ -143,7 +169,7 @@ public sealed partial class TextService
                 slot.Lock.Release();
             }
         }
-        return PlanPlacement(key, path, request, backend, replaceable);
+        return PlanPlacement(key, path, request, backend, replaceable, autoCandidate);
     }
 
     /// <summary>Only a uniquely owned backend of the model being replaced can contribute measured cache bytes.</summary>

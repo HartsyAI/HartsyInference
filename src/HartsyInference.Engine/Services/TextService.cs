@@ -913,11 +913,12 @@ public sealed partial class TextService : ITextService, IDisposable
         return (plan, offloaded, expertBudgets, perLayerDense, perLayerExpert, headBytes);
     }
 
-    /// <summary>Architectures that load on one device only: the state-space models without a layer split and the looped decoders,
+    /// <summary>Architectures that load on one device only: MOSS-VL, the state-space models without a layer split and the looped decoders,
     /// neither of which has a layer-split or tensor-parallel path. <c>qwen4exp</c> is an SSM architecture but splits its layers
     /// (<see cref="SsmLanguageModel.SupportsLayerSplit"/>), so it is not single-device-only.</summary>
     internal static bool SingleDeviceOnly(string architecture) =>
-        (SsmLanguageModel.IsSsmArchitecture(architecture) && !SsmLanguageModel.SupportsLayerSplit(architecture))
+        architecture == LLM.Models.MossVl.MossVlConfig.ModelType
+        || (SsmLanguageModel.IsSsmArchitecture(architecture) && !SsmLanguageModel.SupportsLayerSplit(architecture))
         || LoopedLanguageModel.IsLoopedArchitecture(architecture)
         || GgufConfigFactory.RunsLayersInLoops(architecture);
 
@@ -2018,10 +2019,8 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Loads a Nanbeige directory on one device as a looped-stack transformer. It decodes through the sequential pipeline only (a looped stack has no batched or graph decode), so the slot has no scheduler.</summary>
     private void LoadNanbeigeDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path)
     {
-        if (slot.ExtraStageBackends is not null)
-            DisposeStageBackends(slot);
         RequireSingleDeviceNanbeige(deviceKey);
-        IBackend backend = slot.Backend ??= CreateBackendFor(deviceKey);
+        IBackend backend = SingleDeviceBackend(slot, deviceKey);
         // The CPU path widens the BF16 weights to F32, which is twice the shards' size in host memory.
         if (backend.Device.IsCpu) EnsureRamHeadroomForWidenedShards(path);
         GgufLanguageModel model = HfTextDirectoryLoader.LoadNanbeige(checkpoint, widenToF32: backend.Device.IsCpu);
@@ -2048,10 +2047,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Loads a stateful-family directory (LFM3, Spark-X) into the slot's SSM-style model, which carries its own state and KV cache, on the requested device.</summary>
     private void LoadStatefulDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path)
     {
-        // A layer-split GGUF leaves its last stage as the slot backend; a single-device load must not reuse it.
-        if (slot.ExtraStageBackends is not null)
-            DisposeStageBackends(slot);
-        IBackend backend = slot.Backend ??= CreateBackendFor(deviceKey);
+        IBackend backend = SingleDeviceBackend(slot, deviceKey);
         slot.SsmModel = HfTextDirectoryLoader.LoadStateful(checkpoint);
         slot.SsmPipeline = new SsmGenerationPipeline(slot.SsmModel.Model, slot.SsmModel.Tokenizer, backend, slot.SsmModel.Template);
         slot.PreloadRedundantWeightSplitsApplied = null;
@@ -2095,7 +2091,7 @@ public sealed partial class TextService : ITextService, IDisposable
         return plan;
     }
 
-    private void LoadInto(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, CancellationToken cancel = default)
+    private void LoadInto(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, CancellationToken cancel)
     {
         MemoryPolicy policy = request.Memory ?? MemoryPolicy.Resolve(_engine.MemoryPolicy, null);
         request = request with { Memory = policy };
@@ -2300,7 +2296,7 @@ public sealed partial class TextService : ITextService, IDisposable
         if (ProbeHfDirectory(path) is { } hfCheckpoint)
         {
             HfTextDirectoryLoader.ValidateDirectoryPolicy(hfCheckpoint, policy, deviceKey, request.Placement,
-                ResolveShardDevices(deviceKey), BackendFactory.CudaKernelRefusal);
+                ResolveShardDevices(deviceKey), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree);
             if (string.Equals(hfCheckpoint.ModelType, LLM.Models.DeepseekOcr.DeepseekOcrConfig.ModelType, StringComparison.Ordinal) && DeepseekOcrRuntime.Recognizes(path))
             {
                 if (KeepsLoadedModel(slot, path, hfDirectory: true))
@@ -2365,8 +2361,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 Logs.Debug($"[TextService] CPU memory profile unavailable. {unsupported.Message}");
             }
         }
-        else if ((hybrid && deviceKey == "cpu") || ((hybrid || !singleDeviceOnly)
-            && architecture0 != LLM.Models.MossVl.MossVlConfig.ModelType && PlacementApplies(deviceKey, path)))
+        else if ((hybrid && deviceKey == "cpu") || ((hybrid || !singleDeviceOnly) && PlacementApplies(deviceKey, path)))
             placement = PlanPlacement(deviceKey, path, request, replaceable: replaceable);
         if (placement is { Feasible: false }) throw new HartsyInferenceException(placement.Reason);
         TextPlacement? hybridPlan = hybrid ? placement : null;
@@ -2462,11 +2457,7 @@ public sealed partial class TextService : ITextService, IDisposable
             deviceKey = fallbackDevice;
             buildSelector = fallbackDevice;
         }
-        // A planned split leaves its stage backends on this slot, and its last stage may be another GPU; a single-device load
-        // must not reuse them.
-        if (slot.ExtraStageBackends is not null)
-            DisposeStageBackends(slot);
-        IBackend backend = slot.Backend ??= CreateBackendFor(buildSelector);
+        IBackend backend = SingleDeviceBackend(slot, buildSelector);
         MemoryDevices.ValidateBackend(backend, policy);
         ApplyCacheWeightCastsOverride(slot, request, [backend], placement?.CacheWeightCasts.HasValue == true);
         // A backend that cannot read quantized weights needs them dequantized on the way in. Asking the backend
@@ -2631,12 +2622,29 @@ public sealed partial class TextService : ITextService, IDisposable
             ? placement.Devices.Select(GateOrdinalFor)
             : GateOrdinalsFor(deviceKey);
 
-    /// <summary>The ordinals a load gates. A load the placement planner decides may land on any CUDA device, so it gates them
-    /// all for the load; generations afterwards gate only the devices the model ended up on.</summary>
-    private IEnumerable<int> LoadGateOrdinalsFor(TextDeviceSlot slot, string deviceKey, string? path, MemoryPolicy? policy)
+    /// <summary>A replacement can retire a split on different devices from the incoming model. Gate both sets until
+    /// the switch completes. DeviceGate acquires each ordinal only once.</summary>
+    internal IEnumerable<int> LoadGateOrdinalsFor(TextDeviceSlot slot, string deviceKey, string? path, MemoryPolicy? policy)
     {
-        if (path is null || !PlacementApplies(deviceKey, path) || KeepsLoadedModel(slot, path, hfDirectory: false))
+        if (path is null || KeepsLoadedModel(slot, path, hfDirectory: Directory.Exists(path)))
             return GateOrdinalsFor(slot, deviceKey);
+        HashSet<int> ordinals = [.. IncomingGateOrdinalsFor(deviceKey, path, policy)];
+        if (slot.PlannedPlacement is { Devices.Count: > 1 } previous)
+            ordinals.UnionWith(previous.Devices.Select(GateOrdinalFor));
+        // Failed splits can leave stage backends parked after the plan has been cleared.
+        if (slot.Backend?.Device is { IsGpu: true } held) ordinals.Add(held.Ordinal);
+        if (slot.ExtraStageBackends is { } stages)
+        {
+            foreach (IBackend stage in stages)
+                if (stage.Device is { IsGpu: true } device) ordinals.Add(device.Ordinal);
+        }
+        return ordinals;
+    }
+
+    /// <summary>The placement planner may land on any allowed CUDA device, so gate them for the load.</summary>
+    private IEnumerable<int> IncomingGateOrdinalsFor(string deviceKey, string path, MemoryPolicy? policy)
+    {
+        if (!PlacementApplies(deviceKey, path)) return GateOrdinalsFor(deviceKey);
         int primary = GateOrdinalFor(deviceKey);
         if (policy is { AllowsMultiGpu: false } or { Mode: "gpu" or "offload" }) return [primary];
         if (policy?.Devices is { } allowed) return allowed.Select(GateOrdinalFor).Append(primary).Distinct();
@@ -2650,7 +2658,7 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             // A driver failure surfaces from the planner, with its message, rather than from building the gate.
             Logs.Debug($"[TextService] Device count unavailable for the load gate: {ex.Message}");
-            return GateOrdinalsFor(slot, deviceKey);
+            return GateOrdinalsFor(deviceKey);
         }
         return [primary, .. Enumerable.Range(0, count).Where(o => o != primary)];
     }
@@ -2664,10 +2672,11 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>Plans where the GGUF at <paramref name="path"/> runs, from its header and the devices' free memory now. The
     /// request's own device comes first; the other CUDA devices follow, most free memory first.</summary>
-    internal static TextPlacement PlanPlacement(string deviceKey, string path, TextRequest request, IBackend? backend = null, long replaceable = 0) =>
+    internal static TextPlacement PlanPlacement(string deviceKey, string path, TextRequest request, IBackend? backend = null,
+        long replaceable = 0, bool autoCandidate = false) =>
         TextPlacementProbe.PlanGguf(path, deviceKey, TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value),
             PlannedContextTokens(request), request.PreloadRedundantWeightSplits ?? true, request, request.Memory ?? new MemoryPolicy(), backend,
-            replaceable: replaceable) with
+            replaceable: replaceable, autoCandidate: autoCandidate) with
         {
             ReplaceableDeviceBytes = replaceable, AdmissionPolicy = request.Memory, AutoCandidates = request.AutoCandidates,
         };
@@ -2772,6 +2781,9 @@ public sealed partial class TextService : ITextService, IDisposable
         string[] shard = ResolveShardDevices(deviceKey);
         if (shard.Length >= 2)
         {
+            // A loader without a split executor can still run on the pinned primary, even if the
+            // configured stage list omits it. DeviceGate deduplicates ordinals before acquiring them.
+            if (!deviceKey.Contains('+')) yield return GateOrdinalFor(deviceKey);
             foreach (string device in shard)
             {
                 yield return GateOrdinalFor(device);
