@@ -785,6 +785,8 @@ Wan's text projection flattens all leading dimensions. A sliced prompt shaped `[
 | 5 | 2 | 1,150,156,800 | 39,936,000 | 14,327,385,856 |
 | 81 | 21 | 12,076,646,400 | 130,990,080 | 25,344,929,536 |
 
+At `33721e0a2` the local FastFrames-S archive produced both exact cold minima above in CLI previews. Five frames returned an unknown full peak. For 81 frames, 19.06 GiB of host room was 4.54 GiB short of the known minimum. At a 1 GiB RAM limit the five-frame preview and generation request both reported a 12.34 GiB deficit before any output. These are header and refusal checks.
+
 The checked-in two-layer fixture ran on CPU with three latents. A sliced eight-token prompt and a flat prompt produced the same nine RGB frames, both with text K/V retained and when the optional reservation was denied. The first write accounted for two 36,864-byte pairs, or four pairs with forced staging. Injected refusals before allocation and before the second latent allowed a clean retry. The completed retry returned identical RGB bytes to the original pipeline in both modes. Separate fake-transfer tests injected partial pin allocation, upload, wait, fence and free failures. Unconfirmed transfers keep both buffers and pin charges until the same backend drains them. These checks did not exercise a CUDA driver failure or run a full S or L clip.
 
 #### Component load measurements
@@ -843,6 +845,22 @@ The subsequent CPU-only replay returned host byte estimates for all 41 images an
 For the local `v1-5-pruned-emaonly-fp16.safetensors`, the engine forecast 492,241,920 bytes for the 196 CLIP-L conversions and a retained 2,132,696,762-byte mapping. The default forecast distinguishes anonymous copies from mapped pages. With a 1 MiB RAM cap both the 512 by 512 preview and the one-step generation request refused the 469.44 MiB of copies before construction. The CPU convolution cache and generation peak remain unverified. The model-free test checks mandatory storage against the encoder's actual tensor ownership. The [earlier CUDA run](CUDA.md) used a separate workload.
 
 A separate uncapped CPU run generated a 128 by 128 PNG in 68.143 s using one step, CFG 1 and seed 42. The worker peaked at 5,294,374,912 bytes of working set and 3,196,813,312 sampled private bytes. The one-step image was noisy. This run checks construction and execution only. The working set exceeded the CLIP copies plus file mapping by 2,669,436,230 bytes. That difference includes the process, kernel copies and workspace. It does not isolate activation memory.
+
+## DINOv2 standalone CPU admission
+
+The December 27 inventory contained three local F32 encoders. The CPU CLI at `062e988dd` used their raw paths and a 64 MiB RAM reserve. Each uncapped preview returned a resident forecast. With a 1 GiB limit the preview and vision request reported the same deficit for each checkpoint and wrote no embedding. These are real header checks and intentional refusals. The estimates cover a single embedding, excluding the caller's input image, process startup and driver memory.
+
+| Local checkpoint | Header tensors | Tokens | Borrowed weights, bytes | Additional commit, bytes | Physical peak, bytes | Deficit at 1 GiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Omni Large | 439 | 1,370 | 1,217,470,464 | 69,140,912 | 1,286,611,376 | 203.01 MiB |
+| Paint 2.1 Giant | 727 | 1,370 | 4,545,916,928 | 122,450,352 | 4,668,367,280 | 3,428.10 MiB |
+| SAM 3D Large with registers | 344 | 1,374 | 1,217,486,848 | 69,321,136 | 1,286,807,984 | 203.20 MiB |
+
+The pretraining mask is unused. The hub file has four registers and 24 fused QKV weights of shape `[3072, 1024]`. Three row views borrow each source. The Giant file has 40 SwiGLU input weights of shape `[8192, 1536]`. During splitting, the projection and both halves coexist with the residuals and normalization output. Each workspace includes a 4 MiB allowance. The Small, Base and mixed-precision cases use synthetic headers. None of these CPU estimates verifies a GPU budget.
+
+The automated service tests check failure before conversion, cancellation after conversion and cancellation while queued for a GPU. They reopen failed mappings exclusively on Windows. The allocation tests inject failures during projection, attention, output, activation and intermediate feature collection. Run `Dinov2MemoryIntegrationTests` with `HARTSY_DINOV2_EMBED` pointing to an installed file for an independent cold and warm CPU comparison.
+
+At `c644df548` the offline vision and reservation filters passed 172 cases. Six skipped, including the real symbolic-link change on this Windows host. The injected link resolver detected a target switch with identical size and write time, then a size change behind an unchanged link. The SAM 3 loader released its runner without forwarding when the file changed during construction. The stamp uses resolved path, size and last write time. It cannot detect an edit preserving all three. A separate test retired RAM or commit claims during a DINO probe. After one retry a one-byte shortfall was still detected. Repeated overlap was deducted before judging outstanding reservations.
 
 ## DINOv3 CPU admission
 

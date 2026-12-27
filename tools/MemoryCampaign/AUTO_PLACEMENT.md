@@ -57,7 +57,7 @@ Preview, reuse, replacement and lease checks now compare absolute checkpoint pat
 | SeedVR2 restoration | Both restore routes enforce the device policy, validate companion paths and preserve explicit target areas. For official ZIP archives, account for the largest live combination of the source, reorder buffer, F16 outputs and subsequent CPU F32 copies. Plain safetensors separate mapped and converted weights. Release the VAE and DiT phases on failure. | No full local checkpoint. The host check is a minimum. Legacy pickles, quantized repacks, optional packing, activation peaks and CPU video buffers need measurement. GPU restoration requires staged host weights. Hard limits remain unsupported. |
 | SAM 3 | CPU admission includes source copies, known backbone widening, four RoPE tables and the larger of ZIP reordering and preprocessing scratch. A matching checkpoint and threshold can reuse a runner. Releasing it disposes owned casts. | Full forward and output-mask peaks remain unknown. Hard RAM limits are rejected. [Earlier CPU pipeline tests](VERIFICATION.md#sam-3-on-cpu) are separate from CLI coverage. |
 | BiRefNet | Standalone CPU previews and execution use the checkpoint and the input grid. Checks cover folded weights, conversions, decoder joins, the V2 gate and mode-specific output. Matting is the assumed preview operation. | The full forward peak remains unknown. A hard upper limit cannot be guaranteed. GPU and embedded vision consumers need separate profiles. |
-| Vision and embeddings | Primary-device services check GPU allowlists, CPU execution and fallback before loading. Generative perception forwards memory settings to its image pipeline. | DINOv3 ViT-S/16, B/16 and L/16 have single-image CPU profiles. S and B use local path detection and have synthetic header tests only. The named ViT-L/16 selector stays strict. DA3 Small and Base support joint-view CPU minima. Mono and Metric Large cover one image. These DA3 checks require F32 safetensors. Their full process and GPU peaks are unknown. Hard limits that cannot be checked get an unsupported diagnostic. |
+| Vision and embeddings | Primary-device services check GPU allowlists, CPU execution and fallback before loading. Generative perception forwards memory settings to its image pipeline. | [DINOv2 CPU](VERIFICATION.md#dinov2-standalone-cpu-admission) covers HF Small through Giant and the F32 hub Large checkpoint with four registers. Its GPU peak remains unknown. Warm DINO admission still budgets all borrowed F32 pages because the mapping alone does not establish residency. This can overstate the incremental demand when active mapped pages have already reduced the free reading. DINOv3 ViT-S/16, B/16 and L/16 have single-image CPU profiles. S and B use local path detection and have synthetic header tests only. The named ViT-L/16 selector stays strict. DA3 Small and Base support joint-view CPU minima. Mono and Metric Large cover one image. These DA3 checks require F32 safetensors. Their full process and GPU peaks are unknown. Hard limits that cannot be checked get an unsupported diagnostic. |
 | Decision | Server policy applies before lookup. CUDA Clef-2 GGUF uses its own backend on the selected ordinal. Cache limits apply to expert VRAM and retained host copies. Unload uses a transient pipeline and isolates GPU preloads. Directory models can read host rows or defer uploads even after preload. | [Local tiny Clef-2 retention](VERIFICATION.md#clef-2-decision-retention-and-qwen4-gates) and model-free policy coverage. No hard peak budgets, forced resident placement, split or guaranteed storage-free path. Repeated live CUDA decisions need deployment measurements. |
 | Live MOSS-VL | The session keeps its slot through loop shutdown. With unload enabled, cleanup acquires the device gates before releasing the model and preserves active leases. | Model-free tests. Live video and GPU timing remain open. |
 | Directory checkpoints and specialized GGUF loaders | Directory preview and load check the same policy before reuse or eviction. DeepSeek retains its dedicated host plan. Unsupported hard limits on unprofiled paths are refused. | Model-specific byte profiles for the remaining directory loaders, tensor parallelism and nonhybrid Vulkan. |
@@ -84,26 +84,26 @@ The policy expresses admission limits. It cannot force a driver allocation limit
 
 Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 without diagnostics. Each test project is counted once per filter using the latest completed run for that project. The CPU lane excludes synthetic smoke, integration, GPU integration, GPU benchmarks, GPU reproductions, slow tests and real network access. The CUDA lane selects GPU integration without real network access. The runs span development builds of this branch. In particular the first CUDA runs preceded later cache, image and switch accounting edits. Skips include unavailable models, GPUs and optional fixtures.
 
-The December 27 video changes passed 81 Engine and 187 Diffusion checks with one optional conversion skip. The full Engine run below includes the text-cache fallback at `33721e0a2`. The Diffusion total comes from the preceding run, before the final batched text and optional cache tests. The [FastFrames evidence](VERIFICATION.md#fastframes-clip-accounting-on-december-27) describes which outputs were compared.
+The December 27 video changes passed 81 Engine and 187 Diffusion checks with one optional conversion skip. The subsequent Core, Vision and DINOv3 runs include the new allocation failure checks. The full Engine, API, CLI and LLM runs at `6da617ea1` include the shared attention changes and the DINOv2 service checks. The Diffusion total comes from the preceding run, before the final batched text and optional cache tests. Separate filters passed 241 Diffusion, 15 Audio and 116 ThreeD checks at `6da617ea1`. The [follow-up vision and reservation checks](VERIFICATION.md#dinov2-standalone-cpu-admission) are also outside the totals. The [FastFrames evidence](VERIFICATION.md#fastframes-clip-accounting-on-december-27) describes which outputs were compared.
 
 | CPU lane | Passed | Skipped |
 |---|---:|---:|
-| Core | 1,219 | 2 |
+| Core | 1,226 | 2 |
 | ModelAssets | 668 | 4 |
 | LLM | 2,058 | 15 |
-| Engine | 4,212 | 34 |
-| API | 379 | 10 |
-| CLI | 311 | 9 |
+| Engine | 4,256 | 34 |
+| API | 383 | 10 |
+| CLI | 320 | 9 |
 | Diffusion | 1,848 | 20 |
 | Audio | 1,199 | 21 |
 | ThreeD | 1,513 | 1 |
-| Vision | 232 | 1 |
-| Vision.Dinov3 | 55 | 0 |
+| Vision | 238 | 1 |
+| Vision.Dinov3 | 64 | 0 |
 | Voice | 63 | 0 |
 | World | 93 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **13,887** | **117** |
+| **Total** | **13,966** | **117** |
 
 In the Windows rerun the Voice test folder initially lacked its runtime assembly and two CLI subprocess tests lacked the CLI runtime configuration. Rebuilding and staging the full dependencies fixed both. A Duo fixture could exhaust its simulated context on an idle poll before the first turn. The corrected fixture passed five isolated replays and the Engine suite. The CPU diffusion run hid both GPU backends, so the Vulkan BF16 widening case skipped. Skips and preliminary harness failures are excluded from the pass count.
 

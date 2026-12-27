@@ -96,6 +96,15 @@ Use `--vision-mode matting` for a matte. The HTTP preview accepts `visionMode` s
 
 For standalone SAM 3, use `hartsy vision image.png -m sam3 --model-path sam3.pt --mode segment --prompt "red square" --confidence 0.5 --retention unload`. Unpinned Auto uses the CPU executor when CPU fallback is permitted. A forced GPU returns an unsupported-route error. Preview with `hartsy memory plan --modality vision -m sam3 --model-path sam3.pt --width 80 --height 64 --confidence 0.5 --json`, using the original image dimensions. Send the same `threshold` in the HTTP preview as in the vision request. Its default is 0.25. Changing the threshold requires a new runner. For a supported local checkpoint the preview counts owned source tensors, known backbone casts, rotary tables and preprocessing buffers. The full forward pass and returned masks still have an unknown peak.
 
+Standalone DINOv2 embeds one image at 518 × 518 on CPU. Use `dinov2` with a Small, Base, Large, Large with four registers or Giant HF checkpoint. The F32 torch.hub Large layout with four registers is also supported. The CPU profile reads each consumed tensor and checks F32 conversions, the largest live attention or feed-forward buffers and the OS commit budget. A raw path to a supported standalone encoder selects image embedding, even in a folder named `dino`. A backbone inside a 3D checkpoint needs its own pipeline.
+
+```shell
+hartsy memory plan --modality vision -m dinov2 --model-path model.safetensors --width 1024 --height 512 --backend cpu --ram-reserve 64MiB --json
+hartsy vision image.png -m dinov2 --model-path model.safetensors --mode embed --backend cpu --ram-reserve 64MiB --retention unload
+```
+
+Supply the original image dimensions in the preview. For both encoder families, `host.imageEmbedding` reports the processed side, token count, cache hit, reserve and separate physical and commit budgets. If a known limit fails, `shortfall` includes the resource, phase, required and available bytes and deficit. A temporary conflict with pending allocations is flagged only when the same input fits without them. A hard RAM limit still counts retained weight copies on a cache hit.
+
 Standalone DINOv3 on CPU checks the mapped checkpoint, persistent F32 conversions and memory for one 224-pixel encoder input. The named `dinov3-vitl16` model requires ViT-L/16. A local checkpoint identified as DINOv3 can also use the ViT-S/16 and ViT-B/16 GELU presets with F32, F16 or BF16 weights. Use the same host limits in both commands. A successful response to a native request with `request.memory.retention` set to `unload` releases that encoder and its mapping. This profile covers one image. It does not size GPU runs or 3D conditioning.
 
 ```shell
