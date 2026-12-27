@@ -39,13 +39,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     /// <inheritdoc/>
     public string Transcribe(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options)
     {
-        ThrowIfClosed();
-        ArgumentNullException.ThrowIfNull(options);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
-        if (pcm.IsEmpty)
-        {
-            throw new ArgumentException("No audio supplied to transcribe.", nameof(pcm));
-        }
+        ValidateCall(pcm, sampleRate, options);
         // The service takes a timed decode's text when these are set, so a plain decode here would not mean the same.
         if (options.WordTimestamps || options.Diarization)
         {
@@ -77,13 +71,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     /// <inheritdoc/>
     public IReadOnlyList<WordSegment> TranscribeWords(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options)
     {
-        ThrowIfClosed();
-        ArgumentNullException.ThrowIfNull(options);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
-        if (pcm.IsEmpty)
-        {
-            throw new ArgumentException("No audio supplied to transcribe.", nameof(pcm));
-        }
+        ValidateCall(pcm, sampleRate, options);
         if (options.Diarization)
         {
             throw new ArgumentException("A transcriber lease does not diarize; request it through "
@@ -122,6 +110,22 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
             }
         }
         return words;
+    }
+
+    private void ValidateCall(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options)
+    {
+        ThrowIfClosed();
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
+        if (pcm.IsEmpty)
+        {
+            throw new ArgumentException("No audio supplied to transcribe.", nameof(pcm));
+        }
+        if (options.Memory is not null)
+        {
+            throw new ArgumentException("A transcriber lease has already pinned its model. Use ITranscribeService.RunAsync "
+                + "to apply a memory policy per request.", nameof(options));
+        }
     }
 
     /// <summary>Checks the clip against the length limit and returns it at the runner's rate, planned into its windows.</summary>

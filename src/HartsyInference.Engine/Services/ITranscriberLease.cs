@@ -11,6 +11,8 @@ namespace HartsyInference.Engine.Services;
 /// audio generation lock;</item>
 /// <item>it runs on the engine's own backend;</item>
 /// <item>the runner is pinned through memory-pressure eviction;</item>
+/// <item>both transcription methods reject a non-null <see cref="AudioRequest.Memory"/> with
+/// <see cref="ArgumentException"/>. Use <see cref="ITranscribeService.RunAsync"/> to set a per-request memory policy;</item>
 /// <item>any engine release revokes the lease, which surfaces as <see cref="ObjectDisposedException"/> on the next
 /// call, and the holder disposes it and opens a new one;</item>
 /// <item>Dispose is idempotent.</item>

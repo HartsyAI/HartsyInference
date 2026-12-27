@@ -24,6 +24,40 @@ public sealed class TranscribeMemoryPolicyTests
     private static Task Run(InferenceEngine engine, ModelSpec spec, AudioRequest request, bool score) =>
         score ? engine.Transcribe.RunScoreAsync(spec, request) : engine.Transcribe.RunAsync(spec, request);
 
+    [Fact]
+    public async Task PinnedTranscriberRefusesPerCallPoliciesBeforeDecodingAndRemainsUsable()
+    {
+        using CpuBackend cpu = new();
+        AudioRuntime runtime = new();
+        int calls = 0;
+        using SttRunner runner = new((_, _, _) =>
+        {
+            calls++;
+            return "ok";
+        })
+        {
+            Timed = (_, _, _) =>
+            {
+                calls++;
+                return [new SttSegment { Text = "ok", IsWord = true, Start = 0, End = 0.1 }];
+            },
+        };
+        using ITranscriberLease lease = await runtime.OpenLeaseAsync(cpu, runtime.Stt, "test",
+            _ => Task.FromResult<ISttRunner>(runner), loaded => new TranscriberLease(runtime, "test", loaded, cpu, 16_000),
+            CancellationToken.None);
+        float[] pcm = new float[1600];
+        AudioRequest capped = Request(new() { RamLimit = "1 MiB" });
+        AudioRequest unload = Request(new() { Retention = "unload" });
+        ArgumentException plain = Assert.Throws<ArgumentException>(() => lease.Transcribe(pcm, 16_000, capped));
+        ArgumentException timed = Assert.Throws<ArgumentException>(() => lease.TranscribeWords(pcm, 16_000, unload));
+        Assert.Contains("ITranscribeService.RunAsync", plain.Message);
+        Assert.Contains("ITranscribeService.RunAsync", timed.Message);
+        Assert.Equal(0, calls);
+        Assert.Equal("ok", lease.Transcribe(pcm, 16_000, Request()));
+        Assert.Equal("ok", Assert.Single(lease.TranscribeWords(pcm, 16_000, Request())).Word);
+        Assert.Equal(2, calls);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
