@@ -1,24 +1,23 @@
-using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 using System.Globalization;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Requests;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
-using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
-
-using HartsyInference.Engine.Features;
+using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 
 namespace HartsyInference.Engine.Recipes.Image;
 
-/// <summary>A constructed AuraFlow pipeline driven against the native <see cref="ImageRequest"/>. <see cref="AuraFlowPipeline"/> owns the Pile-T5-XL encoder, so this only tokenizes the prompt/negative (plus their T5 attention masks) and calls <see cref="AuraFlowPipeline.GenerateFromTokens"/>. Mirrors the SwarmUI backend's <c>AuraFlowLoader.Generate</c> drive path (text-to-image only). Wraps the constructed AuraFlow pipeline plus its tokenizer, taking ownership of every disposable.</summary>
+/// <summary>Runs AuraFlow and owns the pipeline, tokenizer, checkpoint resources and merged LoRA stack.</summary>
+/// <remarks>The checkpoint owner includes Pile-T5-XL because the diffusion pipeline borrows it.</remarks>
 public sealed class AuraFlowRecipePipeline(AuraFlowPipeline pipeline, T5Tokenizer tokenizer, IDisposable checkpoint,
     MergedLoraStack? loraStack = null) : IRecipePipeline
 {
     private readonly AuraFlowPipeline _pipeline = pipeline;
     private readonly T5Tokenizer _tokenizer = tokenizer;
-    private readonly IDisposable _checkpoint = checkpoint;
-    private readonly MergedLoraStack? _loraStack = loraStack;
+    private readonly CompositeDisposable _owned = new(pipeline, tokenizer, checkpoint, loraStack);
 
     /// <inheritdoc/>
     public ImageResult Generate(ImageRequest request, ImageEffectiveSettings settings, IProgress<StepPreview>? progress,
@@ -65,12 +64,5 @@ public sealed class AuraFlowRecipePipeline(AuraFlowPipeline pipeline, T5Tokenize
     }
 
     /// <inheritdoc/>
-    public void Dispose()
-    {
-        _pipeline.Dispose();
-        _tokenizer.Dispose();
-        _checkpoint.Dispose();
-        // Last: the stack owns the merged weight tensors the transformer was serving.
-        _loraStack?.Dispose();
-    }
+    public void Dispose() => _owned.Dispose();
 }
