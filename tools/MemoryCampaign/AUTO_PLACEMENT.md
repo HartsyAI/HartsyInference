@@ -79,9 +79,9 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 |---|---:|---:|
 | Core | 1,194 | 2 |
 | ModelAssets | 663 | 4 |
-| LLM | 2,056 | 15 |
-| Engine | 3,896 | 33 |
-| API | 360 | 10 |
+| LLM | 2,058 | 15 |
+| Engine | 3,899 | 33 |
+| API | 361 | 10 |
 | CLI | 287 | 9 |
 | Diffusion | 1,832 | 19 |
 | Audio | 1,190 | 21 |
@@ -92,7 +92,7 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | World | 93 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **13,456** | **115** |
+| **Total** | **13,462** | **115** |
 
 With continuous batching enabled, a request with a memory budget uses the fixed pipeline after scheduled work drains. The warm forecast counts both retained prefixes and allocated scheduler buffers against the limit. Freeing the page indices leaves those buffers allocated. A regression grows two unequal layers, returns every page, and checks admission at the exact limit and one byte below it. Host-only directory executors validate the resolved policy before switching models.
 

@@ -163,6 +163,10 @@ The text cases used greedy sampling, seed 42 and an eight-token output limit. Qw
 
 ## Offline image and video checks on December 27
 
+With the local DA3 Small files, the CPU vision service returned identical depth values and world-to-camera matrices for the official checkpoint and Comfy repack of the same model on a synthetic 100 × 70 image. Joint inference on the original and mirrored inputs returned distinct depth arrays, each with positive finite values and a camera with positive focal lengths. Both tests took 37.0 s together. They measure consistency between releases and exercise the multi-view path. Neither compares against a calibrated scene.
+
+Four additional CPU requests to the loopback HTTP API returned 200 for 64 × 48 synthetic inputs. DA3 Small returned depth and a camera for one image and a separate result for each of two views. Metric Large returned metric depth and preserved the supplied 60-pixel focal length. The Comfy Mono Large model returned relative depth with a source-sized validity mask and no camera. The test run took 149.0 s. The worker recorded at least 13,026,356 KiB free RAM during the run. These service and HTTP tests are separate from the CLI case counts.
+
 The DA3 Mono Large Comfy checkpoint has 502 tensors with separate Q, K and V projections. A CPU CLI run finished in 84,849 ms and returned two 256 × 256 PNGs. It started with 12,159,606,784 bytes of physical RAM available. The process reached 2,759,688,192 working-set and 1,389,584,384 sampled private bytes. This checks execution and output dimensions. No reference depth map was compared.
 
 The 27-layer Qwen4-35B-A3B Q8_0 image projector encoded a 256 × 256 input into 64 rows of width 2,048. The CPU comparison with the safetensors tower gave minimum cosine similarity 0.99928 and mean 0.99984 over those rows. This exercised the vision encoder without loading a 35B text trunk.
@@ -315,6 +319,8 @@ The header-based CPU profile now measures a lower bound on mask prediction. Both
 
 The default cold minimum is 2,462,411,812 private bytes. The retained weights count toward a hard cap on a warm request too. A warm request needs only the workspace from current free RAM and commit. The engine retires pending claims as the prepared tensors become live and releases the rest before labeling. The head counters exclude encoder scratch, managed input and mask arrays, labeling and output. They cannot establish a whole-process peak or validate device memory. To repeat, point `HARTSY_P3SAM` and `HARTSY_P3SAM_FULL` at the checkpoint and select `P3SamMemoryTests` in the ThreeD tests.
 
+With the same real P3-SAM checkpoint and Mini GLB, the API tests checked a one-byte cap deficit and a competing commit reservation. Both blocked the plan with HTTP 422. Generation and the streaming endpoint returned HTTP 400 for the cap and 503 for the pending claim. After release, the partial forecast returned to unknown. The five local shape variants also passed the grid and budget comparison again.
+
 ### Fish Realtime1-Mini Thinker and Qwen35 routing weights
 
 The pinned local BF16 Thinker (`ef956067ef3ec89fc59d9391719b5472854d8a59`) uses Qwen35 and borrows expert slices from 15 safetensors shards. A fresh CPU service with a one-row context mapped 72,339,113,016 bytes and allocated 107,684,864 native bytes. Before the fix, the first close left 84,213,760 native bytes pending finalization. That exactly matches 40 layers × (256 routed logits + 1 shared gate) × 2,048 channels × 4 bytes per F32 weight.
@@ -342,6 +348,8 @@ A new walk at `b16a2da55` found 8,377 supported-extension paths and 7,646 physic
 | Safetensors header errors | 12 |
 
 The 12 errors include four empty files, three 3-byte test files, two truncated benchmark files, two files with an invalid header length and one SpectroStream state file with non-object metadata. An accepted header can describe one component, one shard or a test fixture and does not establish that the file holds usable weights.
+
+After the SpectroStream metadata correction, the `f364ee9ec` scan found the same 8,377 paths and 7,646 physical files. It reported **7,136 accepted headers**, including all 120 GGUF files, 499 unrecognized files and the same 11 other safetensors errors. The scanner returned exit code 1 for those errors. The catalog statuses and most recent header record for every file matched the previous corrected scan. The 975 catalog observations across three roots correspond to 324 distinct modality, model and variant combinations.
 
 Across three roots the catalog returned 877 unresolved entries, 8 with incomplete assets, 35 resolved without an estimate, 30 estimates and 25 unavailable estimates. Twenty-three unavailable estimates were for mesh models. Bernini lacked a profile for conditioning and merged adapters. FastFrames-S used an archive that the generic weight estimator could not read. The later host load check below uses its actual generator loader.
 
