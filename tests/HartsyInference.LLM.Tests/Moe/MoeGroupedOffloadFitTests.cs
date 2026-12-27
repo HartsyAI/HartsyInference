@@ -61,6 +61,24 @@ public sealed class MoeGroupedOffloadFitTests
         Assert.Equal(2, offload.Stats.GroupedDeclines);
     }
 
+    [Fact]
+    public void BoundedMisses_DeclineGroupedUploadsEvenOnAnIdleDevice()
+    {
+        using CpuBackend cpu = new();
+        using Qwen4MoeLayerFixture layer = new(Hidden, Experts, 2, Hidden, Hidden, DType.Q8_0, DType.Q8_0, DType.Q8_0, patterns: Experts, seed: 3);
+        using MoeExpertOffload offload = new(new HostExpertCache(MiB),
+            new HartsyInference.Core.Backends.Cpu.Moe.PackedExpertHostRunner(Hidden, Hidden, _ => throw new InvalidOperationException()),
+            new DecayedLfuHysteresisPolicy(0.999, 0.25));
+        MoeFeedForward block = new(layer.Config, Hidden, lowVram: false) { HostExpertMissesOnly = true };
+        block.LoadWeights(layer.Weights, Qwen4MoeLayerFixture.Prefix);
+        block.AttachOffload(offload, layer: 0);
+        IBackend device = Device(cpu, free: 8 * GiB);
+        Assert.False(block.CanRunGroupedOffload(device, Tokens, out long missing, out _));
+        Assert.Equal(0, missing);
+        block.HostExpertMissesOnly = false;
+        Assert.True(block.CanRunGroupedOffload(device, Tokens, out _, out _));
+    }
+
     /// <summary>The decision on a real quantized block with an offload attached, against a stand-in device that runs grouped experts and holds
     /// none of the block's experts: with 1 MB free a 40-token batch declines for room and names its miss bytes (the caller counts that);
     /// with the room it takes the route; with the route switched off it declines without naming room, so nothing is counted.</summary>

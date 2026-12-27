@@ -28,14 +28,17 @@ public sealed partial class Qwen4Model
     /// <summary>State marks a sequence keeps for its follow-up turns (<c>Qwen4SsmModel</c>): the ends of its latest prompts.</summary>
     public const int MarksKept = 4;
 
-    /// <summary>Device bytes the Gated DeltaNet layers of [<paramref name="start"/>, <paramref name="end"/>) hold for <see cref="MarksKept"/>
-    /// marks: each mark copies every such layer's conv history and recurrent state (<see cref="Qwen4Config.DeltaNetStateBytes"/>).</summary>
-    internal long StateMarkBytes(int start, int end)
+    /// <summary>The active Gated DeltaNet state, the retained conversation marks and one temporary copy. A prefill retry mark
+    /// and the replacement conversation mark (taken before retiring the oldest) occupy that last slot at different times.</summary>
+    public const int DeviceStateCopies = MarksKept + 2;
+
+    /// <summary>Peak device bytes for Gated DeltaNet histories and recurrent states in [<paramref name="start"/>, <paramref name="end"/>).</summary>
+    internal long RecurrentReserveBytes(int start, int end)
     {
         int linear = 0;
         for (int i = start; i < end; i++)
             if (_cfg.IsLinear(i)) linear++;
-        return (long)MarksKept * linear * _cfg.DeltaNetStateBytes();
+        return checked((long)DeviceStateCopies * linear * _cfg.DeltaNetStateBytes());
     }
 
     /// <summary>Test hook: the device room every stage reports to <see cref="TryGrowState"/>, in bytes, the CPU included; null reads the

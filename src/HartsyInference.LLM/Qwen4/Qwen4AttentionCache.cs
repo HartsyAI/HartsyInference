@@ -67,7 +67,14 @@ internal sealed class Qwen4AttentionCache : IDisposable
         && (_indexerLive || _pendingHidden is not null && Count + 1 <= _pendingHidden.Shape[2]);
 
     /// <summary>Bytes the key, value, waiting hidden and device indexer buffers hold now.</summary>
-    internal long AllocatedBytes => Bytes(_k) + Bytes(_v) + Bytes(_pendingHidden) + Bytes(_rawKeys) + Bytes(_pooledKeys);
+    internal long AllocatedBytes => AllocatedBytesWhere(static _ => true);
+
+    /// <summary>Bytes of the currently held buffers still resident on the target resource. No tensor data is read back.</summary>
+    internal long AllocatedBytesWhere(Func<Tensor, bool> resident)
+    {
+        long Held(Tensor? t) => t is not null && resident(t) ? Bytes(t) : 0;
+        return Held(_k) + Held(_v) + Held(_pendingHidden) + Held(_rawKeys) + Held(_pooledKeys);
+    }
 
     /// <summary>True once a call needed the selection: an indexer holds every row and takes each call's rows directly.</summary>
     internal bool IndexerLive => _indexerLive;
@@ -301,7 +308,9 @@ internal sealed class Qwen4AttentionCache : IDisposable
     }
 
     /// <summary>Rows rounded up to whole indexer groups, so the key and value buffers are whole pages of the selection's page size.</summary>
-    private int WholePages(int rows) => (rows + _compress - 1) / _compress * _compress;
+    private int WholePages(int rows) => Qwen4Config.AttentionCacheRows(rows, _compress);
+
+    internal bool ExpandedBeyondReserve => Capacity > _reserveRows;
 
     /// <summary>Grows the key and value buffers to hold <paramref name="rows"/> rows exactly (to whole pages), and the device indexer's keys
     /// to the key buffers' capacity, keeping every row held: a held conversation that outgrows the context its caches were sized for. An

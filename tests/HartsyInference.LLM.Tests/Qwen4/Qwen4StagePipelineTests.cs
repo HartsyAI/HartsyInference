@@ -190,6 +190,37 @@ public sealed class Qwen4StagePipelineTests
         }
     }
 
+    [Fact]
+    public void TwoCpuStages_CancelDuringOutOfMemory_StopsBeforeTheFirstSerialRetry()
+    {
+        using IBackend first = new CpuBackend();
+        using IBackend second = new CpuBackend();
+        using Qwen4Model model = Load("tiny_ple", first, second).Model;
+        model.HostSelection = false;
+        model.RetryOutOfMemoryPasses = true;
+        using CancellationTokenSource cancel = new();
+        using Qwen4DecodeState state = model.NewState();
+        int[] prompt = [.. Enumerable.Repeat(3, Qwen4Model.MinRetryRows)];
+        model.PassHookForTest = (_, _) =>
+        {
+            cancel.Cancel();
+            throw new HartsyInference.Core.Exceptions.OutOfVramException(1L << 30, 0, 0);
+        };
+        try
+        {
+            KnobStore.Set(EngineKnobs.Qwen4StagePipeline, true);
+            Assert.ThrowsAny<OperationCanceledException>(() => model.Advance(state, prompt, null, cancel: cancel.Token));
+            Assert.True(state.Faulted);
+            Assert.Equal(0, state.Length);
+            Assert.Equal(0, model.RetriedPasses);
+        }
+        finally
+        {
+            model.PassHookForTest = null;
+            KnobStore.Clear(EngineKnobs.Qwen4StagePipeline);
+        }
+    }
+
     /// <summary>A cancel during pass 1 on the second stage: the call stops at the next pass boundary with a cancellation, the state is
     /// faulted, and a new state on the same model gives the serial rows bit for bit. A cancel before the first pass changes nothing.</summary>
     [Fact]

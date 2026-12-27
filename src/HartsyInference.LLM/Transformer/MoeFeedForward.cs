@@ -119,6 +119,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         RefuseUngatedOrPerExpertNorm("Expert offload");
         ArgumentNullException.ThrowIfNull(offload);
         ArgumentOutOfRangeException.ThrowIfNegative(layer);
+        if (HostExpertMissesOnly && offload.Host is null)
+            throw new NotSupportedException("Expert offload without temporary uploads needs a CPU runner.");
         // Offload may plan any expert on the host, so an activation the host runtime cannot run is refused here, not mid-forward. An offload
         // without a host runner runs every miss on the device, where every activation runs.
         if (offload.Host is not null) _ = HostExpertProgram(_moe.Activation);
@@ -138,6 +140,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
 
     /// <summary>Where this block's routed experts run: the offload attached to it, or null when every expert runs on the device.</summary>
     public MoeExpertOffload? Offload => _offload;
+
+    /// <summary>An offloaded block may only upload weights within its cache. No temporary expert copies, even on a large batch.</summary>
+    internal bool HostExpertMissesOnly { get; set; }
 
     /// <summary>True when the router carries a trained expert selection bias.</summary>
     public bool HasSelectionBias => _correctionBias is not null;
@@ -1018,13 +1023,15 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// uploaded for this call. The remaining misses run on the CPU: their rows are gathered on the device and read back in one copy
     /// BEFORE any device expert is queued, since a host read waits for the queue; the device experts are then queued and the CPU
     /// experts computed while they run. Each CPU expert's output is combined with its own weighted scatter-add, as on the direct path:
-    /// the combine kernel requires distinct rows within one call.</summary>
+    /// the combine kernel requires distinct rows within one call. With <see cref="HostExpertMissesOnly"/> a large batch instead
+    /// runs the missed experts in bounded chunks after the resident ones, without uploading any missing weights.</summary>
     private unsafe void RunRoutedWithOffload(IBackend backend, Tensor x, int n, Tensor output, List<int>[] expertTokens,
         List<float>[] expertWeights)
     {
         MoeExpertOffload offload = _offload!;
         int e = _moe.NumExperts;
         int h = _hidden;
+        bool bounded = HostExpertMissesOnly && n >= Math.Min(offload.StreamRowThreshold, MoeExpertOffload.DefaultStreamRowThreshold);
         int pairs = 0;
         for (int ex = 0; ex < e; ex++) pairs += expertTokens[ex].Count;
         if (_offIds.Length < pairs) _offIds = new int[Math.Max(pairs, _offIds.Length * 2)];
@@ -1062,7 +1069,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             int hostExperts = 0, hostRows = 0;
             for (int i = 0; i < distinct; i++)
             {
-                if (_offPlan[i].Placement == ExpertPlacement.Cpu && !offload.Streams(_offPlan[i].Rows))
+                if (!bounded && _offPlan[i].Placement == ExpertPlacement.Cpu && !offload.Streams(_offPlan[i].Rows))
                 {
                     hostExperts++;
                     hostRows += _offPlan[i].Rows;
@@ -1094,7 +1101,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 for (int i = 0; i < distinct; i++)
                 {
                     ExpertAssignment assignment = _offPlan[i];
-                    bool streamed = assignment.Placement == ExpertPlacement.Cpu && offload.Streams(assignment.Rows);
+                    bool streamed = !bounded && assignment.Placement == ExpertPlacement.Cpu && offload.Streams(assignment.Rows);
                     if (assignment.Placement != ExpertPlacement.Gpu && !streamed) continue;
                     int ex = assignment.Key.Expert;
                     ReadOnlySpan<int> idx = CollectionsMarshal.AsSpan(expertTokens[ex]);
@@ -1115,7 +1122,11 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             }
 
             // 3. Host experts, computed while the device runs, then combined one expert at a time.
-            if (hostExperts > 0)
+            if (bounded)
+            {
+                RunBoundedHostMisses(backend, x, output, expertTokens, expertWeights, offload, distinct);
+            }
+            else if (hostExperts > 0)
             {
                 using StageProfiler.Scope hostExpertsScope = StageProfiler.Begin(backend, "moe", "host_experts");
                 ExpertProgram program = HostExpertProgram(_moe.Activation);
@@ -1167,6 +1178,37 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         {
             using (StageProfiler.Begin(backend, "moe", "plan"))
                 offload.AfterLayer(_offMisses);
+        }
+    }
+
+    /// <summary>Keep the ordinary combine order (resident experts, then misses in plan order) without a device copy of missed weights
+    /// or an input and output table for all routed pairs. A token appears at most once per expert, so a range of its rows scatters
+    /// independently. The host runner reads the same packed projections and the same F32 rows as for a short prompt.</summary>
+    private void RunBoundedHostMisses(IBackend backend, Tensor x, Tensor output, List<int>[] expertTokens,
+        List<float>[] expertWeights, MoeExpertOffload offload, int distinct)
+    {
+        using StageProfiler.Scope scope = StageProfiler.Begin(backend, "moe", "host_experts");
+        ExpertProgram program = HostExpertProgram(_moe.Activation);
+        IExpertHostRunner runner = offload.Host!;
+        for (int i = 0; i < distinct; i++)
+        {
+            ExpertAssignment assignment = _offPlan[i];
+            if (assignment.Placement != ExpertPlacement.Cpu) continue;
+            int ex = assignment.Key.Expert;
+            ReadOnlySpan<int> indices = CollectionsMarshal.AsSpan(expertTokens[ex]);
+            ReadOnlySpan<float> weights = CollectionsMarshal.AsSpan(expertWeights[ex]);
+            for (int at = 0; at < assignment.Rows; at += MoeExpertOffload.DefaultStreamRowThreshold)
+            {
+                int rows = Math.Min(MoeExpertOffload.DefaultStreamRowThreshold, assignment.Rows - at);
+                ReadOnlySpan<int> slice = indices.Slice(at, rows);
+                using Tensor input = new(new TensorShape(1, rows, _hidden), DType.F32);
+                using Tensor raw = new(new TensorShape(rows, _hidden), DType.F32);
+                backend.GatherRows(input, x, slice);
+                runner.Run(program, assignment.Key, input.AsReadOnlySpan<float>(), rows, raw.AsSpan<float>());
+                using Tensor result = NormExpertRows(backend, raw);
+                backend.ScatterAddRows(output, result, slice, weights.Slice(at, rows));
+            }
+            offload.Record(ExpertPlacement.Cpu, streamed: false, assignment.Rows);
         }
     }
 
@@ -1310,7 +1352,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     {
         declinedMissing = 0;
         reading = default;
-        if (_offload is null || n <= IndexedMaxTokens || !HartsyInference.Core.Configuration.EngineKnobs.MoeIndexed.Value
+        if (_offload is null || HostExpertMissesOnly || n <= IndexedMaxTokens || !HartsyInference.Core.Configuration.EngineKnobs.MoeIndexed.Value
             || !HartsyInference.Core.Configuration.EngineKnobs.MoeGroupedOffload.Value) return false;
         if (_packed is not null || UseHostExpertRuntime || _namedRouterW is not null || IsExpertShard) return false;
         _deviceShapeOk ??= DeviceRoutedShapeOk();

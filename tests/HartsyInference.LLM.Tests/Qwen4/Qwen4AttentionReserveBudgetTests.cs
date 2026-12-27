@@ -57,8 +57,11 @@ public sealed class Qwen4AttentionReserveBudgetTests
         long budgetLong = OffloadBudget(1 << 20, memory, out long reserveLong, out _);
 
         Assert.Equal(0, reserve0);
-        // The conversation marks (Gated DeltaNet state copies) are charged at every context.
-        Assert.True(marks > 0, "the fixture has no Gated DeltaNet layer");
+        // A prefill can hold the active state and a retry copy alongside every retained conversation mark.
+        Qwen4Config cfg = TinyConfig();
+        int linear = Enumerable.Range(0, cfg.NumLayers).Count(cfg.IsLinear);
+        Assert.True(linear > 0, "the fixture has no Gated DeltaNet layer");
+        Assert.Equal((Qwen4Model.MarksKept + 2L) * linear * cfg.DeltaNetStateBytes(), marks);
         Assert.Equal(memory.FreeBytes - margin - marks, budget0);
         Assert.True(reserveLong > 256L << 20, $"a 1M-token reserve is only {reserveLong} bytes");
         Assert.Equal(budget0 - reserveLong, budgetLong);
@@ -111,7 +114,7 @@ public sealed class Qwen4AttentionReserveBudgetTests
         using Qwen4Model model = Qwen4Model.FromWeights(LlmPlacement.Single(device, cfg.NumLayers),
             Qwen4ReferenceModel.LoadWeights(TinyModel, null), new Qwen4LoadOptions { ReservedContextTokens = context });
         reserve = model.AttentionReserveBytes(0, cfg.NumLayers);
-        marks = model.StateMarkBytes(0, cfg.NumLayers);
+        marks = model.RecurrentReserveBytes(0, cfg.NumLayers);
         return model.ExpertOffloadBudgetBytes();
     }
 

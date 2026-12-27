@@ -153,7 +153,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         long reserve = Math.Max(4L << 30, usage.TotalBytes / 10);
         int stageEnd = 0;
         while (stageEnd < _layerBackends.Length && ReferenceEquals(_layerBackends[stageEnd], be)) stageEnd++;
-        return Math.Max(0, usage.FreeBytes - reserve - remainingDense - AttentionReserveBytes(0, stageEnd) - StateMarkBytes(0, stageEnd));
+        return Math.Max(0, usage.FreeBytes - reserve - remainingDense - AttentionReserveBytes(0, stageEnd) - RecurrentReserveBytes(0, stageEnd));
     }
 
     /// <summary>Reply tokens a sequence's attention caches are sized for beyond its prompt when the caller names no reply budget.</summary>
@@ -196,12 +196,17 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return tokens;
     }
 
+    /// <summary>Sequence rows for a prompt, reply and attention padding, before the model window and the
+    /// optional growth headroom. The placement planner uses the same minimum before allocating the trunk.</summary>
+    public static long RequiredContextRows(int promptTokens, int replyTokens) =>
+        (long)promptTokens + (replyTokens > 0 ? replyTokens : ReplyAllowance) + 8;
+
     /// <summary>The context <see cref="PlanSequenceContext"/> plans for a prompt and reply limit, without its memory check: the reserve when
     /// they fit it, else their own size to a multiple of 1,024; 0 without a reserve.</summary>
     internal int ContextFor(int promptTokens, int replyTokens)
     {
         if (ReservedContextTokens == 0) return 0;
-        long wanted = (long)promptTokens + (replyTokens > 0 ? replyTokens : ReplyAllowance) + 8;
+        long wanted = RequiredContextRows(promptTokens, replyTokens);
         if (wanted <= ReservedContextTokens) return ReservedContextTokens;
         return (int)Math.Min(MaxSequenceTokens, (wanted + 1023) / 1024 * 1024);
     }
@@ -220,7 +225,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             int end = start;
             while (end < _layerBackends.Length && ReferenceEquals(_layerBackends[end], be)) end++;
             stages.Add($"{be.Device} layers [{start},{end}) {AttentionReserveBytes(start, end) / (1024.0 * 1024.0):N0} MB, "
-                + $"{StateMarkBytes(start, end) / (1024.0 * 1024.0):N0} MB of conversation marks");
+                + $"{RecurrentReserveBytes(start, end) / (1024.0 * 1024.0):N0} MB of recurrent state and marks");
             start = end;
         }
         string source = ContextSetByUser ? "set by vram.textContextTokens" : "planned from the loading request; vram.textContextTokens sets it";
@@ -400,6 +405,24 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
     /// <inheritdoc/>
     public int ExpertIntermediateSize => _cfg.MoeIntermediateSize;
 
+    private bool _hostExpertMissesOnly;
+
+    /// <summary>Whether expert misses must use the attached CPU runner instead of uploading a temporary copy.
+    /// Set between requests under the model lock. Fully resident stages are unaffected.</summary>
+    public bool HostExpertMissesOnly
+    {
+        get => _hostExpertMissesOnly;
+        set
+        {
+            if (_hostExpertMissesOnly == value) return;
+            if (value && _moe.Any(static block => block?.Offload is { Host: null }))
+                throw new NotSupportedException("Qwen4 needs a CPU expert runner to avoid temporary expert uploads.");
+            foreach (MoeFeedForward? block in _moe)
+                if (block is not null) block.HostExpertMissesOnly = value;
+            _hostExpertMissesOnly = value;
+        }
+    }
+
     /// <summary>Every routed expert projection of every layer.</summary>
     public IEnumerable<Tensor> EnumerateExpertWeights()
     {
@@ -476,6 +499,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         {
             model.BuildBackendParameters();
             model.BuildMoeLayers();
+            model.HostExpertMissesOnly = options.HostExpertMissesOnly;
             if (options.ResidentWeights) model.PlaceResidentStages(placement, options);
             else Logs.Info("Qwen4 load: token embedding on the host: the load keeps no resident weights.");
             return model;
@@ -507,7 +531,7 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             long need = 0;
             foreach (KeyValuePair<string, Tensor> kv in matrices) need += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
             need += StageParameterBytes(stage.StartLayer, stage.EndLayer, last);
-            need += AttentionReserveBytes(stage.StartLayer, stage.EndLayer) + StateMarkBytes(stage.StartLayer, stage.EndLayer);
+            need += AttentionReserveBytes(stage.StartLayer, stage.EndLayer) + RecurrentReserveBytes(stage.StartLayer, stage.EndLayer);
             DeviceMemoryUsage usage = stage.Backend.GetDeviceMemoryUsage();
             long budget = LlmPlacement.DeviceBudget(usage.FreeBytes, usage.TotalBytes, options.PreloadExperts);
             if (need > budget)
@@ -523,7 +547,9 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             {
                 Tensor embed = _m[Prefix + "embed_tokens.weight"];
                 long embedBytes = Tensor.ComputeByteSize(embed.Shape, embed.DType);
-                string? hostReason = HostEmbedReason(stage.Backend, embed.DType, _d, expertsOffloaded, need, embedBytes, budget);
+                string? hostReason = options.AllowDeviceEmbedding
+                    ? HostEmbedReason(stage.Backend, embed.DType, _d, expertsOffloaded, need, embedBytes, budget)
+                    : "the placement budget leaves the table on the host";
                 ulong token = hostReason is null ? stage.Backend.AllocDeviceTokenId() : 0;
                 if (hostReason is null && token == 0) hostReason = $"{stage.Backend.Device} has no device token buffer";
                 if (hostReason is null)
@@ -569,16 +595,27 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
 
     /// <summary>Device bytes of the F32 parameter tensors (<see cref="_tensors"/>) decoder layers [<paramref name="start"/>, <paramref name="end"/>) read, plus the
     /// final mixer's when <paramref name="last"/>: the gated-residual projections, about 1.4 GB on the 35B, which upload on first use and are not in the matrices.</summary>
-    private long StageParameterBytes(int start, int end, bool last)
+    private long StageParameterBytes(int start, int end, bool last, Func<Tensor, bool>? resident = null)
     {
         long bytes = 0;
         foreach (KeyValuePair<string, Tensor> kv in _tensors)
         {
             int layer = LayerOf(kv.Key);
             bool mine = layer < 0 ? last : layer >= start && layer < end;
-            if (mine) bytes += Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType);
+            if (mine && resident?.Invoke(kv.Value) != true)
+                bytes = checked(bytes + Tensor.ComputeByteSize(kv.Value.Shape, kv.Value.DType));
         }
         return bytes;
+    }
+
+    /// <summary>Stage parameters that can still upload on first use. The final mixer's tensors
+    /// belong only to the output stage. Ask the backend that owns these layers under the slot lock.</summary>
+    public long PendingParameterBytes(int startLayer, int endLayer)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(startLayer);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(endLayer, startLayer);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(endLayer, _cfg.NumLayers);
+        return StageParameterBytes(startLayer, endLayer, endLayer == _cfg.NumLayers, _layerBackends[startLayer].IsWeightResident);
     }
 
     /// <summary>The matrices of decoder layers [<paramref name="start"/>, <paramref name="end"/>), plus lm_head when <paramref name="last"/>.
@@ -967,7 +1004,10 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
                 {
                     second?.GetAwaiter().GetResult();
                     second = null;
-                    mark.Dispose();
+                    // Drop the reference before disposal. A failed replacement cannot roll back to a released mark.
+                    StateMark previous = mark;
+                    mark = null;
+                    previous.Dispose();
                     mark = RetryMark(st, ids.Length - at, null);
                     markAt = at;
                     PipelineRemarks++;
@@ -1061,6 +1101,11 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
             _pleGiven = null;
             st.Faulted = true;
             if (!RollBackAfterOutOfMemory(st, mark)) throw;
+            // The state now owns the restored values. Free the temporary copy before a serial pass can take its own retry mark.
+            StateMark restored = mark;
+            mark = null;
+            restored.Dispose();
+            ThrowIfCancelledBetweenPasses(st, cancel);
             RetriedPasses++;
             // Even passes of at most half the rows over the rest, as a call of those rows capped at that many would run them.
             int rest = ids.Length - markAt, rows = Math.Max(1, size / 2), passes = (rest + rows - 1) / rows;

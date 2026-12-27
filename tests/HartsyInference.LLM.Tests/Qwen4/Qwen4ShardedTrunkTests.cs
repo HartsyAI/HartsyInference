@@ -98,8 +98,10 @@ public sealed class Qwen4ShardedTrunkTests
         Qwen4CachedDecodeTests.AssertCachedMatchesFull(sharded, ids, Qwen4CachedDecodeTests.ChunksFor(plan, ids.Length));
     }
 
-    [Fact]
-    public void StageOffload_RegistersOnlyItsOwnLayers_AndMatchesResidentLogits()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StageOffload_RegistersOnlyItsOwnLayers_AndMatchesResidentLogits(bool bounded)
     {
         // Each stage's offload registers only the MoE layers that stage owns; a cache too small for every expert sends the
         // misses through the host runner, and the logits still match the all-resident trunk.
@@ -116,7 +118,7 @@ public sealed class Qwen4ShardedTrunkTests
         using IBackend stage1 = new CpuBackend();
         LlmPlacement placement = Split(stage0, stage1, split, layers);
         using Qwen4Model model = Qwen4Model.FromWeights(placement, offloadedWeights,
-            new Qwen4LoadOptions { ResidentWeights = true, OffloadedStages = [true, true] });
+            new Qwen4LoadOptions { ResidentWeights = true, OffloadedStages = [true, true], HostExpertMissesOnly = bounded });
 
         MoeExpertOffload[] offloads = new MoeExpertOffload[2];
         F32HostRunner[] runners = new F32HostRunner[2];
@@ -127,7 +129,7 @@ public sealed class Qwen4ShardedTrunkTests
             runners[s] = runner;
             // Room for two experts across the whole stage: every other expert is a miss the host runner serves.
             offload = new MoeExpertOffload(new HostExpertCache(2 * ExpertBytes(cfg)), runner,
-                new DecayedLfuHysteresisPolicy(0.999, 0.25)) { StreamRowThreshold = 1 << 20 };
+                new DecayedLfuHysteresisPolicy(0.999, 0.25)) { StreamRowThreshold = bounded ? 1 : 1 << 20 };
             offloads[s] = offload;
             int start = s == 0 ? 0 : split;
             int end = s == 0 ? split : layers;
@@ -145,6 +147,13 @@ public sealed class Qwen4ShardedTrunkTests
         Qwen4EngineParityTests.AssertClose("stage-offloaded sharded logits", resident.Logits(ids), logits);
         Assert.True(offloads[0].Stats.HostRows + offloads[1].Stats.HostRows > 0, "no expert missed to the host runner");
         Assert.True(runners[0].Calls + runners[1].Calls > 0, "the host runner was never called");
+        Assert.All(offloads, offload => Assert.Equal(0, offload.Stats.StreamedRows));
+        if (bounded)
+        {
+            model.HostExpertMissesOnly = false;
+            model.Logits(ids);
+            Assert.All(offloads, offload => Assert.True(offload.Stats.StreamedRows > 0));
+        }
         foreach (MoeExpertOffload offload in offloads) offload.Dispose();
     }
 
