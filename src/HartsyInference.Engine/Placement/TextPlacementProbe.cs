@@ -154,6 +154,30 @@ public static class TextPlacementProbe
             contextTokens = cpu && !assumed ? capacity : Math.Max(capacity, baseline);
         }
         if (hybrid) contextTokens = Math.Max(TextPlacementPlanner.MinContextTokens, contextTokens);
+
+        (long? Host, long? Commit) HostRoom()
+        {
+            long? free = MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes());
+            long? remaining = MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes());
+            return (free, checked(remaining + replaceable));
+        }
+
+        long RetentionCopy(TransformerContext value) => value.RetentionCopyBytes(request, requestRows ?? contextTokens, prompt,
+            EngineKnobs.PrefixCacheHeadroomTokens.Value, EngineKnobs.PrefixCacheMaxBytes.Value);
+
+        if (cpu && !hybrid)
+        {
+            if (!generic || !CpuTransformerAdmission.Supports(arch, path, request))
+                throw new NotSupportedException("CPU admission has no profile for this GGUF architecture or vision sidecar.");
+            // Use the same widths validated against the CPU loader's tensors for cold and warm requests.
+            CpuTransformerProfile weights = CpuTransformerProfile.Read(probe);
+            long scratch = checked(weights.PrefillPerToken * (assumed ? contextTokens : Math.Max(1, prompt)));
+            TransformerContext cpuContext = new(limit, weights.Layers, contextTokens, weights.KvPerRow, weights.PrefillPerToken, scratch);
+            long retention = RetentionCopy(cpuContext);
+            (long? cpuRam, long? cpuCommit) = HostRoom();
+            return CpuTransformerAdmission.Plan(weights, cpuContext with { PlannedRetentionCopyBytes = retention }, policy,
+                cpuRam, cpuCommit, assumed ? null : prompt, reply, request?.AutoFallbackReason, retention, request);
+        }
         TextPlacementDemand demand = TextPlacementDemandReader.FromProbe(probe, contextTokens,
             includeRedundantSplits, !cpu && KvCaches.F16ForCudaPlacement) with
         {
@@ -173,23 +197,12 @@ public static class TextPlacementProbe
             { ExpertWindow = demand.ExpertWindow } : null;
         if (transformer is { } context)
         {
-            long copy = context.RetentionCopyBytes(request, requestRows ?? contextTokens, prompt,
-                EngineKnobs.PrefixCacheHeadroomTokens.Value, EngineKnobs.PrefixCacheMaxBytes.Value);
+            long copy = RetentionCopy(context);
             demand = demand with { RetentionCopyBytes = copy };
             transformer = context with { PlannedRetentionCopyBytes = copy };
         }
         long hostCopyMb = EngineKnobs.MoeExpertHostCopyMb.Value;
-        long? host = MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes());
-        long? commit = MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes());
-        if (commit.HasValue) commit = checked(commit + replaceable);
-        if (cpu && !hybrid)
-        {
-            if (!generic || !CpuTransformerAdmission.Supports(arch, path, request))
-                throw new NotSupportedException("CPU admission has no profile for this GGUF architecture or vision sidecar.");
-            return CpuTransformerAdmission.Plan(CpuTransformerProfile.Read(probe), transformer!.Value, policy,
-                host, commit, assumed ? null : prompt, reply, request?.AutoFallbackReason,
-                transformer.Value.PlannedRetentionCopyBytes, request);
-        }
+        (long? host, long? commit) = HostRoom();
         BackendCapabilities capabilities = singleBackend?.Capabilities
             ?? new BackendCapabilities { Name = cpu ? "cpu" : "cuda", SupportsQuantized = !cpu };
         HybridMemoryProfile? profile = hybrid ? HybridMemoryProfile.Read(probe, capabilities, contextTokens, projector, image)

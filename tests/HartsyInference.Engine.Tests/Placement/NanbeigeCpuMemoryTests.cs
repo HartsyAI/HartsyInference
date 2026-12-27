@@ -65,6 +65,24 @@ public sealed class NanbeigeCpuMemoryTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SignedLoopAndVocabularyMetadataRetainBothVisits(bool int8)
+    {
+        using Fixture fixture = new(signedLoops: int8 ? (object)(sbyte)2 : 2);
+        using GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(fixture.Path);
+        TransformerConfig config = GgufConfigFactory.FromGguf(handle.Metadata, handle.Weights);
+        Assert.Equal(2, config.LoopCount);
+        Assert.Equal(512, config.VocabSize);
+        long row = 2L * config.NumLayers * config.LoopCount * config.HeadDim * config.NumKvHeads * sizeof(float);
+        TextPlacement plan = TextService.PlanPlacement("cpu", fixture.Path, Request);
+        Assert.Equal(config.VocabSize, plan.CpuTransformer!.Value.VocabSize);
+        Assert.Equal(row, plan.Transformer!.Value.KvPerRow);
+        TextPlacementDemand demand = TextPlacementDemandReader.FromGguf(fixture.Path, 14, includeRedundantSplits: true, kvF16: false);
+        Assert.Equal(row, demand.KvBytesPerToken);
+    }
+
     [Fact]
     public void SecondVisitCarriesFirstHiddenResultDuringColdAndWarmPrefill()
     {
@@ -104,22 +122,22 @@ public sealed class NanbeigeCpuMemoryTests
     }
 
     /// <summary>Two layers with a query width twice the hidden size and four times the KV width.</summary>
-    private sealed class Fixture : IDisposable
+    internal sealed class Fixture : IDisposable
     {
         public string Path { get; } = System.IO.Path.Combine(Directory.CreateTempSubdirectory("hartsy-loop-").FullName, "model.gguf");
 
-        public Fixture(bool mixed = false, bool rankFour = false, int loops = 2, bool skipNorm = false)
+        public Fixture(bool mixed = false, bool rankFour = false, int loops = 2, bool skipNorm = false, object? signedLoops = null)
         {
             try
             {
                 using GgufWriter writer = new(Path);
                 writer.SetMetadata("general.architecture", "nanbeige");
-                writer.SetMetadata("nanbeige.num_loops", (uint)loops);
+                writer.SetMetadata("nanbeige.num_loops", signedLoops ?? (uint)loops);
                 writer.SetMetadata("nanbeige.skip_loop_final_norm", skipNorm);
                 writer.SetMetadata("nanbeige.block_count", 2u);
                 writer.SetMetadata("nanbeige.embedding_length", 256u);
                 writer.SetMetadata("nanbeige.feed_forward_length", 512u);
-                writer.SetMetadata("nanbeige.vocab_size", 512u);
+                writer.SetMetadata("nanbeige.vocab_size", signedLoops is null ? (object)512u : 512);
                 writer.SetMetadata("nanbeige.attention.head_count", 8u);
                 writer.SetMetadata("nanbeige.attention.head_count_kv", 2u);
                 writer.SetMetadata("nanbeige.attention.key_length", 64u);

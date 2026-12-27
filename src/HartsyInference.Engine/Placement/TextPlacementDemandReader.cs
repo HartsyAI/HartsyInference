@@ -255,8 +255,12 @@ public static class TextPlacementDemandReader
         }
         long pleWidth = hostPle ? 0 : PleEmbedDim(tensors, archValue);
         // The residual stream is one hidden-wide buffer per hyper-connection group (qwen4exp); other models keep one.
-        return (residualGroups * hidden + hidden * 3 + attnWidth + ffnWidth * 4 + 3 * pleWidth * layers) * sizeof(float);
+        return PrefillBufferBytes(hidden, attnWidth, ffnWidth, residualGroups, checked(pleWidth * layers));
     }
+
+    /// <summary>F32 scratch bound shared by device forecasts and the CPU loader's validated projection widths.</summary>
+    internal static long PrefillBufferBytes(long hidden, long attention, long ffn, long residualGroups = 1, long layerEmbeddings = 0) =>
+        checked((residualGroups * hidden + hidden * 3 + attention + ffn * 4 + 3 * layerEmbeddings) * sizeof(float));
 
     /// <summary>The PLE layer's total embedding width. A qwen4exp file stores the per-head row width under <c>embedding_length_per_layer_input</c>,
     /// so its total is the table's row width times the heads (the rule <c>Qwen4GgufConfig.PleEmbedDimOf</c> applies). Other PLE models keep their key.</summary>
@@ -385,6 +389,7 @@ public static class TextPlacementDemandReader
                 ushort us => us,
                 short s => s,
                 byte b => b,
+                sbyte sb => sb,
                 _ => null,
             }
             : null;

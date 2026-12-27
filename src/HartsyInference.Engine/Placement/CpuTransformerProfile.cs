@@ -13,6 +13,9 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
     internal string? Architecture { get; init; }
     internal int HiddenSize { get; init; }
     internal int VocabSize { get; init; }
+    internal int Layers { get; init; }
+    internal long KvPerRow { get; init; }
+    internal long PrefillPerToken { get; init; }
 
     internal bool Looped => Architecture == "nanbeige";
 
@@ -24,6 +27,8 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
     {
         GgufMetadata metadata = probe.Metadata;
         string arch = metadata.GetString("general.architecture") ?? "";
+        // Mirror GgufConfigFactory's typed reads. A signed optional attention dimension does
+        // not override the loader's UInt32 fallback, but num_loops accepts any integer type.
         int ReadInt(string key, uint fallback = 0) => checked((int)metadata.GetUInt32($"{arch}.{key}", fallback));
         int experts = ReadInt("expert_count");
         bool looped = arch == "nanbeige";
@@ -31,8 +36,9 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         // requires matrices and vectors. This is invalid input, not a reason to try the legacy guard.
         if (looped && probe.Descriptors.Values.Any(static tensor => tensor.Shape.Rank > 2))
             throw new UnsupportedModelException("The nanbeige CPU loader requires rank-2 matrices and rank-1 norms. Use the original quantized GGUF.", arch, "GGUF");
+        int loops = metadata.GetInteger($"{arch}.num_loops", 1);
         if (!Handles(arch) || (experts > 0) != (arch == "granitemoe")
-            || (!looped && metadata.GetInteger($"{arch}.num_loops", 1) != 1) || ReadInt("nextn_predict_layers") != 0
+            || (!looped && loops != 1) || ReadInt("nextn_predict_layers") != 0
             || ReadInt("leading_dense_block_count") != 0 || ReadInt("expert_shared_count") != 0
             || ReadInt("expert_shared_feed_forward_length") != 0 || ReadInt("moe_latent_size") != 0)
             throw new NotSupportedException($"No CPU GGUF weight profile for this '{arch}' layout.");
@@ -47,13 +53,14 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         if (dim <= 0 || dim % 2 != 0 || ReadInt("attention.value_length", (uint)dim) != dim)
             throw new NotSupportedException($"Unsupported {arch} attention head widths for CPU admission.");
         int q = checked(heads * dim), kv = checked(kvHeads * dim);
+        int topK = 1;
         if (experts > 0)
         {
             // SplitStackedExperts can consume a fused gate/up stack only if the architecture's mapper
             // preserves it. Granite uses LlamaKeyMapper, which maps the two separate projections only.
             if (probe.Descriptors.Keys.Any(static key => key.EndsWith(".ffn_gate_up_exps.weight", StringComparison.Ordinal)))
                 throw new NotSupportedException("The Granite GGUF loader does not map fused gate/up expert stacks.");
-            int topK = ReadInt("expert_used_count", 2);
+            topK = ReadInt("expert_used_count", 2);
             if (topK <= 0 || topK > experts)
                 throw new InvalidDataException($"Invalid {arch} expert selection count {topK} for {experts} experts.");
             // GgufConfigFactory treats the stack as authoritative over the dense FFN metadata.
@@ -65,11 +72,11 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         int visited = 0;
         int vocab = Width("token_embd.weight", 2);
         // Only the two-visit dense layout has a CPU profile. The loop visits share every
-        // original, widened and fused weight. Their KV slots are distinct (TextPlacementDemandReader).
-        if (looped && (ReadInt("num_loops") != 2 || metadata.GetBool($"{arch}.skip_loop_final_norm")
+        // original, widened and fused weight. Each visit has its own KV slots.
+        if (looped && (loops != 2 || metadata.GetBool($"{arch}.skip_loop_final_norm")
             || ReadInt("attention.key_length") != dim || ReadInt("attention.value_length") != dim
             || ReadInt("attention.head_count_kv") != kvHeads || ReadInt("rope.dimension_count") != dim
-            || ReadInt("vocab_size") != vocab || !probe.Descriptors.ContainsKey("output.weight")
+            || metadata.GetInteger($"{arch}.vocab_size") != vocab || !probe.Descriptors.ContainsKey("output.weight")
             || metadata.ContainsKey($"{arch}.attention.key_length_mla") || metadata.ContainsKey($"{arch}.attention.value_length_mla")
             || metadata.ContainsKey($"{arch}.hyper_connection.count")))
             throw new NotSupportedException("The nanbeige CPU profile requires two full dense visits with separate output and standard attention.");
@@ -134,6 +141,9 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         return new CpuTransformerProfile(parts.Values.Sum(), owned, owned)
         {
             Architecture = arch, HiddenSize = hidden, VocabSize = vocab,
+            Layers = layers,
+            KvPerRow = checked(2L * layers * loops * kv * sizeof(float)),
+            PrefillPerToken = TextPlacementDemandReader.PrefillBufferBytes(hidden, 2L * (q + (long)kv), (long)intermediate * topK),
         };
 
         int Width(string name, int rank) =>

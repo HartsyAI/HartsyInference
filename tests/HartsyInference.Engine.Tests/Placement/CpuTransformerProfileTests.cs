@@ -88,6 +88,41 @@ public sealed class CpuTransformerProfileTests
     }
 
     [Fact]
+    public void SignedAttentionOverridesIgnoredByLoaderCannotShrinkKvOrPrefill()
+    {
+        using Fixture fixture = new("llama", signedAttention: true);
+        using GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(fixture.Path);
+        TransformerConfig config = GgufConfigFactory.FromGguf(handle.Metadata, handle.Weights);
+        Assert.Equal(4, config.NumKvHeads);
+        Assert.Equal(8, config.HeadDim);
+        TextRequest input = new() { Messages = [], RawTokenIds = [1, 2, 3], MaxTokens = 5 };
+        TextPlacement plan = TextService.PlanPlacement("cpu", fixture.Path, input);
+        TransformerContext context = plan.Transformer!.Value;
+        long kv = (long)config.NumKvHeads * config.HeadDim;
+        long query = (long)config.NumHeads * config.HeadDim;
+        long scratch = (4 * config.HiddenSize + 2 * (query + kv) + 4 * config.IntermediateSize) * sizeof(float);
+        Assert.Equal(2 * config.NumLayers * kv * sizeof(float), context.KvPerRow);
+        Assert.Equal(scratch, context.PrefillPerToken);
+        Assert.Equal(3 * scratch, context.PlannedPrefill);
+    }
+
+    [Fact]
+    public void GranitePrefillUsesTheValidatedStackWidthAndSelectedExpertCount()
+    {
+        using Fixture fixture = new("granitemoe");
+        using GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(fixture.Path);
+        TransformerConfig config = GgufConfigFactory.FromGguf(handle.Metadata, handle.Weights);
+        MoeConfig experts = Assert.IsType<MoeConfig>(config.Moe);
+        Assert.Equal(32, config.IntermediateSize);
+        Assert.Equal(64, experts.MoeIntermediateSize);
+        Assert.Equal(2, experts.NumExpertsPerTok);
+        TextRequest input = new() { Messages = [], RawTokenIds = [1, 2, 3], MaxTokens = 5 };
+        TextPlacement plan = TextService.PlanPlacement("cpu", fixture.Path, input);
+        const long scratch = (4 * 32 + 2 * (32 + 16) + 4 * 64 * 2) * sizeof(float);
+        Assert.Equal(scratch, plan.Transformer!.Value.PrefillPerToken);
+    }
+
+    [Fact]
     public void ZeroSplitCountDeclaresOneMappedQwen2File()
     {
         using Fixture fixture = new("qwen2", separateHead: true);
@@ -169,7 +204,8 @@ public sealed class CpuTransformerProfileTests
         public long Mapped => _paths.Sum(path => new FileInfo(path).Length);
 
         public Fixture(string arch, bool allFloat = false, bool separateHead = false, bool split = false,
-            bool extra = false, bool badKey = false, bool fusedExperts = false, bool halfVectors = false, bool unsupportedAttention = false)
+            bool extra = false, bool badKey = false, bool fusedExperts = false, bool halfVectors = false,
+            bool unsupportedAttention = false, bool signedAttention = false)
         {
             string stem = System.IO.Path.Combine(Directory.CreateTempSubdirectory("hartsy-cpu-").FullName, "model");
             _paths = split ? [stem + "-00001-of-00002.gguf", stem + "-00002-of-00002.gguf"] : [stem + ".gguf"];
@@ -184,9 +220,20 @@ public sealed class CpuTransformerProfileTests
                     writer.SetMetadata($"{arch}.attention.head_count", 4u);
                     // Qwen3's query width exceeds hidden. Use its explicit head width for every projection.
                     int dim = arch == "qwen3" ? 16 : 8;
-                    writer.SetMetadata($"{arch}.attention.key_length", arch == "qwen3" ? 16u : 0u);
-                    if (arch == "qwen3") writer.SetMetadata($"{arch}.attention.value_length", 16u);
-                    writer.SetMetadata($"{arch}.attention.head_count_kv", 2u);
+                    if (signedAttention)
+                    {
+                        // Signed keys are absent from GetUInt32's perspective. Store the actual
+                        // tensors for four KV heads of width eight, as GgufConfigFactory expects.
+                        writer.SetMetadata($"{arch}.attention.key_length", 4);
+                        writer.SetMetadata($"{arch}.attention.value_length", 0);
+                        writer.SetMetadata($"{arch}.attention.head_count_kv", 1);
+                    }
+                    else
+                    {
+                        writer.SetMetadata($"{arch}.attention.key_length", arch == "qwen3" ? 16u : 0u);
+                        if (arch == "qwen3") writer.SetMetadata($"{arch}.attention.value_length", 16u);
+                        writer.SetMetadata($"{arch}.attention.head_count_kv", 2u);
+                    }
                     writer.SetMetadata($"{arch}.feed_forward_length", arch == "granitemoe" ? 32u : 64u);
                     if (arch == "granitemoe")
                     {
@@ -217,8 +264,9 @@ public sealed class CpuTransformerProfileTests
                         Add("blk.0.attn_norm.weight", DType.F32, 32);
                         Add("blk.0.ffn_norm.weight", DType.F32, 32);
                         Add("blk.0.attn_q.weight", DType.Q8_0, 4 * dim, 32);
-                        Add("blk.0.attn_k.weight", DType.F16, badKey ? 4 * dim : 2 * dim, 32);
-                        Add("blk.0.attn_v.weight", DType.Q4_0, 2 * dim, 32);
+                        int kv = (signedAttention ? 4 : 2) * dim;
+                        Add("blk.0.attn_k.weight", DType.F16, badKey ? 4 * dim : kv, 32);
+                        Add("blk.0.attn_v.weight", DType.Q4_0, kv, 32);
                         Add("blk.0.attn_output.weight", DType.Q8_0, 32, 4 * dim);
                         if (arch == "qwen2")
                         {
