@@ -142,14 +142,15 @@ internal static class Program
                 ModelSpec spec = ModelResolver.Resolve(model, Path.GetFullPath(path), modality);
                 if (row.Variant is not null) spec = spec with { Variant = row.Variant };
                 row = row with { Status = "resolved", Path = spec.LocalPath };
-                if (modality is Modality.Image or Modality.Video or Modality.Mesh or Modality.Text)
+                if (modality is Modality.Image or Modality.Video or Modality.Mesh or Modality.Text or Modality.Vision or Modality.Embedding)
                 {
                     MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(512, 512));
                     row = row with
                     {
                         Status = "preview", Verdict = fit.Verdict.ToString(), Reason = fit.Reason,
                         PeakBytes = fit.Placement?.RequiredBytes ?? fit.Estimate?.PeakResidentBytes, Accuracy = fit.Estimate?.Accuracy.ToString(),
-                        HostBytes = fit.Placement?.HostRequiredBytes, Device = fit.Placement?.DeviceKey, Mode = fit.Placement?.Mode.ToString(),
+                        HostBytes = fit.Placement?.HostRequiredBytes ?? fit.Host?.Estimate.OwnedBytes,
+                        Device = fit.Placement?.DeviceKey ?? backend, Mode = fit.Placement?.Mode.ToString(),
                     };
                 }
             }

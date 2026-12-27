@@ -178,3 +178,49 @@ At `eae085937` on the Linux two-card host, cold admission for the same Llama and
 | Qwen3.5 CUDA warm with 4522 MiB limit | 2303.33 | 0.100 | 39.44 | 291.66 |
 
 The Qwen3.5 0.8B Q4_K_M route increased device use by 2,760 MiB and then 18 MiB. The second preview kept the live cache intact. Execution disabled further growth, retained 949.125 MiB of casts on the same model and reproduced the first output. An initial harness run used an unsupported byte suffix and was rejected at parsing. The table records the corrected `4522MiB` request.
+
+## SDXL and depth on the Linux GPU host
+
+At `a9b5b74b3`, the Linux host used NVIDIA driver 595.112.07, cuBLAS 13.1 and cuDNN 9.24.
+The main control used a byte-equivalent runtime for `d86e44b8c`. DA3 Small and Base each produced
+identical cold and warm hashes on each GPU. The RTX 4090 outputs matched the main controls. The 3060
+and 4090 hashes differed. Cross-card numerical tolerances were not checked.
+
+SDXL base 1.0 used the local all-in-one `sd_xl_base_1.0.safetensors`, SHA-256
+`e6bb9ea85bbf7bf6478a7c6d18b71246f22e95d41bcdd80ed40aa212c33cfeff`. The checkpoint has 2,515
+F16 tensors and is 6,938,078,334 bytes on disk. The run used 512 by 512 pixels, two Euler steps,
+CFG 5, seed 42 and F32 denoising activations with TF32 enabled.
+
+| Component | Header payload in bytes | Staged F32 bytes from tensor shapes |
+|---|---:|---:|
+| CLIP-L | 246,121,114 | 492,242,228 |
+| CLIP-G | 1,389,319,682 | 2,778,639,364 |
+| UNet | 5,134,927,368 | 10,269,854,736 |
+| VAE | 167,307,726 | 334,615,452 |
+
+The old preview forecast 6,225,446,408 bytes against 10,342,957,056 usable on the 3060. The 4090
+outputs matched main. Its measured resident weight total alone was 10,271,116,304 bytes. Reserved
+and used pool sizes were 1,308,622,848 and 102,502,912 bytes. Process VRAM reached 12,392 MiB,
+whole-card use reached 13,908 MiB and host RSS reached 21,388,111,872 bytes. The component rows
+above are calculations. Telemetry did not separate the components.
+
+The 3060 completed both denoising callbacks, then failed during VAE convolution. A 1,021.5 MiB
+allocation found 97.3 MiB free after trimming. Observed whole-card use reached 11,399 MiB.
+The crash handler temporarily filled root storage. Its process ended, space recovered and the failed
+job's reservations were released. A child-only no-dump guard and a storage check were subsequently
+verified on a CPU probe. Storage remained below the launch threshold. Component placement, Flux,
+Z-Image and Qwen-Image GPU checks did not run in that batch.
+
+### Correction and remaining uncertainty
+
+At `5e619d27d`, the Windows CPU CLI read the same file size and tensor inventory. The revised
+projection charges 10,269,854,736 UNet bytes plus 1,090,519,040 bytes of working space, yielding a
+phase peak of 11,360,373,776 bytes. The 512 by 512 VAE allowance is 4,026,531,840 bytes plus
+334,615,452 bytes of weights. A forced keep adds the retained UNet during decode. Auto can trim
+and release those weights before VAE decode on a shared GPU. On CPU, the CLI preview and generation
+both rejected a 1 MiB RAM limit with the same 17,901,883,620-byte requirement, comprising all staged
+weights and the largest CPU workspace. Neither command allocated the full checkpoint.
+
+These are corrected forecasts and model-free handoff tests. A new 3060 run is required to establish
+output parity and actual peak memory. The forecast does not measure allocator fragmentation, the
+UNet activation allowance is generic and the 4090 process peak includes allocations beyond weights.

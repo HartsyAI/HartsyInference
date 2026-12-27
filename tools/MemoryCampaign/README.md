@@ -31,7 +31,7 @@ Text,qwen35,,E:/Models/HartsyInference/LLM/qwen35/Qwen3.5-0.8B-Q4_K_M.gguf
 dotnet run -c Release -f net10.0 --project tools/MemoryCampaign -- preview artifacts/memory/local.csv artifacts/memory/preview.jsonl E:/Models/HartsyInference
 ```
 
-This passes the explicit path to the engine resolver and requests CPU assessment for text, image, video and mesh. Text uses assumed context. Other modalities record resolution only. A missing capacity reading can return Unknown. Compare the recorded reasons against the current machine before starting inference.
+This passes the explicit path to the engine resolver and requests CPU assessment for text, image, video, mesh, vision and embedding. For recipes with a host profile, `HostBytes` records the owned bytes. Mapped pages are accounted for separately by the engine. Text uses assumed context. Other modalities record resolution only. A missing capacity reading can return Unknown. Compare the recorded reasons against the current machine before starting inference.
 
 ## Replay
 
@@ -106,6 +106,8 @@ See [local verification](VERIFICATION.md), [CUDA evidence](CUDA.md) and the [Aut
 [COVERAGE.csv](COVERAGE.csv) lists the 324 catalog keys from the December 26 local scan, grouped by modality, model ID and variant. Missing counts are for the best catalog root. A CUDA forecast is included only for a matching key and local candidate path. A blank field means no matching observation. The CUDA sweep also included standalone headers and duplicate fixtures, so its 136 cases do not correspond one-to-one with catalog rows. It returned 62 resident, 13 streamed, 19 infeasible and two unknown forecasts. Another 38 only resolved a path. Two old build-tree fixtures disappeared between inventory and assessment.
 
 The same 136 inputs ran again on the shared machine with engine commit `6c87a4197`. The CUDA probe reported about 3.93 GiB free. The later CUDA results were 25 resident, nine streamed, 60 infeasible and two unknown. CPU reported nine resident, four infeasible and 83 unknown. Each backend had 38 resolution-only checks and the same two missing files. `CudaSharedPreview` and `CpuSharedPreview` record those later forecasts where the selected path matched. The two CUDA snapshots used different free budgets and builds. They demonstrate how decisions vary under pressure. Neither snapshot certifies execution.
+
+The CPU replay at `5e619d27d` also assessed vision and embedding requests. The same 136 paths produced 11 resident, 11 infeasible and 103 unknown forecasts, nine resolution-only checks and two errors for missing tiny Qwen4 test fixtures. See the [primary checkpoint audit](VERIFICATION.md#guarded-cpu-follow-up-on-december-27) for a second grouping by checkpoint rather than catalog key.
 
 Of the 324 distinct catalog keys, 48 had CLI attempts. There were 34 completed across nine modalities, 12 timeouts, one pressure stop and one dispatch failure. The two Nanbeige completions confirm execution only. Of 276 keys without CLI attempts, 213 were unresolved, 45 had catalog paths, 13 had explicit candidate paths only and five had incomplete catalog paths. These are catalog keys, not a count of unique runnable models on disk. Checkpoint-level coverage is incomplete.
 

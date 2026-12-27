@@ -20,6 +20,7 @@ BATCHES = {
     RUNS / f"{name}-day2": name
     for name in ("guarded", "additional", "retry", "streaming", "enhance", "deformer", "sdxl", "idle", "dinov3")
 }
+BATCHES[RUNS / "vision-day7k"] = "vision-day7k"
 DEFAULTS = tuple(directory for directory in BATCHES if directory.is_dir())
 Row = namedtuple("Row", "Batch Case Modality Model CatalogVariant SelectorVariant "
                         "OriginalWorktreeCLI Status ElapsedMs PeakWorkingSetBytes "

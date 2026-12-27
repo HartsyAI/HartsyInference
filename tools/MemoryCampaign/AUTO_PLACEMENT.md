@@ -35,13 +35,15 @@ On profiled CUDA text paths a cold Auto plan first selects a route with temporar
 | Qwen35 dense and MoE GGUF | Single CUDA device, profiled CPU expansion, resident Vulkan with the backend's packed format list. Auto can choose an allowed GPU and can fall back to CPU on an unpinned Auto backend. A recoverable CUDA upload failure before generation can retry once with bounded expert offload or a smaller automatic cache. The 35B retry uses synthetic readings and a typed error. | Real 35B and other mixed-quant MoE loads, cache hit ratios, storage bandwidth, sustained concurrent traffic, F16 KV growth and large media prompts. No recurrent multi-device split. |
 | Plain CPU Llama, Qwen2, Qwen3 and Granite MoE GGUF | Read all shard lengths and tensor shapes. Charge widened weights, projection copies, F32 KV and the peak of prefill, decode, logits and sampling, and prefix retention. Score buffers and teacher forcing use the effective output length. The loader checks physical memory and Windows commit separately. An unpinned Auto backend may use this slower path. | Mixed-format, tied and sharded synthetic fixtures execute the loader's real weight preparation. Local Granite preview and refusal agree. Additional layouts, fused Granite stacks and attached projectors have no CPU transformer profile. |
 | Ordinary CUDA transformers | Single, supported MoE CPU offload and contiguous byte-weighted layer splits. Exact profiles charge the final head, KV and a full prefill per stage. Forced devices and ratios constrain selection. | Two-card Llama and Granite checked on the initial draft. Remaining gaps include live peak sampling, shared memory, peer-link scoring and tensor-parallel forecasts. Conservative packed host guard retained. |
-| Qwen4 | Existing per-layer expert, attention and recurrent-state calculations used for CUDA stages. Unsupported per-stage cache overrides or ratios produce a diagnostic. | Multi-GPU execution with this patch, cold image tower and storage traces. |
-| Image and video | Existing recipe profiles and streaming floors, phase claims under device gates, explicit retention, host and GPU budgets. | Profiles for header-only recipes, per-device caps on sharded recipes, allocator enforcement and eviction under sustained concurrency. |
+| Qwen4 | Existing per-layer expert, attention and recurrent-state calculations used for CUDA stages. Single-device Auto honors the fixed expert-cache setting on every primary, including zero for host execution. Pinned expert copies share one RAM and commit allowance across stages. Unsupported per-stage cache overrides or ratios produce a diagnostic. | Multi-GPU execution with this patch, cold image tower and storage traces. |
+| Image and video | Profiled recipe phases charge the primary and participating GPUs separately. Shared roles fold into one device peak. SDXL stages F32 weights and counts a retained CFG replica during VAE decode. A matching plain Wan pair charges both host mappings but only one GPU expert at a time. Qwen-Image v1 standalone F16, BF16 and F32 safetensors support header-based DiT weight ranges without LoRA or ControlNet. These ranges are validated against prepared tensors and reserved before cold preload. | Qwen-Image activation and transfer peaks remain unknown. Other DiT layouts still use pooled estimates. Per-device caps on sharded recipes, allocator enforcement and sustained concurrency need more work. |
 | Vision and embeddings | Primary-device services check GPU allowlists, CPU execution and fallback before loading. Generative perception forwards memory settings to its image pipeline. | DINOv3 ViT-L/16 CPU has a single-image profile. Other primary-only encoders lack verified byte profiles. Hard limits that cannot be checked get an unsupported diagnostic. |
 | Directory checkpoints and specialized GGUF loaders | Directory preview and load check the same policy before reuse or eviction. DeepSeek retains its dedicated host plan. Unsupported hard limits on unprofiled paths are refused. | Model-specific byte profiles for the remaining directory loaders, tensor parallelism and nonhybrid Vulkan. |
 | Audio and other services | Known audio runner sizes participate in admission. Existing specialized profiles and fallback paths remain. Unsupported restrictions on participating paths are rejected. | Dedicated profiles and executor integration for the rest of the catalog, real runs per checkpoint and all backends. |
 
 Before the vocabulary and sampler accounting change, a CPU Granite 3.0 1B A400M Instruct Q4_K_M request on Windows had 14 prompt tokens and an 8-token output budget. Preview and a load with a 1 MiB limit reported 6.42 GiB required. This includes the 821,845,024-byte mapping, F32 storage, 23 KV rows, prefill and 512 MiB headroom. The preview saw 4.98 GiB free. This was a real header and an early refusal. No generation was attempted under that limit.
+
+At `3718ae426` the Windows CPU CLI completed that request with greedy sampling and an 8 GiB cap. The guarded worker started with 14.64 GiB free physical RAM and 32.10 GiB available commit. It took 10.537 s with a sampled peak working set of 6,446,485,504 bytes and peak private bytes of 5,592,834,048. Replaying the preview with matching `--temperature 0` at `0543bb3c8` projected 6,899,047,584 bytes (6.43 GiB) in logits and sampling. This exceeds the sampled working set by 0.42 GiB. The forecast includes 512 MiB of headroom. Process samples include runtime allocations and can miss brief peaks. These are separate CLI invocations, without a first-token timer.
 
 The CPU check also read both Qwen2.5 Coder 7B Instruct quantizations on the RAID. Their headers report a single file with `split.count=0`. At 44 KV rows the Q4_K_M file needed 49.14 GiB and Q6_K needed 50.60 GiB. Both copies of the dense Qwen3 4B Q4_K_M checkpoint needed 26.61 GiB for 23 rows. These are CPU projections, including full conversion of the packed weights and copies for fused projections. Live RAM was below each requirement.
 
@@ -57,11 +59,11 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 |---|---:|---:|
 | Core | 1,193 | 2 |
 | ModelAssets | 646 | 4 |
-| LLM | 2,036 | 15 |
-| Engine | 3,464 | 33 |
+| LLM | 2,037 | 15 |
+| Engine | 3,563 | 33 |
 | API | 324 | 10 |
-| CLI | 270 | 9 |
-| Diffusion | 1,788 | 20 |
+| CLI | 278 | 9 |
+| Diffusion | 1,819 | 19 |
 | Audio | 1,179 | 21 |
 | ThreeD | 1,457 | 1 |
 | Vision | 217 | 1 |
@@ -70,7 +72,7 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | World | 89 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **12,818** | **116** |
+| **Total** | **12,957** | **115** |
 
 With continuous batching enabled, a request with a memory budget uses the fixed pipeline after scheduled work drains. The warm forecast counts both retained prefixes and allocated scheduler buffers against the limit. Freeing the page indices leaves those buffers allocated. A regression grows two unequal layers, returns every page, and checks admission at the exact limit and one byte below it. Host-only directory executors validate the resolved policy before switching models.
 
