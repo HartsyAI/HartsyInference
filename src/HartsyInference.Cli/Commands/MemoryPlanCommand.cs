@@ -102,13 +102,14 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             }
             TextRequest? text = null;
             bool hasInput = Prompt is not null || Image.Length > 0 || MessagesFile is not null;
-            if (hasInput || MaxTokens is not null || Device is not null || Placement is not null
+            if (hasInput || MaxTokens is not null || Device is not null || Placement is not null || CacheWeightCasts is not null
                 || Thinking is not null || NoThinking || SystemPrompt is not null)
             {
                 if (Modality != Modality.Text) throw new ArgumentException("Only text accepts conversation and text placement options.");
                 if (NoThinking && Thinking.HasValue) throw new ArgumentException("Choose either --thinking or --no-thinking.");
                 if (Image.Length > 0 && MessagesFile is not null) throw new ArgumentException("Use --image or --messages-file separately.");
                 ParamState parameters = new(Modality.Text) { Memory = policy };
+                PutCastPreference(parameters);
                 if (Image.Length > 0) parameters.Put("image", string.Join('\n', Image));
                 if (Device is not null) parameters.Put("device", Device);
                 if (Placement is not null) parameters.Put("placement", Placement);

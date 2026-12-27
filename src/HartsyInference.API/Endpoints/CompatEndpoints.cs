@@ -208,6 +208,8 @@ public static class CompatEndpoints
             if (inputs.Count == 0)
                 return HartsyInferenceServiceExtensions.Problem(StatusCodes.Status400BadRequest, "Field 'input' must be non-empty.", "invalid_request_error");
 
+            if (req.Hartsy?.CacheWeightCasts is not null)
+                return HartsyInferenceServiceExtensions.Problem(StatusCodes.Status400BadRequest, "hartsy.cacheWeightCasts requires a chat request.", "invalid_request_error");
             ModelSpec spec = ModelResolver.Resolve(req.Model, modelPathArg: null, Modality.Embedding);
             EmbeddingRequest embeddingRequest = new EmbeddingRequest { Input = inputs, Memory = req.Hartsy?.Memory };
             try
@@ -361,6 +363,8 @@ public static class CompatEndpoints
     // expresses; LoRA/ControlNet/etc. are native-route-only, per this file's class doc).
     internal static ImageRequest ToImageRequest(ImageGenerationRequest req)
     {
+        if (req.Hartsy?.CacheWeightCasts is not null)
+            throw new Microsoft.AspNetCore.Http.BadHttpRequestException("hartsy.cacheWeightCasts requires a chat request.");
         (int? width, int? height) = ParseSize(req.Size);
         return new ImageRequest
         {
@@ -428,6 +432,7 @@ public static class CompatEndpoints
         TextRequest request = new TextRequest
         {
             Memory = req.Hartsy?.Memory,
+            CacheWeightCasts = req.Hartsy?.CacheWeightCasts,
             Messages = [.. req.Messages.Select(m => ToTextMessage(m, imageBudget))],
             Temperature = req.Temperature,
             TopP = req.TopP,

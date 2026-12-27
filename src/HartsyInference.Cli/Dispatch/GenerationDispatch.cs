@@ -339,6 +339,7 @@ public static class GenerationDispatch
             WeightPrecision = parameters.GetStringOrNull("precision"),
             AlwaysFreeMemory = parameters.GetBool("always-free-memory", false) ? true : null,
             Placement = parameters.GetStringOrNull("placement"),
+            CacheWeightCasts = parameters.GetBoolOrNull("cache-weight-casts"),
             Memory = parameters.Memory,
         };
         // A model that writes long replies by nature (image to SVG) fills in its own limit when none is given.

@@ -351,6 +351,7 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             OutputDir = settings.Output,
             Memory = settings.Policy(),
         };
+        settings.PutCastPreference(parameters);
         if (settings.MessagesFile is { Length: > 0 } messagesFile) parameters.Put("messages-file", messagesFile);
         if (settings.Device is { Length: > 0 } device) parameters.Put("device", device);
         parameters.PutIfSet("max-tokens", settings.MaxTokens);

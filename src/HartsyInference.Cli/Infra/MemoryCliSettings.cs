@@ -8,6 +8,23 @@ namespace HartsyInference.Cli.Infra;
 /// <summary>Shared text and memory preview controls.</summary>
 public abstract class MemoryCliSettings : DeviceMemoryCliSettings
 {
+    /// <summary>Whether a text backend retains widened CUDA projections between calls.</summary>
+    [CommandOption("--cache-weight-casts")]
+    [Description("Retain converted CUDA text weights between calls (auto, on or off).")]
+    public string? CacheWeightCasts { get; init; }
+
+    /// <summary>Use the same conversion preference for the CLI prompt and the forecast.</summary>
+    internal void PutCastPreference(ParamState parameters)
+    {
+        switch (CacheWeightCasts?.Trim().ToLowerInvariant())
+        {
+            case null or "auto": return;
+            case "on": parameters.Put("cache-weight-casts", "true"); break;
+            case "off": parameters.Put("cache-weight-casts", "false"); break;
+            default: throw new ArgumentException("--cache-weight-casts accepts auto, on or off.");
+        }
+    }
+
     /// <summary>Allow multiple GPUs (auto, on or off).</summary>
     [CommandOption("--multi-gpu")]
     [Description("Allow multiple GPUs (auto, on or off).")]

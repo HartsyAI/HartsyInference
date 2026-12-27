@@ -18,6 +18,27 @@ public sealed class MemoryCliTests
         Assert.Null(PlacementCli.Build(new ImageCommand.Settings(), "cpu").Options);
     }
 
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("auto", null)]
+    [InlineData("on", true)]
+    [InlineData("off", false)]
+    public void CastPolicyAgreesForPreviewAndGeneration(string? flag, bool? expected)
+    {
+        MemoryPlanCommand.Settings preview = new() { Prompt = "short", CacheWeightCasts = flag };
+        ParamState parameters = new(Modality.Text);
+        new TextCommand.Settings { CacheWeightCasts = flag }.PutCastPreference(parameters);
+        Assert.Equal(expected, Dispatch.GenerationDispatch.BuildTextRequest(parameters, "short", false).CacheWeightCasts);
+        Assert.Equal(expected, preview.Estimate().Text!.CacheWeightCasts);
+    }
+
+    [Fact]
+    public void InvalidCastSwitchDoesNotSelectAuto()
+    {
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { CacheWeightCasts = "maybe" }.Estimate());
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { Modality = Modality.Mesh, CacheWeightCasts = "on" }.Estimate());
+    }
+
     [Fact]
     public void MeshUsesTheSameDeviceConstraintsAsPreview()
     {

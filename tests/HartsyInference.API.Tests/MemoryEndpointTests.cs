@@ -44,6 +44,20 @@ public sealed class MemoryEndpointTests
     }
 
     [Fact]
+    public void CompatibleChatCarriesTheSameCastPreferenceAsNativeText()
+    {
+        ChatCompletionRequest chat = JsonSerializer.Deserialize<ChatCompletionRequest>(
+            """{"model":"a","messages":[],"hartsy":{"cacheWeightCasts":false}}""", Web)!;
+        NativeTextRequest native = JsonSerializer.Deserialize<NativeTextRequest>(
+            """{"model":"a","request":{"messages":[],"cacheWeightCasts":false}}""", Web)!;
+        Assert.False(native.Request.CacheWeightCasts);
+        Assert.Equal(native.Request.CacheWeightCasts, CompatEndpoints.ToTextRequest(chat).CacheWeightCasts);
+        Assert.Null(CompatEndpoints.ToTextRequest(new ChatCompletionRequest { Model = "a", Messages = [] }).CacheWeightCasts);
+        Assert.Throws<Microsoft.AspNetCore.Http.BadHttpRequestException>(() => CompatEndpoints.ToImageRequest(
+            new ImageGenerationRequest { Model = "a", Prompt = "a", Hartsy = chat.Hartsy }));
+    }
+
+    [Fact]
     public void ImageAndDeploymentReceiveMemoryPolicy()
     {
         ImageGenerationRequest image = JsonSerializer.Deserialize<ImageGenerationRequest>(
