@@ -301,13 +301,29 @@ public static class OvbPerception
         };
     }
 
-    /// <summary>The image request for one task: the task prompt verbatim, the photo as the reference, the model's own sampling.</summary>
-    public static ImageRequest Request(string prompt, ImageData image, int seed) => new()
+    /// <summary>The output grid used by the edit pipeline for both admission and the forward pass.</summary>
+    internal static (int Width, int Height) GenerationSize(int width, int height)
     {
-        Prompt = prompt,
-        Seed = seed,
-        Img2Img = new Img2Img { InitImage = image, Mode = Img2ImgMode.Reference },
-    };
+        (int w, int h) = Flux2EditRecipePipeline.ReferenceSize(width, height);
+        if (w < 16 || h < 16)
+            throw new ArgumentException($"Open Vision Banana requires at least 16 pixels per side after scaling the {width}x{height} reference.");
+        return (w, h);
+    }
+
+    /// <summary>The image request for one task: the task prompt verbatim, the photo as the reference, the model's own sampling.</summary>
+    public static ImageRequest Request(string prompt, ImageData image, int seed)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        (int width, int height) = GenerationSize(image.Width, image.Height);
+        return new ImageRequest
+        {
+            Prompt = prompt,
+            Seed = seed,
+            Width = width,
+            Height = height,
+            Img2Img = new Img2Img { InitImage = image, Mode = Img2ImgMode.Reference },
+        };
+    }
 
     /// <summary>Route each generation through image admission, including a vision caller's limits.</summary>
     internal static Func<ImageRequest, CancellationToken, Task<ImageResult>> Generator(InferenceEngine engine, ModelSpec spec,

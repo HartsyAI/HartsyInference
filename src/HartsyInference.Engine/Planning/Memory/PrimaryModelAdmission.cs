@@ -22,12 +22,13 @@ internal static class PrimaryModelAdmission
         if (policy.Retention == "unload")
             throw new NotSupportedException($"{modality} does not support per-request unload. Release the engine's loaded models when idle.");
 
-        // Reject a conflicting explicit ordinal before opening a device. An unnumbered selector
-        // can choose a different ordinal (notably on Vulkan), so check the actual key as well.
+        // Bare CUDA is device zero. Bare Vulkan ranks devices, so only its kind is known before opening it.
         string selector = engine.BackendSelector;
         string kind = BackendFactory.Kind(selector);
-        if (BackendFactory.HasExplicitOrdinal(selector) || kind == "cpu")
+        if (BackendFactory.HasExplicitOrdinal(selector) || kind is "cpu" or "cuda")
             MemoryDevices.ValidatePlacement(policy, selector, PlacementConfig.Single);
+        else if (kind == "vulkan")
+            _ = MemoryDevices.Primary(selector, policy);
         bool hostBound = policy.RamLimitBytes is not null || policy.RamReserveBytes > 0 || policy.PinnedRamLimitBytes is not null;
         bool gpuBound = policy.VramLimitBytes is not null || policy.VramReserveBytes > 0;
         if (!preview && (hostBound || gpuBound && (kind is "cuda" or "vulkan")))

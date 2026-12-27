@@ -11,6 +11,7 @@ using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.DeepSeekV41;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -42,12 +43,19 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
 
     internal MemoryEstimationService(InferenceEngine engine) => _engine = engine;
 
-    // Only the image-backed perception routes can use an image recipe's memory profile.
-    private static ModelSpec ResolveVision(ModelSpec spec)
+    /// <summary>Vision previews take source pixels. An image-backed perception model admits the grid it actually generates.</summary>
+    internal static (ModelSpec Spec, MemoryEstimateRequest Request) ResolveVision(ModelSpec spec, MemoryEstimateRequest request)
     {
-        if (spec.Modality != Modality.Vision) return spec;
-        if (OvbPerception.Handles(spec)) return OvbPerception.ImageSpecFor(spec);
-        return Rmbg3Matte.Handles(spec) ? spec with { Modality = Modality.Image } : spec;
+        if (spec.Modality != Modality.Vision) return (spec, request);
+        bool ovb = OvbPerception.Handles(spec);
+        if (!ovb && !Rmbg3Matte.Handles(spec)) return (spec, request);
+        if (request.Batch != 1 || request.Frames is > 1)
+            throw new ArgumentException("This vision model processes one image at a time.");
+        (int width, int height) = ovb
+            ? OvbPerception.GenerationSize(request.Width, request.Height)
+            : Fibo2EditImages.TrainedSize(request.Width, request.Height);
+        ModelSpec image = ovb ? OvbPerception.ImageSpecFor(spec) : spec with { Modality = Modality.Image };
+        return (image, request with { Width = width, Height = height });
     }
 
     /// <inheritdoc/>
@@ -55,7 +63,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         CancellationToken cancel = default)
     {
         cancel.ThrowIfCancellationRequested();
-        spec = ResolveVision(spec);
+        (spec, request) = ResolveVision(spec, request);
         if (spec.Modality is Modality.Vision or Modality.Embedding)
             throw new NotSupportedException(PrimaryModelAdmission.MissingProfile(spec.Modality));
         if (spec.Modality == Modality.Mesh)
@@ -75,7 +83,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     public Task<MemoryFit> AssessAsync(ModelSpec spec, MemoryEstimateRequest request, CancellationToken cancel = default)
     {
         cancel.ThrowIfCancellationRequested();
-        spec = ResolveVision(spec);
+        (spec, request) = ResolveVision(spec, request);
         if (spec.Modality is Modality.Vision or Modality.Embedding)
         {
             PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true);

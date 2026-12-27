@@ -1,7 +1,10 @@
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 
 namespace HartsyInference.Engine.Tests.Services;
 
@@ -51,6 +54,20 @@ public sealed class PrimaryModelAdmissionTests
     [Theory]
     [InlineData(Modality.Vision)]
     [InlineData(Modality.Embedding)]
+    public async Task BareCudaRejectsAnExcludedDeviceZeroBeforeOpeningTheBackend(Modality modality)
+    {
+        using InferenceEngine engine = new("cuda");
+        MemoryPolicy policy = new() { Devices = ["cuda:1"] };
+        ArgumentException preview = await Assert.ThrowsAsync<ArgumentException>(() => engine.MemoryEstimation.AssessAsync(
+            modality == Modality.Vision ? Vision : Embedding, new MemoryEstimateRequest(1, 1) { Memory = policy }));
+        ArgumentException denied = await Assert.ThrowsAsync<ArgumentException>(() => Execute(engine, modality, policy));
+        Assert.Contains("cuda:0", denied.Message);
+        Assert.Equal(preview.Message, denied.Message);
+    }
+
+    [Theory]
+    [InlineData(Modality.Vision)]
+    [InlineData(Modality.Embedding)]
     public async Task UnprofiledHostCapReturnsUnknownAndStopsExecution(Modality modality)
     {
         using InferenceEngine engine = new("cpu", new EngineOptions { Memory = new() { RamLimit = "1GiB" } });
@@ -81,9 +98,35 @@ public sealed class PrimaryModelAdmissionTests
     {
         using InferenceEngine engine = new("cpu", new EngineOptions { Memory = new() { Devices = ["cuda:0"] } });
         ModelSpec spec = Vision with { Requested = id, Catalog = ModelCatalog.Find(id) };
-        VisionRequest request = new() { Image = Pixel, Mode = mode, Memory = new() { Devices = ["cuda:1"] } };
+        ImageData image = new() { Rgb = new byte[16 * 16 * 3], Width = 16, Height = 16 };
+        VisionRequest request = new() { Image = image, Mode = mode, Memory = new() { Devices = ["cuda:1"] } };
         ArgumentException denied = await Assert.ThrowsAsync<ArgumentException>(() => engine.Vision.RunAsync(spec, request));
         Assert.Contains("outside the server", denied.Message);
+    }
+
+    [Theory]
+    [InlineData("open-vision-banana-4b")]
+    [InlineData("rmbg3")]
+    public void ImageBackedVisionPreviewUsesTheGeneratedGridAndPreservesLimits(string id)
+    {
+        ImageData source = new() { Width = 79, Height = 41, Rgb = new byte[79 * 41 * 3] };
+        ModelSpec vision = Vision with { Requested = id, Catalog = ModelCatalog.Find(id) };
+        MemoryEstimateRequest input = new(source.Width, source.Height) { Memory = new() { VramLimit = "1GiB" } };
+        (ModelSpec spec, MemoryEstimateRequest preview) = MemoryEstimationService.ResolveVision(vision, input);
+        Assert.Equal(Modality.Image, spec.Modality);
+        Assert.Same(input.Memory, preview.Memory);
+        if (id == "rmbg3")
+        {
+            Assert.Equal(Fibo2EditImages.TrainedSize(source.Width, source.Height), (preview.Width, preview.Height));
+        }
+        else
+        {
+            ImageRequest generation = OvbPerception.Request("depth", source, 0);
+            Assert.Equal((64, 32), (preview.Width, preview.Height));
+            Assert.Equal(preview.Width, generation.Width);
+            Assert.Equal(preview.Height, generation.Height);
+        }
+        Assert.Throws<ArgumentException>(() => MemoryEstimationService.ResolveVision(vision, input with { Batch = 2 }));
     }
 
     [Fact]
