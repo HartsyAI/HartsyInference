@@ -24,8 +24,9 @@ __device__ __forceinline__ float silu(float x)
 __device__ __forceinline__ float gelu(float x)
 {
     float cube = x * x * x;
-    float correction = __fmul_rn(__uint_as_float(0x3d372713u), cube);
-    float inner = __fmul_rn(__uint_as_float(0x3f4c422au), x + correction);
-    float tanhValue = __fmul_rn(2.0f, reciprocal(expApprox(-(2.0f * inner)) + 1.0f)) - 1.0f;
+    // The handwritten multiply/add pairs contract when assembled.
+    float corrected = __fmaf_rn(__uint_as_float(0x3d372713u), cube, x);
+    float inner = __fmul_rn(__uint_as_float(0x3f4c422au), corrected);
+    float tanhValue = __fmaf_rn(2.0f, reciprocal(expApprox(-(2.0f * inner)) + 1.0f), -1.0f);
     return x * (0.5f * (1.0f + tanhValue));
 }
