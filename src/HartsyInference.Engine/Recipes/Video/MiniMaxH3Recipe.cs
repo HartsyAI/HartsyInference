@@ -499,9 +499,11 @@ public sealed class MiniMaxH3Recipe : IVideoRecipe
 
     /// <summary>The decoder, plus the encoder when the file carries its weights — the vendor VAE ships both halves, but a decode-only repack would leave keyframe and reference conditioning unavailable rather than failing to load.</summary>
     internal static (MiniMaxH3VideoVaeDecoder Decoder, MiniMaxH3VideoVaeEncoder? Encoder) LoadVideoVae(
-        string file, List<IDisposable> loaders)
+        string file, List<IDisposable> loaders) => LoadVideoVae(file, loaders, Path.GetDirectoryName(file)!);
+
+    internal static (MiniMaxH3VideoVaeDecoder Decoder, MiniMaxH3VideoVaeEncoder? Encoder) LoadVideoVae(
+        string file, List<IDisposable> loaders, string dir)
     {
-        string dir = Path.GetDirectoryName(file)!;
         // The published int8 ConvRot VAE quantizes only rank-2 transformer Linears; the container attaches each
         // layer's row scale and rotation descriptor, and convolutions and norms stay in their checkpoint precision
         // and bypass the int8 Linear path naturally.

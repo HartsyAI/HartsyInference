@@ -3,6 +3,34 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.546
+
+- LongCat Avatar now responds to cancellation between transformer blocks, including while it builds the conditioning cache.
+
+## alpha.545
+
+- Added recorded JiT-World scenes to the engine's world service.
+
+## alpha.544
+
+- Added JiT-World continuation with a previous clean block and up to two older scene references.
+
+## alpha.543
+
+- Added four-step sampling and batched object label encoding for the first JiT-World block.
+
+## alpha.542
+
+- Wake word detection now loads the mel and speech embedding models from safetensors.
+
+## alpha.541
+
+- Added region-aware H3 denoising for the first JiT-World block.
+
+## alpha.540
+
+- Added JiT-World box controls, regional attention masks and sampled H3 video conditioning.
+
 ## alpha.539
 
 - Added local memory-mapped loading for Realtime1-Mini Thinker speech replies.

@@ -29,6 +29,44 @@ public sealed class LongCatAvatarDeviceDenoiseTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false, 1)]
+    [InlineData(false, 2)]
+    [InlineData(true, 1)]
+    [InlineData(true, 3)]
+    public void CancellationStopsBeforeStagingAnotherBlockAndRestoresTheStream(bool cached, int stopAt)
+    {
+        using LongCatTransformer transformer = new(_config);
+        transformer.LoadWeights(_weights);
+        LongCatAvatarPipeline pipeline = new(_backend, transformer);
+        using CancellationTokenSource stop = new();
+        int staged = 0, completed = 0;
+        Action<int> stage = _ =>
+        {
+            if (++staged == stopAt)
+                stop.Cancel();
+        };
+        transformer.BeforeBlockForward = stage;
+        int cond = cached ? 2 : 1;
+        LongCatPrompt prompt = new(new float[TextLength * _config.CaptionChannels], TextLength, TextLength);
+        float[] audio = new float[Frames * _config.AudioContextTokens * _config.AudioOutputDim];
+        LongCatAvatarRun run = new(_config.InChannels, Frames, Height, Width, new float[_config.InChannels * Frames * Hw],
+            prompt, prompt, audio, audio, Steps, LongCatAvatarSchedule.Kind.Linear, 7f, 2f, 1.5f,
+            cached ? LongCatAvatarMode.Avc : LongCatAvatarMode.Ai2v, cond, new float[_config.InChannels * cond * Hw],
+            UseKvCache: cached, OnProgress: _ => completed++, Cancel: stop.Token);
+
+        OperationCanceledException error = Assert.Throws<OperationCanceledException>(() => pipeline.Denoise(run));
+        Assert.Equal(stop.Token, error.CancellationToken);
+        Assert.Equal(stopAt, staged);
+        Assert.Equal(0, completed);
+        Assert.Same(stage, transformer.BeforeBlockForward);
+
+        using CancellationTokenSource retry = new();
+        pipeline.Denoise(run with { Cancel = retry.Token });
+        Assert.Equal(Steps, completed);
+        Assert.Same(stage, transformer.BeforeBlockForward);
+    }
+
+    [Theory]
     [InlineData(LongCatAvatarMode.At2v, false, 2f, 1.5f)]
     [InlineData(LongCatAvatarMode.Ai2v, false, 1f, 1f)]
     [InlineData(LongCatAvatarMode.Ai2v, false, 2f, 1.5f)]

@@ -31,8 +31,29 @@ public sealed class WakeModelSet : IDisposable
     public string ModelRoot { get; }
 
     /// <summary>Checks both models needed to start detection, without opening a device.</summary>
-    public static bool HasBackbone(string root) => File.Exists(Path.Combine(root, "backbone", "melspectrogram.onnx"))
-        && File.Exists(Path.Combine(root, "backbone", "embedding_model.onnx"));
+    public static bool HasBackbone(string root) => File.Exists(BackbonePath(root, "melspectrogram"))
+        && File.Exists(BackbonePath(root, "embedding_model"));
+
+    private static string BackbonePath(string root, string name)
+    {
+        string path = Path.Combine(root, "backbone", name + ".safetensors");
+        return File.Exists(path) ? path : Path.ChangeExtension(path, ".onnx");
+    }
+
+    private static void ReadWeights(string path, Action<IReadOnlyDictionary<string, Tensor>> load)
+    {
+        if (path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+        {
+            using SafeTensorsLoader safe = new();
+            safe.Load(path);
+            load(safe.GetAllTensors());
+            return;
+        }
+
+        using OnnxWeightLoader onnx = new();
+        onnx.Load(path);
+        load(onnx.GetAllTensors());
+    }
 
     /// <summary>Checks the same alternatives used when the speech detector loads.</summary>
     public static bool HasVad(string root) => File.Exists(VadPath(root));
@@ -71,26 +92,15 @@ public sealed class WakeModelSet : IDisposable
     /// <summary>Loads the shared front-end and backbone, then every configured head. When <paramref name="words"/> is empty, every head found on disk is loaded with default settings.</summary>
     public void Load(IReadOnlyDictionary<string, WakeWordConfig> words)
     {
-        string backbone = Path.Combine(ModelRoot, "backbone");
-        string melPath = Path.Combine(backbone, "melspectrogram.onnx");
-        string embeddingPath = Path.Combine(backbone, "embedding_model.onnx");
         if (!HasBackbone(ModelRoot))
-            throw new HartsyInferenceException($"Wake backbone not found under '{backbone}'. Expected melspectrogram.onnx and embedding_model.onnx.");
+        {
+            throw new HartsyInferenceException($"Wake backbone missing under '{ModelRoot}'. Expected melspectrogram and embedding_model (safetensors or ONNX).");
+        }
 
-        using (OnnxWeightLoader loader = new())
-        {
-            loader.Load(melPath);
-            WakeMelFrontend mel = new();
-            mel.LoadWeights(loader.GetAllTensors());
-            _mel = mel;
-        }
-        using (OnnxWeightLoader loader = new())
-        {
-            loader.Load(embeddingPath);
-            SpeechEmbeddingModel embedding = new();
-            embedding.LoadWeights(loader.GetAllTensors());
-            _embedding = embedding;
-        }
+        _mel = new WakeMelFrontend();
+        ReadWeights(BackbonePath(ModelRoot, "melspectrogram"), _mel.LoadWeights);
+        _embedding = new SpeechEmbeddingModel();
+        ReadWeights(BackbonePath(ModelRoot, "embedding_model"), _embedding.LoadWeights);
 
         string headDir = Path.Combine(ModelRoot, "heads");
         if (!Directory.Exists(headDir))
@@ -138,19 +148,7 @@ public sealed class WakeModelSet : IDisposable
         try
         {
             WakeHead head = new(name);
-            // Shipped heads are ONNX; heads trained in-engine are safetensors. Both are weights-only reads.
-            if (path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
-            {
-                using SafeTensorsLoader loader = new();
-                loader.Load(path);
-                head.LoadWeights(loader.GetAllTensors());
-            }
-            else
-            {
-                using OnnxWeightLoader loader = new();
-                loader.Load(path);
-                head.LoadWeights(loader.GetAllTensors());
-            }
+            ReadWeights(path, head.LoadWeights);
             lock (_lock)
             {
                 if (_heads.Remove(name, out (WakeHead Head, WakeWordConfig Config) old)) _retired.Add(old.Head);

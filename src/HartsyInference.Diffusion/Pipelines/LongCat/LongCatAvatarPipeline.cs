@@ -121,6 +121,7 @@ public sealed class LongCatAvatarPipeline
         if (run.Kind == LongCatAvatarSchedule.Kind.Distill8 && run.LoraGate is null && run.LoraMix is null)
             throw new InvalidOperationException("The 8-step distilled schedule needs its DMD LoRA gate; refusing to run the bare base at 8 steps.");
         Validate(run);
+        run.Cancel.ThrowIfCancellationRequested();
         // The gate stays on for every step of this run; the stacked LoRA's strength (0.8) is its own, so the gate scale is 1.
         // A mixed schedule switches its two gates per step below; a single gate stays on for the whole run.
         using IDisposable? loraScope = run.LoraMix is null ? run.LoraGate?.Enable(1f) : null;
@@ -158,8 +159,19 @@ public sealed class LongCatAvatarPipeline
 
         LongCatKvCache? cache = null;
         Tensor? condClip = null;
+        Action<int>? stage = _dit.BeforeBlockForward;
         try
         {
+            // Both the cache build and every guidance pass stage a block here. A single streamed step can take minutes.
+            if (run.Cancel.CanBeCanceled)
+            {
+                _dit.BeforeBlockForward = index =>
+                {
+                    run.Cancel.ThrowIfCancellationRequested();
+                    stage?.Invoke(index);
+                    run.Cancel.ThrowIfCancellationRequested();
+                };
+            }
             if (useCache)
             {
                 condClip = LongCatFrameOps.Reshape(_backend, condState!, new TensorShape([1, channels, cond, run.Height, run.Width]));
@@ -186,6 +198,7 @@ public sealed class LongCatAvatarPipeline
                     ? ProbedVelocity(probes, run, cache, state, condState, channels, frames, hw, cond, conditioning, t, guided, audioCond, audioUncond, tensors)
                     : Velocity(run, cache, state, condState, channels, frames, hw, cond, conditioning, t, guided, audioCond, audioUncond, tensors);
 
+                run.Cancel.ThrowIfCancellationRequested();
                 // The reference negates the model output for its scheduler and steps the noisy frames only: state += dt · (−velocity).
                 using Tensor step = new(state.Shape, DType.F32);
                 _backend.Scale(step, velocity, -dt);
@@ -210,6 +223,7 @@ public sealed class LongCatAvatarPipeline
         }
         finally
         {
+            _dit.BeforeBlockForward = stage;
             cache?.Dispose();
             condClip?.Dispose();
             state.Dispose();

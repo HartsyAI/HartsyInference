@@ -260,7 +260,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
 
     /// <summary>norm_out and the two output heads over the packed stream. Shared by the cached and the uncached forward.</summary>
     private (Tensor Video, Tensor? Audio) DuoHead(IBackend backend, Tensor stream, Tensor tEmb, DuoLayout layout, int timestepCount,
-        bool hasAudio)
+        bool hasAudio, int[]? outputRows = null)
     {
         Tensor normed = Norm(backend, stream, "final_layer.norm.weight", _config.FinalNormEps, DType.F32);
         try
@@ -270,7 +270,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
             {
                 using Tensor timeIndex = BuildDuoTimeIndex(layout);
                 using Tensor modulated = Modulate(backend, normed, headMod[0], headMod[1], timeIndex);
-                Tensor video = LinearDuoHead(backend, Gather(backend, modulated, layout.VideoRows), "final_layer.video_out");
+                Tensor video = LinearDuoHead(backend, Gather(backend, modulated, outputRows ?? layout.VideoRows), "final_layer.video_out");
                 try
                 {
                     Tensor? audio = hasAudio && layout.AudioRows.Length > 0

@@ -1,0 +1,110 @@
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Duo;
+using Xunit;
+using static HartsyInference.Diffusion.Tests.Duo.MiniMaxH3DuoForwardTests;
+
+namespace HartsyInference.Diffusion.Tests.Duo;
+
+public sealed class JitWorldBlockTests
+{
+    [Fact]
+    public void FirstFrameIsPrivateAndOnlyTargetPatchesSeeLabels()
+    {
+        JitWorldBlock block = new JitWorldBlock([2, 2, 1], [0, 1, 1, 1, 1],
+            [true, true, true, false, false, true, false, false, false, false], 1, true, 2, 2);
+        DuoLayout layout = block.Layout;
+        Assert.Equal(18, layout.Length);
+        Assert.Equal(new[] { 12, 13, 14, 15, 16 }, block.OutputRows);
+        Assert.Equal(new[] { 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 3, 3, 1 }, layout.TimeIds);
+        Assert.Equal(layout.Positions[12 * 3] - 1, layout.Positions[17 * 3]);
+        float[] mask = DuoAttentionBias.Build(block.Attention, layout.Length, layout.Length);
+        bool Visible(int q, int k) => mask[q * layout.Length + k] == 0;
+        Assert.True(Visible(12, 2) && Visible(12, 4) && Visible(13, 3));
+        Assert.False(Visible(13, 4) || Visible(14, 2) || Visible(15, 4));
+        Assert.True(Visible(2, 3) && Visible(12, 17) && Visible(17, 17));
+        Assert.False(Visible(17, 12) || Visible(2, 4) || Visible(2, 12));
+        Assert.True(Visible(0, 5) && Visible(5, 0) && Visible(10, 5) && Visible(12, 10));
+        Assert.False(Visible(5, 10) || Visible(5, 2) || Visible(10, 2) || Visible(10, 12));
+    }
+
+    [Fact]
+    public void ChangingOneLabelAffectsOnlyItsVisibleRowsInOneLayer()
+    {
+        JitWorldBlock block = new JitWorldBlock([2, 3], [0, 1, 1, 1, 1],
+            [false, true, false, true, false], 1, true, 2, 2);
+        using CpuBackend backend = new CpuBackend();
+        using MiniMaxH3Transformer model = Transformer();
+        using Tensor text = MakeTensor(new TensorShape(5, TextDim), Values(31, 5 * TextDim));
+        using Tensor video = MakeTensor(new TensorShape(11, VideoIn), Values(32, 11 * VideoIn));
+        using Tensor audio = MakeTensor(new TensorShape(2, AudioIn), Values(33, 2 * AudioIn));
+        using Tensor result = model.ForwardJitWorld(backend, block, text, video, audio, 0.25f);
+        using Tensor tiled = model.ForwardJitWorld(backend, block, text, video, audio, 0.25f, chunkRowsOverride: 3);
+        Assert.Equal(new TensorShape(5, VideoIn), result.Shape);
+        float[] before = result.AsSpan<float>().ToArray();
+        float[] other = tiled.AsSpan<float>().ToArray();
+        for (int i = 0; i < before.Length; i++)
+            Assert.InRange(MathF.Abs(before[i] - other[i]), 0, 1e-5f);
+
+        text.AsSpan<float>()[(2 * TextDim)..].Fill(1f);
+        using Tensor changed = model.ForwardJitWorld(backend, block, text, video, audio, 0.25f);
+        for (int i = 0; i < 5; i++)
+        {
+            ReadOnlySpan<float> row = changed.AsSpan<float>().Slice(i * VideoIn, VideoIn);
+            Assert.Equal(i % 2 == 0, row.SequenceEqual(before.AsSpan(i * VideoIn, VideoIn)));
+        }
+        Assert.Throws<ArgumentException>(() => model.ForwardJitWorld(backend, block, text, video, text, 0.5f));
+        Assert.Throws<ArgumentOutOfRangeException>(() => model.ForwardJitWorld(backend, block, text, video, audio, float.NaN));
+    }
+
+    [Fact]
+    public void FourStepSamplingUsesDataVelocityAndFreshNoiseWithoutChangingInputs()
+    {
+        JitWorldBlock block = new JitWorldBlock([2], [1, 1], [], 1, false, 2, 2);
+        using CpuBackend backend = new CpuBackend();
+        using MiniMaxH3Transformer model = Transformer();
+        using Tensor text = MakeTensor(new TensorShape(2, TextDim), Values(31, 2 * TextDim));
+        using Tensor audio = MakeTensor(new TensorShape(2, AudioIn), Values(33, 2 * AudioIn));
+        TensorShape shape = new TensorShape(5, VideoIn);
+        using Tensor boxes = MakeTensor(shape, Values(32, 5 * VideoIn));
+        using Tensor first = MakeTensor(shape, Values(55, 5 * VideoIn));
+        using Tensor second = MakeTensor(shape, Values(56, 5 * VideoIn));
+        using Tensor third = MakeTensor(shape, Values(57, 5 * VideoIn));
+        using Tensor fourth = MakeTensor(shape, Values(58, 5 * VideoIn));
+        Tensor[] noise = [first, second, third, fourth];
+        float[] expected = first.AsSpan<float>().ToArray();
+        float[] time = [0f, 1f - 0.9f, 0.25f, 0.5f];
+        using Tensor input = new Tensor(new TensorShape(10, VideoIn), DType.F32);
+        boxes.AsSpan<float>().CopyTo(input.AsSpan<float>());
+        for (int i = 0; i < time.Length; i++)
+        {
+            expected.CopyTo(input.AsSpan<float>()[expected.Length..]);
+            using Tensor velocity = model.ForwardJitWorld(backend, block, text, input, audio, time[i]);
+            for (int j = 0; j < expected.Length; j++)
+            {
+                expected[j] += (1 - time[i]) * velocity.AsSpan<float>()[j];
+                if (i < 3)
+                    expected[j] = time[i + 1] * expected[j] + (1 - time[i + 1]) * noise[i + 1].AsSpan<float>()[j];
+            }
+        }
+        using Tensor got = JitWorldSampler.Sample(backend, model, block, text, boxes, audio, null, noise);
+        for (int i = 0; i < expected.Length; i++)
+            Assert.InRange(MathF.Abs(expected[i] - got.AsSpan<float>()[i]), 0f, 1e-5f);
+        Assert.Equal(Values(55, 5 * VideoIn), first.AsSpan<float>().ToArray());
+        Assert.Throws<ArgumentException>(() => JitWorldSampler.Sample(backend, model, block, text, boxes, audio, null, noise[..3]));
+        Assert.Throws<OperationCanceledException>(() =>
+            JitWorldSampler.Sample(backend, model, block, text, boxes, audio, null, noise, new CancellationToken(true)));
+    }
+
+    [Fact]
+    public void EmptySceneNeedsNoLabelOrMemoryRows()
+    {
+        JitWorldBlock block = new JitWorldBlock([1], [1], [], 1, false);
+        Assert.Equal(3903, block.Layout.Length);
+        DuoAttentionBias.ValidateRows(block.Attention, 3903, 3903);
+        Assert.Throws<ArgumentException>(() => new JitWorldBlock([1, 1], [1, 1], [], 1, true));
+        Assert.Throws<ArgumentException>(() => new JitWorldBlock([0], [], [], 1, false));
+        Assert.Throws<ArgumentException>(() => new JitWorldBlock([1], [3], [], 1, false));
+    }
+}

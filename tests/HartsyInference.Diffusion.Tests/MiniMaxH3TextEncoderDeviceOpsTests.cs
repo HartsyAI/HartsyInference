@@ -76,6 +76,39 @@ public sealed class MiniMaxH3TextEncoderDeviceOpsTests
     }
 
     [Fact]
+    public void IndependentLabelsMatchSeparateRunsWithoutPaddingRows()
+    {
+        using IBackend cpu = new CpuBackend();
+        Dictionary<string, Tensor> weights = MiniMaxH3TinyTextEncoder.Weights();
+        try
+        {
+            using MiniMaxH3TextEncoder encoder = MiniMaxH3TinyTextEncoder.Create(weights);
+            int[][] labels = [[3, 17], [5, 29, 0, 11], [8], [3, 17]];
+            using Tensor batch = encoder.EncodeLabels(cpu, labels);
+            Assert.Equal(new TensorShape(9, Hidden), batch.Shape);
+            int offset = 0;
+            foreach (int[] ids in labels)
+            {
+                MiniMaxH3TextEncoding.Encoded item = MiniMaxH3TextEncoding.Build(_ => ids, "label");
+                using Tensor separate = encoder.Encode(cpu, item).HiddenStates;
+                ReadOnlySpan<float> actual = batch.AsSpan<float>().Slice(offset, ids.Length * Hidden);
+                ReadOnlySpan<float> expected = separate.AsSpan<float>();
+                for (int i = 0; i < actual.Length; i++)
+                    Assert.InRange(MathF.Abs(expected[i] - actual[i]), 0, 1e-5f);
+                offset += actual.Length;
+            }
+            Assert.Throws<ArgumentException>(() => encoder.EncodeLabels(cpu, []));
+            Assert.Throws<ArgumentException>(() => encoder.EncodeLabels(cpu, [[1], []]));
+            Assert.Throws<ArgumentException>(() => encoder.EncodeLabels(cpu, Enumerable.Repeat(labels[0], 17).ToArray()));
+            Assert.Throws<OperationCanceledException>(() => encoder.EncodeLabels(cpu, labels, new CancellationToken(true)));
+        }
+        finally
+        {
+            foreach (Tensor tensor in weights.Values) tensor.Dispose();
+        }
+    }
+
+    [Fact]
     public void TinyEncoder_MatchesTheHostPathOutput()
     {
         using IBackend cpu = new CpuBackend();

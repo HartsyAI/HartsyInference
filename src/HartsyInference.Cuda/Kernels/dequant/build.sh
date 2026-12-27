@@ -4,6 +4,7 @@ set -euo pipefail
 THIS_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 KERNELS_SM75=(
+    "cast_f8e4m3_f16"
     "dequant_q8_0_to_f16"
     "dequant_q4_0_to_f16"
     "dequant_q5_0_to_f16"
