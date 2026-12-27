@@ -21,7 +21,7 @@ x, as the C# engine does, so the axis convention is not independently checked.
 ## How to run
 
 1. Capture (GPU, one process at a time; about 3 minutes at 512): `dotnet run -c Release --project csharp/Capture -- <models/3D/trellis2>
-   <image.rgba> 512 <src/HartsyInference.Cuda/Ptx> <capture dir> 12`. The image is raw RGBA, square. It writes `shape_decode.tns`,
+   <image.rgba> 512 csharp/Capture/bin/Release/net10.0/Ptx <capture dir> 12`. The image is raw RGBA, square. It writes `shape_decode.tns`,
    `mesh.tns`, `texture_flow.tns`, `texture_decode.tns` and `times.txt` (per-stage seconds).
 2. Forward inputs and outputs (GPU, about a minute): `dotnet run -c Release --project csharp/Forward -- <models/3D/trellis2> <capture dir>
    <Ptx dir> <capture dir>/forward.tns cuda`.

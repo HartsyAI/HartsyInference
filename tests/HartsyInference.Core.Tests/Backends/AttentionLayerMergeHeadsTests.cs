@@ -146,17 +146,5 @@ public sealed class AttentionLayerMergeHeadsTests(ITestOutputHelper output)
         Assert.True(IsDisposed(input), "the input was not disposed after the permute threw");
     }
 
-    private static string PtxDirectory()
-    {
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate))
-            {
-                return candidate;
-            }
-        }
-
-        throw new DirectoryNotFoundException("src/HartsyInference.Cuda/Ptx was not found above the test directory.");
-    }
+    private static string PtxDirectory() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 }

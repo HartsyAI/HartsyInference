@@ -7,8 +7,8 @@ arithmetic unless the validated algorithm requires otherwise.
 
 ## CUDA
 
-- Follow the [kernel source and build policy](../../src/HartsyInference.Cuda/Kernels/README.md). CUDA sources produce
-  checked-in PTX, and some legacy handwritten PTX remains. Load artifacts from disk. Match the PTX ISA to the deployment
+- Follow the [kernel source and build policy](../../src/HartsyInference.Cuda/Kernels/README.md). Commit CUDA sources and handwritten
+  PTX. Load the compiled release artifacts from disk. Match the PTX ISA to the deployment
   driver, because there is no universal `.version 9.0` header.
 - Point launch arguments at stable locals, and cache function handles in `nint` fields. Check every native status result.
 - Use wide indexing wherever a tensor product can overflow 32 bits. Test multi-row gated activation splits along the

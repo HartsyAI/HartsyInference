@@ -189,7 +189,9 @@ appsettings.*.json
 !/scripts/qwen4_pod_run.sh
 !/scripts/qwen4_api_check.py
 
-# CUDA kernel build intermediates — source is *.cu here; the shipped artifacts live in ../Ptx/
+# CUDA build intermediates. Only handwritten PTX belongs in source control.
+src/HartsyInference.Cuda/Kernels/nvrtc_compile
+src/HartsyInference.Cuda/Ptx/*.ptx
 src/HartsyInference.Cuda/Kernels/**/*.ptx
 /benchmarks/results
 

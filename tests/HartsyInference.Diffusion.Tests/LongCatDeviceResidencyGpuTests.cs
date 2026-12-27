@@ -99,15 +99,5 @@ public sealed class LongCatDeviceResidencyGpuTests
         return cuda.GetD2hSyncCount();
     }
 
-    private static string PtxDirectory()
-    {
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate))
-                return candidate;
-        }
-
-        throw new DirectoryNotFoundException("HartsyInference.Cuda/Ptx was not found above the test binary.");
-    }
+    private static string PtxDirectory() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 }

@@ -9,4 +9,4 @@ python3 -m pip install --no-deps --require-hashes --only-binary=:all: --target "
 export HARTSY_NVCC="$tools/nvidia/cu13/bin/nvcc"
 export CUDA_LIB="$tools/nvidia/cu13/lib"
 export CUDA_INC="$tools/nvidia/cu13/include"
-python3 "$here/ptx.py" stage "$stage" --rebuild
+python3 "$here/ptx.py" stage "$stage"

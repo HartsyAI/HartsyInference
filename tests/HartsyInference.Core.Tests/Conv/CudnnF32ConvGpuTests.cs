@@ -325,14 +325,5 @@ public sealed class CudnnF32ConvGpuTests
         return t;
     }
 
-    private static string PtxDir()
-    {
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate)) return candidate;
-        }
-
-        throw new DirectoryNotFoundException("src/HartsyInference.Cuda/Ptx not found above the test output directory.");
-    }
+    private static string PtxDir() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 }

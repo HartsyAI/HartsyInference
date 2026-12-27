@@ -193,15 +193,7 @@ public sealed unsafe class T5Gemma2AttentionTests(ITestOutputHelper output)
             output.WriteLine($"{kind.Key}: {kind.Count()} record(s)");
     }
 
-    private static string PtxDirectory()
-    {
-        for (DirectoryInfo? dir = new(AppContext.BaseDirectory); dir is not null; dir = dir.Parent)
-        {
-            string candidate = Path.Combine(dir.FullName, "src", "HartsyInference.Cuda", "Ptx");
-            if (Directory.Exists(candidate)) return candidate;
-        }
-        throw new DirectoryNotFoundException("src/HartsyInference.Cuda/Ptx was not found above the test directory.");
-    }
+    private static string PtxDirectory() => Path.Combine(AppContext.BaseDirectory, "Ptx");
 
     // ---- The whole encoder, so that the wiring (which layers slide, which table rotates them) is covered too. ----
 

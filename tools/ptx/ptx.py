@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage and verify HartsyInference.Cuda PTX offline. Requires Python 3.10+ and Bash."""
+"""Build and verify CUDA releases with Python 3.10+. Only staging and restore require Bash."""
 import argparse
 import hashlib
 import io
@@ -51,19 +51,20 @@ def ptx_files(folder):
             if p.is_file() and p.suffix.lower() == ".ptx"}
 
 
-def source_tree(root):
+def source_tree(root=None):
     """Use a fresh tree, including the helper source but never a prebuilt helper or intermediates."""
     inputs = {}
     for src in (CUDA / "Kernels").rglob("*"):
         if src.suffix not in {".cu", ".cuh", ".sh", ".c"}:
             continue
         name = src.relative_to(CUDA).as_posix()
-        dest = root / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
         data = lf(src)
-        dest.write_bytes(data)
-        if src.suffix == ".sh":
-            dest.chmod(0o755)
+        if root is not None:
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            if src.suffix == ".sh":
+                dest.chmod(0o755)
         inputs[name] = sha(data)
     for name in HANDWRITTEN:
         inputs["Ptx/" + name] = sha(lf(CUDA / "Ptx" / name))
@@ -151,7 +152,7 @@ def compile_all(root):
                 f"{script.parent.name}: incomplete CUDA build")
 
 
-def catalog(root, outputs, inputs, modules, rebuilt):
+def catalog(root, outputs, inputs, modules):
     files = ptx_files(outputs)
     same_files(modules, files)
     artifacts = {}
@@ -159,30 +160,27 @@ def catalog(root, outputs, inputs, modules, rebuilt):
         data = files[name].read_bytes()
         if spec[2] == "handwritten":
             require(sha(data) == inputs[spec[0]], f"{name}: handwritten source changed")
-        elif rebuilt:
+        else:
             require(f"release 13.0, V{VERSION}\n".encode() in data[:400], f"{name}: wrong compiler")
         artifacts[name] = describe(root, name, spec, data)
-    return dict(format=1, mode="rebuilt" if rebuilt else "tracked", inputs=inputs, modules=artifacts)
+    return dict(format=1, mode="rebuilt", inputs=inputs, modules=artifacts)
 
 
 def manifest_bytes(document):
     return (json.dumps(document, sort_keys=True, indent=2) + "\n").encode()
 
 
-def stage(destination, rebuild):
+def stage(destination):
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory).resolve()
         inputs = source_tree(root)
         modules = plan(root)
         outputs = root / "Ptx"
         outputs.mkdir()
-        if not rebuild:
-            same_files(modules, ptx_files(CUDA / "Ptx"))
-        for name in HANDWRITTEN if rebuild else modules:
+        for name in HANDWRITTEN:
             (outputs / name).write_bytes(lf(CUDA / "Ptx" / name))
-        if rebuild:
-            compile_all(root)
-        document = catalog(root, outputs, inputs, modules, rebuild)
+        compile_all(root)
+        document = catalog(root, outputs, inputs, modules)
         destination.mkdir(parents=True)
         shutil.copytree(outputs, destination / "Ptx")
         (destination / MANIFEST).write_bytes(manifest_bytes(document))
@@ -199,10 +197,14 @@ def package_files(archive):
 def verify(stage_dir, target):
     reference = (stage_dir / MANIFEST).read_bytes()
     document = json.loads(reference)
-    with tempfile.TemporaryDirectory() as directory:
-        require(document["format"] == 1, "Unsupported PTX manifest")
-        require(document["inputs"] == source_tree(Path(directory)), "Stale CUDA source inputs")
+    require(document["format"] == 1 and document["mode"] == "rebuilt", "Expected a rebuilt CUDA package")
+    require(document["inputs"] == source_tree(),
+            "Stale CUDA source inputs. Run bash tools/ptx/rebuild.sh NEW_DIRECTORY on Linux "
+            "and pass -p:HartsyPtxStage=ABSOLUTE_DIRECTORY to dotnet.")
     modules = document["modules"]
+    same_files(HANDWRITTEN, [n for n, spec in modules.items() if spec["compiler"] == "handwritten"])
+    same_files([key for key in document["inputs"] if key.endswith(".cu")],
+               [spec["source"] for spec in modules.values() if spec["compiler"] != "handwritten"])
     if target.is_dir():
         files = ptx_files(target)
         same_files(modules, files)
@@ -231,8 +233,7 @@ def restore(package, digest, destination):
         outputs.mkdir()
         for name in modules:
             (outputs / name).write_bytes(archive.read("ptx/" + name))
-        rebuilt = json.loads(original)["mode"] == "rebuilt"
-        require(manifest_bytes(catalog(root, outputs, inputs, modules, rebuilt)) == original,
+        require(manifest_bytes(catalog(root, outputs, inputs, modules)) == original,
                 "Stale CUDA inputs or corrupt package")
         destination.mkdir(parents=True)
         shutil.copytree(outputs, destination / "Ptx")
@@ -245,7 +246,7 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     build = commands.add_parser("stage")
     build.add_argument("destination", type=Path)
-    build.add_argument("--rebuild", action="store_true")
+    build.add_argument("--rebuild", action="store_true", help=argparse.SUPPRESS)  # Accepted by older build scripts.
     check = commands.add_parser("verify")
     check.add_argument("stage", type=Path)
     check.add_argument("target", type=Path)
@@ -255,7 +256,7 @@ def main():
     unpack.add_argument("destination", type=Path)
     options = parser.parse_args()
     if options.command == "stage":
-        stage(options.destination, options.rebuild)
+        stage(options.destination)
     elif options.command == "verify":
         verify(options.stage, options.target)
     else:
