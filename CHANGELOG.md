@@ -3,9 +3,13 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
-## alpha.542
+## alpha.543
 
 - Added four-step sampling and batched object label encoding for the first JiT-World block.
+
+## alpha.542
+
+- Wake word detection now loads the mel and speech embedding models from safetensors.
 
 ## alpha.541
 

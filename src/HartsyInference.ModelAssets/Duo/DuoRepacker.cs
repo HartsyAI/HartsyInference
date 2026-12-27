@@ -84,7 +84,7 @@ public static class DuoRepacker
                 if (modules is not null) foreach ((string module, _) in modules) merged.Add(module);
                 bool qkv = IsQkvWeight(name);
                 entries.Add(new SafeTensorsStreamWriter.Entry(name, tensor.Value.DType, tensor.Value.Shape,
-                    () => Materialize(loader.GetTensor(name), qkv, modules, lora, options)));
+                    () => ReadAndMerge(loader.GetTensor(name), qkv, modules, lora, options)));
                 weightMap[name] = Path.GetFileName(shard);
                 totalBytes += tensor.Value.DType.ComputeByteCount(tensor.Value.Shape.ElementCount);
             }
@@ -290,6 +290,23 @@ public static class DuoRepacker
 
     private static bool IsQkvWeight(string name) => name.EndsWith(".attn.qkv_proj.weight", StringComparison.Ordinal);
 
+    // A file write from a cold mapped view can fault one page at a time. Read sequentially through
+    // the mapping's file handle, then let the stream writer dispose the owned result after writing.
+    private static (Tensor Tensor, bool Owned) ReadAndMerge(Tensor view, bool qkv,
+        List<(string Module, DuoLoraTarget Target)>? modules, DuoLoraSource lora, DuoMergeOptions options)
+    {
+        Tensor? source = ShardedSafeTensorSet.ReadOwnedCopy(view);
+        if (source is null) return Materialize(view, qkv, modules, lora, options);
+        if (!qkv || options.InputQkv != DuoQkvInput.HeadInterleaved)
+        {
+            return MergeModules(source, modules, lora, options);
+        }
+        using (source)
+        {
+            return Materialize(source, qkv, modules, lora, options);
+        }
+    }
+
     private static unsafe (Tensor Tensor, bool Owned) Materialize(Tensor source, bool qkv, List<(string Module, DuoLoraTarget Target)>? modules,
         DuoLoraSource lora, DuoMergeOptions options)
     {
@@ -308,6 +325,12 @@ public static class DuoRepacker
             return (source, false);
         }
 
+        return MergeModules(work, modules, lora, options);
+    }
+
+    private static (Tensor Tensor, bool Owned) MergeModules(Tensor work, List<(string Module, DuoLoraTarget Target)>? modules,
+        DuoLoraSource lora, DuoMergeOptions options)
+    {
         try
         {
             if (modules is not null)
