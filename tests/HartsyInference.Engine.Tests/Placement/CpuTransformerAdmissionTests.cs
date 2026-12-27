@@ -89,6 +89,25 @@ public sealed class CpuTransformerAdmissionTests
     }
 
     [Fact]
+    public void ReportCapAndHostShortfallsTogetherWithoutRepeatingThePhase()
+    {
+        MemoryPolicy policy = new() { RamLimit = "7GiB" };
+        TextPlacement Plan(long? host) => CpuTransformerAdmission.Plan(Weights, Work, policy, host, 6 * GiB, 8, 7, null);
+        TextPlacement refused = Plan(7 * GiB);
+        Assert.False(refused.Feasible);
+        Assert.Equal(2, refused.Reason.Split("CPU conversion").Length);
+        Assert.Contains("RAM limit", refused.Reason);
+        Assert.Contains("of RAM.", refused.Reason);
+        Assert.Contains("of commit.", refused.Reason);
+        TextPlacement unknown = Plan(null);
+        Assert.False(unknown.Feasible);
+        Assert.True(unknown.TelemetryMissing);
+        Assert.Contains("RAM limit", unknown.Reason);
+        Assert.Contains("host RAM is unknown", unknown.Reason);
+        Assert.Contains("of commit.", unknown.Reason);
+    }
+
+    [Fact]
     public void WarmCacheCountsResidentWeightsAndPrefixOnlyAgainstTheCap()
     {
         const long growth = 16 * Row + 8 * 1024 + 7 * sizeof(int);
@@ -106,6 +125,10 @@ public sealed class CpuTransformerAdmissionTests
         Assert.Equal(growth, fit.CommitBytes);
         Assert.Equal(16, fit.ContextTokens);
         Assert.False(Run(retained + 1, 2 * GiB, 2 * GiB).Feasible);
+        TextPlacement blocked = Run(retained + 1, growth + reserve - 2, growth - 3);
+        Assert.Contains("Raise it by 1 B.", blocked.Reason);
+        Assert.Contains("Free 2 B of RAM.", blocked.Reason);
+        Assert.Contains("Free 3 B of commit.", blocked.Reason);
         Assert.False(Run(retained, growth + reserve - 1, growth).Feasible);
         Assert.False(Run(retained, growth + reserve, growth - 1).Feasible);
     }

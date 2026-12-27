@@ -51,12 +51,7 @@ internal static class CpuTransformerAdmission
         long owned = checked(Math.Max(weights.Conversion, execution) + (policy.RamReserveBytes ?? (512L << 20)));
         long needed = checked(owned + weights.Mapped);
         long? room = host is long available ? Math.Min(available, policy.RamLimitBytes ?? long.MaxValue) : null;
-        string? refusal = Check(phase, needed, owned, host, commit);
-        if (policy.RamLimitBytes is long cap && needed > cap)
-        {
-            string limit = $"CPU {phase} needs {Size(needed)} of host RAM. The RAM limit is {Size(cap)}. Raise it by {Size(needed - cap)}.";
-            refusal = refusal is null ? limit : $"{limit} {refusal}";
-        }
+        string? refusal = Check(phase, needed, owned, host, commit, policy.RamLimitBytes);
         string reason = refusal ?? $"CPU {phase} fits with F32 weights. {Size(needed)} of {Size(room!.Value)} available.";
         if (fallback is not null && refusal is null) reason = $"Using slower CPU execution. {reason} GPU placement failed. {fallback}";
         return new TextPlacement(TextPlacementMode.Cpu, refusal is null, ["cpu"], 0, needed, room ?? 0, reason)
@@ -82,10 +77,7 @@ internal static class CpuTransformerAdmission
         long incremental = checked(rows * context.KvPerRow + work);
         long needed = checked(incremental + (policy.RamReserveBytes ?? (512L << 20)));
         long resident = checked(weights.Execution + weights.Mapped + retained);
-        long total = checked(resident + needed);
-        string? refusal = policy.RamLimitBytes is long cap && total > cap
-            ? $"CPU {phase} needs {Size(total)} including resident weights and retained KV. Raise the RAM limit by {Size(total - cap)}."
-            : Check(phase, needed, incremental, host, commit);
+        string? refusal = Check(phase, needed, incremental, host, commit, policy.RamLimitBytes, resident);
         return loaded with
         {
             Feasible = refusal is null, Reason = refusal ?? $"Already loaded on CPU. The {phase} phase and {rows:N0} KV rows fit.",
@@ -128,13 +120,25 @@ internal static class CpuTransformerAdmission
         return (checked(bytes + output), phase);
     }
 
-    private static string? Check(string phase, long needed, long owned, long? host, long? commit)
+    /// <summary>The policy limits the total footprint. Live readings already exclude resident allocations.
+    /// Report every shortfall so raising a cap alone never implies the machine has enough memory.</summary>
+    private static string? Check(string phase, long needed, long owned, long? host, long? commit, long? limit, long resident = 0)
     {
-        if (host is not long room) return "Free host RAM is unknown. Cannot verify CPU admission.";
-        if (needed > room) return $"CPU {phase} needs {Size(needed)} of host RAM. {Size(room)} available. Free {Size(needed - room)}.";
+        long total = checked(needed + resident);
+        if (host >= needed && (limit is null || total <= limit) && (commit is null || owned <= commit)) return null;
+
+        string amount = resident == 0 ? "of host RAM" : "of additional host RAM";
+        string reason = $"CPU {phase} needs {Size(needed)} {amount}.";
+        if (limit is long cap && total > cap)
+        {
+            if (resident != 0) reason += $" Including resident weights and retained KV, the total is {Size(total)}.";
+            reason += $" The RAM limit is {Size(cap)}. Raise it by {Size(total - cap)}.";
+        }
+        if (host is not long room) reason += " Free host RAM is unknown. Cannot verify CPU admission.";
+        else if (needed > room) reason += $" {Size(room)} available. Free {Size(needed - room)} of RAM.";
         if (commit is long available && owned > available)
-            return $"CPU {phase} needs {Size(owned)} of commit. {Size(available)} available. Free {Size(owned - available)}.";
-        return null;
+            reason += $" This phase needs {Size(owned)} of commit. {Size(available)} available. Free {Size(owned - available)} of commit.";
+        return reason;
     }
 
     private static string Size(long bytes) => bytes >= 1L << 30 ? $"{bytes / (double)(1L << 30):N2} GiB"
