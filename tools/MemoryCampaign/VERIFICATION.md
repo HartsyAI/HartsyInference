@@ -104,6 +104,55 @@ The same warm check ran the local Granite 3.0 1B A400M Instruct Q4_K_M on the CP
 
 The cold allowance includes 512 MiB of headroom. The 454,184,112-byte difference above observed working set is less than that allowance. The warm figure covers additional allocations while the mapped model and F32 copies remain loaded. These wall times include load and generation. Prefill duration alone does not measure end-to-end time to first token.
 
+### First visible text on December 27
+
+The streaming clock starts after the placement preview and stops at the first nonempty text chunk. Token decoding may buffer text, so this is user-visible latency. Each cycle opened an empty model slot, repeated the same prompt on the warm slot and explicitly unloaded it. The OS file cache was left intact. Cold host forecasts were 5,403,347,200 bytes for Qwen3.5 0.8B and 6,899,342,512 bytes for Granite MoE 1B. Forecasts on reuse cover additional allocations.
+
+| Model | Cycle and slot | First chunk ms | Total ms | Prefill ms | Decode ms | Decode tokens/s |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen3.5 | 1 cold | 9,193 | 12,449 | 960.38 | 3,250.81 | 3.38 |
+| Qwen3.5 | 1 warm | 675 | 2,927 | 624.02 | 2,251.84 | 4.88 |
+| Qwen3.5 | 2 cold | 3,543 | 5,992 | 695.79 | 2,449.25 | 4.49 |
+| Qwen3.5 | 2 warm | 508 | 3,042 | 480.17 | 2,534.39 | 4.34 |
+| Granite | 1 cold | 7,417 | 8,273 | 939.39 | 852.00 | 8.22 |
+| Granite | 1 warm | 411 | 1,217 | 404.98 | 805.29 | 8.69 |
+| Granite | 2 cold | 3,280 | 4,227 | 502.67 | 945.44 | 7.40 |
+| Granite | 2 warm | 460 | 1,699 | 454.91 | 1,237.42 | 5.66 |
+
+All eight requests matched their previewed device and mode. Qwen3.5 completed 12 tokens and Granite eight per request. Each model's four completion digests matched. No request received prompt-cache credit. Every unload left the placement list empty. The Qwen worker peaked at 4,644,884,480 working-set bytes and 3,868,733,440 sampled private bytes. Granite peaked at 6,444,638,208 and 5,593,055,232 bytes respectively. These process readings have different scopes from planned allocations including headroom.
+
+## Alternating Windows CPU comparison on December 27
+
+Expected identical outputs. The fresh Release builds used main `431be0949` and branch `118e005e9`. Each arm used the same local inputs and command options. We ran the seven cases in order on main, branch, main, then branch. Every case ran in a fresh CPU CLI process with downloads disabled. All 28 workers completed. The SHA-256 digests matched across all four runs per case, including both signal arrays. This compares output stability on the fixtures. It does not measure GPU performance.
+
+| Workload | Main 1 ms | Branch 1 ms | Main 2 ms | Branch 2 ms | Sampled peak working set in MiB, same order |
+|---|---:|---:|---:|---:|---|
+| YOLO11n | 8,871 | 3,105 | 1,248 | 1,311 | 100 / 98 / 98 / missed |
+| Universal Brain Base | 11,643 | 1,511 | 1,079 | 1,074 | 523 / 537 / 536 / 485 |
+| Kokoro 82M | 15,384 | 6,392 | 6,216 | 6,974 | 752 / 764 / 759 / 760 |
+| Whisper Base | 7,985 | 5,021 | 5,097 | 6,192 | 411 / 411 / 409 / 414 |
+| Depth Anything V2 Small | 7,823 | 6,330 | 6,258 | 7,802 | 522 / 522 / 522 / 522 |
+| Qwen3.5 0.8B Q4_K_M | 15,998 | 5,556 | 6,223 | 7,365 | 4,397 / 4,402 / 4,406 / 4,451 |
+| Granite 3.0 1B A400M Instruct Q4_K_M | 10,859 | 5,776 | 6,198 | 7,174 | 6,145 / 6,156 / 6,152 / 6,148 |
+
+The text cases used greedy sampling, seed 42 and an eight-token output limit. Qwen ran with thinking disabled. The other fixtures were the shapes image, the synthetic EEG recording, the af_heart voice and the local three-second Whisper input. Wall time includes process startup and output. No diffusion denoising steps or GPU VRAM figures apply. The 200 ms sampler saw only 3 MiB on the last YOLO11n run, too early to represent the loaded process. The first main runs were consistently slower. File cache and concurrent machine activity prevent a speed or regression claim from two repetitions.
+
+## Offline image and video checks on December 27
+
+The DA3 Mono Large Comfy checkpoint has 502 tensors with separate Q, K and V projections. A CPU CLI run finished in 84,849 ms and returned two 256 × 256 PNGs. It started with 12,159,606,784 bytes of physical RAM available. The process reached 2,759,688,192 working-set and 1,389,584,384 sampled private bytes. This checks execution and output dimensions. No reference depth map was compared.
+
+The MovieRoll distilled T2V loader found 1,353 F32 tensors. All blocks matched the layout of block zero. The converter accepted the top-level tensors and first block, yielding all 89 expected tensors. The other blocks were checked by header. This did not execute denoising.
+
+Six local image checks passed. They distinguished Ming-Image 0.2 Design INT8 from Z-Image Turbo INT8, converted the Ming embedder and head, and recognized MiniMax H3 Image BF16, INT8 ConvRot and W4A8. These checks cover identification and selected conversions only.
+
+The earlier strict header scan rejected a SpectroStream encoder state with a null optional metadata map. After allowing this representation, the 1,650,941-byte file parsed with 40 F32 and BOOL tensors spanning 1,647,911 payload bytes. Truncation and other malformed metadata still fail. This is a header check only.
+
+## Offline 3D and video conditioning on December 27
+
+The Grog3D CPU release tests loaded all three local flow archives, checked 706 tensors in each, and disposed them between runs. The texture flow loaded in 51 seconds and exposed 32 concatenated and 32 sampled channels. Sparse structure took 85 seconds and geometry took 88 seconds. The largest absolute difference between the saved and rebuilt sparse structure RoPE tables was 4.47 × 10⁻⁷. Geometry had no saved table. Available RAM stayed above 9,791,276 KiB during the 228-second worker. This covers weight loading and conversion only.
+
+Two LongCat conditioning checks ran on CPU with local weights and synthetic numeric inputs. The Whisper Large V3 encoder produced finite, nonconstant features with shape [75, 5, 1280] for a three-second input in 91.2 seconds. The Chinese Wav2Vec2 base encoder loaded 218 tensors and produced [64, 13, 768] states on two seconds of input. The combined worker ran for 114.5 seconds and sampled at least 7,980,400 KiB of available RAM. These checks did not compare numerical reference values or generate a video.
+
 ## Additional offline CPU checks
 
 The worktree CLI loaded the local audio packages explicitly, using the earlier Piper and Kokoro test speech for
@@ -193,10 +242,18 @@ A separate offline CPU sweep of 56 text candidates used the model-only context d
 | CPU verdict | Count | Header architectures |
 |---|---:|---|
 | Resident | 2 | Granite MoE 1B and Qwen3.5 0.8B |
-| Infeasible | 11 | Three Qwen3, three Qwen3.5, two Qwen2, two Llama and one Qwen3.5 MoE |
-| Unknown | 43 | 21 moss_vl, 13 haru, three nanbeige, two qwen3_5, two sensenova_loop, one clef2 and one qwen4exp |
+| Infeasible | 14 | Three Qwen3, three Qwen3.5, two Qwen2, two Llama, two Nanbeige, one MOSS-VL and one Qwen3.5 MoE |
+| Unknown | 40 | 20 moss_vl, 13 haru, one nanbeige, two qwen3_5, two sensenova_loop, one clef2 and one qwen4exp |
 
-The 122B Haru preview used the two-shard qwen35moe layout. It is distinct from the reported 35B model. The Qwen4 preview began at its 10 MiB first shard. The CPU profiler does not use that shard size as a memory requirement.
+All 120 distinct GGUF files in the separate header pass parsed. Only 45 contained a tokenizer token table. Of the 40 unknown forecasts, 27 identify a source checkpoint via `hartsy.cache.source` (20 MOSS-VL, five Haru and two Qwen3.5). These are partial weight caches. Two sparse files in the inventory were Haru header fixtures.
+
+The Granite MoE 1B Q4_K_M checkpoint declares 4,096 tokens. After validating intermediate widths against the actual expert stacks, a separate model-only comparison changed the default forecast from 8,472,284,192 bytes at 8,192 rows to 7,683,947,552 bytes at 4,097 rows. The last row is fixed-cache padding. Explicit context, prompt, generation and retention requests keep their own admission checks. This change affects model-only estimates.
+
+The local MOSS-VL-Realtime Q4_K file produces at least 60,142,125,056 bytes of decoder copies on CPU. That covers 42,022,731,776 bytes of F32 conversions and 18,119,393,280 bytes of additional fusions. With 11.73 GiB available, the minimum alone was 44.28 GiB over budget. A separate 1 GiB cap produced the same 56.01 GiB minimum and 55.01 GiB shortfall in the CLI preview and actual admission. The model-free test opens a tiny decoder and compares retained matrix sizes with the projected lower bound. These figures exclude the vision tower, nonquantized weights and runtime buffers.
+
+The Nanbeige 4.3 3B two-visit CPU profile changed two unknown forecasts to infeasible. At default context the Q4_K_M file required 33,372,265,056 bytes and Q8_0 required 35,013,376,608 bytes. With a short prompt, eight requested output tokens and a 1 GiB cap, preview and actual CLI admission stopped at the same prefill requirements of 26.14 GiB and 27.67 GiB. Available physical RAM was around 13 GiB. A third export pads its tensors to rank four and was rejected as unsupported. These attempts produced no tokens.
+
+The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero-filled payloads. Its two metadata and tokenizer checks passed. It is distinct from the reported 35B model and provides no 122B generation evidence. The Qwen4 preview began at its 10 MiB first shard. The CPU profiler does not use that shard size as a memory requirement.
 
 ## Guarded CPU follow-up on December 27
 
@@ -225,6 +282,14 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Total | 57 | 5 | 17 | 245 | 324 |
 
 Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
+
+### Cohere Transcribe on December 27
+
+The full Cohere Transcribe 2 checkpoint completed an offline English CLI request in 73,371 ms, with 12,542,918,656 bytes of RAM and 30,649,806,848 bytes of commit available at launch. Peak working set was 5,382,221,824 bytes and sampled private bytes reached 1,098,727,424. The original 21 GiB campaign launch threshold had prevented this run. The retry used an 11,900 MiB start threshold and stopped the worker if free physical RAM went below 6 GiB. The output was checked for presence. There was no reference transcript for this input.
+
+The same batch started Bark with 13,103,706,112 available bytes. After 59,097 ms the harness stopped the process as free RAM dropped below the 6 GiB safety threshold. Peak working set was 6,165,184,512 bytes and sampled private bytes reached 3,095,724,032. This attempt did not establish whether Bark can finish.
+
+Separately, the Nano checkpoint matched the CPU reference at every compared decoding position. Arabic, English and Japanese had zero argmax differences over 58, 36 and 31 positions. The worst relative encoder output difference was 6.282 × 10⁻⁶. Four alignment tokenizer tests passed, including all 56 transcript word lists (1,883 words). This comparison used saved reference dumps with local weights.
 
 ### Batch transcription replay
 
@@ -308,6 +373,10 @@ The generator test loaded the 825 selected tensors twice in one process. Peak wo
 ### Additional loader and graph checks
 
 Nine offline checks used the local music and live music assets without generating audio. Five Magenta RealTime 3 TFLite graphs matched the recorded graph structure and its state header matched the decoder fixture. The YuE2 legacy decoder matched the names and shapes of 435 VAE tensors in the full checkpoint. The Ace Flash conditioning tokenizer matched the reference IDs. A separate check loaded the release language model, verified its tokenizer and disposed the loader. That test took 5.744 s including discovery. The latter check used the CPU loader with no model forward pass.
+
+### Haru speech assets
+
+Eight Haru-4B GGUF files use the separate speech.cpp model layout. Five other GGUF files are generated projection caches. Neither group is a standalone Hartsy text model. For the native Haru-4B BF16 release, the CPU diagnostic converted 45 real projections across seven layers to Q8_0, Q6_K and Q4_K in memory. All 45 diagnostic rows were present. The run took 43.563 seconds. This is a conversion check without a numerical acceptance threshold or speech generation.
 
 ### Restore coverage
 
