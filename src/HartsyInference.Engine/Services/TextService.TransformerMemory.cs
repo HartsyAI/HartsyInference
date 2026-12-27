@@ -47,10 +47,13 @@ public sealed partial class TextService
             prompt = PromptBuilder.BuildPromptIds(generation, model.Tokenizer, model.Template).Length;
         }
         long?[] free = new long?[loaded.Devices.Count];
+        DeviceMemoryUsage[] usage = new DeviceMemoryUsage[free.Length];
         for (int i = 0; i < free.Length; i++)
         {
             IBackend backend = slot.Placement?.Stages[i].Backend ?? slot.Backend;
-            free[i] = MemoryReservation.Available(loaded.Devices[i], AdmissionRoom(backend, loaded));
+            usage[i] = backend.GetDeviceMemoryUsage();
+            long physical = MemoryDeviceInventory.ConstrainFree(backend, usage[i].FreeBytes);
+            free[i] = MemoryReservation.Available(loaded.Devices[i], UsableDeviceBytes(usage[i] with { FreeBytes = physical }));
         }
         long growth = 0;
         if (slot.ExpertOffloads.FirstOrDefault()?.CacheBase is { } cache)
@@ -59,13 +62,13 @@ public sealed partial class TextService
             ? streaming.HostCopyBytesHeld : 0;
         return ForecastTransformerRun(loaded, request, prompt, EngineKnobs.TextContextTokens.Value, free,
             MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), growth, slot.RetainedKvBytes,
-            MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()), copies, assumed);
+            MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()), copies, assumed, usage);
     }
 
     /// <summary>Assume a fresh cache without checking out a tenant's retained prefix. Existing caches already affect free readings.</summary>
     internal static TextPlacement ForecastTransformerRun(TextPlacement loaded, TextRequest request, int prompt, int configured,
         IReadOnlyList<long?> free, long? commit, long expertGrowth = 0, long retainedBytes = 0, long? host = null,
-        long copiesHeld = 0, bool assumed = false)
+        long copiesHeld = 0, bool assumed = false, IReadOnlyList<DeviceMemoryUsage>? usage = null)
     {
         TransformerContext profile = loaded.Transformer ?? throw new ArgumentException("Missing transformer profile.", nameof(loaded));
         MemoryPolicy policy = request.Memory ?? new MemoryPolicy();
@@ -90,14 +93,21 @@ public sealed partial class TextService
                 string key = loaded.Devices[i];
                 long run = profile.StageBytes(loaded, i, rows, scratch) + upload;
                 long before = profile.StageBytes(loaded, i, profile.PlannedRows, profile.PlannedPrefill) + loaded.ExpertUploadBytes;
-                long fixedBytes = Math.Max(0, loaded.DeviceBudgets![i].RequiredBytes - before - TextPlacementPlanner.ReserveBytes);
-                long incremental = run + reserve + expertGrowth;
+                TextDeviceBudget stage = loaded.DeviceBudgets![i];
+                long casts = Math.Max(0, usage?[i].WeightCastBytes ?? 0);
+                long pending = Math.Max(0, stage.WeightCastBytes - casts);
+                long workspace = stage.ExtraCastWorkspaceBytes;
+                long fixedBytes = Math.Max(0, stage.RequiredBytes - before - TextPlacementPlanner.ReserveBytes - workspace);
+                // A later prefill can lazily promote more weights than the first. Include actual resident
+                // bytes when higher, without charging already cached casts twice against live free memory.
+                fixedBytes = Math.Max(fixedBytes, (usage?[i].WeightBytes ?? 0) + pending);
+                long incremental = run + reserve + expertGrowth + pending + workspace;
                 long held = retainedBytes;
                 if (loaded.Stages is { } stages)
                     held = (retainedBytes + profile.Layers - 1) / profile.Layers * (stages[i].EndLayer - stages[i].StartLayer);
-                long total = fixedBytes + run + reserve + held;
-                committed += run + expertGrowth;
-                costs.Add(new TextDeviceBudget(key, incremental, free[i] ?? 0, reserve));
+                long total = fixedBytes + run + reserve + held + workspace;
+                committed += run + expertGrowth + pending + workspace;
+                costs.Add(stage with { RequiredBytes = incremental, AvailableBytes = free[i] ?? 0, ReserveBytes = reserve });
                 if (policy.VramLimitBytes is long cap && total > cap)
                     reason ??= $"Prefill on {key} needs {Size(total)} including resident weights. Raise the VRAM limit by {Size(total - cap)}.";
                 else if (free[i] is not long available)

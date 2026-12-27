@@ -84,6 +84,9 @@ public readonly record struct TextPlacementDemand(long DenseBytes, long ExpertBy
     /// storage through the memory map) instead of refusing the split — the qwen4exp trunk's per-stage expert offload.</summary>
     public bool SplitExpertOffload { get; init; }
 
+    /// <summary>Optional CUDA conversions made lazily by matrix multiplication.</summary>
+    internal WeightCastProfile? WeightCasts { get; init; }
+
     /// <summary>Weights by physical layer for a split whose loader consumes exact cuts.</summary>
     internal long[]? LayerBytes { get; init; }
 
@@ -127,7 +130,14 @@ public readonly record struct TextPlacementDevice(string Device, long FreeBytes)
 }
 
 /// <summary>One stage's peak compared with the usable device budget. Required bytes include the workspace reserve.</summary>
-public sealed record TextDeviceBudget(string Device, long RequiredBytes, long AvailableBytes, long ReserveBytes);
+public sealed record TextDeviceBudget(string Device, long RequiredBytes, long AvailableBytes, long ReserveBytes)
+{
+    /// <summary>Maximum lazy CUDA projection cache charged to this device, including any part already held.</summary>
+    public long WeightCastBytes { get; init; }
+
+    /// <summary>Temporary conversion storage above the standard workspace reserve when caching is disabled.</summary>
+    public long ExtraCastWorkspaceBytes { get; init; }
+}
 
 /// <summary>The planner's decision.</summary>
 /// <param name="Mode">The placement chosen; never <see cref="TextPlacementMode.Auto"/>.</param>
@@ -141,6 +151,9 @@ public sealed record TextDeviceBudget(string Device, long RequiredBytes, long Av
 public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadOnlyList<string> Devices, long ExpertBudgetBytes,
     long RequiredBytes, long AvailableBytes, string Reason)
 {
+    /// <summary>Effective CUDA weight cast retention. Null for a loader without a cast profile.</summary>
+    public bool? CacheWeightCasts { get; init; }
+
     /// <summary>Reason the automatic GPU choice was rejected before CPU fallback.</summary>
     public string? AutoFallbackReason { get; init; }
 

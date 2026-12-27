@@ -118,9 +118,11 @@ public sealed partial class TextService
         bool f16 = backend.SupportsF16KvCache && EngineKnobs.TextKvF16.Value != false
             && ((long)prompt + 8 > model.BuiltContext || EngineKnobs.TextKvF16.Value == true);
         long? free = null;
+        long castsHeld = 0;
         if (!backend.Device.IsCpu)
         {
             DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
+            castsHeld = Math.Max(0, usage.WeightCastBytes);
             usage = usage with { FreeBytes = MemoryDeviceInventory.ConstrainFree(backend, usage.FreeBytes) };
             free = MemoryReservation.Available(backend.DeviceKey, UsableDeviceBytes(usage));
             Logs.Debug($"[Memory] Hybrid request on {backend.DeviceKey}. {usage.Describe()}. Forecast weights {facts.DeviceWeights:N0} B.");
@@ -134,7 +136,7 @@ public sealed partial class TextService
         TextPlacement forecast = ForecastHybridRun(loaded, request.Memory ?? new MemoryPolicy(), prompt, request.MaxTokens,
             model.BuiltContext, limit, model.ContextCapacity, model.KvStorageDType == DType.F16, model.CurrentPosition > 0, f16,
             MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()),
-            MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), free, experts);
+            MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), free, experts, castsHeld);
         return assumed ? forecast with { AssumedContext = true, PromptTokens = null, Reason = $"{forecast.Reason} Prompt length is unknown." } : forecast;
     }
 
@@ -145,7 +147,7 @@ public sealed partial class TextService
     /// Decode growth instead copies live rows before releasing the old allocation. Prefill scratch does not survive into that copy.</summary>
     internal static TextPlacement ForecastHybridRun(TextPlacement loaded, MemoryPolicy policy, int prompt, int reply,
         int built, int limit, int current, bool currentF16, bool populated, bool nextF16, long? host, long? commit, long? device,
-        HybridExpertUsage? experts = null)
+        HybridExpertUsage? experts = null, long castsHeld = 0)
     {
         HybridMemoryProfile facts = loaded.Hybrid ?? throw new ArgumentException("Missing hybrid profile.", nameof(loaded));
         checked
@@ -168,7 +170,9 @@ public sealed partial class TextService
             HybridExpertUsage usage = offload
                 ? experts ?? new HybridExpertUsage(loaded.ExpertBudgetBytes, 0, loaded.ExpertHostBudgetBytes ?? 0, 0)
                 : default;
-            long gpuGrowth = Math.Max(0, usage.DeviceLimit - usage.DeviceHeld);
+            TextDeviceBudget? stage = loaded.DeviceBudgets?.FirstOrDefault();
+            long castGrowth = Math.Max(0, (stage?.WeightCastBytes ?? 0) - castsHeld);
+            long gpuGrowth = Math.Max(0, usage.DeviceLimit - usage.DeviceHeld) + castGrowth + (stage?.ExtraCastWorkspaceBytes ?? 0);
             long copyGrowth = Math.Max(0, usage.CopyLimit - usage.CopiesHeld);
             // A cold expert layer can be read while copies are full. Mapped pages consume physical RAM only.
             int rows = Math.Max(1, prompt);
@@ -202,7 +206,7 @@ public sealed partial class TextService
             long gpuNeed = cpu ? 0 : gpuDelta + vramReserve;
             long residentHost = Math.Max(0, facts.Execution - facts.HostKvPerToken * (loaded.ContextTokens ?? built))
                 + (cpu || !policy.AllowsStorage ? facts.Mapped : 0) + usage.CopiesHeld;
-            long residentDevice = facts.DeviceWeights + facts.Recurrent + (offload ? usage.DeviceHeld : facts.Experts);
+            long residentDevice = facts.DeviceWeights + facts.Recurrent + castsHeld + (offload ? usage.DeviceHeld : facts.Experts);
             bool unknown = host is null || (!cpu && device is null);
             string? reason = unknown ? "Missing live RAM or device memory reading for this loaded model."
                 : Shortfall("host RAM limit", phase, residentHost + hostTotal + ramReserve, policy.RamLimitBytes)
@@ -217,7 +221,11 @@ public sealed partial class TextService
                 AssumedContext = false, PromptTokens = prompt, MaxNewTokens = reply,
                 RequiredBytes = cpu ? ramNeed : gpuNeed, AvailableBytes = (cpu ? host : device) ?? 0,
                 ExpertUploadBytes = uploadPeak,
-                DeviceBudgets = cpu ? null : [new TextDeviceBudget(loaded.DeviceKey, gpuNeed, device ?? 0, vramReserve)],
+                DeviceBudgets = cpu ? null : [new TextDeviceBudget(loaded.DeviceKey, gpuNeed, device ?? 0, vramReserve)
+                {
+                    WeightCastBytes = stage?.WeightCastBytes ?? 0,
+                    ExtraCastWorkspaceBytes = stage?.ExtraCastWorkspaceBytes ?? 0,
+                }],
                 Reason = reason ?? $"Already loaded. Incremental request peak fits at {capacity:N0} context tokens.",
             };
 

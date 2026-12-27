@@ -2176,6 +2176,8 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         foreach (string key in loaded.Devices) MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(key), policy);
         TextPlacementMode mode = TextPlacementModes.Parse(request.Placement ?? policy.Mode ?? EngineKnobs.TextPlacement.Value);
+        if (request.CacheWeightCasts is bool requested && loaded.CacheWeightCasts is bool retaining && requested != retaining)
+            throw new HartsyInferenceException("The loaded model has a different CUDA weight cast policy. Unload it before changing CacheWeightCasts.");
         MemoryPolicy previous = loaded.AdmissionPolicy ?? new MemoryPolicy();
         bool offload = loaded.Mode == TextPlacementMode.Offload || loaded.CpuExperts;
         bool split = loaded.Mode == TextPlacementMode.Split;
@@ -2356,6 +2358,12 @@ public sealed partial class TextService : ITextService, IDisposable
             Logs.Info($"[TextService] Placement for '{Path.GetFileName(path)}': {placement.Mode} on {placement.DeviceKey}. {placement.Reason}");
             if (!placement.Feasible)
                 throw new HartsyInferenceException($"Cannot load '{Path.GetFileName(path)}': {placement.Reason}");
+            if (placement.CacheWeightCasts is bool retain)
+            {
+                if (!retain && request.CacheWeightCasts is null && placement.Mode != TextPlacementMode.Offload)
+                    Logs.Warning($"[TextService] {placement.Reason}");
+                request = request with { CacheWeightCasts = retain };
+            }
             if (placement.Mode == TextPlacementMode.Split)
             {
                 using MemoryReservation splitReservation = ReserveSplit(placement, policy, cancel);
@@ -2401,7 +2409,7 @@ public sealed partial class TextService : ITextService, IDisposable
         if (slot.ExtraStageBackends is not null)
             DisposeStageBackends(slot);
         IBackend backend = slot.Backend ??= CreateBackendFor(buildSelector);
-        ApplyCacheWeightCastsOverride(slot, request, [backend]);
+        ApplyCacheWeightCastsOverride(slot, request, [backend], placement?.CacheWeightCasts.HasValue == true);
         // A backend that cannot read quantized weights needs them dequantized on the way in. Asking the backend
         // what it supports rather than what class it is means Vulkan gets the right answer the moment it publishes
         // SupportsQuantized, instead of silently paying an F32 expansion forever because it is not CUDA.
@@ -2908,7 +2916,7 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.Placement = placement;
         slot.Backend = placement.LastBackend;
         slot.ExtraStageBackends = [.. stages.Select(s => s.Backend).Where(b => !ReferenceEquals(b, placement.LastBackend))];
-        ApplyCacheWeightCastsOverride(slot, request, stages.Select(s => s.Backend));
+        ApplyCacheWeightCastsOverride(slot, request, stages.Select(s => s.Backend), plannedStages is not null);
         // A split the planner chose is known to fit, so each stage preloads its weights up front, grouped so a MoE layer's
         // experts take one allocation per projection. An explicit split key keeps its lazy residency: nothing has checked that
         // its stages fit.
@@ -3188,15 +3196,15 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Applies <see cref="TextRequest.CacheWeightCasts"/> to every backend just created for a slot (a
     /// no-op when the request leaves it null — the backend's own default stands), and records the resulting
     /// effective value on <paramref name="slot"/> for <see cref="LoadInto"/>'s later-request mismatch check.</summary>
-    private static void ApplyCacheWeightCastsOverride(TextDeviceSlot slot, TextRequest request, IEnumerable<IBackend> backends)
+    private static void ApplyCacheWeightCastsOverride(TextDeviceSlot slot, TextRequest request, IEnumerable<IBackend> backends, bool planned = false)
     {
         List<IBackend> list = [.. backends];
-        if (request.CacheWeightCasts is { } value)
+        foreach (IBackend backend in list)
         {
-            foreach (IBackend backend in list)
-            {
-                backend.CacheWeightCasts = value;
-            }
+            if (request.CacheWeightCasts is { } value) backend.CacheWeightCasts = value;
+            // Leave half the normal CUDA reserve for other kernels, contexts and allocator overhead.
+            if (backend is CudaBackend cuda)
+                cuda.GroupedExpertScratchLimitBytes = planned ? TextPlacementPlanner.ReserveBytes / 2 : long.MaxValue;
         }
         slot.CacheWeightCastsApplied = list.Count > 0 ? list[0].CacheWeightCasts : null;
     }

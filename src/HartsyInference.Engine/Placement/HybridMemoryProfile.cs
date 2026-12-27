@@ -41,6 +41,9 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
     /// <summary>All trunk layers have the three gated expert projections as device-readable GGUF slices.</summary>
     internal bool DeviceExpertMisses { get; init; }
 
+    /// <summary>CUDA casts of the projections used by the trunk after untile and expansion.</summary>
+    internal WeightCastProfile? WeightCasts { get; init; }
+
     private long LargestStack { get; init; }
     private long Hidden { get; init; }
 
@@ -79,6 +82,7 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
         long state = checked((blocks - attention) * sizeof(float) * (inner * (inner / heads)
             + (Get("ssm.conv_kernel") - 1) * (inner + 2 * groups * Get("ssm.state_size"))));
         long kv = checked(2 * width * kvHeads * sizeof(float));
+        if (blocks > 65536) throw new InvalidDataException("Invalid hybrid layer count in the GGUF header.");
         HybridMemoryProfile profile = Measure(loader.Descriptors.Values, backend, heads != groups, state,
             checked(blocks * kv), checked(attention * kv), context, Core.Configuration.EngineKnobs.SsmGraph.Value, checked((int)blocks))
             with
@@ -167,6 +171,10 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
         {
             long mapped = 0, owned = 0, device = 0, experts = 0, scratch = 0, largestRead = 0;
             long embedding = 0, graphEmbedding = 0, largestStack = 0;
+            WeightCastProfile.Builder? casts = backend.SupportsQuantized && backend.Name.StartsWith("cuda", StringComparison.OrdinalIgnoreCase)
+                ? new(trunkLayers, fuse: false, grouped: true) : null;
+            DType embeddingType = DType.F32;
+            long embeddingElements = 0;
             bool separateHead = false;
             Dictionary<string, long> layers = new(StringComparer.Ordinal);
             foreach (GgufTensorDescriptor d in descriptors)
@@ -189,6 +197,8 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                 if (!expert || expanded) largestRead = Math.Max(largestRead, stored);
                 if (name == "token_embd.weight")
                 {
+                    embeddingType = type;
+                    embeddingElements = count;
                     embedding = bytes;
                     graphEmbedding = bytes;
                     if (Qwen35Model.NeedsEmbeddingCopy(type, false))
@@ -204,6 +214,7 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                 if (expert)
                 {
                     if (draft) continue;
+                    casts?.Add(name, type, count, d.Shape.Rank == 3 ? d.Shape[2] : 0);
                     experts += bytes;
                     if (type.IsQuantized && type != DType.NVFP4) largestStack = Math.Max(largestStack, count);
                     string layer = name[..name.IndexOf("_exps.", StringComparison.Ordinal)];
@@ -223,20 +234,26 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                         if (type.IsQuantized)
                         {
                             scratch = Math.Max(scratch, f32 * 2);
+                            type = DType.F16;
                             bytes = count * sizeof(ushort);
                         }
                         owned += bytes;
                     }
                 }
+                if (!draft) casts?.Add(name, type, count);
                 device += bytes;
             }
-            if (!separateHead) device += embedding;
+            if (!separateHead)
+            {
+                casts?.Add("token_embd.weight", embeddingType, embeddingElements);
+                device += embedding;
+            }
             if (backend.SupportsQuantized && graph && experts == 0
                 && (separateHead || graphEmbedding != embedding)) device += graphEmbedding;
             long hostState = recurrent * 2 + hostKv * context;
             return new HybridMemoryProfile(mapped, owned + Math.Max(scratch, largestRead), owned + hostState,
                 recurrent, device, experts, attentionKv, hostKv, layers.Values.DefaultIfEmpty().Max(), 0)
-                { LargestStack = largestStack };
+                { LargestStack = largestStack, WeightCasts = casts?.Build() };
         }
     }
 }

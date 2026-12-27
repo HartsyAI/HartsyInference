@@ -165,7 +165,8 @@ public sealed record TextRequest
     public int? PrefixCacheCapacityHint { get; init; }
 
     /// <summary>Overrides the device backend's <c>CacheWeightCasts</c> (cache a dequantized copy of quantized
-    /// weights vs. a transient per-GEMM dequant); null leaves the backend's own default (on). Takes effect when
+    /// weights vs. a transient per-GEMM dequant). Null lets profiled CUDA loaders keep copies when they fit
+    /// and otherwise leaves the backend default. Takes effect when
     /// the slot's backend is first created for this device, like <see cref="LowVramQuant"/> — a later request on
     /// an already-loaded slot does not change it without a reload. Measured on Qwen3-4B-Q4_K_M/4090: on costs
     /// ~7.3 GB resident once warm; off costs a ~50 ms fixed dequant tax per prefill call (prompt-length

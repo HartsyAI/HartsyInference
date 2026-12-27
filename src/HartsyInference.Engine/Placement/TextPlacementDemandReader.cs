@@ -66,14 +66,12 @@ public static class TextPlacementDemandReader
                 // GenericTransformer adds absolute position rows on the host before entering the first stage.
                 if (name is "per_layer_token_embd.weight" or "position_embd.weight" || (separateHead && name == "token_embd.weight")) continue;
                 // EnumerateStageWeightGroups uploads fused groups without retaining the original projections.
-                long bytes = TransformerBytes(tensor);
+                long bytes = TransformerBytes(tensor, TransformerType(tensor));
                 if (name is "token_embd_norm.weight" or "token_embd_norm.bias")
                     firstStage = checked(firstStage + bytes);
                 else if (name.StartsWith("blk.", StringComparison.Ordinal))
                 {
-                    int end = name.IndexOf('.', 4);
-                    if (end <= 4 || end == name.Length - 1 || !int.TryParse(name.AsSpan(4, end - 4), out int index)
-                        || (uint)index >= (uint)layers.Length)
+                    if (!WeightCastProfile.TryLayer(name, out int index, out _) || index >= layers.Length)
                     {
                         validBlocks = false;
                         break;
@@ -114,6 +112,10 @@ public static class TextPlacementDemandReader
         bool generic = architecture is not null && !qwen4 && !SsmLanguageModel.IsSsmArchitecture(architecture);
         int draft = qwen4 ? (int)Math.Max(0, archValue("nextn_predict_layers") ?? 0) : 0;
         int trunkLayers = (int)(archValue("block_count") ?? 0) - draft;
+        long expertCount = generic ? archValue("expert_count") ?? 0 : 0;
+        WeightCastProfile.Builder? casts = generic && trunkLayers is > 0 and <= 65536
+            ? new(trunkLayers, fuse: true, grouped: (archValue("expert_group_count") ?? 0) == 0
+                && MoeFeedForward.HostRunsExpertActivation(GgufConfigFactory.MoeExpertActivation(architecture!))) : null;
         long dense = 0, experts = 0;
         Dictionary<string, long>? expertLayers = null;
         long largestStack = 0;
@@ -126,8 +128,11 @@ public static class TextPlacementDemandReader
             // left after its planned weights (Qwen4Model.PlaceResidentStages), so it is not charged here: charging it shrank the expert cache.
             if (t.Name is "per_layer_token_embd.weight" || (separateHead && t.Name == "token_embd.weight")
                 || (generic && t.Name == "position_embd.weight")) continue;
-            long bytes = generic ? TransformerBytes(t) : DeviceBytes(t);
-            if (t.Name.Contains("_exps.", StringComparison.Ordinal))
+            DType type = generic ? TransformerType(t) : DeviceType(t);
+            long bytes = TransformerBytes(t, type);
+            bool expert = t.Name.Contains("_exps.", StringComparison.Ordinal);
+            casts?.Add(t.Name, type, t.Elements, expert ? expertCount : 0);
+            if (expert)
             {
                 experts = checked(experts + bytes);
                 if (generic)
@@ -169,9 +174,10 @@ public static class TextPlacementDemandReader
             hostPle: qwen4);
         return new TextPlacementDemand(dense, experts, layers, kvPerToken, contextTokens, prefillPerToken)
         {
+            WeightCasts = casts?.Build(),
             ExpertWindow = expertLayers is null ? default : new RoutedExpertWindow(experts,
                 expertLayers.ContainsKey(string.Empty) ? experts : expertLayers.Values.Max(),
-                archValue("expert_count") ?? 0, archValue("expert_used_count") ?? 2)
+                expertCount, archValue("expert_used_count") ?? 2)
                 { LargestStackElements = largestStack, Hidden = hidden },
             ExpertsHostRunnable = hostReason is null,
             ExpertsHostReason = hostReason,
@@ -269,16 +275,17 @@ public static class TextPlacementDemandReader
     internal static bool IsQwen4AttentionKey(string name) =>
         name.StartsWith("blk.", StringComparison.Ordinal) && name.EndsWith(".attn_k.weight", StringComparison.Ordinal);
 
-    /// <summary>GenericTransformer widens normalization vectors and biases before preloading a stage.</summary>
-    private static long TransformerBytes(TextTensorInfo t) =>
-        t.Name.EndsWith("_norm.weight", StringComparison.Ordinal) || t.Name.EndsWith(".bias", StringComparison.Ordinal)
-            ? checked(t.Elements * sizeof(float)) : DeviceBytes(t);
+    private static long TransformerBytes(TextTensorInfo tensor, DType type) =>
+        type.IsQuantized ? type.ComputeByteCount(tensor.Elements) : checked(tensor.Elements * type.SizeInBytes);
 
-    /// <summary>Bytes the device holds for one tensor: stored bytes, or F32 when the device cannot read the stored quant.</summary>
-    private static long DeviceBytes(TextTensorInfo t) =>
-        t.DType.IsQuantized && !GgufLanguageModel.KeepsQuantizedOnGpu(t.DType.Name)
-            ? t.Elements * sizeof(float)
-            : t.DType.ComputeByteCount(t.Elements);
+    /// <summary>GenericTransformer widens normalization vectors and biases before preloading a stage.</summary>
+    private static DType TransformerType(TextTensorInfo t) =>
+        t.Name.EndsWith("_norm.weight", StringComparison.Ordinal) || t.Name.EndsWith(".bias", StringComparison.Ordinal)
+            ? DType.F32 : DeviceType(t);
+
+    /// <summary>The loader widens unsupported quantizations to F32 before upload.</summary>
+    private static DType DeviceType(TextTensorInfo t) =>
+        t.DType.IsQuantized && !GgufLanguageModel.KeepsQuantizedOnGpu(t.DType.Name) ? DType.F32 : t.DType;
 
     /// <summary>Tensors the load fuses into a second copy (q|k|v, dense gate|up) and keeps beside the original.</summary>
     private static bool IsFusedSource(string name) =>

@@ -488,6 +488,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// (e.g. AuraFlow 6.8B) on a single 24 GB card.</remarks>
     public bool CacheWeightCasts { get; set; } = true;
 
+    /// <summary>Maximum extra scratch for the optional grouped cuBLAS path above the per-expert fallback.</summary>
+    public long GroupedExpertScratchLimitBytes { get; set; } = long.MaxValue;
+
     /// <summary>Lazily-initialized FP8 GEMM executor, exposed for diagnostic/benchmarking callers.</summary>
     /// <remarks>Production GEMM dispatch goes through <see cref="MatMul"/> / <see cref="Linear"/>.</remarks>
     public Fp8GemmExecutor Fp8Executor
@@ -9809,7 +9812,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         (long free, long total) = CudaMemory.GetMemInfo();
         (long reserved, long used) = GetMemPoolUsage();
-        return new DeviceMemoryUsage(free, total, reserved, used, _transferState.CachedBytes, _transferState.ActivationBytes);
+        return new DeviceMemoryUsage(free, total, reserved, used, _transferState.CachedBytes, _transferState.ActivationBytes)
+        {
+            WeightCastBytes = _transferState.CachedCastBytes,
+        };
     }
 
     /// <summary>Exception filter for a failed preload: logs the weight that failed with the same figures as the trace, then declines, so the
@@ -10050,7 +10056,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         using OpScope _op = EnterOp();
         (long free, long total) = CudaMemory.GetMemInfo();
         (long reserved, long used) = GetMemPoolUsage();
-        return new DeviceMemoryUsage(free, total, reserved, used, _transferState.CachedBytes, _transferState.ActivationBytes);
+        return new DeviceMemoryUsage(free, total, reserved, used, _transferState.CachedBytes, _transferState.ActivationBytes)
+        {
+            WeightCastBytes = _transferState.CachedCastBytes,
+        };
     }
 
     /// <inheritdoc/>

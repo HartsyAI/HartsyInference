@@ -183,6 +183,13 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
                 Console.WriteLine($"Temporary expert uploads add {Size(plan.ExpertUploadBytes)} at peak");
             Console.WriteLine($"CPU experts: {plan.CpuExperts}, storage-backed: {plan.StorageBacked}");
         }
+        if (plan.CacheWeightCasts is bool retain)
+        {
+            Console.WriteLine(retain ? "Keep converted CUDA weights" : "Convert CUDA weights on demand");
+            foreach (TextDeviceBudget device in plan.DeviceBudgets ?? [])
+                if (device.WeightCastBytes > 0)
+                    Console.WriteLine($"{device.Device} conversion cache up to {Size(device.WeightCastBytes)}");
+        }
         foreach (LlmStagePlan stage in plan.Stages ?? [])
             Console.WriteLine($"{stage.Device}: layers [{stage.StartLayer}, {stage.EndLayer})");
     }

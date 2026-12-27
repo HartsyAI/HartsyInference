@@ -179,7 +179,8 @@ public static class TextPlacementProbe
         TextPlacement Evaluate()
         {
             bool specialized = arch == SsmLanguageModel.Qwen4GgufArchitecture && devices.Count > 1;
-            TextPlacement result = PlanSnapshot(demand, profile, specialized ? [devices[0]] : devices, mode, policy, host, commit, prompt, hostCopyMb)
+            TextPlacement result = PlanSnapshot(demand, profile, specialized ? [devices[0]] : devices, mode, policy, host, commit, prompt,
+                hostCopyMb, request?.CacheWeightCasts, expandedHost)
                 with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = reply, Transformer = transformer };
             if (hybrid) return result;
             if (arch == SsmLanguageModel.Qwen4GgufArchitecture && EngineKnobs.Qwen4ExpertCacheMb.Value >= 0
@@ -276,7 +277,31 @@ public static class TextPlacementProbe
 
     /// <summary>Applies host and device caps to the same demand consumed by the loader.</summary>
     internal static TextPlacement PlanSnapshot(TextPlacementDemand demand, HybridMemoryProfile? hybrid,
-        IReadOnlyList<TextPlacementDevice> devices, TextPlacementMode mode, MemoryPolicy policy, long? host, long? commit, int prompt, long hostCopyMb = -1)
+        IReadOnlyList<TextPlacementDevice> devices, TextPlacementMode mode, MemoryPolicy policy, long? host, long? commit, int prompt, long hostCopyMb = -1,
+        bool? cacheWeightCasts = null, long expandedHost = 0)
+    {
+        WeightCastProfile? casts = hybrid?.WeightCasts ?? demand.WeightCasts;
+        if (casts is null || casts.Largest == 0 || devices.Count == 0 || !devices[0].Device.StartsWith("cuda:", StringComparison.Ordinal))
+            return EvaluateSnapshot(demand, hybrid, devices, mode, policy, host, commit, prompt, hostCopyMb, null, false);
+
+        // Select the execution route without optional copies first. Only retain the widened projections
+        // if they fit on that route, including every individual stage and the Windows commit charge.
+        if (cacheWeightCasts == true)
+            return EvaluateSnapshot(demand, hybrid, devices, mode, policy, host, commit, prompt, hostCopyMb, casts, true);
+        TextPlacement transient = EvaluateSnapshot(demand, hybrid, devices, mode, policy, host, commit, prompt, hostCopyMb, casts, false);
+        if (!transient.Feasible || cacheWeightCasts == false || transient.Mode == TextPlacementMode.Offload)
+            return transient;
+        TextPlacementDevice[] selected = [.. transient.Devices.Select(key => devices.First(d => d.Device == key))];
+        TextPlacement cached = EvaluateSnapshot(demand with { RequireAllDevices = selected.Length > 1 }, hybrid, selected,
+            transient.Mode, policy, host, commit, prompt, hostCopyMb, casts, true);
+        if (cached.Feasible && (hybrid is not null || commit is null || checked(expandedHost + GraphicsCommit(cached, commit)) <= commit))
+            return cached;
+        return transient with { Reason = $"{transient.Reason} Convert weights on demand to save memory. Prefill may be slower." };
+    }
+
+    private static TextPlacement EvaluateSnapshot(TextPlacementDemand demand, HybridMemoryProfile? hybrid,
+        IReadOnlyList<TextPlacementDevice> devices, TextPlacementMode mode, MemoryPolicy policy, long? host, long? commit, int prompt,
+        long hostCopyMb, WeightCastProfile? casts, bool retain)
     {
         long extra = Math.Max(0, (policy.VramReserveBytes ?? 0) - TextPlacementPlanner.ReserveBytes);
         if (!policy.AllowsMultiGpu) devices = devices.Take(1).ToArray();
@@ -338,10 +363,28 @@ public static class TextPlacementProbe
             demand = demand with { ExpertsHostRunnable = false, ExpertsHostReason = "CPU computation is disabled.", SplitExpertOffload = false };
         long? spare = hostBudget is long budget ? Math.Max(0, budget - required) : null;
         if (policy.ExpertCacheVramBytes.HasValue) demand = demand with { ExpertLimit = policy.ExpertCacheVramBytes };
+        long transient = casts is null ? 0 : retain ? casts.LargestAlwaysTransient : casts.Largest;
+        long workspace = Math.Max(0, transient - TextPlacementPlanner.ReserveBytes);
+        if (retain && casts is not null)
+        {
+            // A forced cache affects which cuts are possible, so the solver needs the widened
+            // projections in their owning layers. Offload always disables these copies.
+            demand = demand with
+            {
+                DenseBytes = checked(demand.DenseBytes + casts.Total),
+                LayerBytes = demand.LayerBytes is { } layers
+                    ? [.. layers.Select((bytes, i) => checked(bytes + casts.Layers[i]))] : null,
+                HeadBytes = checked(demand.HeadBytes + casts.Head),
+                ExpertsHostRunnable = false, DeviceExpertMisses = false,
+                ExpertsHostReason = "Expert offload requires weight cast caching disabled. Set CacheWeightCasts to false or Auto.",
+            };
+        }
+        if (workspace > 0)
+            demand = demand with { KvFixedBytes = checked(demand.KvFixedBytes + workspace) };
         TextPlacement plan = TextPlacementPlanner.Plan(demand, budgets, spare, mode);
         // System commit can be tighter than CUDA free memory on Windows. Try the largest
         // executable expert cache under both ceilings before refusing an otherwise safe load.
-        if (plan.Feasible && hybrid is { Experts: > 0 } && commit is long ceiling
+        if (!retain && plan.Feasible && hybrid is { Experts: > 0 } && commit is long ceiling
             && ceiling >= conversion && ceiling - execution < plan.RequiredBytes
             && mode is TextPlacementMode.Auto or TextPlacementMode.Offload && policy.AllowsCpuOffload)
         {
@@ -361,6 +404,20 @@ public static class TextPlacementProbe
                 CpuExperts = false,
                 Reason = $"Offload on {plan.DeviceKey}: expert misses upload for GPU execution."
                     + (plan.StorageBacked ? " Cold experts stream from storage." : ""),
+            };
+        }
+        if (casts is not null && plan.DeviceBudgets is { } stages)
+        {
+            IReadOnlyList<LlmStagePlan>? cuts = plan.Stages;
+            plan = plan with
+            {
+                CacheWeightCasts = retain,
+                DeviceBudgets = stages.Select((stage, i) => stage with
+                {
+                    WeightCastBytes = !retain ? 0 : cuts is null ? casts.Total
+                        : checked(casts.Layers[cuts[i].StartLayer..cuts[i].EndLayer].Sum() + (i == stages.Count - 1 ? casts.Head : 0)),
+                    ExtraCastWorkspaceBytes = workspace,
+                }).ToArray(),
             };
         }
         if (hybrid is { } model)
