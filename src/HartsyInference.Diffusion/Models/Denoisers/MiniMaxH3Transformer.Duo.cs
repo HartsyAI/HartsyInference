@@ -123,8 +123,8 @@ public sealed unsafe partial class MiniMaxH3Transformer
         return ForwardPacked(backend, layout, mode, refinerGroups, textStates, videoRows, audioRows, times, chunkRowsOverride, null);
     }
 
-    /// <summary>One endpoint-conditioned JiT-World velocity prediction. Input video rows are the box control,
-    /// target, then optional first frame. Only the target goes through the output head.</summary>
+    /// <summary>One endpoint-conditioned JiT-World velocity prediction. Pack previous boxes and clean rows when
+    /// continuing, then current boxes, target and memory. Only the target goes through the output head.</summary>
     internal Tensor ForwardJitWorld(IBackend backend, JitWorldBlock block, Tensor text, Tensor video, Tensor audio,
         float time, float audioTime = 1f, int? chunkRowsOverride = null, CancellationToken cancel = default)
     {
