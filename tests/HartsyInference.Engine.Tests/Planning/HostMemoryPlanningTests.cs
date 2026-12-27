@@ -27,6 +27,20 @@ public sealed class HostMemoryPlanningTests : IDisposable
 
     public HostMemoryPlanningTests() => Directory.CreateDirectory(_dir);
 
+    [Fact]
+    public void UnknownCommitDoesNotEraseOwnedBytesBeforeAnotherLoadGetsAReading()
+    {
+        using (MemoryReservation pending = MemoryReservation.AcquireHost(new HostMemoryReading(8 * GiB, 6 * GiB, null), GiB, default))
+        {
+            Assert.Equal(GiB, MemoryReservation.Available("commit", 2 * GiB));
+            Assert.Throws<OutOfHostMemoryException>(() => pending.Recheck("commit", 0));
+            OutOfHostMemoryException refusal = Assert.Throws<OutOfHostMemoryException>(() =>
+                MemoryReservation.AcquireHost(new HostMemoryReading(8 * GiB, 6 * GiB, GiB), 1, default));
+            Assert.True(refusal.BlockedByReservation);
+        }
+        Assert.Equal(2 * GiB, MemoryReservation.Available("commit", 2 * GiB));
+    }
+
     public void Dispose()
     {
         _knobs.Dispose();

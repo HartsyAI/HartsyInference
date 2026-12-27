@@ -23,13 +23,12 @@ internal sealed class MemoryReservation : IDisposable
         }
     }
 
-    /// <summary>Claim mandatory anonymous storage in physical RAM and, where measured, OS commit.
+    /// <summary>Claim mandatory anonymous storage in physical RAM and OS commit even if the first probe is missing.
     /// Storage-backed inputs are independently reclaimable on these loaders.</summary>
     internal static MemoryReservation AcquireHost(HostMemoryReading reading, long bytes, CancellationToken cancel)
     {
-        List<MemoryClaim> claims = [new MemoryClaim("host", bytes, reading.LoadRoom(allowStorage: true))];
-        if (reading.AvailableCommitBytes is long commit) claims.Add(new MemoryClaim("commit", bytes, commit));
-        return MemoryReservation.Acquire(claims, cancel);
+        return Acquire([new MemoryClaim("host", bytes, reading.LoadRoom(allowStorage: true)),
+            new MemoryClaim("commit", bytes, reading.AvailableCommitBytes)], cancel);
     }
 
     /// <summary>Reserves all resources together or none. Give raw free readings, without subtracting other leases.</summary>
@@ -55,7 +54,9 @@ internal sealed class MemoryReservation : IDisposable
         }
         foreach (MemoryClaim claim in lease._claims.Values)
         {
-            if (claim.AvailableBytes is null)
+            // Commit telemetry is only implemented on Windows. Retain the claim on every
+            // platform so an injected or newly available reading can still be checked.
+            if (claim.AvailableBytes is null && (claim.Resource != "commit" || OperatingSystem.IsWindows()))
                 Logs.Warning($"[Memory] No free reading for {claim.Resource}. Its {Size(claim.RequiredBytes)} reservation is unverified.");
         }
         lock (Sync)

@@ -148,6 +148,22 @@ public sealed class MossVlCpuProfileTests : IDisposable
     }
 
     [Fact]
+    public async Task NewlyMeasurableCommitStopsTheLoadBeforeBackendCreation()
+    {
+        using InferenceEngine engine = new("cpu");
+        int reads = 0;
+        engine.HostMemoryProbe = () => new(4 * Floor, 2 * Floor, ++reads == 1 ? null : 0);
+        OutOfHostMemoryException error = await Assert.ThrowsAsync<OutOfHostMemoryException>(
+            () => engine.Text.GenerateAsync(_spec, Input));
+        Assert.Equal(2, reads);
+        Assert.Contains("commit", error.Message);
+        Assert.Equal(Floor, error.RequiredBytes);
+        Assert.Null(((TextService)engine.Text).SlotFor("cpu")!.Backend);
+        Assert.Equal(Floor, MemoryReservation.Available("host", Floor));
+        Assert.Equal(Floor, MemoryReservation.Available("commit", Floor));
+    }
+
+    [Fact]
     public async Task PendingLoadReducesAvailableRoomAndWarmPreviewDoesNotChargeTheDecoderAgain()
     {
         using InferenceEngine engine = new("cpu");

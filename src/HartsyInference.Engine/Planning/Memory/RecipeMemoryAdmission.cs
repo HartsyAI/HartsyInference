@@ -257,7 +257,7 @@ internal static class RecipeMemoryAdmission
     {
         foreach (MemoryClaim claim in claims)
         {
-            if (claim.AvailableBytes is null && claim.Resource != "host")
+            if (claim.AvailableBytes is null && claim.Resource is not ("host" or "commit"))
                 throw new NotSupportedException($"Free memory is unknown on {claim.Resource}. Check device telemetry before loading.");
             if (MemoryReservation.Available(claim.Resource, claim.AvailableBytes) is long free && claim.RequiredBytes > free)
                 throw MemoryReservation.Refusal(claim, free, claim.AvailableBytes!.Value - free);
@@ -516,8 +516,8 @@ internal static class RecipeMemoryAdmission
                 ? Math.Max(0, free - (memory.RamReserveBytes ?? 0)) : null;
             if (hostBound && room is null) throw new NotSupportedException("Available RAM is unknown. Cannot enforce the requested host budget.");
             claims.Add(new MemoryClaim("host", hostBytes, room));
-            if (machine.AvailableCommitBytes is long commit)
-                claims.Add(new MemoryClaim("commit", Math.Min(hostBytes, estimate.OwnedBytes), commit));
+            // Keep owned bytes pending even if commit first becomes measurable after eviction.
+            claims.Add(new MemoryClaim("commit", Math.Min(hostBytes, estimate.OwnedBytes), machine.AvailableCommitBytes));
         }
         return claims;
     }
