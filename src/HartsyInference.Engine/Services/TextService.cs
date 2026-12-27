@@ -844,21 +844,16 @@ public sealed partial class TextService : ITextService, IDisposable
     internal static long Qwen4AttentionReserveBytes(GgufMetadata m, int contextTokens)
     {
         string arch = Qwen4GgufArchitecture;
+        int ratio = Qwen4Config.GgufIndexerCompressRatio(m);
+        int hidden = m.GetInteger($"{arch}.embedding_length"), budget = m.GetInteger($"{arch}.attention.indexer.top_k");
         return Qwen4Config.AttentionLayerReserveBytes(contextTokens, m.GetInteger($"{arch}.attention.head_count_kv"),
-            m.GetInteger($"{arch}.attention.key_length"), m.GetInteger($"{arch}.embedding_length"),
-            m.GetInteger($"{arch}.attention.indexer.top_k"), Qwen4Config.GgufIndexerCompressRatio(m), m.GetInteger($"{arch}.attention.indexer.key_length"));
+            m.GetInteger($"{arch}.attention.key_length"), hidden, budget, ratio, m.GetInteger($"{arch}.attention.indexer.key_length"));
     }
 
     /// <summary>Device bytes one qwen4exp Gated DeltaNet layer holds for the conversation marks a follow-up turn goes back to
-    /// (<c>Qwen4Model.MarksKept</c> copies of its state, <see cref="Qwen4Config.DeltaNetStateBytes"/>), read from the GGUF header.</summary>
-    internal static long Qwen4StateMarkBytes(GgufMetadata m)
-    {
-        string arch = Qwen4GgufArchitecture;
-        int valueHeads = (int)m.GetInteger($"{arch}.ssm.time_step_rank"), inner = (int)m.GetInteger($"{arch}.ssm.inner_size");
-        int keyDim = (int)m.GetInteger($"{arch}.ssm.state_size"), keyHeads = (int)m.GetInteger($"{arch}.ssm.group_count");
-        return Qwen4Model.MarksKept * Qwen4Config.DeltaNetStateBytes((int)m.GetInteger($"{arch}.ssm.conv_kernel"), keyHeads, keyDim,
-            valueHeads, inner / Math.Max(1, valueHeads));
-    }
+    /// (including active state and prefill rollback, <see cref="Qwen4Config.DeltaNetStateBytes"/>), read from the GGUF header.</summary>
+    internal static long Qwen4StateMarkBytes(GgufMetadata m) =>
+        TextPlacementDemandReader.Qwen4StateMarkBytes(key => m.GetInteger($"{Qwen4GgufArchitecture}.{key}"));
 
     /// <summary>Each trunk layer's device cache bytes: <paramref name="kvBytesPerLayer"/> for a full-attention layer (it has an <c>attn_k</c>
     /// projection), <paramref name="linearBytesPerLayer"/> for a Gated DeltaNet layer (its conversation marks).</summary>
@@ -902,10 +897,11 @@ public sealed partial class TextService : ITextService, IDisposable
     /// dense, attention-cache and expert bytes from the header, lm_head on the last stage, then <see cref="PlanQwen4Residency"/>. Reads nothing
     /// but the header, so a sidecar mmproj beside the model changes nothing here (the image tower loads on the first image).</summary>
     internal static (IReadOnlyList<LlmStagePlan> Plan, bool[] Offloaded, long[] ExpertBudgets, long[] PerLayerDense, long[] PerLayerExpert,
-        long HeadBytes) PlanQwen4SplitFor(GgufLoader header, int layers, IReadOnlyList<string> devices, IReadOnlyList<long> budgets, int contextTokens)
+        long HeadBytes) PlanQwen4SplitFor(GgufLoader header, int layers, IReadOnlyList<string> devices, IReadOnlyList<long> budgets, int contextTokens,
+        long? attentionBytes = null)
     {
         (long[] perLayerDense, long[] perLayerExpert, long headBytes) = Qwen4ByteSplit(header.Descriptors.Values, layers);
-        long[] perLayerKv = Qwen4KvSplit(header.Descriptors.Values, layers, Qwen4AttentionReserveBytes(header.Metadata, contextTokens),
+        long[] perLayerKv = Qwen4KvSplit(header.Descriptors.Values, layers, attentionBytes ?? Qwen4AttentionReserveBytes(header.Metadata, contextTokens),
             Qwen4StateMarkBytes(header.Metadata));
         long[] perLayerResident = [.. perLayerDense.Select((d, l) => d + perLayerKv[l])];
         (IReadOnlyList<LlmStagePlan> plan, bool[] offloaded, long[] expertBudgets) =
@@ -1672,6 +1668,8 @@ public sealed partial class TextService : ITextService, IDisposable
         Qwen4LoadOptions options = new()
         {
             ResidentWeights = true, PreloadExperts = true, OffloadedStages = expertsOffloaded ? offloaded : null,
+            AllowDeviceEmbedding = selected?.AllowQwen4DeviceEmbedding ?? !policy.ConstrainsVram,
+            HostExpertMissesOnly = policy.ConstrainsVram,
             ReservedContextTokens = contextTokens, ContextSetByUser = ContextSetByUser,
         };
         try
@@ -2427,7 +2425,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 if (qwen4)
                 {
                     if (placement.CpuExperts) Logs.Warning($"[TextService] Qwen4 may read cold experts from storage. {placement.Reason}");
-                    LoadQwen4Split(slot, path, [.. placement.Devices], PlannedContextTokens(request), policy, placement);
+                    LoadQwen4Split(slot, path, [.. placement.Devices], placement.ContextTokens ?? PlannedContextTokens(request), policy, placement);
                 }
                 else
                 {
@@ -2496,12 +2494,15 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             // A backend with no quantized multiply (the CPU) takes the F32 expansion; quantized backends keep the packed weights.
             // A device load preallocates each sequence's attention caches for the planned context; the CPU grows them as it goes.
-            int reservedContext = qwen4 && !backend.Device.IsCpu ? PlannedContextTokens(request) : 0;
+            int reservedContext = qwen4 && !backend.Device.IsCpu ? placement?.ContextTokens ?? PlannedContextTokens(request) : 0;
             bool qwen4Resident = qwen4 && UsesResidentQwen4Experts(placement?.Mode, EngineKnobs.Qwen4ExpertCacheMb.Value, backend is CudaBackend);
             if (qwen4Resident)
             {
                 attempted = (placement, true);
-                slot.SsmModel = SsmLanguageModel.LoadQwen4Gguf(path, backend, Qwen4ResidentLoadOptions(reservedContext));
+                slot.SsmModel = SsmLanguageModel.LoadQwen4Gguf(path, backend, Qwen4ResidentLoadOptions(reservedContext) with
+                {
+                    AllowDeviceEmbedding = placement?.AllowQwen4DeviceEmbedding ?? false,
+                });
                 attempted = default;
                 Logs.Info("[TextService] Qwen4 load: resident weights, device-routed experts (no expert offload).");
             }
@@ -2511,6 +2512,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     ? SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions
                     {
                         ReservedContextTokens = reservedContext, ContextSetByUser = ContextSetByUser,
+                        HostExpertMissesOnly = policy.ConstrainsVram,
                     })
                     : SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend);
             }

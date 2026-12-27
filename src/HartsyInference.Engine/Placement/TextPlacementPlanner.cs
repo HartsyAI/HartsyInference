@@ -111,6 +111,9 @@ public readonly record struct TextPlacementDemand(long DenseBytes, long ExpertBy
     /// <summary>Only enabled for a loader with validated mapped expert reads.</summary>
     internal bool MappedExperts { get; init; }
 
+    /// <summary>Physical room required by an eager resident loader, independent of a smaller user limit.</summary>
+    internal (long Required, long Available)? ResidentAdmission { get; init; }
+
     /// <summary>Single-device Qwen4 cache fixed by the executor. Zero executes every routed expert on the host.</summary>
     internal long? FixedExpertCache { get; init; }
 
@@ -202,6 +205,12 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
 
     /// <summary>Immutable loader facts reused after construction without reopening the checkpoint.</summary>
     internal HybridMemoryProfile? Hybrid { get; init; }
+
+    /// <summary>Whether the loader has room to promote the optional token table to the first stage.</summary>
+    internal bool AllowQwen4DeviceEmbedding { get; init; }
+
+    /// <summary>Maximum workspace for a bounded pass on each Qwen4 stage, before the device reserve.</summary>
+    internal long Qwen4PrefillBytes { get; init; }
 
     /// <summary>Per-token scratch allowance from the same header as the loaded hybrid weights.</summary>
     internal long HybridPrefillBytesPerToken { get; init; }
@@ -332,6 +341,10 @@ public static class TextPlacementPlanner
 
     private static TextPlacement Single(TextPlacementDemand demand, TextPlacementDevice device)
     {
+        if (demand.ResidentAdmission is { } resident && resident.Required > resident.Available)
+            return new TextPlacement(TextPlacementMode.Gpu, false, [device.Device], 0, resident.Required, resident.Available,
+                $"Resident upload on {device.Device} needs {Gb(resident.Required)} including device headroom. "
+                    + $"{Gb(resident.Available)} available. Free {Gb(resident.Required - resident.Available)}.");
         long need = demand.TotalBytes + ReserveBytes;
         bool fits = need <= device.FreeBytes;
         string reason = fits

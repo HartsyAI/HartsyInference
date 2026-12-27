@@ -96,12 +96,16 @@ internal static class GgufRouteAdmission
             : cuda && !singleOnly && tensorParallelDegree <= 1;
         bool eagerTower = planned && !hybrid && architecture != SsmLanguageModel.Qwen4GgufArchitecture
             && (warm is null ? TextService.FindMmproj(path) : warm.VisionPath) is not null;
-        bool media = eagerTower || (image && !hybrid) || warm?.Qwen4Tower?.Loaded == true;
+        // ReserveTextRun releases a previous Qwen4 image upload for capped text. The host encoder remains.
+        bool releasesTower = architecture == SsmLanguageModel.Qwen4GgufArchitecture && !image
+            && policy.ConstrainsVram && policy.RamLimitBytes is null && policy.RamReserveBytes is not > 0
+            && policy.PinnedRamLimitBytes is null && policy.AllowsStorage;
+        bool media = eagerTower || (image && !hybrid) || (warm?.Qwen4Tower?.Loaded == true && !releasesTower);
         if (planned && !media) return null;
 
         string route = tp ? "tensor parallelism" : media ? "the vision tower" : $"{device} execution";
         string reason = $"No complete memory forecast for {architecture} GGUF with {route}.";
-        if (policy.VramLimitBytes.HasValue || policy.VramReserveBytes > 0 || policy.RamLimitBytes.HasValue
+        if (policy.ConstrainsVram || policy.RamLimitBytes.HasValue
             || policy.RamReserveBytes > 0 || policy.PinnedRamLimitBytes.HasValue)
             throw new NotSupportedException($"{reason} The requested memory limit or reserve cannot be verified.");
         // An unprofiled projector does not disable the backbone's existing placement and expert-cache checks.

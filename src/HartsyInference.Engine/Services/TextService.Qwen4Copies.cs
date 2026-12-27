@@ -86,11 +86,12 @@ public sealed partial class TextService
 
     /// <summary>Live free readings already exclude copies held by a previous request. When room is lost,
     /// sacrifice optional copies before denying a generation. Preview does not touch the cache.</summary>
-    internal static TextPlacement ForecastQwen4Copies(TextPlacement loaded, long held, long? host, long? commit, long reserve)
+    internal static TextPlacement ForecastQwen4Copies(TextPlacement loaded, long held, long? host, long? commit, long reserve,
+        long deviceCommit = 0)
     {
         long cap = loaded.ExpertHostBudgetBytes ?? 0;
         long room = Math.Max(0, (host ?? 0) - reserve);
-        if (commit is long available) room = Math.Min(room, available);
+        if (commit is long available) room = Math.Min(room, Math.Max(0, available - deviceCommit));
         else if (loaded.CommitAvailableBytes is not null) room = 0;
         long growth = Math.Min(room, Math.Max(0, cap - held));
         long limit = Math.Min(cap, checked(held + growth));
@@ -98,13 +99,13 @@ public sealed partial class TextService
         {
             ExpertHostBudgetBytes = limit, HostRequiredBytes = growth == 0 ? 0 : checked(growth + reserve),
             HostAvailableBytes = host, HostPeakPhase = "expert execution", CommitAvailableBytes = commit,
-            CommitBytes = commit.HasValue ? growth : 0,
+            CommitBytes = commit.HasValue ? checked(deviceCommit + growth) : 0,
             Reason = limit < cap ? "Qwen4 will keep fewer pinned expert copies under memory pressure." : $"Already loaded. {loaded.Reason}",
         };
     }
 
     private static TextPlacement Qwen4CopyPlan(TextDeviceSlot slot, TextPlacement plan, MemoryPolicy? policy,
-        out long? host, out long? commit)
+        long deviceCommit, out long? host, out long? commit)
     {
         static long Held(IBackend? backend) => backend?.StreamingCache is CudaStreamingWeightCache streaming ? streaming.HostCopyBytesHeld : 0;
         long copies = 0;
@@ -117,13 +118,15 @@ public sealed partial class TextService
         host = HostMemoryInfo.LoadRoomBytes();
         commit = HostMemoryInfo.AvailableCommitBytes();
         return ForecastQwen4Copies(plan, copies, MemoryReservation.Available("host", host),
-            MemoryReservation.Available("commit", commit), policy?.RamReserveBytes ?? 0);
+            MemoryReservation.Available("commit", commit), policy?.RamReserveBytes ?? 0, deviceCommit);
     }
 
-    private static MemoryReservation? ReserveQwen4Copies(TextDeviceSlot slot, TextPlacement loaded, MemoryPolicy? policy, CancellationToken cancel)
+    private static MemoryReservation? ReserveQwen4Copies(TextDeviceSlot slot, TextPlacement loaded, MemoryPolicy? policy,
+        List<MemoryClaim> claims, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
-        TextPlacement run = Qwen4CopyPlan(slot, loaded, policy, out long? host, out long? commit);
+        long deviceCommit = claims.FirstOrDefault(static c => c.Resource == "commit").RequiredBytes;
+        TextPlacement run = Qwen4CopyPlan(slot, loaded, policy, deviceCommit, out long? host, out long? commit);
         long cap = run.ExpertHostBudgetBytes ?? 0;
         MemoryReservation? lease = null;
         if (run.HostRequiredBytes is long growth && growth > 0)
@@ -131,8 +134,9 @@ public sealed partial class TextService
             try
             {
                 lease = MemoryReservation.Acquire([
+                    .. claims,
                     new MemoryClaim("host", growth, host),
-                    new MemoryClaim("commit", run.CommitBytes, commit),
+                    new MemoryClaim("commit", run.CommitBytes - deviceCommit, commit),
                 ], cancel);
             }
             catch (OutOfHostMemoryException)
@@ -141,6 +145,8 @@ public sealed partial class TextService
                 cap = 0;
             }
         }
+        // Optional copy pressure must never drop the required per-stage and system commit claims.
+        if (lease is null && claims.Count > 0) lease = MemoryReservation.Acquire(claims, cancel);
         try
         {
             if (loaded.ExpertHostBudgetBytes is long previous && cap < previous)

@@ -3,6 +3,7 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Runtime;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
@@ -134,6 +135,14 @@ public static class TextPlacementProbe
                 contextTokens = checked((int)finalRows);
             }
         }
+        bool cappedQwen4 = !cpu && arch == SsmLanguageModel.Qwen4GgufArchitecture && policy.ConstrainsVram;
+        if (cappedQwen4 && request is not null)
+        {
+            (int? actual, int rows) = TextService.Qwen4ContextForAdmission(probe.Metadata, request, contextTokens);
+            assumed = !actual.HasValue;
+            prompt = actual ?? 0;
+            contextTokens = rows;
+        }
         int? requestRows = null;
         if (generic && request is not null && (!assumed || request.PrefixCacheCapacityHint.HasValue || request.ForcedTokenIds is not null))
         {
@@ -260,7 +269,10 @@ public static class TextPlacementProbe
             }
         }
         if (arch == SsmLanguageModel.Qwen4GgufArchitecture)
+        {
             demand = ForQwen4Cache(demand, mode, policy, EngineKnobs.Qwen4ExpertCacheMb.Value);
+            demand = Qwen4StagePlacement.ForResidentLoader(demand, devices[0]);
+        }
 
         TextPlacement Evaluate()
         {
@@ -270,6 +282,19 @@ public static class TextPlacementProbe
                 with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = reply, Transformer = transformer };
             if (hybrid) return result;
             if (specialized) result = Qwen4StagePlacement.Select(probe, demand, devices, policy, mode, result);
+            if (arch == SsmLanguageModel.Qwen4GgufArchitecture)
+            {
+                result = result with { Qwen4PrefillBytes = demand.PrefillBytes };
+                if (probe.Descriptors.ContainsKey("output.weight") && probe.Descriptors.TryGetValue("token_embd.weight", out GgufTensorDescriptor? table))
+                    result = Qwen4StagePlacement.WithDeviceEmbedding(result, Tensor.ComputeByteSize(table.Shape, table.DType),
+                        commit - expandedHost - GraphicsCommit(result, commit));
+                if (cappedQwen4)
+                {
+                    result = result with { ContextTokens = contextTokens, AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = reply };
+                    if (result.Feasible && result.CpuExperts)
+                        result = result with { Reason = $"{result.Reason} Uncached experts run on the CPU to respect the VRAM budget. Prefill may take longer." };
+                }
+            }
             if (result.Mode == TextPlacementMode.Offload && (policy.ExpertCacheRamBytes.HasValue || policy.PinnedRamLimitBytes.HasValue))
                 result = result with { ExpertHostBudgetBytes = Math.Min(policy.ExpertCacheRamBytes ?? long.MaxValue, policy.PinnedRamLimitBytes ?? long.MaxValue) };
             if (result is { Mode: TextPlacementMode.Split, Stages: null, Feasible: true } && arch != SsmLanguageModel.Qwen4GgufArchitecture)

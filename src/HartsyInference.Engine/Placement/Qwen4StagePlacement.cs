@@ -10,6 +10,32 @@ namespace HartsyInference.Engine.Placement;
 internal sealed record Qwen4StagePlacement(IReadOnlyList<LlmStagePlan> Ranges, bool[] Offloaded, long[] ExpertBudgets,
     long[] Dense, long[] Experts, long Head)
 {
+    /// <summary>PlaceResidentStages keeps a physical margin for workspace. The ordinary offload
+    /// loader does not preload the experts, so this condition applies to resident candidates alone.</summary>
+    internal static TextPlacementDemand ForResidentLoader(TextPlacementDemand demand, TextPlacementDevice device)
+    {
+        long physical = checked(demand.DenseBytes + demand.ExpertBytes + demand.KvBytes
+            + LlmPlacement.DeviceHeadroom(device.TotalBytes, allWeights: true));
+        return demand with { ResidentAdmission = (physical, device.FreeBytes) };
+    }
+
+    /// <summary>Promoting a separate token table is optional. Charge the complete allocation before
+    /// allowing the loader to try it, while leaving the same workspace and reserve available.</summary>
+    internal static TextPlacement WithDeviceEmbedding(TextPlacement plan, long table, long? commit)
+    {
+        if (!plan.Feasible || table <= 0 || plan.Mode is not (TextPlacementMode.Gpu or TextPlacementMode.Split)
+            || plan.Qwen4Stages?.Offloaded[0] == true || plan.DeviceBudgets is not { Count: > 0 } stages) return plan;
+        TextDeviceBudget first = stages[0];
+        long bytes = checked(table + sizeof(int));
+        if (first.AvailableBytes - first.RequiredBytes < bytes || commit < bytes) return plan;
+        TextDeviceBudget[] charged = [.. stages];
+        charged[0] = first with { RequiredBytes = checked(first.RequiredBytes + bytes) };
+        return plan with
+        {
+            RequiredBytes = checked(plan.RequiredBytes + bytes), DeviceBudgets = charged, AllowQwen4DeviceEmbedding = true,
+        };
+    }
+
     /// <summary>Uses the executor's per-layer KV and recurrent marks in addition to the projection sizes.</summary>
     internal static TextPlacement Select(GgufLoader header, TextPlacementDemand demand, IReadOnlyList<TextPlacementDevice> devices,
         MemoryPolicy policy, TextPlacementMode mode, TextPlacement fallback)
@@ -24,26 +50,30 @@ internal sealed record Qwen4StagePlacement(IReadOnlyList<LlmStagePlan> Ranges, b
                 throw new NotSupportedException("Qwen4 stages require automatic layer ratios and expert cache sizes.");
             int layers = Qwen4MtpLayout.TrunkLayers(header.Metadata);
             if (layers < devices.Count) throw new NotSupportedException("There are fewer Qwen4 layers than devices.");
-            long[] budgets = [.. devices.Select(d => Budget(d, policy))];
+            // Different passes can run concurrently on different stages. Keep workspace on each
+            // before the layer cuts and expert cache sizes are chosen.
+            long scratch = demand.PrefillBytes;
+            long[] budgets = [.. devices.Select(d => Budget(d, policy) - scratch)];
             if (budgets.Any(static b => b <= 0))
                 throw new NotSupportedException("A Qwen4 stage has no VRAM left after the device reserve.");
+            long attention = TextService.Qwen4AttentionReserveBytes(header.Metadata, demand.ContextTokens);
             (IReadOnlyList<LlmStagePlan> ranges, bool[] offloaded, long[] cache, long[] dense, long[] experts, long head) =
-                TextService.PlanQwen4SplitFor(header, layers, names, budgets, demand.ContextTokens);
+                TextService.PlanQwen4SplitFor(header, layers, names, budgets, demand.ContextTokens, attention);
             bool spill = offloaded.Any(static b => b);
             if (spill && (!policy.AllowsCpuOffload || !policy.AllowsCpuCompute || !policy.AllowsStorage || !demand.ExpertsHostRunnable))
                 throw new NotSupportedException($"The Qwen4 split requires mapped CPU expert misses. {demand.ExpertsHostReason}");
             string[] lines = TextService.Qwen4StageLines(ranges, offloaded, cache, budgets, dense, experts, head,
                 out long caches, out _);
             long[] kv = TextService.Qwen4KvSplit(header.Descriptors.Values, layers,
-                TextService.Qwen4AttentionReserveBytes(header.Metadata, demand.ContextTokens), TextService.Qwen4StateMarkBytes(header.Metadata));
+                attention, TextService.Qwen4StateMarkBytes(header.Metadata));
             List<TextDeviceBudget> costs = [];
             for (int i = 0; i < ranges.Count; i++)
             {
                 LlmStagePlan stage = ranges[i];
                 // Space outside the policy limit is unavailable, not a reservation of this model.
                 long capacity = Math.Min(devices[i].FreeBytes, policy.VramLimitBytes ?? long.MaxValue);
-                long reserve = capacity - budgets[i] + TextService.Qwen4PlanSlackBytes;
-                long bytes = reserve + (i == ranges.Count - 1 ? head : 0);
+                long reserve = capacity - budgets[i] - scratch + TextService.Qwen4PlanSlackBytes;
+                long bytes = checked(reserve + scratch + (i == ranges.Count - 1 ? head : 0));
                 if (offloaded[i]) bytes += Math.Max(1, TextService.StableExpertBudget(cache[i]));
                 for (int l = stage.StartLayer; l < stage.EndLayer; l++)
                     bytes = checked(bytes + kv[l] + dense[l] + (offloaded[i] ? 0 : experts[l]));
@@ -69,7 +99,7 @@ internal sealed record Qwen4StagePlacement(IReadOnlyList<LlmStagePlan> Ranges, b
     private static long Budget(TextPlacementDevice device, MemoryPolicy policy)
     {
         long free = Math.Min(device.FreeBytes, policy.VramLimitBytes ?? long.MaxValue);
-        long usable = LlmPlacement.DeviceBudget(free, device.TotalBytes, allWeights: true);
+        long usable = LlmPlacement.DeviceBudget(device.FreeBytes, device.TotalBytes, allWeights: true);
         long reserve = Math.Max(0, (policy.VramReserveBytes ?? 0) - TextService.Qwen4PlanSlackBytes);
         return Math.Min(usable, Math.Max(0, free - reserve));
     }

@@ -167,11 +167,22 @@ Use `memory` at the top level of `POST /admin/deployments`. Inspect the startup 
 
 ### Qwen4 (`qwen4exp`): the context a load reserves
 
-A Qwen4 load allocates each sequence's attention caches on the device stage that holds the layer, sized for one context. `vram.textContextTokens`
-(llama.cpp's `-c`) sets that context; 0, the default, plans it from the loading request: about one token per three prompt characters, plus
-`max_tokens` counted up to 32,768 (a larger limit does not size the whole load), at least 8,192. The placement charges the caches before it sizes the expert cache, so a larger setting can move experts to host
-offload. A request whose prompt and `max_tokens` fit the setting runs in the reserved caches and never re-plans, grows or is refused. A
-longer one gets caches of its own size when every stage has room, and is otherwise refused by name with the numbers. A follow-up turn whose
+Qwen4 reserves attention cache space on the same stage as its layer. Allocation can happen on first use.
+The planner rounds K/V and indexer storage to physical pages. It includes waiting rows and, on each recurrent
+layer, the active state, four conversation marks and one extra copy during prefill or mark replacement.
+A larger context leaves less room for hot experts. An optional device embedding consumes only room left after
+the stage reserve and other costs.
+
+With a VRAM limit or a positive reserve, a text request uses its rendered prompt, complete output allowance and
+attention padding. The engine checks each stage again before prefill, accounting for outstanding uploads, cache
+growth and reusable rows in this conversation. If the new request needs more than the loaded context, unload the
+idle model and resubmit to replan. A hard VRAM policy cannot cover the Qwen4 image tower yet. On an offloaded
+stage, uncached experts run on the CPU in bounded batches. This can slow prefill. Warm resident experts stay on
+the GPU. The checkpoint and requested output length stay unchanged.
+
+Without these device constraints, `vram.textContextTokens` selects the context. The default of 0 estimates one
+token per three prompt characters and counts up to 32,768 reply tokens for the initial load, with a minimum of
+8,192. Longer requests can grow when every stage has room. A follow-up turn whose
 prompt starts with the last conversation (its prompt, or its prompt and reply as generated) keeps that state and prefills only the new
 tokens. When the follow-up outgrows the context the state's caches were sized for, the caches grow in place to the longer context (with
 the same room for later turns, or exactly the need when the stage has no room for that), keeping every held row, after the same

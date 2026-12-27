@@ -76,6 +76,9 @@ public sealed record MemoryPolicy
     /// <summary>Resolved VramLimit in bytes.</summary>
     internal long? VramLimitBytes => ParseSize(VramLimit);
 
+    /// <summary>Execution must stay within the planned device budget, including requested headroom.</summary>
+    internal bool ConstrainsVram => VramLimitBytes.HasValue || VramReserveBytes > 0;
+
     /// <summary>Resolved RamLimit in bytes.</summary>
     internal long? RamLimitBytes => ParseSize(RamLimit);
 

@@ -177,20 +177,25 @@ public static class TextPlacementDemandReader
         long keyLength = archValue("attention.key_length") ?? 0;
         if (keyLength == 0 && heads > 0) keyLength = hidden / heads;
         long valueLength = archValue("attention.value_length") ?? keyLength;
-        // qwen4exp preallocates each full-attention layer's K/V and indexer keys for the context and its pending indexer rows on the device
-        // (Qwen4Config.AttentionLayerReserveBytes); the Gated DeltaNet layers' state marks are charged by TextService.Qwen4KvSplit.
         long hcCount = archValue("hyper_connection.count") ?? 1;
         // A looped stack (nanbeige) keeps one K/V slot per layer per loop.
         long loops = architecture is not null && GgufConfigFactory.RunsLayersInLoops(architecture) ? Math.Max(1, archValue("num_loops") ?? 1) : 1;
-        long kvPerToken = qwen4
-            ? attentionLayers * (Qwen4Config.AttentionCacheBytesPerToken(kvHeads, keyLength)
-                + Qwen4Config.IndexerReserveBytes(1024, (int)(archValue("attention.indexer.key_length") ?? 0),
-                    (int)(archValue(Qwen4CompressRatioKey) ?? Qwen4Config.DefaultIndexerCompressRatio)) / 1024)
-            : layers * loops * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
-        long kvFixed = qwen4 && archValue("attention.indexer.top_k") is long budget
-            ? attentionLayers * Qwen4Config.PendingReserveBytes(contextTokens, (int)hidden, (int)budget,
-                (int)(archValue(Qwen4CompressRatioKey) ?? Qwen4Config.DefaultIndexerCompressRatio))
-            : 0;
+        long kvPerToken = layers * loops * kvHeads * (keyLength + valueLength) * (kvF16 ? 2 : 4);
+        long kvFixed = 0;
+        if (qwen4)
+        {
+            int ratio = (int)(archValue(Qwen4CompressRatioKey) ?? Qwen4Config.DefaultIndexerCompressRatio);
+            int indexerDim = (int)(archValue("attention.indexer.key_length") ?? 0);
+            long? budget = archValue("attention.indexer.top_k");
+            kvPerToken = attentionLayers * (Qwen4Config.AttentionCacheBytesPerToken(kvHeads, keyLength)
+                + Qwen4Config.IndexerReserveBytes(1024, indexerDim, ratio) / 1024);
+            // A later capped request can reuse an initially uncapped placement. Both must price the physical cache.
+            long attention = Qwen4Config.AttentionLayerReserveBytes(contextTokens, (int)kvHeads, (int)keyLength,
+                budget.HasValue ? (int)hidden : 0, (int)(budget ?? 0), ratio, indexerDim);
+            int recurrent = Math.Max(0, layers - attentionLayers);
+            long marks = recurrent > 0 ? Qwen4StateMarkBytes(archValue) : 0;
+            kvFixed = checked(attentionLayers * attention + recurrent * marks - kvPerToken * contextTokens);
+        }
         long prefillPerToken = PrefillBytesPerToken(tensors, archValue, hidden, layers, heads, kvHeads, keyLength, valueLength, hcCount,
             hostPle: qwen4);
         return new TextPlacementDemand(dense, experts, layers, kvPerToken, contextTokens, prefillPerToken)
@@ -290,6 +295,19 @@ public static class TextPlacementDemandReader
                 return $"its widths ({hidden} and {intermediate}) do not fill {dtype.Name} blocks of {block}.";
         }
         return null;
+    }
+
+    /// <summary>Bytes for the active recurrent state, conversation marks and a rollback during prefill.</summary>
+    internal static long Qwen4StateMarkBytes(Func<string, long?> archValue)
+    {
+        int kernel = (int)(archValue("ssm.conv_kernel") ?? 0);
+        int heads = (int)(archValue("ssm.time_step_rank") ?? 0);
+        int inner = (int)(archValue("ssm.inner_size") ?? 0);
+        int keyDim = (int)(archValue("ssm.state_size") ?? 0);
+        int keyHeads = (int)(archValue("ssm.group_count") ?? 0);
+        // Partial header probes can lack the SSM dimensions. Never credit a negative convolution history.
+        if (kernel <= 0 || heads <= 0 || inner <= 0 || keyDim <= 0 || keyHeads <= 0) return 0;
+        return checked(Qwen4Model.DeviceStateCopies * Qwen4Config.DeltaNetStateBytes(kernel, keyHeads, keyDim, heads, inner / heads));
     }
 
     /// <summary>Whether <paramref name="name"/> is a qwen4exp block's key projection, which only its full-attention layers have.</summary>

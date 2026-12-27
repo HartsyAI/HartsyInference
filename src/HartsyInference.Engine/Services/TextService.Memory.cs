@@ -13,6 +13,7 @@ using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Multimodal;
 using HartsyInference.ModelAssets.Tokenizers;
 using HartsyInference.LLM.Ssm;
+using HartsyInference.LLM.Qwen4;
 
 namespace HartsyInference.Engine.Services;
 
@@ -25,14 +26,23 @@ public sealed partial class TextService
     private TextPlacement PreviewLoadedCore(LoadedModelPlacement loaded, TextRequest request)
     {
         TextPlacement plan = loaded.Placement;
-        if (plan.Hybrid is null && plan.Transformer is null && !HasQwen4Copies(plan))
+        if (plan.Hybrid is null && plan.Transformer is null && !HasQwen4Copies(plan) && request.Memory?.ConstrainsVram != true)
             return plan with { Reason = $"Already loaded. {plan.Reason}" };
         if (!_slots.TryGetValue(loaded.DeviceKey, out TextDeviceSlot? slot) || !slot.Lock.Wait(0))
             return Unavailable();
         try
         {
             if (!ReferenceEquals(slot.PlannedPlacement, plan)) return Unavailable();
-            if (HasQwen4Copies(plan)) return Qwen4CopyPlan(slot, plan, request.Memory, out _, out _);
+            if (plan.Hybrid is null && plan.Transformer is null)
+            {
+                List<MemoryClaim> claims = [];
+                if (slot.SsmModel is { Model: Qwen4SsmModel model } ssm)
+                    plan = Qwen4RunContext(slot, ssm, model, plan, request, preview: true, claims);
+                if (!plan.Feasible) return plan;
+                if (HasQwen4Copies(plan))
+                    return Qwen4CopyPlan(slot, plan, request.Memory, claims.Count > 0 ? plan.CommitBytes : 0, out _, out _);
+                return plan with { Reason = $"Already loaded. {plan.Reason}" };
+            }
             if (plan.Transformer is not null)
             {
                 if (slot.HasLeases) return Unavailable();
@@ -57,8 +67,16 @@ public sealed partial class TextService
     /// <summary>The slot lock and device gate are held. The load reservation has ended and weights already affect live free readings.</summary>
     private static MemoryReservation? ReserveTextRun(TextDeviceSlot slot, TextRequest request, CancellationToken cancel)
     {
-        if (slot.PlannedPlacement is { } qwen4 && HasQwen4Copies(qwen4))
-            return ReserveQwen4Copies(slot, qwen4, request.Memory, cancel);
+        if (slot.PlannedPlacement is { } qwen4 && slot.SsmModel is { Model: Qwen4SsmModel model } ssm)
+        {
+            cancel.ThrowIfCancellationRequested();
+            List<MemoryClaim> claims = [];
+            TextPlacement run = Qwen4RunContext(slot, ssm, model, qwen4, request, preview: false, claims);
+            if (!run.Feasible) throw new HartsyInferenceException(run.Reason);
+            model.Trunk.HostExpertMissesOnly = request.Memory?.ConstrainsVram == true;
+            if (HasQwen4Copies(qwen4)) return ReserveQwen4Copies(slot, qwen4, request.Memory, claims, cancel);
+            return claims.Count == 0 ? null : MemoryReservation.Acquire(claims, cancel);
+        }
         TextPlacement? plan = HybridRunPlan(slot, request) ?? TransformerRunPlan(slot, request);
         if (plan is null) return null;
         if (!plan.Feasible) throw new HartsyInferenceException(TextPlacementProbe.IncludeCpuRejection(plan, request.CpuRejection).Reason);

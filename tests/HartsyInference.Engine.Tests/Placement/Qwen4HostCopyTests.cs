@@ -16,6 +16,88 @@ public sealed class Qwen4HostCopyTests
     };
 
     [Fact]
+    public void AutoSelectsOffloadWhenOnlyTheEagerUploadWouldSpendThePhysicalMargin()
+    {
+        TextPlacementDemand demand = new(128 * MiB, GiB, 1, 0, 8192) { ExpertsHostRunnable = true };
+        TextPlacementDevice tight = new("cuda:1", 3 * GiB) { TotalBytes = 12 * GiB };
+        TextPlacementDemand constrained = Qwen4StagePlacement.ForResidentLoader(demand, tight);
+        TextPlacement forced = TextPlacementPlanner.Plan(constrained, [tight], 16 * GiB, TextPlacementMode.Gpu);
+        Assert.False(forced.Feasible);
+        Assert.Contains("headroom", forced.Reason);
+        Assert.Equal(5 * GiB + 128 * MiB, forced.RequiredBytes);
+        TextPlacement automatic = TextPlacementPlanner.Plan(constrained, [tight], 16 * GiB, TextPlacementMode.Auto);
+        Assert.True(automatic.Feasible, automatic.Reason);
+        Assert.Equal(TextPlacementMode.Offload, automatic.Mode);
+
+        // The physical guard does not remove four GiB a second time from a smaller user cap.
+        TextPlacementDemand ample = Qwen4StagePlacement.ForResidentLoader(demand, tight with { FreeBytes = 10 * GiB });
+        TextPlacement resident = TextPlacementPlanner.Plan(ample, [tight], 16 * GiB, TextPlacementMode.Auto);
+        Assert.Equal(TextPlacementMode.Gpu, resident.Mode);
+        Assert.True(resident.Feasible);
+    }
+
+    [Fact]
+    public void OptionalDeviceEmbeddingUsesOnlyTheFirstStagesRemainingBudgetAndCommit()
+    {
+        TextPlacement resident = Single with
+        {
+            Mode = TextPlacementMode.Gpu,
+            DeviceBudgets = [new("cuda:0", 10 * GiB, 12 * GiB, GiB)],
+        };
+        long bytes = 2 * GiB - sizeof(int);
+        TextPlacement promoted = Qwen4StagePlacement.WithDeviceEmbedding(resident, bytes, 2 * GiB);
+        Assert.True(promoted.AllowQwen4DeviceEmbedding);
+        Assert.Equal(12 * GiB, promoted.RequiredBytes);
+        Assert.Equal(12 * GiB, promoted.DeviceBudgets![0].RequiredBytes);
+        Assert.Equal(10 * GiB, resident.DeviceBudgets![0].RequiredBytes);
+        Assert.Same(resident, Qwen4StagePlacement.WithDeviceEmbedding(resident, bytes, 2 * GiB - 1));
+        Assert.Same(resident, Qwen4StagePlacement.WithDeviceEmbedding(resident, bytes + 1, null));
+        Assert.False(Qwen4StagePlacement.WithDeviceEmbedding(Single, bytes, null).AllowQwen4DeviceEmbedding);
+    }
+
+    [Fact]
+    public void RecheckEachStageWithItsOwnLazyRowsAndExpertGrowth()
+    {
+        TextPlacement loaded = Single with
+        {
+            Mode = TextPlacementMode.Split, Devices = ["cuda:1", "cuda:3"], Qwen4PrefillBytes = 40 * MiB,
+        };
+        TextService.Qwen4StageUsage first = new(4 * GiB, 3 * GiB, 60 * MiB, 12 * GiB);
+        TextService.Qwen4StageUsage second = new(2 * GiB, 0, 0, 2 * GiB);
+        TextPlacement Run(TextService.Qwen4StageUsage last, long? commit = null) =>
+            TextService.ForecastQwen4Run(loaded, [first, last], GiB, commit);
+        TextPlacement cold = Run(second);
+        Assert.False(cold.Feasible);
+        Assert.Contains("cuda:3", cold.Reason);
+        Assert.Contains("prefill", cold.Reason);
+        Assert.False(cold.TelemetryMissing);
+        Assert.True(Run(second with { Available = null }).TelemetryMissing);
+        Assert.False(Run(second with { Available = 0 }).TelemetryMissing);
+
+        TextService.Qwen4StageUsage warm = second with { Held = 2 * GiB };
+        long growth = GiB + 140 * MiB;
+        TextPlacement fits = Run(warm, growth);
+        Assert.True(fits.Feasible);
+        Assert.Equal(2 * GiB + 100 * MiB, fits.DeviceBudgets![0].RequiredBytes);
+        Assert.Equal(GiB + 40 * MiB, fits.DeviceBudgets[1].RequiredBytes);
+        Assert.Equal(growth, fits.CommitBytes);
+        Assert.Equal(0, fits.HostRequiredBytes);
+        Assert.Contains("host commit", Run(warm, growth - 1).Reason);
+        Assert.False(Run(warm with { PendingParameters = GiB }).Feasible);
+    }
+
+    [Fact]
+    public void MandatoryPrefillCommitLeavesOnlyTheRemainderForPinnedCopies()
+    {
+        TextPlacement loaded = Single with { ExpertHostBudgetBytes = 4 * GiB };
+        TextPlacement run = TextService.ForecastQwen4Copies(loaded, GiB, 8 * GiB, 2 * GiB, 0, 2 * GiB - MiB);
+        Assert.Equal(GiB + MiB, run.ExpertHostBudgetBytes);
+        Assert.Equal(MiB, run.HostRequiredBytes);
+        Assert.Equal(2 * GiB, run.CommitBytes);
+        Assert.Equal(2 * GiB, run.CommitAvailableBytes);
+    }
+
+    [Fact]
     public void CommitLimitsOptionalCopiesWithoutChargingMappedExpertsAgain()
     {
         TextPlacement plan = TextService.WithQwen4HostCopies(Single, 10 * GiB, new(), -1);

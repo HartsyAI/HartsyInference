@@ -1,0 +1,186 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Experts;
+using HartsyInference.Core.Memory.Host;
+using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
+using HartsyInference.LLM.ChatTemplates;
+using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Ssm;
+using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.Tokenizers;
+
+namespace HartsyInference.Engine.Services;
+
+public sealed partial class TextService
+{
+    /// <summary>Resolve the same prompt and sequence limit as the Qwen4 GGUF loader. A VRAM limit or reserve
+    /// cannot rely on the normal load's character estimate or its bounded reply allowance.</summary>
+    internal static (int? Prompt, int Context) Qwen4ContextForAdmission(GgufMetadata metadata, TextRequest request, int configured)
+    {
+        RequireQwen4TextOnly(request);
+        if (!HasQwen4Work(request)) return (null, configured);
+        long width = (long)metadata.GetInteger($"{Qwen4GgufArchitecture}.embedding_length")
+            * metadata.GetInteger($"{Qwen4GgufArchitecture}.hyper_connection.count");
+        if (width <= 0) throw new InvalidDataException("Missing Qwen4 state width in the GGUF header.");
+        int window = checked((int)Math.Min(Array.MaxLength / width, metadata.GetUInt32($"{Qwen4GgufArchitecture}.context_length", uint.MaxValue)));
+        int? prompt = request.RawTokenIds?.Count;
+        if (!prompt.HasValue)
+            prompt = Qwen4Prompt(request, GgufLanguageModel.BuildTokenizer(metadata),
+                new ChatTemplateEncoderAdapter(new Qwen4ConversationEncoder())).Count;
+        int rows = Qwen4RequiredRows(prompt ?? 0, request.MaxTokens, window);
+        if (ContextSetByUser && rows > configured)
+            throw new ArgumentException($"Qwen4 needs {rows:N0} context tokens including attention padding. The configured context is {configured:N0}.");
+        return (prompt, ContextSetByUser ? configured : Math.Max(TextPlacementPlanner.MinContextTokens, rows));
+    }
+
+    // The Qwen4 encoder renders a system turn containing the tool schemas even with no messages.
+    private static bool HasQwen4Work(TextRequest request) => HasTransformerWork(request) || request.Tools is { Count: > 0 };
+
+    private static void RequireQwen4TextOnly(TextRequest request)
+    {
+        if (LastImage(request) is not null)
+            throw new NotSupportedException("The Qwen4 image tower has no VRAM profile. Cannot verify a VRAM limit or reserve for an image request.");
+    }
+
+    private static IReadOnlyList<int> Qwen4Prompt(TextRequest request, ILlmTokenizer tokenizer, IChatTemplate template)
+    {
+        if (request.RawTokenIds is { } ids) return ids;
+        request = TextSamplingDefaults.WithDefaultThinking(request, Qwen4GgufArchitecture);
+        bool raw = NeedsRawCompletion(template, tokenizer);
+        GenerationRequest generation = BuildRequest(request, raw, tokenizer, ShouldInjectToolPrompt(request, raw, template), Qwen4GgufArchitecture);
+        return PromptBuilder.BuildPromptIds(generation, tokenizer, template);
+    }
+
+    private static int Qwen4RequiredRows(int prompt, int reply, int window)
+    {
+        long tokens = (long)prompt + Math.Max(0, reply);
+        if (tokens > window)
+            throw new ArgumentException($"Qwen4 needs {tokens:N0} tokens for the prompt and reply. Its sequence limit is {window:N0}.");
+        return (int)Math.Min(window, Qwen4Model.RequiredContextRows(prompt, reply));
+    }
+
+    /// <summary>Only the admitted context is certified for this placement. A larger context requires a
+    /// new placement so each stage can give up expert cache or use a different layer cut before allocating.</summary>
+    internal static TextPlacement CheckQwen4Context(TextPlacement loaded, int? prompt, int reply, int window, int reserved)
+    {
+        TextPlacement run = loaded with { PromptTokens = prompt, MaxNewTokens = reply, AssumedContext = prompt is null, ContextTokens = reserved };
+        int needed;
+        try
+        {
+            needed = Qwen4RequiredRows(prompt ?? 0, reply, window);
+        }
+        catch (ArgumentException error)
+        {
+            return run with { Feasible = false, Reason = error.Message };
+        }
+        if (needed <= reserved) return run;
+        return run with
+        {
+            Feasible = false,
+            Reason = $"Qwen4 needs {needed:N0} context tokens including attention padding. The loaded placement covers {reserved:N0} "
+                + "under the VRAM limit or reserve. Unload the model and resubmit this request to plan the longer context.",
+        };
+    }
+
+    /// <summary>Check a capped request against the loaded tokenizer, template and context before changing the slot.</summary>
+    internal static TextPlacement Qwen4ReuseContextForAdmission(TextPlacement loaded, TextRequest request, ILlmTokenizer tokenizer,
+        IChatTemplate template, int window, int reserved, bool preview, out IReadOnlyList<int>? prompt)
+    {
+        prompt = null;
+        if (preview && !HasQwen4Work(request)) return loaded;
+        RequireQwen4TextOnly(request);
+        prompt = Qwen4Prompt(request, tokenizer, template);
+        return CheckQwen4Context(loaded, prompt.Count, request.MaxTokens, window, reserved);
+    }
+
+    /// <summary>The backend reading already excludes materialized cache rows and hot experts.</summary>
+    internal readonly record struct Qwen4StageUsage(long Context, long Held, long ExpertGrowth, long? Available, long PendingParameters = 0);
+
+    /// <summary>Price only the incremental allocations of this run. The loader already checked the
+    /// whole model against the limit. A shortage on one stage cannot use another stage's headroom.</summary>
+    internal static TextPlacement ForecastQwen4Run(TextPlacement plan, IReadOnlyList<Qwen4StageUsage> stages,
+        long reserve, long? commit)
+    {
+        List<TextDeviceBudget> costs = [];
+        string? refusal = null;
+        string? missing = null;
+        long committed = 0;
+        for (int i = 0; i < plan.Devices.Count; i++)
+        {
+            string key = plan.Devices[i];
+            Qwen4StageUsage stage = stages[i];
+            long slack = Math.Max(reserve, plan.Devices.Count > 1 ? Qwen4PlanSlackBytes : TextPlacementPlanner.ReserveBytes);
+            long growth = checked(Math.Max(0, stage.Context - stage.Held) + stage.ExpertGrowth + stage.PendingParameters + plan.Qwen4PrefillBytes);
+            long need = checked(growth + slack);
+            committed = checked(committed + growth);
+            costs.Add(new(key, need, stage.Available ?? 0, slack));
+            if (stage.Available is not long free)
+            {
+                missing ??= key;
+                continue;
+            }
+            if (need > free)
+                refusal ??= $"Qwen4 prefill on {key} needs {MemoryReservation.Size(need)}. {MemoryReservation.Size(free)} is available. "
+                    + $"Free {MemoryReservation.Size(need - free)} or wait for other work to finish.";
+        }
+        if (commit is long room && committed > room)
+            refusal ??= $"Qwen4 prefill needs {MemoryReservation.Size(committed)} of host commit. {MemoryReservation.Size(room)} is available. "
+                + $"Free {MemoryReservation.Size(committed - room)} or wait for other work to finish.";
+        bool unknown = missing is not null && refusal is null;
+        if (unknown)
+            refusal = $"Cannot verify Qwen4 prefill without a live VRAM reading for {missing}.";
+        return plan with
+        {
+            Feasible = refusal is null, TelemetryMissing = unknown, Reason = refusal ?? plan.Reason,
+            DeviceBudgets = costs, RequiredBytes = costs.Sum(static s => s.RequiredBytes), AvailableBytes = costs.Sum(static s => s.AvailableBytes),
+            CommitBytes = commit.HasValue ? committed : 0, CommitAvailableBytes = commit,
+            HostPeakPhase = "prefill", HostRequiredBytes = 0, HostAvailableBytes = null,
+        };
+    }
+
+    private static TextPlacement Qwen4RunContext(TextDeviceSlot slot, SsmLanguageModel ssm, Qwen4SsmModel model,
+        TextPlacement loaded, TextRequest request, bool preview, List<MemoryClaim> claims)
+    {
+        if (request.Memory?.ConstrainsVram != true || loaded.Mode == TextPlacementMode.Cpu) return loaded;
+        TextPlacement run = Qwen4ReuseContextForAdmission(loaded, request, ssm.Tokenizer, ssm.Template,
+            model.ContextWindow, model.Trunk.ReservedContextTokens, preview, out IReadOnlyList<int>? prompt);
+        if (!run.Feasible || prompt is null) return run;
+        if (!preview)
+        {
+            model.ReleaseExpandedContext();
+            slot.Qwen4Tower?.ReleaseForCappedText();
+        }
+        PrefixCacheScope.TrySsmKey(slot, request, out string? key);
+        List<Qwen4StageUsage> stages = [];
+        long?[] room = new long?[run.Devices.Count];
+        int offload = 0;
+        for (int i = 0; i < room.Length; i++)
+        {
+            IBackend backend = slot.Placement?.Stages[i].Backend ?? slot.Backend!;
+            DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
+            room[i] = UsableDeviceBytes(usage with { FreeBytes = MemoryDeviceInventory.ConstrainFree(backend, usage.FreeBytes) });
+            int first = run.Qwen4Stages?.Ranges[i].StartLayer ?? 0;
+            int end = run.Qwen4Stages?.Ranges[i].EndLayer ?? model.Trunk.Config.NumLayers;
+            (long required, long held) = model.ContextStorageBytes(first, end, prompt, key);
+            long growth = 0;
+            if (run.Qwen4Stages?.Offloaded[i] ?? (run.Mode == TextPlacementMode.Offload))
+            {
+                ExpertCacheBase cache = slot.ExpertOffloads[offload++].CacheBase;
+                growth = Math.Max(0, cache.BudgetBytes - cache.ResidentBytes);
+            }
+            stages.Add(new(required, held, growth, MemoryReservation.Available(run.Devices[i], room[i]),
+                model.Trunk.PendingParameterBytes(first, end)));
+        }
+        long? commit = HostMemoryInfo.AvailableCommitBytes();
+        run = ForecastQwen4Run(run, stages, request.Memory.VramReserveBytes ?? 0, MemoryReservation.Available("commit", commit));
+        if (run.Feasible)
+        {
+            for (int i = 0; i < room.Length; i++)
+                claims.Add(new(run.Devices[i], run.DeviceBudgets![i].RequiredBytes, room[i]));
+            claims.Add(new("commit", run.CommitBytes, commit));
+        }
+        return run;
+    }
+}
