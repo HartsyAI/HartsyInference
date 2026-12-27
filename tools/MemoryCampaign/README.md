@@ -185,6 +185,16 @@ python -B -m unittest discover -s tools/MemoryCampaign
 
 The auditor matches case fingerprints using the same path spellings and file times as the runner. It checks the WAV format and decoded samples, flags duplicate audio and distinguishes an unfinished attempt from one that never ran. The checked-in [speaker table](SPEAKERS.csv) adds elapsed milliseconds, sampled process peaks and launch-time memory from each matching `result.json`. Memory columns are bytes. The table excludes the generated audio and local filesystem paths.
 
+### PixVid sampler on CPU
+
+To isolate the real 1.3B transformer and convolutional pixel head from the large text encoder, point `HARTSY_PIXVID_1P3B` to the existing 480p safetensors file with its config and index alongside it. On an idle host with sufficient RAM and commit, run the following check with a process monitor.
+
+```powershell
+dotnet test tests/HartsyInference.Diffusion.Tests -c Release -f net10.0 --filter "FullyQualifiedName~PixVidCpuSamplingTests" --logger "console;verbosity=detailed"
+```
+
+The test uses synthetic zero text features and one denoising step. It checks the 128 × 96 pair before and after RGB conversion and prints process and native memory samples. An unset or missing checkpoint skips the test. Record a passing run as a sampler check only. The separate CLI workload still needs the real umT5 encoder.
+
 ### Hunyuan3D shape and FastFrames-S on CPU
 
 Use the current scanner's `headers.jsonl`, a trusted catalog installation and a new manifest filename per case. Run one case at a time. The recipes pin the primary checkpoint under the supplied root and include companion files in the resume key. Omit `--weights`. From the repository root, set `$cli` to the CLI executable and run the following in a dedicated PowerShell session.
