@@ -36,9 +36,27 @@ public sealed partial class TextService
         if (!path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return request;
         string architecture = PeekArchitecture(path);
         bool hybrid = HybridMemoryProfile.Handles(architecture);
-        if (!hybrid && SingleDeviceOnly(architecture)) return request;
         bool cpu = BackendFactory.Kind(_engine.RequestedBackend) == "auto" && policy.AllowsCpuCompute && policy.AllowsCpuFallback
             && (hybrid || CpuTransformerAdmission.Supports(architecture, path, request));
+        if (!hybrid && SingleDeviceOnly(architecture))
+        {
+            // A looped GPU executor has no general split planner. Keep its existing default
+            // unless the requested limits rule it out on every GPU. CPU admission still has
+            // to validate the exact layout and live budgets before allocating anything.
+            if (!cpu) return request;
+            try
+            {
+                GgufRouteAdmission.Validate(path, architecture, device, [], 1, request);
+                return request;
+            }
+            catch (NotSupportedException unsupported)
+            {
+                GgufRouteAdmission.Validate(path, architecture, "cpu", [], 1, request);
+                TextPlacementCandidate rejected = new(device, device, TextPlacementMode.Gpu, false, false, 0, 0, unsupported.Message);
+                if (!preview) Logs.Warning($"[TextService] Checking slower CPU execution. {unsupported.Message}");
+                return request with { Device = "cpu", AutoCandidates = [rejected], AutoFallbackReason = unsupported.Message };
+            }
+        }
         if (!cpu && policy.Devices is { Count: 1 }) return request;
 
         // Check idle resident copies before opening a second copy. Only probe the full CUDA topology

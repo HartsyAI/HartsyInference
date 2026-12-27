@@ -15,6 +15,39 @@ public sealed class SingleDeviceTextRoutingTests
 {
     private static readonly TextRequest Plain = new() { Messages = [], Placement = "auto" };
 
+    [Fact]
+    public void AutoLoopedGpuCanUseCpuAdmissionWhenTheGpuCannotEnforceALimit()
+    {
+        using NanbeigeCpuMemoryTests.Fixture fixture = new();
+        string path = fixture.Path;
+        MemoryPolicy server = new() { Devices = ["cuda:2"] };
+        using InferenceEngine engine = new("auto", new EngineOptions { Memory = server });
+        TextService service = (TextService)engine.Text;
+        MemoryPolicy limited = new() { RamLimit = "8GiB" };
+        TextRequest request = Plain with { Memory = limited, RawTokenIds = [1, 2, 3], MaxTokens = 8 };
+        foreach (bool preview in new[] { true, false })
+        {
+            TextRequest resolved = service.ResolveAuto(path, request, preview);
+            Assert.Equal("cpu", resolved.Device);
+            Assert.Equal(8L << 30, resolved.Memory!.RamLimitBytes);
+            TextPlacementCandidate gpu = Assert.Single(resolved.AutoCandidates);
+            Assert.Equal("cuda:2", gpu.DeviceKey);
+            Assert.False(gpu.Feasible);
+            Assert.Contains("cannot be verified", gpu.Reason);
+            Assert.Equal(gpu.Reason, resolved.AutoFallbackReason);
+            TextRequest constrained = service.ResolveAuto(path, request with { Memory = limited with { RamLimit = "1MiB" } }, preview);
+            TextPlacement plan = TextService.PlanPlacement("cpu", path, constrained);
+            Assert.False(plan.Feasible);
+            Assert.Contains("RAM limit", plan.Reason);
+            Assert.Contains(gpu.Reason, plan.Reason);
+            Assert.Equal("cuda:2", service.ResolveAuto(path, Plain, preview).Device);
+            Assert.Equal("cuda:2", service.ResolveAuto(path, request with { Device = "cuda:2" }, preview).Device);
+            Assert.Equal("cuda:2", service.ResolveAuto(path, request with { Placement = "gpu" }, preview).Device);
+            Assert.Equal("cuda:2", service.ResolveAuto(path, request with { Memory = limited with { CpuFallback = "off" } }, preview).Device);
+            Assert.Equal("cuda:2", service.ResolveAuto(path, request with { Memory = limited with { CpuCompute = "off" } }, preview).Device);
+        }
+    }
+
     [Theory]
     [InlineData("cuda", null, "cuda:2")]
     [InlineData("cuda:0", null, "cuda:0")]

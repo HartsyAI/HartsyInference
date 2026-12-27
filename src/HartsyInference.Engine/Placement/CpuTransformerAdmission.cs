@@ -53,7 +53,9 @@ internal static class CpuTransformerAdmission
         long? room = host is long available ? Math.Min(available, policy.RamLimitBytes ?? long.MaxValue) : null;
         string? refusal = Check(phase, needed, owned, host, commit, policy.RamLimitBytes);
         string reason = refusal ?? $"CPU {phase} fits with F32 weights. {Size(needed)} of {Size(room!.Value)} available.";
-        if (fallback is not null && refusal is null) reason = $"Using slower CPU execution. {reason} GPU placement failed. {fallback}";
+        if (fallback is not null)
+            reason = refusal is null ? $"Using slower CPU execution. {reason} GPU placement failed. {fallback}"
+                : $"{refusal} GPU placement failed. {fallback}";
         return new TextPlacement(TextPlacementMode.Cpu, refusal is null, ["cpu"], 0, needed, room ?? 0, reason)
         {
             CpuTransformer = weights, Transformer = context, AutoFallbackReason = fallback,
