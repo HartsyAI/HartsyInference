@@ -84,11 +84,11 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | CPU lane | Passed | Skipped |
 |---|---:|---:|
 | Core | 1,212 | 2 |
-| ModelAssets | 663 | 4 |
+| ModelAssets | 664 | 4 |
 | LLM | 2,058 | 15 |
-| Engine | 3,957 | 34 |
-| API | 367 | 10 |
-| CLI | 299 | 9 |
+| Engine | 3,999 | 34 |
+| API | 371 | 10 |
+| CLI | 300 | 9 |
 | Diffusion | 1,831 | 20 |
 | Audio | 1,190 | 21 |
 | ThreeD | 1,513 | 1 |
@@ -98,7 +98,7 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | World | 93 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **13,569** | **117** |
+| **Total** | **13,617** | **117** |
 
 In the Windows rerun the Voice test folder initially lacked its runtime assembly and two CLI subprocess tests lacked the CLI runtime configuration. Rebuilding and staging the full dependencies fixed both. A Duo fixture could exhaust its simulated context on an idle poll before the first turn. The corrected fixture passed five isolated replays and the Engine suite. The CPU diffusion run hid both GPU backends, so the Vulkan BF16 widening case skipped. Skips and preliminary harness failures are excluded from the pass count.
 

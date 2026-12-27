@@ -45,7 +45,7 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
     }
 
     internal enum Phase { Text, Denoiser, Vae }
-    internal delegate IDisposable ReservePhase(Phase phase, IEnumerable<Tensor> weights, Action? releaseDenoiser);
+    internal delegate (IDisposable Claim, Action Uploaded) ReservePhase(Phase phase, IEnumerable<Tensor> weights, Action? releaseDenoiser);
 
     // Arm cleanup before preload, which can fail partway through. On a normal handoff the pipeline
     // has already freed or deliberately retained the weights. A failed handoff must preserve the
@@ -53,26 +53,49 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
     private sealed class ActivePhase : IDisposable
     {
         private Action? _rollback;
-        private IDisposable? _claim;
+        // The spatial latent crosses phase boundaries. A refusal can occur after Complete and before Begin.
+        private Tensor? _latent;
 
-        internal void Begin(IDisposable? claim, Action rollback)
+        internal Tensor OwnLatent(Tensor next)
         {
-            _claim = claim;
+            Tensor? previous = _latent;
+            _latent = next;
+            previous?.Dispose();
+            return next;
+        }
+
+        internal void ReleaseLatent()
+        {
+            _latent?.Dispose();
+            _latent = null;
+        }
+
+        private (IDisposable Claim, Action Uploaded)? _reservation;
+
+        internal void Begin((IDisposable Claim, Action Uploaded)? reservation, Action rollback)
+        {
+            _reservation = reservation;
             _rollback = rollback;
         }
+
+        internal void Uploaded() => _reservation?.Uploaded.Invoke();
 
         internal void Complete()
         {
             _rollback = null;
-            _claim?.Dispose();
-            _claim = null;
+            _reservation?.Claim.Dispose();
+            _reservation = null;
         }
 
         public void Dispose()
         {
             try { _rollback?.Invoke(); }
             catch (Exception error) { Logs.Error("AuraFlow could not release interrupted phase weights.", error); }
-            finally { Complete(); }
+            finally
+            {
+                try { ReleaseLatent(); }
+                finally { Complete(); }
+            }
         }
     }
 
@@ -241,6 +264,7 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
             active.Begin(reserve?.Invoke(Phase.Text, _t5.EnumerateWeights(), _ditResident ? ReleaseDenoiser : null),
                 () => Backend.FreeWeights(_t5.EnumerateWeights()));
             Backend.PreloadWeights(_t5.EnumerateWeights());
+            active.Uploaded();
 
             int[][] batchT5 = [promptTokenIdsT5];
             int[][]? batchMask = promptAttentionMaskT5 is not null ? [promptAttentionMaskT5] : null;
@@ -286,9 +310,9 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
         // The blend lands on a per-request COPY. The cache above is keyed on token ids, and a weighted prompt
         // tokenizes to the same ids once the grammar is off, so blending in place would hand the next plain
         // request this one's emphasis.
-        Tensor? blendedCond = BlendTowardEmpty(condContext, promptWeights);
+        using Tensor? blendedCond = BlendTowardEmpty(condContext, promptWeights);
         if (blendedCond is not null) condContext = blendedCond;
-        Tensor? blendedUncond = uncondContext is null ? null : BlendTowardEmpty(uncondContext, negativeWeights);
+        using Tensor? blendedUncond = uncondContext is null ? null : BlendTowardEmpty(uncondContext, negativeWeights);
         if (blendedUncond is not null) uncondContext = blendedUncond;
 
         // ── 2. Set up flow-match scheduler (static shift) ────────────────
@@ -302,18 +326,18 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
                 () => Backend.FreeWeights(_vaeEncoder!.EnumerateWeights()));
         (Tensor latent, Tensor? sourceLatent) =
             BuildInitialLatent(request, scheduler, latentShape, seed, startStep, keepSourceLatent: isMaskedInpaint);
+        active.OwnLatent(latent);
+        using Tensor? sourceOwner = sourceLatent;
         if (isImg2Img)
         {
+            active.Uploaded();
             if (release.HasValue || reserve is not null) Backend.FreeWeights(_vaeEncoder!.EnumerateWeights());
             active.Complete();
         }
         // The starting noise, so a reference run (diffusers' `latents=`) can start from the same one.
         AuraFlowDebugDump.Dump("initial_latent", latent);
-        Tensor? latentMask = null;
-        if (isMaskedInpaint)
-        {
-            latentMask = MaskBlendUtilities.DownsampleMaskAreaAverage(maskPixel!, latentH, latentW);
-        }
+        using Tensor? latentMask = isMaskedInpaint
+            ? MaskBlendUtilities.DownsampleMaskAreaAverage(maskPixel!, latentH, latentW) : null;
 
         // ── 4. Denoising loop ────────────────────────────────────────────
         // Bulk-upload transformer weights before the denoise loop (touched every step, every
@@ -323,6 +347,7 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
         if (!_ditResident)
         {
             Backend.PreloadWeights(_transformer.EnumerateWeights());
+            active.Uploaded();
         }
         Logs.Verbose($"[auraflow-phase] DiT preload {(_ditResident ? "0 (resident)" : preloadSw.ElapsedMilliseconds.ToString())}ms");
 
@@ -363,8 +388,8 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
         {
             int gridH = latentH / _config.PatchSize;
             int gridW = latentW / _config.PatchSize;
-            Tensor latentTokens = _transformer.PatchifyToTokens(latent);
-            latent.Dispose();
+            using Tensor latentTokens = _transformer.PatchifyToTokens(latent);
+            active.ReleaseLatent();
 
             DenoiserProbe.Condition("cond", condContext);
             DenoiserProbe.Condition("uncond", uncondContext);
@@ -427,9 +452,8 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
                 }
             }
 
-            latent = new Tensor(latentShape, DType.F32);
+            latent = active.OwnLatent(new Tensor(latentShape, DType.F32));
             PixelShuffles.UnpatchifyTokens(Backend, latent, latentTokens, _config.OutChannels, gridH, gridW, _config.PatchSize, innerChannelFastest: false);
-            latentTokens.Dispose();
             // Host-materialize for the tiled-VAE fallback's host slicing (and any host consumer).
             Backend.Sync();
             unsafe { _ = (nint)latent.DataPointer; }
@@ -456,10 +480,14 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
                 }
 
                 Tensor newLatent = new Tensor(latentShape, DType.F32);
-                scheduler.Step(newLatent, noisePred, latent, i);
-                noisePred.Dispose();
-                latent.Dispose();
-                latent = newLatent;
+                try { scheduler.Step(newLatent, noisePred, latent, i); }
+                catch
+                {
+                    newLatent.Dispose();
+                    throw;
+                }
+                finally { noisePred.Dispose(); }
+                latent = active.OwnLatent(newLatent);
 
                 // Masked-inpaint blend: keep unmasked region on the source's flow-matching trajectory
                 // by re-noising the source latent at the next step's sigma. Final step blends with the
@@ -520,8 +548,9 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
         Stopwatch vaeSw = Stopwatch.StartNew();
         active.Begin(reserve?.Invoke(Phase.Vae, _vaeDecoder.EnumerateWeights(), _ditResident ? ReleaseDenoiser : null),
             () => Backend.FreeWeights(_vaeDecoder.EnumerateWeights()));
-        Tensor image = _vaeDecoder.DecodeTiled(Backend, latent);
-        latent.Dispose();
+        using Tensor image = _vaeDecoder.DecodeTiled(Backend, latent);
+        active.Uploaded();
+        active.ReleaseLatent();
         vaeSw.Stop();
         Logs.Verbose($"VAE decode done in {vaeSw.ElapsedMilliseconds}ms");
 
@@ -533,12 +562,7 @@ public sealed class AuraFlowPipeline : DiffusionPipelineBase
         }
 
         byte[] rgbData = ImagePostProcessor.TensorToRgbBytes(image);
-        image.Dispose();
         active.Complete();
-
-        // Per-request copies, not the cached originals.
-        blendedCond?.Dispose();
-        blendedUncond?.Dispose();
 
         sw.Stop();
         Logs.Info($"AuraFlow {opMode} complete in {sw.ElapsedMilliseconds}ms (seed={seed})");

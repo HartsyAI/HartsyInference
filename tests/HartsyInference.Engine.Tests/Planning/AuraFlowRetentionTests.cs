@@ -40,8 +40,8 @@ public sealed class AuraFlowRetentionTests
         const long activation = 512L << 20;
         const long required = activation + 32;
         const long boundary = (1L << 30) + required;
-        MemoryReservation Claim(Action? release) => AuraFlowRecipePipeline.ReservePhase(device, policy, activation,
-            [cached, upload], release, CancellationToken.None);
+        IDisposable Claim(Action? release) => AuraFlowRecipePipeline.ReservePhase(device, policy, activation,
+            [cached, upload], release, CancellationToken.None).Claim;
 
         probe.Free = boundary - 1;
         Assert.Throws<OutOfVramException>(() => Claim(null));
@@ -58,10 +58,41 @@ public sealed class AuraFlowRetentionTests
         Assert.Throws<NotSupportedException>(() => Claim(null));
     }
 
+    [Fact]
+    public void PreloadRetiresOnlyConfirmedNewCopiesAndKeepsActivationPending()
+    {
+        using IBackend device = DispatchProxy.Create<IBackend, PhaseBackend>();
+        PhaseBackend probe = (PhaseBackend)device;
+        using Tensor cached = new(new TensorShape(16), DType.F32);
+        using Tensor upload = new(new TensorShape(8), DType.F32);
+        using Tensor skipped = new(new TensorShape(4), DType.F32);
+        const long activation = 512;
+        const long required = activation + 32 + 16;
+        probe.Free = required;
+        probe.Resident = cached;
+        (IDisposable claim, Action uploaded) = AuraFlowRecipePipeline.ReservePhase(device, new(), activation,
+            [cached, upload, upload, skipped], null, CancellationToken.None);
+        using (claim)
+        {
+            Assert.Equal(0L, MemoryReservation.Available(device.DeviceKey, required));
+            probe.Resident = upload;
+            // Before a successful return, even a partially materialized upload stays pending.
+            Assert.Equal(0L, MemoryReservation.Available(device.DeviceKey, required));
+            uploaded();
+            uploaded();
+            Assert.Equal(32L, MemoryReservation.Available(device.DeviceKey, required));
+            probe.Resident = skipped;
+            uploaded();
+            Assert.Equal(48L, MemoryReservation.Available(device.DeviceKey, required));
+        }
+        Assert.Equal(required, MemoryReservation.Available(device.DeviceKey, required));
+    }
+
     [Theory]
+    [InlineData(0)]
     [InlineData(1)]
     [InlineData(2)]
-    public void InterruptedUploadReleasesItsStageAndPreservesCancellation(int failAt)
+    public void RefusedClaimOrInterruptedUploadReleasesOwnedLatentsAndPreservesTheFailure(int failAt)
     {
         using IBackend device = DispatchProxy.Create<IBackend, PhaseBackend>();
         PhaseBackend probe = (PhaseBackend)device;
@@ -88,11 +119,30 @@ public sealed class AuraFlowRetentionTests
         AuraFlowConfig config = AuraFlowConfig.V03 with { NumDoubleBlocks = 0, NumSingleBlocks = 0 };
         using AuraFlowTransformer dit = new(config);
         using AuraFlowPipeline pipeline = new(device, t5, dit, new VaeDecoder(VaeConfig.AuraFlow), config);
-        TextToImageRequest request = new() { Prompt = "", Width = 32, Height = 32, Steps = 1, CfgScale = 1, Seed = 123 };
+        using Tensor initial = new(new TensorShape(1, config.InChannels, 4, 4), DType.F32);
+        TextToImageRequest request = new()
+        {
+            Prompt = "", Width = 32, Height = 32, Steps = 1, CfgScale = 1, Seed = 123, InitialNoise = initial,
+        };
+        if (failAt == 0)
+        {
+            // The T5 claim has ended, but no denoiser claim exists yet. The pipeline already owns its latent.
+            OutOfVramException refused = new("Injected admission refusal.", 1024, 512);
+            OutOfVramException caught = Assert.Throws<OutOfVramException>(() =>
+                pipeline.GenerateWithRetention(null, [0], [0], null, null, request, null, null, null, null, null,
+                    (phase, _, _) => phase == AuraFlowPipeline.Phase.Denoiser
+                        ? throw refused : (new MemoryStream(), static () => { })));
+            Assert.Same(refused, caught);
+            Assert.Throws<ObjectDisposedException>(() => initial.AsReadOnlySpan<float>().ToArray());
+            return;
+        }
         OperationCanceledException failure = Assert.Throws<OperationCanceledException>(() =>
             pipeline.GenerateFromTokens([0], [0], null, null, request));
         Assert.Same(probe.Cancellation, failure);
         Assert.Equal(failAt, probe.Frees);
+        // T5 fails before noise ownership moves to the pipeline. DiT preload fails after it.
+        if (failAt == 1) Assert.NotEmpty(initial.AsReadOnlySpan<float>().ToArray());
+        else Assert.Throws<ObjectDisposedException>(() => initial.AsReadOnlySpan<float>().ToArray());
     }
 
     [Theory]

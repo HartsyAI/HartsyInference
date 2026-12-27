@@ -36,13 +36,14 @@ public sealed class AuraFlowRecipePipeline(AuraFlowPipeline pipeline, T5Tokenize
 
     /// <summary>Called under the device gate immediately before each upload. A cached denoiser has already
     /// reduced free VRAM. Only count weights still missing, and never credit a release before observing it.</summary>
-    internal static MemoryReservation ReservePhase(IBackend backend, MemoryPolicy memory, long activation,
+    internal static (IDisposable Claim, Action Uploaded) ReservePhase(IBackend backend, MemoryPolicy memory, long activation,
         IEnumerable<Tensor> weights, Action? releaseDenoiser, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
         long required = activation;
+        HashSet<Tensor> missing = new(ReferenceEqualityComparer.Instance);
         foreach (Tensor weight in LowRankAdjunct.ExpandWeights(weights))
-            if (!backend.IsWeightResident(weight))
+            if (!backend.IsWeightResident(weight) && missing.Add(weight))
                 required = checked(required + Tensor.ComputeByteSize(weight.Shape, weight.DType));
         string key = backend.DeviceKey;
         long Room() => RecipeMemoryAdmission.DeviceRoom(backend, memory, 0)
@@ -64,7 +65,21 @@ public sealed class AuraFlowRecipePipeline(AuraFlowPipeline pipeline, T5Tokenize
                 room = AfterRelease();
             }
         }
-        return MemoryReservation.Acquire([new MemoryClaim(key, required, room)], cancel);
+        // A successful preload may still skip individual weights. Retire only new device copies
+        // reflected in the cache. Hold activations and any outstanding copies until phase completion.
+        MemoryReservation lease = MemoryReservation.Acquire([new MemoryClaim(key, required, room)], cancel);
+        void Uploaded()
+        {
+            long uploaded = 0;
+            missing.RemoveWhere(weight =>
+            {
+                if (!backend.IsWeightResident(weight)) return false;
+                uploaded += Tensor.ComputeByteSize(weight.Shape, weight.DType);
+                return true;
+            });
+            lease.Materialized(key, uploaded);
+        }
+        return (lease, Uploaded);
     }
 
     /// <inheritdoc/>
