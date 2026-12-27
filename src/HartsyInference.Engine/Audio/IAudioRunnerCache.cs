@@ -15,6 +15,9 @@ internal interface IAudioRunnerCache
     /// <summary>Whether no runner is resident.</summary>
     bool IsEmpty { get; }
 
+    /// <summary>Removes every entry from lookup and hands off its model key and one-time disposal to the runtime.</summary>
+    void DetachAll(Action<string, Action> retire);
+
     /// <summary>Drops every resident runner except the one keyed <paramref name="keepKey"/> (the incoming model) and, unless <paramref name="includePinned"/> is set, any runner a caller holds a <see cref="Pin"/> on. Returns the keys it dropped.</summary>
     IReadOnlyList<string> UnloadAllExcept(string? keepKey, bool includePinned = false);
 

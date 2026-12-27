@@ -17,6 +17,9 @@ internal readonly record struct AudioJob(IAudioRunnerCache Cache, string Key, Fu
     /// <summary>Optional local inventory for executors whose cold copies and per-request state are known.</summary>
     internal Func<AudioLoadProfile?>? ReadProfile { get; init; }
 
+    /// <summary>Optional CPU phases scoped to this request. The cache only holds the unprojected weight profile.</summary>
+    internal AudioHostWindow? HostWindow { get; init; }
+
     /// <summary>The prefixed identity used for same-model detection and log lines, e.g. <c>tts:hexgrad/Kokoro-82M</c>. Category prefixes may themselves contain colons (<c>fx:demucs</c>), so nothing splits this string back apart.</summary>
     public string ModelKey => $"{Cache.Category}:{Key}";
 }

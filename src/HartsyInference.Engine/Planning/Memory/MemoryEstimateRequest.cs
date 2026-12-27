@@ -16,6 +16,9 @@ public readonly record struct MemoryEstimateRequest(int Width, int Height, int? 
     /// <summary>Vision operation to estimate. A BiRefNet preview assumes matting when omitted.</summary>
     public Requests.VisionMode? VisionMode { get; init; }
 
+    /// <summary>Optional utterance for speech tokenization and cache sizing. Never included in diagnostics.</summary>
+    public string? SpeechText { get; init; }
+
     /// <summary>Requested music duration in seconds. Null uses the recipe default.</summary>
     public double? Duration { get; init; }
 

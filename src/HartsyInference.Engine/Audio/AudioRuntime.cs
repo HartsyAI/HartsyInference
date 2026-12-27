@@ -54,6 +54,7 @@ internal sealed class AudioRuntime
     /// <summary>Open runner leases; <see cref="UnloadAll"/> revokes them before it drops their runners.</summary>
     private readonly List<AudioRunnerLease> _leases = [];
     private readonly object _leaseLock = new();
+    private readonly Dictionary<AudioRunnerLease, Action> _deferredRelease = [];
 
     /// <summary>Bumped by every <see cref="UnloadAll"/>, so a lease whose open straddled a release is refused instead of
     /// holding a dropped runner or a disposed backend.</summary>
@@ -113,7 +114,7 @@ internal sealed class AudioRuntime
         _caches = [Tts, Stt, Music, Vc, Demucs, DeFormer, Enhance, Mdx, Isolator, LiveMusic];
     }
 
-    /// <summary>Drops every resident audio pipeline of THIS engine, pinned ones included, and revokes every open lease. Called when the engine releases its backend or frees memory, since a pipeline that bound to the old device (ACE-Step) must not survive into the next one — a pin protects a runner from memory pressure, not from losing its device. Waits up to <paramref name="waitSeconds"/> in total for an in-flight generation and for lease calls in flight, so the release does not dispose a pipeline out from under either; on timeout it proceeds anyway — teardown must never hang.</summary>
+    /// <summary>Revokes leases and drops this engine's audio pipelines only after generations and lease calls have stopped.</summary>
     internal void UnloadAll(int waitSeconds = 0)
     {
         TimeSpan budget = TimeSpan.FromSeconds(Math.Max(0, waitSeconds));
@@ -129,8 +130,8 @@ internal sealed class AudioRuntime
         }
         try
         {
-            RevokeLeases(deadline);
-            UnloadAllCore();
+            bool drained = RevokeLeases(deadline);
+            UnloadAllCore(drained);
         }
         finally
         {
@@ -163,9 +164,10 @@ internal sealed class AudioRuntime
         // Device gate INSIDE the engine's audio lock (gate is always innermost, process-wide lock order).
         // A layer-split job passes its stage backends so EVERY stage device is gated, not just the primary.
         using IDisposable turn = await AcquireTurnAsync(backend, stageBackends, cancel).ConfigureAwait(false);
+        using AudioHostWindow? window = job.HostWindow;
         using MemoryReservation? workspace = reserveResident is not null && job.Cache.IsResident(job.Key) ? reserveResident(cancel) : null;
         using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel, out long conversions);
-        Action weightsLoaded = OnWeightsLoaded(reservation, conversions);
+        Action weightsLoaded = window is null ? OnWeightsLoaded(reservation, conversions) : window.Loaded;
         LoadProbe probe = default;
         bool succeeded = false;
         try
@@ -242,8 +244,9 @@ internal sealed class AudioRuntime
         await _genLock.WaitAsync(cancel).ConfigureAwait(false);
         using IDisposable turn = await AcquireTurnAsync(backend, stageBackends, cancel).ConfigureAwait(false);
         IAsyncEnumerator<T>? items = null;
+        using AudioHostWindow? window = job.HostWindow;
         using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel, out long conversions);
-        Action weightsLoaded = OnWeightsLoaded(reservation, conversions);
+        Action weightsLoaded = window is null ? OnWeightsLoaded(reservation, conversions) : window.Loaded;
         LoadProbe probe = default;
         bool completed = false;
         try
@@ -303,7 +306,7 @@ internal sealed class AudioRuntime
     internal Task<TLease> OpenLeaseAsync<TRunner, TLease>(IBackend backend, AudioRunnerCache<TRunner> cache, string key,
         Func<CancellationToken, Task<TRunner>> load, Func<TRunner, TLease> create, CancellationToken cancel,
         IReadOnlyList<IBackend>? stageBackends = null, Func<long>? estimateWeightBytes = null,
-        MemoryPolicy? memory = null, Func<AudioLoadProfile?>? readProfile = null)
+        MemoryPolicy? memory = null, Func<AudioLoadProfile?>? readProfile = null, AudioHostWindow? hostWindow = null)
         where TRunner : class, IDisposable
         where TLease : AudioRunnerLease
     {
@@ -314,7 +317,7 @@ internal sealed class AudioRuntime
         cancel.ThrowIfCancellationRequested();
         // Calls through a long-lived lease run outside RunAsync. They cannot recheck live budgets or
         // synchronously evict on final unpin while the caller may already own a device gate.
-        AudioJob job = new(cache, key, estimateWeightBytes) { Memory = memory, ReadProfile = readProfile };
+        AudioJob job = new(cache, key, estimateWeightBytes) { Memory = memory, ReadProfile = readProfile, HostWindow = hostWindow };
         MemoryPolicy? effective = ResolveJob(job).Memory;
         if (effective?.Retention == "unload")
             throw new NotSupportedException("A pinned audio lease cannot unload after each call. Use a single audio request or automatic retention.");
@@ -332,13 +335,16 @@ internal sealed class AudioRuntime
         }, cancel, stageBackends);
     }
 
-    /// <summary>Forgets a disposed lease; a no-op for one a release already revoked.</summary>
+    /// <summary>Forgets a disposed lease and releases any retired runner after its last call.</summary>
     internal void Unregister(AudioRunnerLease lease)
     {
+        Action? release;
         lock (_leaseLock)
         {
             _leases.Remove(lease);
+            _deferredRelease.Remove(lease, out release);
         }
+        release?.Invoke();
     }
 
     /// <summary>The free VRAM a switch needs to skip eviction: the floor, or the incoming weights plus room beside them
@@ -355,35 +361,78 @@ internal sealed class AudioRuntime
         return Math.Max(floor, needBytes + beside);
     }
 
-    private void UnloadAllCore()
+    private void UnloadAllCore(bool drained)
     {
         foreach (IAudioRunnerCache cache in _caches)
         {
-            cache.UnloadAllExcept(null, includePinned: true);
+            if (drained)
+            {
+                cache.UnloadAllExcept(null, includePinned: true);
+            }
+            else
+            {
+                cache.DetachAll(Retire);
+            }
+        }
+        lock (_leaseLock)
+        {
+            _leases.Clear();
         }
         _residentWeights.Clear();
         _residentProfiles.Clear();
         _lastKey = null;
     }
 
+    private void Retire(string modelKey, Action dispose)
+    {
+        int remaining = 0;
+        lock (_leaseLock)
+        {
+            foreach (AudioRunnerLease lease in _leases)
+            {
+                if (lease.ModelKey == modelKey)
+                {
+                    remaining++;
+                    _deferredRelease.Add(lease, Release);
+                }
+            }
+            if (remaining > 0)
+            {
+                return;
+            }
+        }
+        dispose();
+
+        void Release()
+        {
+            if (Interlocked.Decrement(ref remaining) == 0)
+            {
+                dispose();
+            }
+        }
+    }
+
     /// <summary>Closes every open lease, each waiting what is left of the release budget for its call in flight.</summary>
-    private void RevokeLeases(long deadline)
+    private bool RevokeLeases(long deadline)
     {
         AudioRunnerLease[] open;
         lock (_leaseLock)
         {
             _releaseEpoch++;
             open = [.. _leases];
-            _leases.Clear();
         }
+        // Timed-out leases remain registered until their runner is detached under the generation lock.
+        bool drained = true;
         foreach (AudioRunnerLease lease in open)
         {
             TimeSpan wait = TimeSpan.FromMilliseconds(Math.Max(0, deadline - Environment.TickCount64));
             if (!lease.Revoke(wait))
             {
-                Logs.Warning($"[Audio] Unloading '{lease.ModelKey}' with a lease call still in flight — proceeding anyway.");
+                drained = false;
+                Logs.Warning($"[Audio] Deferring disposal of '{lease.ModelKey}' until the active lease call exits.");
             }
         }
+        return drained;
     }
 
     /// <summary>Tracks <paramref name="lease"/> for revocation, or disposes it and throws when a release ran after its open began.</summary>
@@ -505,6 +554,7 @@ internal sealed class AudioRuntime
         try
         {
             profile = ProfileFor(job);
+            if (job.HostWindow is { } window) profile = window.Project(profile);
             // A local preview must never ask the cache to create a missing repository or refresh stand-ins.
             if (profile is null && job.ReadProfile is not null) return (job.Cache.IsResident(job.Key), 0, null);
             return WeightsFor(job, profile);
@@ -588,6 +638,13 @@ internal sealed class AudioRuntime
             }
             if (device.HasValue) claims.Add(device.Value);
             return claims.Count == 0 ? null : MemoryReservation.Acquire(claims, cancel);
+        }
+        if (job.HostWindow is { } window)
+        {
+            if (!backend.Device.IsCpu) throw new InvalidOperationException("CPU audio phases require the CPU backend.");
+            window.Begin(profile, resident, actual => _residentProfiles[job.ModelKey] = actual, cancel);
+            EvictOthersUnderMemoryPressure(backend, job, 0);
+            return null;
         }
         if (!backend.Device.IsGpu)
         {

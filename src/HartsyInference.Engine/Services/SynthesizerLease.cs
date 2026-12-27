@@ -12,15 +12,18 @@ internal sealed class SynthesizerLease : AudioRunnerLease, ISynthesizerLease
     // Never stale: a backend change revokes the lease before the engine drops this backend.
     private readonly IBackend _backend;
     private readonly string? _weightsVoice;
+    private readonly Func<TtsJob, float[]>? _guardedSynthesis;
 
     /// <summary>Pins <paramref name="key"/> in the engine's TTS cache. <paramref name="weightsVoice"/> is the voice the
     /// loaded weights ARE for a descriptor whose voice selects them (Piper), else null.</summary>
-    internal SynthesizerLease(AudioRuntime runtime, string key, ITtsRunner runner, IBackend backend, string? weightsVoice)
+    internal SynthesizerLease(AudioRuntime runtime, string key, ITtsRunner runner, IBackend backend, string? weightsVoice,
+        Func<TtsJob, float[]>? guardedSynthesis = null)
         : base(runtime, runtime.Tts, key)
     {
         _runner = runner;
         _backend = backend;
         _weightsVoice = weightsVoice;
+        _guardedSynthesis = guardedSynthesis;
         SampleRate = runner.SampleRate;
     }
 
@@ -52,12 +55,22 @@ internal sealed class SynthesizerLease : AudioRunnerLease, ISynthesizerLease
         (float[]? referenceMono, string? referenceWavPath) = SpeechService.MaterializeReference(options.Reference);
         try
         {
-            TtsJob job = SpeechService.BuildJob(text, options, referenceMono, referenceWavPath, cancel);
+            using CancellationTokenSource? linked = cancel.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(cancel, Closing) : null;
+            TtsJob job = SpeechService.BuildJob(text, options, referenceMono, referenceWavPath, linked?.Token ?? Closing);
             float[] samples;
-            lock (CallLock)
+            using (BeginCall())
             {
                 ThrowIfClosed();
-                samples = _runner.Synthesize(_backend, job);
+                try
+                {
+                    samples = _guardedSynthesis is null ? _runner.Synthesize(_backend, job) : _guardedSynthesis(job);
+                }
+                catch (OperationCanceledException) when (Closing.IsCancellationRequested && !cancel.IsCancellationRequested)
+                {
+                    ThrowIfClosed();
+                    throw;
+                }
             }
             if (samples is null || samples.Length == 0)
             {

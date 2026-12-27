@@ -14,7 +14,8 @@ namespace HartsyInference.Engine.Services;
 /// <item>both transcription methods reject a non-null <see cref="AudioRequest.Memory"/> with
 /// <see cref="ArgumentException"/>. Use <see cref="ITranscribeService.RunAsync"/> to set a per-request memory policy;</item>
 /// <item>any engine release revokes the lease, which surfaces as <see cref="ObjectDisposedException"/> on the next
-/// call, and the holder disposes it and opens a new one;</item>
+/// call or when revocation interrupts transcription. A runner still in use after the release budget expires leaves
+/// the cache immediately and is disposed after its last active call exits;</item>
 /// <item>Dispose is idempotent.</item>
 /// </list></remarks>
 public interface ITranscriberLease : IDisposable

@@ -320,6 +320,11 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     /// <summary>Use the same audio workload for both estimate and admission previews.</summary>
     private MemoryFit? AudioPreview(ModelSpec spec, MemoryEstimateRequest request)
     {
+        if (request.SpeechText is not null)
+        {
+            if (spec.Modality != Modality.Speech) throw new ArgumentException("Speech text requires a speech preview.");
+            ArgumentException.ThrowIfNullOrWhiteSpace(request.SpeechText);
+        }
         if (request.Voice is not null && spec.Modality != Modality.Speech)
             throw new ArgumentException("Voice is only available for speech previews.");
         if (spec.Modality == Modality.Speech)

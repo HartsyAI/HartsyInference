@@ -29,7 +29,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     /// <inheritdoc/>
     public void PlaceWeights()
     {
-        lock (CallLock)
+        using (BeginCall())
         {
             ThrowIfClosed();
             _backend.PreloadWeights(_runner.Weights);
@@ -48,7 +48,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         }
         (float[] audio, IReadOnlyList<SpeechWindow> windows) = Prepare(pcm, sampleRate);
         string text;
-        lock (CallLock)
+        using (BeginCall())
         {
             ThrowIfClosed();
             try
@@ -80,7 +80,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         AudioRequest timed = options with { WordTimestamps = true };
         (float[] audio, IReadOnlyList<SpeechWindow> windows) = Prepare(pcm, sampleRate);
         IReadOnlyList<SttSegment>? segments;
-        lock (CallLock)
+        using (BeginCall())
         {
             ThrowIfClosed();
             try

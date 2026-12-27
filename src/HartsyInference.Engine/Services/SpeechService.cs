@@ -28,7 +28,7 @@ public sealed partial class SpeechService : ISpeechService
     {
         ArgumentNullException.ThrowIfNull(request);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Text);
-        SpeechSelection selection = Select(spec, request.Voice, request.Memory);
+        SpeechSelection selection = Select(spec, request.Voice, request.Memory, request.Text);
         RejectUnsupportedReferences(selection.Descriptor, request);
         RejectUnsupportedChunking(selection.Descriptor, request, streaming: false);
         ValidateReference(selection.Descriptor, request.Reference);
@@ -42,7 +42,7 @@ public sealed partial class SpeechService : ISpeechService
         {
             throw new ArgumentException("No text supplied to synthesize.", nameof(request));
         }
-        TtsTarget target = ResolveTarget(spec, request.Voice, request.Memory);
+        TtsTarget target = ResolveTarget(spec, request.Voice, request.Memory, text: request.Text);
         RejectUnsupportedReferences(target.Descriptor, request);
         RejectUnsupportedChunking(target.Descriptor, request, streaming: false);
         ValidateReference(target.Descriptor, request.Reference);
@@ -53,13 +53,13 @@ public sealed partial class SpeechService : ISpeechService
             {
                 ct.ThrowIfCancellationRequested();
                 ITtsRunner runner = await _engine.AudioRuntime.Tts
-                    .GetOrLoadAsync(target.Key, token => target.Descriptor.LoadAsync(target.LoadContext, target.Variant, token), ct)
+                    .GetOrLoadAsync(target.Key, target.LoadAsync, ct)
                     .ConfigureAwait(false);
                 loaded();
                 IReadOnlyList<SpeechTurn>? turns = null;
                 TtsJob job = BuildJob(request.Text, request, referenceMono, referenceWavPath, ct) with { TurnSink = produced => turns = produced };
                 long started = Environment.TickCount64;
-                float[] samples = runner.Synthesize(target.Backend, job);
+                float[] samples = runner.Synthesize(target.Backend, target.Kyutai?.Bind(job) ?? job);
                 if (samples is null || samples.Length == 0)
                 {
                     throw new InvalidOperationException("The text-to-speech model produced no audio.");
@@ -100,7 +100,7 @@ public sealed partial class SpeechService : ISpeechService
         {
             throw new ArgumentException("No text supplied to synthesize.", nameof(request));
         }
-        return StreamCore(ResolveTarget(spec, request.Voice, request.Memory), request, onTurns, cancel);
+        return StreamCore(ResolveTarget(spec, request.Voice, request.Memory, text: request.Text), request, onTurns, cancel);
     }
 
     /// <inheritdoc/>
@@ -110,9 +110,10 @@ public sealed partial class SpeechService : ISpeechService
         AudioRuntime runtime = _engine.AudioRuntime;
         string? weightsVoice = target.Descriptor.VoiceSelectsWeights ? target.Variant : null;
         return await runtime.OpenLeaseAsync(target.Backend, runtime.Tts, target.Key,
-            token => target.Descriptor.LoadAsync(target.LoadContext, target.Variant, token),
-            runner => new SynthesizerLease(runtime, target.Key, runner, target.Backend, weightsVoice),
-            cancel, target.StageBackends, target.EstimateWeightBytes, target.Memory, target.ReadProfile).ConfigureAwait(false);
+            target.LoadAsync,
+            runner => new SynthesizerLease(runtime, target.Key, runner, target.Backend, weightsVoice,
+                target.Kyutai?.Pinned(runner, target.Backend)),
+            cancel, target.StageBackends, target.EstimateWeightBytes, target.Memory, target.ReadProfile, target.Kyutai?.Window).ConfigureAwait(false);
     }
 
     /// <inheritdoc/>
@@ -127,7 +128,7 @@ public sealed partial class SpeechService : ISpeechService
         float[]? reference = request.Reference is { Data.Length: > 0 } ? AudioClipCodec.DecodeMono(request.Reference, ReferenceSampleRate) : null;
         AudioRuntime runtime = _engine.AudioRuntime;
         DuplexSpeechLease lease = await runtime.OpenLeaseAsync(target.Backend, runtime.Tts, target.Key,
-            token => target.Descriptor.LoadAsync(target.LoadContext, target.Variant, token),
+            target.LoadAsync,
             runner => runner is IDuplexSpeechRunner duplex
                 ? new DuplexSpeechLease(runtime, target.Key, duplex.Open(request, reference), target.Backend)
                 : throw new NotSupportedException($"'{target.Variant}' is a text-to-speech model with no user stream to listen to; "
@@ -197,9 +198,9 @@ public sealed partial class SpeechService : ISpeechService
     /// <summary>Resolves the runner a request names: descriptor, load variant, backend, load context and cache key. The
     /// one formula the service calls and the leases share, so a lease and a service call on one spec meet in one cache
     /// entry.</summary>
-    private TtsTarget ResolveTarget(ModelSpec spec, string? voice, MemoryPolicy? request, bool lease = false)
+    private TtsTarget ResolveTarget(ModelSpec spec, string? voice, MemoryPolicy? request, bool lease = false, string? text = null)
     {
-        SpeechSelection selection = Select(spec, voice, request);
+        SpeechSelection selection = Select(spec, voice, request, text);
         if (lease && selection.Memory?.Retention == "unload")
             throw new NotSupportedException("A pinned audio lease cannot unload after each call. Use a single speech request or automatic retention.");
         IBackend backend = _engine.Backend;
@@ -210,18 +211,21 @@ public sealed partial class SpeechService : ISpeechService
             AudioPlacement.ValidateDevice(memory, backend.Device.IsGpu, supportsShards && _engine.Placement.ShardDevices.Count >= 2);
         }
         TtsLoadContext context = BuildLoadContext(backend, supportsShards);
+        KyutaiCall? kyutai = PlanKyutai(selection, text, voice, weightsOnly: lease);
+        if (kyutai is not null) context = context with { BeforeKyutaiLoad = kyutai.BeforeLoad };
         IReadOnlyList<IBackend>? stages = context.IsSharded ? [.. context.ShardStages!.Select(s => s.Backend)] : null;
         AudioRuntime.ValidatePolicy(backend, selection.Memory, stages);
         Func<AudioLoadProfile?>? read = backend.Device.IsCpu ? selection.ReadProfile : null;
         Func<long>? estimate = context.IsSharded ? null : selection.EstimateWeightBytes;
         return new TtsTarget(selection.Descriptor, selection.Variant, backend, context, selection.Key + context.CacheSuffix(),
-            stages, estimate, selection.Memory, read);
+            stages, estimate, selection.Memory, read, kyutai);
     }
 
     private AudioJob Job(TtsTarget target) => new(_engine.AudioRuntime.Tts, target.Key, target.EstimateWeightBytes)
     {
         Memory = target.Memory,
         ReadProfile = target.ReadProfile,
+        HostWindow = target.Kyutai?.Window,
     };
 
     /// <summary>Resolves the load variant for a <see cref="TtsModelDescriptor"/>: the real sub-variant the
@@ -303,10 +307,11 @@ public sealed partial class SpeechService : ISpeechService
         IBackend backend = target.Backend;
         string key = target.Key;
         ITtsRunner runner = await _engine.AudioRuntime.Tts
-            .GetOrLoadAsync(key, token => target.Descriptor.LoadAsync(target.LoadContext, target.Variant, token), ct)
+            .GetOrLoadAsync(key, target.LoadAsync, ct)
             .ConfigureAwait(false);
         loaded();
         long started = Environment.TickCount64;
+        job = target.Kyutai?.Bind(job) ?? job;
         if (runner is IStreamingTtsRunner streaming)
         {
             await foreach (AudioChunk chunk in streaming.SynthesizeStream(backend, job, ct).ConfigureAwait(false))
@@ -503,5 +508,12 @@ public sealed partial class SpeechService : ISpeechService
     /// cache key, for a layer-split load the stage backends to gate, and the weight sizing for the switch check.</summary>
     private readonly record struct TtsTarget(TtsModelDescriptor Descriptor, string Variant, IBackend Backend,
         TtsLoadContext LoadContext, string Key, IReadOnlyList<IBackend>? StageBackends, Func<long>? EstimateWeightBytes,
-        MemoryPolicy? Memory, Func<AudioLoadProfile?>? ReadProfile);
+        MemoryPolicy? Memory, Func<AudioLoadProfile?>? ReadProfile, KyutaiCall? Kyutai)
+    {
+        internal async Task<ITtsRunner> LoadAsync(CancellationToken cancel)
+        {
+            ITtsRunner runner = await Descriptor.LoadAsync(LoadContext, Variant, cancel).ConfigureAwait(false);
+            return Kyutai is null ? runner : Kyutai.Window.BeforePublish(runner);
+        }
+    }
 }

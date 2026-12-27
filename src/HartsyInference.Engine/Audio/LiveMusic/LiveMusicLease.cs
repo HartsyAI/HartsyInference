@@ -56,7 +56,7 @@ internal sealed class LiveMusicLease : AudioRunnerLease, ILiveMusicSession
     public void Generate(int frames, Span<float> audio)
     {
         ThrowIfClosed();
-        lock (CallLock)
+        using (BeginCall())
         {
             ThrowIfClosed();
             using IDisposable gate = DeviceGate.Acquire(_backend, Closing);

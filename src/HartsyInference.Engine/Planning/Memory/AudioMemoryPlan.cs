@@ -19,6 +19,15 @@ public sealed record AudioMemoryPlan(string Device, bool Cached, long ColdMapped
     long DecodeCacheBytes, long RequiredHostBytes, long? AvailableHostBytes, long? AvailableCommitBytes,
     long DeviceWeightBytes, long? HeldDeviceBytes, long RequiredDeviceBytes, long? AvailableDeviceBytes, long ReservedDeviceBytes)
 {
+    /// <summary>Additional voice embedding storage for this request, excluding a cached speaker.</summary>
+    public long VoiceBytes { get; init; }
+
+    /// <summary>Private conversion scratch released before the first decode.</summary>
+    public long LoadScratchBytes { get; init; }
+
+    /// <summary>Upper bound on scheduled speech frames. Null when the utterance cannot be tokenized.</summary>
+    public int? SpeechFrames { get; init; }
+
     /// <summary>Private source buffer that overlaps the cold weight load, separate from mapped pages.</summary>
     public long SourceBufferBytes { get; init; }
 }
