@@ -4,6 +4,21 @@ On Windows, the [offline campaign](README.md) used .NET 10, an i7-9700K and exis
 used CLI builds from `639a1ceb6` and the Auto memory worktree. Other jobs were active. Only the CPU lane is covered
 here.
 
+## Retained output checks on December 27
+
+After the FastFrames changes, a separate check reopened all 276 outputs from the 227 completed observations in the local `raid-runs` directory. These are earlier runs across multiple builds, including repeats and controls. They are not 227 distinct models. Long Windows paths required the extended path prefix. None of the listed files was missing.
+
+| Output | Files | Check |
+|---|---:|---|
+| WAV | 119 | Decoded samples were finite and non-silent. |
+| PNG | 78 | Every file decoded. The abstract portrait BiRefNet matte was uniformly zero as recorded below. |
+| Text | 61 | Nonempty UTF-8 after trimming whitespace. |
+| NumPy | 12 | Nonempty arrays with finite values. |
+| GLB | 3 | Each mesh had 30 finite positions and 56 nondegenerate triangles. All indices were in range. The Mini position and index bytes matched across two runs. |
+| PLY | 3 | Each file contained 32,768 points with 17 finite attributes. The binary vertex payloads matched across all three runs. |
+
+These checks can detect missing or malformed results. They cannot establish prompt fidelity, speech quality or a successful full video generation.
+
 ## Inventory and previews
 
 The inventory included 8,405 paths representing 7,674 physical files, including fixtures, aliases, model components
@@ -745,7 +760,7 @@ Two model-free AuraFlow tests exercised release after success and a missing laye
 
 ### FastFrames-S training archive
 
-With the existing `framewise-2step.pt`, local sidecars and scaled FP8 umT5, the CPU preview for 832 × 480 and five frames reported at least 13,296,676,608 bytes through the first prompt plus 7,683,820,289 bytes of mapped files. Preview and a real generation request with a 1 GiB RAM limit both reported an 11.38 GiB shortfall. The worker exited in 566 ms. With no cap and 12.07 GiB of RAM available, the same forecast was short by 321.87 MiB. When this minimum fits, the full peak remains unknown. Frame KV placement, activation buffers and the full generation peak still depend on execution.
+Before clip accounting, with the existing `framewise-2step.pt`, local sidecars and scaled FP8 umT5, the CPU preview for 832 × 480 and five frames reported at least 13,296,676,608 bytes through the first prompt plus 7,683,820,289 bytes of mapped files. Preview and a real generation request with a 1 GiB RAM limit both reported an 11.38 GiB shortfall. The worker exited in 566 ms. With no cap and 12.07 GiB of RAM available, the same forecast was short by 321.87 MiB. That measurement stopped at the prompt. The clip estimate below supersedes it for generation.
 
 | Allocation | Predicted retained bytes | Predicted load peak in isolation | Actual tensor bytes |
 |---|---:|---:|---:|
@@ -756,6 +771,23 @@ With the existing `framewise-2step.pt`, local sidecars and scaled FP8 umT5, the 
 | CPU Wan patch copy | 393,216 | 393,216 | Tiny fixture only |
 | Scaled FP8 umT5 F32 copies | 4,201,594,880 | 4,201,594,880 | 4,201,594,880 |
 | umT5 first prompt bias | 1,610,612,736 | — | Tiny fixture only |
+
+#### FastFrames clip accounting on December 27
+
+The engine uses the same 4n+1 pixel frame grid as generation. For S, the transformer has 30 layers of width 1,536 with 1,560 tokens per latent. On CPU each layer writes F32 keys and values for the full clip. Forced offload on CPU also allocates two staging pairs. On a GPU the placement selects resident or offloaded rows after checking the available VRAM, so the header forecast leaves host cache bytes unset. The runtime uses the actual storage precision, including wider last pairs. A warm run needs new frame rows even when the pipeline and all position biases are already cached.
+
+The following are CPU projections from the component inventory above. The last group of four F32 pixel frames coexists with its copy, the clean latent and all previous RGB frames. The F32 prompt embedding adds 8,388,608 bytes. The 167,772,160-byte CPU projection cast ends before rollout. The minima exclude optional text K/V, other workspaces, mapping residency and allocator overhead.
+
+Wan's text projection flattens all leading dimensions. A sliced prompt shaped `[1, 512, 4096]` has 512 rows, just like `[512, 4096]`. For FastFrames-S, storing those keys and values in F32 across 30 blocks costs 188,743,680 bytes. Reading the batch dimension alone formerly counted 368,640 bytes. When RAM or commit cannot accommodate the optional CPU cache alongside the mandatory rows, FastFrames can recompute the projections each pass. PixVid also uses the actual row count and needs one context without classifier-free guidance, two with guidance.
+
+| Pixel frames | Latents | CPU frame K/V bytes | Output and latent bytes | Cold private minimum |
+|---:|---:|---:|---:|---:|
+| 5 | 2 | 1,150,156,800 | 39,936,000 | 14,327,385,856 |
+| 81 | 21 | 12,076,646,400 | 130,990,080 | 25,344,929,536 |
+
+The checked-in two-layer fixture ran on CPU with three latents. A sliced eight-token prompt and a flat prompt produced the same nine RGB frames, both with text K/V retained and when the optional reservation was denied. The first write accounted for two 36,864-byte pairs, or four pairs with forced staging. Injected refusals before allocation and before the second latent allowed a clean retry. The completed retry returned identical RGB bytes to the original pipeline in both modes. Separate fake-transfer tests injected partial pin allocation, upload, wait, fence and free failures. Unconfirmed transfers keep both buffers and pin charges until the same backend drains them. These checks did not exercise a CUDA driver failure or run a full S or L clip.
+
+#### Component load measurements
 
 Each CPU prompt also needs 167,772,160 bytes of temporary storage to widen the largest packed projection for a linear operation. Cached biases remove the first-prompt charge on later calls but leave this CPU scratch requirement unchanged. This extra charge follows the text encoder device, even when the generator uses a different device.
 

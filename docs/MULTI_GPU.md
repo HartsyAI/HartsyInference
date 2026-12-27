@@ -22,6 +22,8 @@ See the [engine support matrix](../tools/MemoryCampaign/AUTO_PLACEMENT.md) and [
 
 Start with `hartsy memory status` (alias `memory devices`) to see host readings and CUDA ordinals. Use `--json` for bytes. CUDA enumeration can differ from the order shown in nvidia-smi. The inventory omits Vulkan adapters. Missing host readings are null.
 
+For FastFrames-S training checkpoints, run `memory plan --modality video -m fastframes-s --model-path <file.pt> --width 832 --height 480 --frames 5 --json`. The `host.estimate.video` section reports the normalized clip, CPU frame cache and output buffers. A GPU can decide to keep the cache on the device or offload it after placing the generator. An unspecified host cache size means this decision is pending. The estimate is a lower bound, so a sufficient budget still returns `Unknown`. The engine rechecks RAM and commit for cached clips too.
+
 Use `memory plan --verbose` to see the CUDA primaries checked by text Auto, including warm choices. In JSON these appear under `placement.autoCandidates`. The search can stop at a resident fit. The final plan uses fresh readings under the slot lock. Loaded model statistics expose the original probes as `auto_candidates` and the retry reason as `upload_retry_reason` if a recoverable upload failed before generation.
 
 Omit the controls to let the engine choose. A list of two GPUs permits selection from that pair. To require a layer split on a supported text model, add `--split-mode layer`. To keep a GPU free for another process, exclude it. A reserve leaves headroom at planning time and cannot guarantee exclusive access.
