@@ -6,6 +6,7 @@ using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Cuda;
+using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Placement;
@@ -60,6 +61,18 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     {
         cancel.ThrowIfCancellationRequested();
         (spec, request) = ResolveVision(spec, request);
+        if (spec.Modality == Modality.Transcribe)
+        {
+            if (request.Diarization) throw new NotSupportedException("Diarization adds a CAM++ speaker encoder with no verified peak.");
+            if (!WhisperWeightInventory.TryRead(spec, out WhisperWeightInventory? weights, out string reason))
+                throw new NotSupportedException(reason);
+            return Task.FromResult(new MemoryEstimate
+            {
+                FamilyId = AudioModelSelector.Parse(spec).Id,
+                Accuracy = MemoryEstimateAccuracy.HeaderOnly,
+                Phases = [new MemoryPhase(MemoryComponent.Stage, weights.DeviceWeightBytes, weights.DecodeCacheBytes, 0, false)],
+            });
+        }
         if (spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request))
         {
             PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true, vram: request.Vram, profiledCpu: true);
@@ -92,6 +105,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     {
         cancel.ThrowIfCancellationRequested();
         (spec, request) = ResolveVision(spec, request);
+        if (spec.Modality == Modality.Transcribe) return Task.FromResult(AssessTranscription(spec, request));
         if (spec.Modality is Modality.Vision or Modality.Embedding)
         {
             bool profiled = spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request);
@@ -252,6 +266,84 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             }
         }
         return Task.FromResult(WithHost(onDevice, host));
+    }
+
+    /// <summary>Batch transcription uses a serial decode window. The runner can stream some weights,
+    /// so the device inventory is a resident target. No full waveform or activation bound is implied.</summary>
+    private MemoryFit AssessTranscription(ModelSpec spec, MemoryEstimateRequest request)
+    {
+        MemoryPolicy memory = _engine.ResolvePrimaryMemory(request.Memory);
+        IBackend backend = _engine.Backend;
+        MemoryFit unknown = new()
+        {
+            EffectiveTier = VramPolicyRegistry.Resolve(backend, request.Vram).Tier,
+            Verdict = MemoryFitVerdict.Unknown,
+            Reason = "Only batch Whisper and DistilWhisper have a transcription memory profile.",
+        };
+        (SttModelDescriptor descriptor, string repo) = TranscribeService.ResolveTarget(spec);
+        if (TranscribeService.MissingProfile(backend.Device.IsGpu, memory, request.Diarization, descriptor.WritesScore) is string unsupportedJob)
+            return unknown with { Reason = unsupportedJob };
+        if (request.Diarization) return unknown with { Reason = "Diarization adds a CAM++ speaker encoder with no verified peak." };
+        if (!SttCatalog.IsWhisperFamily(AudioModelSelector.Parse(spec).Id)) return unknown;
+        if (request.Batch != 1 || request.Vram is not null)
+            return unknown with { Reason = "Transcription preview covers a single clip with the audio runner's native settings." };
+        try
+        {
+            AudioRuntime.ValidatePolicy(backend, memory, stages: null);
+        }
+        catch (NotSupportedException unsupported)
+        {
+            return unknown with { Reason = unsupported.Message };
+        }
+        AudioJob job = _engine.TranscribeInternal.BatchJob(spec, repo);
+        if (_engine.AudioRuntime.PreviewWeights(job, out AudioLoadProfile? profile) is not { } snapshot)
+            return unknown with { Reason = "Audio is busy. Preview again after the current request finishes." };
+        if (profile is null)
+            return unknown with { Reason = "No verified local Whisper inventory for this runner. Check the selected variant and its local model files." };
+
+        HostMemoryReading machine = _engine.HostMemoryProbe();
+        bool gpu = backend.Device.IsGpu;
+        long reserve = gpu ? memory.VramReserveBytes ?? 0 : 0;
+        long? room = null;
+        if (gpu)
+        {
+            (long free, long total) = AudioRuntime.SafeVramInfo(backend);
+            if (total > 0) room = MemoryReservation.Available(backend.DeviceKey, Math.Clamp(free, 0, total));
+        }
+        (long peak, long required) = gpu
+            ? AudioRuntime.PlanDeviceWeights(snapshot.ForecastBytes, snapshot.HeldBytes ?? 0, reserve) : (0L, 0L);
+        long? hostRoom = machine.LoadRoom(allowStorage: true);
+        AudioMemoryPlan plan = new(backend.Device.ToString(), snapshot.Cached, profile.MappedBytes, profile.MaterializedBytes,
+            profile.DecodeCacheBytes, profile.RequiredHostBytes(snapshot.Cached), MemoryReservation.Available("host", hostRoom),
+            MemoryReservation.Available("commit", machine.AvailableCommitBytes), profile.DeviceWeightBytes, snapshot.HeldBytes,
+            required, room, reserve);
+        unknown = unknown with { Audio = plan };
+        if (gpu && (memory.VramLimitBytes.HasValue || memory.VramReserveBytes.HasValue))
+        {
+            if (!room.HasValue)
+                return unknown with { Reason = "The requested audio device limit requires a runner weight forecast and free VRAM telemetry." };
+            if (memory.VramLimitBytes is long cap && peak > cap)
+                return unknown with { Verdict = MemoryFitVerdict.Infeasible, Reason = MemoryReservation.LimitReason(backend.DeviceKey, peak, cap, loadOnly: true) };
+        }
+        List<MemoryClaim> claims = [];
+        profile.AddHostClaims(claims, snapshot.Cached, hostRoom, machine.AvailableCommitBytes);
+        try
+        {
+            RecipeMemoryAdmission.ValidateClaims(claims);
+        }
+        catch (OutOfHostMemoryException refused)
+        {
+            return unknown with { Verdict = MemoryFitVerdict.Infeasible, Reason = refused.Message };
+        }
+        string device = !gpu ? "" : room is null ? " Free device memory is unknown."
+            : required > room ? " The resident target exceeds free VRAM before any idle audio caches are released."
+            : $" Additional device target is {MemoryReservation.Size(required)} including reserve.";
+        string load = snapshot.Cached ? "Cached" : "Cold";
+        return unknown with
+        {
+            Reason = $"{load} Whisper on {plan.Device} needs {MemoryReservation.Size(plan.RequiredHostBytes)} additional host memory "
+                + $"for weights and one decode window.{device} Clip buffers and forward workspace are unprofiled.",
+        };
     }
 
     /// <summary>CPU recipes without a generation profile can still reject the same host load as construction.

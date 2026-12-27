@@ -89,6 +89,20 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
         new("model.safetensors"),
     ];
 
+    /// <summary>Reads the installed preset and tensor header without fetching files, syncing links or loading tensors.</summary>
+    public static (WhisperConfig Config, SafeTensorHeader Header) ReadLocalHeader(string hfRepoId)
+    {
+        WhisperConfig preset = InferConfig(hfRepoId);
+        string directory = AudioModelCache.RepoDirectoryPath(hfRepoId, "stt");
+        foreach (AudioModelFile file in ModelFiles)
+        {
+            if (file.Required && AudioModelCache.FindLocalFile(directory, file.Name, []) is null)
+                throw new FileNotFoundException($"Whisper requires a local {file.Name}.", file.Name);
+        }
+        WhisperConfig config = ApplyCheckpointVocab(preset, Path.Combine(directory, "config.json"));
+        return (config, SafeTensorHeaderReader.Read(Path.Combine(directory, "model.safetensors")));
+    }
+
     /// <summary>Loads a Whisper pipeline from a HuggingFace repo, downloading <see cref="ModelFiles"/> into the
     /// shared cache on first use.</summary>
     /// <param name="hfRepoId">Repo id, e.g. <c>"openai/whisper-tiny"</c>.</param>

@@ -2,6 +2,7 @@ using HartsyInference.Cli.Commands;
 using HartsyInference.Cli.Dispatch;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Engine;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using Spectre.Console.Cli;
 using Xunit;
@@ -11,6 +12,24 @@ namespace HartsyInference.Cli.Tests;
 /// <summary>Exercise the actual CLI bindings without invoking model resolution or opening a backend.</summary>
 public sealed class TextSamplingCliTests
 {
+    [Fact]
+    public void TranscriptionPreviewAndExecutionShareDeviceLimits()
+    {
+        string[] controls = ["--devices", "cuda:1,cuda:2", "--primary-device", "cuda:2", "--vram-limit", "8GiB", "--vram-reserve", "512MiB"];
+        TranscribeCommand.Settings run = Parse<TranscribeCommand.Settings>("transcribe", ["test.wav", .. controls]);
+        MemoryPlanCommand.Settings plan = Parse<MemoryPlanCommand.Settings>("plan", ["--modality", "transcribe", .. controls]);
+        MemoryPolicy actual = run.DevicePolicy();
+        MemoryPolicy forecast = plan.Estimate().Memory!;
+        Assert.Equal(actual.Devices, forecast.Devices);
+        Assert.Equal(actual.PrimaryDevice, forecast.PrimaryDevice);
+        Assert.Equal(actual.VramLimit, forecast.VramLimit);
+        Assert.Equal(actual.VramReserve, forecast.VramReserve);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings
+        {
+            Modality = Modality.Transcribe, ModelPath = "other",
+        }.Estimate());
+    }
+
     [Fact]
     public void VideoPreviewForwardsTheSameSwapModelOptionAsGeneration()
     {

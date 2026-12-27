@@ -1,5 +1,6 @@
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Engine.Planning.Memory;
 
 namespace HartsyInference.Engine.Requests;
 
@@ -25,6 +26,10 @@ public sealed record AudioRequest
 
     /// <summary>Request speaker diarization (who-spoke-when) in the result.</summary>
     public bool Diarization { get; init; }
+
+    /// <summary>Optional memory and retention policy for this transcription. The request may narrow
+    /// engine limits and permissions. The engine's primary device remains fixed.</summary>
+    public MemoryPolicy? Memory { get; init; }
 
     /// <summary>Per-request VRAM lever overrides; null follows the backend's policy.</summary>
     public VramOverrides? Vram { get; init; }

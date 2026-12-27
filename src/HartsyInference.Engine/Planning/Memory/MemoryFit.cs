@@ -11,6 +11,9 @@ public sealed record MemoryFit
     /// <summary>Executable placement projected for this request.</summary>
     public Placement.TextPlacement? Placement { get; init; }
 
+    /// <summary>Weight and decode allocations for audio runners with a local checkpoint inventory.</summary>
+    public AudioMemoryPlan? Audio { get; init; }
+
     /// <summary>Physical device budgets and half-open block ranges when the DiT loader supports header planning.</summary>
     public DitStagePlan? DitPlan { get; init; }
 

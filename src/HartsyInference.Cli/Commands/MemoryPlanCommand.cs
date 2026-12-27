@@ -32,7 +32,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         public string Backend { get; init; } = "auto";
 
         [CommandOption("--modality")]
-        [Description("Text (default), image, video, mesh, vision or embedding.")]
+        [Description("Text (default), image, video, mesh, vision, embedding or transcribe.")]
         public Modality Modality { get; init; } = Modality.Text;
 
         [CommandOption("--device")]
@@ -91,8 +91,10 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         /// <summary>Build the same request shape used by generation, preserving unknown context when no prompt is supplied.</summary>
         internal MemoryEstimateRequest Estimate(bool returnsSvg = false)
         {
-            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding))
+            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe))
                 throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
+            if (Modality == Modality.Transcribe && ModelPath is not null)
+                throw new ArgumentException("Transcription uses a catalog selector such as whisper:tiny. Omit the checkpoint path.");
             if (Modality is Modality.Image or Modality.Video or Modality.Vision && (Width is null || Height is null))
                 throw new ArgumentException("Image, video and vision previews require --width and --height.");
             if (SwapModel is not null && (Modality != Modality.Video || string.IsNullOrWhiteSpace(SwapModel)))

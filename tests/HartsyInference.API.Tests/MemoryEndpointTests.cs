@@ -22,6 +22,32 @@ public sealed class MemoryEndpointTests
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     [Fact]
+    public void TranscriptionPreviewUsesTheCatalogVariantAndPolicy()
+    {
+        MemoryPolicy limits = new() { VramLimit = "8GiB" };
+        MemoryPlanRequest preview = new() { Modality = Modality.Transcribe, Model = "whisper:tiny", Memory = limits, Diarization = true };
+        Assert.True(preview.ToEstimate().Diarization);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanRequest { Model = "other", Diarization = true }.ToEstimate());
+        Assert.Same(limits, preview.ToEstimate().Memory);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanRequest
+        {
+            Modality = Modality.Transcribe, Model = "whisper:tiny", ModelPath = "other",
+        }.ToEstimate());
+    }
+
+    [Fact]
+    public void NativeTranscriptionReadsAnOptionalDevicePolicy()
+    {
+        NativeTranscribeRequest native = JsonSerializer.Deserialize<NativeTranscribeRequest>(
+            """{"model":"whisper:tiny","request":{"audio":{"data":"AA=="},"memory":{"devices":["cuda:2"],"vramReserve":"2GiB"}}}""", Web)!;
+        Assert.Equal("cuda:2", Assert.Single(native.Request.Memory!.Devices!));
+        Assert.Equal("2GiB", native.Request.Memory.VramReserve);
+        NativeTranscribeRequest legacy = JsonSerializer.Deserialize<NativeTranscribeRequest>(
+            """{"model":"whisper:tiny","request":{"audio":{"data":"AA=="}}}""", Web)!;
+        Assert.Null(legacy.Request.Memory);
+    }
+
+    [Fact]
     public void VideoPreviewCarriesTheSecondExpertWithoutAcceptingItForText()
     {
         MemoryPlanRequest preview = new()

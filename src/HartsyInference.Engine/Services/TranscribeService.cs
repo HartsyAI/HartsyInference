@@ -4,6 +4,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Services;
@@ -19,14 +20,33 @@ public sealed class TranscribeService : ITranscribeService
     /// <summary>Creates the service bound to its owning engine.</summary>
     internal TranscribeService(InferenceEngine engine) => _engine = engine;
 
+    /// <summary>Check the selected device before a denied request can initialize the lazy backend.
+    /// Score release and runner callbacks see the same constraints as admission.</summary>
+    private AudioRequest ResolveMemory(AudioRequest request) =>
+        request.Memory is null && _engine.MemoryPolicy is null ? request
+            : request with { Memory = _engine.ResolvePrimaryMemory(request.Memory) };
+
+    /// <summary>The batch Whisper inventory does not include a CAM++ pass. SheetSage2 loads
+    /// its own music checkpoint and score state, outside the speech runner's weight estimate.</summary>
+    internal static string? MissingProfile(bool gpu, MemoryPolicy? memory, bool diarization, bool writesScore)
+    {
+        if (!gpu || (memory?.VramLimitBytes is null && memory?.VramReserveBytes is null)) return null;
+        if (writesScore)
+            return "SheetSage2 has no verified score transcription memory profile. Cannot verify the requested VRAM limit or reserve.";
+        return diarization ? "Diarization adds an unprofiled CAM++ speaker encoder. Cannot verify the requested VRAM limit or reserve." : null;
+    }
+
     /// <inheritdoc/>
     public Task<TranscriptResult> RunAsync(ModelSpec spec, AudioRequest request, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        request = ResolveMemory(request);
         (SttModelDescriptor descriptor, string repo) = ResolveTarget(spec);
         IBackend backend = _engine.Backend;
+        if (MissingProfile(backend.Device.IsGpu, request.Memory, request.Diarization, descriptor.WritesScore) is string reason)
+            throw new NotSupportedException(reason);
 
-        return _engine.AudioRuntime.RunAsync(backend, Job(repo), async ct =>
+        return _engine.AudioRuntime.RunAsync(backend, BatchJob(spec, repo) with { Memory = request.Memory }, async ct =>
         {
             // Decode straight to the rate the pipeline wants (it would resample otherwise).
             float[] audio = AudioClipCodec.DecodeMono(request.Audio, descriptor.InputSampleRate);
@@ -128,6 +148,7 @@ public sealed class TranscribeService : ITranscribeService
     internal Task<ScoreTranscriptResult> RunScoreAsync(ModelSpec spec, AudioRequest request, ScoreRun run, CancellationToken cancel)
     {
         ArgumentNullException.ThrowIfNull(request);
+        request = ResolveMemory(request);
         (SttModelDescriptor descriptor, string repo) = ResolveTarget(spec);
         IBackend backend = _engine.Backend;
         // Both refusals come before the model is fetched: a speech model cannot write a score, and the score model needs a device the host may not have.
@@ -136,8 +157,10 @@ public sealed class TranscribeService : ITranscribeService
             throw new NotSupportedException($"'{repo}' transcribes speech, not music, so it cannot write a score. Use '{MusicScoreSteps.TranscriberId}'.");
         }
         descriptor.RequireBackend?.Invoke(backend);
+        if (MissingProfile(backend.Device.IsGpu, request.Memory, request.Diarization, descriptor.WritesScore) is string reason)
+            throw new NotSupportedException(reason);
 
-        return _engine.AudioRuntime.RunAsync(backend, Job(repo), async ct =>
+        return _engine.AudioRuntime.RunAsync(backend, Job(repo) with { Memory = request.Memory }, async ct =>
         {
             try
             {
@@ -160,7 +183,7 @@ public sealed class TranscribeService : ITranscribeService
             }
             finally
             {
-                if (run.ReleaseAfter)
+                if (run.ReleaseAfter && request.Memory?.Retention != "keep")
                 {
                     _engine.AudioRuntime.Release(_engine.AudioRuntime.Stt, repo, backend, runner => runner.Weights);
                 }
@@ -213,6 +236,19 @@ public sealed class TranscribeService : ITranscribeService
         }
     }
 
+    /// <summary>The service and preview resolve the same local inventory without invoking a download.</summary>
+    internal AudioJob BatchJob(ModelSpec spec, string repo)
+    {
+        AudioJob ordinary = Job(repo);
+        if (!SttCatalog.IsWhisperFamily(AudioModelSelector.Parse(spec).Id)) return ordinary;
+        return ordinary with
+        {
+            ReadProfile = () => WhisperWeightInventory.TryRead(repo, out WhisperWeightInventory? weights, out _)
+                ? new AudioLoadProfile(weights.MappedBytes, weights.MaterializedBytes, weights.DeviceWeightBytes,
+                    weights.DecodeCacheBytes) : null,
+        };
+    }
+
     /// <summary>The runtime job for <paramref name="repo"/>'s runner.</summary>
     private AudioJob Job(string repo) => new(_engine.AudioRuntime.Stt, repo, EstimateWeightBytes(repo));
 
@@ -221,7 +257,7 @@ public sealed class TranscribeService : ITranscribeService
 
     /// <summary>The descriptor and resolved repo (the cache key) a spec names; the one resolution the service calls and
     /// the lease share.</summary>
-    private static (SttModelDescriptor Descriptor, string Repo) ResolveTarget(ModelSpec spec)
+    internal static (SttModelDescriptor Descriptor, string Repo) ResolveTarget(ModelSpec spec)
     {
         AudioModelSelector selector = AudioModelSelector.Parse(spec);
         SttModelDescriptor descriptor = SttCatalog.Resolve(selector.Id);

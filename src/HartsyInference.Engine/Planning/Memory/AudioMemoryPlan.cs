@@ -1,0 +1,20 @@
+namespace HartsyInference.Engine.Planning.Memory;
+
+/// <summary>Verified portions of an audio load and one decode window. The full forward workspace is not
+/// included. Device and host requirements are additional bytes beyond the current runner.</summary>
+/// <param name="Device">Execution device.</param>
+/// <param name="Cached">An existing runner supplies the already-loaded host weights.</param>
+/// <param name="ColdMappedBytes">Source checkpoint length, separate from anonymous memory.</param>
+/// <param name="MaterializedBytes">Owned F32 weight conversions.</param>
+/// <param name="DecodeCacheBytes">Self-attention and cross-attention keys and values in one decode window.</param>
+/// <param name="RequiredHostBytes">New private host allocations for the weights and decode state.</param>
+/// <param name="AvailableHostBytes">Host load room after other reservations.</param>
+/// <param name="AvailableCommitBytes">Remaining system commit where available.</param>
+/// <param name="DeviceWeightBytes">Full device weight inventory, excluding the decode state.</param>
+/// <param name="HeldDeviceBytes">Credit for measured resident weights, unknown when no measurement is available.</param>
+/// <param name="RequiredDeviceBytes">Remaining device upload, decode cache and requested reserve.</param>
+/// <param name="AvailableDeviceBytes">Current free device bytes after other reservations.</param>
+/// <param name="ReservedDeviceBytes">Requested device headroom.</param>
+public sealed record AudioMemoryPlan(string Device, bool Cached, long ColdMappedBytes, long MaterializedBytes,
+    long DecodeCacheBytes, long RequiredHostBytes, long? AvailableHostBytes, long? AvailableCommitBytes,
+    long DeviceWeightBytes, long? HeldDeviceBytes, long RequiredDeviceBytes, long? AvailableDeviceBytes, long ReservedDeviceBytes);

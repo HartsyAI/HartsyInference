@@ -74,6 +74,24 @@ The 3D CLI accepts `--devices`, `--primary-device`, `--vram-limit` and `--vram-r
 
 An explicit image or video budget must cover the resident peak if the executor cannot enforce a maximum number of resident blocks. Automatic block streaming remains available. Use the leased generation APIs for explicit unload after generation. Pinned audio sessions cannot honor unload or per-call VRAM budgets. Close the session before changing those settings.
 
+### Batch transcription
+
+```shell
+hartsy memory plan --modality transcribe -m whisper:tiny --devices cuda:1 --primary-device cuda:1 --vram-limit 8GiB --vram-reserve 512MiB --json
+hartsy transcribe clip.wav -m whisper:tiny --devices cuda:1 --primary-device cuda:1 --vram-limit 8GiB --vram-reserve 512MiB
+```
+
+Use a catalog selector and local files. For the native API, send `modality` = `transcribe`, `model` and `memory` to
+`/v1/native/memory/plan`. The transcription request accepts `request.memory`. Per-call limits can tighten the server policy.
+A preview with `diarization: true` also checks for a speaker profile. The selected audio device must already be the server's primary.
+
+For Whisper and DistilWhisper, the `audio` result separates file mappings, F32 conversions and one window's decoder
+cache. A warm runner can still need a weight upload and a fresh cache. A verified shortfall gives `Infeasible`.
+Otherwise the preview returns `Unknown` (CLI exit 3) because the waveform, forward workspaces and alignment peak
+are unprofiled. The VRAM limit bounds the known resident target. The reserve is additional free space.
+Capped GPU jobs need readable weights and device telemetry. Speaker diarization and SheetSage2 score transcription
+have no complete device inventory and reject those limits.
+
 For a supported routed-expert loader, place the checkpoint on fast local storage and preview a bounded cache. A file-backed route can incur repeated reads and slower token generation. Inspect `storageBacked`, `cpuExperts` and the expert cache budgets in the placement response. The `expertUploadBytes` field reports how much temporary uploads add to the device peak. A long prompt can touch every routed expert of a layer, even with a small top-k per token. The estimate leaves room for those misses alongside the cache and treats KV growth as a separate phase on Qwen35. This field is a memory estimate. It does not measure cache hit rate or storage throughput.
 
 ```sh

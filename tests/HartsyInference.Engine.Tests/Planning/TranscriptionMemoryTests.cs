@@ -1,0 +1,194 @@
+using System.Reflection;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Registry;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+using HartsyInference.Engine.Tests.PlacementChecks;
+
+namespace HartsyInference.Engine.Tests.MemoryAdmission;
+
+/// <summary>Batch transcription admission with synthetic weights, an in-memory waveform and no device or network dependency.</summary>
+[Collection(GlobalLogSink.Name)]
+public sealed class TranscriptionMemoryTests
+{
+    private static readonly AudioLoadProfile Profile = new(MappedBytes: 400, MaterializedBytes: 30, DeviceWeightBytes: 60, DecodeCacheBytes: 10);
+
+    [Theory]
+    [InlineData("whisper", "tiny", "openai/whisper-tiny")]
+    [InlineData("distilwhisper", "large-v3.5", "distil-whisper/distil-large-v3.5")]
+    public void RawAndSeparatedSelectorsResolveTheSameRunnerAndProfile(string family, string variant, string repo)
+    {
+        ModelSpec resolved = ModelResolver.Resolve($"{family}:{variant}", null, Modality.Transcribe);
+        ModelSpec separated = ModelResolver.Resolve(family, null, Modality.Transcribe) with { Variant = variant };
+        Assert.Equal(repo, TranscribeService.ResolveTarget(resolved).Repo);
+        Assert.Equal(repo, TranscribeService.ResolveTarget(separated).Repo);
+        using InferenceEngine engine = new("cpu");
+        Assert.NotNull(engine.TranscribeInternal.BatchJob(resolved, repo).ReadProfile);
+        Assert.NotNull(engine.TranscribeInternal.BatchJob(separated, repo).ReadProfile);
+    }
+
+    [Fact]
+    public async Task PreviewValidatesTheDeviceBeforeOpeningItAndExcludesTheUnprofiledSpeakerEncoder()
+    {
+        using InferenceEngine denied = new("cuda:61331");
+        ModelSpec spec = ModelResolver.Resolve("whisper:tiny", null, Modality.Transcribe);
+        MemoryEstimateRequest blocked = new(1, 1) { Memory = new() { Devices = ["cuda:61332"] } };
+        ArgumentException error = await Assert.ThrowsAsync<ArgumentException>(() => denied.MemoryEstimation.AssessAsync(spec, blocked));
+        Assert.Contains("allowed", error.Message);
+
+        using InferenceEngine cpu = new("cpu");
+        MemoryFit missing = await cpu.MemoryEstimation.AssessAsync(spec, new(1, 1) { Diarization = true });
+        Assert.Equal(MemoryFitVerdict.Unknown, missing.Verdict);
+        Assert.Contains("CAM++", missing.Reason);
+        Assert.Null(missing.Audio);
+    }
+
+    [Fact]
+    public async Task MissingLocalInventoryDoesNotFallBackToDirectorySizingOrClaimAFit()
+    {
+        using IDisposable offline = DownloadPermission.LocalOnly();
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = "whisper:unlisted/whisper-test", Modality = Modality.Transcribe };
+        string repo = TranscribeService.ResolveTarget(spec).Repo;
+        AudioJob job = engine.TranscribeInternal.BatchJob(spec, repo) with
+        {
+            EstimateWeightBytes = static () => throw new InvalidOperationException("Preview must not synchronize the model cache."),
+        };
+        Assert.Equal(0L, engine.AudioRuntime.PreviewWeights(job, out AudioLoadProfile? profile)!.Value.ForecastBytes);
+        Assert.Null(profile);
+        MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(1, 1));
+        Assert.Equal(MemoryFitVerdict.Unknown, fit.Verdict);
+        Assert.Null(fit.Audio);
+        Assert.False(engine.AudioRuntime.HasResidentRunners);
+    }
+
+    [Theory]
+    [InlineData(false, 40L)]
+    [InlineData(true, 10L)]
+    public void OnlyColdConversionsAndPerWindowDecodeStateNeedAnonymousRoom(bool cached, long expected)
+    {
+        List<MemoryClaim> claims = [];
+        Profile.AddHostClaims(claims, cached, room: 40, commit: 0);
+        Assert.Collection(claims,
+            host => Assert.Equal(new MemoryClaim("host", expected, 40), host),
+            commit => Assert.Equal(new MemoryClaim("commit", expected, 0), commit));
+        Assert.Throws<OutOfHostMemoryException>(() => MemoryReservation.Acquire(claims));
+        Assert.Equal(40L, MemoryReservation.Available("host", 40));
+        claims.Clear();
+        Profile.AddHostClaims(claims, cached, room: null, commit: null);
+        Assert.Equal(new MemoryClaim("host", expected, null), Assert.Single(claims));
+    }
+
+    [Fact]
+    public async Task WarmServicePreviewAndTranscriptionAgreeOnTheRemainingDecodeBytes()
+    {
+        using IDisposable offline = DownloadPermission.LocalOnly();
+        using InferenceEngine engine = new("cpu");
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(15));
+        ModelSpec spec = ModelResolver.Resolve("whisper:tiny", null, Modality.Transcribe);
+        string repo = TranscribeService.ResolveTarget(spec).Repo;
+        AudioRuntime runtime = engine.AudioRuntime;
+        long room = 39;
+        runtime.HostRoomProbe = () => room;
+        engine.HostMemoryProbe = () => new HostMemoryReading(1000, room, 1000);
+        AudioJob job = engine.TranscribeInternal.BatchJob(spec, repo) with { ReadProfile = static () => Profile };
+        int loads = 0;
+        int decodes = 0;
+        Task<ISttRunner> Load() => runtime.RunAsync(engine.Backend, job, ct =>
+        {
+            Assert.Null(runtime.PreviewWeights(job));
+            Assert.Equal(0L, MemoryReservation.Available("host", room));
+            return runtime.Stt.GetOrLoadAsync(repo, _ =>
+            {
+                loads++;
+                return Task.FromResult<ISttRunner>(new SttRunner((_, audio, _) =>
+                {
+                    decodes++;
+                    Assert.Equal(1600, audio.Length);
+                    Assert.Equal(0L, MemoryReservation.Available("host", room));
+                    return "test";
+                }) { MaxInputSeconds = 30 });
+            }, ct);
+        }, timeout.Token);
+
+        Assert.False(runtime.PreviewWeights(job, out AudioLoadProfile? cold)!.Value.Cached);
+        Assert.Equal(Profile, cold);
+        OutOfHostMemoryException failed = await Assert.ThrowsAsync<OutOfHostMemoryException>(Load);
+        Assert.Equal(40L, failed.RequiredBytes);
+        Assert.Equal(0, loads);
+        Assert.Equal(room, MemoryReservation.Available("host", room));
+        room = 40;
+        await Load();
+        Assert.Equal(1, loads);
+        Assert.Equal(room, MemoryReservation.Available("host", room));
+
+        AudioRequest request = new() { Audio = new AudioClip { Data = AudioClipCodec.EncodeWav(new float[1600], null, 16_000) } };
+        MemoryEstimateRequest work = new(1, 1);
+        room = 9;
+        MemoryFit refused = await engine.MemoryEstimation.AssessAsync(spec, work, timeout.Token);
+        Assert.Equal(MemoryFitVerdict.Infeasible, refused.Verdict);
+        failed = await Assert.ThrowsAsync<OutOfHostMemoryException>(() => engine.Transcribe.RunAsync(spec, request, timeout.Token));
+        Assert.Equal(refused.Audio!.RequiredHostBytes, failed.RequiredBytes);
+        Assert.Equal(0, decodes);
+        Assert.Equal(room, MemoryReservation.Available("host", room));
+
+        room = 10;
+        MemoryFit accepted = await engine.MemoryEstimation.AssessAsync(spec, work, timeout.Token);
+        Assert.Equal(MemoryFitVerdict.Unknown, accepted.Verdict);
+        AudioMemoryPlan plan = Assert.IsType<AudioMemoryPlan>(accepted.Audio);
+        Assert.True(plan.Cached);
+        Assert.Equal(Profile.MappedBytes, plan.ColdMappedBytes);
+        Assert.Equal(Profile.MaterializedBytes, plan.MaterializedBytes);
+        Assert.Equal(Profile.DecodeCacheBytes, plan.DecodeCacheBytes);
+        Assert.Equal(room, plan.RequiredHostBytes);
+        Assert.Equal(Profile.DeviceWeightBytes, plan.DeviceWeightBytes);
+        Assert.Null(plan.HeldDeviceBytes);
+        Assert.Equal(0L, plan.RequiredDeviceBytes);
+        Assert.Null((await engine.MemoryEstimation.AssessAsync(spec, work with { Batch = 2 }, timeout.Token)).Audio);
+        Assert.Equal("test", (await engine.Transcribe.RunAsync(spec, request, timeout.Token)).Text);
+        Assert.Equal(1, decodes);
+        Assert.Equal(room, MemoryReservation.Available("host", room));
+        Assert.True(runtime.Stt.Unload(repo));
+        Assert.False(runtime.PreviewWeights(job, out AudioLoadProfile? afterUnload)!.Value.Cached);
+        Assert.Equal(Profile, afterUnload);
+    }
+
+    [Fact]
+    public async Task DeviceMeasurementsCannotCreditAnExpiredDecodeCache()
+    {
+        using IBackend device = DispatchProxy.Create<IBackend, AudioAdmissionTests.AudioDevice>();
+        AudioAdmissionTests.AudioDevice gpu = (AudioAdmissionTests.AudioDevice)device;
+        AudioRuntime runtime = new(new MemoryPolicy { VramLimit = "70", VramReserve = "5" }) { HostRoomProbe = static () => 1000 };
+        AudioRunnerCache<MemoryStream> cache = new("test");
+        AudioJob job = new(cache, "distil-whisper/distil-large-v3") { ReadProfile = static () => Profile };
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(15));
+        Assert.Equal(70L, runtime.PreviewWeights(job)!.Value.ForecastBytes);
+        using MemoryStream loaded = await runtime.RunAsync(device, job, ct =>
+        {
+            Assert.Equal(25L, MemoryReservation.Available(device.DeviceKey, 100));
+            gpu.Free = 32;
+            return cache.GetOrLoadAsync(job.Key, static _ => Task.FromResult(new MemoryStream()), ct);
+        }, timeout.Token);
+        AudioJob warm = job with { ReadProfile = static () => throw new InvalidOperationException("Runner was already loaded.") };
+        (bool cached, long forecast, long? held) = runtime.PreviewWeights(warm, out AudioLoadProfile? profile)!.Value;
+        Assert.True(cached);
+        Assert.Equal(Profile, profile);
+        Assert.Equal(60L, held);
+        Assert.Equal((70L, 15L), AudioRuntime.PlanDeviceWeights(forecast, held!.Value, 5));
+        gpu.Free = 14;
+        await Assert.ThrowsAsync<OutOfVramException>(() => runtime.RunAsync(device, warm, static _ => Task.FromResult(1), timeout.Token));
+        gpu.Free = 15;
+        await runtime.RunAsync(device, warm, _ =>
+        {
+            Assert.Equal(0L, MemoryReservation.Available(device.DeviceKey, 15));
+            return Task.FromResult(1);
+        }, timeout.Token);
+        Assert.Equal(15L, MemoryReservation.Available(device.DeviceKey, 15));
+        Assert.True(cache.Unload(job.Key));
+    }
+}

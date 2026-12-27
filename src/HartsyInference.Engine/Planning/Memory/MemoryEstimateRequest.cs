@@ -14,6 +14,9 @@ namespace HartsyInference.Engine.Planning.Memory;
 public readonly record struct MemoryEstimateRequest(int Width, int Height, int? Frames = null, int Batch = 1,
     VramOverrides? Vram = null)
 {
+    /// <summary>Whether transcription also runs the speaker encoder.</summary>
+    public bool Diarization { get; init; }
+
     /// <summary>Text work to size. A missing request uses assumed defaults.</summary>
     public Requests.TextRequest? Text { get; init; }
 
