@@ -120,6 +120,39 @@ public sealed unsafe partial class MiniMaxH3Transformer
         {
             throw new NotSupportedException("Duo role embeddings are disabled upstream and are not ported; refusing rather than ignoring them.");
         }
+        return ForwardPacked(backend, layout, mode, refinerGroups, textStates, videoRows, audioRows, times, chunkRowsOverride, null);
+    }
+
+    /// <summary>One endpoint-conditioned JiT-World velocity prediction. Input video rows are the box control,
+    /// target, then optional first frame. Only the target goes through the output head.</summary>
+    internal Tensor ForwardJitWorld(IBackend backend, JitWorldBlock block, Tensor text, Tensor video, Tensor audio,
+        float time, float audioTime = 1f, int? chunkRowsOverride = null)
+    {
+        ArgumentNullException.ThrowIfNull(block);
+        if (!(time >= 0 && time <= 1)) throw new ArgumentOutOfRangeException(nameof(time));
+        if (!(audioTime >= 0 && audioTime <= 1)) throw new ArgumentOutOfRangeException(nameof(audioTime));
+        if (_config.UseAdalnCurves || DuoAdalnTimes.Count > 0)
+            throw new NotSupportedException("JiT-World requires the original H3 time embedder and block projections.");
+        DuoLayout layout = block.Layout;
+        CheckRows(text, layout.TextRows.Length, _config.TextDim, nameof(text));
+        CheckRows(video, layout.VideoRows.Length, _config.VideoPatchDim, nameof(video));
+        CheckRows(audio, layout.AudioRows.Length, _config.AudioChannels, nameof(audio));
+        return ForwardPacked(backend, layout, DuoAttentionMode.Causal, block.Prompts, text, video, audio,
+            [1f, 0.999f, audioTime, time], chunkRowsOverride, block).Video;
+
+        static void CheckRows(Tensor tensor, int rows, int cols, string name)
+        {
+            ArgumentNullException.ThrowIfNull(tensor, name);
+            if (tensor.Shape != new TensorShape(rows, cols) || tensor.DType != DType.F32)
+                throw new ArgumentException($"Expected F32 [{rows}, {cols}].", name);
+        }
+    }
+
+    private (Tensor Video, Tensor? Audio) ForwardPacked(IBackend backend, DuoLayout layout, DuoAttentionMode mode,
+        IReadOnlyList<DuoGroup> refinerGroups, Tensor textStates, Tensor videoRows, Tensor? audioRows,
+        float[] times, int? chunkRowsOverride, JitWorldBlock? scene)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
         ValidateDuoInputs(layout, refinerGroups, (int)textStates.Shape[0], videoRows, audioRows, times.Length);
         if (chunkRowsOverride is int forcedRows)
         {
@@ -137,12 +170,12 @@ public sealed unsafe partial class MiniMaxH3Transformer
         (long freeBytes, _) = backend.GetVramInfo();
         int chunkRows = chunkRowsOverride ?? MiniMaxH3ChunkPolicy.ResolveChunkRows(seq, _config, BodyDType, freeBytes, backend);
         DuoRoute route = ResolveDuoRoute(seq, chunkRows);
-        IReadOnlyList<DuoMaskRect> rects = DuoMask.Build(layout.Groups, layout.Groups, mode);
+        IReadOnlyList<DuoMaskRect> rects = scene?.Attention ?? DuoMask.Build(layout.Groups, layout.Groups, mode);
         DuoAttentionBias.ValidateRows(rects, seq, seq);
         using Tensor? bias = route.Tiled ? null : DuoDeviceWindow.Upload(new TensorShape(seq, seq), DuoAttentionBias.BuildRows(rects, seq, 0, seq, seq));
         using DuoTileMasks? tiles = route.Tiled ? new DuoTileMasks(rects, seq) : null;
         BlockAttention attention = route.Tiled ? BlockAttention.Tiled(tiles!.Tile) : BlockAttention.Dense(bias!);
-        using Tensor tEmb = BuildTimeEmbedding(backend, times);
+        using Tensor tEmb = scene is null ? BuildTimeEmbedding(backend, times) : JitWorldEmbedding(backend, times);
         using Tensor modIndex = BuildDuoModulationIndex(layout);
         (float[] cosValues, float[] sinValues) = DuoRope.Tables(layout.Positions, headDim);
         using Tensor cos = DuoDeviceWindow.Upload(new TensorShape(seq, headDim), cosValues);
@@ -158,11 +191,34 @@ public sealed unsafe partial class MiniMaxH3Transformer
             }
 
             // norm_out and the output heads: shared with the cached forward.
-            return DuoHead(backend, stream, tEmb, layout, times.Length, audioCount > 0);
+            return DuoHead(backend, stream, tEmb, layout, times.Length, scene is null && audioCount > 0, scene?.OutputRows);
         }
         finally
         {
             stream.Dispose();
+        }
+    }
+
+    /// <summary>The frozen delta embedder is a copy of the time embedder. Only the last (target) time
+    /// changes to the clean endpoint. Blend after the nonlinear projections.</summary>
+    private Tensor JitWorldEmbedding(IBackend backend, float[] times)
+    {
+        float[] endpoint = (float[])times.Clone();
+        endpoint[^1] = 1f;
+        using Tensor current = BuildTimeEmbedding(backend, times);
+        using Tensor clean = BuildTimeEmbedding(backend, endpoint);
+        backend.Scale(current, current, 0.75f);
+        backend.Scale(clean, clean, 0.25f);
+        Tensor result = new Tensor(current.Shape, DType.F32);
+        try
+        {
+            backend.Add(result, current, clean);
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
         }
     }
 
