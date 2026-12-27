@@ -45,6 +45,21 @@ public sealed class WorldService : IWorldService, IDisposable
         _onLoad = onLoad;
     }
 
+    /// <inheritdoc/>
+    public async Task RenderJitWorldAsync(JitWorldRequest request, Action<JitWorldOutput> publish,
+        CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(publish);
+        cancel.ThrowIfCancellationRequested();
+        using IDisposable lease = await _executionLease.AcquireAsync(cancel).ConfigureAwait(false);
+        await Task.Run(() =>
+        {
+            JitWorldRenderer.Validate(request, cancel);
+            JitWorldRenderer.Render(_engine.Backend, request, publish, _runLedger, cancel);
+        }, cancel).ConfigureAwait(false);
+    }
+
     /// <summary>Models held by the load cache. Each keeps its load phase owned until this service is disposed, so the count is the
     /// retained-cache figure, not a leak.</summary>
     internal int RetainedModelCount

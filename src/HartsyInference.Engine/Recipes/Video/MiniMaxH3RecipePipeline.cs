@@ -2749,7 +2749,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     }
 
     /// <summary>Two interleaved-RGB24 frames as the <c>[2, 3, H, W]</c> stack in [0, 1] that fills one temporal patch.</summary>
-    private static unsafe Tensor RgbPairToTensor(byte[] first, byte[] second, int width, int height)
+    internal static unsafe Tensor RgbPairToTensor(byte[] first, byte[] second, int width, int height)
     {
         Tensor outT = new Tensor(new TensorShape(2, 3, height, width), DType.F32);
         float* p = (float*)outT.DataPointer;

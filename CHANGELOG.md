@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.545
+
+- Added recorded JiT-World scenes to the engine's world service.
+
 ## alpha.544
 
 - Added JiT-World continuation with a previous clean block and up to two older scene references.
