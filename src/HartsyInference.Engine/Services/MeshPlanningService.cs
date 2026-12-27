@@ -78,6 +78,11 @@ public sealed class MeshPlanningService : IMeshPlanningService
             else if (memory.Verdict == MemoryFitVerdict.Unknown && _memory.RequiresMeshFit(resolved.Memory))
                 issues.Add(UnsupportedMemory(memory.Reason));
         }
+        catch (MeshCheckpointReadException ex)
+        {
+            issues.Add(new MeshPlanIssue { Code = "mesh.model.unreadable", Severity = MeshPlanIssueSeverity.Error, Message = ex.Message });
+            memory = new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = Core.Memory.Vram.VramTier.Auto, Reason = ex.Message };
+        }
         catch (ArgumentOutOfRangeException ex) when (ex.ParamName == "grid")
         {
             // The request validator may have stopped at a missing input before it reached the grid.

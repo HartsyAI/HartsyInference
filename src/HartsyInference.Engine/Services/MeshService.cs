@@ -347,6 +347,7 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
                 loaded.ShapeGate?.Wait(cancel);
                 try
                 {
+                    using IDisposable? device = loaded.ShapeGate is null ? null : MeshDeviceLease.Acquire(_engine.Backend, cancel);
                     Hunyuan3DHostProfile? retained = loaded.ShapeProfile;
                     using MemoryReservation? workspace = retained?.Reserve(_engine.HostMemoryProbe(),
                         MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory), cancel, cached: true,
@@ -1301,11 +1302,16 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
         if (!File.Exists(path) && !Directory.Exists(path)) return null;
         try
         {
-            return Hunyuan3DHostProfile.Read(path, FlashVdmVaeDirectory(spec)) is { } profile ? (profile, false) : null;
+            return Hunyuan3DHostProfile.ReadForAdmission(path, FlashVdmVaeDirectory(spec)) is { } profile ? (profile, false) : null;
         }
         catch (FileNotFoundException)
         {
             return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or FormatException or OverflowException
+            or UnsupportedModelException || ex.GetType() == typeof(HartsyInferenceException))
+        {
+            throw new MeshCheckpointReadException(ex);
         }
     }
 
@@ -1337,7 +1343,7 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
                 {
                     cancel.ThrowIfCancellationRequested();
                     Hunyuan3DShapeFiles files = Hunyuan3DShapeFiles.Resolve(spec.LocalPath, FlashVdmVaeDirectory(spec));
-                    Hunyuan3DHostProfile? profile = Hunyuan3DHostProfile.Read(files);
+                    Hunyuan3DHostProfile? profile = Hunyuan3DHostProfile.ReadForAdmission(files);
                     // Matting, a wait behind another loader or a changed checkpoint can invalidate the preview.
                     using MemoryReservation? lease = profile?.Reserve(_engine.HostMemoryProbe(),
                         MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory), cancel, cached: false,
