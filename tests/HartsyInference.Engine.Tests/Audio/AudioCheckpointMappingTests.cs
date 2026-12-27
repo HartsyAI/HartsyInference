@@ -27,7 +27,9 @@ public sealed class AudioCheckpointMappingTests : IDisposable
     {
         string path = Environment.GetEnvironmentVariable("HARTSY_BARK_STANDIN_BIN")!;
         string vocab = Environment.GetEnvironmentVariable("HARTSY_BARK_VOCAB")!;
-        long bytes = new FileInfo(path).Length;
+        // The stand-in may be a symlink. Measure the mapped target, as MmapHandle.OpenRead does.
+        long bytes;
+        using (FileStream source = File.OpenRead(path)) bytes = source.Length;
         long baseline = MmapHandle.LiveMappedBytes;
         for (int cycle = 0; cycle < 2; cycle++)
         {
@@ -83,6 +85,118 @@ public sealed class AudioCheckpointMappingTests : IDisposable
         {
             File.Delete(path);
             Directory.Delete(folder);
+        }
+    }
+
+    [Fact]
+    public async Task CorruptShardClosesEveryMappingAndOnlyAnIncompleteSetFallsBack()
+    {
+        using IDisposable local = DownloadPermission.LocalOnly();
+        string repo = $"hartsy-tests/bark-shards-{Guid.NewGuid():N}";
+        string folder = AudioModelCache.GetRepoDirectory(repo, "tts");
+        string index = Path.Combine(folder, "model.safetensors.index.json");
+        string first = Path.Combine(folder, "first.safetensors");
+        string second = Path.Combine(folder, "second.safetensors");
+        string fallback = Path.Combine(folder, "pytorch_model.bin");
+        try
+        {
+            File.WriteAllText(index, """{"weight_map":{"semantic.a":"first.safetensors","semantic.b":"second.safetensors"}}""");
+            WriteSafeTensors(first);
+            File.WriteAllBytes(second, [1, 2, 3]);
+            WriteSafeTensors(fallback);
+            long baseline = MmapHandle.LiveMappedBytes;
+            await Assert.ThrowsAsync<HartsyInferenceException>(() => AudioCheckpoints.LoadAsync(repo, "tts", default));
+            Assert.Equal(baseline, MmapHandle.LiveMappedBytes);
+
+            File.Delete(second);
+            (IReadOnlyDictionary<string, Tensor> weights, IDisposable[] loaders) =
+                await AudioCheckpoints.LoadAsync(repo, "tts", default, ["semantic."]);
+            try
+            {
+                Assert.Equal(fallback, Assert.IsType<SafeTensorsLoader>(Assert.Single(loaders)).FilePath);
+                Assert.Equal(Marker, Assert.Single(weights).Key);
+                Assert.Equal(baseline + new FileInfo(fallback).Length, MmapHandle.LiveMappedBytes);
+            }
+            finally
+            {
+                foreach (IDisposable loader in loaders) loader.Dispose();
+            }
+            Assert.Equal(baseline, MmapHandle.LiveMappedBytes);
+        }
+        finally
+        {
+            File.Delete(index);
+            File.Delete(first);
+            File.Delete(second);
+            File.Delete(fallback);
+            Directory.Delete(folder);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedOrCancelledFetchClosesEarlierShardsBeforeReturning(bool cancelled)
+    {
+        using CancellationTokenSource stop = new();
+        string first = Path.Combine(_root.FullName, "first.safetensors");
+        WriteSafeTensors(first);
+        long baseline = MmapHandle.LiveMappedBytes;
+        async Task<string> Fetch(string shard, CancellationToken token)
+        {
+            Assert.Equal(stop.Token, token);
+            if (shard == "first") return first;
+            await Task.Yield();
+            Assert.Equal(baseline + new FileInfo(first).Length, MmapHandle.LiveMappedBytes);
+            if (!cancelled) throw new FileNotFoundException(shard);
+            stop.Cancel();
+            // An already cached path can be returned even after cancellation.
+            return first;
+        }
+
+        Task Load() => AudioCheckpoints.LoadShardsAsync(["first", "second"], ["semantic."], stop.Token, Fetch);
+        if (cancelled)
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(Load);
+        else
+            await Assert.ThrowsAsync<FileNotFoundException>(Load);
+        Assert.Equal(baseline, MmapHandle.LiveMappedBytes);
+    }
+
+    [Fact]
+    public async Task DuplicateComponentKeysReleaseBothShardMappings()
+    {
+        string first = Path.Combine(_root.FullName, "first.safetensors");
+        string second = Path.Combine(_root.FullName, "second.safetensors");
+        WriteSafeTensors(first);
+        WriteSafeTensors(second);
+        long baseline = MmapHandle.LiveMappedBytes;
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            AudioCheckpoints.LoadShardsAsync([first, second], null, default, rejectDuplicateKeys: true));
+        Assert.Equal(baseline, MmapHandle.LiveMappedBytes);
+    }
+
+    [Fact]
+    public async Task BarkConstructionFailureClosesAllTransferredShards()
+    {
+        string first = Path.Combine(_root.FullName, "first.safetensors");
+        string second = Path.Combine(_root.FullName, "second.safetensors");
+        WriteSafeTensors(first);
+        using Tensor weight = new(new TensorShape(1), DType.F32);
+        SafeTensorsWriter.Save(second, new Dictionary<string, Tensor> { ["coarse_acoustics.marker"] = weight });
+        (IReadOnlyDictionary<string, Tensor> weights, IDisposable[] loaders) =
+            await AudioCheckpoints.LoadShardsAsync([first, second], null, default);
+        try
+        {
+            MmapHandle[] mappings = [.. MappedFilePages.Of(weights.Values).Select(range => range.Mapping).Distinct()];
+            Assert.Equal(2, mappings.Length);
+            Assert.All(mappings, mapping => Assert.False(mapping.IsDisposed));
+            string missing = Path.Combine(_root.FullName, "missing-vocab.txt");
+            Assert.Throws<FileNotFoundException>(() => BarkTtsModel.CreateRunner(missing, weights, loaders));
+            Assert.All(mappings, mapping => Assert.True(mapping.IsDisposed));
+        }
+        finally
+        {
+            foreach (IDisposable loader in loaders) loader.Dispose();
         }
     }
 

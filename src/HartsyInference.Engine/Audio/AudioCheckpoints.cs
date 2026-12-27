@@ -17,7 +17,9 @@ internal static class AudioCheckpoints
         IReadOnlyList<string>? keyPrefixes = null)
     {
         // Local first: a complete checkpoint already on disk loads with no request at all.
-        (IReadOnlyDictionary<string, Tensor> Dict, IDisposable[] Loaders)? local = TryLoadLocal(repo, category, keyPrefixes);
+        cancel.ThrowIfCancellationRequested();
+        (IReadOnlyDictionary<string, Tensor> Dict, IDisposable[] Loaders)? local =
+            await TryLoadLocalAsync(repo, category, keyPrefixes, cancel).ConfigureAwait(false);
         if (local is not null)
         {
             return local.Value;
@@ -37,24 +39,13 @@ internal static class AudioCheckpoints
         {
             string indexPath = await AudioModelCache.GetAsync(repo, "model.safetensors.index.json", category, ct: cancel).ConfigureAwait(false);
             HashSet<string> shards = ReadShardNames(indexPath, keyPrefixes);
-            Dictionary<string, Tensor> merged = new Dictionary<string, Tensor>(StringComparer.Ordinal);
-            List<IDisposable> loaders = [];
-            foreach (string shard in shards)
-            {
-                string shardPath = await AudioModelCache.GetAsync(repo, shard, category, ct: cancel).ConfigureAwait(false);
-                SafeTensorsLoader shardLoader = new SafeTensorsLoader();
-                shardLoader.Load(shardPath);
-                loaders.Add(shardLoader);
-                foreach (KeyValuePair<string, Tensor> entry in FilterByPrefix(shardLoader.GetAllTensors(), keyPrefixes))
-                {
-                    merged[entry.Key] = entry.Value;
-                }
-            }
-            return (merged, [.. loaders]);
+            return await LoadShardsAsync(shards, keyPrefixes, cancel,
+                (shard, ct) => AudioModelCache.GetAsync(repo, shard, category, ct: ct)).ConfigureAwait(false);
         }
         catch (FileNotFoundException ex)
         {
-            Logs.Debug($"[Audio] '{repo}' has no safetensors shard index ({ex.Message}); falling back to pytorch_model.bin.");
+            cancel.ThrowIfCancellationRequested();
+            Logs.Debug($"[Audio] '{repo}' has an incomplete or missing safetensors shard set ({ex.Message}). Trying pytorch_model.bin.");
         }
 
         string binPath = await AudioModelCache.GetAsync(repo, "pytorch_model.bin", category, ct: cancel).ConfigureAwait(false);
@@ -64,8 +55,8 @@ internal static class AudioCheckpoints
     /// <summary>Loads from local files only, in <see cref="LoadAsync"/>'s order: single-file safetensors, then a
     /// sharded set with every shard present, then a pickle. Returns null when no candidate is complete, so the
     /// caller falls through to the network. An index with a missing shard is not complete.</summary>
-    private static (IReadOnlyDictionary<string, Tensor> Dict, IDisposable[] Loaders)? TryLoadLocal(
-        string repo, string category, IReadOnlyList<string>? keyPrefixes)
+    private static async ValueTask<(IReadOnlyDictionary<string, Tensor> Dict, IDisposable[] Loaders)?> TryLoadLocalAsync(
+        string repo, string category, IReadOnlyList<string>? keyPrefixes, CancellationToken cancel)
     {
         string? single = AudioModelCache.TryGetLocal(repo, "model.safetensors", category);
         if (single is not null)
@@ -80,6 +71,7 @@ internal static class AudioCheckpoints
             bool complete = true;
             foreach (string shard in ReadShardNames(indexPath, keyPrefixes))
             {
+                cancel.ThrowIfCancellationRequested();
                 string? shardPath = AudioModelCache.TryGetLocal(repo, shard, category);
                 if (shardPath is null)
                 {
@@ -90,36 +82,48 @@ internal static class AudioCheckpoints
             }
             if (complete)
             {
-                Dictionary<string, Tensor> merged = new Dictionary<string, Tensor>(StringComparer.Ordinal);
-                List<IDisposable> loaders = [];
-                try
-                {
-                    foreach (string shardPath in shardPaths)
-                    {
-                        SafeTensorsLoader shardLoader = new SafeTensorsLoader();
-                        shardLoader.Load(shardPath);
-                        loaders.Add(shardLoader);
-                        foreach (KeyValuePair<string, Tensor> entry in FilterByPrefix(shardLoader.GetAllTensors(), keyPrefixes))
-                        {
-                            merged[entry.Key] = entry.Value;
-                        }
-                    }
-                }
-                catch
-                {
-                    // A later shard failed: release the mmaps already opened before the error propagates.
-                    foreach (IDisposable opened in loaders)
-                    {
-                        opened.Dispose();
-                    }
-                    throw;
-                }
-                return (merged, [.. loaders]);
+                return await LoadShardsAsync(shardPaths, keyPrefixes, cancel).ConfigureAwait(false);
             }
         }
 
         string? bin = AudioModelCache.TryGetLocal(repo, "pytorch_model.bin", category);
         return bin is null ? null : LoadRetainedFile(bin, keyPrefixes);
+    }
+
+    /// <summary>Open local paths or fetch the named shards in turn. Transfer ownership only once the
+    /// entire set is ready, so even a fallback to another format starts with the old mappings closed.</summary>
+    internal static async Task<(IReadOnlyDictionary<string, Tensor> Dict, IDisposable[] Loaders)> LoadShardsAsync(
+        IEnumerable<string> shards, IReadOnlyList<string>? keyPrefixes, CancellationToken cancel,
+        Func<string, CancellationToken, Task<string>>? fetch = null, bool rejectDuplicateKeys = false)
+    {
+        Dictionary<string, Tensor> merged = new(StringComparer.Ordinal);
+        List<IDisposable> loaders = [];
+        try
+        {
+            foreach (string shard in shards)
+            {
+                cancel.ThrowIfCancellationRequested();
+                string path = fetch is null ? shard : await fetch(shard, cancel).ConfigureAwait(false);
+                cancel.ThrowIfCancellationRequested();
+                SafeTensorsLoader loader = new();
+                // Load opens the mapping before parsing the header. Include the failing shard in rollback.
+                loaders.Add(loader);
+                loader.Load(path);
+                foreach (KeyValuePair<string, Tensor> entry in FilterByPrefix(loader.GetAllTensors(), keyPrefixes))
+                {
+                    // Component checkpoints require unique names. Root checkpoint indexes historically take the last value.
+                    if (rejectDuplicateKeys) merged.Add(entry.Key, entry.Value);
+                    else merged[entry.Key] = entry.Value;
+                }
+            }
+            cancel.ThrowIfCancellationRequested();
+            return (merged, [.. loaders]);
+        }
+        catch
+        {
+            foreach (IDisposable loader in loaders) loader.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Runners using LoadAsync retain the loader for as long as they read the weights. A converted
@@ -221,29 +225,10 @@ internal static class AudioCheckpoints
         string repo, string subfolder, string category, CancellationToken cancel)
     {
         IReadOnlyList<AudioModelFile> files = await ResolveSubfolderFilesAsync(repo, subfolder, category, cancel).ConfigureAwait(false);
-        Dictionary<string, Tensor> merged = new(StringComparer.Ordinal);
-        List<IDisposable> loaders = [];
-        try
-        {
-            foreach (AudioModelFile file in files)
-            {
-                if (file.Name.EndsWith(".index.json", StringComparison.Ordinal)) continue;
-                string path = await AudioModelCache.GetAsync(repo, file.Name, category, ct: cancel).ConfigureAwait(false);
-                SafeTensorsLoader loader = new();
-                loaders.Add(loader);
-                loader.Load(path);
-                foreach (KeyValuePair<string, Tensor> entry in loader.GetAllTensors())
-                {
-                    merged.Add(entry.Key, entry.Value);
-                }
-            }
-            return (merged, [.. loaders]);
-        }
-        catch
-        {
-            foreach (IDisposable loader in loaders) loader.Dispose();
-            throw;
-        }
+        IEnumerable<string> shards = files.Select(static file => file.Name)
+            .Where(static name => !name.EndsWith(".index.json", StringComparison.Ordinal));
+        return await LoadShardsAsync(shards, null, cancel,
+            (name, ct) => AudioModelCache.GetAsync(repo, name, category, ct: ct), rejectDuplicateKeys: true).ConfigureAwait(false);
     }
 
     /// <summary>Direct consumers retain their original ownership contract. Only a safetensors suffix borrows storage.</summary>
