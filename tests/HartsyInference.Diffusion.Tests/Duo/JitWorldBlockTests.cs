@@ -59,6 +59,45 @@ public sealed class JitWorldBlockTests
     }
 
     [Fact]
+    public void FourStepSamplingUsesDataVelocityAndFreshNoiseWithoutChangingInputs()
+    {
+        JitWorldBlock block = new JitWorldBlock([2], [1, 1], [], 1, false, 2, 2);
+        using CpuBackend backend = new CpuBackend();
+        using MiniMaxH3Transformer model = Transformer();
+        using Tensor text = MakeTensor(new TensorShape(2, TextDim), Values(31, 2 * TextDim));
+        using Tensor audio = MakeTensor(new TensorShape(2, AudioIn), Values(33, 2 * AudioIn));
+        TensorShape shape = new TensorShape(5, VideoIn);
+        using Tensor boxes = MakeTensor(shape, Values(32, 5 * VideoIn));
+        using Tensor first = MakeTensor(shape, Values(55, 5 * VideoIn));
+        using Tensor second = MakeTensor(shape, Values(56, 5 * VideoIn));
+        using Tensor third = MakeTensor(shape, Values(57, 5 * VideoIn));
+        using Tensor fourth = MakeTensor(shape, Values(58, 5 * VideoIn));
+        Tensor[] noise = [first, second, third, fourth];
+        float[] expected = first.AsSpan<float>().ToArray();
+        float[] time = [0f, 1f - 0.9f, 0.25f, 0.5f];
+        using Tensor input = new Tensor(new TensorShape(10, VideoIn), DType.F32);
+        boxes.AsSpan<float>().CopyTo(input.AsSpan<float>());
+        for (int i = 0; i < time.Length; i++)
+        {
+            expected.CopyTo(input.AsSpan<float>()[expected.Length..]);
+            using Tensor velocity = model.ForwardJitWorld(backend, block, text, input, audio, time[i]);
+            for (int j = 0; j < expected.Length; j++)
+            {
+                expected[j] += (1 - time[i]) * velocity.AsSpan<float>()[j];
+                if (i < 3)
+                    expected[j] = time[i + 1] * expected[j] + (1 - time[i + 1]) * noise[i + 1].AsSpan<float>()[j];
+            }
+        }
+        using Tensor got = JitWorldSampler.Sample(backend, model, block, text, boxes, audio, null, noise);
+        for (int i = 0; i < expected.Length; i++)
+            Assert.InRange(MathF.Abs(expected[i] - got.AsSpan<float>()[i]), 0f, 1e-5f);
+        Assert.Equal(Values(55, 5 * VideoIn), first.AsSpan<float>().ToArray());
+        Assert.Throws<ArgumentException>(() => JitWorldSampler.Sample(backend, model, block, text, boxes, audio, null, noise[..3]));
+        Assert.Throws<OperationCanceledException>(() =>
+            JitWorldSampler.Sample(backend, model, block, text, boxes, audio, null, noise, new CancellationToken(true)));
+    }
+
+    [Fact]
     public void EmptySceneNeedsNoLabelOrMemoryRows()
     {
         JitWorldBlock block = new JitWorldBlock([1], [1], [], 1, false);

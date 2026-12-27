@@ -126,9 +126,10 @@ public sealed unsafe partial class MiniMaxH3Transformer
     /// <summary>One endpoint-conditioned JiT-World velocity prediction. Input video rows are the box control,
     /// target, then optional first frame. Only the target goes through the output head.</summary>
     internal Tensor ForwardJitWorld(IBackend backend, JitWorldBlock block, Tensor text, Tensor video, Tensor audio,
-        float time, float audioTime = 1f, int? chunkRowsOverride = null)
+        float time, float audioTime = 1f, int? chunkRowsOverride = null, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(block);
+        cancel.ThrowIfCancellationRequested();
         if (!(time >= 0 && time <= 1)) throw new ArgumentOutOfRangeException(nameof(time));
         if (!(audioTime >= 0 && audioTime <= 1)) throw new ArgumentOutOfRangeException(nameof(audioTime));
         if (_config.UseAdalnCurves || DuoAdalnTimes.Count > 0)
@@ -138,7 +139,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
         CheckRows(video, layout.VideoRows.Length, _config.VideoPatchDim, nameof(video));
         CheckRows(audio, layout.AudioRows.Length, _config.AudioChannels, nameof(audio));
         return ForwardPacked(backend, layout, DuoAttentionMode.Causal, block.Prompts, text, video, audio,
-            [1f, 0.999f, audioTime, time], chunkRowsOverride, block).Video;
+            [1f, 0.999f, audioTime, time], chunkRowsOverride, block, cancel).Video;
 
         static void CheckRows(Tensor tensor, int rows, int cols, string name)
         {
@@ -150,7 +151,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
 
     private (Tensor Video, Tensor? Audio) ForwardPacked(IBackend backend, DuoLayout layout, DuoAttentionMode mode,
         IReadOnlyList<DuoGroup> refinerGroups, Tensor textStates, Tensor videoRows, Tensor? audioRows,
-        float[] times, int? chunkRowsOverride, JitWorldBlock? scene)
+        float[] times, int? chunkRowsOverride, JitWorldBlock? scene, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ValidateDuoInputs(layout, refinerGroups, (int)textStates.Shape[0], videoRows, audioRows, times.Length);
@@ -187,6 +188,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
         {
             for (int i = 0; i < _config.NumLayers; i++)
             {
+                cancel.ThrowIfCancellationRequested();
                 ForwardNamedBlock(backend, ref stream, tEmb, modIndex, cos, sin, $"blocks.{i}", route.ChunkRows, attention, adalnRows);
             }
 
