@@ -71,6 +71,7 @@ public sealed class SpeechMemoryEndpointTests : IAsyncLifetime
         Assert.Equal(voice, first.Voice);
         Assert.Equal(voice, second.Voice);
         Assert.Equal(voice, forecast.Voice);
+        Assert.Null(forecast.SpeechText);
         foreach (MemoryPolicy? policy in new[] { first.Memory, second.Memory, forecast.Memory })
         {
             Assert.NotNull(policy);
@@ -79,6 +80,26 @@ public sealed class SpeechMemoryEndpointTests : IAsyncLifetime
             Assert.Equal("unload", policy.Retention);
             Assert.Equal("4GiB", policy.RamLimit);
         }
+    }
+
+    [Fact]
+    public async Task SpeechPreviewForwardsTheUtteranceOnlyForSpeechAndNeverEchoesIt()
+    {
+        const string path = "/v1/native/memory/plan", speechText = "Ready.  Testing.";
+        using HttpResponseMessage other = await _http.PostAsJsonAsync(path,
+            new { model = "whisper:tiny", modality = "transcribe", speechText });
+        Assert.Equal(HttpStatusCode.BadRequest, other.StatusCode);
+        Assert.DoesNotContain(speechText, await other.Content.ReadAsStringAsync());
+        Assert.Null(_planner.Request);
+        using HttpResponseMessage preview = await _http.PostAsJsonAsync(path,
+            new { model = "kyutaitts", modality = "speech", speechText, voice = "voice-donations/0a67_enhanced.wav" });
+        Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+        Assert.DoesNotContain(speechText, await preview.Content.ReadAsStringAsync());
+        MemoryEstimateRequest estimate = Assert.IsType<MemoryEstimateRequest>(_planner.Request);
+        Assert.Equal(speechText, estimate.SpeechText);
+        Assert.Equal("voice-donations/0a67_enhanced.wav", estimate.Voice);
+        Assert.Null(estimate.Text);
+        Assert.Null(_speech.Request);
     }
 
     [Fact]

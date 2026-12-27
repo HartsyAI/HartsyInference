@@ -153,6 +153,7 @@ Both `/v1/native/music` and `/v1/native/music/stream` accept `request.memory`, f
 
 ```shell
 hartsy memory plan --modality speech -m piper --voice en_US-joe-medium --backend cpu --verbose
+hartsy memory plan "Ready." --modality speech -m kyutaitts:1.6b-en-fr --backend cpu --verbose
 hartsy speak "Ready." -m piper --voice en_US-joe-medium --backend cpu --multi-gpu off --retention unload
 ```
 
@@ -160,7 +161,11 @@ For a GPU runner, use `--backend cuda:1 --devices cuda:1 --multi-gpu off` to sel
 
 Send `request.memory` to `/v1/native/speech` or `hartsy.memory` to `/v1/audio/speech`. The preview at `/v1/native/memory/plan` accepts `{"modality":"speech","model":"piper","voice":"en_US-joe-medium","memory":{"retention":"unload"}}`. Buffered and streamed speech use the same policy. Unload requires an unpinned runner. Release any live synthesizer lease before requesting it. Duplex sessions stay pinned for their lifetime.
 
-The CPU Piper preview inspects the selected local voice only. Native ONNX loading temporarily holds the source buffer alongside owned initializers. A converted F32 safetensors voice uses mapped storage. Later casts and the synthesis workspace are unpriced, so a sufficient load budget still returns `Unknown`. Speech runners reject hard host limits, GPU memory guarantees on GPU paths, forced prefetch and disabled storage. Other speech families have no checkpoint forecast yet.
+The CPU Piper preview inspects the selected local voice only. Native ONNX loading temporarily holds the source buffer alongside owned initializers. A converted F32 safetensors voice uses mapped storage. Later casts and the synthesis workspace are unpriced, so a sufficient load budget still returns `Unknown`.
+
+For Kyutai TTS 1.6B on CPU, send `{"modality":"speech","model":"kyutaitts:1.6b-en-fr","speechText":"Ready."}` to the preview endpoint. Add `voice` to select a different local speaker. The preview reads the backbone and Mimi headers, separates file mappings from private weights and checks the speaker copy. Supplying the utterance lets the local tokenizer schedule frames and size conditioning and attention caches. Without it, these allocations are omitted. A warm request uses the loaded tokenizer and pays only for new allocations. A pinned synthesizer checks each utterance separately.
+
+Known allocations above a Kyutai RAM limit return `Infeasible`. A smaller minimum still gives `Unknown` because codec output, streaming queues and other workspaces are incompletely measured. Execution checks RAM and commit again before conversion, speaker allocation, generation and bulk decode. Speech cannot enforce a hard host limit across the full run. GPU memory guarantees on GPU paths, forced prefetch and disabled storage are also unsupported.
 
 ### Batch transcription
 

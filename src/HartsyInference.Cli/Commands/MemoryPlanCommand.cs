@@ -17,7 +17,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
     public sealed class Settings : TextSamplingCliSettings
     {
         [CommandArgument(0, "[prompt]")]
-        [Description("Text to include in the context estimate.")]
+        [Description("Text for context estimation or the utterance for a Kyutai speech preview.")]
         public string? Prompt { get; init; }
 
         [CommandOption("-m|--model")]
@@ -151,7 +151,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             if (Prefetch is not null && Modality is not (Modality.Text or Modality.Image or Modality.Video))
                 throw new ArgumentException("Only text, image and video support --prefetch.");
             TextRequest? text = null;
-            bool hasInput = Prompt is not null || Image.Length > 0 || MessagesFile is not null;
+            bool hasInput = (Prompt is not null && Modality != Modality.Speech) || Image.Length > 0 || MessagesFile is not null;
             if (hasInput || MaxTokens is not null || Device is not null || Placement is not null || CacheWeightCasts is not null
                 || Thinking is not null || NoThinking || SystemPrompt is not null || HasSamplingOptions)
             {
@@ -180,6 +180,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
                 Text = text,
                 Memory = policy,
                 Voice = Voice,
+                SpeechText = Modality == Modality.Speech ? Prompt : null,
                 VisionMode = vision,
                 Threshold = Threshold,
                 Duration = Duration,
@@ -240,6 +241,10 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             + $"Available RAM is {Size(audio.AvailableHostBytes)} and available commit is {Size(audio.AvailableCommitBytes)}.";
         yield return $"Cold weights use {Size(audio.ColdMappedBytes)} mapped and {Size(audio.MaterializedBytes)} private. "
             + $"The temporary source buffer uses {Size(audio.SourceBufferBytes)}.";
+        if (!audio.Cached && audio.LoadScratchBytes > 0)
+            yield return $"Weight conversion uses {Size(audio.LoadScratchBytes)} of scratch space before decoding.";
+        if (audio.VoiceBytes > 0) yield return $"The selected voice needs {Size(audio.VoiceBytes)} of additional RAM.";
+        if (audio.SpeechFrames is int frames) yield return $"The speech schedule allows up to {frames} frames.";
         if (audio.DecodeCacheBytes > 0) yield return $"One decode window uses {Size(audio.DecodeCacheBytes)}.";
         if (audio.Device != "cpu")
             yield return $"Device target needs {Size(audio.RequiredDeviceBytes)} including {Size(audio.ReservedDeviceBytes)} reserve. "

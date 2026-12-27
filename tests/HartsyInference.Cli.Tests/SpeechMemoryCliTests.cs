@@ -46,6 +46,23 @@ public sealed class SpeechMemoryCliTests
     }
 
     [Fact]
+    public void VerboseSpeechPreviewShowsTheFrameBudgetAndOnlyNewAllocations()
+    {
+        AudioMemoryPlan audio = new("cpu", false, 1000, 200, 100, 500, 500, 500, 0, null, 0, null, 0)
+        {
+            VoiceBytes = 64, LoadScratchBytes = 300, SpeechFrames = 41,
+        };
+        string cold = string.Join('\n', MemoryPlanCommand.DescribeAudio(audio));
+        Assert.Contains("300 B of scratch", cold);
+        Assert.Contains("64 B of additional RAM", cold);
+        Assert.Contains("41 frames", cold);
+        string warm = string.Join('\n', MemoryPlanCommand.DescribeAudio(audio with { Cached = true, RequiredHostBytes = 100, VoiceBytes = 0 }));
+        Assert.DoesNotContain("scratch", warm);
+        Assert.DoesNotContain("selected voice", warm);
+        Assert.Contains("41 frames", warm);
+    }
+
+    [Fact]
     public void SpeakAndPlanCarryVoiceAndTheSameDeviceAndMemoryControls()
     {
         string[] options = ["-m", "pockettts", "-b", "cuda", "--voice", "alba", "--devices", "cuda:3",
@@ -66,6 +83,23 @@ public sealed class SpeechMemoryCliTests
             Assert.Equal("4GiB", memory.RamLimit);
             Assert.Equal("512MiB", memory.VramReserve);
         }
+    }
+
+    [Fact]
+    public void SpeechPreviewKeepsTheUtteranceSeparateFromChatParameters()
+    {
+        const string utterance = "Prêt.  Ready.";
+        string[] options = ["--modality", "speech", "-m", "kyutaitts", "--voice", "voice-donations/0a67_enhanced.wav"];
+        MemoryEstimateRequest plan = Parse<MemoryPlanCommand.Settings>("plan", [utterance, .. options]).Estimate();
+        Assert.Equal(utterance, plan.SpeechText);
+        Assert.Equal("voice-donations/0a67_enhanced.wav", plan.Voice);
+        Assert.Null(plan.Text);
+        Assert.Null(Parse<MemoryPlanCommand.Settings>("plan", options).Estimate().SpeechText);
+        Assert.Throws<ArgumentException>(() => Parse<MemoryPlanCommand.Settings>("plan", [utterance, .. options, "--max-tokens", "8"]).Estimate());
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { Modality = Modality.Transcribe, Prompt = utterance }.Estimate());
+        MemoryEstimateRequest chat = new MemoryPlanCommand.Settings { Prompt = utterance }.Estimate();
+        Assert.NotNull(chat.Text);
+        Assert.Null(chat.SpeechText);
     }
 
     [Fact]

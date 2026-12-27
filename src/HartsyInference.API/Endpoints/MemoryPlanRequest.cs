@@ -20,6 +20,9 @@ public sealed class MemoryPlanRequest
     /// <summary>Built-in speech voice. Omit for the selected model's default.</summary>
     public string? Voice { get; init; }
 
+    /// <summary>Optional utterance for estimating Kyutai speech decode memory.</summary>
+    public string? SpeechText { get; init; }
+
     /// <summary>BiRefNet operation, Matting or BackgroundRemoval. Omit for the default matte.</summary>
     public VisionMode? VisionMode { get; init; }
 
@@ -78,6 +81,8 @@ public sealed class MemoryPlanRequest
             throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
         if (Voice is not null && Modality != Modality.Speech)
             throw new ArgumentException("Voice requires a speech preview.");
+        if (SpeechText is not null && Modality != Modality.Speech)
+            throw new ArgumentException("speechText requires a speech preview.");
         if (VisionMode is { } mode && (Modality != Modality.Vision ||
             mode is not (Engine.Requests.VisionMode.Matting or Engine.Requests.VisionMode.BackgroundRemoval)))
             throw new ArgumentException("visionMode requires a BiRefNet vision preview with Matting or BackgroundRemoval.");
@@ -107,6 +112,7 @@ public sealed class MemoryPlanRequest
             Text = text,
             Memory = text?.Memory ?? Memory,
             Voice = Voice,
+            SpeechText = SpeechText,
             VisionMode = VisionMode,
             Threshold = Threshold,
             GridResolution = GridResolution ?? 0,
