@@ -1916,25 +1916,19 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
 
         public IEnumerable<Tensor> EnumerateWeights(bool includeRedundantSplits = true)
         {
-            // REDUNDANT SPLIT ORIGINALS (whose load-time fused copies serve every single-sequence decode
-            // and prefill path) are enumerated LAST, and the device-residency preloader excludes them
-            // outright (includeRedundantSplits: false) — on GLM-4 the duplicated gate/up + q/k splits are
-            // ~2.9 GB that crowded real weights out of residency (43.8 → 27.9 tok/s via per-token graph
-            // memcpy nodes). Their one consumer (the batch scheduler's split-projection path on
-            // mixed-dtype layers) lazily auto-promotes them on first use instead.
+            // Partial Q+K fusion is decode-only. Both multi-token prefill and batched decode need the originals.
             bool qkvFused = _qkvW is not null;
-            bool qkFused = _qkW is not null;
             bool gluFused = _gateUpW is not null;
             Tensor?[] primary = [_inNorm, _postNorm, _postAttnNorm, _postFfnNorm, _normBias, _postNormBias, _parFfnNorm, _parFfnNormBias,
-                qkvFused || qkFused ? null : _qW, _qB, qkvFused || qkFused ? null : _kW, _kB, qkvFused ? null : _vW, _vB, _oW, _oB,
+                qkvFused ? null : _qW, _qB, qkvFused ? null : _kW, _kB, qkvFused ? null : _vW, _vB, _oW, _oB,
                 _qkvW, _qkvB, _qkW, _qkB, _qNorm, _kNorm, _qNormBias, _kNormBias, _sink, _idxQW, _idxKW, _idxQNorm, _idxKNorm, _alibiSlopes, _vNormOnes,
                 _kvAProj, _kvANorm, _kvBProj, _qAProj, _qANorm, _qBProj,
                 gluFused ? null : _gateW, _gateB, gluFused ? null : _upW, _upB, _gateUpW, _gateUpB, _downW, _downB,
                 _pleInpGate, _pleProj, _plePostNorm, _ffnPreNorm2, _ffnPostNorm1, _ffnPostNorm2, _moeGateInpScale,
                 _attnGateW, _headNormOnes, _attnAlpha, _attnBeta, _ffnAlpha, _ffnBeta, _postFfnOnes];
-            bool viewSplits = _qkvSplitsAreViews;
-            Tensor?[] redundant = [qkvFused || qkFused ? (viewSplits ? null : _qW) : null, qkvFused || qkFused ? (viewSplits ? null : _kW) : null,
-                qkvFused ? (viewSplits ? null : _vW) : null, gluFused ? _gateW : null, gluFused ? _upW : null];
+            bool splitQkv = qkvFused && !_qkvSplitsAreViews;
+            Tensor?[] redundant = [splitQkv ? _qW : null, splitQkv ? _kW : null, splitQkv ? _vW : null,
+                gluFused ? _gateW : null, gluFused ? _upW : null];
             foreach (Tensor? t in primary) if (t is not null) yield return t;
             if (_moe is not null) foreach (Tensor t in _moe.EnumerateWeights()) yield return t;
             if (_crossAttn is not null) foreach (Tensor t in _crossAttn.EnumerateWeights()) yield return t;

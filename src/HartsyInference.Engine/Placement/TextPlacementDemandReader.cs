@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends.Cpu.Moe;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Qwen4;
@@ -50,9 +51,9 @@ public static class TextPlacementDemandReader
         string arch = meta.GetString("general.architecture") ?? "";
         TextTensorInfo[] tensors = [.. probe.Descriptors.Values.Select(static d => new TextTensorInfo(d.Name, d.DType, d.Shape.ElementCount, d.Shape.Rank > 0 ? d.Shape[0] : 0))];
         bool qwen4 = arch == SsmLanguageModel.Qwen4GgufArchitecture;
-        TextPlacementDemand demand = FromHeader(tensors,
+        TextPlacementDemand demand = ReadHeader(tensors,
             key => qwen4 && key == Qwen4CompressRatioKey ? Qwen4Config.GgufIndexerCompressRatio(meta) : ReadInteger(meta, $"{arch}.{key}"),
-            contextTokens, includeRedundantSplits, kvF16, architecture: arch);
+            contextTokens, includeRedundantSplits, kvF16, arch, out Dictionary<int, long> requiredCopies);
         bool generic = !SsmLanguageModel.IsSsmArchitecture(arch);
         if (generic && demand.LayerCount is > 0 and <= 65536)
         {
@@ -65,7 +66,6 @@ public static class TextPlacementDemandReader
                 string name = tensor.Name;
                 // GenericTransformer adds absolute position rows on the host before entering the first stage.
                 if (name is "per_layer_token_embd.weight" or "position_embd.weight" || (separateHead && name == "token_embd.weight")) continue;
-                // EnumerateStageWeightGroups uploads fused groups without retaining the original projections.
                 long bytes = TransformerBytes(tensor, TransformerType(tensor));
                 if (name is "token_embd_norm.weight" or "token_embd_norm.bias")
                     firstStage = checked(firstStage + bytes);
@@ -83,6 +83,8 @@ public static class TextPlacementDemandReader
             // The embedding norm belongs to stage zero, but it cannot stand in for a missing block zero.
             if (validBlocks && layers.All(static bytes => bytes > 0))
             {
+                foreach ((int layer, long copies) in requiredCopies)
+                    layers[layer] = checked(layers[layer] + copies);
                 layers[0] = checked(layers[0] + firstStage);
                 demand = demand with { LayerBytes = layers, HeadBytes = head };
             }
@@ -101,7 +103,11 @@ public static class TextPlacementDemandReader
     /// <c>block_count</c>. <paramref name="architecture"/> is the checkpoint's architecture name when the caller knows it; without it
     /// qwen4exp is recognized by its <c>hyper_connection.count</c> metadata key.</summary>
     public static TextPlacementDemand FromHeader(IReadOnlyCollection<TextTensorInfo> tensors, Func<string, long?> archValue,
-        int contextTokens, bool includeRedundantSplits, bool kvF16, string? architecture = null)
+        int contextTokens, bool includeRedundantSplits, bool kvF16, string? architecture = null) =>
+        ReadHeader(tensors, archValue, contextTokens, includeRedundantSplits, kvF16, architecture, out _);
+
+    private static TextPlacementDemand ReadHeader(IReadOnlyCollection<TextTensorInfo> tensors, Func<string, long?> archValue,
+        int contextTokens, bool includeRedundantSplits, bool kvF16, string? architecture, out Dictionary<int, long> requiredCopies)
     {
         ArgumentNullException.ThrowIfNull(tensors);
         ArgumentNullException.ThrowIfNull(archValue);
@@ -116,6 +122,8 @@ public static class TextPlacementDemandReader
         WeightCastProfile.Builder? casts = generic && trunkLayers is > 0 and <= 65536
             ? new(trunkLayers, fuse: true, grouped: (archValue("expert_group_count") ?? 0) == 0
                 && MoeFeedForward.HostRunsExpertActivation(GgufConfigFactory.MoeExpertActivation(architecture!))) : null;
+        requiredCopies = [];
+        Dictionary<string, TextTensorInfo> projections = new(StringComparer.Ordinal);
         long dense = 0, experts = 0;
         Dictionary<string, long>? expertLayers = null;
         long largestStack = 0;
@@ -145,8 +153,20 @@ public static class TextPlacementDemandReader
                 }
                 continue;
             }
-            dense += bytes;
-            if (includeRedundantSplits && IsFusedSource(t.Name)) dense += bytes;
+            dense = checked(dense + bytes);
+            if (generic)
+            {
+                if (IsFusedSource(t.Name) || t.Name.Contains(".attn_qkv.", StringComparison.Ordinal)
+                    || t.Name.EndsWith(".bias", StringComparison.Ordinal)) projections[t.Name] = t;
+            }
+            else if (includeRedundantSplits && IsFusedSource(t.Name)) dense = checked(dense + bytes);
+        }
+        foreach (TextTensorInfo projection in projections.Values)
+        {
+            if (!WeightCastProfile.TryLayer(projection.Name, out int layer, out int dot)) continue;
+            (long required, long optional) = ProjectionCopies(projections, projection, layer, projection.Name[(dot + 1)..], architecture!);
+            if (required > 0) requiredCopies[layer] = checked(requiredCopies.GetValueOrDefault(layer) + required);
+            dense = checked(dense + required + (includeRedundantSplits ? optional : 0));
         }
 
         string? hostReason = ExpertsHostReason(tensors, archValue);
@@ -274,6 +294,47 @@ public static class TextPlacementDemandReader
     /// <summary>Whether <paramref name="name"/> is a qwen4exp block's key projection, which only its full-attention layers have.</summary>
     internal static bool IsQwen4AttentionKey(string name) =>
         name.StartsWith("blk.", StringComparison.Ordinal) && name.EndsWith(".attn_k.weight", StringComparison.Ordinal);
+
+    /// <summary>Counts extra copies after GgufLanguageModel splits checkpoint stacks and GenericTransformer fuses compatible rows.</summary>
+    private static (long Required, long Optional) ProjectionCopies(Dictionary<string, TextTensorInfo> tensors, TextTensorInfo source,
+        int layer, string key, string architecture)
+    {
+        if (key == "ffn_up.weight")
+        {
+            DType up = TransformerType(source);
+            long bytes = TransformerBytes(source, up);
+            if (architecture is "phi3" or "glm4") return (0, bytes);
+            if (tensors.TryGetValue($"blk.{layer}.ffn_gate.weight", out TextTensorInfo gate) && TransformerType(gate) == up)
+            {
+                long fusedBias = tensors.TryGetValue($"blk.{layer}.ffn_gate.bias", out TextTensorInfo gateBias)
+                    && tensors.TryGetValue($"blk.{layer}.ffn_up.bias", out TextTensorInfo upBias)
+                    ? checked((gateBias.Elements + upBias.Elements) * sizeof(float)) : 0;
+                return (fusedBias, checked(bytes + TransformerBytes(gate, up)));
+            }
+            return default;
+        }
+        if (key == "attn_qkv.weight" && architecture is "phi3" or "gpt2" or "bloom" or "gptneox")
+            return (0, TransformerBytes(source, TransformerType(source)));
+        if (key == "attn_qkv.bias" && architecture is "gpt2" or "bloom" or "gptneox")
+            return (checked(source.Elements * sizeof(float)), 0);
+        if (key != "attn_q.weight") return default;
+        // Full QKV replaces its individual matrices. Partial QK is only used for single-token decode.
+        TextTensorInfo q = source;
+        string prefix = $"blk.{layer}.attn_";
+        if (!tensors.TryGetValue(prefix + "k.weight", out TextTensorInfo k)
+            || !tensors.TryGetValue(prefix + "v.weight", out TextTensorInfo v)) return default;
+        DType type = TransformerType(q);
+        if (type != TransformerType(k)) return default;
+        bool full = type == TransformerType(v);
+        if (!full && !EngineKnobs.QkFusion.Value) return default;
+        // The preloader lists a fused bias alongside its original vectors in both modes.
+        bool hasV = tensors.TryGetValue(prefix + "v.bias", out TextTensorInfo vb);
+        long bias = tensors.TryGetValue(prefix + "q.bias", out TextTensorInfo qb)
+            && tensors.TryGetValue(prefix + "k.bias", out TextTensorInfo kb) && (!full || hasV)
+            ? checked((qb.Elements + kb.Elements + (full ? vb.Elements : 0)) * sizeof(float)) : 0;
+        long fused = checked(TransformerBytes(q, type) + TransformerBytes(k, type) + (full ? TransformerBytes(v, type) : 0));
+        return full ? (bias, fused) : (checked(bias + fused), 0);
+    }
 
     private static long TransformerBytes(TextTensorInfo tensor, DType type) =>
         type.IsQuantized ? type.ComputeByteCount(tensor.Elements) : checked(tensor.Elements * type.SizeInBytes);
