@@ -61,7 +61,7 @@ Preview, reuse, replacement and lease checks now compare absolute checkpoint pat
 | Decision | Server policy applies before lookup. CUDA Clef-2 GGUF uses its own backend on the selected ordinal. Cache limits apply to expert VRAM and retained host copies. Unload uses a transient pipeline and isolates GPU preloads. Directory models can read host rows or defer uploads even after preload. | [Local tiny Clef-2 retention](VERIFICATION.md#clef-2-decision-retention-and-qwen4-gates) and model-free policy coverage. No hard peak budgets, forced resident placement, split or guaranteed storage-free path. Repeated live CUDA decisions need deployment measurements. |
 | Live MOSS-VL | The session keeps its slot through loop shutdown. With unload enabled, cleanup acquires the device gates before releasing the model and preserves active leases. | Model-free tests. Live video and GPU timing remain open. |
 | Directory checkpoints and specialized GGUF loaders | Directory preview and load check the same policy before reuse or eviction. DeepSeek retains its dedicated host plan. Unsupported hard limits on unprofiled paths are refused. | Model-specific byte profiles for the remaining directory loaders, tensor parallelism and nonhybrid Vulkan. |
-| Speech synthesis | CLI, native and compatible HTTP calls pass the device and retention policy. CPU Piper checks one local voice against RAM and commit. CPU Kyutai TTS 1.6B checks the DSM backbone, Mimi, speaker and scheduled caches, then bulk decode for actual frames. Warm and pinned calls reuse weights and reacquire per-call room. | Piper covers ONNX initializers, source buffer and mapped F32 stand-ins. Kyutai requires matching local headers, speaker and tokenizer for a request estimate. Both remain minimums. Other families, streaming buffers, full synthesis and GPU peaks are unprofiled. |
+| Speech synthesis | CLI, native and compatible HTTP calls pass the device and retention policy. CPU Piper checks one local voice against RAM and commit. CPU Kyutai TTS 1.6B checks the DSM backbone, Mimi, speaker and scheduled caches, then bulk decode for actual frames or each streaming chunk including KV growth. Warm and pinned calls reuse weights and reacquire per-call room. A Kyutai switch can release eligible idle audio weights, then rechecks actual RAM and commit. | Piper covers ONNX initializers, source buffer and mapped F32 stand-ins. Kyutai requires matching local headers, speaker and tokenizer for a request estimate. Both remain minimums. Other families, streaming buffers, full synthesis and GPU peaks are unprofiled. |
 | Batch transcription | Whisper and DistilWhisper use local tensor headers to separate mapped weights, converted weights, tied storage and decoder caches. Admission on warm hits charges missing uploads and another decode window. The native request can narrow the engine policy. | The device credit uses a free-memory delta that other activity can affect. The waveform, alignment and forward workspace are unprofiled. A partial fit remains unknown. Capped GPU jobs reject unprofiled diarization, score checkpoints or missing Whisper inventories. |
 | Hunyuan3D Part | Host admission checks F32 convolution and MLP copies. CPU also reserves the peak of head preparation and mask prediction and retires claims as the buffers become live. [Component measurements](VERIFICATION.md#hunyuan3d-part-on-cpu) matched masks, scores and native byte counts at the tested sizes. | The full 400-prompt CPU retry exported a one-part GLB after 60 min 41 s. GPU execution, segmentation quality and the full process forecast remain unverified. |
 | Hunyuan3D-2 Flux shape | The loader and planner select the same shards, DINO, DiT and bundled or FlashVDM decoder. F32 copies count against RAM and commit. The grid, latent buffer and decode workspace have explicit lower bounds. Reuse checks the variant and only claims incremental space. See [measurements](VERIFICATION.md#hunyuan3d-shape-memory). | Complete generation peaks, GPU runs, high-resolution execution, 2.1 PlainDiT private weight accounting and mesh extraction output. The scalar field still sets a minimum on unprofiled layouts. A fitting minimum stays unknown. |
@@ -89,11 +89,11 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | Core | 1,216 | 2 |
 | ModelAssets | 668 | 4 |
 | LLM | 2,058 | 15 |
-| Engine | 4,123 | 34 |
-| API | 378 | 10 |
-| CLI | 309 | 9 |
-| Diffusion | 1,831 | 20 |
-| Audio | 1,190 | 21 |
+| Engine | 4,188 | 34 |
+| API | 379 | 10 |
+| CLI | 311 | 9 |
+| Diffusion | 1,835 | 20 |
+| Audio | 1,199 | 21 |
 | ThreeD | 1,513 | 1 |
 | Vision | 232 | 1 |
 | Vision.Dinov3 | 55 | 0 |
@@ -101,7 +101,7 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | World | 93 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **13,766** | **117** |
+| **Total** | **13,847** | **117** |
 
 In the Windows rerun the Voice test folder initially lacked its runtime assembly and two CLI subprocess tests lacked the CLI runtime configuration. Rebuilding and staging the full dependencies fixed both. A Duo fixture could exhaust its simulated context on an idle poll before the first turn. The corrected fixture passed five isolated replays and the Engine suite. The CPU diffusion run hid both GPU backends, so the Vulkan BF16 widening case skipped. Skips and preliminary harness failures are excluded from the pass count.
 

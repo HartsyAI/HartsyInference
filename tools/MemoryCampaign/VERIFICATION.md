@@ -449,6 +449,36 @@ test-host overhead, inference workspace and masks. A checkpoint minimum cannot p
 releases the pending charge for each live input and loaded checkpoint before forwarding, preserving the pending
 preprocessing allocation. Mask packing is checked separately when the result count is known.
 
+### Kyutai TTS 1.6B CPU admission on December 27
+
+The offline CLI at `41d2b9160`, `337ef4379` and `be11649eb` inspected the local BF16 DSM backbone, F32 Mimi and default speaker for
+`kyutaitts:1.6b-en-fr`. The 4,068,366,276 mapped bytes are separate from 7,416,807,424 private bytes for converted
+or copied weights. The transposed speaker adds 256,000 private bytes. These are predictions from the headers.
+
+| Preview input | Scheduled frames | Conditioning and caches (bytes) | Private minimum (bytes) |
+| --- | ---: | ---: | ---: |
+| No utterance supplied | Unknown | Omitted | 7,417,063,424 |
+| One word | 32 | 179,208,192 | 7,596,271,616 |
+| Eleven words | 122 | 202,260,480 | 7,619,323,904 |
+
+All three previews returned `Unknown` for the full peak. With a 1 GiB limit, the one-word preview returned
+`Infeasible` and the seeded speech command refused the same 7,596,271,616-byte minimum before loading. It exited
+with code 1 and wrote no WAV. This check does not measure synthesis or performance. The local GPU and RAID were
+occupied by another benchmark. No full speech run is counted here.
+
+An initial mock left the permutation output untouched and reported zero native bytes for cross attention. The corrected
+mock writes the output. The CPU self cache also allocates lazily. Its constructor leaves the counter unchanged.
+A five-row F32 CPU cache adds 81,920 bytes at each layer’s first append and returns to baseline on disposal.
+The engine retires the self-cache claim after the first complete step. A second
+claim can use the remaining room during streaming. The codec tail test forces low RAM and commit before a late chunk and
+checks that the first chunk is delivered only once. A separate opt-in integration test uses `HARTSY_KYUTAI_TTS_DSM`
+pointing to the local DSM file with its matching Mimi and tokenizer alongside it to measure native and mapped
+bytes at load and disposal.
+
+Model-free switch tests inject full, partial and zero releases from idle runners. The host window resamples
+when another engine retires a reservation during a free-memory probe. The switch and concurrent admission
+tests use synthetic readings. They do not establish an OS working-set reduction.
+
 ### Local CPU header and refusal checks at d04f51f4f
 
 The offline .NET 10 CLI read the existing checkpoints on Windows with CUDA and Vulkan disabled. These figures are forecasts. The four generation commands below used a 1 GiB RAM limit and all stopped at admission with exit code 1, without creating an output file.
