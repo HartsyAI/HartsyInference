@@ -7,7 +7,7 @@ result per case, including preflight refusals. Completion counts deduplicate
 """
 
 import argparse
-from collections import namedtuple
+from collections import Counter, namedtuple
 import csv
 import json
 from pathlib import Path
@@ -127,17 +127,26 @@ def modality_coverage(catalog, rows):
     return dict(sorted(totals.items()))
 
 
+def untried_by_resolution(catalog, resolutions, rows):
+    """Split the untouched keys by the original resolver state, after merging explicit replays."""
+    attempted = {(r.Modality, r.Model, r.CatalogVariant) for r in rows}
+    return Counter(resolutions[key] for key, status in catalog.items()
+                   if status == "unexecuted" and key not in attempted)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directories", type=Path, nargs="*", default=DEFAULTS)
     args = parser.parse_args()
     with (HERE / "COVERAGE.csv").open(encoding="utf-8-sig", newline="") as source:
         catalog = {}
+        resolutions = {}
         for row in csv.DictReader(source):
             key = row["Modality"], row["Model"], row["Variant"]
             if key in catalog:
                 raise ValueError("Duplicate original catalog key.")
             catalog[key] = row["WorktreeCLI"]
+            resolutions[key] = row["Resolution"]
     rows, pending = summarize(catalog, args.directories)
     if not rows:
         parser.error("No finished cases found. Previous report left intact.")
@@ -150,6 +159,8 @@ def main():
     print(f"Completed {len(passed)}/{len(rows)} reported attempts. {pending} case directories lack results.")
     print(f"{len(set(passed))} distinct completed keys, {len(set(passed) - prior)} newly completed.")
     print(f"Original {len(prior)}/{len(catalog)}. Combined {len(prior.union(passed))}/{len(catalog)}.")
+    for resolution, total in sorted(untried_by_resolution(catalog, resolutions, rows).items()):
+        print(f"Untried ({resolution}) = {total}")
     print("Modality | Completed | Unsuccessful | Preflight only | Untried | Total")
     for modality, counts in modality_coverage(catalog, rows).items():
         print(modality, *counts, sum(counts), sep=" | ")

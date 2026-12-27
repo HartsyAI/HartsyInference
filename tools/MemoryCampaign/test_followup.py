@@ -35,6 +35,10 @@ class FollowupTests(unittest.TestCase):
             "Vision": [0, 0, 0, 1],
         })
 
+        resolutions = {key: "unresolved" for key in catalog}
+        resolutions["Vision", "seg", ""] = "catalog path"
+        self.assertEqual(followup.untried_by_resolution(catalog, resolutions, rows), {"catalog path": 1})
+
     def test_unverified_output_is_never_a_completed_run(self):
         for code, outputs in ((None, ["file"]), (1, ["file"]), (0, [])):
             with self.assertRaises(ValueError):

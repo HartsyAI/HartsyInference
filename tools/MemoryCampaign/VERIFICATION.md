@@ -275,7 +275,7 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 The [case report](FOLLOWUP.csv) covers 189 recorded attempts. Of those, 88 finished with an output, 95 could not start under host pressure, four stopped when available RAM dropped during a run, and two timed out. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 40 distinct catalog keys, including 24 without a completed CLI run in the original snapshot. Combined coverage is 58 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
-The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Untried includes keys without a resolved local checkpoint. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
+The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 245 untried keys, the original scanner found 39 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
 | Modality | Output | Unsuccessful | Preflight only | Untried | Total |
 |---|---:|---:|---:|---:|---:|
