@@ -45,10 +45,12 @@ def fingerprint(build, work):
     settings.update(Backend=work.get("Backend", "cpu"), TimeoutSeconds=work.get("TimeoutSeconds", 600))
     if work.get("HostGuard") is not None:
         guard = dict(MinimumRamMiB=2048, MinimumCommitMiB=2048, LaunchRamMiB=None,
-                     LaunchCommitMiB=None, WaitSeconds=0)
+                     LaunchCommitMiB=None, WaitSeconds=0, MaximumProcessMiB=None)
         if work["HostGuard"].keys() - guard.keys():
             raise ValueError("Unknown HostGuard field.")
         guard.update(work["HostGuard"])
+        if guard["MaximumProcessMiB"] is None:
+            del guard["MaximumProcessMiB"]
         settings["HostGuard"] = guard
     compact = json.dumps(settings, separators=(",", ":"), ensure_ascii=False)
     compact = compact.replace('\\"', r'\u0022')

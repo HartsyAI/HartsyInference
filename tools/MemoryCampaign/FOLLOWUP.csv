@@ -21,6 +21,7 @@ mesh13b,case-D4EBDFA55A3B45D6,Mesh,hunyuan3d-mini,,,timeout,completed,249856,116
 additional,case-215B65C4F757BAA4,Mesh,hunyuan3d-mv,,,unexecuted,host-unavailable,,,7712018432,31036964864
 idle,case-9413E01614B1924C,Mesh,hunyuan3d-mv,,,unexecuted,host-unavailable,,,17632464896,38649802752
 part13p,case-52784056B4654730,Mesh,hunyuan3d-part,,,unexecuted,timeout,1800162,3992629248,20096892928,39112855552
+part16p,case-EB49B94E471E457B,Mesh,hunyuan3d-part,,,unexecuted,completed,3641164,4044324864,21055836160,40319131648
 additional,case-FD9EB05CA41D10BE,Mesh,hunyuan3d-turbo,,,unexecuted,host-unavailable,,,7709921280,31034900480
 idle,case-C4DD72EDED0FCCBD,Mesh,hunyuan3d-turbo,,,unexecuted,host-unavailable,,,12904681472,32264425472
 ab9u-branch1,case-63483FA35F3B4CC9,Signal,universal-brain-base,,,completed,completed,1511,562778112,14739984384,32835227648

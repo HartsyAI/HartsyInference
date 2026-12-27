@@ -103,7 +103,8 @@ Add an optional `HostGuard` object to each workload. These example thresholds al
     "LaunchCommitMiB": 17408,
     "MinimumRamMiB": 6656,
     "MinimumCommitMiB": 8704,
-    "WaitSeconds": 180
+    "WaitSeconds": 180,
+    "MaximumProcessMiB": 8192
   }
 }
 ```
@@ -111,6 +112,8 @@ Add an optional `HostGuard` object to each workload. These example thresholds al
 The running floors default to 2,048 MiB and cannot be lower. Launch thresholds default to their corresponding floors and can only be higher. Free RAM uses the engine's host reading, including Linux cgroup constraints. Windows also checks available commit without page-file growth. Other systems skip the commit check. An unavailable reading on an applicable system blocks launch or stops the worker.
 
 Admission waits up to `WaitSeconds` (default zero), checking once a second. The case timeout starts separately after admission. During execution the runner checks the running floors every 200 ms. It cannot prevent allocations between samples. Only the worker's process tree is stopped. Re-run the same campaign when more room is available.
+
+Optional `MaximumProcessMiB` takes a positive integer. At each sample the runner also checks the CLI worker's peak working set and private bytes. If either reaches the threshold, the runner stops that worker with status `process-limit`, even when host memory is plentiful. The limit applies to each reading separately. The report records the threshold in MiB and the observed peaks in bytes as `PeakWorkingSet` and `SampledPrivateBytes`. Sampling can miss short spikes or stop after an overshoot. Omitting the field leaves the check disabled and preserves earlier case fingerprints, including those with other guard settings.
 
 `result.json` includes `WaitMilliseconds`, the final `LaunchCheck` and any `StopCheck`. Each reading gives free RAM and commit in bytes and whether commit applies. Status names begin with `host-` for RAM or `commit-` for commit. A suffix of `unavailable` means the launch threshold was missed, `pressure` means a running floor was crossed and `unknown` means the reading was missing.
 

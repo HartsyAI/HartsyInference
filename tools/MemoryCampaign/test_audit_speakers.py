@@ -78,6 +78,18 @@ class SpeakerAuditTests(unittest.TestCase):
         self.assertNotEqual(self.folder(original), self.folder(dict(original, HostGuard={"LaunchRamMiB": 4608})))
         self.assertNotEqual(self.folder(original), self.folder(self.work("alba")))
 
+    def test_optional_process_limit_preserves_old_guard_fingerprint(self):
+        # No file stamps, so the pre-change fingerprint is stable across machines.
+        work = dict(Model="pockettts", Modality="Speech", Root="models", Files=[],
+                    Arguments=["speak", "Ready."], Extension=".wav")
+        def key(**guard):
+            return speakers.fingerprint("fixture", dict(work, HostGuard=dict(LaunchRamMiB=4608, **guard)))
+
+        self.assertEqual(key(), "6FF985D521E23289A449413A3D7215AC6E2DEE8903F68AF50DD7BE17AE944453")
+        self.assertEqual(key(), key(MaximumProcessMiB=None))
+        self.assertNotEqual(key(), key(MaximumProcessMiB=8192))
+        self.assertNotEqual(key(MaximumProcessMiB=4096), key(MaximumProcessMiB=8192))
+
     def test_preflight_and_untrusted_report(self):
         work = self.work("anna")
         path = self.record(work, [0, 1])

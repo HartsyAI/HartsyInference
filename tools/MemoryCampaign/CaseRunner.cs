@@ -89,11 +89,11 @@ internal static class CaseRunner
 
     private static async Task<Observation> ExecuteAsync(string cli, Workload work, string folder, CancellationToken cancel)
     {
-        Observation row = new(work.Modality, work.Model, work.Backend);
+        HostGuard guard = work.HostGuard ?? DefaultGuard;
+        Observation row = new(work.Modality, work.Model, work.Backend) { MaximumProcessMiB = guard.MaximumProcessMiB };
         string[] missing = [.. work.Files.Where(path => !File.Exists(path))];
         if (missing.Length > 0 || !Directory.Exists(work.Root))
             return row with { Status = "missing-assets", Missing = missing };
-        HostGuard guard = work.HostGuard ?? DefaultGuard;
         Stopwatch wait = Stopwatch.StartNew();
         while (true)
         {
@@ -140,7 +140,9 @@ internal static class CaseRunner
                 {
                     break;
                 }
-                if (watch.Elapsed.TotalSeconds >= work.TimeoutSeconds) stop = "timeout";
+                if (guard.MaximumProcessMiB is int limit && Math.Max(peakRam, peakPrivate) >= ((long)limit << 20))
+                    stop = "process-limit";
+                else if (watch.Elapsed.TotalSeconds >= work.TimeoutSeconds) stop = "timeout";
                 HostSample room = HostSample.Read();
                 stop ??= guard.Check(room, launch: false);
                 if (stop is not null)
@@ -183,13 +185,16 @@ internal sealed record Workload(string Modality, string Model, string Root, stri
     string Backend = "cpu", int TimeoutSeconds = 600,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] HostGuard? HostGuard = null);
 
-/// <summary>Minimum free memory for a case. A larger launch threshold can allow for the worker's own allocations.</summary>
+/// <summary>Minimum free memory for a case and an optional stop threshold for the worker itself.</summary>
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 internal sealed record HostGuard(int MinimumRamMiB = 2048, int MinimumCommitMiB = 2048,
-    int? LaunchRamMiB = null, int? LaunchCommitMiB = null, int WaitSeconds = 0)
+    int? LaunchRamMiB = null, int? LaunchCommitMiB = null, int WaitSeconds = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? MaximumProcessMiB = null)
 {
     public void Validate()
     {
+        if (MaximumProcessMiB is <= 0)
+            throw new InvalidDataException("HostGuard.MaximumProcessMiB must be positive when set.");
         if (WaitSeconds < 0 || MinimumRamMiB < 2048 || MinimumCommitMiB < 2048
             || LaunchRamMiB < MinimumRamMiB || LaunchCommitMiB < MinimumCommitMiB)
             throw new InvalidDataException("HostGuard requires nonnegative wait time and launch thresholds at least as high as the running floors (2048 MiB minimum).");
@@ -228,6 +233,8 @@ internal sealed record Observation(string Modality, string Model, string Backend
     public long Milliseconds { get; init; }
     public long PeakWorkingSet { get; init; }
     public long SampledPrivateBytes { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MaximumProcessMiB { get; init; }
     public string[] Outputs { get; init; } = [];
     public string[] Missing { get; init; } = [];
 }

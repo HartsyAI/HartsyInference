@@ -39,6 +39,18 @@ class FollowupTests(unittest.TestCase):
         resolutions["Vision", "seg", ""] = "catalog path"
         self.assertEqual(followup.untried_by_resolution(catalog, resolutions, rows), {"catalog path": 1})
 
+    def test_process_limit_counts_as_an_unsuccessful_attempt_even_with_output(self):
+        catalog = {("Mesh", "budget3d-idol", ""): "unexecuted"}
+        result = dict(Modality="Mesh", Model="budget3d-idol", Backend="cpu", Status="process-limit",
+                      ExitCode=0, Outputs=["file"], Milliseconds=213, MaximumProcessMiB=8192,
+                      PeakWorkingSet=7 << 30, SampledPrivateBytes=8 << 30)
+        stopped = followup.observation(catalog, "trial", "example", result)
+        self.assertEqual((stopped.Status, stopped.ElapsedMs, stopped.PeakWorkingSetBytes),
+                         ("process-limit", 213, 7 << 30))
+        self.assertEqual(followup.modality_coverage(catalog, [stopped]), {"Mesh": [0, 1, 0, 0]})
+        retry = followup.observation(catalog, "retry", "example", dict(result, Status="completed"))
+        self.assertEqual(followup.modality_coverage(catalog, [stopped, retry]), {"Mesh": [1, 0, 0, 0]})
+
     def test_unverified_output_is_never_a_completed_run(self):
         for code, outputs in ((None, ["file"]), (1, ["file"]), (0, [])):
             with self.assertRaises(ValueError):

@@ -306,6 +306,8 @@ The offline seed-42 run started with 21,178,429,440 RAM bytes and 40,247,971,840
 
 The full P3-SAM worker loaded the local 450,968,044-byte checkpoint and read the Mini replay GLB. It sampled 100,000 surface points with seed 42. The last completed progress event was 6 of 13, after the first 150 of 400 prompts. The three groups of 50 prompts took 524.682, 496.363 and 519.716 s. At the 1,800.162 s timeout it had reached 3,992,629,248 bytes peak working set and 3,516,755,968 sampled private bytes. Available RAM at the stop was 17,741,647,872 bytes, above the 7 GiB floor. There was no segmented GLB.
 
+A retry with three logical processors and a two-hour timeout completed all 400 prompts in 3,641.164 s. It used the same checkpoint, Mini GLB, point count and seed. At launch it had 21,055,836,160 bytes of free physical RAM and 40,319,131,648 bytes of available commit. Peak working set reached 4,044,324,864 bytes and sampled private memory reached 3,563,278,336 bytes. The resulting GLB was 2,280 bytes. It had a single part, 30 finite vertex positions and 56 triangles with valid distinct indices per face. That checks the CPU path through export. A one-part result on a small fixture does not establish segmentation quality. The measured head workspace excludes encoder, labeling and managed allocations, so it is insufficient as a process cap.
+
 The next change removed duplicate managed first-layer weights and biases from the ten MLPs (9,698,304 bytes by header), writes selected columns directly into the tensors and releases the per-point head buffers before labeling. Those buffers depend on both widths in the file. The three first heads use width 512, and five more use 256. With 100,000 points the eight terms, reused work buffers, ones column and logit weights together account for 2,151,215,360 F32 bytes after the first prompt on CPU. That is a tensor count, excluding the encoder, masks, labeling, other weights and runtime. Full-size peak reduction has not been measured.
 
 The before and after CPU builds each loaded 513 tensors, extracted features on the same 6,000-point ellipsoid, then computed all three masks and IoU scores for one prompt. The raw F32 outputs gave identical SHA-256 `04e08336d59829d3ede53c1e154ff0de626283b192e81e3ae08dcc756ea85450`. This checks a component only. The model-free lane injected an allocation failure at each of the six parameter copies and verified release without collection.
@@ -408,7 +410,7 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 201 recorded attempts. Of those, 97 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, three timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 46 distinct catalog keys, including 30 without a completed CLI run in the original snapshot. Combined coverage is 64 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 202 recorded attempts. Of those, 98 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, three timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 47 distinct catalog keys, including 31 without a completed CLI run in the original snapshot. Combined coverage is 65 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
 The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 244 untried keys, the original scanner found 38 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 190 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
@@ -419,7 +421,7 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Fx | 5 | 1 | 0 | 0 | 6 |
 | Image | 1 | 0 | 2 | 53 | 56 |
 | LiveMusic | 0 | 0 | 0 | 1 | 1 |
-| Mesh | 1 | 1 | 4 | 16 | 22 |
+| Mesh | 2 | 0 | 4 | 16 | 22 |
 | Music | 0 | 0 | 0 | 12 | 12 |
 | Restore | 0 | 0 | 0 | 15 | 15 |
 | Signal | 1 | 0 | 0 | 0 | 1 |
@@ -430,7 +432,7 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Vision | 24 | 1 | 0 | 27 | 52 |
 | VoiceConvert | 2 | 0 | 0 | 0 | 2 |
 | World | 0 | 0 | 0 | 7 | 7 |
-| Total | 64 | 3 | 13 | 244 | 324 |
+| Total | 65 | 2 | 13 | 244 | 324 |
 
 Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
 
@@ -625,3 +627,24 @@ The [speaker sweep](SPEAKERS.csv) at `1032b151e` used the existing installed Eng
 |---|---:|---:|---:|---:|
 | PocketTTS | 27 | 3.667 s | 2.100–9.845 s | 678.2 MiB |
 | Kokoro | 28 | 4.850 s | 3.362–10.273 s | 805.8 MiB |
+
+## DA3 decoder and retention on CPU
+
+The six local F32 checkpoints ran through the engine with a synthetic 504 × 14 RGB input. Single-image cases ran cold, warm and after unload. Small, Comfy Small and Base also processed a second distinct image jointly. Every layout returned identical depth arrays across the repeated equivalent calls. Unload returned live native and mapped bytes to their starting values without a collection between calls.
+
+The first measurement showed a cold-only difference of 56,832 bytes on Small, 113,664 on Base and 151,552 on the large models. The interpolated grid has 36 patch positions and a class token. Multiplying those 37 positions by each encoder width and four bytes accounts for the difference. The revised check reads the actual cached grid and counts new positions once across the views. A change of orientation invalidates reuse even at the same area.
+
+After the correction, the incremental prediction equaled the observed maximum of owned tensor bytes plus simultaneous CPU im2col scratch on all 21 calls. File extents are separate. Each entry below gives bytes for one call.
+
+| F32 checkpoint | File mapping | Private weights | Cold one | Warm one | Cold pair | Warm pair |
+|---|---:|---:|---:|---:|---:|---:|
+| Small | 137,248,940 | 9,469,952 | 21,023,936 | 11,497,152 | 24,392,576 | 14,865,792 |
+| Comfy Small | 137,254,980 | 9,469,952 | 21,023,936 | 11,497,152 | 24,392,576 | 14,865,792 |
+| Base | 541,518,028 | 37,806,080 | 59,926,208 | 22,006,464 | 65,675,648 | 27,755,904 |
+| Mono Large | 1,336,734,448 | 0 | 37,884,160 | 37,732,608 | — | — |
+| Metric Large | 1,336,734,448 | 0 | 37,884,160 | 37,732,608 | — | — |
+| Comfy Mono Large | 1,336,748,056 | 0 | 37,884,160 | 37,732,608 | — | — |
+
+These counters exclude managed caches, input decoding, other native scratch, driver memory and allocator overhead. Larger grids, other shapes and GPU execution can peak elsewhere. The overall forecast stays unknown unless the known minimum already exceeds the available budget. This is a service measurement, separate from CLI completion counts.
+
+All 17 targeted HTTP checks passed with the three official Small, Mono and Metric paths set. They covered source-sized depth and camera or mask responses, equal refusal messages for one-byte deficits, unsupported hard caps, server limits, shape-only input rejection, warm previews and explicit unload.
