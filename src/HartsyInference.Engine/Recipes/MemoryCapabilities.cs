@@ -38,4 +38,7 @@ public enum MemoryCapabilities
 
     /// <summary>Quantized weights can stay compressed on device with a transient dequant per call.</summary>
     QuantizedCompute = 256,
+
+    /// <summary>Restricts ComponentPlacement to the text encoder. The VAE stays on the primary backend.</summary>
+    TextEncoderOnly = 512,
 }

@@ -54,11 +54,42 @@ internal static class MemoryDevices
         return gpus;
     }
 
+    /// <summary>Check a fixed engine's actual primary before opening a lazy logical device. A request may
+    /// narrow the allowed devices, but unlike engine construction it cannot retarget an existing engine.</summary>
+    internal static void ValidatePrimary(string selector, MemoryPolicy policy, IBackend? existing,
+        Func<string, string> resolve, Func<int> rankVulkan)
+    {
+        bool restricted = policy.PrimaryDevice is not null || policy.Devices is not null;
+        if (!restricted && policy.Mode != "gpu" && policy.AllowsCpuCompute && policy.AllowsCpuFallback) return;
+
+        string key;
+        if (existing is not null)
+            key = existing.Device.ToString();
+        else
+        {
+            string kind = resolve(selector);
+            if (kind == "vulkan" && !BackendFactory.HasExplicitOrdinal(selector))
+            {
+                if (!restricted) return;
+                // Reject a disallowed API before opening even a Vulkan instance. When the API is
+                // permitted, match the physical device rank the backend will actually select.
+                _ = Primary("vulkan", policy);
+                key = $"vulkan:{rankVulkan()}";
+            }
+            else
+                key = BackendFactory.IsDeviceKind(kind) ? $"{kind}:{BackendFactory.ParseOrdinal(selector)}" : kind;
+        }
+        ValidateSelected(key, policy);
+        if (key == "cpu" && BackendFactory.Kind(selector) == "auto" && !policy.AllowsCpuFallback)
+            throw new ArgumentException("No GPU is available and CPU fallback is disabled.");
+    }
+
     /// <summary>Validate the actual primary device, including the result of Vulkan device ranking.
     /// Policies name ordinals. <see cref="IBackend.DeviceKey"/> can instead be a physical UUID for reservations.</summary>
-    internal static void ValidateBackend(IBackend backend, MemoryPolicy policy)
+    internal static void ValidateBackend(IBackend backend, MemoryPolicy policy) => ValidateSelected(backend.Device.ToString(), policy);
+
+    private static void ValidateSelected(string selector, MemoryPolicy policy)
     {
-        string selector = backend.Device.ToString();
         RequireAllowed(selector, policy);
         if (policy.PrimaryDevice is string primary && primary != selector)
             throw new ArgumentException($"This engine runs on {selector}. Select {primary} when constructing the engine.");

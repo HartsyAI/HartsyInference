@@ -23,6 +23,9 @@ public sealed class MingImageRecipe : IArchitectureRecipe
     public string Name => "ming-image";
 
     /// <inheritdoc/>
+    public MemoryCapabilities MemorySupports => MemoryCapabilities.ComponentPlacement | MemoryCapabilities.TextEncoderOnly;
+
+    /// <inheritdoc/>
     public bool Matches(string familyId) => string.Equals(familyId, "ming-image", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>No composition features in this milestone: the request's optional inputs are refused by name.</summary>

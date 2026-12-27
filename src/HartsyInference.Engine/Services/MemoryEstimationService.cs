@@ -129,12 +129,13 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             && path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
             return Task.FromResult(GgufTextFit(path, request));
 
-        IBackend backend = _engine.Backend;
-        VramPolicy policy = VramPolicyRegistry.Resolve(backend, request.Vram);
         if (spec.Modality == Modality.Mesh)
             return Task.FromResult(AssessMesh(MeshService.IdOf(spec), new MeshRequest { Memory = request.Memory }, request.Vram));
-        MemoryPolicy memory = MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory);
-        PlacementConfig placement = RecipeMemoryAdmission.ForRecipe(_engine.Placement);
+        MemoryPolicy memory = _engine.ResolvePrimaryMemory(request.Memory);
+        IBackend backend = _engine.Backend;
+        VramPolicy policy = VramPolicyRegistry.Resolve(backend, request.Vram);
+        PlacementConfig placement = RecipeMemoryAdmission.EffectivePlacement(_engine.Placement, _engine.PlacementSelector,
+            _engine.BackendSelector, _engine.MemoryPolicy is not null);
         if (_engine.MemoryPolicy is not null || request.Memory is not null)
         {
             placement = RecipeMemoryAdmission.ValidatePlacement(memory, _engine.PlacementSelector, placement,
@@ -233,9 +234,9 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     /// <summary>Whether a 3D request fits this engine's device by the peak recorded for it: <see cref="MemoryFitVerdict.Unknown"/> when the model has no recorded peak or the device reports no memory.</summary>
     internal MemoryFit AssessMesh(string id, MeshRequest request, VramOverrides? vram = null)
     {
+        MemoryPolicy limits = _engine.ResolvePrimaryMemory(request.Memory);
         IBackend backend = _engine.Backend;
         VramTier tier = VramPolicyRegistry.Resolve(backend, vram).Tier;
-        MemoryPolicy limits = MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory);
         if (request.Memory is not null || _engine.MemoryPolicy is not null)
         {
             MemoryDevices.ValidatePlacement(limits, _engine.PlacementSelector, _engine.Placement);
@@ -411,7 +412,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             return static _ => true;
         }
         bool textEncoderAway = RecipeMemoryAdmission.IsOtherDevice(primary, placement.TextEncoderDevice);
-        bool vaeAway = RecipeMemoryAdmission.IsOtherDevice(primary, placement.VaeDevice);
+        bool vaeAway = !capabilities.HasFlag(MemoryCapabilities.TextEncoderOnly)
+            && RecipeMemoryAdmission.IsOtherDevice(primary, placement.VaeDevice);
         return component => component switch
         {
             MemoryComponent.TextEncoder => !textEncoderAway,

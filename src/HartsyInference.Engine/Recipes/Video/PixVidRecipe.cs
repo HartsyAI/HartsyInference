@@ -69,7 +69,8 @@ public sealed class PixVidRecipe : IVideoRecipe
 
     /// <inheritdoc/>
     public MemoryCapabilities MemorySupports =>
-        MemoryCapabilities.BlockStreaming | MemoryCapabilities.Chunking | MemoryCapabilities.PhaseUnload | MemoryCapabilities.ComponentPlacement;
+        MemoryCapabilities.BlockStreaming | MemoryCapabilities.Chunking | MemoryCapabilities.PhaseUnload
+        | MemoryCapabilities.ComponentPlacement | MemoryCapabilities.TextEncoderOnly;
 
     /// <inheritdoc/>
     public bool RefusesUnhonouredPlacements => true;

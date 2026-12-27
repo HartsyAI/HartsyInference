@@ -37,7 +37,10 @@ public sealed class ImagesService : IImagesService
         ImageFeatures supported = _engine.SupportedFeatures(spec);
         request = ResolveAutoInitMode(request, supported);
         if (request.Memory is not null || _engine.MemoryPolicy is not null)
+        {
+            _engine.ResolvePrimaryMemory(request.Memory);
             request = request with { Vram = RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, request.Memory, request.Vram) };
+        }
         RejectUnsupported(spec, request, supported);
         BackgroundRemovalStage.ModelIdFor(request);
         if (PromptUpsamplingStage.IsRequested(request))

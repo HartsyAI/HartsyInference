@@ -32,6 +32,9 @@ public sealed class MossImageRecipe : IArchitectureRecipe
     public string Name => "moss-image";
 
     /// <inheritdoc/>
+    public MemoryCapabilities MemorySupports => MemoryCapabilities.ComponentPlacement;
+
+    /// <inheritdoc/>
     /// <remarks>Boxes are centred absolute pixels, not a 0-1000 grid, so no box form is declared.</remarks>
     public PromptProfile? Prompt { get; } = new()
     {

@@ -4,6 +4,8 @@ using HartsyInference.Cuda;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Image;
+using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Services;
 
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
@@ -55,10 +57,55 @@ public sealed class RecipePlacementAdmissionTests
     {
         PlacementConfig cfg = new() { CfgParallelDevice = "cuda:1", TextEncoderDevice = "cuda", VaeDevice = "cpu" };
         Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.ValidatePlacement(Components, Primary, cfg));
-        // Some working component executors do not declare the optional ComponentPlacement flag.
-        RecipeMemoryAdmission.ValidatePlacement(Components, Primary, cfg with { TextEncoderDevice = "cuda:2" }, MemoryCapabilities.None);
+        Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.ValidatePlacement(Components, Primary,
+            cfg with { TextEncoderDevice = "cuda:2" }, MemoryCapabilities.None));
         PlacementConfig dit = new() { EnableDitSharding = true, ShardDevices = ["cuda:1", "cuda"], VaeDevice = "cuda:2" };
         Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.ValidatePlacement(Layers, Primary, dit, MemoryCapabilities.DitSharding));
+    }
+
+    [Theory]
+    [InlineData("cuda", "cuda:0")]
+    [InlineData("cuda:00", "cuda:0")]
+    [InlineData("cuda:2", "cuda:2")]
+    [InlineData("vulkan:2", "vulkan:2")]
+    public void PrimaryAliasesKeepSingleDeviceLimits(string alias, string primary)
+    {
+        PlacementConfig config = new() { VaeDevice = alias, TextEncoderDevice = alias, CfgParallelDevice = primary };
+        MemoryPolicy memory = new() { VramLimit = "4GiB", VramReserve = "512MiB" };
+        Assert.True(RecipeMemoryAdmission.ValidatePlacement(memory, primary, config).IsSingle);
+        Assert.True(RecipeMemoryAdmission.EffectivePlacement(config, primary, primary, false).IsSingle);
+        Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.ValidatePlacement(Components, primary, config));
+    }
+
+    [Fact]
+    public void ComponentSplitRequiresAnExecutorForTheSelectedRole()
+    {
+        PlacementConfig vae = new() { VaeDevice = "cuda:1" };
+        PlacementConfig encoder = new() { TextEncoderDevice = "cuda:1" };
+        IArchitectureRecipe flux3 = new Flux3Recipe();
+        Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.ValidatePlacement(Components, Primary, vae, flux3.MemorySupports));
+        IArchitectureRecipe sd15 = new Sd15Recipe();
+        Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.ValidatePlacement(Components, Primary, vae, sd15.MemorySupports));
+        Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.ValidatePlacement(Split, Primary, encoder, sd15.MemorySupports));
+        foreach (IArchitectureRecipe recipe in new IArchitectureRecipe[] { new SdxlRecipe(), new MiniMaxH3ImageRecipe(), new MossImageRecipe() })
+        {
+            RecipeMemoryAdmission.ValidatePlacement(Components, Primary, vae, recipe.MemorySupports);
+            RecipeMemoryAdmission.ValidatePlacement(Components, Primary, encoder, recipe.MemorySupports);
+        }
+        MemoryCapabilities[] partial = [new MingImageRecipe().MemorySupports, new PixVidRecipe().MemorySupports,
+            new FastFramesRecipe().MemorySupports];
+        foreach (MemoryCapabilities capabilities in partial)
+        {
+            RecipeMemoryAdmission.ValidatePlacement(Components, Primary, encoder, capabilities);
+            Assert.Throws<NotSupportedException>(() => RecipeMemoryAdmission.ValidatePlacement(Split, Primary, vae, capabilities));
+            PlacementConfig both = encoder with { VaeDevice = "cuda:1" };
+            NotSupportedException error = Assert.Throws<NotSupportedException>(() =>
+                RecipeMemoryAdmission.ValidatePlacement(Components, Primary, both, capabilities));
+            Assert.Contains("VAE", error.Message);
+            Func<MemoryComponent, bool> primary = MemoryEstimationService.OnPrimary(both, capabilities, Primary);
+            Assert.True(primary(MemoryComponent.Vae));
+            Assert.False(primary(MemoryComponent.TextEncoder));
+        }
     }
 
     [Fact]
@@ -119,7 +166,7 @@ public sealed class RecipePlacementAdmissionTests
         PlacementConfig component = new() { VaeDevice = "vulkan" };
         PlacementConfig alias = RecipeMemoryAdmission.ValidatePlacement(
             new() { Devices = ["vulkan:3"], MultiGpu = "off" }, "vulkan:3", component, engineSelector: "vulkan");
-        Assert.Equal("vulkan:3", alias.VaeDevice);
+        Assert.True(alias.IsSingle);
         PlacementConfig pinned = RecipeMemoryAdmission.ValidatePlacement(
             new() { Devices = [Primary, "vulkan:0"] }, Primary, component, engineSelector: Primary, pinSecondaries: true);
         Assert.Equal("vulkan:0", pinned.VaeDevice);

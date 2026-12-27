@@ -58,6 +58,29 @@ internal static class RecipeMemoryAdmission
         placement.EnableDitSharding || (placement.ShardDevices.Count == 0 && placement.ShardRatios is null && placement.TensorParallelDegree == 1)
             ? placement : placement with { ShardDevices = [], ShardRatios = null, TensorParallelDegree = 1 };
 
+    /// <summary>Remove selectors for which EnsureBackend returns the primary. A bare Vulkan
+    /// secondary may rank a different GPU unless it is the engine selector or pinned by policy.</summary>
+    internal static PlacementConfig EffectivePlacement(PlacementConfig placement, string primary, string? engineSelector, bool pinSecondaries)
+    {
+        placement = ForRecipe(placement);
+        if (placement.IsSingle) return placement;
+        string key = BackendFactory.CanonicalDeviceKey(primary);
+        string? Effective(string? selector)
+        {
+            if (string.IsNullOrWhiteSpace(selector) || selector.Trim().Equals(engineSelector?.Trim(), StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (!pinSecondaries && !BackendFactory.HasExplicitOrdinal(selector) && BackendFactory.Resolve(selector) == "vulkan")
+                return selector;
+            return BackendFactory.CanonicalDeviceKey(selector) == key ? null : selector;
+        }
+        string? encoder = Effective(placement.TextEncoderDevice);
+        string? vae = Effective(placement.VaeDevice);
+        string? cfg = Effective(placement.CfgParallelDevice);
+        if (encoder == placement.TextEncoderDevice && vae == placement.VaeDevice && cfg == placement.CfgParallelDevice)
+            return placement;
+        return placement with { TextEncoderDevice = encoder, VaeDevice = vae, CfgParallelDevice = cfg };
+    }
+
     /// <summary>Stage zero always runs on the primary. Only recipes consuming DitShardBackends take
     /// every remaining stage. Others receive just the single DitShardBackend.</summary>
     internal static IEnumerable<string> SecondaryShards(PlacementConfig placement, bool nWay) =>
@@ -80,7 +103,7 @@ internal static class RecipeMemoryAdmission
     {
         if (memory.Mode == "offload" || memory.SplitMode is "expert" or "tensor" || memory.SplitRatios is not null)
             throw new NotSupportedException("This recipe does not implement the requested text or expert split. Use component or block placement.");
-        placement = ForRecipe(placement);
+        placement = EffectivePlacement(placement, primary, engineSelector, pinSecondaries);
         if (!placement.IsSingle && (memory.Devices is not null || !memory.AllowsMultiGpu || memory.Mode == "gpu"))
         {
             // EnsureBackend reuses the primary for its own selector. With an engine policy it also
@@ -126,10 +149,19 @@ internal static class RecipeMemoryAdmission
 
         bool Supports(MemoryCapabilities role) => capabilities is null || capabilities.Value.HasFlag(role);
 
-        // Some recipes wire the text encoder or VAE without declaring ComponentPlacement.
-        bool component = OtherGpu(placement.TextEncoderDevice) || OtherGpu(placement.VaeDevice);
-        if (memory.SplitMode == "component" && !component)
-            throw new NotSupportedException("Component placement requires a text encoder or VAE on a second GPU.");
+        bool encoder = OtherGpu(placement.TextEncoderDevice);
+        bool vae = OtherGpu(placement.VaeDevice);
+        bool encoderOnly = capabilities?.HasFlag(MemoryCapabilities.TextEncoderOnly) == true;
+        bool component = Supports(MemoryCapabilities.ComponentPlacement) && (encoder || vae && !encoderOnly);
+        if (memory.SplitMode == "component")
+        {
+            if (!Supports(MemoryCapabilities.ComponentPlacement))
+                throw new NotSupportedException("This recipe runs its components on the primary backend. Component placement is unavailable.");
+            if (encoderOnly && IsOtherDevice(key, placement.VaeDevice))
+                throw new NotSupportedException("This recipe keeps the VAE on the primary device. Only the text encoder can be placed separately.");
+            if (!component)
+                throw new NotSupportedException("Component placement requires a text encoder or VAE on a second GPU.");
+        }
         // The primary is always stage zero. Only the following entries supply shard backends.
         bool layers = Supports(MemoryCapabilities.DitSharding) && SecondaryShards(placement, nWay).Any(OtherGpu);
         if (memory.SplitMode == "layer" && !layers)

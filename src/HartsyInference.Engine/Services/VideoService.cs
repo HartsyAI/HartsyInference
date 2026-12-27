@@ -43,6 +43,8 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
     {
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(request);
+        // Planning may probe sparse attention or checkpoint-specific backend capabilities.
+        if (request.Memory is not null || _engine.MemoryPolicy is not null) _engine.ResolvePrimaryMemory(request.Memory);
         VideoRequestExecutionBinding binding = VideoRequestExecutionBinding.Create(spec, request);
         ModelSpec plannedSpec = binding.Model;
         VideoRequest plannedRequest = binding.Request;
@@ -424,10 +426,14 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
         VideoRequest effectiveRequest = NormalizePromptTags(executionPlan.EffectiveSettings.Apply(executionRequest),
             InferenceEngine.VideoPromptWeightingFor(executionPlan.Model));
         if (effectiveRequest.Memory is not null || _engine.MemoryPolicy is not null)
+        {
+            // A caller may execute a previously prepared plan on a different engine.
+            _engine.ResolvePrimaryMemory(effectiveRequest.Memory);
             effectiveRequest = effectiveRequest with
             {
                 Vram = RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, effectiveRequest.Memory, effectiveRequest.Vram),
             };
+        }
         if (effectiveRequest.SeparateDrivingVocals)
         {
             effectiveRequest = await SeparateDrivingVocalsAsync(effectiveRequest, cancel).ConfigureAwait(false);
@@ -496,10 +502,13 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
         VideoRequest resolved = NormalizePromptTags(executionPlan.EffectiveSettings.Apply(executionRequest),
             InferenceEngine.VideoPromptWeightingFor(executionPlan.Model));
         if (resolved.Memory is not null || _engine.MemoryPolicy is not null)
+        {
+            _engine.ResolvePrimaryMemory(resolved.Memory);
             resolved = resolved with
             {
                 Vram = RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, resolved.Memory, resolved.Vram),
             };
+        }
         VideoArtifactFileBinding.RequireUnchanged(executionPlan);
         using IDisposable vramScope = VramPolicyScope.Push(
             resolved.Vram is null ? null : VramPolicyRegistry.Resolve(_engine.Backend, resolved.Vram));

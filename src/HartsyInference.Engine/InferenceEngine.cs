@@ -194,6 +194,14 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
+    /// <summary>Validate a fixed primary before resolving a VRAM policy, probing features or opening a backend.</summary>
+    internal MemoryPolicy ResolvePrimaryMemory(MemoryPolicy? request)
+    {
+        MemoryPolicy policy = MemoryPolicy.Resolve(MemoryPolicy, request);
+        MemoryDevices.ValidatePrimary(_backendSelector, policy, _backend, BackendFactory.Resolve, Vulkan.VulkanContext.RankedOrdinal);
+        return policy;
+    }
+
     /// <summary>Original selector before an allow-list selected the initial device. Only an explicit ordinal pins it.</summary>
     internal string RequestedBackend { get; private set; }
 
@@ -409,7 +417,7 @@ public sealed class InferenceEngine : IInferenceEngine
         // one carries it, so a family without a reference path never rebuilds its pipeline for a reference request.
         string? referenceAdapter = request is not null && recipe is IReferenceAdapterRecipe ? ReferenceAdapterSettings.RequestedAdapter(request) : null;
         string referenceKey = referenceAdapter is null ? "" : $"refadapter:{referenceAdapter};";
-        MemoryPolicy memory = MemoryPolicy.Resolve(MemoryPolicy, request?.Memory);
+        MemoryPolicy memory = ResolvePrimaryMemory(request?.Memory);
         if (request?.Memory is not null || MemoryPolicy is not null)
             RecipeMemoryAdmission.ValidatePlacement(memory, PlacementSelector, _placement, recipe.MemorySupportsFor(variant),
                 nWay: recipe is Recipes.Image.QwenImageRecipe, engineSelector: _backendSelector, pinSecondaries: MemoryPolicy is not null);
@@ -578,6 +586,9 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
+    private PlacementConfig RecipePlacement =>
+        RecipeMemoryAdmission.EffectivePlacement(_placement, PlacementSelector, _backendSelector, MemoryPolicy is not null);
+
     /// <summary>Entered on the thread driving the pipeline, so a dropped stream cannot release the gate while decoding continues.</summary>
     internal IDisposable EnterRecipeGeneration(ModelSpec? spec, MemoryEstimateRequest? work, CancellationToken cancel)
     {
@@ -585,7 +596,7 @@ public sealed class InferenceEngine : IInferenceEngine
         IDisposable gate = DeviceGate.AcquireAll(GateBackends(), cancel);
         try
         {
-            if (!RecipeMemoryAdmission.ForRecipe(_placement).IsSingle || spec is null || work is not MemoryEstimateRequest request) return gate;
+            if (!RecipePlacement.IsSingle || spec is null || work is not MemoryEstimateRequest request) return gate;
             MemoryPolicy memory = MemoryPolicy.Resolve(MemoryPolicy, request.Memory);
             MemoryReservation? reservation = RecipeMemoryAdmission.ReserveActivations(spec, request, Backend, memory, cancel);
             if (reservation is null) return gate;
@@ -804,7 +815,7 @@ public sealed class InferenceEngine : IInferenceEngine
         IVideoRecipe recipe = resolvedRecipe
             ?? throw new RecipeNotRegisteredException(Modality.Video, familyId, VideoRecipeRegistry.RegisteredNames);
         string planKey = plan is null ? "" : plan.CacheIdentity;
-        MemoryPolicy memory = MemoryPolicy.Resolve(MemoryPolicy, request?.Memory);
+        MemoryPolicy memory = ResolvePrimaryMemory(request?.Memory);
         if (request?.Memory is not null || MemoryPolicy is not null)
             RecipeMemoryAdmission.ValidatePlacement(memory, PlacementSelector, _placement, recipe.MemorySupports,
                 nWay: false, engineSelector: _backendSelector, pinSecondaries: MemoryPolicy is not null);
@@ -1359,7 +1370,7 @@ public sealed class InferenceEngine : IInferenceEngine
     private MemoryReservation? ReserveRecipe(ModelSpec spec, IBackend backend, VramPolicy policy, MemoryEstimateRequest geometry,
         MemoryPolicy memory, bool cached, CancellationToken cancel) =>
         RecipeMemoryAdmission.Admit(spec, geometry, HostMemoryProbe(), HostDeviceProbe(backend, policy), backend,
-            memory, RecipeMemoryAdmission.ForRecipe(_placement).IsSingle, cached, IdleResidentBytes(), cancel);
+            memory, RecipePlacement.IsSingle, cached, IdleResidentBytes(), cancel);
 
     /// <summary>Measured device allocations of idle recipe pipelines. A construction must verify how much was actually released.</summary>
     internal long IdleResidentBytes()
