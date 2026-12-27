@@ -362,6 +362,19 @@ On Windows, both offline CLI builds used the same local GGUF paths, rendered inp
 
 The Q4 Llama request launched with 22,491,488,256 bytes of RAM and 40,740,294,656 bytes of commit available. Execution reported the same 14.37 GiB peak and 6.89 GiB savings as preview. It returned seven tokens before a stop in 30.642 s. The CLI reported 6,204 ms to the first token and 1.3 decode tokens/s. Working set reached 14,990,008,320 bytes and sampled private memory reached 12,957,048,832 bytes against a 13,407,371,552-byte commit forecast. The working set exceeded the estimate before headroom by 100,129,984 bytes. Process measurements include runtime overhead and can miss transient peaks. This verifies completion and a nonempty text file. There was no full-size fused reference. The other two rows are forecasts only.
 
+The separate `warm-stream` check repeated the same 40-token prompt twice per load with greedy decoding, a 12-token output budget and `--ram-limit 18GiB`. The model returned two tokens with no cached prompt tokens on each pass. All four output digests matched. Preview and execution agreed on CPU and 7,398,752,256 bytes of omitted copies. Cold means the engine slot was empty. The OS page cache was left alone.
+
+| Cycle | Slot | Forecast incremental RAM (bytes) | Forecast commit (bytes) | First visible text (ms) | Total (ms) | Decode tokens/s |
+|---|---|---:|---:|---:|---:|---:|
+| 1 | Cold | 15,427,224,400 | 13,407,846,704 | 23,823 | 25,132 | 0.77 |
+| 1 | Warm | 557,547,568 | 20,676,656 | 5,604 | 6,877 | 0.79 |
+| 2 | Cold | 15,427,224,400 | 13,407,846,704 | 12,807 | 14,547 | 0.58 |
+| 2 | Warm | 557,547,568 | 20,676,656 | 5,489 | 6,733 | 0.81 |
+
+Working set peaked at 15,012,220,928 bytes and sampled private memory at 12,977,053,696 bytes. Available RAM stayed above 7,283,348 KiB and available commit above 27,522,432 KiB. The slot disappeared after both explicit unloads. Private memory fell to 44,744,704 and 74,539,008 bytes respectively in separate process samples. The first-visible-text measurement includes loading and differs from model-only time to first token. Two tokens per reply give little evidence about sustained throughput.
+
+For a negative control the CLI preview and text command both refused a 1 MiB limit on all three checkpoints above and on Qwen2.5 Coder 7B Instruct Q4_K_M and Q6_K. The two Coder forecasts required 35,699,886,112 and 37,271,011,360 bytes after excluding 17,058,750,464 bytes of projection copies each. All five matched on phase, required amount, cap and saved copies. The two Coder diagnostics also included fresh readings for free RAM and its deficit, which changed between processes. No generation file was produced. These negative controls and the warm tests are outside the CLI completion counts.
+
 ### Kim Vocal 2 on December 27
 
 The CPU separator matched the saved ONNX Runtime 1.32.0 reference for the local checkpoint. The 44.1 kHz normalized stereo stem had relative RMS errors of 8.064 × 10⁻⁷ on the left and 8.010 × 10⁻⁷ on the right. The guarded test took 258.2 seconds and available RAM stayed above 7,618,200 KiB. This stand-in reference covers the network and stem. The official audio-separator wrapper and soxr high-quality resampling remain unverified.

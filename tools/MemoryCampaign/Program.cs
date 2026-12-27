@@ -33,6 +33,8 @@ internal static class Program
             return await WarmAsync(first, "cpu", stream: true, replacement: second);
         if (args is ["warm" or "warm-stream", string checkpoint, string backend])
             return await WarmAsync(checkpoint, backend, args[0] == "warm-stream");
+        if (args is ["warm" or "warm-stream", string cappedPath, string cappedBackend, "--ram-limit", string limit])
+            return await WarmAsync(cappedPath, cappedBackend, args[0] == "warm-stream", ramLimit: limit);
         if (args is ["run", string executable, string manifest, string output])
         {
             using CancellationTokenSource interruption = new();
@@ -56,7 +58,7 @@ internal static class Program
         {
             Console.Error.WriteLine("usage: MemoryCampaign <inventory.csv> <results-dir> <model-root> [model-root ...]");
             Console.Error.WriteLine("       MemoryCampaign preview <paths.csv> <output.jsonl> <model-root> [backend]");
-            Console.Error.WriteLine("       MemoryCampaign warm|warm-stream <local.gguf> <backend>");
+            Console.Error.WriteLine("       MemoryCampaign warm|warm-stream <local.gguf> <backend> [--ram-limit <size>]");
             Console.Error.WriteLine("       MemoryCampaign switch-cpu <first.gguf> <second.gguf>");
             Console.Error.WriteLine("       MemoryCampaign warm-asr <selector> <model-root> <audio> <backend>");
             Console.Error.WriteLine("       MemoryCampaign run <cli> <cases.json> <results-dir>");
@@ -123,7 +125,7 @@ internal static class Program
         return 0;
     }
 
-    private static async Task<int> WarmAsync(string checkpoint, string backend, bool stream, string? replacement = null)
+    private static async Task<int> WarmAsync(string checkpoint, string backend, bool stream, string? replacement = null, string? ramLimit = null)
     {
         if (!File.Exists(checkpoint)) throw new FileNotFoundException("Local GGUF required.", checkpoint);
         using IDisposable offline = KnobProfile.Create("offline").With(EngineKnobs.AllowDownloads, false).Push();
@@ -138,10 +140,10 @@ internal static class Program
         {
             Messages = [new TextMessage { Role = TextRole.User, Content = "The capital of France is" }],
             MaxTokens = 12, Temperature = 0, Seed = 42, EnableThinking = false,
-            Memory = new MemoryPolicy { Retention = "keep" },
+            Memory = new MemoryPolicy { Retention = "keep", RamLimit = ramLimit },
         };
         string?[] digests = new string?[2];
-        Console.WriteLine("Cycle,Pass,Mode,Device,ForecastHost,ForecastDevice,ForecastCommit,ElapsedMs,PrefillMs,DecodeMs,Tokens,Cached,WorkingSet,PrivateBytes,Digest,FirstChunkMs,DecodeTokensPerSecond,ReplaceableHostBytes");
+        Console.WriteLine("Cycle,Pass,Mode,Device,ForecastHost,ForecastDevice,ForecastCommit,ElapsedMs,PrefillMs,DecodeMs,Tokens,Cached,WorkingSet,PrivateBytes,Digest,FirstChunkMs,DecodeTokensPerSecond,ReplaceableHostBytes,ProjectionCopyBytesAvoided");
         for (int cycle = 0; cycle < 2; cycle++)
         {
             for (int pass = 0; pass < 2; pass++)
@@ -180,7 +182,8 @@ internal static class Program
                 }
                 watch.Stop();
                 LoadedModelPlacement loaded = engine.Text.LoadedPlacements.Single();
-                if (plan.Mode != loaded.Placement.Mode || plan.DeviceKey != loaded.Placement.DeviceKey)
+                if (plan.Mode != loaded.Placement.Mode || plan.DeviceKey != loaded.Placement.DeviceKey
+                    || plan.ProjectionCopyBytesAvoided != loaded.Placement.ProjectionCopyBytesAvoided)
                     throw new InvalidOperationException("Placement disagrees with the preview.");
                 string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw)));
                 if (replacement is not null && (loaded.ModelPath != spec.LocalPath || loaded.Placement.ReplaceableHostBytes != 0))
@@ -188,7 +191,7 @@ internal static class Program
                 int index = replacement is null ? 0 : pass;
                 digests[index] ??= digest;
                 using Process process = Process.GetCurrentProcess();
-                Console.WriteLine(FormattableString.Invariant($"{cycle},{pass},{plan.Mode},{plan.DeviceKey},{plan.HostRequiredBytes},{plan.RequiredBytes},{plan.CommitBytes},{watch.ElapsedMilliseconds},{usage.PrefillMilliseconds:F2},{usage.DecodeMilliseconds:F2},{usage.CompletionTokens},{usage.CachedPromptTokens},{process.WorkingSet64},{process.PrivateMemorySize64},{digest},{firstChunk},{usage.DecodeTokensPerSecond:F2},{plan.ReplaceableHostBytes}"));
+                Console.WriteLine(FormattableString.Invariant($"{cycle},{pass},{plan.Mode},{plan.DeviceKey},{plan.HostRequiredBytes},{plan.RequiredBytes},{plan.CommitBytes},{watch.ElapsedMilliseconds},{usage.PrefillMilliseconds:F2},{usage.DecodeMilliseconds:F2},{usage.CompletionTokens},{usage.CachedPromptTokens},{process.WorkingSet64},{process.PrivateMemorySize64},{digest},{firstChunk},{usage.DecodeTokensPerSecond:F2},{plan.ReplaceableHostBytes},{loaded.Placement.ProjectionCopyBytesAvoided}"));
                 if (digest != digests[index]) throw new InvalidOperationException("Repeated greedy output changed.");
             }
             if (replacement is not null && cycle == 0) continue;

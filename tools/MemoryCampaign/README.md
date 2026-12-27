@@ -124,10 +124,12 @@ Use the same local checkpoint and explicitly name the backend to run two load, r
 
 ```powershell
 dotnet run -c Release --project tools/MemoryCampaign -- warm <local.gguf> cpu
-dotnet run -c Release --project tools/MemoryCampaign -- warm-stream <local.gguf> cpu
+dotnet run -c Release --project tools/MemoryCampaign -- warm-stream <local.gguf> cpu [--ram-limit 18GiB]
 dotnet run -c Release --project tools/MemoryCampaign -- switch-cpu <first.gguf> <second.gguf>
 dotnet run -c Release --project tools/MemoryCampaign -- preview <paths.csv> <results.jsonl> <model-root> cuda
 ```
+
+The optional `--ram-limit` applies the same policy to preview and generation on every `warm` or `warm-stream` pass. The harness verifies that the loaded mode, device and saved projection bytes agree with preview. `ProjectionCopyBytesAvoided` shows how many bytes of optional combined projections the CPU loader omitted. A warm forecast counts incremental RAM while the process readings include the model.
 
 The switch test alternates two local checkpoints in one CPU slot without unloading between requests. Pass zero selects the first file and pass one the second. Each file must reproduce its own completion digest in the next cycle. The preview may include provisional `ReplaceableHostBytes`. The loaded placement must use a fresh reading with no provisional credit. The last unload must empty the slot list.
 
