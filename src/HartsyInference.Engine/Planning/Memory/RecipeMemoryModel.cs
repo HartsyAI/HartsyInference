@@ -7,6 +7,9 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// pipeline routes requests to cards that then run out of memory.</remarks>
 public sealed record RecipeMemoryModel
 {
+    /// <summary>Resolve the image aspect and patch grid before pricing any phase.</summary>
+    internal Func<MemoryEstimateRequest, MemoryEstimateRequest>? ResolveGeometry { get; init; }
+
     /// <summary>The denoise phase's working memory beside the weights, per geometry.</summary>
     public required Func<MemoryEstimateRequest, long> DenoiserActivationBytes { get; init; }
 

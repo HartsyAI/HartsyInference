@@ -84,6 +84,18 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         [Description("Mesh grid resolution (0 uses the model default).")]
         public int? Grid { get; init; }
 
+        [CommandOption("--init-width")]
+        [Description("Initial image width for Wan image-to-video planning.")]
+        public int? InitWidth { get; init; }
+
+        [CommandOption("--init-height")]
+        [Description("Initial image height for Wan image-to-video planning.")]
+        public int? InitHeight { get; init; }
+
+        [CommandOption("--video-resolution")]
+        [Description("Wan initial frame sizing, e.g. Image or Model Preferred. Defaults to preserving image aspect.")]
+        public string? VideoResolution { get; init; }
+
         [CommandOption("--swap-model")]
         [Description("The low-noise Wan expert used by the video request.")]
         public string? SwapModel { get; init; }
@@ -159,6 +171,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
                 CfgScale = CfgScale,
                 GridResolution = Grid ?? 0,
                 VideoSwapModel = SwapModel,
+                VideoInput = VideoInputGeometry.Create(Modality, InitWidth, InitHeight, VideoResolution),
             };
         }
     }

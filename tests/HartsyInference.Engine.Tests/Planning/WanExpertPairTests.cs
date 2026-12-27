@@ -1,4 +1,5 @@
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Engine.Dispatch;
@@ -16,6 +17,58 @@ public sealed class WanExpertPairTests : IDisposable
     private readonly DirectoryInfo _root = Directory.CreateTempSubdirectory("hartsy-wan-dual-");
 
     public void Dispose() => _root.Delete(recursive: true);
+
+    [Theory]
+    [InlineData("Image", 832, 480)]
+    [InlineData("Model Preferred", 512, 320)]
+    [InlineData(null, 528, 304)]
+    public async Task InitialFrameUsesTheSamePatchGridForAllPhases(string? resolution, int width, int height)
+    {
+        ModelSpec spec = Spec(Save("image", DType.F16, channels: 36));
+        using InferenceEngine engine = new("cpu");
+        MemoryEstimateRequest work = new(512, 320, 25) { VideoInput = new VideoInputGeometry(833, 479, resolution) };
+        MemoryEstimateRequest grid = WanVideoRecipe.ResolveGrid(work, 16);
+        Assert.Equal((width, height), (grid.Width, grid.Height));
+        MemoryEstimate actual = await engine.MemoryEstimation.EstimateAsync(spec, work);
+        MemoryEstimate expected = await engine.MemoryEstimation.EstimateAsync(spec, new MemoryEstimateRequest(width, height, 25));
+        Assert.Equal(expected.Phases.Select(p => p.ActivationBytes), actual.Phases.Select(p => p.ActivationBytes));
+    }
+
+    [Fact]
+    public async Task ConcatConditioningUsesStreamedGroupsAndCacheBesideTheWarmTransformer()
+    {
+        ModelSpec concat = Spec(Save("image", DType.F16, channels: 36));
+        ModelSpec plain = Spec(Save("text", DType.F16));
+        string low = Save("low", DType.F16, channels: 36);
+        using InferenceEngine engine = new("cpu");
+        async Task<long> Workspace(ModelSpec spec, int width, int height, int frames, string? swap = null)
+        {
+            MemoryEstimate estimate = await engine.MemoryEstimation.EstimateAsync(spec,
+                new MemoryEstimateRequest(width, height, frames) { VideoSwapModel = swap });
+            return estimate.Phases.Single(p => p.Component == MemoryComponent.Vae).ActivationBytes;
+        }
+
+        // The 3 GiB decode floor covers smaller clips, including the earlier whole-clip OOM geometry.
+        const long floor = 3L << 30;
+        Assert.Equal(floor, await Workspace(concat, 512, 320, 25));
+        Assert.Equal(floor, await Workspace(plain, 832, 480, 25));
+        long encode = await Workspace(concat, 832, 480, 25);
+        Assert.InRange(encode, 7L << 30, 8L << 30);
+        Assert.Equal(encode, await Workspace(concat, 832, 480, 25, low));
+        // Four extra RGB frames add a single prior group's 32-channel posterior, not four full convolutions.
+        Assert.Equal(encode + 32L * (832 / 8) * (480 / 8) * sizeof(float), await Workspace(concat, 832, 480, 29));
+
+        VramPolicy policy = VramPolicy.For(VramTier.Auto);
+        MemoryPolicy memory = new() { VramLimit = "10GiB" };
+        (bool, bool)? Plan(MemoryPolicy limits, bool swap = false) => WanVideoRecipePipeline.RetentionPlan(
+            limits, policy, 6L << 30, 1L << 30, 1L << 30, 2L << 30, encode, swap);
+        Assert.Equal((false, true), Plan(memory)!.Value);
+        MemoryPolicy keep = memory with { Retention = "keep" };
+        Assert.Throws<OutOfVramException>(() => Plan(keep));
+        // SwapToExpert releases both experts before VAE use. No retained transformer to charge.
+        Assert.Equal((false, true), Plan(keep, swap: true)!.Value);
+        Assert.Throws<OutOfVramException>(() => Plan(memory with { VramLimit = "8GiB" }, swap: true));
+    }
 
     [Theory]
     [InlineData(true)]
@@ -50,6 +103,11 @@ public sealed class WanExpertPairTests : IDisposable
 
         using InferenceEngine engine = new("cpu");
         MemoryEstimate estimate = await engine.MemoryEstimation.EstimateAsync(spec, work);
+        MemoryEstimateRequest keep = work with { Memory = new MemoryPolicy { Retention = "keep" } };
+        MemoryEstimate paired = await engine.MemoryEstimation.EstimateAsync(spec, keep);
+        MemoryEstimate single = await engine.MemoryEstimation.EstimateAsync(spec, keep with { VideoSwapModel = null });
+        Assert.False(paired.RetainDenoiser);
+        Assert.True(single.RetainDenoiser);
         MemoryPhase denoise = estimate.Phases.Single(p => p.Component == MemoryComponent.Denoiser);
         Assert.Equal(pair.DeviceBytes, denoise.WeightBytes);
         Assert.False(denoise.Streamable);
@@ -148,14 +206,14 @@ public sealed class WanExpertPairTests : IDisposable
         }
     }
 
-    private string Save(string name, DType type, bool differentWidth = false)
+    private string Save(string name, DType type, bool differentWidth = false, int channels = 16)
     {
         string path = Path.Combine(_root.FullName, name + ".safetensors");
         Dictionary<string, Tensor> weights = new(StringComparer.Ordinal);
         void Add(string key, params long[] dimensions) => weights.Add(key, new Tensor(new TensorShape(dimensions), type));
         try
         {
-            Add("patch_embedding.weight", 128, 16, 1, 2, 2);
+            Add("patch_embedding.weight", 128, channels, 1, 2, 2);
             Add("proj_out.weight", 64, 128);
             Add("scale_shift_table", 1, 2, 128);
             Add("condition_embedder.time_embedder.linear_1.weight", 128, 256);

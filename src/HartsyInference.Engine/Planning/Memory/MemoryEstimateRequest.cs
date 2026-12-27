@@ -28,6 +28,9 @@ public readonly record struct MemoryEstimateRequest(int Width, int Height, int? 
     /// <summary>Text work to size. A missing request uses assumed defaults.</summary>
     public Requests.TextRequest? Text { get; init; }
 
+    /// <summary>Dimensions of the initial image and the request's resolution mode, without any pixels.</summary>
+    public VideoInputGeometry? VideoInput { get; init; }
+
     /// <summary>Optional low-noise Wan checkpoint, resolved as on VideoRequest. A missing override uses the catalog pair.</summary>
     public string? VideoSwapModel { get; init; }
 

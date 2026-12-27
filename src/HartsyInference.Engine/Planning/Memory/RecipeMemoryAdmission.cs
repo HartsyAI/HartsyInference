@@ -13,6 +13,32 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// <summary>Applies request restrictions and accounts for construction alongside other loads in this process.</summary>
 internal static class RecipeMemoryAdmission
 {
+    /// <summary>Pass the same limits to a recipe's phase handoffs as to its admission gate.</summary>
+    internal static MemoryPolicy? GenerationMemory(MemoryPolicy? server, MemoryPolicy? request) =>
+        server is null && request is null ? null : MemoryPolicy.Resolve(server, request);
+
+    /// <summary>Only the executing recipe receives the resolved policy. The caller's request stays unchanged.</summary>
+    internal static ImageRequest GenerationRequest(IRecipePipeline pipeline, ImageRequest request, MemoryPolicy? server) =>
+        pipeline is AuraFlowRecipePipeline && (server is not null || request.Memory is not null)
+            ? request with { Memory = GenerationMemory(server, request.Memory) } : request;
+
+    /// <summary>A pinned policy or explicit keep-models setting takes precedence over automatic phase eviction.</summary>
+    internal static bool RequiresDenoiserRetention(VramPolicy policy) =>
+        VramLevers.KeepResident(policy)
+        && (policy.KeepResident == LeverState.On || KnobStore.SourceOf(EngineKnobs.KeepModels.Id) != "default");
+
+    /// <summary>Recheck the prepared text, denoiser and VAE phases against the complete budget.
+    /// Physical free memory cannot enforce a smaller cap on a warm pipeline.</summary>
+    internal static (bool BeforeText, bool BeforeVae)? RetentionPlan(MemoryEstimate estimate, VramPolicy policy, MemoryPolicy memory)
+    {
+        if (memory.VramLimitBytes is not long limit) return null;
+        _ = DeviceClaimBytes(estimate, policy, memory, streamed: false, limit);
+        if (estimate.PeakBytes(false, static _ => true) <= limit) return null;
+        long besideDenoiser = limit - estimate.Phases.Single(static p => p.Component == MemoryComponent.Denoiser).WeightBytes;
+        return (estimate.Phases.Single(static p => p.Component == MemoryComponent.TextEncoder).ResidentBytes > besideDenoiser,
+            estimate.Phases.Single(static p => p.Component == MemoryComponent.Vae).ResidentBytes > besideDenoiser);
+    }
+
     /// <summary>Translates request constraints into the levers consumed by the construction and generation scopes.</summary>
     internal static VramOverrides? Overrides(MemoryPolicy? server, MemoryPolicy? request, VramOverrides? current)
     {
@@ -424,7 +450,13 @@ internal static class RecipeMemoryAdmission
                 backend.TrimMemoryPool();
                 available = DeviceRoom(backend, memory, 0);
             }
-            if (available is long free)
+            // AuraFlow makes a live weight + activation claim per pass under this gate. A second generic
+            // activation claim would count its workspace twice and prevent reclaiming the previous DiT.
+            if (memory.ConstrainsVram && placement.IsSingle && estimate.FamilyId == "auraflow")
+            {
+                if (available is null) throw new NotSupportedException("Free VRAM is unknown during generation.");
+            }
+            else if (available is long free)
                 claims.Add(new MemoryClaim(backend.DeviceKey, activation, Math.Min(free, memory.VramLimitBytes ?? long.MaxValue)));
             else if (capped)
                 throw new NotSupportedException("Free VRAM is unknown during generation.");

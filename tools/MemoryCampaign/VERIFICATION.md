@@ -566,6 +566,18 @@ The PCM payload hashes were `38331dd38135a94224751c094b84a70f854713b1e0abdde441d
 
 A later MusicGen small replay at `988eaa1d6` added `--retention unload --multi-gpu off`. It timed out during loading after 300.157 s, with no waveform. The worker peaked at 607,727,616 bytes of working set and 132,808,704 sampled private bytes. At the stop 17,792,454,656 bytes of RAM and 37,026,185,216 bytes of commit remained available. The deadline fired before the host guard. This attempt establishes neither an allocation failure nor output parity with the earlier successful Auto call. Compare both policies under the same storage load before attributing the timeout.
 
+#### MusicGen Small CPU minimum
+
+The local combined safetensors file has 612 F32 tensors. The CPU preview separates 2,364,348,696 bytes of mapped tensor data from 93,130,240 bytes of private EnCodec weight-normalization output. Decoder self-attention allocates both keys and values in each of 24 layers for every simultaneous guidance row, including the delayed codebook positions.
+
+| Seconds | Guidance | Rows | Positions | KV bytes | Minimum new private bytes on cold load |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 1 | 53 | 10,420,224 | 103,550,464 |
+| 1 | 3 | 2 | 53 | 20,840,448 | 113,970,688 |
+| 10 (default) | 3 (default) | 2 | 503 | 197,787,648 | 290,917,888 |
+
+The first two rows used explicit CLI arguments. The third used the recipe defaults and reported `assumedDefaults`. A 1 KiB RAM limit on the second request failed during the preview. With no limit all three returned `Unknown`. These are forecasts. The middle row is 50,852,352 bytes below the earlier sampled private peak. That comparison includes process overhead and unprofiled workloads in a different build. It cannot establish how much of the gap was text encoding, cross-attention or final audio decode. Warm admission charges the KV workspace again while leaving the existing copies in the live reading. Rollback tests simulate new pressure and cancellation before cache publication.
+
 ### Additional speech checkpoints
 
 The CPU run of Whisper Medium took 194.118 s and peaked at 3,535,663,104 bytes. Medium.en took 159.606 s and peaked at 3,534,036,992 bytes. Both matched the earlier Whisper Small transcript byte for byte. The two variants used their own local release directories.

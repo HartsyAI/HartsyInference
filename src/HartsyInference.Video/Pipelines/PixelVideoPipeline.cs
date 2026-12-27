@@ -62,7 +62,18 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
     public void MakeRoom(long bytes) => _placement.MakeRoom(bytes);
 
     /// <summary>The full set that can survive a successful, non-streaming denoise.</summary>
-    internal long DenoiserBytes => _transformer.EnumerateWeights().Sum(static w => w.DType.ComputeByteCount(w.ElementCount));
+    internal long DenoiserBytes => StageResidency.WeightBytes(_transformer.EnumerateWeights());
+
+    /// <summary>A per-call budget for the clip, optional K/V and the larger of block or head workspace.</summary>
+    internal sealed record Budget(long Workspace, long Reserve, IDisposable Claim, Action Uploaded) : IDisposable
+    {
+        public void Dispose() => Claim.Dispose();
+    }
+
+    internal sealed record Run : VideoGenerationRequest
+    {
+        internal Func<IEnumerable<Tensor>, long, long, Budget>? ReserveDenoise { get; init; }
+    }
 
     /// <summary>Release this pipeline's weights and reset its resident pin before a capped encoder upload.</summary>
     internal void ReleaseDenoiser() => _placement.Free();
@@ -111,6 +122,17 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
 
         // The memory is planned from these two switches, so every forward of the loop runs under them.
         using IDisposable switches = WanVideoPipeline.PinBranchSwitches();
+        DType activation = WanVideoPipeline.DenoiseActivation(_transformer, Backend, cfgParallel: null, stepCache: false, singleGroup: true);
+        long tokens = (long)(frames / _dit.PatchSize.T) * gridHeight * gridWidth;
+        long held = checked(ClipsHeldByAStep * shape.ElementCount * sizeof(float));
+        long blocks = WanVideoPipeline.WanActivationReserveBytes(tokens, _dit.InnerDim, activation.SizeInBytes);
+        long minimum = checked(held + Math.Max(blocks, _head.WorkspaceBytes(gridHeight, gridWidth, 1)));
+        int contextTokens = (int)Math.Max(prompt.Shape[0], guided ? negative!.Shape[0] : 0);
+        long kv = _transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, activation);
+        using Budget? budget = (request as Run)?.ReserveDenoise?.Invoke(_transformer.EnumerateWeights(), minimum,
+            checked(held + Math.Max(blocks, _head.WorkspaceBytes(gridHeight, gridWidth, frames)) + kv));
+        long cushion = budget?.Reserve ?? ChunkPlanner.PreloadCushionBytes;
+        long headroom = checked(cushion + minimum);
         X0FlowPredictor predictor = new(Backend, Predict, request.CfgScale, _config.SigmaFloor, GuidanceAnchor.Uncond, ClipToGamut, schedule.ModelSigma);
         Tensor? sample = null;
         BlockStreamingScope? placed = null;
@@ -119,22 +141,16 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
         {
             sample = TakeOrCreateNoise(request, shape, seed);
             placing = true;
-            DType activation = WanVideoPipeline.DenoiseActivation(_transformer, Backend, cfgParallel: null, stepCache: false, singleGroup: true);
-            long tokens = (long)(frames / _dit.PatchSize.T) * gridHeight * gridWidth, held = ClipsHeldByAStep * shape.ElementCount * sizeof(float);
-            // The blocks' activations and the head's are never live together.
-            // The cushion is in the headroom too, so the placement leaves it free for the head's budget, which is free less the cushion.
-            long headroom = ChunkPlanner.PreloadCushionBytes + held + Math.Max(WanVideoPipeline.WanActivationReserveBytes(tokens, _dit.InnerDim, activation.SizeInBytes),
-                _head.WorkspaceBytes(gridHeight, gridWidth, 1));
             // The pool still holds the text encoder's buffers, or those of the clip before, and pooled memory does not count as free.
             Backend.TrimMemoryPool();
             placed = _placement.Open(headroom, tokens);
-            int contextTokens = (int)Math.Max(prompt.Shape[0], guided ? negative!.Shape[0] : 0);
+            if (!placed.Streaming) budget?.Uploaded();
             using (IDisposable? textKv = placed.Streaming ? null
-                : WanVideoPipeline.OpenTextKvCache(_transformer, Backend, second: null, contextTokens, headroom, activation))
+                : WanVideoPipeline.OpenTextKvCache(_transformer, Backend, second: null, contextTokens, headroom, activation,
+                    budget?.Workspace + cushion))
             {
                 // The cache fills in the first step, so its memory still counts as free here.
-                SizeHead(gridHeight, gridWidth, frames,
-                    held + (textKv is null ? 0 : _transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, activation)), placed.Streaming);
+                SizeHead(gridHeight, gridWidth, frames, held + (textKv is null ? 0 : kv), placed.Streaming, budget, blocks);
                 sampler.Reset(shape);
                 for (int step = 0; step < request.Steps; step++)
                 {
@@ -206,22 +222,34 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
     }
 
     // Gives the head the memory that is left beside the placed transformer: with more frames a chunk, fewer are convolved twice.
-    private void SizeHead(int gridHeight, int gridWidth, int frames, long reserved, bool streamed)
+    private void SizeHead(int gridHeight, int gridWidth, int frames, long reserved, bool streamed, Budget? plan, long blocks)
     {
         // The placement's freed buffers are pooled again.
         Backend.TrimMemoryPool();
         // A backend with no device memory of its own (the CPU reports none) has no budget to size from: it renders one frame at a time, as before.
-        if (Backend.GetVramInfo().TotalBytes <= 0)
+        (long free, long total) = Backend.GetVramInfo();
+        if (total <= 0)
         {
+            if (plan is not null) throw new NotSupportedException("Cannot verify the PixVid pixel head budget without VRAM telemetry.");
             _head.FramesPerChunk = 1;
             Logs.Info($"{_config.Name}: the pixel head renders 1 frame(s) at a time (the backend reports no device memory).");
             return;
         }
-        long budget = ChunkPlanner.SpendableBytes(Backend) - reserved;
-        // A preloaded run (no streaming: Vulkan, or a policy that forbids it) renders one frame when the budget is short, as main did; a streamed run refuses.
-        _head.FramesPerChunk = _head.ChunkFramesFor(gridHeight, gridWidth, frames, budget, refuseBelowOneFrame: streamed);
+        long budget = plan is null ? ChunkPlanner.SpendableBytes(Backend) - reserved
+            : HeadBudget(Math.Min(free, Backend.FreeMemoryBytes()), plan.Workspace, plan.Reserve, reserved, blocks);
+        // Only an uncapped, fully preloaded run may retain the legacy single-frame fallback.
+        _head.FramesPerChunk = _head.ChunkFramesFor(gridHeight, gridWidth, frames, budget, refuseBelowOneFrame: streamed || plan is not null);
         Logs.Info($"{_config.Name}: the pixel head renders {(_head.FramesPerChunk == 0 ? "the whole clip" : $"{_head.FramesPerChunk} frame(s)")} at a time "
             + $"({ByteFormat.Mb(Math.Max(0, budget))} free for it).");
+    }
+
+    internal static long HeadBudget(long free, long workspace, long reserve, long heldAndKv, long blocks)
+    {
+        long budget = Math.Min(workspace, Math.Max(0, free - reserve)) - heldAndKv;
+        if (budget < blocks)
+            throw new OutOfMemoryException($"PixVid denoise needs {ByteFormat.Mb(blocks)} beside the clip and text cache. "
+                + $"{ByteFormat.Mb(Math.Max(0, budget))} remains after reserving device memory.");
+        return budget;
     }
 
     /// <summary>Frees the transformer's device copies, which a run may have kept for the next one. The transformer stays the caller's.</summary>

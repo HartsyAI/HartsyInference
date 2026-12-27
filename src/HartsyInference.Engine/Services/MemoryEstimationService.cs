@@ -43,6 +43,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     /// <summary>Vision previews take source pixels. An image-backed perception model admits the grid it actually generates.</summary>
     internal static (ModelSpec Spec, MemoryEstimateRequest Request) ResolveVision(ModelSpec spec, MemoryEstimateRequest request)
     {
+        if (request.VideoInput is not null && spec.Modality != Modality.Video)
+            throw new ArgumentException("Initial image dimensions require a video preview.");
         if (spec.Modality != Modality.Vision) return (spec, request);
         bool ovb = OvbPerception.Handles(spec);
         if (!ovb && !Rmbg3Matte.Handles(spec)) return (spec, request);
@@ -105,10 +107,10 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             request = WanExpertPair.Preview(spec, recipe, request);
             if (request.WanExperts?.Missing is string unsupported) throw new NotSupportedException(unsupported);
         }
-        VramPolicy? pixVid = profile.UsesPixVidEncoder
+        VramPolicy? retention = profile.TracksDenoiserRetention
             ? VramPolicyResolver.Apply(VramPolicy.For(VramTier.Auto), RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, request.Memory, request.Vram))
             : null;
-        return Task.FromResult(profile.Estimate(request, static _ => true, pixVid));
+        return Task.FromResult(profile.Estimate(request, static _ => true, retention));
     }
 
     /// <inheritdoc/>

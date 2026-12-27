@@ -72,8 +72,11 @@ public sealed class MemoryEndpointTests
         MemoryPlanRequest preview = new()
         {
             Modality = Modality.Video, Model = "wan", VideoSwapModel = "low.safetensors", Width = 832, Height = 480,
+            InitWidth = 800, InitHeight = 600, VideoResolution = "Image",
         };
         Assert.Equal("low.safetensors", preview.ToEstimate().VideoSwapModel);
+        Assert.Equal(new VideoInputGeometry(800, 600, "Image"), preview.ToEstimate().VideoInput);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanRequest { Model = "a", InitWidth = 800, InitHeight = 600 }.ToEstimate());
         Assert.Throws<ArgumentException>(() => new MemoryPlanRequest { Model = "a", VideoSwapModel = "low" }.ToEstimate());
     }
 

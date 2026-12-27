@@ -47,6 +47,15 @@ public sealed class MemoryPlanRequest
     /// <summary>Mesh grid resolution. Omit or pass zero to use the model default.</summary>
     public int? GridResolution { get; init; }
 
+    /// <summary>Initial image width for Wan image-to-video planning.</summary>
+    public int? InitWidth { get; init; }
+
+    /// <summary>Initial image height for Wan image-to-video planning.</summary>
+    public int? InitHeight { get; init; }
+
+    /// <summary>Wan resolution mode, matching the video generation request.</summary>
+    public string? VideoResolution { get; init; }
+
     /// <summary>Low-noise expert used by a Wan video request.</summary>
     public string? VideoSwapModel { get; init; }
 
@@ -83,6 +92,7 @@ public sealed class MemoryPlanRequest
             Memory = text?.Memory ?? Memory,
             GridResolution = GridResolution ?? 0,
             VideoSwapModel = VideoSwapModel,
+            VideoInput = VideoInputGeometry.Create(Modality, InitWidth, InitHeight, VideoResolution),
             Diarization = Diarization,
             Duration = Duration,
             CfgScale = CfgScale,

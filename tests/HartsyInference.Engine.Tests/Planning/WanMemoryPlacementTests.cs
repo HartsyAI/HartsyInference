@@ -1,4 +1,6 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning.Memory;
@@ -15,6 +17,36 @@ public sealed class WanMemoryPlacementTests
     private static readonly PlacementConfig Components = new() { TextEncoderDevice = "cuda:1", VaeDevice = "cuda:2" };
     private static readonly PlacementConfig Context = new() { ContextParallelDevices = ["cuda:0", "cuda:1"] };
     private static readonly MemoryPolicy Split = new() { Mode = "split" };
+
+    [Theory]
+    [InlineData(LeverState.Auto)]
+    [InlineData(LeverState.On)]
+    public void WanUsesEachPhaseBudgetBeforeReusingThePreviousTransformer(LeverState unload)
+    {
+        const long cap = 10L << 30, dit = 6L << 30, text = 3584L << 20, vae = 1L << 30;
+        MemoryPolicy memory = new() { VramLimit = "10GiB" };
+        VramPolicy policy = VramPolicy.For(VramTier.Auto) with { PhaseUnload = unload };
+        (bool, bool)? Plan(long encoder, long decoder, MemoryPolicy limits) =>
+            WanVideoRecipePipeline.RetentionPlan(limits, policy, dit, encoder, decoder, 2L << 30, 3L << 30);
+
+        Assert.Null(Plan(text, vae, new MemoryPolicy()));
+        Assert.Equal((false, false), Plan(text, vae, memory)!.Value);
+        Assert.Equal((true, false), Plan(text + 1, vae, memory)!.Value);
+        Assert.Equal((false, true), Plan(text, vae + 1, memory)!.Value);
+        Assert.Equal((true, true), Plan(text + 1, vae + 1, memory)!.Value);
+        MemoryPolicy keep = MemoryPolicy.Resolve(memory with { Retention = "keep" }, new() { VramLimit = "24GiB" });
+        Assert.Equal((false, false), Plan(text, vae, keep)!.Value);
+        OutOfVramException denied = Assert.Throws<OutOfVramException>(() => Plan(text + 1, vae, keep));
+        Assert.Equal(cap + 1, denied.RequestedBytes);
+        Assert.Equal(cap, denied.AvailableBytes);
+        Assert.False(InferenceEngine.NeedsVramCleanup(denied));
+        Assert.Throws<OutOfVramException>(() => Plan(text, vae + 1, keep));
+        Assert.Throws<OutOfVramException>(() => Plan(cap, vae, memory));
+
+        policy = policy with { PhaseUnload = LeverState.Off };
+        Assert.Throws<OutOfVramException>(() => Plan(text, vae, memory));
+        Assert.Null(Plan(text, vae, new MemoryPolicy { VramLimit = "16GiB" }));
+    }
 
     [Fact]
     public void DelegatedVariantsKeepTheirOwnExecutorCapabilities()

@@ -1,5 +1,4 @@
 using HartsyInference.Core.Backends;
-using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Vram;
@@ -7,6 +6,7 @@ using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Requests;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Planning.Memory;
@@ -23,11 +23,6 @@ public sealed class PixVidRecipePipeline : IVideoRecipePipeline
 {
     // Room for the encoder's activations over two contexts of 512 tokens, beside its weights.
     internal const long EncoderActivationBytes = 1L << 30;
-
-    /// <summary>A pinned policy or explicit keep-models setting takes precedence over automatic phase eviction.</summary>
-    internal static bool RequiresDenoiserRetention(VramPolicy policy) =>
-        VramLevers.KeepResident(policy)
-        && (policy.KeepResident == LeverState.On || KnobStore.SourceOf(EngineKnobs.KeepModels.Id) != "default");
 
     private readonly IBackend _backend;
     private readonly IBackend _textBackend;
@@ -67,8 +62,12 @@ public sealed class PixVidRecipePipeline : IVideoRecipePipeline
         using (prompt)
         using (negative)
         {
-            VideoGenerationRequest inner = new()
+            VideoGenerationRequest inner = new PixelVideoPipeline.Run
             {
+                ReserveDenoise = _backend.Device.IsGpu && request.Memory is { } memory
+                    && (memory.VramLimitBytes is not null || memory.VramReserveBytes is not null)
+                    ? (weights, minimum, maximum) => Reserve(weights, memory, settings, minimum, maximum, cancel)
+                    : null,
                 Prompt = request.Prompt,
                 NegativePrompt = request.NegativePrompt ?? "",
                 Width = settings.Width,
@@ -83,6 +82,54 @@ public sealed class PixVidRecipePipeline : IVideoRecipePipeline
             byte[][] frames = _pipeline.Generate(prompt, negative, inner, RecipeProgressAdapter.Create(progress, cancel), cancel);
             return VideoRecipeUtils.ToResult(frames, settings.Width, settings.Height, request);
         }
+    }
+
+    private PixelVideoPipeline.Budget Reserve(IEnumerable<Tensor> weights, MemoryPolicy memory, VideoEffectiveSettings settings,
+        long minimum, long maximum, CancellationToken cancel)
+    {
+        // ReserveActivations already holds the larger of the umT5 and generic denoiser allowances.
+        long gate = Math.Max(EncoderActivationBytes,
+            CheckpointMemoryProfile.DefaultDenoiserWorkspace(new(settings.Width, settings.Height, settings.Frames)));
+        long cushion = Math.Max(ChunkPlanner.PreloadCushionBytes, memory.VramReserveBytes ?? 0);
+        (MemoryReservation Claim, long Workspace, long Missing) plan =
+            ReserveDenoise(_backend, weights, memory, gate, minimum, maximum, cushion, cancel);
+        return new PixelVideoPipeline.Budget(plan.Workspace, cushion, plan.Claim,
+            () => plan.Claim.Materialized(_backend.DeviceKey, plan.Missing));
+    }
+
+    /// <summary>A limit includes retained weights. Physical availability already excludes them. Keep
+    /// only the additional workspace and still-missing weights pending before opening the placement.</summary>
+    internal static (MemoryReservation Claim, long Workspace, long Missing) ReserveDenoise(IBackend backend,
+        IEnumerable<Tensor> weights, MemoryPolicy memory, long gate, long minimum, long maximum, long cushion, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        long total = 0, missing = 0;
+        foreach (Tensor tensor in LowRankAdjunct.ExpandWeights(weights))
+        {
+            long bytes = Tensor.ComputeByteSize(tensor.Shape, tensor.DType);
+            total = checked(total + bytes);
+            if (!backend.IsWeightResident(tensor)) missing = checked(missing + bytes);
+        }
+        if (memory.VramLimitBytes is long limit)
+        {
+            long peak = checked(total + minimum);
+            if (peak > limit)
+                throw new OutOfVramException(MemoryReservation.LimitReason("PixVid denoiser and pixel head", peak, limit), peak, limit);
+            maximum = Math.Min(maximum, limit - total);
+        }
+        backend.TrimMemoryPool();
+        long raw = RecipeMemoryAdmission.DeviceRoom(backend, memory, 0)
+            ?? throw new NotSupportedException($"Cannot verify the PixVid denoiser budget on {backend.DeviceKey} without free memory telemetry.");
+        // DeviceRoom has already deducted the request reserve. The placement cushion and that reserve
+        // protect the same free space. Add back just our own gate before subtracting competing claims.
+        long room = Math.Max(0, raw - Math.Max(0, cushion - (memory.VramReserveBytes ?? 0)));
+        long available = Math.Min(room, MemoryReservation.Available(backend.DeviceKey, checked(room + gate))!.Value);
+        if (checked(missing + minimum) > available)
+            throw MemoryReservation.Refusal(new MemoryClaim(backend.DeviceKey, missing + minimum, room), available, room - available);
+        long workspace = Math.Min(maximum, available - missing);
+        long additional = checked(missing + Math.Max(0, workspace - gate));
+        MemoryReservation claim = MemoryReservation.Acquire([new MemoryClaim(backend.DeviceKey, additional, room)], cancel);
+        return (claim, workspace, missing);
     }
 
     /// <summary>Refuses a size the patches do not cover, before the text encoder runs, and says when a size is not the trained one.</summary>
@@ -135,7 +182,7 @@ public sealed class PixVidRecipePipeline : IVideoRecipePipeline
             if (!backend.IsWeightResident(weight)) missing = checked(missing + bytes);
         }
         bool capped = memory?.VramLimitBytes is not null || memory?.VramReserveBytes is not null;
-        bool keep = memory?.Retention == "keep" || RequiresDenoiserRetention(VramPolicyRegistry.Resolve(backend));
+        bool keep = memory?.Retention == "keep" || RecipeMemoryAdmission.RequiresDenoiserRetention(VramPolicyRegistry.Resolve(backend));
         // A live cap covers all weights, including those already reflected in the free reading.
         if (memory?.VramLimitBytes is long limit)
         {

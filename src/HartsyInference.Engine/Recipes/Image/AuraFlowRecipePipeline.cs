@@ -1,8 +1,12 @@
 using System.Globalization;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Runtime;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -18,6 +22,50 @@ public sealed class AuraFlowRecipePipeline(AuraFlowPipeline pipeline, T5Tokenize
     private readonly AuraFlowPipeline _pipeline = pipeline;
     private readonly T5Tokenizer _tokenizer = tokenizer;
     private readonly CompositeDisposable _owned = new(pipeline, tokenizer, checkpoint, loraStack);
+
+    /// <summary>Check the actual prepared weights, including casts, against the full cap. A warm
+    /// device's free reading alone cannot enforce a smaller cap.</summary>
+    internal static (bool BeforeText, bool BeforeVae)? RetentionPlan(MemoryEstimateRequest work, VramPolicy policy,
+        (long Denoiser, long Text, long Vae) weights)
+    {
+        if (work.Memory?.VramLimitBytes is null) return null;
+        if (work.Memory.Retention == "keep") policy = policy with { KeepResident = LeverState.On };
+        MemoryEstimate estimate = CheckpointMemoryProfile.AuraFlowEstimate(work, policy, weights.Denoiser, weights.Text, weights.Vae);
+        return RecipeMemoryAdmission.RetentionPlan(estimate, policy, work.Memory);
+    }
+
+    /// <summary>Called under the device gate immediately before each upload. A cached denoiser has already
+    /// reduced free VRAM. Only count weights still missing, and never credit a release before observing it.</summary>
+    internal static MemoryReservation ReservePhase(IBackend backend, MemoryPolicy memory, long activation,
+        IEnumerable<Tensor> weights, Action? releaseDenoiser, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        long required = activation;
+        foreach (Tensor weight in LowRankAdjunct.ExpandWeights(weights))
+            if (!backend.IsWeightResident(weight))
+                required = checked(required + Tensor.ComputeByteSize(weight.Shape, weight.DType));
+        string key = backend.DeviceKey;
+        long Room() => RecipeMemoryAdmission.DeviceRoom(backend, memory, 0)
+            ?? throw new NotSupportedException($"Cannot verify the AuraFlow VRAM budget on {key} without free memory telemetry.");
+        long AfterRelease()
+        {
+            backend.Sync();
+            backend.TrimMemoryPool();
+            return Room();
+        }
+        long room = Room();
+        if (MemoryReservation.Available(key, room) < required)
+        {
+            room = AfterRelease();
+            if (releaseDenoiser is not null && MemoryReservation.Available(key, room) < required)
+            {
+                cancel.ThrowIfCancellationRequested();
+                releaseDenoiser();
+                room = AfterRelease();
+            }
+        }
+        return MemoryReservation.Acquire([new MemoryClaim(key, required, room)], cancel);
+    }
 
     /// <inheritdoc/>
     public ImageResult Generate(ImageRequest request, ImageEffectiveSettings settings, IProgress<StepPreview>? progress,
@@ -43,9 +91,32 @@ public sealed class AuraFlowRecipePipeline(AuraFlowPipeline pipeline, T5Tokenize
 
         Action<GenerationProgress> bridge = RecipeProgressAdapter.Create(progress, cancel);
 
-        (byte[] rgb, int width, int height, int usedSeed) = _pipeline.GenerateFromTokens(
-            promptTokens, negTokens, promptMask, negMask, inner, bridge,
-            promptWeights, negativeWeights, emptyTokens, _tokenizer.AttentionMask(emptyTokens));
+        (bool BeforeText, bool BeforeVae)? release = null;
+        AuraFlowPipeline.ReservePhase? reserve = null;
+        IBackend backend = _pipeline.ComputeBackend;
+        if (backend.Device.IsGpu && request.Memory is { ConstrainsVram: true } memory)
+        {
+            MemoryEstimateRequest work = new(reqWidth, reqHeight, Batch: request.Batch) { Memory = memory };
+            VramPolicy policy = VramPolicyRegistry.Resolve(backend);
+            (long Denoiser, long Text, long Vae) weights = _pipeline.PreparedBytes();
+            release = RetentionPlan(work, policy, weights);
+            MemoryEstimate estimate = CheckpointMemoryProfile.AuraFlowEstimate(work, policy, weights.Denoiser, weights.Text, weights.Vae);
+            bool keep = memory.Retention == "keep" || policy.PhaseUnload == LeverState.Off || estimate.RetainDenoiser;
+            reserve = (phase, tensors, evict) =>
+            {
+                MemoryComponent component = phase switch
+                {
+                    AuraFlowPipeline.Phase.Text => MemoryComponent.TextEncoder,
+                    AuraFlowPipeline.Phase.Denoiser => MemoryComponent.Denoiser,
+                    _ => MemoryComponent.Vae,
+                };
+                long activation = estimate.Phases.Single(p => p.Component == component).ActivationBytes;
+                return ReservePhase(backend, memory, activation, tensors, keep ? null : evict, cancel);
+            };
+        }
+        (byte[] rgb, int width, int height, int usedSeed) = _pipeline.GenerateWithRetention(
+            release, promptTokens, negTokens, promptMask, negMask, inner, bridge,
+            promptWeights, negativeWeights, emptyTokens, _tokenizer.AttentionMask(emptyTokens), reserve);
 
         return new ImageResult
         {

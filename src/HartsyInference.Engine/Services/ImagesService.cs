@@ -107,8 +107,9 @@ public sealed class ImagesService : IImagesService
                     Memory = cropped.Memory,
                     EffectivePlacement = RecipeMemoryAdmission.ForImage(_engine.RecipePlacement, _engine.RecipeFor(spec), cropped),
                 };
+                ImageRequest run = RecipeMemoryAdmission.GenerationRequest(pipeline, cropped, _engine.MemoryPolicy);
                 ImageResult generated = _engine.GenerateWithVramCleanup(
-                    () => pipeline.Generate(cropped, settings, progress, cancel), spec, work, cancel);
+                    () => pipeline.Generate(run, settings, progress, cancel), spec, work, cancel);
                 if (generated.Layers is not null)
                 {
                     if ((promptFeatures & ImageFeatures.LayeredOutput) == 0)
@@ -140,7 +141,8 @@ public sealed class ImagesService : IImagesService
                 // itself to find each segment's own sub-prompt/geometry.
                 if (hasSegments)
                 {
-                    result = SegmentRefinement.Apply(result, resolved, pipeline, _engine.Backend, _clipSeg, progress, cancel);
+                    ImageRequest segments = RecipeMemoryAdmission.GenerationRequest(pipeline, resolved, _engine.MemoryPolicy);
+                    result = SegmentRefinement.Apply(result, segments, pipeline, _engine.Backend, _clipSeg, progress, cancel);
                 }
                 // Last, over the final pixels, so the matte matches what the caller actually receives.
                 if (BackgroundRemovalStage.NeedsGeneratorReleased(resolved))

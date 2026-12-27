@@ -453,10 +453,7 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
                     executionPlan.Model, effectiveRequest, executionPlan, cancel);
                 using IDisposable videoLease = leased.Lease;
                 IVideoRecipePipeline pipeline = leased.Pipeline;
-                // Only the PixVid preload needs to know whether the generation gate holds an activation claim.
-                VideoRequest run = pipeline is PixVidRecipePipeline && _engine.MemoryPolicy is not null
-                    ? effectiveRequest with { Memory = MemoryPolicy.Resolve(_engine.MemoryPolicy, effectiveRequest.Memory) }
-                    : effectiveRequest;
+                VideoRequest run = GenerationRequest(pipeline, effectiveRequest);
                 VideoGenerationResult result = _engine.GenerateWithVramCleanup(
                     () => pipeline.Generate(run, executionPlan.EffectiveSettings, progress, cancel),
                     executionPlan.Model, GenerationWork(executionPlan.EffectiveSettings, effectiveRequest, leased), cancel);
@@ -522,20 +519,34 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
         // The stream takes the lease: its producer releases it when it finishes, so eviction waits for the whole stream.
         IDisposable videoLease = leased.Lease;
         IVideoRecipePipeline pipeline = leased.Pipeline;
-        if (!pipeline.SupportsStreaming)
+        VideoRequest run;
+        MemoryEstimateRequest work;
+        try
+        {
+            if (!pipeline.SupportsStreaming)
+                throw new NotSupportedException(
+                    $"Video model family '{InferenceEngine.FamilyIdFor(executionPlan.Model)}' does not support streaming generation.");
+            run = GenerationRequest(pipeline, resolved);
+            work = GenerationWork(executionPlan.EffectiveSettings, resolved, leased);
+        }
+        catch
         {
             videoLease.Dispose();
-            throw new NotSupportedException(
-                $"Video model family '{InferenceEngine.FamilyIdFor(executionPlan.Model)}' does not support streaming generation.");
+            throw;
         }
         // Frames come from a background producer that owns the lease; see VideoFrameStream.
-        MemoryEstimateRequest work = GenerationWork(executionPlan.EffectiveSettings, resolved, leased);
-        await foreach (VideoFrame frame in VideoFrameStream.Produce(pipeline, resolved, executionPlan.EffectiveSettings, progress,
+        await foreach (VideoFrame frame in VideoFrameStream.Produce(pipeline, run, executionPlan.EffectiveSettings, progress,
             videoLease, ct => _engine.EnterRecipeGeneration(executionPlan.Model, work, ct), cancel).ConfigureAwait(false))
         {
             yield return frame;
         }
     }
+
+    /// <summary>The admission gate and the executing phase handoff must see the same server limits.</summary>
+    private VideoRequest GenerationRequest(IVideoRecipePipeline pipeline, VideoRequest request) =>
+        pipeline is PixVidRecipePipeline or WanVideoRecipePipeline && (request.Memory is not null || _engine.MemoryPolicy is not null)
+            ? request with { Memory = RecipeMemoryAdmission.GenerationMemory(_engine.MemoryPolicy, request.Memory) }
+            : request;
 
     private static MemoryEstimateRequest GenerationWork(VideoEffectiveSettings settings, VideoRequest request, LeasedVideoRecipe leased) =>
         new(settings.Width, settings.Height, settings.Frames, Vram: request.Vram)
@@ -543,6 +554,7 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
             Memory = request.Memory,
             EffectivePlacement = leased.EffectivePlacement,
             WanExperts = leased.WanExperts,
+            VideoInput = leased.Pipeline is WanVideoRecipePipeline { InContext: false } ? VideoInputGeometry.From(request) : null,
         };
 
     /// <summary>Builds an exact H3 execution summary. Generic video families still perform family-specific

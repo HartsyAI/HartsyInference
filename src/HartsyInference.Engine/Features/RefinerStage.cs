@@ -205,8 +205,9 @@ public static class RefinerStage
         {
             Memory = resolvedRefine.Memory,
         };
+        ImageRequest run = RecipeMemoryAdmission.GenerationRequest(refinerPipeline, resolvedRefine, engine.MemoryPolicy);
         ImageResult refined = engine.GenerateWithVramCleanup(
-            () => refinerPipeline.Generate(resolvedRefine, ImageEffectiveSettings.Of(resolvedRefine), progress, cancel),
+            () => refinerPipeline.Generate(run, ImageEffectiveSettings.Of(run), progress, cancel),
             refinerSpec, work, cancel);
         Dictionary<string, string> meta = new Dictionary<string, string>(refined.Meta, StringComparer.OrdinalIgnoreCase)
         {

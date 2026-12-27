@@ -273,21 +273,40 @@ public sealed class WanVideoRecipe : IVideoRecipe
         bool isWan21 = latentChannels < 48;
         int spatial = isWan21 ? 8 : 16;
         int temporal = new WanVideoConfig().VaeTemporalCompression;
+        // The 36-channel backbone always encodes a conditioning clip. Animate-2 can have exactly
+        // these same shapes, so apply the normal variant rules before pricing the plain I2V route.
+        bool plain = IsPlainBackbone(ModelVariantResolver.Classify(WanVideoVariants.Catalog, new CheckpointProbe(
+                header.Descriptors.Keys.ToHashSet(StringComparer.Ordinal),
+                header.Descriptors.ToDictionary(static p => p.Key, static p => p.Value.Shape, StringComparer.Ordinal),
+                header.Metadata, []), []));
+        bool concat = plain && patch.Shape[1] == 36 && _familyId is not (Wan21_1_3BCompatClassId or Wan22_5BCompatClassId);
+        int multiple = VideoRecipeUtils.PatchAlignedMultiple(spatial, patchSize);
         return new Planning.Memory.RecipeMemoryModel
         {
-            DenoiserActivationBytes = request =>
-            {
-                int frames = Math.Max(1, request.Frames ?? 1);
-                // F32: the estimate knows neither the backend nor whether the request runs the F16 path.
-                return WanVideoPipeline.WanActivationReserveBytes((frames - 1) / temporal + 1,
-                    Math.Max(1, request.Height / spatial), Math.Max(1, request.Width / spatial), innerDim, patchSize, sizeof(float));
-            },
+            ResolveGeometry = plain && multiple > 0 ? request => ResolveGrid(request, multiple) : null,
+            RetainDenoiser = Planning.Memory.RecipeMemoryAdmission.RequiresDenoiserRetention,
+            DenoiserActivationBytes = request => ActivationBytes(request, temporal, spatial, innerDim, patchSize),
             VaeActivationBytes = request =>
-                WanVideoPipeline.WanDecodeReserveBytes(Math.Max(1, request.Frames ?? 1), request.Width, request.Height),
+                WanVideoPipeline.WanVaeReserveBytes(Math.Max(1, request.Frames ?? 1), request.Width, request.Height, concat),
             TextEncoder = SideModelSet.Of(SideModels.Umt5Xxl),
             Vae = isWan21 ? SideModels.Wan21Vae : SideModels.Wan22Vae,
         };
     }
+
+    /// <summary>Both the initial placement and the generation claim use the executor's patch-aligned image grid.</summary>
+    internal static Planning.Memory.MemoryEstimateRequest ResolveGrid(Planning.Memory.MemoryEstimateRequest request, int multiple)
+    {
+        (int width, int height) = request.VideoInput is { } image
+            ? VideoRecipeUtils.ResolveI2VResolution(image.Resolution, request.Width, request.Height, image.Width, image.Height, multiple)
+            : (VideoRecipeUtils.SnapToMultiple(request.Width, multiple), VideoRecipeUtils.SnapToMultiple(request.Height, multiple));
+        return request with { Width = width, Height = height };
+    }
+
+    /// <summary>Use the same F32 allowance for the checkpoint forecast and actual prepared resolution.</summary>
+    internal static long ActivationBytes(Planning.Memory.MemoryEstimateRequest request, int temporal, int spatial,
+        int innerDim, (int T, int H, int W) patchSize) =>
+        WanVideoPipeline.WanActivationReserveBytes((Math.Max(1, request.Frames ?? 1) - 1) / temporal + 1,
+            Math.Max(1, request.Height / spatial), Math.Max(1, request.Width / spatial), innerDim, patchSize, sizeof(float));
 
     /// <summary>Whether <paramref name="key"/> is <paramref name="leaf"/> at the model's top level, under any container
     /// prefix (<c>model.diffusion_model.</c>, <c>transformer.</c>) but not inside a block or a sibling module.</summary>

@@ -49,8 +49,16 @@ public sealed class TextSamplingCliTests
     public void VideoPreviewForwardsTheSameSwapModelOptionAsGeneration()
     {
         MemoryPlanCommand.Settings video = Parse<MemoryPlanCommand.Settings>("plan",
-            ["--modality", "video", "--width", "832", "--height", "480", "--swap-model", "low.safetensors"]);
+            ["--modality", "video", "--width", "832", "--height", "480", "--swap-model", "low.safetensors",
+                "--init-width", "800", "--init-height", "600", "--video-resolution", "Image"]);
         Assert.Equal("low.safetensors", video.Estimate().VideoSwapModel);
+        Assert.Equal(800, video.Estimate().VideoInput!.Width);
+        Assert.Equal(600, video.Estimate().VideoInput!.Height);
+        Assert.Equal("Image", video.Estimate().VideoInput!.Resolution);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings
+        {
+            Modality = Modality.Video, Height = 480, Width = 832, InitWidth = 32,
+        }.Estimate());
         Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { SwapModel = "low" }.Estimate());
     }
 

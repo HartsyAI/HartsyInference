@@ -60,6 +60,18 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
     /// <summary>Standard-profile residency (vram.keepModels, default on): the single-expert DiT stays GPU-resident across generations so the next gen's preload is a cache-hit no-op; every VAE phase beside it is gated on measured free VRAM (evict when short).</summary>
     private bool KeepModelsResident => VramLevers.KeepResident(Backend);
 
+    internal long DecoderBytes => StageResidency.WeightBytes(_vae.EnumerateWeights());
+
+    /// <summary>The previous call can leave the decoder cached alongside the warm DiT.
+    /// Clear only this pipeline's staged weights, preserving a usable prefix pin if it fits.</summary>
+    internal void PrepareCappedPhases(bool releaseTransformer)
+    {
+        VaeBackend.FreeWeights(_vae.EnumerateWeights());
+        if (!releaseTransformer || !_ditPin.Resident) return;
+        _ditPin.Resident = false;
+        Backend.FreeWeights(_transformer.EnumerateWeights());
+    }
+
     // Cross-generation I2V conditioning cache: the [mask, cond-latent] tensor is a deterministic function of
     // (init frame, last frame, geometry), tiny (~1.4 MB host), and its whole-padded-clip VAE encode is the ONE
     // phase whose conv-activation peak (~7.5 GB at 25f 512×320, measured) can never run beside the resident
@@ -463,7 +475,7 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
             || firstFrameLatent is not null || lastFrameLatent is not null))
             throw new NotSupportedException("The denoiser probe covers Wan's text-to-video loop without the step cache: on one GPU "
                 + "(record or replay), or with context parallelism on replay only, against a single-GPU record.");
-        using IDisposable? textKv = OpenTextKvCache(stream, GridTokens(tLat, hLat, wLat), promptEmbeds, negativeEmbeds,
+        using IDisposable? textKv = OpenTextKvCache(request, stream, GridTokens(tLat, hLat, wLat), promptEmbeds, negativeEmbeds,
             cfgParallelEnabled ? CfgParallelBackend : cpEnabled ? CpBackends![1] : null, blockAct);
         DenoiserProbe? probe = DenoiserProbe.Open(steps);
 
@@ -956,6 +968,41 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
             Buffer.MemoryCopy(cp + ci * frame, lp + ((long)ci * t + (t - 1)) * frame, frame * 4, frame * 4);
     }
 
+    /// <summary>Wan 2.1 concat conditioning uses the F32 encoder even on BF16 devices. EncodeCore receives
+    /// the padded clip but processes frame zero, then groups of four. Price the largest group alongside
+    /// its causal history. The live-device safety margin is separate from this workspace estimate.</summary>
+    internal static long WanConcatEncodeReserveBytes(int numFrames, int width, int height)
+    {
+        checked
+        {
+            long pixels = (long)width * height;
+            long latentPixels = pixels / 64;
+            int group = numFrames > 1 ? 4 : 1;
+            // Wan22StreamCache holds the last two inputs of each temporal convolution, and one frame
+            // for each temporal downsample. Four convs per stage plus four in the middle and one head.
+            long history = numFrames == 1 ? 0 :
+                2 * (3 + 4 * 96) * pixels
+                + 2 * (96 + 3 * 192) * (pixels / 4)
+                + (192 + 2 * (192 + 3 * 384)) * (pixels / 16)
+                + (384 + 2 * 9 * 384) * latentPixels;
+            // Full-size residual, normalized input and output, previous tail and padded input.
+            // Allow the per-tap fallback's padded output and a 3x3 im2col for one batch row.
+            long padded = group + 2;
+            long residual = 96 * pixels * (3 * group + (numFrames > 1 ? 2 : 0) + 2 * padded + 9);
+            // Completed groups stay live until the join. At the join the residual has been released.
+            long prior = (numFrames - 1L) / 4 * 32 * latentPixels;
+            long joined = prior + 32 * latentPixels;
+            return sizeof(float) * (history + Math.Max(residual + prior, 2 * joined));
+        }
+    }
+
+    /// <summary>Encoder and decoder execute in separate passes. Only concat-I2V builds a padded clip.</summary>
+    internal static long WanVaeReserveBytes(int numFrames, int width, int height, bool concat)
+    {
+        long decode = WanDecodeReserveBytes(numFrames, width, height);
+        return concat ? Math.Max(decode, WanConcatEncodeReserveBytes(numFrames, width, height)) : decode;
+    }
+
     /// <summary>Evicts the (possibly KEEP_MODELS-resident) DiT before a whole-clip VAE encode when measured free VRAM is short of the conv-activation ceiling. Trims the pool first so slack from the previous generation doesn't make the reading pessimistic — that slack, not the DiT, is what the old unconditional path was really evicting for on warm gens. A VAE encoder on its OWN device (<see cref="DiffusionPipelineBase.VaeBackend"/>) never contends with the DiT's VRAM on <see cref="DiffusionPipelineBase.Backend"/>, so the whole fit-check/evict dance is skipped when split.</summary>
     private void EnsureVaeEncodeHeadroom(int numFrames, int width, int height)
     {
@@ -966,11 +1013,20 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
         }
         // ~160 F32 conv-activation copies/frame: measured 2026-07-11 — a 25f 512×320 encode consumed ≥7.5 GB
         // (~153 copies/frame) and OOM'd beside a resident DiT under the old 24-copies estimate.
-        long encodeNeedBytes = (long)numFrames * height * width * 3L * 4 * 160;
+        long encodeNeedBytes = checked((long)numFrames * height * width * 3L * 4 * 160);
+        bool concat = _encoder is Wan21VaeEncoder && _config.InChannels > _config.VaeLatentChannels;
+        if (concat)
+            encodeNeedBytes = Math.Max(encodeNeedBytes, WanConcatEncodeReserveBytes(numFrames, width, height));
         Backend.TrimMemoryPool();
         long free = Backend.FreeMemoryBytes();
-        if (free < encodeNeedBytes + (2L << 30))
+        long required = checked(encodeNeedBytes + (2L << 30));
+        if (free < required)
         {
+            if (concat && _ditPin.Resident && KeepModelsResident
+                && (VramPolicyRegistry.Resolve(Backend).KeepResident == LeverState.On || KnobStore.SourceOf(EngineKnobs.KeepModels.Id) != "default"))
+                throw new NotSupportedException($"Wan conditioning cannot keep the denoiser resident. The physical headroom check needs "
+                    + $"{required / (double)(1 << 20):F1} MiB including a 2 GiB margin, with {free / (double)(1 << 20):F1} MiB free. "
+                    + "Use automatic retention or free device memory.");
             Logs.Info($"[wan-phase] cond encode: freeing transformer weights " +
                 $"(need ~{encodeNeedBytes >> 20} MB + 2048 MB margin, free {free >> 20} MB)");
             Backend.FreeWeights(_transformer.EnumerateWeights());
@@ -988,22 +1044,26 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
 
     /// <summary>Opens the single-expert transformer's text cross-attention K/V cache when the DiT is fully resident and every
     /// backend the loop runs on still has the activation reserve free beside both contexts' K/V; null otherwise.</summary>
-    private IDisposable? OpenTextKvCache(BlockStreamingScope? stream, long tokens, Tensor promptEmbeds, Tensor negativeEmbeds,
-        IBackend? second, DType blockAct)
+    private IDisposable? OpenTextKvCache(TextToImageRequest request, BlockStreamingScope? stream, long tokens,
+        Tensor promptEmbeds, Tensor negativeEmbeds, IBackend? second, DType blockAct)
     {
         if (_transformer2 is not null || stream?.Streaming == true)
             return null;
         int contextTokens = (int)Math.Max(promptEmbeds.Shape[0], negativeEmbeds.Shape[0]);
         return OpenTextKvCache(_transformer, Backend, second, contextTokens,
-            WanActivationReserveBytes(tokens, _config.InnerDim, blockAct.SizeInBytes), blockAct);
+            WanActivationReserveBytes(tokens, _config.InnerDim, blockAct.SizeInBytes), blockAct,
+            (request as WanVideoGenerationRequest)?.DenoiserWorkspaceBytes);
     }
 
     /// <summary>Opens a fully resident transformer's text cross-attention K/V cache for two contexts of <paramref name="contextTokens"/> rows when
     /// every backend the loop runs on keeps <paramref name="reserveBytes"/> free beside it; null otherwise.</summary>
     internal static IDisposable? OpenTextKvCache(WanVideoTransformer transformer, IBackend backend, IBackend? second, int contextTokens,
-        long reserveBytes, DType blockAct)
+        long reserveBytes, DType blockAct, long? denoiserWorkspaceBytes = null)
     {
-        long need = reserveBytes + transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, blockAct);
+        // The admission gate already reserved F32 workspace. A narrower branch can spend its
+        // unused portion on K/V without charging the reservation or the denoiser weights again.
+        long need = checked(reserveBytes + transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, blockAct));
+        if (need > denoiserWorkspaceBytes) return null;
         long free = backend.FreeMemoryBytes();
         if (free < need || second?.FreeMemoryBytes() < need)
         {

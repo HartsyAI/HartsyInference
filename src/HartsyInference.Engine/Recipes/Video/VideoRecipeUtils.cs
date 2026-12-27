@@ -52,11 +52,13 @@ internal static class VideoRecipeUtils
 
     /// <summary>Image-to-video geometry: fits the init image's aspect into the model's standard pixel budget ("Image Aspect, Model Res" — the SwarmUI default), or takes the image's own size when the request asks for "Image". Everything snaps to <paramref name="multiple"/>.</summary>
     internal static (int Width, int Height) ResolveI2VResolution(VideoRequest request, VideoEffectiveSettings settings,
+        int imageWidth, int imageHeight, int multiple) =>
+        ResolveI2VResolution(request.VideoResolution, settings.Width, settings.Height, imageWidth, imageHeight, multiple);
+
+    /// <summary>Shared by the executor and the checkpoint forecast, without constructing a dummy image.</summary>
+    internal static (int Width, int Height) ResolveI2VResolution(string? mode, int requestedWidth, int requestedHeight,
         int imageWidth, int imageHeight, int multiple)
     {
-        string mode = request.VideoResolution ?? "Image Aspect, Model Res";
-        int requestedWidth = settings.Width;
-        int requestedHeight = settings.Height;
         if (string.Equals(mode, "Image", StringComparison.OrdinalIgnoreCase))
         {
             return (SnapToMultiple(imageWidth, multiple), SnapToMultiple(imageHeight, multiple));

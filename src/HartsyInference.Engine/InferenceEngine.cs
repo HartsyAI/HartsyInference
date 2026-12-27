@@ -861,7 +861,14 @@ public sealed class InferenceEngine : IInferenceEngine
             RecipeMemoryAdmission.ValidateSplit(memory, PlacementSelector, videoPlacement, capabilities, nWay: false);
         MemoryEstimateRequest geometry = new(plan?.EffectiveSettings.Width ?? request?.Width ?? defaults.Width,
             plan?.EffectiveSettings.Height ?? request?.Height ?? defaults.Height,
-            frames, Vram: overrides) { Memory = memory, EffectivePlacement = videoPlacement, WanExperts = experts };
+            frames, Vram: overrides)
+        {
+            Memory = memory,
+            EffectivePlacement = videoPlacement,
+            WanExperts = experts,
+            VideoInput = recipe is WanVideoRecipe && (variant is null || WanVideoRecipe.IsPlainBackbone(variant))
+                ? VideoInputGeometry.From(request) : null,
+        };
         string key = $"video-recipe:{spec.LocalPath}|{planKey}{variant?.CacheToken}{RecipeCacheKey.Describe(request)}{_placement.CacheKey()}";
         key += RecipeMemoryAdmission.CacheSuffix(overrides, memory.Retention);
         IBackend backend = EnsureBackend();

@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Engine.Catalog;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
@@ -36,7 +37,7 @@ internal sealed class CheckpointMemoryProfile
     private const long GenericDecodeBytesPerPixel = 32;
 
     /// <summary>Text-encode working memory beside the encoder weights: one short sequence, dwarfed by the weights.</summary>
-    private const long TextEncodeActivationBytes = 512L << 20;
+    internal const long TextEncodeActivationBytes = 512L << 20;
 
     /// <summary>Blocks the streaming window holds at once while streaming: the default prefetch depth plus two, the same count
     /// <see cref="Core.Memory.Vram.Streaming.StreamingWindow"/> reserves. The controller uploads block k + prefetchAhead before it evicts k - 1.</summary>
@@ -89,6 +90,8 @@ internal sealed class CheckpointMemoryProfile
         : StagesAllWeights && Model?.Vae is { } asset && Vae is null ? $"VAE '{asset.FileName}'" : null;
 
     internal bool UsesPixVidEncoder { get; private init; }
+    private bool UsesAuraFlow => FamilyId.Equals("auraflow", StringComparison.OrdinalIgnoreCase);
+    internal bool TracksDenoiserRetention => UsesPixVidEncoder || UsesAuraFlow || Model?.RetainDenoiser is not null;
     private FastFramesEncoder? PixVidEncoder { get; init; }
     private readonly object _sidecarLock = new();
     private (string Path, long Length, DateTime Written, CheckpointMemoryProfile Profile)? _resolvedSidecar;
@@ -212,12 +215,40 @@ internal sealed class CheckpointMemoryProfile
         checked(GenericActivationBaseBytes + (long)Math.Max(1, request.Width) * Math.Max(1, request.Height)
             * Math.Max(1, request.Frames ?? 1) * GenericActivationBytesPerPixel);
 
+    /// <summary>Use the same workspace allowances for the bundled header and the prepared AuraFlow tensors.
+    /// Use F32 for the tile since the header alone cannot establish BF16 support. The optional larger
+    /// full-resolution attempt and image encoder scratch remain outside this header estimate.</summary>
+    internal static MemoryEstimate AuraFlowEstimate(MemoryEstimateRequest request, VramPolicy policy,
+        long denoiser, long text, long vae) => new()
+    {
+        FamilyId = "auraflow",
+        Accuracy = MemoryEstimateAccuracy.HeaderOnly,
+        RetainDenoiser = RecipeMemoryAdmission.RequiresDenoiserRetention(policy),
+        Phases =
+        [
+            new(MemoryComponent.TextEncoder, text, TextEncodeActivationBytes, 0, false),
+            new(MemoryComponent.Denoiser, denoiser, checked(GenericActivationBaseBytes + request.Workload * GenericActivationBytesPerPixel), 0, false),
+            new(MemoryComponent.Vae, vae, VaeDecoder.EstimateTiledDecodeBytes(VaeConfig.AuraFlow,
+                Math.Max(1, request.Height / 8), Math.Max(1, request.Width / 8), DType.F32.SizeInBytes, Math.Max(1, request.Batch)), 0, false),
+        ],
+    };
+
     /// <summary>The estimate for one geometry, with weights sized for a device described by
     /// <paramref name="supportsResidentQuant"/>.</summary>
     public MemoryEstimate Estimate(MemoryEstimateRequest request, Func<DType, bool> supportsResidentQuant, VramPolicy? policy = null)
     {
         ArgumentNullException.ThrowIfNull(supportsResidentQuant);
         request = request with { Frames = request.Frames ?? DefaultFrames };
+        if (Model?.ResolveGeometry is { } resolve) request = resolve(request);
+        else if (request.VideoInput is not null)
+            throw new NotSupportedException("Initial image dimensions require a Wan checkpoint with a verified resolution policy.");
+        if (TracksDenoiserRetention)
+            policy ??= VramPolicyResolver.Apply(VramPolicy.For(VramTier.Auto),
+                RecipeMemoryAdmission.Overrides(null, request.Memory, request.Vram));
+        if (UsesAuraFlow)
+            return AuraFlowEstimate(request, policy!, Checkpoint.ResidentBytes(MemoryComponent.Denoiser, supportsResidentQuant),
+                ComponentBytes(MemoryComponent.TextEncoder, TextEncoder, supportsResidentQuant),
+                ComponentBytes(MemoryComponent.Vae, Vae, supportsResidentQuant));
         int batch = Math.Max(1, request.Batch);
         bool streamable = Capabilities.HasFlag(MemoryCapabilities.BlockStreaming);
         long denoiserActivation = Model is not null
@@ -258,9 +289,8 @@ internal sealed class CheckpointMemoryProfile
             Phases = phases,
             Accuracy = Model is null ? MemoryEstimateAccuracy.HeaderOnly : MemoryEstimateAccuracy.Recipe,
             RetainDenoiser = UsesPixVidEncoder
-                ? PixVidRecipePipeline.RequiresDenoiserRetention(policy ?? VramPolicyResolver.Apply(VramPolicy.For(VramTier.Auto),
-                    RecipeMemoryAdmission.Overrides(null, request.Memory, request.Vram)))
-                : Model?.RetainDenoiser?.Invoke(policy ?? VramPolicy.For(VramTier.Auto)) == true,
+                ? RecipeMemoryAdmission.RequiresDenoiserRetention(policy!)
+                : request.WanExperts is null && Model?.RetainDenoiser?.Invoke(policy!) == true,
         };
     }
 
