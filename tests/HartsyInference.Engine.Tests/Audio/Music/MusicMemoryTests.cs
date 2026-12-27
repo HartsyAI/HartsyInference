@@ -42,6 +42,7 @@ public sealed class MusicMemoryTests
     public async Task CpuRechecksWarmPolicyAndReleasesOnlyAfterAcceptedRun(string family)
     {
         using InferenceEngine engine = new("cpu");
+        engine.MusicInternal.MusicGenInventoryReader = static () => null;
         Runner runner = new();
         int loads = 0;
         ((MusicService)engine.Music).RunnerLoader = (_, _, _, _) =>

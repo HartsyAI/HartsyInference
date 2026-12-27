@@ -63,13 +63,24 @@ public sealed unsafe class MusicGenBlock : IDisposable
         int d = _cfg.Hidden;
         int nh = _cfg.NumHeads;
         int hd = _cfg.HeadDim;
-        Tensor ck = WhisperOps.ProjectLinear(backend, cross, _crossKW!, null, b, tt, d, d);
-        Tensor cv = WhisperOps.ProjectLinear(backend, cross, _crossVW!, null, b, tt, d, d);
+        using Tensor ck = WhisperOps.ProjectLinear(backend, cross, _crossKW!, null, b, tt, d, d);
+        using Tensor cv = WhisperOps.ProjectLinear(backend, cross, _crossVW!, null, b, tt, d, d);
         Tensor ckh = new(new TensorShape(b, nh, tt, hd), DType.F32);
-        Tensor cvh = new(new TensorShape(b, nh, tt, hd), DType.F32);
-        backend.Permute0213(ckh, ck, tt, nh, hd);   // [b,tt,d] → head-major [b,nh,tt,hd]
-        backend.Permute0213(cvh, cv, tt, nh, hd);
-        ck.Dispose(); cv.Dispose();
+        Tensor? cvh = null;
+        try
+        {
+            cvh = new(new TensorShape(b, nh, tt, hd), DType.F32);
+            backend.Permute0213(ckh, ck, tt, nh, hd);
+            backend.Permute0213(cvh, cv, tt, nh, hd);
+        }
+        catch
+        {
+            MusicGenCleanup cleanup = new();
+            cleanup.Dispose(ckh);
+            cleanup.Dispose(cvh);
+            cleanup.Finish(false);
+            throw;
+        }
         cache.CrossK?.Dispose(); cache.CrossV?.Dispose();
         cache.CrossK = ckh;
         cache.CrossV = cvh;

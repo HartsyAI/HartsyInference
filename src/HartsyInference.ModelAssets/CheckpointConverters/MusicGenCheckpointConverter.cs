@@ -53,23 +53,29 @@ public sealed unsafe class MusicGenCheckpointConverter
 
     /// <summary>Loads the MusicGen / AudioGen decoder from a <c>.safetensors</c> OR <c>.bin</c>/<c>.pt</c> pickle. Caller owns (and must dispose) the returned loader.</summary>
     public static (Dictionary<string, Tensor> Weights, IDisposable Loader) LoadDecoderAny(string path, bool castToF32 = false)
-    {
-        (Dictionary<string, Tensor> raw, IDisposable loader) = LoadAny(path);
-        return (MapDecoderWeights(raw, castToF32), loader);
-    }
+        => LoadMapped(path, castToF32, MapDecoderWeights);
 
     /// <summary>Loads EnCodec from a <c>.safetensors</c> OR <c>.bin</c>/<c>.pt</c> pickle (AudioGen pairs with the 16 kHz EnCodec). Caller owns (and must dispose) the returned loader.</summary>
     public static (Dictionary<string, Tensor> Weights, IDisposable Loader) LoadEnCodecAny(string path, bool castToF32 = false)
-    {
-        (Dictionary<string, Tensor> raw, IDisposable loader) = LoadAny(path);
-        return (MapEnCodecWeights(raw, castToF32), loader);
-    }
+        => LoadMapped(path, castToF32, MapEnCodecWeights);
 
     /// <summary>Loads the T5-base text encoder from a <c>.safetensors</c> OR <c>.bin</c>/<c>.pt</c> pickle (the standalone <c>google/t5-base</c> AudioGen fetches separately ships a <c>pytorch_model.bin</c>). Caller owns (and must dispose) the returned loader. Pair with <see cref="T5TextEncoderConfig.T5Base"/>.</summary>
     public static (Dictionary<string, Tensor> Weights, IDisposable Loader) LoadTextEncoderAny(string path, bool castToF32 = false)
+        => LoadMapped(path, castToF32, MapTextEncoderWeights);
+
+    private static (Dictionary<string, Tensor> Weights, IDisposable Loader) LoadMapped(string path, bool castToF32,
+        Func<IReadOnlyDictionary<string, Tensor>, bool, Dictionary<string, Tensor>> map)
     {
         (Dictionary<string, Tensor> raw, IDisposable loader) = LoadAny(path);
-        return (MapTextEncoderWeights(raw, castToF32), loader);
+        try
+        {
+            return (map(raw, castToF32), loader);
+        }
+        catch
+        {
+            loader.Dispose();
+            throw;
+        }
     }
 
     // ── One-entry load-once cache (combined-file dedup) ──────────────────────────────────────────────────────
@@ -81,16 +87,18 @@ public sealed unsafe class MusicGenCheckpointConverter
     // once, when the last handle returned to a caller is disposed. Only the LAST path is remembered — a different
     // path (the AudioCraft 3-different-files branch) replaces it, and a full release clears it, so nothing leaks.
     private static readonly object _cacheLock = new();
-    private static string? _cachedPath;
+    private static (string Path, long Length, DateTime Written)? _cachedFile;
     private static Dictionary<string, Tensor>? _cachedRaw;
     private static RefCountedLoader? _cachedLoader;
 
     /// <summary>Reads every tensor from a checkpoint file, choosing the reader by extension: <c>.safetensors</c> → <see cref="SafeTensorsLoader"/>, otherwise (<c>.bin</c>/<c>.pt</c>/<c>.pth</c>) → <see cref="PytorchPickleLoader"/>. Parses the file once per path across the back-to-back decoder/EnCodec/T5 calls (see the cache above); each returned loader is an independent handle over one shared, reference-counted underlying loader.</summary>
     private static (Dictionary<string, Tensor> Raw, IDisposable Loader) LoadAny(string path)
     {
+        FileInfo file = new(path);
+        (string Path, long Length, DateTime Written) identity = (file.FullName, file.Length, file.LastWriteTimeUtc);
         lock (_cacheLock)
         {
-            if (_cachedLoader is not null && _cachedRaw is not null && _cachedPath == path)
+            if (_cachedLoader is not null && _cachedRaw is not null && _cachedFile == identity)
             {
                 _cachedLoader.AddRef();
                 return (_cachedRaw, new Handle(_cachedLoader));
@@ -101,7 +109,7 @@ public sealed unsafe class MusicGenCheckpointConverter
         lock (_cacheLock)
         {
             // A concurrent load may have published the same path while we parsed — prefer the cached copy, drop ours.
-            if (_cachedLoader is not null && _cachedRaw is not null && _cachedPath == path)
+            if (_cachedLoader is not null && _cachedRaw is not null && _cachedFile == identity)
             {
                 inner.Dispose();
                 _cachedLoader.AddRef();
@@ -109,7 +117,7 @@ public sealed unsafe class MusicGenCheckpointConverter
             }
             RefCountedLoader shared = new(inner);
             shared.AddRef();
-            _cachedPath = path;
+            _cachedFile = identity;
             _cachedRaw = raw;
             _cachedLoader = shared;
             return (raw, new Handle(shared));
@@ -117,17 +125,33 @@ public sealed unsafe class MusicGenCheckpointConverter
     }
 
     /// <summary>Extension-dispatched raw read (no caching) backing <see cref="LoadAny"/>.</summary>
-    private static (Dictionary<string, Tensor> Raw, IDisposable Loader) ReadRaw(string path)
+    internal static (Dictionary<string, Tensor> Raw, IDisposable Loader) ReadRaw(string path)
     {
         if (path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
         {
             SafeTensorsLoader st = new();
-            st.Load(path);
-            return (st.GetAllTensors(), st);
+            try
+            {
+                st.Load(path);
+                return (st.GetAllTensors(), st);
+            }
+            catch
+            {
+                st.Dispose();
+                throw;
+            }
         }
         AnyFormatCheckpointLoader pt = new();
-        pt.Load(path);
-        return (pt.GetAllTensors(), pt);
+        try
+        {
+            pt.Load(path);
+            return (pt.GetAllTensors(), pt);
+        }
+        catch
+        {
+            pt.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Wraps the one underlying loader shared by the combined-file consumers; the underlying loader is disposed exactly once, when the reference count (one per live <see cref="Handle"/>) reaches zero. All refcount mutations run under <see cref="_cacheLock"/>.</summary>
@@ -151,15 +175,14 @@ public sealed unsafe class MusicGenCheckpointConverter
         private RefCountedLoader? _shared = shared;
         public void Dispose()
         {
-            RefCountedLoader? s = _shared;
+            RefCountedLoader? s = Interlocked.Exchange(ref _shared, null);
             if (s is null) return;
-            _shared = null;
             lock (_cacheLock)
             {
                 // If this was the last reference and the cache still points at it, clear the (now-stale) entry.
                 if (s.Release() && ReferenceEquals(_cachedLoader, s))
                 {
-                    _cachedPath = null;
+                    _cachedFile = null;
                     _cachedRaw = null;
                     _cachedLoader = null;
                 }
@@ -274,7 +297,9 @@ public sealed unsafe class MusicGenCheckpointConverter
     {
         // The q/k/v projections are big backend.Linear-only weights (IsGpuMatmulWeight) — keep them native fp16
         // to save host RAM, matching the non-fused decoder/T5 path.
-        int h = (int)fused.Shape[0] / 3;
+        if (fused.Shape.Rank != 2 || fused.Shape[1] <= 0 || fused.Shape[0] != 3L * fused.Shape[1])
+            throw new InvalidDataException($"Invalid fused QKV shape {fused.Shape} in {modulePrefix}. Expected [3d, d].");
+        int h = checked((int)fused.Shape[1]);
         o[$"{modulePrefix}.q_proj.weight"] = RowSlice(fused, 0, h);
         o[$"{modulePrefix}.k_proj.weight"] = RowSlice(fused, h, h);
         o[$"{modulePrefix}.v_proj.weight"] = RowSlice(fused, 2 * h, h);
@@ -321,10 +346,13 @@ public sealed unsafe class MusicGenCheckpointConverter
     }
 
     /// <summary>Converts an EnCodec weight dictionary from HF <c>transformers</c> naming to the Meta naming the engine <c>EnCodec</c> loads; Meta-named dictionaries pass through. Weight-norm pairs are kept raw — the engine fuses.</summary>
-    public static Dictionary<string, Tensor> ConvertEnCodec(Dictionary<string, Tensor> raw)
+    public static Dictionary<string, Tensor> ConvertEnCodec(Dictionary<string, Tensor> raw) => ConvertEnCodec<Tensor>(raw);
+
+    /// <summary>Apply the same name and transpose rules to mapped tensors and header shapes.</summary>
+    internal static Dictionary<string, T> ConvertEnCodec<T>(Dictionary<string, T> raw)
     {
-        Dictionary<string, Tensor> normalized = new(raw.Count);
-        foreach ((string key, Tensor value) in raw)
+        Dictionary<string, T> normalized = new(raw.Count);
+        foreach ((string key, T value) in raw)
             normalized[CodecKeyUtils.NormalizeWeightNormKey(key)] = value;
 
         // The decoder's upsampling convs are PyTorch ConvTranspose1d (EncodecConvTranspose1d). In the HF Sequential
@@ -349,8 +377,8 @@ public sealed unsafe class MusicGenCheckpointConverter
                     transposeModules.Add($"decoder.layers.{idx}.conv");
         }
 
-        Dictionary<string, Tensor> result = new(normalized.Count);
-        foreach ((string key, Tensor value) in normalized)
+        Dictionary<string, T> result = new(normalized.Count);
+        foreach ((string key, T value) in normalized)
         {
             int convIdx = key.LastIndexOf(".conv.", StringComparison.Ordinal);
             bool transpose = convIdx >= 0 && transposeModules.Contains(key[..(convIdx + ".conv".Length)]);

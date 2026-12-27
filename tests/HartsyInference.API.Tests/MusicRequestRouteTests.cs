@@ -39,6 +39,29 @@ public sealed class MusicRequestRouteTests : IAsyncLifetime
     }
 
     [Theory]
+    [InlineData(-1, 1, 1)]
+    [InlineData(1, 0, 1)]
+    [InlineData(1, 1, 2)]
+    public async Task InvalidMusicGeometryIsRejectedBeforeTheRunner(int duration, int cfgScale, int batch)
+    {
+        MusicService music = Assert.IsType<MusicService>(_app!.Services.GetRequiredService<IInferenceEngine>().Music);
+        int loads = 0;
+        music.RunnerLoader = (_, _, _, _) =>
+        {
+            Interlocked.Increment(ref loads);
+            throw new InvalidOperationException("Preview tried to open the model.");
+        };
+        using HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/memory/plan", new
+        {
+            model = "musicgen", modality = "music", duration, cfgScale, batch,
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("music", (await response.Content.ReadFromJsonAsync<OpenAiError>())!.Error.Message,
+            StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, loads);
+    }
+
+    [Theory]
     [InlineData("/v1/native/music")]
     [InlineData("/v1/native/music/stream")]
     public async Task UnsupportedCpuRamCapReturnsJsonBeforeLoadingOrOpeningTheStream(string route)

@@ -13,6 +13,12 @@ namespace HartsyInference.Engine.Planning.Memory;
 public readonly record struct MemoryEstimateRequest(int Width, int Height, int? Frames = null, int Batch = 1,
     VramOverrides? Vram = null)
 {
+    /// <summary>Requested music duration in seconds. Null uses the recipe default.</summary>
+    public double? Duration { get; init; }
+
+    /// <summary>Music guidance scale. A null value uses the model default.</summary>
+    public double? CfgScale { get; init; }
+
     /// <summary>Whether transcription also runs the speaker encoder.</summary>
     public bool Diarization { get; init; }
 

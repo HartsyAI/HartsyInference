@@ -147,9 +147,11 @@ internal sealed class AudioRuntime
     }
 
     /// <summary>Runs a batch job that can identify the point at which its private weight conversions
-    /// are visible in live readings. The second argument to work retires only those cold claims.</summary>
+    /// are visible in live readings. The second argument to work retires only those cold claims.
+    /// Check a resident runner's workspace before a refusal can trigger eviction or post-run unload.</summary>
     internal async Task<T> RunWithLoadAsync<T>(IBackend backend, AudioJob job, Func<CancellationToken, Action, Task<T>> work,
-        CancellationToken cancel, IReadOnlyList<IBackend>? stageBackends = null, bool callerFallsBackFromOutOfVram = false)
+        CancellationToken cancel, IReadOnlyList<IBackend>? stageBackends = null, bool callerFallsBackFromOutOfVram = false,
+        Func<CancellationToken, MemoryReservation?>? reserveResident = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(work);
@@ -158,6 +160,7 @@ internal sealed class AudioRuntime
         // Device gate INSIDE the engine's audio lock (gate is always innermost, process-wide lock order).
         // A layer-split job passes its stage backends so EVERY stage device is gated, not just the primary.
         using IDisposable turn = await AcquireTurnAsync(backend, stageBackends, cancel).ConfigureAwait(false);
+        using MemoryReservation? workspace = reserveResident is not null && job.Cache.IsResident(job.Key) ? reserveResident(cancel) : null;
         using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel, out long conversions);
         void WeightsLoaded()
         {
@@ -457,6 +460,21 @@ internal sealed class AudioRuntime
     /// <summary>Returns a stable weight forecast without waiting for a running request or probing devices.
     /// Null means busy. An unmeasured resident must budget the full forecast for another upload.</summary>
     internal (bool Cached, long ForecastBytes, long? HeldBytes)? PreviewWeights(AudioJob job) => PreviewWeights(job, out _);
+
+    /// <summary>Inspect the cached runner identity without waiting for generation or opening a backend.</summary>
+    internal (bool Cached, MusicGenHostProfile? Profile)? PreviewMusicGen(string key)
+    {
+        if (!_genLock.Wait(0)) return null;
+        try
+        {
+            IMusicRunner? runner = Music.Resident(key);
+            return (runner is not null, (runner as MusicRunner)?.MusicGenInventory);
+        }
+        finally
+        {
+            _genLock.Release();
+        }
+    }
 
     internal (bool Cached, long ForecastBytes, long? HeldBytes)? PreviewWeights(AudioJob job, out AudioLoadProfile? profile)
     {

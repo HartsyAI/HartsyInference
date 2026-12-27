@@ -34,6 +34,16 @@ dotnet run -c Release -f net10.0 --project tools/MemoryCampaign -- preview artif
 
 This passes the explicit path to the engine resolver and requests CPU assessment for text, image, video, mesh, vision and embedding. For recipes with a host profile, `HostBytes` records the owned bytes. Mapped pages are accounted for separately by the engine. Text uses assumed context. Other modalities record resolution only. A missing capacity reading can return Unknown. Compare the recorded reasons against the current machine before starting inference.
 
+## MusicGen CPU reuse
+
+With the combined F32 MusicGen small checkpoint installed and host guards in place, run
+
+```powershell
+dotnet run -c Release -f net10.0 --project tools/MemoryCampaign -- warm-music <model-root>
+```
+
+This offline check runs the same one-second click with a cold runner, a warm runner and a fresh reload. The last two calls request unload. It compares all WAV bytes in memory and verifies the cache state before each call and after the final unload. The CSV records the decoder minimum, pre-call free readings and post-call process counters. The working set peak is cumulative. No waveform is saved.
+
 ## Batch speech reuse
 
 For an installed Whisper variant and an existing short speech clip, run
@@ -153,6 +163,8 @@ Of the 324 distinct catalog keys, 48 had CLI attempts. There were 34 completed a
 ## Follow-up executions
 
 `python -B tools/MemoryCampaign/followup.py` reads the guarded CPU replay reports under `artifacts/memory/raid-runs`. It writes [FOLLOWUP.csv](FOLLOWUP.csv) separately from the initial snapshot. The case column is an opaque fingerprint. A new physical checkpoint can have the same catalog key as an earlier run. A preflight refusal has no worker time or peak. A pressure stop ends that case's own worker. Only a successful exit with an output counts as completed. The script exports no checkpoint paths, prompts, generated files or raw exception messages.
+
+Run `python -B tools/MemoryCampaign/followup.py --table-only` to refresh the [modality table](VERIFICATION.md#guarded-cpu-follow-up-on-december-27) from both tracked CSV files. This works without local checkpoints. Check the accompanying narrative separately.
 
 The additional, streaming, guarded and retry batches used the CLI at `0e1d61922` with the guard from `43ecbdcf2`. Use the case-level results for execution coverage. The DINOv3 batch used `71a514169`. The idle batch and speaker packs used `1032b151e`. Later changes need separate checks against the revised binaries.
 

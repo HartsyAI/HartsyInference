@@ -259,6 +259,8 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <inheritdoc/>
     public IMusicService Music => _music.Value;
 
+    internal MusicService MusicInternal => _music.Value;
+
     /// <inheritdoc/>
     public IScoreService Score { get; } = new ScoreService();
 

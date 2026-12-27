@@ -17,6 +17,12 @@ public sealed class MemoryPlanRequest
     /// <summary>Workload type, defaulting to text.</summary>
     public Modality Modality { get; init; } = Modality.Text;
 
+    /// <summary>Requested music duration in seconds. Null uses the recipe default.</summary>
+    public double? Duration { get; init; }
+
+    /// <summary>Music guidance scale. A null value uses the model default.</summary>
+    public double? CfgScale { get; init; }
+
     /// <summary>Whether transcription also runs the speaker encoder.</summary>
     public bool Diarization { get; init; }
 
@@ -50,7 +56,7 @@ public sealed class MemoryPlanRequest
     /// <summary>Convert the HTTP envelope to the engine's estimate input without guessing missing geometry.</summary>
     internal MemoryEstimateRequest ToEstimate()
     {
-        if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe))
+        if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe or Modality.Music))
             throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
         if (Modality != Modality.Text && Request is not null)
             throw new ArgumentException("Only a text preview accepts request.");
@@ -78,6 +84,8 @@ public sealed class MemoryPlanRequest
             GridResolution = GridResolution ?? 0,
             VideoSwapModel = VideoSwapModel,
             Diarization = Diarization,
+            Duration = Duration,
+            CfgScale = CfgScale,
         };
     }
 }

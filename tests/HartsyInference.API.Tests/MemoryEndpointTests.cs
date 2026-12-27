@@ -22,6 +22,25 @@ public sealed class MemoryEndpointTests
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     [Fact]
+    public void MusicWorkloadPreservesFractionalSecondsGuidanceAndPolicy()
+    {
+        MemoryPlanRequest preview = new()
+        {
+            Modality = Modality.Music, Model = "musicgen", Duration = 1.25, CfgScale = 1,
+            Memory = new MemoryPolicy { Retention = "unload" },
+        };
+        MemoryEstimateRequest work = preview.ToEstimate();
+        Assert.Equal(1.25, work.Duration);
+        Assert.Equal(1.0, work.CfgScale);
+        Assert.Same(preview.Memory, work.Memory);
+        Assert.Null(work.Text);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanRequest
+        {
+            Modality = Modality.Music, Model = "musicgen", Request = new TextRequest { Messages = [] },
+        }.ToEstimate());
+    }
+
+    [Fact]
     public void TranscriptionPreviewUsesTheCatalogVariantAndPolicy()
     {
         MemoryPolicy limits = new() { VramLimit = "8GiB" };

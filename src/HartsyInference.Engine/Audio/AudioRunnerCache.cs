@@ -37,6 +37,9 @@ internal sealed class AudioRunnerCache<TRunner>(string category) : IAudioRunnerC
     /// <inheritdoc/>
     public bool IsResident(string key) => _entries.ContainsKey(key);
 
+    /// <summary>Read a loaded runner under the audio runtime's generation lock.</summary>
+    internal TRunner? Resident(string key) => _entries.GetValueOrDefault(key);
+
     /// <summary>Keys of every resident runner, in no particular order. Diagnostics and test seam.</summary>
     internal IReadOnlyCollection<string> ResidentKeys => [.. _entries.Keys];
 

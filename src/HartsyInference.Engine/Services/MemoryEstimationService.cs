@@ -61,6 +61,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     {
         cancel.ThrowIfCancellationRequested();
         (spec, request) = ResolveVision(spec, request);
+        if (MusicPreview(spec, request) is { } music)
+            return Task.FromResult(music.Estimate ?? throw new NotSupportedException(music.Reason));
         if (spec.Modality == Modality.Transcribe)
         {
             if (request.Diarization) throw new NotSupportedException("Diarization adds a CAM++ speaker encoder with no verified peak.");
@@ -114,6 +116,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     {
         cancel.ThrowIfCancellationRequested();
         (spec, request) = ResolveVision(spec, request);
+        if (MusicPreview(spec, request) is { } music) return Task.FromResult(music);
         if (spec.Modality == Modality.Transcribe) return Task.FromResult(AssessTranscription(spec, request));
         if (spec.Modality is Modality.Vision or Modality.Embedding)
         {
@@ -140,7 +143,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             TextRequest text = service.ResolveAuto(spec.LocalPath, input with { Memory = limits }, preview: true);
             string selector = service.NormalizeDeviceKey(text.Device);
             TextDeviceSlot? current = service.SlotFor(selector);
-            VramTier tier = TextTier(request.Vram, current is not null && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath) ? current.Backend : null);
+            VramTier tier = PreviewTier(request.Vram, current is not null && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath) ? current.Backend : null);
             if (HfTextDirectoryLoader.ValidateDirectoryPolicy(directory, limits, selector, text.Placement,
                 service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree))
             {
@@ -285,6 +288,31 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             }
         }
         return Task.FromResult(WithHost(onDevice, host));
+    }
+
+    /// <summary>Translate the plain music workload once for both estimate and admission previews.</summary>
+    private MemoryFit? MusicPreview(ModelSpec spec, MemoryEstimateRequest request)
+    {
+        if (spec.Modality != Modality.Music)
+        {
+            if (request.Duration.HasValue || request.CfgScale.HasValue)
+                throw new ArgumentException("Duration and cfgScale are only available for music previews.");
+            return null;
+        }
+        if (request.Batch != 1 || request.Frames.HasValue || request.Text is not null || request.Diarization
+            || request.VideoSwapModel is not null || request.GridResolution != 0 || request.Width != 1 || request.Height != 1)
+            throw new ArgumentException("Music previews describe one song. Use duration and cfgScale to size the decoder.");
+        MusicRequest work = new()
+        {
+            Prompt = "",
+            Duration = request.Duration,
+            CfgScale = request.CfgScale,
+            Memory = request.Memory,
+            Vram = request.Vram,
+        };
+        MusicService.RejectInvalidTunables(work);
+        return _engine.MusicInternal.PreviewMemory(spec, work, PreviewTier(request.Vram),
+            assumed: request.Duration is null || request.CfgScale is null);
     }
 
     /// <summary>Batch transcription uses a serial decode window. The runner can stream some weights,
@@ -617,9 +645,9 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         return MemoryPolicy.Resolve(MemoryPolicy.Resolve(server, estimate.Memory), nested);
     }
 
-    /// <summary>Report the policy a text slot inherits without creating the engine's unrelated recipe backend.
+    /// <summary>Report the inherited policy without creating an unrelated recipe backend.
     /// Legacy low-VRAM modes change levers only, so their tier remains Auto.</summary>
-    private VramTier TextTier(VramOverrides? overrides, IBackend? backend = null)
+    private VramTier PreviewTier(VramOverrides? overrides, IBackend? backend = null)
     {
         if (backend is not null) return VramPolicyRegistry.Resolve(backend, overrides).Tier;
         VramPolicy policy = VramPolicyScope.Current ?? _engine.Options.VramPolicy ?? VramPolicyRegistry.Resolve(null);
@@ -639,7 +667,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         input = service.ResolveAuto(path, input, preview: true);
         string device = service.NormalizeDeviceKey(input.Device);
         TextDeviceSlot? slot = service.SlotFor(device);
-        VramTier tier = TextTier(estimate.Vram, slot is not null && TextDeviceSlot.SameModelPath(slot.LoadedPath, path) ? slot.Backend : null);
+        VramTier tier = PreviewTier(estimate.Vram, slot is not null && TextDeviceSlot.SameModelPath(slot.LoadedPath, path) ? slot.Backend : null);
         string[] shards = service.ResolveShardDevices(device);
         string[] keys = shards.Length > 1 ? shards.Select(BackendFactory.CanonicalDeviceKey).ToArray() : [device];
         string arch = TextService.PeekArchitecture(path);
@@ -682,7 +710,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 using IBackend? temporary = primary ? null : BackendFactory.Create(device);
                 if (temporary is not null) _engine.ApplyVramPolicy(temporary);
                 IBackend selected = temporary ?? _engine.Backend;
-                tier = TextTier(estimate.Vram, selected);
+                tier = PreviewTier(estimate.Vram, selected);
                 plan = service.PreviewSlot(device, path, input, selected);
             }
             else

@@ -111,6 +111,14 @@ SeedVR2 stages the VAE and denoiser separately. A GPU restore requires permissio
 
 ### Music and scores
 
+For a local combined F32 MusicGen Small checkpoint, preview the CPU decoder's minimum RAM for the requested duration and guidance.
+
+```shell
+hartsy memory plan --modality music -m musicgen --backend cpu --duration 1 --cfg-scale 3 --json
+```
+
+The HTTP memory preview takes `duration` in seconds and `cfgScale` at the top level. The response's `host.music` reports decoder rows, positions, incremental bytes, cache reuse and whether the preview used defaults. The loader reserves EnCodec weight copies once and decoder KV for each request. A shortfall against this minimum is infeasible. A fitting minimum remains unknown because text encoding, cross-attention and audio decoding have no verified total peak. A hard RAM limit above the minimum still cannot be enforced.
+
 Use `--gpu` to pick the CUDA primary and `--devices` to restrict which GPUs may participate. For a single card, run
 
 ```shell

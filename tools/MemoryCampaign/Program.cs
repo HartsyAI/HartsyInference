@@ -27,6 +27,8 @@ internal static class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        if (args is ["warm-music", string musicRoot])
+            return await WarmMusicAsync(musicRoot);
         if (args is ["warm-asr", string selector, string audioRoot, string audio, string device])
             return await WarmTranscriptionAsync(selector, audioRoot, audio, device);
         if (args is ["switch-cpu", string first, string second])
@@ -53,13 +55,14 @@ internal static class Program
                 return 130;
             }
         }
-        if (args.Length < 3 || args[0] is "run" or "warm" or "warm-stream" or "warm-asr" or "switch-cpu" ||
+        if (args.Length < 3 || args[0] is "run" or "warm" or "warm-stream" or "warm-asr" or "warm-music" or "switch-cpu" ||
             (args[0] == "preview" && args.Length is not (4 or 5)))
         {
             Console.Error.WriteLine("usage: MemoryCampaign <inventory.csv> <results-dir> <model-root> [model-root ...]");
             Console.Error.WriteLine("       MemoryCampaign preview <paths.csv> <output.jsonl> <model-root> [backend]");
             Console.Error.WriteLine("       MemoryCampaign warm|warm-stream <local.gguf> <backend> [--ram-limit <size>]");
             Console.Error.WriteLine("       MemoryCampaign switch-cpu <first.gguf> <second.gguf>");
+            Console.Error.WriteLine("       MemoryCampaign warm-music <model-root>");
             Console.Error.WriteLine("       MemoryCampaign warm-asr <selector> <model-root> <audio> <backend>");
             Console.Error.WriteLine("       MemoryCampaign run <cli> <cases.json> <results-dir>");
             return 2;
@@ -88,6 +91,42 @@ internal static class Program
 
         int headers = InspectFiles(args[0], Path.Combine(args[1], "headers.jsonl"));
         return headers == 0 && catalogFailures == 0 ? 0 : 1;
+    }
+
+    /// <summary>Check one local MusicGen checkpoint across an initial load, a warm call with unload
+    /// and a cold reload. The fixture is a nonmusical click. No waveform is persisted.</summary>
+    private static async Task<int> WarmMusicAsync(string root)
+    {
+        if (!Directory.Exists(root)) throw new DirectoryNotFoundException("An installed music model root is required.");
+        using IDisposable offline = KnobProfile.Create("offline").With(EngineKnobs.AllowDownloads, false)
+            .With(EngineKnobs.ModelsRoot, Path.GetFullPath(root)).Push();
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = ModelResolver.Resolve("musicgen", null, Modality.Music);
+        MusicRequest request = new() { Prompt = "A single wooden click in a quiet room", Duration = 1, Seed = 42 };
+        MemoryEstimateRequest work = new(1, 1) { Duration = request.Duration, CfgScale = request.CfgScale };
+        byte[]? reference = null;
+        using Process process = Process.GetCurrentProcess();
+        Console.WriteLine("Pass,Cached,Batch,Capacity,WorkspaceBytes,RequiredBytes,FreeRam,FreeCommit,ElapsedMs,WorkingSet,PrivateBytes,ProcessPeakWorkingSet,WaveBytes");
+        for (int pass = 0; pass < 3; pass++)
+        {
+            MemoryPolicy policy = new() { Retention = pass == 0 ? "keep" : "unload", MultiGpu = "off" };
+            MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, work with { Memory = policy });
+            if (fit.Verdict == MemoryFitVerdict.Infeasible || fit.Host?.Music is not { } plan)
+                throw new InvalidOperationException(fit.Reason);
+            if (plan.Cached != (pass == 1)) throw new InvalidOperationException("Unexpected music runner reuse.");
+            long? free = HostMemoryInfo.AvailableBytes(), commit = HostMemoryInfo.AvailableCommitBytes();
+            Stopwatch watch = Stopwatch.StartNew();
+            AudioResult result = await engine.Music.GenerateAsync(spec, request with { Memory = policy });
+            watch.Stop();
+            reference ??= result.Data;
+            if (result.DurationSeconds <= 0 || result.Data.Length <= 44 || !reference.AsSpan().SequenceEqual(result.Data))
+                throw new InvalidOperationException("Empty or changed waveform across runs.");
+            process.Refresh();
+            Console.WriteLine(FormattableString.Invariant($"{pass},{plan.Cached},{plan.Batch},{plan.Capacity},{plan.WorkspaceBytes},{plan.RequiredBytes},{free},{commit},{watch.ElapsedMilliseconds},{process.WorkingSet64},{process.PrivateMemorySize64},{process.PeakWorkingSet64},{result.Data.Length}"));
+        }
+        MemoryFit final = await engine.MemoryEstimation.AssessAsync(spec, work);
+        if (final.Host?.Music?.Cached != false) throw new InvalidOperationException("The music runner did not unload.");
+        return 0;
     }
 
     /// <summary>Force two cold loads and two cache hits. Record process readings and equality only.

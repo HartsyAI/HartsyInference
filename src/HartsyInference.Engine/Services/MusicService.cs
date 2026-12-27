@@ -77,18 +77,27 @@ public sealed partial class MusicService : IMusicService
         string key = checkpointKey + loadContext.CacheSuffix();
         IReadOnlyDictionary<string, string>? plainNotes = PlainNotes(request);
 
-        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext, request, FootprintOf(descriptor, request)), ct => FlushOnFailure(throttle, async () =>
+        bool musicGen = backend.Device.IsCpu && descriptor == MusicCatalog.MusicGen && checkpointKey == MusicGenHostProfile.Small;
+        AudioJob job = Job(key, checkpointKey, loadContext, request, FootprintOf(descriptor, request));
+        return _engine.AudioRuntime.RunWithLoadAsync(backend, job, (ct, _) => FlushOnFailure(throttle, async () =>
         {
             bool resident = _engine.AudioRuntime.Music.IsResident(key);
             StagedProgress staged = new StagedProgress(RunStages(descriptor, request, resident), throttle);
             if (!resident)
                 staged.Report(MusicStageNames.Loading, 0, 1);
-            IMusicRunner runner = await _engine.AudioRuntime.Music
-                .GetOrLoadAsync(key, token => LoadRunner(descriptor, loadContext, selector, token), ct).ConfigureAwait(false);
+            using MusicGenRun? admission = musicGen && !resident ? new MusicGenRun(_engine, request, ct) : null;
+            MusicLoadContext context = admission is null ? loadContext : loadContext with { BeforeMusicGenLoad = admission.BeforeLoad };
+            Task<IMusicRunner> Load(CancellationToken token)
+            {
+                Task<IMusicRunner> loading = LoadRunner(descriptor, context, selector, token);
+                return admission is null ? loading : admission.BeforePublishAsync(loading);
+            }
+            IMusicRunner runner = await _engine.AudioRuntime.Music.GetOrLoadAsync(key, Load, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             MusicRequest run = await WithDecoderAsync(descriptor, checkedRequest.DecoderName, request, ct).ConfigureAwait(false);
             return Render(runner, backend, run, staged, ct, key, wavFormat, ignored, scoreWarnings, plainNotes, descriptor.StageSchema);
-        }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
+        }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null,
+            reserveResident: musicGen ? ct => ReserveResidentMusicGen(key, request, ct) : null);
     }
 
     /// <summary>Synthesizes <paramref name="request"/> on the loaded runner and wraps the audio as the result: the one render every music run ends in, with or without the score steps.</summary>
@@ -349,6 +358,8 @@ public sealed partial class MusicService : IMusicService
     {
         if (request.Memory is null && _engine.MemoryPolicy is null) return request;
         MemoryPolicy memory = _engine.ResolvePrimaryMemory(request.Memory);
+        if (memory.RamLimitBytes is long limit && IsMusicGenSmall(selector) && !_engine.PrimaryIsGpu)
+            CheckMusicGenLimit(selector, request, memory, limit);
         AudioRuntime.ValidateConstraints(memory);
         if (memory.Prefetch == "on")
             throw new NotSupportedException("Music runners do not implement explicit weight prefetch.");

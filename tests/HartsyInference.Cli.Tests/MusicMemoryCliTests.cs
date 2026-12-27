@@ -15,6 +15,40 @@ namespace HartsyInference.Cli.Tests;
 public sealed class MusicMemoryCliTests
 {
     [Fact]
+    public void MusicPlanUsesGenerationDurationAndGuidanceWithoutOpeningModels()
+    {
+        MemoryPlanCommand.Settings? parsed = null;
+        CommandApp app = new();
+        app.Configure(config =>
+        {
+            config.Settings.StrictParsing = true;
+            config.AddDelegate<MemoryPlanCommand.Settings>("plan", (_, settings) =>
+            {
+                parsed = settings;
+                return 0;
+            });
+        });
+        Assert.Equal(0, app.Run(["plan", "-m", "musicgen", "--modality", "music", "--duration", "7",
+            "--cfg-scale", "1", "--backend", "cpu", "--ram-limit", "4GiB"]));
+        MemoryEstimateRequest estimate = parsed!.Estimate();
+        MusicCommand.Settings generate = new() { Duration = 7, CfgScale = 1, RamLimit = "4GiB" };
+        MusicRequest request = GenerationDispatch.BuildMusicRequest("test", MusicCommand.BuildParameters(generate));
+        Assert.Equal(request.Duration, estimate.Duration);
+        Assert.Equal(request.CfgScale, estimate.CfgScale);
+        Assert.Equal(request.Memory?.RamLimit, estimate.Memory?.RamLimit);
+        MemoryEstimateRequest omitted = new MemoryPlanCommand.Settings { Modality = Modality.Music }.Estimate();
+        Assert.Null(omitted.Duration);
+        Assert.Null(omitted.CfgScale);
+
+        MusicWorkspaceBudget music = new(2, 128, 4096, 8192, "Decoder");
+        Assert.Contains("cold load", MemoryPlanCommand.DescribeMusic(music));
+        Assert.DoesNotContain("assumed", MemoryPlanCommand.DescribeMusic(music));
+        string warm = MemoryPlanCommand.DescribeMusic(music with { Cached = true, AssumedDefaults = true });
+        Assert.Contains("resident weights", warm);
+        Assert.Contains("recipe defaults assumed", warm);
+    }
+
+    [Fact]
     public void OmittedControlsLeaveMusicAndScoreOnAuto()
     {
         MusicCommand.Settings music = new();

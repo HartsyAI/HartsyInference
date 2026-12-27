@@ -32,7 +32,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         public string Backend { get; init; } = "auto";
 
         [CommandOption("--modality")]
-        [Description("Text (default), image, video, mesh, vision, embedding or transcribe.")]
+        [Description("Text (default), image, video, mesh, vision, embedding, transcribe or music.")]
         public Modality Modality { get; init; } = Modality.Text;
 
         [CommandOption("--device")]
@@ -59,6 +59,14 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
 
         [CommandOption("--no-thinking")]
         public bool NoThinking { get; init; }
+
+        [CommandOption("--duration")]
+        [Description("Music length in seconds. Defaults to the model's recipe.")]
+        public int? Duration { get; init; }
+
+        [CommandOption("--cfg-scale")]
+        [Description("Music guidance scale. Use 1 for a single decoder row.")]
+        public double? CfgScale { get; init; }
 
         [CommandOption("--width")]
         [Description("Source image width in pixels for vision, output width for generation.")]
@@ -99,7 +107,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         /// <summary>Build the same request shape used by generation, preserving unknown context when no prompt is supplied.</summary>
         internal MemoryEstimateRequest Estimate(bool returnsSvg = false)
         {
-            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe))
+            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe or Modality.Music))
                 throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
             if (Modality == Modality.Transcribe && ModelPath is not null)
                 throw new ArgumentException("Transcription uses a catalog selector such as whisper:tiny. Omit the checkpoint path.");
@@ -147,6 +155,8 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             {
                 Text = text,
                 Memory = policy,
+                Duration = Duration,
+                CfgScale = CfgScale,
                 GridResolution = Grid ?? 0,
                 VideoSwapModel = SwapModel,
             };
@@ -171,6 +181,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             if (settings.Verbose && !settings.Json)
             {
                 if (fit.Placement is TextPlacement placement) Describe(placement);
+                if (fit.Host?.Music is { } music) Console.WriteLine(DescribeMusic(music));
                 if (fit.Host is { Vision: not null } host)
                     foreach (string line in DescribeVision(host)) Console.WriteLine(line);
             }
@@ -190,6 +201,12 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             return CliErrors.Report(ex, settings.Modality);
         }
     }
+
+    internal static string DescribeMusic(MusicWorkspaceBudget music) =>
+        $"{music.Phase} needs at least {Size(music.RequiredBytes)} of additional RAM "
+        + $"including {Size(music.WorkspaceBytes)} for {music.Batch} decoder rows of {music.Capacity} positions"
+        + (music.Cached ? " with resident weights" : " on a cold load")
+        + (music.AssumedDefaults ? " (recipe defaults assumed)." : ".");
 
     private static void Describe(TextPlacement plan)
     {

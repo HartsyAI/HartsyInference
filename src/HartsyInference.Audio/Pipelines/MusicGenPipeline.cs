@@ -22,6 +22,13 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
     private readonly EnCodec _codec = codec;
     private int _disposed;
 
+    /// <summary>Self-attention cache geometry including the codebook delay and the optional guidance row.</summary>
+    internal static (int Frames, int Capacity, int Batch) Geometry(MusicGenConfig config, float seconds, float guidance)
+    {
+        int frames = Math.Max(1, (int)MathF.Round(config.CodecFrameRate * seconds));
+        return (frames, frames + MusicGenDelay.Max(config.DelayPattern), guidance != 1f ? 2 : 1);
+    }
+
     /// <summary>Generates audio from precomputed T5 states <c>[1, T_text, textDim]</c>. <paramref name="seconds"/>
     /// sets the real frame count (<c>frameRate × seconds</c>). Returns mono PCM at the codec sample rate.
     /// <para>The AudioCraft generation params (<c>set_generation_params</c>) are exposed per-call, defaulting to the
@@ -38,131 +45,134 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
         float temp = temperature ?? _cfg.Temperature;
         int tk = topK ?? _cfg.TopK;
         float tp = topP ?? _cfg.TopP;
-        int tReal = Math.Max(1, (int)MathF.Round(_cfg.CodecFrameRate * seconds));
-        int maxDelay = MusicGenDelay.Max(_cfg.DelayPattern);
-        int tTotal = tReal + maxDelay;
+        float g = guidance ?? _cfg.GuidanceScale;
+        (int tReal, int tTotal, int B) = Geometry(_cfg, seconds, g);
 
         uint rng = DeterministicRng.Seed(seed);
         // Delayed grid filled autoregressively; each codebook's lead-in and tail hold the special token.
         int[,] delayed = new int[tTotal, k];
 
-        float g = guidance ?? _cfg.GuidanceScale;
         // CFG cond+uncond are decoded as ONE batch=B pass (B=2 with CFG, else 1): batch row 0 cross-attends the
         // T5 text, row 1 the null (zeros) branch. Halves the per-step kernel count and widens every GEMM vs two
         // sequential passes. Build the batched, once-projected cross states [B, T, hidden].
-        int B = g != 1f ? 2 : 1;
-        Tensor condCross = _decoder.ProjectText(backend, t5States);   // [1, T, hidden]
-        int tText = (int)condCross.Shape[1];
-        Tensor batchedCross;
-        if (B == 2)
+        MusicGenKvCache cache = CreateCache(backend, t5States, B, tTotal);
+        bool graphOn = false, graphDead = false, completed = false;
+        try
         {
-            batchedCross = new(new TensorShape(2, tText, _cfg.Hidden), DType.F32);   // host, zeroed
-            long rowBytes = (long)tText * _cfg.Hidden * sizeof(float);
-            Buffer.MemoryCopy((void*)condCross.DataPointer, (void*)batchedCross.DataPointer, rowBytes, rowBytes);   // row 0 = cond; row 1 stays 0
-            condCross.Dispose();
-        }
-        else batchedCross = condCross;
-        MusicGenKvCache cache = _decoder.CreateCache(backend, batchedCross, tTotal);   // batch=B, cross primed per row
-        batchedCross.Dispose();
-        _decoder.EnsureGraphBuffers(B);
+            _decoder.EnsureGraphBuffers(B);
 
-        // Standard causal-LM AR loop (HF `_sample`): feed the previous delay-masked frame — starting with the
-        // all-special BOS/decoder_start frame — and read the next-frame logits it produces to sample row `step`.
-        int[] prev = new int[k];
-        for (int c = 0; c < k; c++) prev[c] = _cfg.SpecialToken;   // BOS frame (decoder_start_token)
+            // Standard causal-LM AR loop (HF `_sample`): feed the previous delay-masked frame — starting with the
+            // all-special BOS/decoder_start frame — and read the next-frame logits it produces to sample row `step`.
+            int[] prev = new int[k];
+            for (int c = 0; c < k; c++) prev[c] = _cfg.SpecialToken;   // BOS frame (decoder_start_token)
 
-        // CUDA-graph decode: the batched per-step op sequence is identical every step (only the token embedding and
-        // the device KV position change), so we capture it ONCE and replay with a single launch. Steps
-        // 0..GraphCaptureStep-1 run eagerly THROUGH the fixed buffers (warming resident weights/cross-K/V so nothing
-        // inside capture does a sync upload); the capture step records + launches; later steps replay. Any
-        // capture-illegal op falls back to eager for the rest of the generation.
-        bool graphOn = backend.StepGraphSupported && backend.GraphDecodeSupported
-            && EngineKnobs.MusicgenGraphOff.Value is null;
-        bool graphDead = false;
-        const int GraphCaptureStep = 3;
-        if (graphOn)
-        {
-            backend.StepGraphOwner = this;
-            backend.PreloadWeights(_decoder.EnumerateWeights());   // pin so no pageable upload invalidates capture
-        }
-
-        for (int step = 0; step < tTotal; step++)
-        {
-            int pos = cache.Length;
-            // Per-step-varying inputs, refreshed OUTSIDE any capture region.
-            _decoder.PrepareEmbed(backend, prev, pos, B);
-            if (cache.DevicePos != 0) backend.WriteDevicePos(cache.DevicePos, pos + 1, pos);
-
-            bool ownerOk = graphOn && ReferenceEquals(backend.StepGraphOwner, this);
-            if (graphOn && !graphDead && ownerOk && backend.StepGraphReady && step > GraphCaptureStep)
+            // CUDA-graph decode: the batched per-step op sequence is identical every step (only the token embedding and
+            // the device KV position change), so we capture it ONCE and replay with a single launch. Steps
+            // 0..GraphCaptureStep-1 run eagerly THROUGH the fixed buffers (warming resident weights/cross-K/V so nothing
+            // inside capture does a sync upload); the capture step records + launches; later steps replay. Any
+            // capture-illegal op falls back to eager for the rest of the generation.
+            graphOn = backend.StepGraphSupported && backend.GraphDecodeSupported
+                && EngineKnobs.MusicgenGraphOff.Value is null;
+            const int GraphCaptureStep = 3;
+            if (graphOn)
             {
-                backend.StepGraphLaunch();
+                backend.StepGraphOwner = this;
+                backend.PreloadWeights(_decoder.EnumerateWeights());   // pin so no pageable upload invalidates capture
             }
-            else
+
+            for (int step = 0; step < tTotal; step++)
             {
-                bool capture = graphOn && !graphDead && ownerOk && step == GraphCaptureStep && !backend.StepGraphReady;
-                if (capture) backend.StepGraphBegin();
-                try
+                int pos = cache.Length;
+                // Per-step-varying inputs, refreshed OUTSIDE any capture region.
+                _decoder.PrepareEmbed(backend, prev, pos, B);
+                if (cache.DevicePos != 0) backend.WriteDevicePos(cache.DevicePos, pos + 1, pos);
+
+                bool ownerOk = graphOn && ReferenceEquals(backend.StepGraphOwner, this);
+                if (graphOn && !graphDead && ownerOk && backend.StepGraphReady && step > GraphCaptureStep)
                 {
-                    _decoder.RunBatchedIntoFixed(backend, cache);
+                    backend.StepGraphLaunch();
                 }
-                catch (Exception ex) when (capture)
+                else
                 {
-                    backend.StepGraphReset(); graphDead = true;
-                    Logs.Warning($"[MusicGen graph] capture invalidated — eager fallback: {ex.Message}");
-                    _decoder.RunBatchedIntoFixed(backend, cache);
-                }
-                if (capture)
-                {
+                    bool capture = graphOn && !graphDead && ownerOk && step == GraphCaptureStep && !backend.StepGraphReady;
+                    if (capture) backend.StepGraphBegin();
                     try
                     {
-                        backend.StepGraphEndAndLaunch();   // capture records without executing — this runs the step
-                        Logs.Info("[MusicGen graph] batched decode step captured; replaying via cuGraphLaunch.");
-                    }
-                    catch (Exception ex)
-                    {
-                        backend.StepGraphReset(); graphDead = true;
-                        Logs.Warning($"[MusicGen graph] capture failed — eager fallback: {ex.Message}");
                         _decoder.RunBatchedIntoFixed(backend, cache);
                     }
+                    catch (Exception ex) when (capture)
+                    {
+                        backend.StepGraphReset(); graphDead = true;
+                        Logs.Warning($"[MusicGen graph] capture invalidated — eager fallback: {ex.Message}");
+                        _decoder.RunBatchedIntoFixed(backend, cache);
+                    }
+                    if (capture)
+                    {
+                        try
+                        {
+                            backend.StepGraphEndAndLaunch();   // capture records without executing — this runs the step
+                            Logs.Info("[MusicGen graph] batched decode step captured; replaying via cuGraphLaunch.");
+                        }
+                        catch (Exception ex)
+                        {
+                            backend.StepGraphReset(); graphDead = true;
+                            Logs.Warning($"[MusicGen graph] capture failed — eager fallback: {ex.Message}");
+                            _decoder.RunBatchedIntoFixed(backend, cache);
+                        }
+                    }
                 }
-            }
-            cache.Length = pos + 1;   // device KV was appended at slot=pos by the launch
-            float[][][] batched = _decoder.ReadBatchedLogits(backend, B);
-            float[][] condLogits = batched[0];
-            float[][] uncondLogits = B == 2 ? batched[1] : batched[0];
+                cache.Length = pos + 1;   // device KV was appended at slot=pos by the launch
+                float[][][] batched = _decoder.ReadBatchedLogits(backend, B);
+                float[][] condLogits = batched[0];
+                float[][] uncondLogits = B == 2 ? batched[1] : batched[0];
 
-            for (int c = 0; c < k; c++)
-            {
-                int j = step - _cfg.DelayPattern[c];   // this codebook's real-frame index at this step
-                if (j < 0 || j >= tReal)
+                for (int c = 0; c < k; c++)
                 {
-                    delayed[step, c] = _cfg.SpecialToken;   // lead-in (j<0) or tail (j>=tReal) → pad, per delay mask
-                    continue;
+                    int j = step - _cfg.DelayPattern[c];   // this codebook's real-frame index at this step
+                    if (j < 0 || j >= tReal)
+                    {
+                        delayed[step, c] = _cfg.SpecialToken;   // lead-in (j<0) or tail (j>=tReal) → pad, per delay mask
+                        continue;
+                    }
+                    float[] logits = condLogits[c];
+                    if (g != 1f)
+                    {
+                        float[] u = uncondLogits[c];
+                        for (int v = 0; v < logits.Length; v++) logits[v] = u[v] + g * (logits[v] - u[v]);
+                    }
+                    delayed[step, c] = useSampling
+                        ? NucleusSampler.Draw(logits, _cfg.CodebookSize, temp, tk, tp, ref rng, maskToken: _cfg.SpecialToken)
+                        : Argmax(logits, _cfg.CodebookSize, _cfg.SpecialToken);
                 }
-                float[] logits = condLogits[c];
-                if (g != 1f)
-                {
-                    float[] u = uncondLogits[c];
-                    for (int v = 0; v < logits.Length; v++) logits[v] = u[v] + g * (logits[v] - u[v]);
-                }
-                delayed[step, c] = useSampling
-                    ? NucleusSampler.Draw(logits, _cfg.CodebookSize, temp, tk, tp, ref rng, maskToken: _cfg.SpecialToken)
-                    : Argmax(logits, _cfg.CodebookSize, _cfg.SpecialToken);
-            }
 
-            // The delay-masked frame just produced becomes the next step's input.
-            for (int c = 0; c < k; c++) prev[c] = delayed[step, c];
-            onStep?.Invoke(step + 1, tTotal);
+                // The delay-masked frame just produced becomes the next step's input.
+                for (int c = 0; c < k; c++) prev[c] = delayed[step, c];
+                onStep?.Invoke(step + 1, tTotal);
+            }
+            completed = true;
         }
-
-        if (graphOn)
+        finally
         {
-            backend.StepGraphReset();
-            if (ReferenceEquals(backend.StepGraphOwner, this)) backend.StepGraphOwner = null;
+            // A captured graph references both the fixed logits buffers and the KV cache.
+            MusicGenCleanup cleanup = new();
+            if (graphOn)
+            {
+                try
+                {
+                    if (ReferenceEquals(backend.StepGraphOwner, this)) backend.StepGraphReset();
+                }
+                catch (Exception error) { cleanup.Record(error); }
+                try
+                {
+                    if (ReferenceEquals(backend.StepGraphOwner, this)) backend.StepGraphOwner = null;
+                }
+                catch (Exception error) { cleanup.Record(error); }
+            }
+            try { _decoder.ReleaseGraphBuffers(); }
+            catch (Exception error) { cleanup.Record(error); }
+            cleanup.Dispose(cache);
+            cleanup.Finish(completed);
         }
-        _decoder.ReleaseGraphBuffers();
-        cache.Dispose();
 
         int[,] real = MusicGenDelay.Revert(delayed, _cfg.DelayPattern, tReal);
 
@@ -183,6 +193,24 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
         sw.Stop();
         Logs.Info($"MusicGen: {tReal} frames → {audio.Length} samples ({audio.Length / (double)_cfg.CodecSampleRate:F1}s) in {sw.ElapsedMilliseconds}ms (batch={B}, graph={(graphOn && !graphDead)}).");
         return audio;
+    }
+
+    private MusicGenKvCache CreateCache(IBackend backend, Tensor t5States, int batch, int capacity)
+    {
+        Tensor conditioned = _decoder.ProjectText(backend, t5States);
+        if (batch == 1)
+        {
+            using (conditioned) return _decoder.CreateCache(backend, conditioned, capacity);
+        }
+        Tensor batched;
+        using (conditioned)
+        {
+            int length = (int)conditioned.Shape[1];
+            batched = new Tensor(new TensorShape(2, length, _cfg.Hidden), DType.F32);
+            long rowBytes = (long)length * _cfg.Hidden * sizeof(float);
+            Buffer.MemoryCopy((void*)conditioned.DataPointer, (void*)batched.DataPointer, rowBytes, rowBytes);
+        }
+        using (batched) return _decoder.CreateCache(backend, batched, capacity);
     }
 
     /// <summary>Greedy (use_sampling=false): argmax over the valid codebook range, skipping the special token.</summary>

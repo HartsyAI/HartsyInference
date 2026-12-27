@@ -63,14 +63,24 @@ public sealed unsafe class MusicGenDecoder : IDisposable
     {
         int b = (int)cross.Shape[0];   // 1 (no CFG) or 2 (CFG: [0]=cond text, [1]=null/zeros)
         MusicGenKvCache cache = new(b, _cfg.NumLayers, _cfg.NumHeads, capacity, _cfg.HeadDim);
-        for (int i = 0; i < _blocks.Length; i++) _blocks[i].PrimeCross(backend, cross, cache.Layers[i]);
-        cache.CrossLength = (int)cross.Shape[1];
-        if (backend.GraphDecodeSupported)
+        try
         {
-            cache.DevicePos = backend.AllocDevicePos();   // {kvLen, qOffset}, refreshed each step
-            cache.PosBackend = backend;
+            for (int i = 0; i < _blocks.Length; i++) _blocks[i].PrimeCross(backend, cross, cache.Layers[i]);
+            cache.CrossLength = (int)cross.Shape[1];
+            if (backend.GraphDecodeSupported)
+            {
+                cache.DevicePos = backend.AllocDevicePos();   // {kvLen, qOffset}, refreshed each step
+                cache.PosBackend = backend;
+            }
+            return cache;
         }
-        return cache;
+        catch
+        {
+            MusicGenCleanup cleanup = new();
+            cleanup.Dispose(cache);
+            cleanup.Finish(false);
+            throw;
+        }
     }
 
     // ── Graph-decode fixed buffers (capture boundary), batched over CFG ──────────────────────────────────────
@@ -88,11 +98,19 @@ public sealed unsafe class MusicGenDecoder : IDisposable
     {
         if (_graphBatch == batch && _embedIn is not null) return;
         ReleaseGraphBuffers();
-        _graphBatch = batch;
-        _embedIn = new Tensor(new TensorShape(batch, 1, _cfg.Hidden), DType.F32);
-        _logitsFixed = new Tensor?[_cfg.NumCodebooks];
-        for (int cb = 0; cb < _cfg.NumCodebooks; cb++)
-            _logitsFixed[cb] = new Tensor(new TensorShape(batch, 1, _cfg.CodebookSize), DType.F32);
+        try
+        {
+            _embedIn = new Tensor(new TensorShape(batch, 1, _cfg.Hidden), DType.F32);
+            _logitsFixed = new Tensor?[_cfg.NumCodebooks];
+            for (int cb = 0; cb < _cfg.NumCodebooks; cb++)
+                _logitsFixed[cb] = new Tensor(new TensorShape(batch, 1, _cfg.CodebookSize), DType.F32);
+            _graphBatch = batch;
+        }
+        catch
+        {
+            ReleaseGraphBuffers(completed: false);
+            throw;
+        }
     }
 
     /// <summary>Refreshes the fixed batched embedding buffer for one step (host build + CopyInto). Call OUTSIDE capture. Both batch rows get the SAME embedding (cond and uncond feed the same sampled token).</summary>
@@ -148,11 +166,20 @@ public sealed unsafe class MusicGenDecoder : IDisposable
     }
 
     /// <summary>Disposes the graph-decode fixed buffers (call at end of generation, after StepGraphReset).</summary>
-    public void ReleaseGraphBuffers()
+    public void ReleaseGraphBuffers() => ReleaseGraphBuffers(completed: true);
+
+    private void ReleaseGraphBuffers(bool completed)
     {
-        _embedIn?.Dispose(); _embedIn = null;
-        if (_logitsFixed is not null) { foreach (Tensor? t in _logitsFixed) t?.Dispose(); _logitsFixed = null; }
+        MusicGenCleanup cleanup = new();
+        cleanup.Dispose(_embedIn);
+        _embedIn = null;
+        if (_logitsFixed is not null)
+        {
+            foreach (Tensor? tensor in _logitsFixed) cleanup.Dispose(tensor);
+            _logitsFixed = null;
+        }
         _graphBatch = 0;
+        cleanup.Finish(completed);
     }
 
     /// <summary>Batched frame embedding: <c>[batch, 1, hidden]</c> with every row the same (cond+uncond share the input token). Reuses the single-frame host build then replicates across the batch.</summary>
@@ -201,6 +228,7 @@ public sealed unsafe class MusicGenDecoder : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        ReleaseGraphBuffers();
         foreach (MusicGenBlock b in _blocks) b.Dispose();
         GC.SuppressFinalize(this);
     }
