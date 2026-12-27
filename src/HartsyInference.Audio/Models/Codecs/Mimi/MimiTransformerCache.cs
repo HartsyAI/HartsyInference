@@ -32,7 +32,16 @@ internal sealed unsafe class MimiTransformerCache : IDisposable
     {
         ThrowIfDisposed();
         Tensor kAll = Concat(_k[layer], kNew, t);
-        Tensor vAll = Concat(_v[layer], vNew, t);
+        Tensor vAll;
+        try
+        {
+            vAll = Concat(_v[layer], vNew, t);
+        }
+        catch
+        {
+            kAll.Dispose();
+            throw;
+        }
         _k[layer]?.Dispose();
         _v[layer]?.Dispose();
         _k[layer] = kAll;

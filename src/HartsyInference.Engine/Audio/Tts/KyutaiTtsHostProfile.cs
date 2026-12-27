@@ -84,12 +84,19 @@ internal readonly record struct KyutaiTtsHostProfile(long MappedBytes, long Owne
             long cross = (long)rows * Dim * sizeof(float);
             long conditioning = cross + Dim * sizeof(float);
             long crossKv = 2 * Layers * cross;
-            long self = 2L * Layers * Dim * (maxFrames + 1) * sizeof(float);
-            long depth = maxFrames <= 16 ? 0 : 2L * MoshiDepformer.Layers * Depth * MoshiDepformer.DepQ * sizeof(float);
+            long remaining = AfterCrossBytes(maxFrames);
             // The last cross layer holds unpermuted K/V until both destinations exist, before the self cache.
-            return conditioning + crossKv + Math.Max(2 * cross, self + depth);
+            return conditioning + crossKv + Math.Max(2 * cross, remaining);
         }
     }
+
+    /// <summary>Remaining after computing all cross projections and releasing the unpermuted tensors.</summary>
+    internal static long AfterCrossBytes(int maxFrames) =>
+        checked(2L * Layers * Dim * (maxFrames + 1) * sizeof(float) + DepthBytes(maxFrames));
+
+    /// <summary>Only the reusable per-frame depth allowance remains once both backbone caches exist.</summary>
+    internal static long DepthBytes(int maxFrames) => maxFrames <= 16 ? 0
+        : 2L * MoshiDepformer.Layers * Depth * MoshiDepformer.DepQ * sizeof(float);
 
     /// <summary>Bulk Mimi output phase for an actual number of generated frames, after Generate releases KV.</summary>
     internal static long CodecBytes(int frames)
@@ -97,8 +104,27 @@ internal readonly record struct KyutaiTtsHostProfile(long MappedBytes, long Owne
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frames);
         MimiConfig config = MimiConfig.Mimi24kHzDsm;
         // The last SEANet residual add holds input, projection and result while Decode still owns ctxCf.
-        long samples = checked((long)frames * config.SampleRate / config.FrameRate * 2);
-        return checked((3 * config.EncoderDim * samples + 2L * config.LatentDim * frames) * sizeof(float));
+        long samples = checked((long)frames * config.SampleRate / config.FrameRate * Mimi.UpStride);
+        return checked((3 * config.EncoderDim * samples + (long)Mimi.UpStride * config.LatentDim * frames) * sizeof(float));
+    }
+
+    /// <summary>Only new private storage at the start of a streaming decode. Existing generator KV,
+    /// old codec history and queued PCM are already reflected in the fresh free-memory reading.</summary>
+    internal static long StreamChunkBytes(int priorRows, int frames)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(priorRows);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frames);
+        MimiConfig codec = MimiConfig.Mimi24kHzDsm;
+        checked
+        {
+            long rows = (long)frames * Mimi.UpStride;
+            long width = codec.TransformerDim;
+            long growth = 2 * width * rows * codec.TransformerLayers * sizeof(float);
+            // During the last layer's append, new K and V coexist with their old rows. The input,
+            // current state, permuted Q/K/V and mask are still live. SEANet follows after append.
+            long append = (2 * width * priorRows + 5 * rows * width + rows * (priorRows + rows)) * sizeof(float);
+            return growth + Math.Max(append, CodecBytes(frames));
+        }
     }
 
     private static long MappedExtent(IReadOnlyDictionary<string, SafeTensorDescriptor> tensors)

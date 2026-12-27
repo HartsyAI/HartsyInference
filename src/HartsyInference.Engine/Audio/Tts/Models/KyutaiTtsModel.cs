@@ -283,8 +283,9 @@ internal static class KyutaiTtsModel
             int[,] codes;
             using (prep.Cross)
             using (prep.SumCond)
-                codes = _generator.Generate(backend, prep.Scheduler, prep.Entries, prep.Cross, prep.SumCond,
-                    maxFrames: prep.MaxFrames, audioTemp: 0.6f, seed: job.Seed);
+                codes = _generator.GenerateCore(job.Cancel, backend, prep.Scheduler, prep.Entries, prep.Cross, prep.SumCond,
+                    maxFrames: prep.MaxFrames, audioTemp: 0.6f, seed: job.Seed,
+                    onCrossReady: job.KyutaiCrossReady, onSelfReady: job.KyutaiSelfReady);
             int frames = codes.GetLength(1);
             if (frames == 0)
             {
@@ -304,6 +305,7 @@ internal static class KyutaiTtsModel
                 }
             }
             using Tensor audioTensor = _codec.Decode(backend, codeTensor, batch: 1, tFrames: frames);
+            job.KyutaiDecoded?.Invoke(0);
             int samples = (int)audioTensor.Shape[audioTensor.Shape.Rank - 1];
             float[] audio = new float[samples];
             fixed (float* destination = audio)
@@ -325,13 +327,28 @@ internal static class KyutaiTtsModel
             using Tensor cross = prep.Cross;
             using Tensor sumCond = prep.SumCond;
             using MimiDecoderStreamState decodeState = new();
+            int generatingFrames = prep.MaxFrames;
             using StreamingCodecDecoder<Mimi> decoder = new(_codec, backend,
-                (codec, be, codes, batch, tFrames) => codec.DecodeStreaming(be, codes, batch, tFrames, decodeState), SampleRate);
+                (codec, be, codes, batch, tFrames) =>
+                {
+                    job.BeforeKyutaiChunk?.Invoke(decodeState.Transformer.Length, tFrames);
+                    Tensor pcm = codec.DecodeStreaming(be, codes, batch, tFrames, decodeState);
+                    try
+                    {
+                        job.KyutaiDecoded?.Invoke(generatingFrames);
+                        return pcm;
+                    }
+                    catch
+                    {
+                        pcm.Dispose();
+                        throw;
+                    }
+                }, SampleRate);
 
             void Produce(CancellationToken stop)
             {
                 List<int[]> pending = new(FramesPerChunk);
-                _generator.Generate(backend, prep.Scheduler, prep.Entries, cross, sumCond,
+                _generator.GenerateCore(stop, backend, prep.Scheduler, prep.Entries, cross, sumCond,
                     maxFrames: prep.MaxFrames, audioTemp: 0.6f, seed: job.Seed,
                     onValidFrame: frame =>
                     {
@@ -340,8 +357,10 @@ internal static class KyutaiTtsModel
                         if (pending.Count < FramesPerChunk) return;
                         SubmitPending(decoder, pending, stop);
                         pending.Clear();
-                    });
+                    }, onCrossReady: job.KyutaiCrossReady, onSelfReady: job.KyutaiSelfReady);
+                generatingFrames = 0;
                 if (pending.Count > 0) SubmitPending(decoder, pending, stop);
+                else job.KyutaiDecoded?.Invoke(0);
             }
 
             await foreach (AudioChunk chunk in StreamChunks(decoder, Produce, cancel).ConfigureAwait(false))

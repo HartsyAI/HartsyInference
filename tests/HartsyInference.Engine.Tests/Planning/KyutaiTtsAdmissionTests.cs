@@ -191,6 +191,56 @@ public sealed class KyutaiTtsAdmissionTests
     }
 
     [Fact]
+    public async Task LaterStreamPressureStopsBeforeTheNextDecodeWithoutReplayingTheFirstChunk()
+    {
+        using IDisposable offline = DownloadPermission.LocalOnly();
+        using InferenceEngine engine = Cpu();
+        long needed = KyutaiTtsHostProfile.StreamChunkBytes(960, 1);
+        long room = 1L << 30;
+        int calls = 0, emitted = 0;
+        async IAsyncEnumerable<AudioChunk> Stream(TtsJob job)
+        {
+            calls++;
+            await Task.Yield();
+            const int scheduled = 499;
+            job.BeforeKyutaiGenerate!(125, scheduled);
+            job.KyutaiCrossReady!(scheduled);
+            long remaining = KyutaiTtsHostProfile.AfterCrossBytes(scheduled);
+            Assert.Equal((remaining, remaining), MemoryReservation.PendingHost());
+            job.KyutaiSelfReady!(scheduled);
+            long depth = KyutaiTtsHostProfile.DepthBytes(scheduled);
+            Assert.Equal((depth, depth), MemoryReservation.PendingHost());
+            job.BeforeKyutaiChunk!(0, 6);
+            job.KyutaiDecoded!(scheduled);
+            Assert.Equal((depth, depth), MemoryReservation.PendingHost());
+            yield return new AudioChunk([0.5f], 24000, 1, 0);
+            room = needed - 1;
+            job.BeforeKyutaiChunk(960, 1);
+            Assert.Fail("The tail must not decode");
+        }
+
+        StreamingTtsRunner runner = new(24000, (_, _) => [], (_, job, _) => Stream(job));
+        await WarmAsync(engine, runner);
+        engine.HostMemoryProbe = () => new HostMemoryReading(2L << 30, room, room);
+        OutOfHostMemoryException refusal = await Assert.ThrowsAsync<OutOfHostMemoryException>(async () =>
+        {
+            await foreach (AudioChunk chunk in engine.Speech.SynthesizeStreamAsync(Spec, Work))
+            {
+                emitted++;
+                // Another engine can use all remaining room except the next per-frame depth cache.
+                long spare = room - KyutaiTtsHostProfile.DepthBytes(499);
+                using MemoryReservation other = MemoryReservation.Acquire(
+                    [new MemoryClaim("host", spare, room), new MemoryClaim("commit", spare, room)]);
+                Assert.Equal((room, room), MemoryReservation.PendingHost());
+            }
+        });
+        Assert.Equal(needed, refusal.RequiredBytes);
+        Assert.Equal(1, emitted);
+        Assert.Equal(1, calls);
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+    }
+
+    [Fact]
     public async Task AdditionalCachedVoicesCountAgainstTheAbsoluteLimitOnly()
     {
         using IDisposable offline = DownloadPermission.LocalOnly();
@@ -321,6 +371,10 @@ public sealed class KyutaiTtsAdmissionTests
             commit = cache;
             job.BeforeKyutaiGenerate!(voiceFrames, frames);
             Assert.Equal((cache, cache), MemoryReservation.PendingHost());
+            job.KyutaiCrossReady!(frames);
+            job.KyutaiSelfReady!(frames);
+            long depth = KyutaiTtsHostProfile.DepthBytes(frames);
+            Assert.Equal((depth, depth), MemoryReservation.PendingHost());
             commit = codec - 1;
             decoding = true;
             job.BeforeKyutaiDecode!(7);

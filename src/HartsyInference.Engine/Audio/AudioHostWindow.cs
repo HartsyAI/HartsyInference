@@ -87,14 +87,23 @@ internal sealed class AudioHostWindow(Func<HostMemoryReading> probe, Func<AudioL
         }
         else if (_reservation is { } lease)
         {
-            long done = _pending - bytes;
-            lease.Materialized("host", done);
-            lease.Materialized("commit", done);
+            RetireTo(bytes);
             HostMemoryReading now = probe();
             lease.Recheck("host", now.LoadRoom(allowStorage: true));
             lease.Recheck("commit", now.AvailableCommitBytes);
         }
         _pending = bytes;
+    }
+
+    /// <summary>Retire completed work without requesting any new room, including before waiting for a reader.</summary>
+    internal void RetireTo(long remaining)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(remaining);
+        if (remaining >= _pending) return;
+        long done = _pending - remaining;
+        _reservation?.Materialized("host", done);
+        _reservation?.Materialized("commit", done);
+        _pending = remaining;
     }
 
     public void Dispose()

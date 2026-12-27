@@ -165,7 +165,7 @@ The CPU Piper preview inspects the selected local voice only. Native ONNX loadin
 
 For Kyutai TTS 1.6B on CPU, send `{"modality":"speech","model":"kyutaitts:1.6b-en-fr","speechText":"Ready."}` to the preview endpoint. Add `voice` to select a different local speaker. The preview reads the backbone and Mimi headers, separates file mappings from private weights and checks the speaker copy. Supplying the utterance lets the local tokenizer schedule frames and size conditioning and attention caches. Without it, these allocations are omitted. A warm request uses the loaded tokenizer and pays only for new allocations. A pinned synthesizer checks each utterance separately.
 
-Known allocations above a Kyutai RAM limit return `Infeasible`. A smaller minimum still gives `Unknown` because codec output, streaming queues and other workspaces are incompletely measured. Execution checks RAM and commit again before conversion, speaker allocation, generation and bulk decode. Speech cannot enforce a hard host limit across the full run. GPU memory guarantees on GPU paths, forced prefetch and disabled storage are also unsupported.
+Known allocations above a Kyutai RAM limit return `Infeasible`. A smaller minimum still gives `Unknown` because codec output, streaming queues and other workspaces are incompletely measured. Execution checks RAM and commit again before conversion, speaker allocation, generation and decoding. A stream checks each Mimi chunk against the current history and releases the scratch reservation before waiting for the client. Speech cannot enforce a hard host limit across the full run. GPU memory guarantees on GPU paths, forced prefetch and disabled storage are also unsupported.
 
 ### Batch transcription
 

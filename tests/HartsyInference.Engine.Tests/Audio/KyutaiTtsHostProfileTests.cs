@@ -84,6 +84,19 @@ public sealed class KyutaiTtsHostProfileTests
     }
 
     [Fact]
+    public void StreamingChargesNewRowsAndTheLargerOfHistoryCopyAndDecoder()
+    {
+        const long growth = 2L * 512 * 2 * 8 * sizeof(float);
+        Assert.Equal(6 * growth + KyutaiTtsHostProfile.CodecBytes(6), KyutaiTtsHostProfile.StreamChunkBytes(0, 6));
+        // A one-frame tail after 480 frames re-copies 960 rows of one layer before freeing its old pair.
+        const int previous = 960;
+        const long append = (2L * 512 * previous + 5 * 2 * 512 + 2 * (previous + 2)) * sizeof(float);
+        Assert.True(append > KyutaiTtsHostProfile.CodecBytes(1));
+        Assert.Equal(growth + append, KyutaiTtsHostProfile.StreamChunkBytes(previous, 1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => KyutaiTtsHostProfile.StreamChunkBytes(-1, 1));
+    }
+
+    [Fact]
     public void VoiceRequiresF32ChannelsFirst()
     {
         Dictionary<string, SafeTensorDescriptor> empty = new()

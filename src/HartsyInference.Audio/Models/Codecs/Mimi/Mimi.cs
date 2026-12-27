@@ -21,7 +21,8 @@ public sealed unsafe class Mimi
     public int FrameRate => Config.FrameRate;
     public int NCodebooks => Config.TotalCodebooks;
 
-    private const int UpStride = 2, UpKernel = 4;
+    internal const int UpStride = 2;
+    private const int UpKernel = 4;
     private const int DownStride = 2, DownKernel = 4;
 
     private readonly MimiSplitRvq _rvq;

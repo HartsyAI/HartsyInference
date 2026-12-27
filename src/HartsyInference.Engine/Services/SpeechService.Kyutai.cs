@@ -66,7 +66,11 @@ public sealed partial class SpeechService
             BeforeKyutaiVoice = rows => Window.Claim(checked(VoiceSize(rows)
                 + (Frames is > 0 ? KyutaiTtsHostProfile.CacheBytes(rows, Frames.Value) : 0))),
             BeforeKyutaiGenerate = (rows, frames) => Window.Claim(KyutaiTtsHostProfile.CacheBytes(rows, frames)),
+            KyutaiCrossReady = frames => Window.Claim(KyutaiTtsHostProfile.AfterCrossBytes(frames)),
+            KyutaiSelfReady = frames => Window.Claim(KyutaiTtsHostProfile.DepthBytes(frames)),
+            KyutaiDecoded = frames => Window.RetireTo(KyutaiTtsHostProfile.DepthBytes(frames)),
             BeforeKyutaiDecode = frames => Window.Claim(KyutaiTtsHostProfile.CodecBytes(frames)),
+            BeforeKyutaiChunk = (prior, frames) => Window.Claim(KyutaiTtsHostProfile.StreamChunkBytes(prior, frames)),
         };
 
         /// <summary>A lease pins weights between calls, but must compete for memory again for every utterance.</summary>
