@@ -53,6 +53,10 @@ Replace the paths with local checkpoints. `memory plan` inspects the model witho
 
 Use `auto`, `on` or `off` for permissions. `on` permits a route when the loader supports it. Sizes are strings in bytes, KiB, MiB or GiB, for example `"512MiB"`. Image and video generation accept the common flags through `--retention` in the table and `--prefetch`. Use existing component or block placement flags for those models. Explicit multi-GPU image and video recipes cannot enforce per-device VRAM caps or reserves. Automatic parallelism stays on one GPU when such a budget is supplied.
 
+The 3D CLI accepts `--devices`, `--primary-device`, `--vram-limit` and `--vram-reserve`. Native mesh requests can set the same fields in `memory`. The engine checks measured whole-card peaks against explicit device budgets. It refuses unprofiled models when a GPU limit cannot be checked. Mesh loaders cannot enforce host or retention limits yet.
+
+An explicit image or video budget must cover the resident peak if the executor cannot enforce a maximum number of resident blocks. Automatic block streaming remains available. Use the leased generation APIs for explicit unload after generation. Pinned audio sessions cannot honor unload or per-call VRAM budgets. Close the session before changing those settings.
+
 For a supported routed-expert loader, place the checkpoint on fast local storage and preview a bounded cache. A file-backed route can incur repeated reads and slower token generation. Inspect `storageBacked`, `cpuExperts` and the expert cache budgets in the placement response. Measured cache hit rates are unavailable here.
 
 ```sh

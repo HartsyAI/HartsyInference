@@ -208,7 +208,7 @@ Text,qwen2,,unresolved,0,,,,unexecuted,unexecuted,,,,
 Text,qwen25-vl,,unresolved,2,,,,unexecuted,unexecuted,,,,
 Text,qwen3,,unresolved,1,,,,unexecuted,unexecuted,,,,
 Text,qwen3-moe,,unresolved,0,,,,unexecuted,unexecuted,,,,
-Text,qwen35,,catalog path,0,Resident,Resident,cpu+cuda,completed,completed,12-token text smoke,0.8B Q4_K_M. Vision projector tested on CPU and CUDA with 82 input tokens and three generated. Separate 4B Q8_0 refused under pressure.,Resident,Resident
+Text,qwen35,,catalog path,0,Resident,Resident,cpu+cuda,completed,completed,12-token text smoke,0.8B Q4_K_M. Vision projector tested on CPU and CUDA with 82 input tokens and three generated. 4B Q8_0 refused under pressure and completed on CUDA when 10.71 GiB was free.,Resident,Resident
 Text,qwen35moe,,unresolved,2,,,,unexecuted,unexecuted,,,,
 Text,qwen4exp,,candidate by explicit path only,4,Unknown,Infeasible,,unexecuted,unexecuted,,"Host refusal. 37.12 GiB needed, 25.25 GiB available.",Infeasible,Unknown
 Text,rwkv,,unresolved,0,,,,unexecuted,unexecuted,,,,

@@ -69,4 +69,20 @@ The GPU agent ran unmodified alpha.539 assemblies for `639a1ceb6` on its own hos
 | Single | 16 | 0 | 5,598 | 214 | 3.801 |
 | Forced split | 11 | 5 | 2,682 | 975 | 3.544 |
 
-These are agent-reported device peaks including resident processes. The Windows worktree was unavailable on this host. The new split planner still needs the equivalent hardware run.
+These are agent-reported device peaks including resident processes. The initial baseline ran before the revised branch was available.
+
+## Draft PR checks
+
+On Linux the GPU agent built `d85c1eb83` from source for .NET 10 Release. Preview and execution agreed on mode, device order, layer boundaries and budgets for all five generations. Greedy output at seed 42 and a 12-token limit matched within each model. Llama used the 1B Q8_0 file above. The agent also ran Granite MoE. The measurements are MiB in 4090 and 3060 order. Forecasts include 1,536 MiB of reserve per card. Observations are per-process allocations after generation including CUDA pools. They do not capture the upload peak.
+
+| Model and route | Layers | Planned MiB | Observed MiB | Process s |
+|---|---:|---:|---:|---:|
+| Llama single | 16 / 0 | 5,130 / 0 | 4,374 / 0 | 3.994 |
+| Llama 2 to 1 | 11 / 5 | 3,830 / 3,630 | 2,466 / 1,334 | 4.751 |
+| Llama Auto | 16 / 0 | 5,130 / 0 | 4,374 / 0 | 4.444 |
+| Granite single | 24 / 0 | 3,019 / 0 | 1,466 / 0 | 3.548 |
+| Granite 2 to 1 | 16 / 8 | 2,571 / 2,243 | 1,062 / 506 | 4.412 |
+
+A forbidden device raised a configuration error. With a 1 MiB VRAM limit both forecast and generation refused. Neither case loaded weights. The agent confirmed unload and lease release. These runs precede the fixed KV and retry review changes.
+
+On Windows the local review build ran Qwen3.5 4B Q8_0 on Auto after the earlier low-memory refusal. The 8.80 GiB plan saw 10.71 GiB available on CUDA. The same 17-token request completed with eight output tokens, 653 ms to first token and 30.8 decode tokens per second. The CUDA backend reported 3,471 MiB free before cleanup and 11,157 MiB free afterwards. These are snapshots on a shared machine.
