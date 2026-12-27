@@ -260,12 +260,13 @@ public sealed class GgufLanguageModel : IDisposable
             throw new ArgumentException("Separate CPU projections require fully widened F32 weights.", nameof(skipProjectionFusion));
         GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(path);
         List<StackedExperts.CpuStack>? stacks = null;
+        GenericTransformer? transformer = null;
         try
         {
             if (trackCpuExpertStacks && dequantizeToF32 && keepQuantized is not { Count: > 0 } && handle.Architecture == "granitemoe")
                 stacks = [];
             (Dictionary<string, Tensor> weights, TransformerConfig config) = PrepareWeights(handle, lowVramQuant, dequantizeToF32, keepQuantized, stacks);
-            GenericTransformer transformer = new(config, skipProjectionFusion);
+            transformer = new(config, skipProjectionFusion);
             transformer.LoadWeights(weights, "model");
 
             ILlmTokenizer tokenizer = BuildTokenizer(handle.Metadata);
@@ -277,6 +278,7 @@ public sealed class GgufLanguageModel : IDisposable
         {
             // No pipeline can have borrowed the views yet. Later failures (including tokenizer
             // validation) must release the tracked conversions even without a model to unload.
+            transformer?.Dispose();
             if (stacks is not null)
                 foreach (StackedExperts.CpuStack stack in stacks) stack.Release();
             handle.Dispose();

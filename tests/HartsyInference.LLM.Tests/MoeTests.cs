@@ -15,6 +15,43 @@ public sealed unsafe class MoeTests
     private static Tensor F1(int a) { Tensor t = new(new TensorShape(a), DType.F32); float* p = (float*)t.DataPointer; for (long i = 0; i < t.ElementCount; i++) p[i] = Rand(); return t; }
     private static float[] Host(Tensor t) { float[] r = new float[t.ElementCount]; float* p = (float*)t.DataPointer; for (long i = 0; i < r.Length; i++) r[i] = p[i]; return r; }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RouterConversionsBelongToTheLoaderEvenWhenALaterExpertFailsValidation(bool widen)
+    {
+        MoeConfig config = new()
+        {
+            NumExperts = 2, NumExpertsPerTok = 1, MoeIntermediateSize = 4,
+            Scoring = MoeScoring.SoftmaxLogitAdd,
+        };
+        using Tensor gate = new(new TensorShape(2, 8), widen ? DType.BF16 : DType.F32);
+        using Tensor bias = new(new TensorShape(2), widen ? DType.F16 : DType.F32);
+        using Tensor invalid = new(new TensorShape(1, 1), DType.F32);
+        Dictionary<string, Tensor> weights = new()
+        {
+            ["layer.mlp.gate.weight"] = gate,
+            ["layer.mlp.gate.e_score_correction_bias"] = bias,
+            ["layer.mlp.experts.0.up_proj.weight"] = invalid,
+            ["layer.mlp.experts.0.gate_proj.weight"] = invalid,
+        };
+        MoeFeedForward block = new(config, 8, lowVram: false);
+        List<Tensor> owned = [];
+        try
+        {
+            InvalidDataException error = Assert.Throws<InvalidDataException>(() => block.LoadWeights(weights, "layer", owned));
+            Assert.Contains("experts.0.gate_proj.weight", error.Message);
+            Assert.Equal(widen ? 2 : 0, owned.Count);
+            Assert.All(owned, tensor => Assert.Equal(DType.F32, tensor.DType));
+        }
+        finally
+        {
+            foreach (Tensor tensor in owned) tensor.Dispose();
+        }
+        Assert.NotEqual(IntPtr.Zero, (IntPtr)gate.DataPointer);
+        Assert.NotEqual(IntPtr.Zero, (IntPtr)bias.DataPointer);
+    }
+
     [Fact]
     public void MoeFeedForward_MatchesReference()
     {

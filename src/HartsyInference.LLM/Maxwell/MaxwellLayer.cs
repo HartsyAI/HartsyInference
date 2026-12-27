@@ -55,7 +55,7 @@ internal sealed class MaxwellLayer : IDisposable
                 Dictionary<string, Tensor> moe = new(StringComparer.Ordinal);
                 foreach ((string checkpoint, string engine) in MoeKeys(cfg, prefix)) moe[engine] = Own(source.Read(checkpoint));
                 _moe = new MoeFeedForward(MoeSettings(cfg), cfg.HiddenSize, lowVram: false);
-                _moe.LoadWeights(moe, prefix);
+                _moe.LoadWeights(moe, prefix, _owned);
             }
         }
         catch

@@ -416,9 +416,11 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     public static bool ExpandProjection(DType type, bool expandAll, IReadOnlySet<DType>? supported) =>
         type.IsQuantized && (expandAll || (supported is not null && !supported.Contains(type)));
 
-    /// <summary>Host math reads vectors and convolution kernels as single precision.</summary>
+    /// <summary>Host math reads vectors, convolution kernels and MoE routing projections as single precision.</summary>
     public static bool NeedsHostFloat(string name, int rank) =>
         name.Contains("ssm_conv1d", StringComparison.Ordinal)
+        || name.EndsWith(".ffn_gate_inp.weight", StringComparison.Ordinal)
+        || name.EndsWith(".ffn_gate_inp_shexp.weight", StringComparison.Ordinal)
         || (rank != 2 && !name.Contains("_exps", StringComparison.Ordinal));
 
     /// <summary>Whether the embedding gather needs a second, host-side table.</summary>

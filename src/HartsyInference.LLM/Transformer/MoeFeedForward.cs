@@ -202,7 +202,12 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// <summary>Experts this block holds.</summary>
     internal int LocalExperts => _localExperts;
 
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix)
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix) =>
+        LoadWeights(w, prefix, owned: null);
+
+    /// <summary>The enclosing loader owns only newly widened routers, including on a later shape failure.
+    /// F32 inputs and the expert projections remain borrowed.</summary>
+    internal void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, List<Tensor>? owned)
     {
         MoeTopologyFactory.RejectGroupLimitedLogitAdd(_moe);
         // The opt-in runtime caches the layer's weights on first use; a reload must not keep serving the old copies.
@@ -218,9 +223,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         string block = $"{prefix}.mlp";
         // Routers and router vectors may be BF16 or F16 in the checkpoint; they widen to F32 here (exactly), so the router GEMM and the
         // device router see the same F32 values an F32 checkpoint holds.
-        _routerW = RouterF32(w[$"{block}.gate.weight"], $"{block}.gate.weight");
+        _routerW = RouterF32(w[$"{block}.gate.weight"], $"{block}.gate.weight", owned);
         RequireShape(_routerW, $"{block}.gate.weight", _moe.NumExperts, _modelHidden);
-        _routerW2 = _moe.SplitFeatureRouting ? RouterF32(w[$"{block}.gate.weight_1"], $"{block}.gate.weight_1") : null;
+        _routerW2 = _moe.SplitFeatureRouting ? RouterF32(w[$"{block}.gate.weight_1"], $"{block}.gate.weight_1", owned) : null;
         if (_routerW2 is not null) RequireShape(_routerW2, $"{block}.gate.weight_1", _moe.NumExperts, _modelHidden);
         // DeepSeek-V3 / Kimi-K2 router correction bias (added to the selection scores only). Optional: V2-Lite and
         // every softmax-routed MoE lack it. Read once to a host array (it is a tiny [E] vector used per token).
@@ -230,7 +235,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         if (_moe.RouterNames is null && w.TryGetValue($"{block}.gate.e_score_correction_bias", out Tensor? cb))
         {
             string key = $"{block}.gate.e_score_correction_bias";
-            Tensor cbF32 = RouterF32(cb, key);
+            Tensor cbF32 = RouterF32(cb, key, owned);
             _correctionBias = HostVector(cbF32, _moe.NumExperts, key);
             _correctionBiasT = cbF32;
         }
@@ -238,8 +243,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         {
             throw new InvalidDataException($"{_moe.Scoring} routing requires an e_score_correction_bias tensor.");
         }
-        LoadNamedRouters(w, block);
-        Tensor? routedScaleT = _moe.LearnedRoutedScale ? RouterF32(w[$"{block}.gate.routed_scaling_factor_param"], $"{block}.gate.routed_scaling_factor_param") : null;
+        LoadNamedRouters(w, block, owned);
+        Tensor? routedScaleT = _moe.LearnedRoutedScale ? RouterF32(w[$"{block}.gate.routed_scaling_factor_param"], $"{block}.gate.routed_scaling_factor_param", owned) : null;
         _routedScale = routedScaleT is null ? null : HostVector(routedScaleT, _moe.NumExperts, $"{block}.gate.routed_scaling_factor_param");
         _routedScaleT = routedScaleT;
         LoadLatentAndExpertNorm(w, block);
@@ -286,7 +291,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             }
             // The shared-expert sigmoid gate ([1, hidden]) is optional (Qwen2-MoE has it; some variants don't).
             w.TryGetValue($"{block}.shared_expert_gate.weight", out Tensor? sg);
-            _shGateScoreW = sg is null ? null : RouterF32(sg, $"{block}.shared_expert_gate.weight");
+            _shGateScoreW = sg is null ? null : RouterF32(sg, $"{block}.shared_expert_gate.weight", owned);
             // The shared expert reads and writes the model width, not the expert width (a latent block's routed width is the latent).
             if (_shGateW is not null) RequireShape(_shGateW, $"{sp}.gate_proj.weight", _moe.SharedExpertIntermediateSize, _modelHidden);
             RequireShape(_shUpW, $"{sp}.up_proj.weight", _moe.SharedExpertIntermediateSize, _modelHidden);
@@ -323,11 +328,13 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// <summary>A router or router-vector weight as F32, through the same <see cref="GenericTransformer.EnsureF32"/> the rest of the engine uses:
     /// F32 passes through, F16 and BF16 cast, and quantized GGUF formats (Q8_0, the K-quants) dequantize at load. A dtype that cannot convert
     /// to F32 is refused by name, with the tensor key and its dtype.</summary>
-    internal static Tensor RouterF32(Tensor t, string key)
+    internal static Tensor RouterF32(Tensor t, string key, List<Tensor>? owned = null)
     {
         try
         {
-            return GenericTransformer.EnsureF32(t);
+            Tensor result = GenericTransformer.EnsureF32(t);
+            if (!ReferenceEquals(result, t)) owned?.Add(result);
+            return result;
         }
         catch (HartsyInferenceException ex)
         {
@@ -373,7 +380,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
 
     /// <summary>Loads each named router's matrix and selection bias (<see cref="MoeConfig.RouterNames"/>); the gate's become the single-router fields the
     /// rest of the block reads. Null names load nothing.</summary>
-    private void LoadNamedRouters(IReadOnlyDictionary<string, Tensor> w, string block)
+    private void LoadNamedRouters(IReadOnlyDictionary<string, Tensor> w, string block, List<Tensor>? owned)
     {
         _namedRouterW = null;
         _namedRouterBias = null;
@@ -387,9 +394,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             string wKey = $"{block}.{names[r]}.weight", bKey = $"{block}.{names[r]}.e_score_correction_bias";
             if (!w.TryGetValue(wKey, out Tensor? rw) || !w.TryGetValue(bKey, out Tensor? rb))
                 throw new InvalidDataException($"Named router '{names[r]}' needs {wKey} and {bKey}.");
-            _namedRouterW[r] = r == 0 ? _routerW : RouterF32(rw, wKey);
+            _namedRouterW[r] = r == 0 ? _routerW : RouterF32(rw, wKey, owned);
             RequireShape(_namedRouterW[r], wKey, _moe.NumExperts, _modelHidden);
-            Tensor biasT = RouterF32(rb, bKey);
+            Tensor biasT = RouterF32(rb, bKey, owned);
             _namedRouterBiasT[r] = biasT;
             _namedRouterBias[r] = HostVector(biasT, _moe.NumExperts, bKey);
         }

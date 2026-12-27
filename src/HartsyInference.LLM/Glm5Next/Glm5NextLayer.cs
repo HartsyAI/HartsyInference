@@ -54,7 +54,7 @@ public sealed class Glm5NextLayer : IDisposable
                     foreach (string proj in Glm5NextWeightNames.ExpertProjections)
                         moe[$"{p}mlp.experts.{e}.{proj}.weight"] = Own(source.Read(Glm5NextWeightNames.Expert(index, e, proj)));
                 _moe = new MoeFeedForward(MoeSettings(config), config.Hidden, lowVram: false);
-                _moe.LoadWeights(moe, p.TrimEnd('.'));
+                _moe.LoadWeights(moe, p.TrimEnd('.'), _owned);
             }
             else
             {

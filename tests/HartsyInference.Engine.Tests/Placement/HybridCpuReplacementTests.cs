@@ -81,6 +81,41 @@ public sealed class HybridCpuReplacementTests
         Assert.Equal(fit.Placement.HostRequiredBytes, loaded.Placement.HostRequiredBytes);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RankTwoExpertRoutersAreWidenedOnceAndOwnedByTheTrunk(bool packed)
+    {
+        using Fixture fixture = new(moe: true, untile: false, mixedRouters: true);
+        using GgufLoader header = new();
+        header.Load(fixture.Path);
+        BackendCapabilities backend = new() { Name = "fixture", SupportsQuantized = packed };
+        HybridMemoryProfile routers = HybridMemoryProfile.Measure(
+            header.Descriptors.Values.Where(d => d.Name.Contains(".ffn_gate_inp", StringComparison.Ordinal)),
+            backend, false, 0, 0, 0, 32);
+        // Two layers, each with a [2, 32] router and a [1, 32] shared-expert gate.
+        const long bytes = 2 * (2 + 1) * 32 * sizeof(float);
+        Assert.Equal(bytes, routers.Execution);
+        Assert.Equal(bytes, routers.DeviceWeights);
+
+        Tensor[] owned;
+        using (Qwen35Model trunk = Qwen35Model.Load(fixture.Path, 32, dequantizeToF32: !packed))
+        {
+            owned = [.. trunk.OwnedGgufWeights.Where(t => t.OwnsMemory &&
+                (t.Shape == new TensorShape(2, 32) || t.Shape == new TensorShape(1, 32)))];
+            Assert.Equal(4, owned.Length);
+            Assert.All(owned, t =>
+            {
+                Assert.Equal(DType.F32, t.DType);
+                Assert.Equal(0f, Read(t));
+            });
+            Assert.Equal(routers.Execution, owned.Sum(t => t.ElementCount * sizeof(float)));
+            Assert.NotEmpty(trunk.EnumerateExpertWeights());
+            Assert.All(trunk.EnumerateExpertWeights(), t => Assert.Equal(packed ? DType.Q8_0 : DType.F32, t.DType));
+        }
+        foreach (Tensor tensor in owned) Assert.Throws<ObjectDisposedException>(() => Read(tensor));
+    }
+
     [Fact]
     public async Task RequiresIdleExclusiveProfileButIndependentVisionDoesNotHideTheTrunk()
     {
@@ -156,7 +191,7 @@ public sealed class HybridCpuReplacementTests
         };
         public long Expected { get; }
 
-        public Fixture(bool moe, bool untile)
+        public Fixture(bool moe, bool untile, bool mixedRouters = false)
         {
             try
             {
@@ -183,6 +218,7 @@ public sealed class HybridCpuReplacementTests
                     Set("expert_count", 2);
                     Set("expert_used_count", 1);
                     Set("expert_feed_forward_length", 32);
+                    if (mixedRouters) Set("expert_shared_feed_forward_length", 32);
                 }
                 string[] tokens = new string[257];
                 for (int i = 0; i < 256; i++) tokens[i] = ByteLevelCodec.EncodeBytes([(byte)i]);
@@ -196,7 +232,7 @@ public sealed class HybridCpuReplacementTests
                 {
                     TensorShape dims = new(shape);
                     writer.AddTensor(key, dims, type, () => new Tensor(dims, type));
-                    // CPU widens every Q8 projection and the two host-consumed half tensors.
+                    // CPU widens every Q8 projection and host-consumed half tensor.
                     if (type != DType.F32) elements += dims.ElementCount;
                 }
                 Add("token_embd.weight", DType.Q8_0, 257, 32);
@@ -209,7 +245,14 @@ public sealed class HybridCpuReplacementTests
                     Add(p + "post_attention_norm.weight", DType.F32, 32);
                     if (moe)
                     {
-                        Add(p + "ffn_gate_inp.weight", DType.F32, 2, 32);
+                        if (mixedRouters)
+                        {
+                            Add(p + "ffn_gate_inp.weight", i == 0 ? DType.F16 : DType.Q8_0, 2, 32);
+                            Add(p + "ffn_gate_inp_shexp.weight", i == 0 ? DType.BF16 : DType.Q8_0, 1, 32);
+                            foreach (string projection in new[] { "gate", "up", "down" })
+                                Add(p + $"ffn_{projection}_shexp.weight", DType.F32, 32, 32);
+                        }
+                        else Add(p + "ffn_gate_inp.weight", DType.F32, 2, 32);
                         Add(p + "ffn_gate_exps.weight", DType.Q8_0, 2, 32, 32);
                         Add(p + "ffn_up_exps.weight", DType.Q8_0, 2, 32, 32);
                         Add(p + "ffn_down_exps.weight", DType.Q8_0, 2, 32, 32);

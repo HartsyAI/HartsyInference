@@ -1397,6 +1397,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         _embed = null; _posEmbed = null; _embedNorm = null; _embedNormBias = null; _finalNorm = null; _lmHead = null; _lmHeadQuant = null; _embedGatherQuant = null;
         _perLayerTokEmbd = null; _perLayerModelProj = null; _perLayerProjNorm = null;
         _graphDecodeEmbedScaled?.Dispose(); _graphDecodeEmbedScaled = null;
+        foreach (Layer layer in _layers) layer.ReleaseRouters();
         if (_embedRowScratch is not null) { NativeMemory.AlignedFree(_embedRowScratch); _embedRowScratch = null; }
     }
 
@@ -1474,6 +1475,14 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         private Tensor? _attnGateW, _headNormOnes, _attnAlpha, _attnBeta, _ffnAlpha, _ffnBeta, _postFfnOnes;
 
         private readonly bool _skipProjectionFusion;
+        private List<Tensor>? _ownedRouters;
+
+        internal void ReleaseRouters()
+        {
+            if (_ownedRouters is null) return;
+            foreach (Tensor tensor in _ownedRouters) tensor.Dispose();
+            _ownedRouters.Clear();
+        }
 
         public Layer(TransformerConfig cfg, bool skipProjectionFusion)
         {
@@ -1718,7 +1727,16 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             if (moeLayer)
             {
                 _moe = new MoeFeedForward(_cfg.Moe!, _cfg.HiddenSize, _cfg.LowVramQuant);
-                _moe.LoadWeights(w, prefix);
+                ReleaseRouters();
+                try
+                {
+                    _moe.LoadWeights(w, prefix, _ownedRouters ??= []);
+                }
+                catch
+                {
+                    ReleaseRouters();
+                    throw;
+                }
             }
             if (dualBranch)
             {
