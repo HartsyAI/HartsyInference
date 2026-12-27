@@ -9,6 +9,10 @@ namespace HartsyInference.Engine.Placement;
 /// only owned storage. KV, token-dependent scratch and process headroom are separate admission costs.</summary>
 internal readonly record struct CpuTransformerProfile(long Mapped, long Conversion, long Execution)
 {
+    internal string? Architecture { get; init; }
+    internal int HiddenSize { get; init; }
+    internal int VocabSize { get; init; }
+
     internal static bool Handles(string arch) => arch is "llama" or "granitemoe" or "qwen2" or "qwen3";
 
     /// <summary>Mirrors GgufLanguageModel.PrepareWeights and GenericTransformer.LoadWeights for the plain
@@ -51,9 +55,9 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         Dictionary<int, long> parts = [];
         long widened = 0, copies = 0;
         int visited = 0;
+        int vocab = Width("token_embd.weight", 2);
         checked
         {
-            int vocab = Width("token_embd.weight", 2);
             Add("token_embd.weight", hidden, vocab);
             Add("output_norm.weight", hidden);
             // Without an output matrix the head aliases the already widened embedding.
@@ -110,7 +114,10 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         // CastTo and DequantizeToF32 write directly into final storage, and ConcatRows copies directly
         // into the retained fusion. No temporary full-weight scratch coexists with these destinations.
         long owned = checked(widened + copies);
-        return new CpuTransformerProfile(parts.Values.Sum(), owned, owned);
+        return new CpuTransformerProfile(parts.Values.Sum(), owned, owned)
+        {
+            Architecture = arch, HiddenSize = hidden, VocabSize = vocab,
+        };
 
         int Width(string name, int rank) =>
             probe.Descriptors.TryGetValue(name, out GgufTensorDescriptor? tensor) && tensor.Shape.Rank == rank

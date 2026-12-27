@@ -84,7 +84,6 @@ public sealed class TextGenerationPipeline
 
         int vocab = _tp?.Config.VocabSize ?? _model!.Info.VocabSize;
         SamplerChain sampler = SamplerChain.FromOptions(request.Sampling, _tokenizer, vocab);
-        List<int> generated = new(request.MaxTokens);
         HashSet<int> stops = _stopIds;
         if (request.StopTokenIds is not null) { stops = [.. _stopIds]; foreach (int s in request.StopTokenIds) stops.Add(s); }
 
@@ -96,12 +95,12 @@ public sealed class TextGenerationPipeline
                 if ((uint)id >= (uint)vocab) throw new ArgumentException($"Forced token id {id} is outside the vocabulary [0, {vocab}).", nameof(request));
         }
         // Scores are taken on the eager loop only: the graph and speculative paths never see a full logits row on the host.
-        List<TokenScore>? scores = request.RecordTokenScores || forced is not null ? new() : null;
+        bool scoring = request.RecordTokenScores || forced is not null;
         int maxNew = forced?.Count ?? request.MaxTokens;
 
         if (_tp is not null)
         {
-            if (scores is not null)
+            if (scoring)
                 throw new NotSupportedException("Teacher forcing and token scores are not served on the tensor-parallel path.");
             return GenerateTp(request, promptIds, sampler, stops, onToken, ct);
         }
@@ -112,7 +111,7 @@ public sealed class TextGenerationPipeline
         IGraphDecodable? graphModel = _model as IGraphDecodable;
         bool graphDecodeExplicit = request.GraphDecode ?? EngineKnobs.GraphDecode.Value;
         DeviceSamplerConfig? deviceSampler = DeviceSamplerFor(request.Sampling);
-        if (scores is null && graphDecodeExplicit && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
+        if (!scoring && graphDecodeExplicit && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
             && (request.Sampling.Greedy || (deviceSampler is not null && graphModel?.SupportsDeviceSampling(_backend) == true))
             && graphModel?.GraphDecodeRefusal(_backend) is { } refusal)
             throw new NotSupportedException(refusal);
@@ -122,7 +121,10 @@ public sealed class TextGenerationPipeline
         // grown by copy when the retained buffer is too small — and only the diverging tail below is prefilled.
         // A deployment that bounds its context (Ergo) refuses an over-long request here, by name, before any cache is allocated or a token prefilled.
         if (Admission?.Invoke(promptIds.Length, maxNew) is { } admissionRefusal) throw new HartsyInferenceException(admissionRefusal);
-        int maxSeq = promptIds.Length + maxNew + 1;
+        int maxSeq = checked(promptIds.Length + maxNew + 1);
+        List<int> generated = new(maxNew);
+        // Sampling can score one uncommitted token. Teacher forcing stops at its final supplied token.
+        List<TokenScore>? scores = scoring ? new(maxNew + (forced is null ? 1 : 0)) : null;
         (ISequenceState cache, int reusedLen) = AcquireCache(reuse, promptIds, maxSeq, request.PrefixCacheCapacityHint, request.Loops ?? 0);
         bool committed = false;
         // True only once cache.Length is guaranteed >= promptIds.Length (the first prefill below has returned).
@@ -229,6 +231,8 @@ public sealed class TextGenerationPipeline
 
             committed = true;
             double decodeMs = clock.Elapsed.TotalMilliseconds - prefillMs;
+            if (scores is not null && scores.Count > generated.Count)
+                scores.RemoveRange(generated.Count, scores.Count - generated.Count);
             return new GenerationResult
             {
                 TokenIds = generated,
@@ -238,8 +242,7 @@ public sealed class TextGenerationPipeline
                 ReusedPromptTokens = reusedLen,
                 PrefillMilliseconds = prefillMs,
                 DecodeMilliseconds = decodeMs,
-                // The loop scores the token it would add next; a stop or the token limit leaves that one unadded.
-                TokenScores = scores is null ? null : scores.Count > generated.Count ? scores.GetRange(0, generated.Count) : scores,
+                TokenScores = scores,
             };
         }
         catch (OperationCanceledException)
@@ -543,6 +546,11 @@ public sealed class TextGenerationPipeline
     // there's no per-request tradeoff worth exposing yet. The drafting itself lives in PromptLookupDraftProvider.
     private const int SpecMaxDraftTokens = 8;
     private static readonly ISpeculativeDraftProvider DefaultSpecDraftProvider = new PromptLookupDraftProvider();
+
+    /// <summary>Largest hidden and logits batch for ordinary single-device transformer speculation.
+    /// The first generated token consumes one output position before verification starts.</summary>
+    public static int MaximumVerificationRows(int outputTokens) =>
+        Math.Clamp(outputTokens, 1, 1 + Math.Min(SpecMaxDraftTokens, GenericTransformerModel.MaxDraftTokens));
 
     /// <summary>Chooses the draft provider for each speculative round and whether speculation stays enabled. When null,
     /// speculative decoding drafts with prompt lookup exactly as before. The selector keeps measurements across calls,

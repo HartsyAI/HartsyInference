@@ -40,6 +40,9 @@ public sealed class CpuTransformerProfileTests
             model.LoadWeights(weights, "model");
             live.UnionWith(model.EnumerateWeights());
             Assert.All(live, tensor => Assert.Equal(DType.F32, tensor.DType));
+            Assert.Equal(config.HiddenSize, profile.HiddenSize);
+            Assert.Equal(config.VocabSize, profile.VocabSize);
+            Assert.Equal(arch, profile.Architecture);
             Assert.Equal(!separateHead, config.TieWordEmbeddings);
             Assert.Equal(arch == "qwen2", config.AttentionBias);
             Assert.Equal(arch == "qwen3", config.QkNorm);

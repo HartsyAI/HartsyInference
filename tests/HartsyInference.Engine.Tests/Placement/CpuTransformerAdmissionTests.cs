@@ -14,6 +14,59 @@ public sealed class CpuTransformerAdmissionTests
     private static readonly CpuTransformerProfile Weights = new(GiB, 6 * GiB, 5 * GiB);
     private static readonly TextRequest Request = new() { Messages = [], RawTokenIds = new int[8], MaxTokens = 7 };
 
+    [Theory]
+    [InlineData("qwen2")]
+    [InlineData("qwen3")]
+    public void ShortPromptNeedsHiddenAndVocabularyRowsBeforeAndAfterLoad(string architecture)
+    {
+        const int hidden = 4096, vocabulary = 151936;
+        CpuTransformerProfile weights = new(GiB, 2 * GiB, 2 * GiB)
+        {
+            Architecture = architecture, VocabSize = vocabulary, HiddenSize = hidden,
+        };
+        TextRequest request = Request with
+        {
+            RawTokenIds = [7], MaxTokens = 1, Temperature = 0, TopK = 0, TopP = 1, MinP = 0, RepetitionPenalty = 1,
+            Memory = new() { RamReserve = "0" },
+        };
+        TransformerContext work = Work with { PlannedRows = 3, PlannedPrefill = 1024 };
+        const long logits = (hidden + vocabulary) * sizeof(float);
+        const long incremental = 3 * Row + logits + sizeof(int);
+        const long commit = 2 * GiB + incremental;
+        TextPlacement Cold(long available) => CpuTransformerAdmission.Plan(weights, work, request.Memory,
+            GiB + commit, available, 1, 1, null, request: request);
+        TextPlacement loaded = Cold(commit);
+        Assert.True(loaded.Feasible, loaded.Reason);
+        Assert.Equal(commit, loaded.CommitBytes);
+        Assert.Equal(GiB + commit, loaded.HostRequiredBytes);
+        Assert.Equal("logits and sampling", loaded.HostPeakPhase);
+        Assert.Contains("Free 1 B", Cold(commit - 1).Reason);
+        TextPlacement Warm(TextRequest next, long available) =>
+            CpuTransformerAdmission.Forecast(loaded, next, 1, 0, GiB, available, 0, false);
+        Assert.True(Warm(request, incremental).Feasible);
+        Assert.Contains("Free 1 B", Warm(request, incremental - 1).Reason);
+        TextRequest speculative = request with { SpeculativeDecode = true, MaxTokens = 10 };
+        Assert.Equal(12 * Row + 9 * logits + 10 * sizeof(int), Warm(speculative, GiB).CommitBytes);
+        Assert.Equal(5 * Row + 3 * logits + 3 * sizeof(int), Warm(speculative with { MaxTokens = 3 }, GiB).CommitBytes);
+        TextRequest scored = request with { ReturnTokenScores = true };
+        Assert.Equal(incremental + vocabulary * sizeof(float) + 2 * 16, Warm(scored, GiB).CommitBytes);
+        TextRequest filtered = scored with
+        {
+            Temperature = 0.7, TopK = 42, TopP = 0.9, MinP = 0.1, RepetitionPenalty = 1.1, FrequencyPenalty = 0.2,
+        };
+        // Raw scores, random draw, four nucleus arrays, three sort arrays, min-P and two penalty arrays.
+        const long sampled = incremental + (12L * vocabulary + 42) * sizeof(float) + 2 * 16;
+        Assert.Equal(sampled, Warm(filtered, sampled).CommitBytes);
+        Assert.False(Warm(filtered, sampled - 1).Feasible);
+        Assert.Equal(incremental + 16, Warm(filtered with { ForcedTokenIds = [1], MaxTokens = 1000000 }, GiB).CommitBytes);
+
+        // The eager loop commits even the final generated token through a one-row forward.
+        loaded = loaded with { Transformer = work with { PrefillPerToken = MiB } };
+        TextPlacement decode = Warm(request with { Temperature = 0.7 }, GiB);
+        Assert.Equal("decode", decode.HostPeakPhase);
+        Assert.Equal(3 * Row + MiB + vocabulary * sizeof(float) + sizeof(int), decode.CommitBytes);
+    }
+
     [Fact]
     public void ColdCheckSeparatesMappingFromCommitAndConversionFromFixedCache()
     {
@@ -38,7 +91,7 @@ public sealed class CpuTransformerAdmissionTests
     [Fact]
     public void WarmCacheCountsResidentWeightsAndPrefixOnlyAgainstTheCap()
     {
-        const long growth = 16 * Row + 8 * 1024;
+        const long growth = 16 * Row + 8 * 1024 + 7 * sizeof(int);
         const long reserve = 512 * MiB;
         const long retained = 512 * MiB - growth;
         TextPlacement loaded = CpuTransformerAdmission.Plan(Weights, Work, new MemoryPolicy(), 8 * GiB, 7 * GiB, 8, 7, null);

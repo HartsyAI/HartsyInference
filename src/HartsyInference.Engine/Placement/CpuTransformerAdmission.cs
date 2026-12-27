@@ -1,6 +1,10 @@
+using System.Runtime.CompilerServices;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Sampling;
 
 namespace HartsyInference.Engine.Placement;
 
@@ -24,12 +28,15 @@ internal static class CpuTransformerAdmission
     }
 
     internal static TextPlacement Plan(CpuTransformerProfile weights, TransformerContext context, MemoryPolicy policy,
-        long? host, long? commit, int? prompt, int? reply, string? fallback, long retentionCopyBytes = 0)
+        long? host, long? commit, int? prompt, int? reply, string? fallback, long retentionCopyBytes = 0, TextRequest? request = null)
     {
-        long run = checked(context.KvPerRow * context.PlannedRows + Math.Max(context.PlannedPrefill, retentionCopyBytes));
+        (long work, string phase) = ExecutionPeak(weights, context, request ?? new TextRequest
+        {
+            Messages = [], MaxTokens = reply ?? TextRequest.DefaultMaxTokens,
+        }, context.PlannedPrefill, retentionCopyBytes, prompt);
+        long run = checked(context.KvPerRow * context.PlannedRows + work);
         long execution = checked(weights.Execution + run);
-        string phase = weights.Conversion > execution ? "conversion"
-            : retentionCopyBytes > context.PlannedPrefill ? "prefix retention" : "prefill";
+        if (weights.Conversion > execution) phase = "conversion";
         long owned = checked(Math.Max(weights.Conversion, execution) + (policy.RamReserveBytes ?? (512L << 20)));
         long needed = checked(owned + weights.Mapped);
         long? room = host is long available ? Math.Min(available, policy.RamLimitBytes ?? long.MaxValue) : null;
@@ -60,8 +67,8 @@ internal static class CpuTransformerAdmission
         int rows = assumed ? context.PlannedRows : TransformerContext.Capacity(request, prompt, context.Limit, configured);
         long scratch = assumed ? context.PlannedPrefill : checked(context.PrefillPerToken * Math.Max(1, prompt));
         long retention = context.RetentionCopyBytes(request, rows, prompt, headroom, maxBytes, retained);
-        string phase = retention > scratch ? "prefix retention" : "prefill";
-        long incremental = checked(rows * context.KvPerRow + Math.Max(scratch, retention));
+        (long work, string phase) = ExecutionPeak(weights, context, request, scratch, retention, assumed ? null : prompt);
+        long incremental = checked(rows * context.KvPerRow + work);
         long needed = checked(incremental + (policy.RamReserveBytes ?? (512L << 20)));
         long resident = checked(weights.Execution + weights.Mapped + retained);
         long total = checked(resident + needed);
@@ -76,6 +83,38 @@ internal static class CpuTransformerAdmission
             ContextTokens = rows, AssumedContext = assumed, PromptTokens = assumed ? null : prompt,
             MaxNewTokens = assumed ? null : request.ForcedTokenIds?.Count ?? request.MaxTokens,
         };
+    }
+
+    /// <summary>Prefill releases its layer scratch before projecting the last hidden row. Sampler arrays
+    /// persist into subsequent decode steps. Teacher forcing reads raw logits without sampling.</summary>
+    private static (long Bytes, string Phase) ExecutionPeak(CpuTransformerProfile weights, TransformerContext context,
+        TextRequest request, long prefill, long retention, int? prompt)
+    {
+        request = TextSamplingDefaults.WithDefaultThinking(request, weights.Architecture);
+        bool forced = request.ForcedTokenIds is not null;
+        int count = request.ForcedTokenIds?.Count ?? request.MaxTokens;
+        long output = (long)count * sizeof(int);
+        if (forced || request.ReturnTokenScores)
+            output += ((long)count + (forced ? 0 : 1)) * Unsafe.SizeOf<TokenScore>();
+        SamplingOptions options = TextService.BuildSampling(request, weights.Architecture);
+        long sampler = forced ? 0 : SamplerChain.NumericWorkspaceBytes(options, weights.VocabSize);
+        bool speculative = !forced && !request.ReturnTokenScores && options.Greedy
+            && (request.SpeculativeDecode ?? EngineKnobs.SpecDecode.Value);
+        int rows = speculative ? TextGenerationPipeline.MaximumVerificationRows(count) : 1;
+        long vocab = (long)weights.VocabSize * sizeof(float);
+        long logits = checked(((long)weights.HiddenSize * sizeof(float) + vocab) * rows + sampler);
+        if (!forced && request.ReturnTokenScores) logits = checked(logits + vocab);
+        (long bytes, string phase) = (prefill, "prefill");
+        if (logits > bytes) (bytes, phase) = (logits, "logits and sampling");
+        long decode = checked(sampler + context.PrefillPerToken * rows);
+        if (count > 0 && decode > bytes) (bytes, phase) = (decode, "decode");
+        long scores = forced || request.ReturnTokenScores ? (long)count * Unsafe.SizeOf<TokenLogProb>() : 0;
+        if (scores > bytes) (bytes, phase) = (scores, "score conversion");
+        if (request.PrefixCacheKey is { Length: > 0 })
+            retention = checked(retention + ((long)(prompt ?? context.PlannedRows) + count) * sizeof(int));
+        if (retention > 0 && checked(retention + sampler) > bytes)
+            (bytes, phase) = (retention + sampler, "prefix retention");
+        return (checked(bytes + output), phase);
     }
 
     private static string? Check(string phase, long needed, long owned, long? host, long? commit)

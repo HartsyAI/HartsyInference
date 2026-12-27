@@ -145,7 +145,7 @@ public static class TextPlacementProbe
                 throw new NotSupportedException("CPU admission has no profile for this GGUF architecture or vision sidecar.");
             return CpuTransformerAdmission.Plan(CpuTransformerProfile.Read(probe), transformer!.Value, policy,
                 host, commit, assumed ? null : prompt, reply, request?.AutoFallbackReason,
-                transformer.Value.PlannedRetentionCopyBytes);
+                transformer.Value.PlannedRetentionCopyBytes, request);
         }
         BackendCapabilities capabilities = singleBackend?.Capabilities
             ?? new BackendCapabilities { Name = cpu ? "cpu" : "cuda", SupportsQuantized = !cpu };

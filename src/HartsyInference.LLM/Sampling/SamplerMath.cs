@@ -8,7 +8,7 @@ namespace HartsyInference.LLM.Sampling;
 internal static class SamplerMath
 {
     // Below this many entries a comparison sort beats the radix passes' fixed costs.
-    private const int RadixMinimum = 1024;
+    internal const int RadixMinimum = 1024;
     private const uint ExponentMask = 0x7F800000u;
 
     [ThreadStatic] private static uint[]? _keysA;

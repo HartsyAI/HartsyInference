@@ -43,12 +43,12 @@ public sealed class TransformerRetentionTests
     public void ColdAndWarmCpuUseTheLargerOfPrefillAndShrink()
     {
         CpuTransformerProfile weights = new(Row, 2 * Row, 2 * Row);
-        const long growth = (16 + 15) * Row;
+        const long growth = (16 + 15) * Row + (7 + 15) * sizeof(int);
         const long reserve = 512L << 20;
         const long cold = 3 * Row + growth + reserve;
         long copy = Work.RetentionCopyBytes(Request, 16, 8, 0, long.MaxValue);
         TextPlacement Plan(long host) => CpuTransformerAdmission.Plan(weights, Work, new MemoryPolicy(),
-            host, cold - Row, 8, 7, null, copy);
+            host, cold - Row, 8, 7, null, copy, Request);
         TextPlacement loaded = Plan(cold);
         Assert.True(loaded.Feasible, loaded.Reason);
         Assert.Equal(cold, loaded.RequiredBytes);
@@ -66,6 +66,6 @@ public sealed class TransformerRetentionTests
         TextPlacement discard = CpuTransformerAdmission.Forecast(loaded, Request, 8, 0,
             growth + reserve, growth, 0, false, 0, Row);
         Assert.Equal("prefill", discard.HostPeakPhase);
-        Assert.Equal(16 * Row + Work.PlannedPrefill, discard.CommitBytes);
+        Assert.Equal(16 * Row + Work.PlannedPrefill + 7 * sizeof(int), discard.CommitBytes);
     }
 }
