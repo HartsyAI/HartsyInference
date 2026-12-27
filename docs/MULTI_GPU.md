@@ -117,13 +117,14 @@ SeedVR2 stages the VAE and denoiser separately. A GPU restore requires permissio
 
 ### Music and scores
 
-For a local combined F32 MusicGen Small checkpoint, preview the CPU decoder's minimum RAM for the requested duration and guidance.
+Preview the CPU decoder's minimum RAM for the requested duration and guidance with a local combined F32 MusicGen Small checkpoint or the three local AudioGen Medium files.
 
 ```shell
 hartsy memory plan --modality music -m musicgen --backend cpu --duration 1 --cfg-scale 3 --json
+hartsy memory plan --modality music -m audiogen:medium --backend cpu --duration 1 --cfg-scale 1 --json
 ```
 
-The HTTP memory preview takes `duration` in seconds and `cfgScale` at the top level. The response's `host.music` reports decoder rows, positions, incremental bytes, cache reuse and whether the preview used defaults. The loader reserves EnCodec weight copies once and decoder KV for each request. A shortfall against this minimum is infeasible. A fitting minimum remains unknown because text encoding, cross-attention and audio decoding have no verified total peak. A hard RAM limit above the minimum still cannot be enforced.
+The HTTP memory preview takes `duration` in seconds and `cfgScale` at the top level. The response's `host.music` reports decoder rows, positions, incremental bytes, cache reuse and whether the preview used defaults. The loader reserves EnCodec weight copies once and decoder KV for each request. The AudioGen estimate includes the private decoder, codec and T5 copies plus conversion buffers and the largest temporary decoder projection cast. A shortfall against this minimum is infeasible. A fitting minimum remains unknown because text encoding, cross-attention and audio decoding have no verified total peak. A hard RAM limit above the minimum still cannot be enforced.
 
 Use `--gpu` to pick the CUDA primary and `--devices` to restrict which GPUs may participate. For a single card, run
 
@@ -165,6 +166,8 @@ Otherwise the preview returns `Unknown` (CLI exit 3) because the waveform, forwa
 are unprofiled. The VRAM limit bounds the known resident target. The reserve is additional free space.
 Capped GPU jobs need readable weights and device telemetry. Speaker diarization and SheetSage2 score transcription
 have no complete device inventory and reject those limits.
+
+For Qwen35 on one integrated or CPU Vulkan adapter, the host peak includes allocations on the shared heap. The heap still has its own limit. The verbose CLI prints a shared RAM notice. Text placement JSON reports `sharesHostMemory` and the loaded model in the admin memory endpoint uses `shares_host_memory`. Leave room for the larger of the host and device reserves in the shared pool. A discrete Vulkan card with a host-visible window keeps separate budgets. Without `VK_EXT_memory_budget`, `deviceBudgetEstimated` is true. The driver heap size minus this allocator's reservations can overstate free space when other applications use the GPU.
 
 For a supported routed-expert loader, place the checkpoint on fast local storage and preview a bounded cache. A file-backed route can incur repeated reads and slower token generation. Inspect `storageBacked`, `cpuExperts` and the expert cache budgets in the placement response. The `expertUploadBytes` field reports how much temporary uploads add to the device peak. A long prompt can touch every routed expert of a layer, even with a small top-k per token. The estimate leaves room for those misses alongside the cache and treats KV growth as a separate phase on Qwen35. This field is a memory estimate. It does not measure cache hit rate or storage throughput.
 

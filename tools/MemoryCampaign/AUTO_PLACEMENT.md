@@ -42,7 +42,7 @@ Preview, reuse, replacement and lease checks now compare absolute checkpoint pat
 
 | Route | Admission and execution | Evidence still needed |
 |---|---|---|
-| Qwen35 dense and MoE GGUF | Single CUDA device, profiled CPU expansion, resident Vulkan with the backend's packed format list. Auto can choose an allowed GPU and can fall back to CPU on an unpinned Auto backend. A recoverable CUDA upload failure before generation can retry once with bounded expert offload or a smaller automatic cache. The 35B retry uses synthetic readings and a typed error. | Real 35B and other mixed-quant MoE loads, cache hit ratios, storage bandwidth, sustained concurrent traffic, F16 KV growth and large media prompts. No recurrent multi-device split. |
+| Qwen35 dense and MoE GGUF | Single CUDA device, profiled CPU expansion, resident Vulkan with the backend's packed format list. Integrated and software Vulkan combine CPU and device allocations per phase and enforce the heap limit separately. Only attention layers reserve KV. Warm requests inspect allocated host KV, recurrent mirrors and resident GPU casts. Auto can choose an allowed GPU and can fall back to CPU on an unpinned Auto backend. A recoverable CUDA upload failure before generation can retry once with bounded expert offload or a smaller automatic cache. The 35B retry uses synthetic readings and a typed error. | Real 35B and other mixed-quant MoE loads, cache hit ratios, storage bandwidth, sustained concurrent traffic, F16 KV growth and large media prompts. No recurrent multi-device split. Vulkan shared memory and cast projections still need physical adapter tests. |
 | Plain CPU Llama, Qwen2, Qwen3 and Granite MoE GGUF | Read all shard lengths and tensor shapes. Charge widened weights, projection copies, F32 KV and the peak of prefill, decode, logits and sampling, and prefix retention. Granite considers the concurrent router copies, top-k selection, token lists and expert gather separately from dense workspace. Score buffers and teacher forcing use the effective output length. The loader checks physical memory and Windows commit separately. An unpinned Auto backend may use this slower path. If fused projections exceed RAM or commit, test the separate F32 projection path with the same KV rows and attention workspace. | Mixed-format, tied and sharded synthetic fixtures execute the loader's real weight preparation. Local Granite preview and refusal agree. Additional layouts, fused Granite stacks and attached projectors have no CPU transformer profile. |
 | Nanbeige 4.3 two-visit CPU GGUF | Count the shared expanded matrices once. Keep distinct F32 KV for both visits and the additional live hidden rows on the second visit. A capped Auto request can use this CPU path if an unpinned GPU executor cannot verify its limits. | Mixed Q4_K, Q5_K, Q6_K and Q8_0 with F32 norms. The local 3B checkpoints were refused at measured headroom. Full-size CPU generation and a GPU profile remain unverified. No split. |
 | MOSS-VL CPU GGUF | Reserve at least the widened text decoder matrices and simultaneous F32 fusions before releasing a previous model. Check live RAM and commit again before load. Ignore partial caches. | A minimum can prove infeasibility. The unprofiled vision tower, prompt, workspace and KV prevent a positive fit verdict or certification of a hard budget. |
@@ -65,7 +65,7 @@ Preview, reuse, replacement and lease checks now compare absolute checkpoint pat
 | Hunyuan3D-2 Flux shape | The loader and planner select the same shards, DINO, DiT and bundled or FlashVDM decoder. F32 copies count against RAM and commit. The grid, latent buffer and decode workspace have explicit lower bounds. Reuse checks the variant and only claims incremental space. See [measurements](VERIFICATION.md#hunyuan3d-shape-memory). | Complete generation peaks, GPU runs, high-resolution execution, 2.1 PlainDiT private weight accounting and mesh extraction output. The scalar field still sets a minimum on unprofiled layouts. A fitting minimum stays unknown. |
 | Idol, Idol Turbo, Budget3D and Budget3D Turbo | The CPU loader reads DINOv3 and FLUX.2 VAE headers. It checks RAM and commit at admission, after matting, after loading DINOv3 and after opening the VAE. CPU convolution uses [bounded im2col windows](VERIFICATION.md#bounded-cpu-convolution). [Conditioning minima](VERIFICATION.md#idol-conditioning-on-cpu) price only the file pages live in each phase. | A fitting minimum stays unknown. Full encoder, matte, denoiser, splat decoder and device peaks are unverified. Hard host constraints fail closed. |
 | Fish Realtime1-Mini Thinker | Local BF16 CPU opens retain borrowed expert views. The Qwen35 trunk owns widened router copies. [Two open/close cycles](VERIFICATION.md#fish-realtime1-mini-thinker-and-qwen35-routing-weights) released native buffers and mappings immediately. | A one-row context exercised refusal before decoding. Full reply peak, expert I/O and GPU placement remain unverified. |
-| Music generation and scores | CLI, batch and native requests restrict the primary and YuE stages. The CPU MusicGen Small combined F32 route rechecks admission before publishing a new runner and claims decoder KV on every call. Duration and guidance drive preview and execution. | The CPU forecast excludes text, cross-attention and final audio workspaces. Explicit RAM or pinned caps, GPU budgets on a GPU, forced prefetch and a ban on file backing are unsupported. Live sessions are separate. |
+| Music generation and scores | CLI, batch and native requests restrict the primary and YuE stages. The CPU MusicGen Small combined F32 and AudioGen Medium three-file routes check admission before publishing a new runner and claim decoder KV on every call. AudioGen also checks the decoder, codec and T5 tensor tables before copying. Its CPU minimum includes a decoder projection cast. Duration and guidance drive preview and execution. | The CPU minimum excludes load scratch, text, cross-attention and final audio workspaces. Legacy metadata larger than the 2 MiB inspection window is unprofiled. Explicit RAM or pinned caps, GPU budgets on a GPU, forced prefetch and a ban on file backing are unsupported. Live sessions are separate. |
 | Other audio and services | Duo checks the speech, aligner and Intent devices against the server policy. Known audio runner sizes participate in admission. Existing specialized profiles and fallback paths remain. Unsupported restrictions on participating paths are rejected. | Dedicated profiles and executor integration for the rest of the catalog, real runs per checkpoint and all backends. |
 
 Before the vocabulary and sampler accounting change, a CPU Granite 3.0 1B A400M Instruct Q4_K_M request on Windows had 14 prompt tokens and an 8-token output budget. Preview and a load with a 1 MiB limit reported 6.42 GiB required. This includes the 821,845,024-byte mapping, F32 storage, 23 KV rows, prefill and 512 MiB headroom. The preview saw 4.98 GiB free. This was a real header and an early refusal. No generation was attempted under that limit.
@@ -84,11 +84,11 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 
 | CPU lane | Passed | Skipped |
 |---|---:|---:|
-| Core | 1,212 | 2 |
-| ModelAssets | 664 | 4 |
+| Core | 1,216 | 2 |
+| ModelAssets | 668 | 4 |
 | LLM | 2,058 | 15 |
-| Engine | 4,046 | 34 |
-| API | 374 | 10 |
+| Engine | 4,093 | 34 |
+| API | 375 | 10 |
 | CLI | 306 | 9 |
 | Diffusion | 1,831 | 20 |
 | Audio | 1,190 | 21 |
@@ -99,7 +99,7 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | World | 93 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **13,673** | **117** |
+| **Total** | **13,729** | **117** |
 
 In the Windows rerun the Voice test folder initially lacked its runtime assembly and two CLI subprocess tests lacked the CLI runtime configuration. Rebuilding and staging the full dependencies fixed both. A Duo fixture could exhaust its simulated context on an idle poll before the first turn. The corrected fixture passed five isolated replays and the Engine suite. The CPU diffusion run hid both GPU backends, so the Vulkan BF16 widening case skipped. Skips and preliminary harness failures are excluded from the pass count.
 

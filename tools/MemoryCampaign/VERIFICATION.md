@@ -42,6 +42,14 @@ mapped storage. Its zero private weight minimum excludes page residency, phonemi
 scratch. Both previews returned `Unknown` (exit 3). These are checkpoint inventories, with no synthesis or measured
 peak in this comparison. They do not increase the executed model count.
 
+### Hybrid and audio memory fixtures on December 27
+
+The CPU Qwen35 dense and MoE fixtures each contain one recurrent layer and one attention layer. The KV descriptors held zero host bytes before the first call. Two tokens materialized 4,096 bytes for 32 rows of K and V on the attention layer. The recurrent layer did not allocate K or V. Its state tensors appeared alongside the original state arrays. Mixed F16 and F32 projector fixtures measured the bytes held by owned tensors during splitting and after teardown. The eager projector follows the trunk upload. Its split scratch is gone before the first token.
+
+Model-free Vulkan cases exercise the heap ceiling, the combined physical limit, Windows commit, optional cast retention and reuse. A one-byte deficit in the shared pool refuses the plan even if each component alone would fit. These cases use simulated devices. They provide no hardware peak or throughput measurement.
+
+The CPU AudioGen Medium fixture uses one second of audio and guidance 1. Its 53 decoder rows require 31,260,672 bytes for K and V across 48 layers. The largest F16 decoder projection needs a 37,748,736-byte F32 copy. This is a lower bound. The fixture also changes headers between admission and load and verifies release after failure. Legacy PyTorch metadata is parsed from the mapping. The small-table test allocates less than 2 MiB of managed data with a 12 MiB file. These tests do not establish successful full-size AudioGen inference.
+
 ## CPU execution
 
 With two logical processors exposed to .NET, each run started a new CLI process. SHA-256 digests of the listed
@@ -592,6 +600,18 @@ Both unversioned catalog keys were unresolved in the frozen snapshot. The Window
 The PCM payload hashes were `38331dd38135a94224751c094b84a70f854713b1e0abdde441d283fe2a9ac3c8` and `00d31b0e3be77d340c04daad6841c0729155135b16387184131dea8a9df03de5` respectively. The separate launch readings are in [FOLLOWUP.csv](FOLLOWUP.csv). The large difference between working set and private memory shows why mapped checkpoint size alone cannot predict commit.
 
 A later MusicGen small replay at `988eaa1d6` added `--retention unload --multi-gpu off`. It timed out during loading after 300.157 s, with no waveform. The worker peaked at 607,727,616 bytes of working set and 132,808,704 sampled private bytes. At the stop 17,792,454,656 bytes of RAM and 37,026,185,216 bytes of commit remained available. The deadline fired before the host guard. This attempt establishes neither an allocation failure nor output parity with the earlier successful Auto call. Compare both policies under the same storage load before attributing the timeout.
+
+#### AudioGen Medium CPU minimum on December 27
+
+Three existing AudioLab files named `state_dict.bin`, `compression_state_dict.bin` and `pytorch_model.bin` contained safetensors. The CPU CLI read their headers offline. The decoder, EnCodec and T5 require at least 8,368,601,368 private bytes including conversions and fusions. The eager reader has no block streaming for this checkpoint.
+
+| Seconds | Guidance | Rows | Workspace bytes | Minimum private bytes | Verdict |
+|---:|---:|---:|---:|---:|---|
+| 1 | 1 | 1 | 69,009,408 | 8,437,610,776 | Unknown |
+| 1 | 3 | 2 | 100,270,080 | 8,468,871,448 | Unknown |
+| 1 | 1 | 1 | 69,009,408 | 8,437,610,776 | Infeasible with a 1 GiB limit |
+
+At `376ec714f` the generation command with the same 1 GiB limit returned the preview's refusal, exited with code 1 and produced no WAV. The first two rows are previews only. A second guidance row adds 31,260,672 bytes of decoder KV. Text, cross-attention, audio decoding and temporary load buffers remain unmeasured. The configured limit is 6.86 GiB below the minimum in the third case.
 
 #### MusicGen Small CPU minimum
 
