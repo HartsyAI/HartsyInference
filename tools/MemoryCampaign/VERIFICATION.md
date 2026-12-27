@@ -27,6 +27,21 @@ and three lacked a mesh profile. Using assumed defaults during simultaneous jobs
 GiB CPU conversion forecast against 6.75 GiB available. The 4B Q8_0 checkpoint exceeded the available commit budget
 (22.03 GiB required and 19.09 GiB available). The Qwen4 35B split checkpoint returned Unknown.
 
+### Piper voice inventories on December 27
+
+The Windows .NET 10 CLI on the speech admission change (`99249412e` source) inspected two existing local
+`en_US-joe-medium` installations offline. The request used `memory plan --modality speech -m piper --voice en_US-joe-medium --backend cpu --multi-gpu off --retention unload --json`. Each installation used its own models root and matching voice configuration.
+
+| Format | Mapped bytes | Private source bytes | Owned initializers | Private load minimum | Available RAM | Available commit |
+|---|---:|---:|---:|---:|---:|---:|
+| Native ONNX | 0 | 63,221,984 | 62,601,900 | 125,823,884 | 14,793,351,168 | 34,341,404,672 |
+| Converted F32 safetensors | 62,640,018 | 0 | 0 | 0 | 13,642,850,304 | 32,982,556,672 |
+
+The native loader keeps the full file buffer while copying floating-point initializers. The converted loader borrows
+mapped storage. Its zero private weight minimum excludes page residency, phonemization, conversions and synthesis
+scratch. Both previews returned `Unknown` (exit 3). These are checkpoint inventories, with no synthesis or measured
+peak in this comparison. They do not increase the executed model count.
+
 ## CPU execution
 
 With two logical processors exposed to .NET, each run started a new CLI process. SHA-256 digests of the listed

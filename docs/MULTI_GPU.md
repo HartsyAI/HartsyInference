@@ -59,7 +59,9 @@ For CUDA GGUF text, `--cache-weight-casts auto` keeps converted projections only
 | `--split-mode layer`, `--split-ratios 2,1` | `splitMode`, `splitRatios` (number array) | Require a text layer split. Give one positive relative weight per device, in device order. |
 | `--cpu-compute`, `--cpu-fallback` | `cpuCompute`, `cpuFallback` | Independently permit CPU execution and CPU-only fallback for text. |
 | `--expert-cache-vram`, `--expert-cache-ram` | `expertCacheVram`, `expertCacheRam` | Limit GPU and host copies of routed experts on supported MoE paths. |
-| `--prefetch off` | `prefetch` | Disable block lookahead on supported image and video streaming paths. |
+| `--prefetch off` | `prefetch` | Skip speculative GGUF expert uploads and block lookahead on supported image and video streaming paths. |
+
+For text, `--prefetch off` skips expert seeding and speculative uploads after each layer. It leaves live cache hits and required uploads for device execution available. `--prefetch on` requires a CUDA GGUF route with an expert cache and CPU execution on misses. A warm request can change this setting without discarding cached experts. Disabling storage offload still requires physical RAM for the mapped hybrid experts on reuse. The OS can reclaim file pages between calls.
 
 Use `auto`, `on` or `off` for permissions. `on` permits a route when the loader supports it. Sizes are strings in bytes, KiB, MiB or GiB, for example `"512MiB"`. Image and video generation accept the common flags through `--retention` in the table and `--prefetch`. Use existing component or block placement flags for those models. Explicit multi-GPU image and video recipes cannot enforce per-device VRAM caps or reserves. Automatic parallelism stays on one GPU when such a budget is supplied. A text-only shard list cannot satisfy a forced image or video split. A component split needs a recipe that runs the selected role on another GPU. Ming Image, FastFrames and PixVid can move the text encoder only. FLUX.3 keeps both roles on the primary. Explicitly choosing the primary for a role still permits single-device VRAM limits. Use explicit ordinals for secondary Vulkan devices when restricting the allowed list. A pooled DiT estimate checks the primary activation budget but still requires a fit check for each stage.
 
@@ -82,7 +84,7 @@ Here `views` is a folder containing two images. In the native memory plan, use `
 
 Auto checks RAM and commit again before the forward pass. Insufficient space for the known allocations stops the request. A larger explicit RAM limit or a positive reserve still cannot be guaranteed because the encoder, managed cache and allocator peaks are unknown. Use `request.memory.retention` set to `unload` to release the model and mapping after a successful CPU call.
 
-For standalone SAM 3, use `hartsy vision image.png -m sam3 --model-path sam3.pt --mode segment --prompt "red square" --confidence 0.5 --retention unload`. Unpinned Auto uses the CPU executor when CPU fallback is permitted. A forced GPU returns an unsupported-route error. The preview takes the original image dimensions. Its known minimum covers preprocessing only. The CLI defaults to a confidence threshold of 0.25 when omitted.
+For standalone SAM 3, use `hartsy vision image.png -m sam3 --model-path sam3.pt --mode segment --prompt "red square" --confidence 0.5 --retention unload`. Unpinned Auto uses the CPU executor when CPU fallback is permitted. A forced GPU returns an unsupported-route error. Preview with `hartsy memory plan --modality vision -m sam3 --model-path sam3.pt --width 80 --height 64 --confidence 0.5 --json`, using the original image dimensions. Send the same `threshold` in the HTTP preview as in the vision request. Its default is 0.25. Changing the threshold requires a new runner. For a supported local checkpoint the preview counts owned source tensors, known backbone casts, rotary tables and preprocessing buffers. The full forward pass and returned masks still have an unknown peak.
 
 Standalone DINOv3 on CPU checks the mapped checkpoint, persistent F32 conversions and memory for one 224-pixel encoder input. The named `dinov3-vitl16` model requires ViT-L/16. A local checkpoint identified as DINOv3 can also use the ViT-S/16 and ViT-B/16 GELU presets with F32, F16 or BF16 weights. Use the same host limits in both commands. A successful response to a native request with `request.memory.retention` set to `unload` releases that encoder and its mapping. This profile covers one image. It does not size GPU runs or 3D conditioning.
 
@@ -132,6 +134,19 @@ hartsy music "A wooden click" -m musicgen --duration 1 --backend cuda --devices 
 For a model with a layer-sharded loader such as YuE, use `--gpu 0 --lm-shard-gpu 1 --devices cuda:0,cuda:1`. Listing cards alone does not split a model. The same memory options apply to `music --batch`, `music --score-only` and `score budget`. A batch row may tighten the command's policy. A saved stage bundle excludes the policy, so a resumed job uses its own device settings.
 
 Both `/v1/native/music` and `/v1/native/music/stream` accept `request.memory`, for example `{"devices":["cuda:1"],"multiGpu":"off","retention":"unload"}` on a server whose primary is CUDA 1. The engine checks constraints before loading, including on warm calls. GPU runners cannot guarantee resident weights when CPU offload is forbidden. Music does not yet have verified RAM, pinned-memory or GPU peaks. Unverifiable limits, disabled storage and forced prefetch return an unsupported error before the stream opens. A CPU-only run ignores GPU limits. Live music sessions have a separate request type.
+
+### Speech synthesis
+
+```shell
+hartsy memory plan --modality speech -m piper --voice en_US-joe-medium --backend cpu --verbose
+hartsy speak "Ready." -m piper --voice en_US-joe-medium --backend cpu --multi-gpu off --retention unload
+```
+
+For a GPU runner, use `--backend cuda:1 --devices cuda:1 --multi-gpu off` to select only the second CUDA device. The server validates its existing primary and every configured speech stage against the request. A device list cannot move a live server to a different primary. A forced split needs a runner with a layer executor and at least two distinct GPU stages.
+
+Send `request.memory` to `/v1/native/speech` or `hartsy.memory` to `/v1/audio/speech`. The preview at `/v1/native/memory/plan` accepts `{"modality":"speech","model":"piper","voice":"en_US-joe-medium","memory":{"retention":"unload"}}`. Buffered and streamed speech use the same policy. Unload requires an unpinned runner. Release any live synthesizer lease before requesting it. Duplex sessions stay pinned for their lifetime.
+
+The CPU Piper preview inspects the selected local voice only. Native ONNX loading temporarily holds the source buffer alongside owned initializers. A converted F32 safetensors voice uses mapped storage. Later casts and the synthesis workspace are unpriced, so a sufficient load budget still returns `Unknown`. Speech runners reject hard host limits, GPU memory guarantees on GPU paths, forced prefetch and disabled storage. Other speech families have no checkpoint forecast yet.
 
 ### Batch transcription
 
