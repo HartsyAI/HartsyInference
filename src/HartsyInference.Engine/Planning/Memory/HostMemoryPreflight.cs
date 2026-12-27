@@ -15,14 +15,20 @@ internal static class HostMemoryPreflight
     /// worked out (the check is then skipped, never the generation).</summary>
     /// <exception cref="OutOfHostMemoryException">A streamed run's firm host copies exceed the machine's RAM less the reserve.</exception>
     internal static HostMemoryFit? Check(ModelSpec spec, HostMemoryDevice device, HostMemoryReading machine, bool refusalOn,
-        MemoryEstimateRequest? request = null)
+        MemoryEstimateRequest? request = null) => Check(spec, device, machine, refusalOn, request, out _);
+
+    /// <summary>Pair the host result with the exact same header and sidecar snapshot for device admission.</summary>
+    internal static HostMemoryFit? Check(ModelSpec spec, HostMemoryDevice device, HostMemoryReading machine, bool refusalOn,
+        MemoryEstimateRequest? request, out CheckpointMemoryProfile? profile)
     {
         HostMemoryFit fit;
+        profile = null;
         try
         {
-            fit = Assess(CheckpointMemoryProfile.For(ShardSetSpec(spec)), device, machine, refusalOn, request);
+            profile = CheckpointMemoryProfile.For(ShardSetSpec(spec));
+            fit = Assess(profile, device, machine, refusalOn, request);
         }
-        catch (Exception unreadable) when (unreadable is not OperationCanceledException)
+        catch (Exception unreadable) when (unreadable is not (OperationCanceledException or OutOfMemoryException))
         {
             Logs.Debug($"[HostMemory] {spec.Requested}: no host-memory check, the model could not be assessed: {unreadable.Message}");
             return null;
@@ -56,15 +62,16 @@ internal static class HostMemoryPreflight
         ArgumentNullException.ThrowIfNull(profile);
         MemoryEstimate onDevice = profile.Estimate(request ?? new MemoryEstimateRequest(1024, 1024), device.ResidentQuant, device.Policy);
         bool streamed = Streams(profile, device, onDevice);
-        HostMemoryEstimate estimate = profile.HostEstimate(streamed, device.NativeNvfp4);
-        if (device.IsCpu && profile.StagesAllWeights)
+        HostMemoryEstimate estimate = profile.HostEstimate(streamed, device.NativeNvfp4, request?.WanExperts);
+        long workspace = profile.StagesAllWeights ? RecipeDevicePlan.CpuWorkingBytes(onDevice,
+            device.Placement ?? Core.Backends.PlacementConfig.Single, profile.Capabilities, device.IsCpu) : 0;
+        if (workspace > 0)
         {
-            long workspace = RecipeDevicePlan.WorkingBytes(onDevice);
-            HostMemoryPart[] parts = [.. estimate.Parts.Where(static part => part.Name != "runtime"),
+            HostMemoryPart[] parts = [.. estimate.Parts.Where(part => !device.IsCpu || part.Name != "runtime"),
                 new HostMemoryPart("CPU workspace", workspace, 0)];
             estimate = estimate with
             {
-                Parts = parts, CpuWorkspaceBytes = workspace, OwnedBytes = checked(estimate.StagedBytes + workspace),
+                Parts = parts, CpuWorkspaceBytes = workspace, OwnedBytes = parts.Sum(static part => part.OwnedBytes),
             };
         }
         long deviceCharge = OperatingSystem.IsWindows() && device.UsableBytes > 0

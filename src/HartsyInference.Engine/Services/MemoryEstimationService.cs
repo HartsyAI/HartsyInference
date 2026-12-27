@@ -77,7 +77,14 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         {
             return Task.FromResult(TextMemoryProfile.Estimate(spec.LocalPath!));
         }
-        return Task.FromResult(CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec)).Estimate(request, static _ => true));
+        CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec));
+        if (spec.Modality == Modality.Video && VideoRecipeRegistry.Resolve(profile.FamilyId) is { } recipe
+            && recipe is WanVideoRecipe or BerniniRecipe)
+        {
+            request = WanExpertPair.Preview(spec, recipe, request);
+            if (request.WanExperts?.Missing is string unsupported) throw new NotSupportedException(unsupported);
+        }
+        return Task.FromResult(profile.Estimate(request, static _ => true));
     }
 
     /// <inheritdoc/>
@@ -143,8 +150,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 engineSelector: _engine.BackendSelector, pinSecondaries: _engine.MemoryPolicy is not null);
             policy = VramPolicyRegistry.Resolve(backend, RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, request.Memory, request.Vram));
         }
-        if (backend.Device.IsCpu && placement.IsSingle && CheckpointMemoryProfile.ForStagedCpu(spec) is { } staged)
-            return Task.FromResult(AssessStagedCpu(staged, request, backend, policy, memory));
+        if (backend.Device.IsCpu && CheckpointMemoryProfile.ForStagedCpu(spec) is { } staged)
+            return Task.FromResult(AssessStagedCpu(staged, request, backend, policy, memory, placement));
         long totalBytes = TotalBytes(backend);
         if (totalBytes <= 0)
         {
@@ -157,11 +164,16 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         }
 
         CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec));
-        MemoryEstimate estimate = profile.Estimate(request, backend.SupportsResidentQuant, policy);
+        if (profile.MissingStagedComponent is string missing)
+            return Task.FromResult(new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier, Reason = RecipeMemoryAdmission.MissingComponent(missing) });
         MemoryCapabilities capabilities = profile.Capabilities;
-        if (spec.Modality == Modality.Video && VideoRecipeRegistry.Resolve(profile.FamilyId) is WanVideoRecipe)
+        if (spec.Modality == Modality.Video && VideoRecipeRegistry.Resolve(profile.FamilyId) is { } recipe
+            && recipe is WanVideoRecipe or BerniniRecipe)
         {
-            VideoRequest? video = InferenceEngine.WithCatalogSwapExpert(spec, new VideoRequest { Prompt = string.Empty });
+            request = WanExpertPair.Preview(spec, recipe, request);
+            if (request.WanExperts?.Unavailable(profile, backend.Device.IsCpu, placement) is string unsupported)
+                return Task.FromResult(new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier, Reason = unsupported });
+            VideoRequest video = new() { Prompt = string.Empty, VideoSwapModel = request.VideoSwapModel };
             capabilities = WanVideoRecipe.ForExpertSwap(capabilities, video);
             bool stepCache = placement.ContextParallelDevices.Count == 2 && capabilities.HasFlag(MemoryCapabilities.ContextParallel)
                 && Diffusion.Utilities.StepCacheEnv.ReadThreshold() > 0 && backend.SupportsDeviceStepCacheGate;
@@ -169,6 +181,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             if (!capabilities.HasFlag(MemoryCapabilities.BlockStreaming))
                 policy = policy with { WeightStreaming = LeverState.Off };
         }
+        MemoryEstimate estimate = profile.Estimate(request, backend.SupportsResidentQuant, policy);
         bool sharding = placement.EnableDitSharding && capabilities.HasFlag(MemoryCapabilities.DitSharding);
         bool nWay = sharding && spec.Modality == Modality.Image && RecipeRegistry.Resolve(profile.FamilyId) is QwenImageRecipe;
         string primarySelector = _engine.PlacementSelector;
@@ -230,10 +243,13 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     }
 
     private MemoryFit AssessStagedCpu(CheckpointMemoryProfile profile, MemoryEstimateRequest request, IBackend backend,
-        VramPolicy policy, MemoryPolicy memory)
+        VramPolicy policy, MemoryPolicy memory, PlacementConfig placement)
     {
+        if (profile.MissingStagedComponent is string missing)
+            return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier, Reason = RecipeMemoryAdmission.MissingComponent(missing) };
         MemoryEstimate estimate = profile.Estimate(request, backend.SupportsResidentQuant, policy);
-        HostMemoryDevice cpu = HostMemoryDevice.Of(backend, 0, policy);
+        HostMemoryDevice cpu = HostMemoryDevice.Of(backend, 0, policy) with { Placement = placement, Primary = "cpu" };
+        RecipeDevicePlan plan = RecipeDevicePlan.Create(estimate, placement, profile.Capabilities, "cpu");
         HostMemoryReading machine = _engine.HostMemoryProbe();
         HostMemoryFit host = HostMemoryPreflight.Assess(profile, cpu, machine, EngineKnobs.HostRamRefuse.Value, request);
         long? room = machine.LoadRoom(memory.AllowsStorage) is long available
@@ -246,9 +262,10 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         };
         try
         {
-            RecipeMemoryAdmission.Preview(machine, cpu, backend, memory, host, estimate, false, null);
+            RecipeMemoryAdmission.Preview(machine, cpu, backend, memory, host, plan.Primary, false, null,
+                plan.SecondaryClaims(policy, selector => (selector, RecipeDevicePlan.ProbeRoom(selector, CudaTopology.ProbeDevice)), false));
         }
-        catch (Exception failure) when (failure is OutOfHostMemoryException or NotSupportedException)
+        catch (Exception failure) when (failure is OutOfHostMemoryException or OutOfVramException or NotSupportedException)
         {
             return result with
             {

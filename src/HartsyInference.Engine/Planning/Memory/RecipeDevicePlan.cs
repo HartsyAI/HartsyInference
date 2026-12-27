@@ -46,7 +46,14 @@ internal sealed record RecipeDevicePlan(MemoryEstimate Primary, IReadOnlyDiction
         foreach ((string device, HashSet<MemoryComponent> assigned) in roles)
         {
             MemoryEstimate target = estimateForDevice?.Invoke(device) ?? estimate;
-            secondary.Add(device, target with { Phases = [.. target.Phases.Where(phase => assigned.Contains(phase.Component))] });
+            // The primary may release its UNet at decode while the negative branch remains cached.
+            // A VAE or warm encoder on that same secondary must fit beside the replica.
+            bool pinned = assigned.Contains(MemoryComponent.Denoiser) && capabilities.HasFlag(MemoryCapabilities.ResidentCfgReplica);
+            secondary.Add(device, target with
+            {
+                Phases = [.. target.Phases.Where(phase => assigned.Contains(phase.Component))],
+                RetainDenoiser = target.RetainDenoiser || pinned,
+            });
         }
         Func<MemoryComponent, bool> local = OnPrimary(placement, capabilities, key);
         return new RecipeDevicePlan(estimate with { Phases = [.. estimate.Phases.Where(phase => local(phase.Component))] }, secondary);
@@ -74,6 +81,23 @@ internal sealed record RecipeDevicePlan(MemoryEstimate Primary, IReadOnlyDiction
         Phases = [.. Primary.Phases.Select(static phase => phase.Component == MemoryComponent.Denoiser
             ? phase with { WeightBytes = 0, StreamFloorWeightBytes = 0 } : phase)],
     };
+
+    /// <summary>A GPU primary can still run CLIP or VAE on CPU. An ignored role always stays with the primary.</summary>
+    internal static long CpuWorkingBytes(MemoryEstimate estimate, PlacementConfig placement, MemoryCapabilities capabilities,
+        bool primaryCpu)
+    {
+        bool RunsOnCpu(string? selector) => string.IsNullOrWhiteSpace(selector) ? primaryCpu
+            : BackendFactory.CanonicalDeviceKey(selector) == "cpu";
+        bool canMove = capabilities.HasFlag(MemoryCapabilities.ComponentPlacement);
+        bool OnCpu(MemoryComponent component) => component switch
+        {
+            MemoryComponent.TextEncoder when canMove => RunsOnCpu(placement.TextEncoderDevice),
+            MemoryComponent.Vae when canMove && !capabilities.HasFlag(MemoryCapabilities.TextEncoderOnly) => RunsOnCpu(placement.VaeDevice),
+            _ => primaryCpu,
+        };
+        return estimate.Phases.Where(phase => OnCpu(phase.Component))
+            .Select(static phase => phase.ActivationBytes).DefaultIfEmpty().Max();
+    }
 
     internal static long WorkingBytes(MemoryEstimate estimate) =>
         estimate.Phases.Select(static phase => phase.ActivationBytes).DefaultIfEmpty().Max();

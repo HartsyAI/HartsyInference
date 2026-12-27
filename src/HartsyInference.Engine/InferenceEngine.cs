@@ -829,12 +829,19 @@ public sealed class InferenceEngine : IInferenceEngine
         string planKey = plan is null ? "" : plan.CacheIdentity;
         MemoryPolicy memory = ResolvePrimaryMemory(request?.Memory);
         MemoryCapabilities capabilities = recipe.MemorySupportsFor(variant);
+        WanExpertPair? experts = WanExpertPair.Resolve(spec, recipe, request);
+        if (experts is not null)
+        {
+            if (experts.Missing is string reason && WanExpertPair.RequiresBound(memory))
+                throw new NotSupportedException(reason);
+            request = request! with { VideoSwapModel = experts.Path };
+        }
         // The base Wan variant can be a single-device CLIP-I2V loop. Reuse the header projection
         // before accepting an explicit split or reserving a replica that loop cannot execute.
         if (recipe is WanVideoRecipe && variant?.Is(WanVideoVariants.Base) == true
             && (_placement.CfgParallelDevice is not null || _placement.ContextParallelDevices.Count > 0))
             capabilities = CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec)).Capabilities;
-        if (recipe is WanVideoRecipe) capabilities = WanVideoRecipe.ForExpertSwap(capabilities, request);
+        if (experts is not null) capabilities = WanVideoRecipe.ForExpertSwap(capabilities, request);
         if (request?.Memory is not null || MemoryPolicy is not null)
             RecipeMemoryAdmission.ValidatePlacement(memory, PlacementSelector, _placement, capabilities,
                 nWay: false, engineSelector: _backendSelector, pinSecondaries: MemoryPolicy is not null);
@@ -853,19 +860,19 @@ public sealed class InferenceEngine : IInferenceEngine
             RecipeMemoryAdmission.ValidateSplit(memory, PlacementSelector, videoPlacement, capabilities, nWay: false);
         MemoryEstimateRequest geometry = new(plan?.EffectiveSettings.Width ?? request?.Width ?? defaults.Width,
             plan?.EffectiveSettings.Height ?? request?.Height ?? defaults.Height,
-            frames, Vram: overrides) { Memory = memory, EffectivePlacement = videoPlacement };
+            frames, Vram: overrides) { Memory = memory, EffectivePlacement = videoPlacement, WanExperts = experts };
         string key = $"video-recipe:{spec.LocalPath}|{planKey}{variant?.CacheToken}{RecipeCacheKey.Describe(request)}{_placement.CacheKey()}";
         key += RecipeMemoryAdmission.CacheSuffix(overrides, memory.Retention);
         IBackend backend = EnsureBackend();
         VramPolicy vram = VramPolicyRegistry.Resolve(backend, overrides);
         // A swapped Wan pair bypasses the block streaming scope even when the base model can stream.
-        VramPolicy admission = recipe is WanVideoRecipe && !string.IsNullOrWhiteSpace(request?.VideoSwapModel)
-            ? vram with { WeightStreaming = LeverState.Off } : vram;
+        if (experts is not null) key += $"|experts:{experts.Stamp}";
+        VramPolicy admission = experts is not null ? vram with { WeightStreaming = LeverState.Off } : vram;
         LeasedVideoRecipe? hit = null;
         lock (_pipelineCacheLock)
         {
             if (_videoRecipePipelines.TryGetValue(key, out IVideoRecipePipeline? cached))
-                hit = new LeasedVideoRecipe(cached, AcquireLeaseUnderLock(key, memory.Retention), videoPlacement);
+                hit = new LeasedVideoRecipe(cached, AcquireLeaseUnderLock(key, memory.Retention), videoPlacement) { WanExperts = experts };
         }
         if (hit is { } warm)
         {
@@ -911,7 +918,7 @@ public sealed class InferenceEngine : IInferenceEngine
             // Another request may have built this key while this one waited for its turn.
             if (_videoRecipePipelines.TryGetValue(key, out IVideoRecipePipeline? built))
             {
-                return new LeasedVideoRecipe(built, AcquireLeaseUnderLock(key, memory.Retention), videoPlacement);
+                return new LeasedVideoRecipe(built, AcquireLeaseUnderLock(key, memory.Retention), videoPlacement) { WanExperts = experts };
             }
         }
         bool victimsReleased = false;
@@ -951,7 +958,7 @@ public sealed class InferenceEngine : IInferenceEngine
             {
                 _residentBytes[key] = residentBytes;
             }
-            return new LeasedVideoRecipe(pipeline, AcquireLeaseUnderLock(key, memory.Retention), videoPlacement);
+            return new LeasedVideoRecipe(pipeline, AcquireLeaseUnderLock(key, memory.Retention), videoPlacement) { WanExperts = experts };
         }
     }
 

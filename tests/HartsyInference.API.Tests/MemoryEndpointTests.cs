@@ -22,6 +22,17 @@ public sealed class MemoryEndpointTests
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
     [Fact]
+    public void VideoPreviewCarriesTheSecondExpertWithoutAcceptingItForText()
+    {
+        MemoryPlanRequest preview = new()
+        {
+            Modality = Modality.Video, Model = "wan", VideoSwapModel = "low.safetensors", Width = 832, Height = 480,
+        };
+        Assert.Equal("low.safetensors", preview.ToEstimate().VideoSwapModel);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanRequest { Model = "a", VideoSwapModel = "low" }.ToEstimate());
+    }
+
+    [Fact]
     public void NativeAndChatSendTheSamePolicy()
     {
         const string policy = """

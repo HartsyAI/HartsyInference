@@ -8,6 +8,7 @@ using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.CheckpointConverters;
+using HartsyInference.ModelAssets.CheckpointConverters.Utils;
 using HartsyInference.ModelAssets.SafeTensors;
 using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 using HartsyInference.ModelAssets.Metadata;
@@ -48,14 +49,19 @@ public sealed class SdxlRecipe : IArchitectureRecipe
     public ImageDefaults Defaults => FamilyDefaults;
 
     /// <inheritdoc/>
-    public MemoryCapabilities MemorySupports => MemoryCapabilities.CfgParallel | MemoryCapabilities.ComponentPlacement;
+    public MemoryCapabilities MemorySupports => MemoryCapabilities.CfgParallel | MemoryCapabilities.ComponentPlacement
+        | MemoryCapabilities.ResidentCfgReplica;
 
     /// <inheritdoc/>
     public RecipeMemoryModel DescribeMemory(CheckpointHeader header) => new()
     {
         // Construct stages every component through WeightStaging.ToOwnedF32, including already-F32 tensors.
         StagedWeightType = DType.F32,
-        Vae = SideModels.SdxlVae,
+        // Construct resolves a separate VAE only when SdxlCheckpointConverter converts no VAE tensors.
+        // A generic vae.* prefix or unrelated first_stage_model.* metadata does not satisfy that loader.
+        Vae = header.Descriptors.Keys.Any(static key => key.StartsWith("first_stage_model.", StringComparison.Ordinal)
+            && CheckpointConvertUtils.ConvertVaeKey(key["first_stage_model.".Length..]) is not null)
+            ? null : SideModels.SdxlVae,
         RetainDenoiser = SdxlPipeline.RequiresUnetRetention,
         DenoiserActivationBytes = CheckpointMemoryProfile.DefaultDenoiserWorkspace,
         VaeActivationBytes = request => VaeDecoder.EstimateTiledDecodeBytes(VaeConfig.Sdxl,

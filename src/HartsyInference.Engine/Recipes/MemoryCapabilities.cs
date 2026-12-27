@@ -41,4 +41,7 @@ public enum MemoryCapabilities
 
     /// <summary>Restricts ComponentPlacement to the text encoder. The VAE stays on the primary backend.</summary>
     TextEncoderOnly = 512,
+
+    /// <summary>The guidance replica stays on its GPU through later phases, even when the primary unloads.</summary>
+    ResidentCfgReplica = 1024,
 }

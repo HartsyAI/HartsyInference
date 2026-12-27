@@ -19,6 +19,16 @@ namespace HartsyInference.Engine.Tests.MemoryAdmission;
 public sealed class MemoryReservationTests
 {
     [Fact]
+    public void ConfiguredLimitIncludesTheDeficitAndAnExactThreshold()
+    {
+        string message = MemoryReservation.LimitReason("Host RAM", 3L << 30, 512L << 20);
+        Assert.Contains("3.00 GiB", message);
+        Assert.Contains("512.00 MiB", message);
+        Assert.Contains("2.50 GiB", message);
+        Assert.Contains($"{3L << 30:N0} bytes", message);
+    }
+
+    [Fact]
     public void FailedMultiDeviceClaimLeavesEveryResourceUnchanged()
     {
         string first = Guid.NewGuid().ToString();

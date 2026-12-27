@@ -69,6 +69,10 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         [CommandOption("--frames")]
         public int? Frames { get; init; }
 
+        [CommandOption("--swap-model")]
+        [Description("The low-noise Wan expert used by the video request.")]
+        public string? SwapModel { get; init; }
+
         [CommandOption("--batch")]
         public int Batch { get; init; } = 1;
 
@@ -91,6 +95,8 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
                 throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
             if (Modality is Modality.Image or Modality.Video or Modality.Vision && (Width is null || Height is null))
                 throw new ArgumentException("Image, video and vision previews require --width and --height.");
+            if (SwapModel is not null && (Modality != Modality.Video || string.IsNullOrWhiteSpace(SwapModel)))
+                throw new ArgumentException("--swap-model requires a video preview and a low-noise model path.");
             if (Width is <= 0 || Height is <= 0 || Frames is <= 0 || Batch <= 0)
                 throw new ArgumentException("Preview dimensions and batch must be positive.");
             MemoryPolicy? policy = Policy();
@@ -129,6 +135,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             {
                 Text = text,
                 Memory = policy,
+                VideoSwapModel = SwapModel,
             };
         }
     }

@@ -12,6 +12,15 @@ namespace HartsyInference.Cli.Tests;
 public sealed class TextSamplingCliTests
 {
     [Fact]
+    public void VideoPreviewForwardsTheSameSwapModelOptionAsGeneration()
+    {
+        MemoryPlanCommand.Settings video = Parse<MemoryPlanCommand.Settings>("plan",
+            ["--modality", "video", "--width", "832", "--height", "480", "--swap-model", "low.safetensors"]);
+        Assert.Equal("low.safetensors", video.Estimate().VideoSwapModel);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { SwapModel = "low" }.Estimate());
+    }
+
+    [Fact]
     public void PreviewAndGenerationBindTheSameSamplerFlags()
     {
         string[] args = ["hello", "--temperature", "0.75", "--top-p", "0.9", "--top-k", "40", "--min-p", "0.05",

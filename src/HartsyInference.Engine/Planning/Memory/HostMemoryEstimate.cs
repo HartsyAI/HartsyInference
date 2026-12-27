@@ -29,5 +29,5 @@ public sealed record HostMemoryEstimate
     public long FirmBytes => Parts.Where(part => part.Firm).Sum(part => part.OwnedBytes);
 
     /// <summary>Everything the run keeps in host memory.</summary>
-    public long TotalBytes => OwnedBytes + MappedBytes;
+    public long TotalBytes => checked(OwnedBytes + Math.Max(0, MappedBytes - CpuWorkspaceBytes));
 }

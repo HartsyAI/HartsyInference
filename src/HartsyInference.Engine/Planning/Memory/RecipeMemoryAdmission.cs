@@ -268,6 +268,9 @@ internal static class RecipeMemoryAdmission
     internal static bool RequiresProfile(MemoryPolicy memory) =>
         HostBound(memory) || DeviceBound(memory) || memory.PinnedRamLimitBytes is not null;
 
+    internal static string MissingComponent(string name) =>
+        $"The header for {name} is missing or unreadable. Make the component available locally and preview again to verify memory limits.";
+
     /// <summary>Reserves known allocations before a cold load. A cached pipeline is only checked against the request caps.</summary>
     internal static MemoryReservation? Admit(ModelSpec spec, MemoryEstimateRequest request, HostMemoryReading machine,
         HostMemoryDevice device, IBackend backend, MemoryPolicy memory, PlacementConfig placement, bool cached, long idleBytes,
@@ -287,14 +290,25 @@ internal static class RecipeMemoryAdmission
             Placement = placement,
             Primary = backend.Device.ToString(),
         };
-        HostMemoryFit? host = HostMemoryPreflight.Check(spec, device, machine, EngineKnobs.HostRamRefuse.Value, request);
-        if (host is null)
+        HostMemoryFit? host = HostMemoryPreflight.Check(spec, device, machine, EngineKnobs.HostRamRefuse.Value, request,
+            out CheckpointMemoryProfile? profile);
+        if (host is null || profile is null)
         {
             if (limits) throw new NotSupportedException($"Cannot enforce memory limits for {spec.Requested}. Its memory profile is unavailable.");
             return null;
         }
 
-        CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(HostMemoryPreflight.ShardSetSpec(spec));
+        if (request.WanExperts?.Unavailable(profile, backend.Device.IsCpu, placement) is string unsupported)
+        {
+            if (WanExpertPair.RequiresBound(memory)) throw new NotSupportedException(unsupported);
+            Core.Logging.Logs.Warning($"[Memory] {unsupported} Using Wan's existing expert swap.");
+        }
+        if (profile.MissingStagedComponent is string missing)
+        {
+            string reason = MissingComponent(missing);
+            if (limits) throw new NotSupportedException(reason);
+            Core.Logging.Logs.Warning($"[Memory] {reason}");
+        }
         MemoryEstimate estimate = profile.Estimate(request, device.ResidentQuant, device.Policy);
         bool streamed = HostMemoryPreflight.Streams(profile, device, estimate);
         RecipeDevicePlan plan = RecipeDevicePlan.Create(estimate, placement, profile.Capabilities, device.Primary,
@@ -325,22 +339,7 @@ internal static class RecipeMemoryAdmission
     internal static MemoryReservation? ReserveActivations(ModelSpec spec, MemoryEstimateRequest request, IBackend backend,
         MemoryPolicy memory, PlacementConfig placement, Func<string, IBackend> resolve, Func<HostMemoryReading> readHost, CancellationToken cancel)
     {
-        if (!backend.Device.IsGpu && placement.IsSingle)
-        {
-            // Resident CPU stages have already acquired their owned copies. Only incremental
-            // workspace competes with other jobs now, including after a warm geometry change.
-            if (!backend.Device.IsCpu || CheckpointMemoryProfile.ForStagedCpu(spec) is not { } cpu) return null;
-            long work = RecipeDevicePlan.WorkingBytes(cpu.Estimate(request, backend.SupportsResidentQuant));
-            long required = checked(cpu.HostEstimate(false).StagedBytes + work);
-            if (memory.RamLimitBytes is long cpuCap && required > cpuCap)
-                throw new OutOfHostMemoryException($"CPU weights and workspace need {required:N0} bytes, exceeding the {cpuCap:N0} byte limit.", required, cpuCap);
-            HostMemoryReading reading = readHost();
-            long? room = reading.LoadRoom(memory.AllowsStorage) is long availableHost
-                ? Math.Max(0, availableHost - (memory.RamReserveBytes ?? 0)) : null;
-            List<MemoryClaim> cpuClaims = [new MemoryClaim("host", work, room)];
-            if (reading.AvailableCommitBytes is long commit) cpuClaims.Add(new MemoryClaim("commit", work, commit));
-            return MemoryReservation.Acquire(cpuClaims, cancel);
-        }
+        if (!backend.Device.IsGpu && placement.IsSingle && CheckpointMemoryProfile.ForStagedCpu(spec) is null) return null;
         bool capped = memory.VramLimitBytes is not null || memory.VramReserveBytes is not null;
         MemoryEstimate estimate;
         CheckpointMemoryProfile profile;
@@ -359,15 +358,36 @@ internal static class RecipeMemoryAdmission
         {
             // Effective geometry can differ from the request used to construct a cached recipe.
             VramPolicy vram = VramPolicyRegistry.Resolve(backend, request.Vram);
-            bool streams = backend.StreamingCache is not null && vram.WeightStreaming != LeverState.Off;
+            bool streams = request.WanExperts is null && backend.StreamingCache is not null && vram.WeightStreaming != LeverState.Off;
             _ = DeviceClaimBytes(estimate, vram, memory, streams, cap);
         }
         RecipeDevicePlan plan = RecipeDevicePlan.Create(estimate, placement, profile.Capabilities, backend.Device.ToString());
         List<MemoryClaim> claims = [];
+        long cpuWork = profile.StagesAllWeights
+            ? RecipeDevicePlan.CpuWorkingBytes(estimate, placement, profile.Capabilities, backend.Device.IsCpu) : 0;
+        if (cpuWork > 0)
+        {
+            // Resident copies already affect the host reading. Hold only incremental generation
+            // workspace, including when one component of a GPU pipeline runs on CPU.
+            long required = checked(profile.HostEstimate(false).StagedBytes + cpuWork);
+            if (memory.RamLimitBytes is long cpuCap && required > cpuCap)
+                throw new OutOfHostMemoryException(MemoryReservation.LimitReason("CPU weights and workspace", required, cpuCap),
+                    required, cpuCap, cpuCap);
+            HostMemoryReading reading = readHost();
+            long? room = reading.LoadRoom(memory.AllowsStorage) is long availableHost
+                ? Math.Max(0, availableHost - (memory.RamReserveBytes ?? 0)) : null;
+            if (room is null && HostBound(memory))
+                throw new NotSupportedException("Available RAM is unknown. Cannot enforce the requested host budget.");
+            claims.Add(new MemoryClaim("host", cpuWork, room));
+            if (reading.AvailableCommitBytes is long commit) claims.Add(new MemoryClaim("commit", cpuWork, commit));
+        }
         if (plan.Secondary.Count > 0)
             claims.AddRange(plan.SecondaryClaims(VramPolicyRegistry.Resolve(backend, request.Vram),
                 selector => SecondaryRoom(resolve(selector)), activationsOnly: true));
         long activation = RecipeDevicePlan.WorkingBytes(plan.Primary);
+        // SwapToExpert uploads during denoising, after construction's reservation is gone.
+        if (request.WanExperts is { Missing: null })
+            activation = Math.Max(activation, plan.Primary.Phases.Single(static p => p.Component == MemoryComponent.Denoiser).ResidentBytes);
         if (activation > 0 && backend.Device.IsGpu)
         {
             long? available = DeviceRoom(backend, memory, 0);
@@ -392,8 +412,12 @@ internal static class RecipeMemoryAdmission
         long resident = estimate.PeakBytes(unload, static _ => true);
         long bytes = streamed ? estimate.FloorBytes(unload, static _ => true) : resident;
         if (DeviceBound(memory) && bytes > usable)
-            throw new OutOfVramException($"The {estimate.FamilyId} peak needs {bytes:N0} bytes, exceeding its {usable:N0} byte budget.")
-                { RetryCannotHelp = true };
+        {
+            if (memory.VramLimitBytes is long limit && bytes > limit)
+                throw new OutOfVramException(MemoryReservation.LimitReason($"{estimate.FamilyId} peak VRAM", bytes, limit))
+                    { RetryCannotHelp = true };
+            throw MemoryReservation.Refusal(new MemoryClaim($"{estimate.FamilyId} peak VRAM", bytes, usable), usable, 0);
+        }
         if (!streamed || (memory.VramLimitBytes is null && memory.VramReserveBytes is not > 0)) return bytes;
         if (resident > usable)
             throw new NotSupportedException($"Only the streaming window for {estimate.FamilyId} fits the {usable:N0} byte VRAM budget. "
@@ -410,10 +434,11 @@ internal static class RecipeMemoryAdmission
         long usable = device.UsableBytes;
         long hostBytes = hostBound ? host.Estimate.OwnedBytes : EngineKnobs.HostRamRefuse.Value && streamed ? host.Estimate.FirmBytes : 0;
         hostBytes = Math.Max(hostBytes, checked(host.Estimate.StagedBytes + host.Estimate.CpuWorkspaceBytes));
-        if (!memory.AllowsStorage)
+        if (!memory.AllowsStorage && (!cached || host.Estimate.StagedBytes == 0))
             hostBytes = checked(hostBytes + Math.Max(0, host.Estimate.MappedBytes - host.Estimate.CpuWorkspaceBytes));
         if (memory.RamLimitBytes is long ramLimit && hostBytes > ramLimit)
-            throw new OutOfHostMemoryException($"Host RAM needs {hostBytes:N0} bytes, exceeding its {ramLimit:N0} byte limit.", hostBytes, ramLimit);
+            throw new OutOfHostMemoryException(MemoryReservation.LimitReason("Host RAM", hostBytes, ramLimit),
+                hostBytes, ramLimit, ramLimit);
         List<MemoryClaim> claims = [];
         if (memory.PinnedRamLimitBytes is long pinLimit && streamed)
         {

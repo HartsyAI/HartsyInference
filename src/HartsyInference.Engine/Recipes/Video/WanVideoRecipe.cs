@@ -215,6 +215,10 @@ public sealed class WanVideoRecipe : IVideoRecipe
         _ => null,
     };
 
+    /// <summary>Use the same low-noise file for the admission header, cache key and eventual load.</summary>
+    internal static string ResolveSwapPath(string path) => File.Exists(path) ? Path.GetFullPath(path)
+        : ModelFileLocator.Require(path, "Video swap model", "Stable-Diffusion", "diffusion_models", "unet");
+
     /// <summary>WanVideoPipeline.SwapToExpert preloads one complete expert at a time. A second
     /// transformer disables block streaming and both replicated forwards.</summary>
     internal static MemoryCapabilities ForExpertSwap(MemoryCapabilities capabilities, VideoRequest? request) =>
@@ -378,8 +382,7 @@ public sealed class WanVideoRecipe : IVideoRecipe
 
             if (context.VideoSwapModelPath is not null)
             {
-                string swapPath = File.Exists(context.VideoSwapModelPath) ? context.VideoSwapModelPath
-                    : ModelFileLocator.Require(context.VideoSwapModelPath, "Video swap model", "Stable-Diffusion", "diffusion_models", "unet");
+                string swapPath = ResolveSwapPath(context.VideoSwapModelPath);
                 RequireFittingExpert(swapPath, inContext);
                 Logs.Info($"[WanVideoRecipe] Loading Wan low-noise expert: {swapPath} (boundary {config.BoundaryRatio:0.###}).");
                 CheckpointSource lowSource = CheckpointSource.Open(swapPath, ditOptions);

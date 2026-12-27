@@ -537,6 +537,7 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
         {
             Memory = request.Memory,
             EffectivePlacement = leased.EffectivePlacement,
+            WanExperts = leased.WanExperts,
         };
 
     /// <summary>Builds an exact H3 execution summary. Generic video families still perform family-specific

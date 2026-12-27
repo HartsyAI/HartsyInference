@@ -110,7 +110,14 @@ internal sealed class MemoryReservation : IDisposable
             : new OutOfVramException(reason) { RetryCannotHelp = true };
     }
 
-    private static string Size(long bytes) => bytes < 1L << 20 ? $"{bytes:N0} B" : $"{bytes / 1048576.0:N1} MiB";
+    /// <summary>Distinguish a policy limit from live pressure. Increasing a limit does not create physical memory.</summary>
+    internal static string LimitReason(string resource, long required, long limit) =>
+        $"{resource} needs {Size(required)}. The configured limit is {Size(limit)}, short by {Size(required - limit)}. "
+        + $"Raise the limit to at least {required:N0} bytes and preview again.";
+
+    internal static string Size(long bytes) => bytes >= 1L << 30 ? $"{bytes / (double)(1L << 30):N2} GiB"
+        : bytes >= 1L << 20 ? $"{bytes / (double)(1L << 20):N2} MiB"
+        : bytes >= 1L << 10 ? $"{bytes / 1024.0:N2} KiB" : $"{bytes:N0} B";
 
     public void Dispose()
     {

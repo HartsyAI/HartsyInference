@@ -4,6 +4,7 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Image;
 
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
 
@@ -82,6 +83,37 @@ public sealed class RecipeDevicePlanTests
         Assert.All(plan.Secondary.Values, replica => Assert.Equal(75, replica.PeakResidentBytes));
         Assert.Empty(RecipeDevicePlan.Create(Estimate, cp, MemoryCapabilities.ContextParallel, "cuda:1").Secondary);
         Assert.Empty(RecipeDevicePlan.Create(Estimate, cfg, MemoryCapabilities.None, "cuda:0").Secondary);
+    }
+
+    [Theory]
+    [InlineData(LeverState.On)]
+    [InlineData(LeverState.Off)]
+    public void SdxlVaeSharesItsCardWithAResidentGuidanceReplica(LeverState unload)
+    {
+        PlacementConfig placement = new() { CfgParallelDevice = "cuda:61027", VaeDevice = "cuda:061027" };
+        IArchitectureRecipe recipe = new SdxlRecipe();
+        RecipeDevicePlan plan = RecipeDevicePlan.Create(Estimate, placement, recipe.MemorySupports, "cuda:0");
+        VramPolicy policy = Policy with { PhaseUnload = unload };
+        Assert.False(plan.Primary.RetainDenoiser);
+        Assert.True(Assert.Single(plan.Secondary).Value.RetainDenoiser);
+        // Each phase fits in 100 bytes alone. The 70-byte replica persists beside 50 + 30 for VAE.
+        MemoryClaim claim = Assert.Single(plan.SecondaryClaims(policy, key => (key, 100), false));
+        Assert.Equal(150, claim.RequiredBytes);
+        Assert.Throws<OutOfVramException>(() => MemoryReservation.Acquire([claim]));
+        Assert.Equal(30, Assert.Single(plan.SecondaryClaims(policy, key => (key, 100), true)).RequiredBytes);
+        Assert.Equal(100, MemoryReservation.Available(claim.Resource, 100));
+    }
+
+    [Fact]
+    public void OnlyComponentsThatExecuteOnCpuChargeTheirHostWorkspace()
+    {
+        PlacementConfig cpu = new() { VaeDevice = "cpu" };
+        PlacementConfig gpu = new() { VaeDevice = "cuda:0" };
+        const MemoryCapabilities canMove = MemoryCapabilities.ComponentPlacement;
+        Assert.Equal(30, RecipeDevicePlan.CpuWorkingBytes(Estimate, cpu, canMove, false));
+        Assert.Equal(0, RecipeDevicePlan.CpuWorkingBytes(Estimate, cpu, canMove | MemoryCapabilities.TextEncoderOnly, false));
+        Assert.Equal(10, RecipeDevicePlan.CpuWorkingBytes(Estimate, gpu, canMove, true));
+        Assert.Equal(30, RecipeDevicePlan.CpuWorkingBytes(Estimate, gpu, MemoryCapabilities.None, true));
     }
 
     [Fact]

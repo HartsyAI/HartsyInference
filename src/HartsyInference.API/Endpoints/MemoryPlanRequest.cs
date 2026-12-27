@@ -35,6 +35,9 @@ public sealed class MemoryPlanRequest
     /// <summary>Frame count or the model default.</summary>
     public int? Frames { get; init; }
 
+    /// <summary>Low-noise expert used by a Wan video request.</summary>
+    public string? VideoSwapModel { get; init; }
+
     /// <summary>Batch size.</summary>
     public int Batch { get; init; } = 1;
 
@@ -51,6 +54,8 @@ public sealed class MemoryPlanRequest
             throw new ArgumentException("Specify vram once, either in request or at the top level.");
         if (Modality is Modality.Image or Modality.Video or Modality.Vision && (Width is null || Height is null))
             throw new ArgumentException("Image, video and vision previews require width and height.");
+        if (VideoSwapModel is not null && (Modality != Modality.Video || string.IsNullOrWhiteSpace(VideoSwapModel)))
+            throw new ArgumentException("videoSwapModel requires a video preview and a low-noise model path.");
         if (Width is <= 0 || Height is <= 0 || Frames is <= 0 || Batch <= 0)
             throw new ArgumentException("Preview dimensions and batch must be positive.");
         TextRequest? text = Request is null ? null : Request with { Memory = Request.Memory ?? Memory, Vram = Request.Vram ?? Vram };
@@ -58,6 +63,7 @@ public sealed class MemoryPlanRequest
         {
             Text = text,
             Memory = text?.Memory ?? Memory,
+            VideoSwapModel = VideoSwapModel,
         };
     }
 }

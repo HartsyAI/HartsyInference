@@ -75,6 +75,17 @@ internal sealed class CheckpointMemoryProfile
 
     internal bool StagesAllWeights => Model?.StagedWeightType is not null;
 
+    internal bool HasWanSideModels => Model is not null && Vae?.Has(MemoryComponent.Vae) == true
+        && TextEncoder?.Has(MemoryComponent.TextEncoder) == true;
+
+    /// <summary>A declared, separately staged component whose header could not be sized. The loader may fetch
+    /// it during construction, so the partial totals cannot establish a fit.</summary>
+    internal string? MissingStagedComponent => StagesAllWeights && Model?.Vae is { } asset && Vae is null
+        ? $"VAE '{asset.FileName}'" : null;
+
+    private readonly object _vaeLock = new();
+    private (string Path, long Length, DateTime Written, CheckpointMemoryProfile Profile)? _resolvedVae;
+
     private CheckpointWeightInventory Checkpoint { get; }
 
     private CheckpointWeightInventory? TextEncoder { get; }
@@ -119,13 +130,54 @@ internal sealed class CheckpointMemoryProfile
             _ => new Lazy<CheckpointMemoryProfile>(() => Build(spec), LazyThreadSafetyMode.ExecutionAndPublication));
         try
         {
-            return entry.Value;
+            return entry.Value.WithStagedVae();
         }
         catch
         {
             // A failed read (file mid-copy, permissions) must not be cached forever: drop it so the next call retries.
             Cache.TryRemove(new KeyValuePair<ProfileKey, Lazy<CheckpointMemoryProfile>>(key, entry));
             throw;
+        }
+    }
+
+    /// <summary>Keep the immutable main inventory, but resolve an external staged VAE in the caller's models
+    /// root on every lookup. A download, replacement or removal must change the next admission decision.</summary>
+    private CheckpointMemoryProfile WithStagedVae()
+    {
+        if (!StagesAllWeights || Model?.Vae is not { } asset) return this;
+        lock (_vaeLock)
+        {
+            try
+            {
+                FileInfo file = new(ModelDownloader.TargetPath(asset));
+                if (!file.Exists)
+                {
+                    _resolvedVae = null;
+                    return this;
+                }
+                if (_resolvedVae is { } cached && cached.Path == file.FullName
+                    && cached.Length == file.Length && cached.Written == file.LastWriteTimeUtc)
+                    return cached.Profile;
+
+                _resolvedVae = null;
+                long length = file.Length;
+                DateTime written = file.LastWriteTimeUtc;
+                GroupedInt8Header header = GroupedInt8HeaderView.Apply(file.FullName, CheckpointHeader.Read(file.FullName));
+                CheckpointWeightInventory vae = CheckpointWeightInventory.FromFiles(
+                    [(header.Descriptors.Values, MemoryComponent.Vae, header.DecodedWeights)]);
+                file.Refresh();
+                if (!file.Exists || file.Length != length || file.LastWriteTimeUtc != written || !vae.Has(MemoryComponent.Vae))
+                    return this;
+                CheckpointMemoryProfile resolved = new(FamilyId, DefaultFrames, Capabilities, Checkpoint,
+                    TextEncoder, vae, Model, HostModel, HostCheckpoint) { DitStages = this.DitStages };
+                _resolvedVae = (file.FullName, file.Length, file.LastWriteTimeUtc, resolved);
+                return resolved;
+            }
+            catch (Exception unreadable) when (unreadable is not (OperationCanceledException or OutOfMemoryException))
+            {
+                Core.Logging.Logs.Debug($"[HostMemory] Cannot size staged VAE '{asset.FileName}': {unreadable.Message}");
+                return this;
+            }
         }
     }
 
@@ -162,6 +214,16 @@ internal sealed class CheckpointMemoryProfile
         phases.Add(new MemoryPhase(MemoryComponent.Denoiser, denoiserBytes, denoiserActivation,
             Checkpoint.DenoiserStreamFloorBytes(supportsResidentQuant, StreamWindowBlocks, Model?.DenoiserLoadedDType), streamable));
         long vaeBytes = ComponentBytes(MemoryComponent.Vae, Vae, supportsResidentQuant);
+        if (request.WanExperts is { } pair)
+        {
+            if (pair.Missing is null)
+            {
+                denoiserBytes = pair.DeviceBytes;
+                // LoadWanVae retains the encoder and decoder in F32.
+                vaeBytes = Vae?.StagedBytes(MemoryComponent.Vae, DType.F32) ?? vaeBytes;
+            }
+            phases[^1] = new MemoryPhase(MemoryComponent.Denoiser, denoiserBytes, denoiserActivation, 0, false);
+        }
         phases.Add(new MemoryPhase(MemoryComponent.Vae, vaeBytes, decodeActivation, 0, false));
 
         return new MemoryEstimate
@@ -178,14 +240,14 @@ internal sealed class CheckpointMemoryProfile
     /// <remarks>Each text encoder's token embedding is counted as an F32 copy, which the encoder loaders make. The denoiser's copies
     /// come from the recipe's <see cref="HostMemoryModel"/>; a family that declares none is counted with its denoiser mapped.</remarks>
     /// <param name="keepsNvfp4Packed">Whether the device multiplies NVFP4 natively, so the text encoder's groups stay packed file views.</param>
-    public HostMemoryEstimate HostEstimate(bool streamed, bool keepsNvfp4Packed = false)
+    public HostMemoryEstimate HostEstimate(bool streamed, bool keepsNvfp4Packed = false, WanExpertPair? pair = null)
     {
         List<HostMemoryPart> parts = [];
         if (Model?.StagedWeightType is DType target)
         {
             void Stage(string name, MemoryComponent component, CheckpointWeightInventory? side)
             {
-                CheckpointWeightInventory? source = HostCheckpoint.Has(component) ? HostCheckpoint : side;
+                CheckpointWeightInventory? source = ComponentSource(component, HostCheckpoint, side);
                 if (source is not null)
                     parts.Add(new HostMemoryPart(name, source.StagedBytes(component, target), source.StoredBytes(component)));
             }
@@ -204,7 +266,12 @@ internal sealed class CheckpointMemoryProfile
         (long ditOwned, long ditMapped) = HostCheckpoint.HostBytes(MemoryComponent.Denoiser, HostModel?.DenoiserCopiedAs,
             HostModel?.DenoiserNvfp4As, embeddingToF32: false);
         bool firm = HostModel?.Refuses == true;
-        parts.Add(new HostMemoryPart("denoiser", ditOwned, ditMapped, firm));
+        if (pair is { Missing: null })
+        {
+            parts.Add(pair.High);
+            parts.Add(pair.Low);
+        }
+        else parts.Add(new HostMemoryPart("denoiser", ditOwned, ditMapped, firm));
         CheckpointWeightInventory? encoder = HostCheckpoint.Has(MemoryComponent.TextEncoder) ? HostCheckpoint : TextEncoder;
         if (encoder is not null)
         {
@@ -216,7 +283,20 @@ internal sealed class CheckpointMemoryProfile
         if (vae is not null)
         {
             (long owned, long mapped) = vae.HostBytes(MemoryComponent.Vae, null, null, embeddingToF32: false);
+            if (pair is { Missing: null })
+            {
+                // The VAE source remains open beside LoadWanVae's converted tensors.
+                (owned, _) = vae.HostBytes(MemoryComponent.Vae, static _ => DType.F32, null, embeddingToF32: false);
+            }
             parts.Add(new HostMemoryPart("VAE", owned, mapped));
+        }
+        long stagedPeak = 0;
+        if (pair is { Missing: null })
+        {
+            long retained = parts.Sum(static part => part.OwnedBytes);
+            stagedPeak = Math.Max(retained, pair.ConversionPeak);
+            if (stagedPeak > retained)
+                parts.Add(new HostMemoryPart("patch conversion overlap", stagedPeak - retained, 0));
         }
         parts.Add(new HostMemoryPart("runtime", HostRuntimeBytes, 0));
         if (streamed && HostCheckpoint.DenoiserBlockCount > 0 && HostCheckpoint.StoredBytes(MemoryComponent.Denoiser) is > 0 and long stored)
@@ -230,14 +310,21 @@ internal sealed class CheckpointMemoryProfile
             OwnedBytes = parts.Sum(part => part.OwnedBytes),
             MappedBytes = parts.Sum(part => part.MappedBytes),
             Declared = HostModel is not null,
+            StagedBytes = stagedPeak,
             Parts = parts,
         };
     }
 
-    /// <summary>A component's bytes: bundled in the checkpoint when it carries one, else the recipe's side model.</summary>
+    /// <summary>For staged recipes the converter determines whether an external VAE is required.
+    /// Generic prefix matching can see VAE-like keys that the converter skips.</summary>
+    private CheckpointWeightInventory? ComponentSource(MemoryComponent component, CheckpointWeightInventory checkpoint,
+        CheckpointWeightInventory? side) =>
+        (component == MemoryComponent.Vae && StagesAllWeights && Model?.Vae is not null) || !checkpoint.Has(component)
+            ? side : checkpoint;
+
     private long ComponentBytes(MemoryComponent component, CheckpointWeightInventory? side, Func<DType, bool> quant)
     {
-        CheckpointWeightInventory? source = Checkpoint.Has(component) ? Checkpoint : side;
+        CheckpointWeightInventory? source = ComponentSource(component, Checkpoint, side);
         if (source is null) return 0;
         return Model?.StagedWeightType is DType target ? source.StagedBytes(component, target) : source.ResidentBytes(component, quant);
     }
@@ -281,7 +368,8 @@ internal sealed class CheckpointMemoryProfile
         }
         return new CheckpointMemoryProfile(familyId, defaultFrames, capabilities, checkpoint,
             SideInventory(model?.TextEncoder, MemoryComponent.TextEncoder),
-            SideInventory(model?.Vae is null ? null : SideModelSet.Of(model.Vae), MemoryComponent.Vae), model, hostModel, ShardSet(layout) ?? checkpoint)
+            SideInventory(model?.Vae is null || model.StagedWeightType is not null ? null : SideModelSet.Of(model.Vae),
+                MemoryComponent.Vae), model, hostModel, ShardSet(layout) ?? checkpoint)
         {
             DitStages = !video && layout.Kind == ModelLayoutKind.SingleFile && capabilities.HasFlag(MemoryCapabilities.DitSharding)
                 ? DitStageProfile.Read(familyId, representative) : null,
