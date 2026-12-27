@@ -18,6 +18,9 @@ public sealed record HostMemoryFit
     /// <summary>Known generation allocations for a mesh request, separate from checkpoint loading.</summary>
     public MeshWorkspaceBudget? Mesh { get; init; }
 
+    /// <summary>Known extra CPU buffers for mesh part segmentation, separate from model loading.</summary>
+    public SegmentationWorkspaceBudget? Segmentation { get; init; }
+
     /// <summary>A one-line, user-facing explanation that names the requirement.</summary>
     public required string Reason { get; init; }
 }

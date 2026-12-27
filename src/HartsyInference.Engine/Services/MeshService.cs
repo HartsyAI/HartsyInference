@@ -37,7 +37,7 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
     private readonly Dictionary<string, CoLa3DPipeline> _scenePipelines = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, UniRigPipeline> _rigPipelines = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, HunyuanPaintLoader> _paintPipelines = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, P3SamPipeline> _partPipelines = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, LoadedPart> _partPipelines = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     private readonly Dictionary<string, XPartPipeline> _xpartPipelines = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Hunyuan3DOmniPipeline> _omniPipelines = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, HairDeckRuntime> _hairDecks = new(StringComparer.OrdinalIgnoreCase);
@@ -50,6 +50,16 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
 
     /// <summary>Creates the service bound to its owning engine.</summary>
     internal MeshService(InferenceEngine engine) => _engine = engine;
+
+    /// <summary>Apply placement first. A CPU shape or segmentation pipeline has no device allocations
+    /// against a GPU-only cap or reserve, but still has to respect every host restriction.</summary>
+    internal static MemoryPolicy ForMeshBackend(string id, MemoryPolicy memory, bool cpu) =>
+        cpu && (id == MeshModelIds.P3Sam || MeshModelIds.Hunyuan3D.Contains(id))
+            ? memory with { VramLimit = null, VramReserve = null }
+            : memory;
+
+    private MemoryPolicy RunMemory(string id, MeshRequest request) =>
+        ForMeshBackend(id, MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory), _engine.Backend.Device.IsCpu);
 
     /// <inheritdoc/>
     public async Task<MeshResult> GenerateAsync(ModelSpec spec, MeshRequest request, IProgress<StepPreview>? progress = null, CancellationToken cancel = default)
@@ -226,7 +236,7 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
         foreach (KeyValuePair<string, CoLa3DPipeline> e in _scenePipelines) yield return (SceneKind, e.Key, e.Value);
         foreach (KeyValuePair<string, UniRigPipeline> e in _rigPipelines) yield return (RigKind, e.Key, e.Value);
         foreach (KeyValuePair<string, HunyuanPaintLoader> e in _paintPipelines) yield return (PaintKind, e.Key, e.Value);
-        foreach (KeyValuePair<string, P3SamPipeline> e in _partPipelines) yield return (PartKind, e.Key, e.Value);
+        foreach (KeyValuePair<string, LoadedPart> e in _partPipelines) yield return (PartKind, e.Key, e.Value);
         foreach (KeyValuePair<string, Hunyuan3DOmniPipeline> e in _omniPipelines) yield return (OmniKind, e.Key, e.Value);
         foreach (KeyValuePair<string, HairDeckRuntime> e in _hairDecks) yield return ("hairdeck", e.Key, e.Value);
         foreach (KeyValuePair<string, Trellis2Runtime> e in _trellis2) yield return ("trellis2", e.Key, e.Value);
@@ -280,12 +290,12 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
     private Task<MeshResult> GenerateRawAsync(string id, ModelSpec spec, MeshRequest request, IProgress<StepPreview>? progress, CancellationToken cancel)
     {
         MeshRequestValidator.Validate(id, request, MatterAvailable());
-        if (request.Memory is not null || _engine.MemoryPolicy is not null || MeshModelIds.Hunyuan3D.Contains(id))
+        if (request.Memory is not null || _engine.MemoryPolicy is not null || MeshModelIds.Hunyuan3D.Contains(id)
+            || id == MeshModelIds.P3Sam && spec.LocalPath is not null)
         {
             cancel.ThrowIfCancellationRequested();
             MemoryEstimationService planner = (MemoryEstimationService)_engine.MemoryEstimation;
-            MemoryFit fit = planner.AssessMesh(spec, request, request.Vram);
-            bool bounded = planner.RequiresMeshFit(request.Memory);
+            MemoryFit fit = planner.AssessMesh(spec, request, request.Vram, out bool bounded);
             if (fit.Host?.Load?.BlockedByReservation == true)
                 throw new OutOfHostMemoryException(fit.Reason) { BlockedByReservation = true };
             if (fit.Verdict == MemoryFitVerdict.Infeasible && (fit.Host is not null || bounded))
@@ -350,7 +360,7 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
                     using IDisposable? device = loaded.ShapeGate is null ? null : MeshDeviceLease.Acquire(_engine.Backend, cancel);
                     Hunyuan3DHostProfile? retained = loaded.ShapeProfile;
                     using MemoryReservation? workspace = retained?.Reserve(_engine.HostMemoryProbe(),
-                        MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory), cancel, cached: true,
+                        RunMemory(id, request), cancel, cached: true,
                         workspace: retained?.Workspace(request.GridResolution, _engine.Backend.Device.IsCpu,
                             EngineKnobs.Hy3dVaeChunk.Value, cached: true));
                     if (views is not null)
@@ -487,12 +497,29 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
             () =>
             {
                 cancel.ThrowIfCancellationRequested();
-                P3SamPipeline pipeline = GetOrLoadPart(spec, id);
-                P3SamResult result = pipeline.Generate(input, MeshSeed.ForSampler(request.Seed), onProgress: p =>
+                MemoryPolicy memory = RunMemory(id, request);
+                LoadedPart loaded = GetOrLoadPart(spec, id, memory, cancel);
+                P3SamResult result;
+                loaded.Gate.Wait(cancel);
+                try
                 {
-                    cancel.ThrowIfCancellationRequested();
-                    progress?.Report(MeshProgress.Plain(p.Step, p.TotalSteps));
-                }, cancel: cancel);
+                    using IDisposable device = MeshDeviceLease.Acquire(_engine.Backend, cancel);
+                    ((MemoryEstimationService)_engine.MemoryEstimation).RecheckPartDevice(request, memory);
+                    // The retained weights already reduce live room. Recheck only incremental work
+                    // after any wait behind this pipeline or another user of its device.
+                    using MemoryReservation? workspace = loaded.Profile.Reserve(_engine.HostMemoryProbe(),
+                        memory, cancel, cached: true, cpu: _engine.Backend.Device.IsCpu);
+                    result = loaded.Pipeline.GenerateWithHeadTracking(input, MeshSeed.ForSampler(request.Seed),
+                        P3SamHostProfile.TrackHeadBuffers(workspace), onProgress: p =>
+                        {
+                            cancel.ThrowIfCancellationRequested();
+                            progress?.Report(MeshProgress.Plain(p.Step, p.TotalSteps));
+                        }, cancel: cancel);
+                }
+                finally
+                {
+                    loaded.Gate.Release();
+                }
                 MeshPart[] parts = [.. result.PartIds.Select((partId, i) => new MeshPart(partId, result.Boxes[i], result.FaceCounts[i]))];
                 return new MeshResult { Data = result.Glb, Format = "glb", Parts = parts };
             },
@@ -668,8 +695,58 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
         }
     }
 
+    /// <summary>The run counter keeps both the pipeline and its generation gate alive while a request waits.</summary>
+    private sealed class LoadedPart(P3SamPipeline pipeline, P3SamHostProfile profile) : IDisposable
+    {
+        public P3SamPipeline Pipeline { get; } = pipeline;
+        public P3SamHostProfile Profile { get; } = profile;
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+
+        public void Dispose()
+        {
+            try { Pipeline.Dispose(); }
+            finally { Gate.Dispose(); }
+        }
+    }
+
+    /// <summary>Preview the same checkpoint as the loader, using the retained representation on a cache hit.</summary>
+    internal (P3SamHostProfile Profile, bool Cached)? PartLoad(ModelSpec spec)
+    {
+        if (spec.LocalPath is not string localPath) return null;
+        try
+        {
+            string path = PartCheckpoint(localPath);
+            lock (_gate)
+            {
+                if (_partPipelines.TryGetValue(path, out LoadedPart? loaded))
+                    return (loaded.Profile, true);
+            }
+            return (ReadPartProfile(path), false);
+        }
+        catch (FileNotFoundException)
+        {
+            return null;
+        }
+    }
+
+    private static P3SamHostProfile ReadPartProfile(string path)
+    {
+        try
+        {
+            // The executor requires segmentation heads. A valid but unrelated safetensors
+            // file cannot be treated as an unprofiled P3-SAM model.
+            return P3SamHostProfile.Read(path) ?? throw new HartsyInferenceException("Missing P3-SAM segmentation heads.");
+        }
+        catch (Exception ex) when (ex is not FileNotFoundException && (ex is IOException or UnauthorizedAccessException
+            or FormatException or OverflowException or System.Text.Json.JsonException or UnsupportedModelException
+            || ex.GetType() == typeof(HartsyInferenceException)))
+        {
+            throw new MeshCheckpointReadException(ex, p3Sam: true);
+        }
+    }
+
     /// <summary>Returns the cached P3-SAM pipeline for <paramref name="spec"/>: <c>p3sam.safetensors</c>, given directly or found in the folder it was given as.</summary>
-    private P3SamPipeline GetOrLoadPart(ModelSpec spec, string id)
+    private LoadedPart GetOrLoadPart(ModelSpec spec, string id, MemoryPolicy memory, CancellationToken cancel)
     {
         if (spec.LocalPath is null)
         {
@@ -679,15 +756,19 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
         string path = PartCheckpoint(spec.LocalPath);
         lock (_gate)
         {
-            if (_partPipelines.TryGetValue(path, out P3SamPipeline? cached))
+            if (_partPipelines.TryGetValue(path, out LoadedPart? cached))
             {
                 return cached;
             }
             try
             {
-                P3SamPipeline pipeline = new(_engine.Backend, path);
-                _partPipelines[path] = pipeline;
-                return pipeline;
+                cancel.ThrowIfCancellationRequested();
+                P3SamHostProfile profile = ReadPartProfile(path);
+                using MemoryReservation? lease = profile.Reserve(_engine.HostMemoryProbe(),
+                    memory, cancel, cached: false, cpu: _engine.Backend.Device.IsCpu);
+                LoadedPart loaded = new(new P3SamPipeline(_engine.Backend, path), profile);
+                _partPipelines[path] = loaded;
+                return loaded;
             }
             catch (Exception ex)
             {
@@ -696,6 +777,9 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
             }
         }
     }
+
+    internal const string MissingPartCheckpoint =
+        "No P3-SAM checkpoint was found in the supplied folder. Supply p3sam.safetensors or a folder containing it directly or under p3sam/.";
 
     // The checkpoint file: the path itself when it is a file, else p3sam.safetensors in the folder or in its p3sam/ subfolder.
     internal static string PartCheckpoint(string localPath)
@@ -711,7 +795,7 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
                 return Path.GetFullPath(candidate);
             }
         }
-        throw new FileNotFoundException($"No {P3SamPipeline.Checkpoint} in '{localPath}'.", Path.Combine(localPath, P3SamPipeline.Checkpoint));
+        throw new FileNotFoundException(MissingPartCheckpoint);
     }
 
     /// <summary>Texturing: one GLB holding the input mesh with a baked PBR material painted from the reference image. <see cref="MeshRequest.Steps"/> is the sampler step
@@ -1346,7 +1430,7 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
                     Hunyuan3DHostProfile? profile = Hunyuan3DHostProfile.ReadForAdmission(files);
                     // Matting, a wait behind another loader or a changed checkpoint can invalidate the preview.
                     using MemoryReservation? lease = profile?.Reserve(_engine.HostMemoryProbe(),
-                        MemoryPolicy.Resolve(_engine.MemoryPolicy, request.Memory), cancel, cached: false,
+                        RunMemory(id, request), cancel, cached: false,
                         workspace: profile?.Workspace(request.GridResolution, _engine.Backend.Device.IsCpu,
                             EngineKnobs.Hy3dVaeChunk.Value, cached: false));
                     Hunyuan3DShapePipeline hunyuan = Hunyuan3DShapePipeline.LoadFromFiles(_engine.Backend, files);
@@ -1495,7 +1579,7 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
         List<CoLa3DPipeline> scenePipelines;
         List<UniRigPipeline> rigPipelines;
         List<HunyuanPaintLoader> paintPipelines;
-        List<P3SamPipeline> partPipelines;
+        List<LoadedPart> partPipelines;
         List<Hunyuan3DOmniPipeline> omniPipelines;
         List<HairDeckRuntime> hairDecks;
         List<Trellis2Runtime> trellis2Runtimes;
@@ -1535,7 +1619,7 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
                 pipeline.Dispose();
             foreach (HunyuanPaintLoader loader in paintPipelines)
                 loader.Dispose();
-            foreach (P3SamPipeline pipeline in partPipelines)
+            foreach (LoadedPart pipeline in partPipelines)
                 pipeline.Dispose();
             foreach (Hunyuan3DOmniPipeline pipeline in omniPipelines)
                 pipeline.Dispose();

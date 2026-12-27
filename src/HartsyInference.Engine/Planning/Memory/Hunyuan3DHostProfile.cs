@@ -56,12 +56,7 @@ internal readonly record struct Hunyuan3DHostProfile(long MappedBytes, long Owne
                 + $" more during {workspace.Phase}.";
         }
         reason += " Activation, mesh extraction and GPU peaks are unknown.";
-        if ((!cached || workspace is not null) && machine.LoadRoom(memory.AllowsStorage) is null)
-            reason += " Available RAM is unknown. Check host memory telemetry before loading.";
-        if (RecipeMemoryAdmission.HostBound(memory)) reason += " The requested host memory policy cannot be guaranteed.";
-        if (memory.VramLimitBytes.HasValue || memory.VramReserveBytes.HasValue)
-            reason += " The requested device memory policy cannot be guaranteed.";
-        MemoryFit fit = RecipeMemoryAdmission.PreviewHostLoad(machine, memory, tier, WeightsEstimate, reason, cached);
+        MemoryFit fit = Admission(workspace).Preview(machine, memory, tier, cached, reason);
         if (workspace is null) return fit;
         HostMemoryFit host = fit.Host! with { Mesh = workspace };
         if (FieldOnly)
@@ -77,76 +72,22 @@ internal readonly record struct Hunyuan3DHostProfile(long MappedBytes, long Owne
                 },
             };
         }
-        if (fit.Verdict != MemoryFitVerdict.Infeasible)
-        {
-            try
-            {
-                RecipeMemoryAdmission.ValidateClaims(Claims(machine, memory, cached, workspace),
-                    (host.Load!.PendingBytes, host.Load.PendingCommitBytes));
-            }
-            catch (OutOfHostMemoryException failure)
-            {
-                reason = WorkspaceReason(workspace, failure);
-                host = host with
-                {
-                    Verdict = HostMemoryVerdict.Infeasible,
-                    Reason = reason,
-                    Load = host.Load! with { BlockedByReservation = failure.BlockedByReservation },
-                };
-                return fit with { Host = host, Verdict = MemoryFitVerdict.Infeasible, Reason = reason };
-            }
-            catch (NotSupportedException missing)
-            {
-                host = host with { Reason = missing.Message };
-                return fit with { Host = host, Reason = missing.Message };
-            }
-        }
         return fit with { Host = host };
     }
 
-    private List<MemoryClaim> Claims(HostMemoryReading machine, MemoryPolicy memory, bool cached, MeshWorkspaceBudget? workspace)
+    private MeshHostAdmission Admission(MeshWorkspaceBudget? workspace)
     {
-        List<MemoryClaim> claims = RecipeMemoryAdmission.HostClaims(machine, memory, cached, WeightsEstimate, streamed: false);
-        if (workspace is null) return claims;
-        // A cap includes the retained weights on a hit. Current free readings already exclude them.
-        long full = checked(OwnedBytes + workspace.WorkspaceBytes);
-        if (memory.RamLimitBytes is long limit && full > limit)
-            throw new OutOfHostMemoryException(MemoryReservation.LimitReason("Host RAM", full, limit, loadOnly: true), full, limit, limit);
-        long? available = machine.LoadRoom(memory.AllowsStorage) is long free ? Math.Max(0, free - (memory.RamReserveBytes ?? 0)) : null;
-        if (available is null && RecipeMemoryAdmission.HostBound(memory))
-            throw new NotSupportedException("Available RAM is unknown. Cannot enforce the requested host budget.");
-        return [new MemoryClaim("host", workspace.RequiredBytes, available),
-            new MemoryClaim("commit", workspace.RequiredBytes, machine.AvailableCommitBytes)];
+        string? phase = workspace is null ? null : $"{workspace.Phase} minimum for grid {workspace.GridResolution}"
+            + (FieldOnly ? " (scalar field only, private weight costs are unknown)" : "");
+        return new MeshHostAdmission("Hunyuan3D", WeightsEstimate, workspace?.WorkspaceBytes ?? 0, phase, UnknownDevicePeak: true);
     }
 
-    private string WorkspaceReason(MeshWorkspaceBudget workspace, Exception failure) =>
-        $"The {workspace.Phase} minimum for grid {workspace.GridResolution} exceeds the budget. {failure.Message}"
-        + (FieldOnly ? " Only the scalar field is included. Private weight costs are unknown." : "");
-
-    /// <summary>Reserve the load plus its known generation window before conversion, then only the
-    /// incremental window on a fresh reading after the weights are resident and the run gate is held.</summary>
     internal MemoryReservation? Reserve(HostMemoryReading machine, MemoryPolicy memory, CancellationToken cancel,
         bool cached = false, MeshWorkspaceBudget? workspace = null)
     {
         cancel.ThrowIfCancellationRequested();
         if (FieldOnly) workspace ??= Workspace(0, false, null, cached);
-        try
-        {
-            List<MemoryClaim> claims = Claims(machine, memory, cached, workspace);
-            if (RecipeMemoryAdmission.HostBound(memory))
-            {
-                RecipeMemoryAdmission.ValidateClaims(claims);
-                throw new NotSupportedException("The full Hunyuan3D generation peak is unknown. The requested host memory policy cannot be guaranteed.");
-            }
-            if (memory.VramLimitBytes.HasValue || memory.VramReserveBytes.HasValue)
-                throw new NotSupportedException("The Hunyuan3D GPU peak is unknown. The requested device memory policy cannot be guaranteed.");
-            return claims.Count == 0 ? null : MemoryReservation.Acquire(claims, cancel);
-        }
-        catch (OutOfHostMemoryException failure) when (workspace is not null)
-        {
-            throw new OutOfHostMemoryException(WorkspaceReason(workspace, failure), failure.RequiredBytes,
-                failure.TotalBytes, failure.AvailableBytes ?? 0) { BlockedByReservation = failure.BlockedByReservation };
-        }
+        return Admission(workspace).Reserve(machine, memory, cancel, cached);
     }
 
     internal static Hunyuan3DHostProfile? Read(string path, string? flashVdmVaeDir)

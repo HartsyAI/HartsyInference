@@ -1,0 +1,90 @@
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Vram;
+
+namespace HartsyInference.Engine.Planning.Memory;
+
+/// <summary>Host admission for mesh loaders that retain their private weights during generation.
+/// The caps count the whole run. Live readings already exclude cached weights. The load and the
+/// subsequent run acquire the same claims, using fresh free readings and cache state each time.</summary>
+internal readonly record struct MeshHostAdmission(string Model, HostMemoryEstimate Weights, long WorkspaceBytes,
+    string? Phase, bool UnknownDevicePeak)
+{
+    internal MemoryFit Preview(HostMemoryReading machine, MemoryPolicy memory, VramTier tier, bool cached, string reason)
+    {
+        if ((!cached || WorkspaceBytes > 0) && machine.LoadRoom(memory.AllowsStorage) is null)
+            reason += " Available RAM is unknown. Check host memory telemetry before loading.";
+        if (RecipeMemoryAdmission.HostBound(memory)) reason += " The requested host memory policy cannot be guaranteed.";
+        if (UnknownDevicePeak && (memory.VramLimitBytes.HasValue || memory.VramReserveBytes.HasValue))
+            reason += " The requested device memory policy cannot be guaranteed.";
+        MemoryFit fit = RecipeMemoryAdmission.PreviewHostLoad(machine, memory, tier, Weights, reason, cached);
+        if (WorkspaceBytes == 0) return fit;
+
+        HostMemoryFit host = fit.Host!;
+        HostLoadBudget load = host.Load!;
+        try
+        {
+            // Share the exact pending snapshot with the weight forecast, including the retryable flag.
+            RecipeMemoryAdmission.ValidateClaims(Claims(machine, memory, cached), (load.PendingBytes, load.PendingCommitBytes));
+            return fit;
+        }
+        catch (OutOfHostMemoryException failure)
+        {
+            reason = RefusalReason(failure);
+            host = host with
+            {
+                Verdict = HostMemoryVerdict.Infeasible,
+                Reason = reason,
+                Load = load with { BlockedByReservation = failure.BlockedByReservation },
+            };
+            return fit with { Host = host, Verdict = MemoryFitVerdict.Infeasible, Reason = reason };
+        }
+        catch (NotSupportedException missing)
+        {
+            return fit with { Host = host with { Reason = missing.Message }, Reason = missing.Message };
+        }
+    }
+
+    private List<MemoryClaim> Claims(HostMemoryReading machine, MemoryPolicy memory, bool cached)
+    {
+        if (WorkspaceBytes == 0)
+            return RecipeMemoryAdmission.HostClaims(machine, memory, cached, Weights, streamed: false);
+        // Check the entire known phase before testing live room, even if the cap is below
+        // the weights alone. Warm runs still retain the weights, but need no second copy.
+        RecipeMemoryAdmission.CheckHostLimit(Weights with { CpuWorkspaceBytes = WorkspaceBytes }, memory, streamed: false, cached);
+        long full = checked(Weights.OwnedBytes + WorkspaceBytes);
+        long? available = machine.LoadRoom(memory.AllowsStorage) is long free ? Math.Max(0, free - (memory.RamReserveBytes ?? 0)) : null;
+        if (available is null && RecipeMemoryAdmission.HostBound(memory))
+            throw new NotSupportedException("Available RAM is unknown. Cannot enforce the requested host budget.");
+        long required = cached ? WorkspaceBytes : full;
+        return [new MemoryClaim("host", required, available),
+            new MemoryClaim("commit", required, machine.AvailableCommitBytes)];
+    }
+
+    private string RefusalReason(Exception failure) => Phase is null ? failure.Message
+        : $"The {Phase} exceeds the budget. {failure.Message}";
+
+    internal MemoryReservation? Reserve(HostMemoryReading machine, MemoryPolicy memory, CancellationToken cancel, bool cached)
+    {
+        cancel.ThrowIfCancellationRequested();
+        try
+        {
+            List<MemoryClaim> claims = Claims(machine, memory, cached);
+            if (RecipeMemoryAdmission.HostBound(memory))
+            {
+                RecipeMemoryAdmission.ValidateClaims(claims);
+                throw new NotSupportedException($"The full {Model} generation peak is unknown. The requested host memory policy cannot be guaranteed.");
+            }
+            if (UnknownDevicePeak && (memory.VramLimitBytes.HasValue || memory.VramReserveBytes.HasValue))
+            {
+                RecipeMemoryAdmission.ValidateClaims(claims);
+                throw new NotSupportedException($"The {Model} GPU peak is unknown. The requested device memory policy cannot be guaranteed.");
+            }
+            return claims.Count == 0 ? null : MemoryReservation.Acquire(claims, cancel);
+        }
+        catch (OutOfHostMemoryException failure) when (Phase is not null)
+        {
+            throw new OutOfHostMemoryException(RefusalReason(failure), failure.RequiredBytes,
+                failure.TotalBytes, failure.AvailableBytes ?? 0) { BlockedByReservation = failure.BlockedByReservation };
+        }
+    }
+}

@@ -453,18 +453,20 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         return new MeshRequest { Memory = request.Memory, GridResolution = request.GridResolution };
     }
 
-    internal bool RequiresMeshFit(MemoryPolicy? request)
-    {
-        MemoryPolicy limits = MemoryPolicy.Resolve(_engine.MemoryPolicy, request);
-        return limits.VramLimitBytes.HasValue || limits.VramReserveBytes.HasValue || RecipeMemoryAdmission.HostBound(limits);
-    }
+    internal MemoryFit AssessMesh(ModelSpec spec, MeshRequest request, VramOverrides? vram = null) =>
+        AssessMesh(spec, request, vram, out _);
 
-    /// <summary>Whether a 3D request fits this engine's device by the peak recorded for it: <see cref="MemoryFitVerdict.Unknown"/> when the model has no recorded peak or the device reports no memory.</summary>
-    internal MemoryFit AssessMesh(ModelSpec spec, MeshRequest request, VramOverrides? vram = null)
+    /// <summary>Check host and device separately. A partial host profile leaves the overall peak unknown,
+    /// but a GPU-only constraint can still be checked against the recorded device peak.</summary>
+    internal MemoryFit AssessMesh(ModelSpec spec, MeshRequest request, VramOverrides? vram, out bool requiresFit)
     {
         string id = MeshService.IdOf(spec);
         MemoryPolicy limits = _engine.ResolvePrimaryMemory(request.Memory);
         IBackend backend = _engine.Backend;
+        limits = MeshService.ForMeshBackend(id, limits, backend.Device.IsCpu);
+        bool hostBound = RecipeMemoryAdmission.HostBound(limits);
+        bool deviceBound = limits.VramLimitBytes.HasValue || limits.VramReserveBytes.HasValue;
+        requiresFit = deviceBound || hostBound;
         VramTier tier = VramPolicyRegistry.Resolve(backend, vram).Tier;
         bool constrained = request.Memory is not null || _engine.MemoryPolicy is not null;
         if (constrained) MemoryDevices.ValidatePlacement(limits, _engine.PlacementSelector, _engine.Placement);
@@ -475,7 +477,45 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             return shape.Profile.Preview(_engine.HostMemoryProbe(), limits, tier, shape.Cached,
                 shape.Profile.Workspace(request.GridResolution, backend.Device.IsCpu, EngineKnobs.Hy3dVaeChunk.Value, shape.Cached));
         }
+        if (id == MeshModelIds.P3Sam && ((MeshService)_engine.Mesh).PartLoad(spec) is { } part)
+        {
+            if (constrained) MeshMemoryProfile.ValidatePolicy(limits, hostLoad: true);
+            MemoryFit host = part.Profile.Preview(_engine.HostMemoryProbe(), limits, tier, part.Cached, backend.Device.IsCpu);
+            if (backend.Device.IsCpu) return host;
+            MemoryFit device = MeshDeviceFit(id, request, limits, backend, tier);
+            if (device.Verdict == MemoryFitVerdict.Resident) requiresFit = hostBound;
+            return PartFit(host, device, deviceBound);
+        }
         if (constrained) MeshMemoryProfile.ValidatePolicy(limits);
+        return MeshDeviceFit(id, request, limits, backend, tier);
+    }
+
+    /// <summary>The recorded whole-card peak is advisory on Auto. Attaching a host lower bound
+    /// must not turn a sample from another card into a mandatory device allocation.</summary>
+    internal static MemoryFit PartFit(MemoryFit host, MemoryFit device, bool deviceBound)
+    {
+        if (host.Verdict == MemoryFitVerdict.Infeasible)
+            return host with { Estimate = device.Estimate, CapacityBytes = device.CapacityBytes };
+        return device with
+        {
+            Host = host.Host,
+            Verdict = deviceBound && device.Verdict == MemoryFitVerdict.Infeasible
+                ? MemoryFitVerdict.Infeasible : MemoryFitVerdict.Unknown,
+            Reason = $"{device.Reason} {host.Reason}",
+        };
+    }
+
+    /// <summary>Called under the pipeline and device gates, after the cold load and any wait.</summary>
+    internal void RecheckPartDevice(MeshRequest request, MemoryPolicy memory)
+    {
+        if (memory.VramLimitBytes is null && memory.VramReserveBytes is null || !_engine.Backend.Device.IsGpu) return;
+        MemoryFit device = MeshDeviceFit(MeshModelIds.P3Sam, request, memory, _engine.Backend, VramTier.Auto);
+        if (device.Verdict == MemoryFitVerdict.Infeasible) throw new HartsyInferenceException(device.Reason);
+        if (device.Verdict == MemoryFitVerdict.Unknown) throw new NotSupportedException(device.Reason);
+    }
+
+    private MemoryFit MeshDeviceFit(string id, MeshRequest request, MemoryPolicy limits, IBackend backend, VramTier tier)
+    {
         MemoryEstimate? estimate = MeshMemoryProfile.Estimate(id, request);
         if (estimate is null)
         {
