@@ -5,7 +5,7 @@ using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.API.Endpoints;
 
-/// <summary>Preview a local checkpoint using the native text request or image and video generation dimensions.</summary>
+/// <summary>Preview a local checkpoint using the native text request or workload dimensions.</summary>
 public sealed class MemoryPlanRequest
 {
     /// <summary>Local model path or catalog id.</summary>
@@ -38,6 +38,9 @@ public sealed class MemoryPlanRequest
     /// <summary>Frame count or the model default.</summary>
     public int? Frames { get; init; }
 
+    /// <summary>Mesh grid resolution. Omit or pass zero to use the model default.</summary>
+    public int? GridResolution { get; init; }
+
     /// <summary>Low-noise expert used by a Wan video request.</summary>
     public string? VideoSwapModel { get; init; }
 
@@ -63,6 +66,8 @@ public sealed class MemoryPlanRequest
             throw new ArgumentException("Image, video and vision previews require width and height.");
         if (VideoSwapModel is not null && (Modality != Modality.Video || string.IsNullOrWhiteSpace(VideoSwapModel)))
             throw new ArgumentException("videoSwapModel requires a video preview and a low-noise model path.");
+        if (GridResolution is not null && (Modality != Modality.Mesh || GridResolution < 0))
+            throw new ArgumentException("gridResolution requires a mesh preview and a nonnegative resolution.");
         if (Width is <= 0 || Height is <= 0 || Frames is <= 0 || Batch <= 0)
             throw new ArgumentException("Preview dimensions and batch must be positive.");
         TextRequest? text = Request is null ? null : Request with { Memory = Request.Memory ?? Memory, Vram = Request.Vram ?? Vram };
@@ -70,6 +75,7 @@ public sealed class MemoryPlanRequest
         {
             Text = text,
             Memory = text?.Memory ?? Memory,
+            GridResolution = GridResolution ?? 0,
             VideoSwapModel = VideoSwapModel,
             Diarization = Diarization,
         };

@@ -31,6 +31,21 @@ public sealed class TextSamplingCliTests
     }
 
     [Fact]
+    public void MeshPreviewForwardsGenerationGridAndDefaults()
+    {
+        ThreeDCommand.Settings run = Parse<ThreeDCommand.Settings>("3d", ["image.png", "--grid", "256"]);
+        MemoryEstimateRequest estimate = Parse<MemoryPlanCommand.Settings>("plan",
+            ["--modality", "mesh", "--grid", "256", "--ram-limit", "8GiB"]).Estimate();
+        Assert.Equal(256, run.Grid);
+        Assert.Equal(run.Grid, estimate.GridResolution);
+        Assert.Equal("8GiB", estimate.Memory!.RamLimit);
+        Assert.Equal(0, new MemoryPlanCommand.Settings { Modality = Modality.Mesh }.Estimate().GridResolution);
+        Assert.Equal(0, new MemoryPlanCommand.Settings { Modality = Modality.Mesh, Grid = 0 }.Estimate().GridResolution);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { Grid = 256 }.Estimate());
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { Modality = Modality.Mesh, Grid = -1 }.Estimate());
+    }
+
+    [Fact]
     public void VideoPreviewForwardsTheSameSwapModelOptionAsGeneration()
     {
         MemoryPlanCommand.Settings video = Parse<MemoryPlanCommand.Settings>("plan",

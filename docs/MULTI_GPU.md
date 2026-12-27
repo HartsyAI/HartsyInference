@@ -74,7 +74,11 @@ hartsy memory plan --modality vision -m dinov3-vitl16 --model-path model.safeten
 hartsy vision image.png -m dinov3-vitl16 --model-path model.safetensors --mode embed --backend cpu --ram-limit 2GiB --ram-reserve 256MiB
 ```
 
-The 3D CLI accepts `--devices`, `--primary-device`, `--vram-limit` and `--vram-reserve`. Native mesh requests can set the same fields in `memory`. The engine checks measured whole-card peaks against explicit device budgets. It refuses unprofiled models when a GPU limit cannot be checked. Mesh loaders cannot enforce host or retention limits yet.
+The 3D CLI accepts `--devices`, `--primary-device`, `--vram-limit`, `--vram-reserve`, `--ram-limit` and `--ram-reserve`. Native mesh generation takes the policy in `request.memory`. Use the same `--grid` on `memory plan --modality Mesh` and `3d` to compare a particular resolution. The HTTP memory preview accepts `gridResolution` and `memory` at the top level. An omitted grid or zero selects the checkpoint default for Hunyuan3D shape models.
+
+For supported Hunyuan3D-2 Flux layouts, `host.load` shows incremental F32 weight copies, RAM, commit and reserve. `host.mesh` sizes the largest known host workspace at the resolved grid. Its required bytes already include cold copies. Compare each phase against the free reading separately. The engine checks again after matting and after waiting for the cached pipeline. A warm run reserves its workspace again. Mapped file pages can be reclaimed and reread.
+
+Auto refuses an impossible minimum and can run when the minimum fits. Unmeasured activations, mesh output and GPU scratch keep the full forecast unknown. A hard budget below a known minimum fails as infeasible. A larger hard budget still fails as unsupported when the full peak is unknown. Other 3D loaders check recorded whole-card peaks where available. Mesh retention and unprofiled limits remain unsupported.
 
 An explicit image or video budget must cover the resident peak if the executor cannot enforce a maximum number of resident blocks. Automatic block streaming remains available. Use the leased generation APIs for explicit unload after generation. Pinned audio sessions cannot honor unload or per-call VRAM budgets. Close the session before changing those settings.
 

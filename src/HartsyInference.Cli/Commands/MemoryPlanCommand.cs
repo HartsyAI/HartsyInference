@@ -69,6 +69,10 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         [CommandOption("--frames")]
         public int? Frames { get; init; }
 
+        [CommandOption("--grid")]
+        [Description("Mesh grid resolution (0 uses the model default).")]
+        public int? Grid { get; init; }
+
         [CommandOption("--swap-model")]
         [Description("The low-noise Wan expert used by the video request.")]
         public string? SwapModel { get; init; }
@@ -99,6 +103,8 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
                 throw new ArgumentException("Image, video and vision previews require --width and --height.");
             if (SwapModel is not null && (Modality != Modality.Video || string.IsNullOrWhiteSpace(SwapModel)))
                 throw new ArgumentException("--swap-model requires a video preview and a low-noise model path.");
+            if (Grid is not null && (Modality != Modality.Mesh || Grid < 0))
+                throw new ArgumentException("--grid requires a mesh preview and a nonnegative resolution.");
             if (Width is <= 0 || Height is <= 0 || Frames is <= 0 || Batch <= 0)
                 throw new ArgumentException("Preview dimensions and batch must be positive.");
             MemoryPolicy? policy = Policy();
@@ -137,6 +143,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             {
                 Text = text,
                 Memory = policy,
+                GridResolution = Grid ?? 0,
                 VideoSwapModel = SwapModel,
             };
         }

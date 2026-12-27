@@ -14,6 +14,16 @@ public sealed class ThreeDCommand : Command<ThreeDCommand.Settings>
     /// <summary>Options for <c>hartsy 3d</c>.</summary>
     public sealed class Settings : DeviceMemoryCliSettings
     {
+        /// <summary>Cap host allocations where supported.</summary>
+        [CommandOption("--ram-limit")]
+        [Description("Maximum host allocation. Hunyuan3D checks the load minimum and refuses hard limits until its generation peak is known.")]
+        public string? RamLimit { get; init; }
+
+        /// <summary>Host memory to leave free.</summary>
+        [CommandOption("--ram-reserve")]
+        [Description("Host reserve. Requires a verified full-generation memory profile.")]
+        public string? RamReserve { get; init; }
+
         /// <summary>Path to the input: a PNG image, or a .obj/.glb mesh for cola3d, unirig, hunyuan3d-part, hunyuan3d-xpart and the paint models.</summary>
         [CommandArgument(0, "<input>")]
         [Description("Input file: a PNG image (triposr, hunyuan3d and its -fast, -turbo and -mini builds, hunyuan3d-omni, trellis, trellis2, pixal3d, sam3d-objects) or a .obj/.glb mesh (cola3d, unirig, hunyuan3d-part, hunyuan3d-xpart, hunyuan3d-paint, hunyuan3d-paint21; the paint models also need --image). trellis2 uses the PNG alpha channel as the cutout when it has one.")]
@@ -254,7 +264,7 @@ public sealed class ThreeDCommand : Command<ThreeDCommand.Settings>
             parameters.Put("quality", settings.Quality);
         string label = CommandRunner.ResolveLabel(spec, settings.Model);
 
-        MemoryPolicy memory = settings.DevicePolicy();
+        MemoryPolicy memory = settings.DevicePolicy() with { RamLimit = settings.RamLimit, RamReserve = settings.RamReserve };
         return CommandRunner.Run(Modality.Mesh, spec, settings.Input, parameters, settings.Backend, settings.Quiet,
             settings.Output, label, showResponseRule: false,
             engineOptions: memory == new MemoryPolicy() ? null : new EngineOptions { Memory = memory });
