@@ -3,8 +3,10 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Moe;
 using HartsyInference.Cuda;
 using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.LLM.Decision;
 using HartsyInference.LLM.Decision.Clef;
 using HartsyInference.LLM.Decision.Nemotron;
@@ -44,8 +46,56 @@ public sealed class DecisionService : IDecisionService, IDisposable
         cancel.ThrowIfCancellationRequested();
         // Under the device gate, like a generation, so neither a load nor a decision runs inside another job's op. A card that is full answers OutOfVramException (a 503) and
         // nothing is swept or evicted: other models' device buffers include state that does not come back from a checkpoint, and the caller can try again when the card has room.
+        MemoryPolicy? policy = _engine.MemoryPolicy is null ? null : _engine.ResolvePrimaryMemory(null);
         IBackend backend = _engine.Backend;
-        return Task.FromResult(_engine.RunUnderDeviceGate(() => Open(dir).Decide(backend, requestJson, cancel)));
+        if (policy is not null)
+        {
+            MemoryDevices.ValidateBackend(backend, policy);
+            bool gguf = IsGguf(dir);
+            bool requireResident = policy.Mode == "gpu" || !policy.AllowsCpuOffload || !policy.AllowsStorage;
+            bool preload = requireResident && backend.Device.IsCuda && !gguf && IsNemotron(dir);
+            ValidateMemory(policy, backend.Device, gguf, preload);
+        }
+        return Task.FromResult(_engine.RunUnderDeviceGate(() =>
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (policy?.Retention != "unload") return Open(dir).Decide(backend, requestJson, cancel);
+
+            // An unload request never publishes an entry that another caller could still be using.
+            IDecisionPipeline transient = Opener(dir, backend);
+            bool completed = false;
+            try
+            {
+                string result = transient.Decide(backend, requestJson, cancel);
+                completed = true;
+                return result;
+            }
+            finally
+            {
+                try { transient.Dispose(); }
+                catch (Exception) when (!completed) { /* Preserve the decision failure or cancellation. */ }
+            }
+        }));
+    }
+
+    /// <summary>Decisions use a single device. Only CUDA Clef-2 GGUF attaches a bounded expert cache.</summary>
+    internal static void ValidateMemory(MemoryPolicy policy, DeviceKind device, bool gguf, bool preload)
+    {
+        if (policy.Mode == "split" || policy.SplitMode is not null || policy.SplitRatios is not null)
+            throw new NotSupportedException("Decision models run on one device. A split is unavailable.");
+        if (policy.RamLimitBytes.HasValue || policy.RamReserveBytes > 0 || policy.PinnedRamLimitBytes.HasValue
+            || device.IsGpu && policy.ConstrainsVram)
+            throw new NotSupportedException(PrimaryModelAdmission.MissingProfile(Modality.Decision));
+
+        bool offload = gguf && device.IsCuda;
+        if (policy.Mode == "offload" && !offload)
+            throw new NotSupportedException("Only a CUDA Clef-2 GGUF decision supports expert offload.");
+        if (offload && (!policy.AllowsCpuOffload || !policy.AllowsCpuCompute || policy.Mode == "gpu"))
+            throw new NotSupportedException("CUDA Clef-2 GGUF decisions require host expert offload and CPU computation for cache misses.");
+        if (!preload && !policy.AllowsStorage)
+            throw new NotSupportedException("This decision model cannot guarantee execution without rereading mapped weights. Storage offload is disabled.");
+        if (device.IsGpu && !preload && (!policy.AllowsCpuOffload || policy.Mode == "gpu"))
+            throw new NotSupportedException("This decision model cannot guarantee GPU-resident weights with CPU offload disabled.");
     }
 
     /// <summary>The cached pipeline of <paramref name="dir"/>.</summary>
@@ -74,13 +124,17 @@ public sealed class DecisionService : IDecisionService, IDisposable
         _models.Clear();
     }
 
-    /// <summary>Picks the backend from the <c>architectures</c> of <c>config.json</c>: <c>NemotronForDecision</c> is Nemotron Decision, a release that carries
-    /// <c>joint_head.safetensors</c> is Clef; any other directory is refused, naming its architecture.</summary>
-    private static IDecisionPipeline Load(string dir, IBackend backend)
+    private static bool IsNemotron(string dir)
     {
         string configPath = Path.Combine(dir, "config.json");
         string[] architectures = File.Exists(configPath) ? HfCheckpointDirectory.ReadArchitectures(File.ReadAllText(configPath)) : [];
-        if (architectures.Contains(NemotronDecisionConfig.Architecture, StringComparer.Ordinal))
+        return architectures.Contains(NemotronDecisionConfig.Architecture, StringComparer.Ordinal);
+    }
+
+    /// <summary>Nemotron Decision preloads the trunk for each read. Clef releases keep mapped weights.</summary>
+    private static IDecisionPipeline Load(string dir, IBackend backend)
+    {
+        if (IsNemotron(dir))
         {
             // The host widens NVFP4 groups and per-tensor FP8 weights to F16. A device that can hold an NVFP4 group packed keeps it packed and unpacks it per GEMM to the
             // same dense weight (exact), which on the RTX 3060 fits the 8B trunk in under 9 GB; a device that cannot keeps the F16 widening. Nothing is re-quantised at load:
@@ -108,14 +162,32 @@ public sealed class DecisionService : IDecisionService, IDisposable
         {
             return ClefDecisionPipeline.OpenGguf(path, backend);
         }
-        IBackend own = BackendFactory.Create(_engine.BackendSelector);
+        MemoryPolicy? policy = _engine.MemoryPolicy;
+        int fixedMb = EngineKnobs.Qwen4ExpertCacheMb.Value;
+        if (fixedMb >= 0 && policy?.ExpertCacheVramBytes is long ceiling && ((long)fixedMb << 20) > ceiling)
+            throw new ArgumentException("vram.qwen4ExpertCacheMb exceeds the decision expert cache limit. Unset the fixed size or lower it.");
+        IBackend own = BackendFactory.Create(backend.Device.ToString());
         try
         {
+            if (policy is not null) MemoryDevices.ValidateBackend(own, policy);
             _engine.ApplyVramPolicy(own);
-            ClefDecisionPipeline pipeline = ClefDecisionPipeline.OpenGguf(path, own, new Qwen4LoadOptions(), trunk =>
+            Qwen4LoadOptions options = new() { HostExpertMissesOnly = policy?.ExpertCacheVramBytes is not null };
+            ClefDecisionPipeline pipeline = ClefDecisionPipeline.OpenGguf(path, own, options, trunk =>
             {
-                long budget = TextService.Qwen4ExpertCacheBudget(trunk.ExpertOffloadBudgetBytes(), EngineKnobs.Qwen4ExpertCacheMb.Value);
-                return ExpertOffloadSetup.Attach(own, trunk, trunk.EnumerateStageDenseGroups(0, trunk.Config.NumLayers, last: true), budget, "[Decision]");
+                long budget = ExpertBudget(trunk.ExpertOffloadBudgetBytes(), fixedMb, policy);
+                MoeExpertOffload offload = ExpertOffloadSetup.Attach(own, trunk,
+                    trunk.EnumerateStageDenseGroups(0, trunk.Config.NumLayers, last: true), budget, "[Decision]");
+                try
+                {
+                    if (policy?.ExpertCacheRamBytes is long cap)
+                        ((CudaExpertCache)offload.CacheBase).LimitHostCopies(cap);
+                    return offload;
+                }
+                catch
+                {
+                    offload.Dispose();
+                    throw;
+                }
             });
             return new OwnBackendDecisionPipeline(pipeline, own);
         }
@@ -125,4 +197,8 @@ public sealed class DecisionService : IDecisionService, IDisposable
             throw;
         }
     }
+
+    // The Qwen4 loader's one-byte sentinel admits no experts and keeps the CPU miss path attached.
+    internal static long ExpertBudget(long liveBytes, int fixedMb, MemoryPolicy? policy) =>
+        Math.Max(1, Math.Min(TextService.Qwen4ExpertCacheBudget(liveBytes, fixedMb), policy?.ExpertCacheVramBytes ?? long.MaxValue));
 }
