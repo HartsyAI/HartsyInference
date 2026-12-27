@@ -2,6 +2,7 @@ using System.Text.Json;
 using HartsyInference.Cli.Commands;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Engine;
+using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using Xunit;
 
@@ -10,6 +11,19 @@ namespace HartsyInference.Cli.Tests;
 /// <summary>CLI policy wiring is independent of the selected model and available devices.</summary>
 public sealed class MemoryCliTests
 {
+    [Theory]
+    [InlineData(false, true, "unverified")]
+    [InlineData(false, false, "rejected")]
+    [InlineData(true, false, "feasible")]
+    public void VerbosePlanDistinguishesMissingReadingsFromActualRefusals(bool feasible, bool unknown, string expected)
+    {
+        TextPlacementCandidate candidate = new("cuda:1", "cuda:1+cuda:2", TextPlacementMode.Split, feasible, unknown, 21, 12, "stage detail");
+        string message = MemoryPlanCommand.DescribeCandidate(candidate);
+        Assert.Contains(expected, message);
+        Assert.Contains(candidate.DeviceKey, message);
+        Assert.Contains(candidate.Reason, message);
+    }
+
     [Fact]
     public void OmittedFlagsPreserveDefaults()
     {

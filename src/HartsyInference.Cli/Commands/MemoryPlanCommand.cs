@@ -169,6 +169,9 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
     private static void Describe(TextPlacement plan)
     {
         Console.WriteLine($"Placement: {plan.Mode} on {plan.DeviceKey}");
+        foreach (TextPlacementCandidate candidate in plan.AutoCandidates)
+            Console.WriteLine(DescribeCandidate(candidate));
+        if (plan.UploadRetryReason is string retry) Console.WriteLine(retry);
         foreach (TextDeviceBudget budget in plan.DeviceBudgets ?? [])
             Console.WriteLine($"{budget.Device} needs {Size(budget.RequiredBytes)} including {Size(budget.ReserveBytes)} reserve, {Size(budget.AvailableBytes)} available");
         if (plan.ContextTokens is int tokens)
@@ -193,6 +196,12 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         }
         foreach (LlmStagePlan stage in plan.Stages ?? [])
             Console.WriteLine($"{stage.Device}: layers [{stage.StartLayer}, {stage.EndLayer})");
+    }
+
+    internal static string DescribeCandidate(TextPlacementCandidate candidate)
+    {
+        string status = candidate.TelemetryMissing ? "unverified" : candidate.Feasible ? "feasible" : "rejected";
+        return $"Auto checked {candidate.Primary} for {candidate.Mode} on {candidate.DeviceKey} ({status}). {candidate.Reason}";
     }
 
     /// <summary>Host and device availability use the same binary units.</summary>

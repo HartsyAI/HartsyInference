@@ -51,6 +51,7 @@ public sealed partial class TextService
         }
         (string selected, TextPlacement best) = SelectAutoGpu(device, warm, Eligible,
             key => AutoCandidate(key, path, request, policy));
+        request = request with { AutoCandidates = best.AutoCandidates };
         if (best.Feasible || !cpu) return selected == device ? request : request with { Device = selected };
         try
         {
@@ -100,17 +101,21 @@ public sealed partial class TextService
         }
         string selected = primary;
         TextPlacement? best = null;
+        List<TextPlacementCandidate> examined = [];
         foreach (string key in Candidates().Distinct(StringComparer.Ordinal))
         {
             TextPlacement next = forecast(key);
-            if (next.Feasible && next.Mode == TextPlacementMode.Gpu) return (key, next);
+            examined.Add(new(key, next.DeviceKey, next.Mode, next.Feasible, next.TelemetryMissing,
+                next.RequiredBytes, next.AvailableBytes, next.Reason));
+            if (next.Feasible && next.Mode == TextPlacementMode.Gpu)
+                return (key, next with { AutoCandidates = examined.AsReadOnly() });
             if (best is null || PreferCandidate(next, best) || !best.Feasible && key == primary)
             {
                 selected = key;
                 best = next;
             }
         }
-        return (selected, best!);
+        return (selected, best! with { AutoCandidates = examined.AsReadOnly() });
     }
 
     /// <summary>An explicit CPU selection is distinct from Auto resolving to CPU on a machine without an allowed GPU.</summary>

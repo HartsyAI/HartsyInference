@@ -22,6 +22,10 @@ public sealed class AutoGpuSelectionTests
             candidate => TextPlacementProbe.UnsupportedPrimary(devices[BackendFactory.ParseOrdinal(candidate)], TextPlacementMode.Auto)
                 ?? Plan(candidate, true));
         Assert.Equal("cuda:2", key);
+        Assert.Equal(["cuda:0", "cuda:1", "cuda:2"], plan.AutoCandidates.Select(c => c.Primary));
+        Assert.Equal([false, false, true], plan.AutoCandidates.Select(c => c.Feasible));
+        Assert.Contains("SM 6.1", plan.AutoCandidates[0].Reason);
+        Assert.Equal(100, plan.AutoCandidates[2].RequiredBytes);
         Assert.True(plan.Feasible);
         Assert.False(TextPlacementProbe.AllowsCudaStage(devices[1], required: false));
         NotSupportedException forced = Assert.Throws<NotSupportedException>(() =>
@@ -78,6 +82,8 @@ public sealed class AutoGpuSelectionTests
         Assert.Equal("cuda:0", selected);
         Assert.False(result.Feasible);
         Assert.Equal(selected, result.Reason);
+        Assert.Equal(["cuda:2", "cuda:0", "cuda:1"], result.AutoCandidates.Select(c => c.Primary));
+        Assert.All(result.AutoCandidates, c => Assert.False(c.Feasible));
     }
 
     [Fact]

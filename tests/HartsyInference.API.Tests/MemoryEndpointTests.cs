@@ -162,6 +162,10 @@ public sealed class MemoryEndpointTests
         TextPlacement placement = new(TextPlacementMode.Split, true, ["cuda:1", "cuda:2"], 6, 12, 30, "ready")
         {
             Stages = [new LlmStagePlan("cuda:1", 0, 7), new LlmStagePlan("cuda:2", 7, 10)],
+            AutoCandidates = [new("cuda:0", "cuda:0", TextPlacementMode.Gpu, false, false, 21, 12, "insufficient room")],
+            UploadRetryReason = "expert cache reduced",
+            CacheWeightCasts = false,
+            ExpertUploadBytes = 4,
             ExpertHostBudgetBytes = 8,
             HostRequiredBytes = 15,
             HostAvailableBytes = 21,
@@ -171,6 +175,10 @@ public sealed class MemoryEndpointTests
         };
         LoadedModelPlacementDto dto = LoadedModelPlacementDto.For(new LoadedModelPlacement(placement.DeviceKey, "model", placement));
         Assert.Equal(7, dto.Stages![1].StartLayer);
+        Assert.Equal("insufficient room", Assert.Single(dto.AutoCandidates).Reason);
+        Assert.Equal("expert cache reduced", dto.UploadRetryReason);
+        Assert.False(dto.CacheWeightCasts);
+        Assert.Equal(4, dto.ExpertUploadBytes);
         Assert.Equal(8, dto.ExpertHostBudgetBytes);
         Assert.Equal(15, dto.HostRequiredBytes);
         Assert.Equal(21, dto.HostAvailableBytes);

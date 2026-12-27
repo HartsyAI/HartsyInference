@@ -41,6 +41,11 @@ public sealed record LoadedModelPlacementDto
 
     [JsonPropertyName("reason")] public required string Reason { get; init; }
 
+    [JsonPropertyName("auto_candidates")] public IReadOnlyList<TextPlacementCandidate> AutoCandidates { get; init; } = [];
+    [JsonPropertyName("auto_fallback_reason")] public string? AutoFallbackReason { get; init; }
+    [JsonPropertyName("upload_retry_reason")] public string? UploadRetryReason { get; init; }
+    [JsonPropertyName("cache_weight_casts")] public bool? CacheWeightCasts { get; init; }
+    [JsonPropertyName("expert_upload_bytes")] public long ExpertUploadBytes { get; init; }
     [JsonPropertyName("stages")] public IReadOnlyList<LlmStagePlan>? Stages { get; init; }
     [JsonPropertyName("device_budgets")] public IReadOnlyList<TextDeviceBudget>? DeviceBudgets { get; init; }
     [JsonPropertyName("telemetry_missing")] public bool TelemetryMissing { get; init; }
@@ -65,6 +70,11 @@ public sealed record LoadedModelPlacementDto
         RequiredBytes = loaded.Placement.RequiredBytes,
         AvailableBytes = loaded.Placement.AvailableBytes,
         Reason = loaded.Placement.Reason,
+        AutoCandidates = loaded.Placement.AutoCandidates,
+        AutoFallbackReason = loaded.Placement.AutoFallbackReason,
+        UploadRetryReason = loaded.Placement.UploadRetryReason,
+        CacheWeightCasts = loaded.Placement.CacheWeightCasts,
+        ExpertUploadBytes = loaded.Placement.ExpertUploadBytes,
         Stages = loaded.Placement.Stages,
         DeviceBudgets = loaded.Placement.DeviceBudgets,
         TelemetryMissing = loaded.Placement.TelemetryMissing,

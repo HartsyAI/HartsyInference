@@ -6,6 +6,9 @@ namespace HartsyInference.Engine.Requests;
 /// <summary>Native chat/completion request. Carries the conversation, sampling knobs, tool definitions, and the decode hints the local backend honors. Per-request knobs (temperature/topP/seed/maxTokens) live here; nullable knobs fall back to the model/engine default when unset.</summary>
 public sealed record TextRequest
 {
+    /// <summary>Engine-only placement evidence. Never carries the prompt or a checkpoint handle.</summary>
+    internal IReadOnlyList<Placement.TextPlacementCandidate> AutoCandidates { get; init; } = [];
+
     /// <summary>Reason an automatically selected backend was rejected. Only the engine supplies this.</summary>
     internal string? AutoFallbackReason { get; init; }
 

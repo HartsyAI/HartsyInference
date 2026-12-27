@@ -145,6 +145,10 @@ public sealed record TextDeviceBudget(string Device, long RequiredBytes, long Av
     public long ExtraCastWorkspaceBytes { get; init; }
 }
 
+/// <summary>One CUDA primary examined by Auto before the slot lock. The final placement uses fresh readings.</summary>
+public sealed record TextPlacementCandidate(string Primary, string DeviceKey, TextPlacementMode Mode, bool Feasible,
+    bool TelemetryMissing, long RequiredBytes, long AvailableBytes, string Reason);
+
 /// <summary>The planner's decision.</summary>
 /// <param name="Mode">The placement chosen; never <see cref="TextPlacementMode.Auto"/>.</param>
 /// <param name="Feasible">False when nothing the mode allows fits; <paramref name="Reason"/> says which account failed.</param>
@@ -157,6 +161,12 @@ public sealed record TextDeviceBudget(string Device, long RequiredBytes, long Av
 public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadOnlyList<string> Devices, long ExpertBudgetBytes,
     long RequiredBytes, long AvailableBytes, string Reason)
 {
+    /// <summary>Examined CUDA primaries in probe order. A warm or resident fit can end the search early.</summary>
+    public IReadOnlyList<TextPlacementCandidate> AutoCandidates { get; init; } = [];
+
+    /// <summary>Why a failed upload was retried before any tokens were generated.</summary>
+    public string? UploadRetryReason { get; init; }
+
     /// <summary>Effective CUDA weight cast retention. Null for a loader without a cast profile.</summary>
     public bool? CacheWeightCasts { get; init; }
 

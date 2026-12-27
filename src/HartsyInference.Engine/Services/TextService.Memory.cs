@@ -19,7 +19,10 @@ namespace HartsyInference.Engine.Services;
 public sealed partial class TextService
 {
     /// <summary>Preview an existing slot without touching its state or waiting behind the active generation.</summary>
-    internal TextPlacement PreviewLoaded(LoadedModelPlacement loaded, TextRequest request)
+    internal TextPlacement PreviewLoaded(LoadedModelPlacement loaded, TextRequest request) =>
+        PreviewLoadedCore(loaded, request) with { AutoCandidates = request.AutoCandidates };
+
+    private TextPlacement PreviewLoadedCore(LoadedModelPlacement loaded, TextRequest request)
     {
         TextPlacement plan = loaded.Placement;
         if (plan.Hybrid is null && plan.Transformer is null) return plan with { Reason = $"Already loaded. {plan.Reason}" };

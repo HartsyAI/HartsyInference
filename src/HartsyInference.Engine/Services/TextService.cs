@@ -2113,6 +2113,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 MemoryDevices.ValidateBackend(active, policy);
             if (warm && slot.PlannedPlacement is { } loaded) ValidateReuse(loaded, policy, request);
         }
+        string? retryReason = null;
         for (int attempt = 0; ; attempt++)
         {
             (TextPlacement? Plan, bool Qwen4Resident) attempted = default;
@@ -2120,6 +2121,8 @@ public sealed partial class TextService : ITextService, IDisposable
             {
                 cancel.ThrowIfCancellationRequested();
                 LoadCore(slot, deviceKey, spec, request, policy, cancel, ref attempted);
+                if (retryReason is not null && slot.PlannedPlacement is { } actual)
+                    slot.PlannedPlacement = actual with { UploadRetryReason = retryReason };
                 return;
             }
             catch (Exception error)
@@ -2136,7 +2139,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 {
                     if (Qwen4OffloadRetry(request, policy, error) is not { } offload) throw;
                     request = offload;
-                    Logs.Warning("[TextService] Qwen4 resident upload ran out of VRAM. Replanning once for expert offload.");
+                    retryReason = "Qwen4 resident upload ran out of VRAM. Replanning once for expert offload.";
+                    Logs.Warning($"[TextService] {retryReason}");
                     continue;
                 }
                 if (HybridOffloadRetry(attempted.Plan, request, policy, error) is { } hybrid)
@@ -2145,13 +2149,15 @@ public sealed partial class TextService : ITextService, IDisposable
                     CollectReleased(reclaim: true);
                     request = hybrid;
                     policy = hybrid.Memory!;
-                    Logs.Warning("[TextService] Resident expert upload ran out of VRAM. Replanning once for a bounded expert cache.");
+                    retryReason = "Resident expert upload ran out of VRAM. Replanning once for a bounded expert cache.";
+                    Logs.Warning($"[TextService] {retryReason}");
                     continue;
                 }
                 if (SmallerExpertCache(attempted.Plan, policy, error) is not { } retry) throw;
                 policy = retry;
                 request = request with { Memory = retry };
-                Logs.Warning($"[TextService] Expert upload ran out of VRAM. Replanning once with {retry.ExpertCacheVramBytes >> 20} MiB of expert cache.");
+                retryReason = $"Expert upload ran out of VRAM. Replanning once with {retry.ExpertCacheVramBytes >> 20} MiB of expert cache.";
+                Logs.Warning($"[TextService] {retryReason}");
             }
         }
     }
@@ -2661,7 +2667,10 @@ public sealed partial class TextService : ITextService, IDisposable
     internal static TextPlacement PlanPlacement(string deviceKey, string path, TextRequest request, IBackend? backend = null, long replaceable = 0) =>
         TextPlacementProbe.PlanGguf(path, deviceKey, TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value),
             PlannedContextTokens(request), request.PreloadRedundantWeightSplits ?? true, request, request.Memory ?? new MemoryPolicy(), backend,
-            replaceable: replaceable) with { ReplaceableDeviceBytes = replaceable, AdmissionPolicy = request.Memory };
+            replaceable: replaceable) with
+        {
+            ReplaceableDeviceBytes = replaceable, AdmissionPolicy = request.Memory, AutoCandidates = request.AutoCandidates,
+        };
 
     private static long AdditionalReserve(MemoryPolicy memory) =>
         Math.Max(0, (memory.VramReserveBytes ?? 0) - TextPlacementPlanner.ReserveBytes);
