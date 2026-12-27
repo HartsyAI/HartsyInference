@@ -8,6 +8,11 @@ namespace HartsyInference.Cli.Infra;
 /// <summary>Shared text and memory preview controls.</summary>
 public abstract class MemoryCliSettings : DeviceMemoryCliSettings
 {
+    /// <summary>Control speculative expert admission or streaming block lookahead.</summary>
+    [CommandOption("--prefetch")]
+    [Description("Text expert cache prefetch (auto, on or off). Image and video streaming support auto or off.")]
+    public string? Prefetch { get; init; }
+
     /// <summary>Whether a text backend retains widened CUDA projections between calls.</summary>
     [CommandOption("--cache-weight-casts")]
     [Description("Retain converted CUDA text weights between calls (auto, on or off).")]
@@ -100,6 +105,7 @@ public abstract class MemoryCliSettings : DeviceMemoryCliSettings
             StorageOffload = StorageOffload,
             ExpertCacheVram = ExpertCacheVram,
             ExpertCacheRam = ExpertCacheRam,
+            Prefetch = Prefetch,
             RamLimit = RamLimit,
             RamReserve = RamReserve,
         };

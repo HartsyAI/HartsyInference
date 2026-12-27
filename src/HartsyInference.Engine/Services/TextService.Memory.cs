@@ -304,7 +304,11 @@ public sealed partial class TextService
                 commitDelta = Math.Max(gpuDelta, textGpu + committedHost);
                 if (gpuDelta > textGpu + committedHost) commitPhase = gpuPhase;
             }
-            long ramNeed = hostDelta + ramReserve;
+            // The load lease expired and reclaimable file pages count as available in LoadRoomBytes.
+            // Without storage offload, keep room for the mapping instead of just a routed read window.
+            // The full mapping already counts towards the policy limit below and never costs commit.
+            long mapping = offload && !policy.AllowsStorage ? facts.Mapped : 0;
+            long ramNeed = hostDelta + ramReserve + mapping;
             long gpuNeed = cpu ? 0 : gpuDelta + vramReserve;
             long residentHost = Math.Max(0, facts.Execution - facts.HostKvPerToken * (loaded.ContextTokens ?? built))
                 + (cpu || !policy.AllowsStorage ? facts.Mapped : 0) + usage.CopiesHeld;

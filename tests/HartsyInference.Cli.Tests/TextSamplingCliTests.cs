@@ -63,6 +63,20 @@ public sealed class TextSamplingCliTests
     }
 
     [Fact]
+    public void TextAndPreviewForwardExpertPrefetchEvenWithoutAPrompt()
+    {
+        foreach (string value in new[] { "auto", "on", "off" })
+        {
+            string[] args = ["hello", "--prefetch", value];
+            Assert.Equal(value, Generation(Parse<TextCommand.Settings>("text", args)).Memory!.Prefetch);
+            Assert.Equal(value, Parse<MemoryPlanCommand.Settings>("plan", args).Estimate().Text!.Memory!.Prefetch);
+            Assert.Equal(value, new MemoryPlanCommand.Settings { Prefetch = value }.Estimate().Memory!.Prefetch);
+        }
+        Assert.Null(new TextCommand.Settings().Policy());
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { Prefetch = "off", Modality = Modality.Mesh }.Estimate());
+    }
+
+    [Fact]
     public void PreviewAndGenerationBindTheSameSamplerFlags()
     {
         string[] args = ["hello", "--temperature", "0.75", "--top-p", "0.9", "--top-k", "40", "--min-p", "0.05",
@@ -131,7 +145,7 @@ public sealed class TextSamplingCliTests
 
     private static TextRequest Generation(TextCommand.Settings settings)
     {
-        ParamState parameters = new(Modality.Text);
+        ParamState parameters = new(Modality.Text) { Memory = settings.Policy() };
         settings.PutSampling(parameters);
         return GenerationDispatch.BuildTextRequest(parameters, settings.Prompt, false);
     }

@@ -537,6 +537,9 @@ public sealed partial class TextService : ITextService, IDisposable
         // Refused before the route is chosen: the scheduler builds text-only input and would drop a video silently.
         if (slot.MossVl is null) RequireNoVideo(request);
         if (slot.Scheduler is null || !ScheduledRouteAllowed(request, LastImage(request) is not null)) return null;
+        // Explicit prefetch choices use the pipeline. Restore the default before the next
+        // scheduler cohort, never while any of its sequences can be running.
+        if (!slot.HasLeases) ApplyExpertPrefetch(slot, request.Memory);
         slot.EnterLease();
         return slot.Scheduler;
     }
@@ -572,6 +575,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
                 if (slot.MossVl is null) RequireNoVideo(request);
                 using MemoryReservation? running = ReserveTextRun(slot, spec, request, cancel);
+                ApplyExpertPrefetch(slot, request.Memory);
                 outcome = slot.DeepseekOcr is not null ? RunDeepseekOcr(slot, request, sink, cancel)
                     : slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
                     : image is not null && slot.HostReference is KimiK31TextModel kimi ? RunKimiVision(kimi, request, sink, cancel)
@@ -607,6 +611,13 @@ public sealed partial class TextService : ITextService, IDisposable
         return outcome;
     }
 
+    /// <summary>The caller holds the slot lock with no outstanding scheduler leases. A split can own several caches.</summary>
+    internal static void ApplyExpertPrefetch(TextDeviceSlot slot, MemoryPolicy? policy)
+    {
+        foreach (MoeExpertOffload offload in slot.ExpertOffloads)
+            ExpertOffloadSetup.ApplyPrefetch(offload, policy);
+    }
+
     /// <summary>Only the fixed-cache pipeline admits individual requests against their resolved limits and reserves.
     /// It drains outstanding scheduler leases before allocating. Keep an idle scheduler for later unconstrained requests.</summary>
     internal static bool ScheduledRouteAllowed(TextRequest request, bool hasImage) =>
@@ -618,7 +629,7 @@ public sealed partial class TextService : ITextService, IDisposable
     private static bool RequiresRequestAdmission(MemoryPolicy? memory) =>
         memory is not null && (memory.VramLimitBytes.HasValue || memory.RamLimitBytes.HasValue
             || memory.VramReserveBytes.HasValue || memory.RamReserveBytes.HasValue || memory.PinnedRamLimitBytes.HasValue
-            || memory.ExpertCacheVramBytes.HasValue || memory.ExpertCacheRamBytes.HasValue);
+            || memory.ExpertCacheVramBytes.HasValue || memory.ExpertCacheRamBytes.HasValue || memory.Prefetch is not null);
 
     // Engine-wide limits apply to every request. Avoid constructing a pool nobody can use.
     private bool SchedulerEnabled => EngineKnobs.ContinuousBatching.Value && !RequiresRequestAdmission(_engine.MemoryPolicy);
@@ -1594,8 +1605,9 @@ public sealed partial class TextService : ITextService, IDisposable
     /// run on the host from the mapped checkpoint (page cache, so host RAM first, then storage). No expert is ever uploaded per call. Each stage also
     /// keeps room for its full-attention layers' caches, which every new sequence preallocates for <paramref name="contextTokens"/>.</summary>
     private void LoadQwen4Split(TextDeviceSlot slot, string path, string[] shardDevices, int contextTokens, MemoryPolicy policy,
-        TextRequest request, TextPlacement? selected = null, MemoryReservation? reservation = null)
+        TextRequest request, TextPlacement? selected, MemoryReservation? reservation, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
         DisposeStageBackends(slot);
         using GgufLoader header = new();
         header.Load(path);
@@ -1606,12 +1618,18 @@ public sealed partial class TextService : ITextService, IDisposable
         // The budgets come from live backends, so a context's own memory is already out of the free figure the plan reads.
         List<IBackend> backends = new(shardDevices.Length);
         IReadOnlyList<LlmStagePlan> plan;
+        List<LlmStage> stages = new(shardDevices.Length);
+        LlmPlacement placement;
         bool[] offloaded;
         long[] expertBudgets, budgets, perLayerDense, perLayerExpert;
         long headBytes;
         try
         {
-            foreach (string device in shardDevices) backends.Add(CreateBackendFor(device));
+            foreach (string device in shardDevices)
+            {
+                cancel.ThrowIfCancellationRequested();
+                backends.Add(CreateBackendFor(device));
+            }
             if (selected?.Qwen4Stages is { } stagesSelected)
             {
                 ArgumentNullException.ThrowIfNull(reservation);
@@ -1657,17 +1675,17 @@ public sealed partial class TextService : ITextService, IDisposable
                             + $"{BackendFactory.Kind(plan[s].Device)}. The offload caches experts on the device and runs misses on the host.");
                 }
             }
+            cancel.ThrowIfCancellationRequested();
+            for (int s = 0; s < plan.Count; s++) stages.Add(new LlmStage(backends[s], plan[s].StartLayer, plan[s].EndLayer));
+            placement = new([.. stages]);
         }
         catch
         {
-            foreach (IBackend backend in backends) backend.Dispose();
+            foreach (IBackend backend in backends) DisposeFailedStage(backend);
             throw;
         }
         bool expertsOffloaded = offloaded.Any(static b => b);
 
-        List<LlmStage> stages = new(plan.Count);
-        for (int s = 0; s < plan.Count; s++) stages.Add(new LlmStage(backends[s], plan[s].StartLayer, plan[s].EndLayer));
-        LlmPlacement placement = new([.. stages]);
         slot.Placement = placement;
         slot.Backend = placement.LastBackend;
         slot.ExtraStageBackends = [.. stages.Select(s => s.Backend).Where(b => !ReferenceEquals(b, placement.LastBackend))];
@@ -1681,8 +1699,10 @@ public sealed partial class TextService : ITextService, IDisposable
         };
         try
         {
+            cancel.ThrowIfCancellationRequested();
             SsmLanguageModel ssm = SsmLanguageModel.LoadQwen4Gguf(path, placement, options);
             slot.SsmModel = ssm;
+            cancel.ThrowIfCancellationRequested();
             Logs.Info($"[TextService] {((Qwen4SsmModel)ssm.Model).Trunk.DescribeContextReserve()}");
             slot.SsmPipeline = new SsmGenerationPipeline(ssm.Model, ssm.Tokenizer, placement.LastBackend, ssm.Template);
 
@@ -1692,31 +1712,32 @@ public sealed partial class TextService : ITextService, IDisposable
                 Qwen4Model trunk = ((Qwen4SsmModel)ssm.Model).Trunk;
                 for (int s = 0; s < plan.Count; s++)
                 {
+                    cancel.ThrowIfCancellationRequested();
                     if (!offloaded[s]) continue;
                     LlmStagePlan stagePlan = plan[s];
                     LlmStage stage = stages[s];
                     if (expertBudgets[s] < TextPlacementPlanner.MinExpertBudgetBytes)
                         Logs.Warning($"[TextService] Qwen4 stage {stagePlan.Device} expert cache is {expertBudgets[s] >> 20} MB, under the "
                             + $"{TextPlacementPlanner.MinExpertBudgetBytes >> 20} MB floor; cache misses all run on the host.");
-                    stageOffloads[s] = ExpertOffloadSetup.AttachStage(stage.Backend, trunk,
+                    stageOffloads[s] = ExpertOffloadSetup.AttachPlannedStage(stage.Backend, trunk,
                         trunk.EnumerateStageDenseGroups(stagePlan.StartLayer, stagePlan.EndLayer, s == plan.Count - 1),
                         Math.Max(HostOnlyExpertCacheBytes, StableExpertBudget(expertBudgets[s])), stagePlan.StartLayer, stagePlan.EndLayer,
-                        $"[TextService] Qwen4 stage {stagePlan.Device}");
+                        $"[TextService] Qwen4 stage {stagePlan.Device}", policy, cancel);
                     slot.ExpertOffloads.Add(stageOffloads[s]!);
                 }
                 LimitQwen4Copies(slot, selected?.ExpertHostBudgetBytes ?? 0, selected?.Qwen4Stages);
                 slot.CacheWeightCastsApplied = backends.Any(static b => b.CacheWeightCasts) ? null : false;
             }
 
+            cancel.ThrowIfCancellationRequested();
             slot.PreloadRedundantWeightSplitsApplied = null;
-            slot.LoadedPath = path;
             AttachQwen4Tower(slot, path, [.. stages.Select((stage, s) => TowerDevice(stage.Backend, stageOffloads[s]))]);
+            cancel.ThrowIfCancellationRequested();
+            slot.LoadedPath = path;
         }
         catch
         {
-            // A half-attached trunk must not stay in the slot. UnloadSlot frees what was attached; when the load itself
-            // threw, the stage backends stay parked on the slot and the next load's DisposeStageBackends releases them.
-            UnloadSlot(slot);
+            RollbackQwen4Split(slot);
             throw;
         }
 
@@ -1732,6 +1753,14 @@ public sealed partial class TextService : ITextService, IDisposable
         string ranges = string.Join(", ", plan.Select(s => $"{s.Device} [{s.StartLayer},{s.EndLayer})"));
         Logs.Info($"[TextService] Loaded GGUF Qwen4 '{Path.GetFileName(path)}' split across {ranges}"
             + (expertsOffloaded ? ", resident stages routed on the device, others with per-stage expert offload." : ", every routed expert resident."));
+    }
+
+    /// <summary>Drain partially seeded caches before closing their stages, even when no trunk reached the slot.</summary>
+    internal void RollbackQwen4Split(TextDeviceSlot slot)
+    {
+        try { UnloadSlot(slot); }
+        catch (Exception error) { Logs.Debug($"[TextService] Releasing an incomplete Qwen4 split failed: {error.Message}"); }
+        finally { DisposeStageBackends(slot); }
     }
 
     /// <summary>One line per planned stage for the load log and the slot's placement: its layers, the dense bytes it holds, and either the routed-expert
@@ -2209,6 +2238,7 @@ public sealed partial class TextService : ITextService, IDisposable
     internal static void ValidateReuse(TextPlacement loaded, MemoryPolicy policy, TextRequest request)
     {
         foreach (string key in loaded.Devices) MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(key), policy);
+        ExpertOffloadSetup.CheckPrefetch(loaded, policy);
         TextPlacementMode mode = TextPlacementModes.Parse(request.Placement ?? policy.Mode ?? EngineKnobs.TextPlacement.Value);
         if (request.CacheWeightCasts is bool requested && loaded.CacheWeightCasts is bool retaining && requested != retaining)
             throw new HartsyInferenceException("The loaded model has a different CUDA weight cast policy. Unload it before changing CacheWeightCasts.");
@@ -2425,7 +2455,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         if (shardDevices.Length >= 2 && qwen4 && !genericSplit)
         {
-            LoadQwen4Split(slot, path, shardDevices, PlannedContextTokens(request), policy, request);
+            LoadQwen4Split(slot, path, shardDevices, PlannedContextTokens(request), policy, request, null, null, cancel);
             return;
         }
         if (shardDevices.Length >= 2 && tpDegree <= 1 && !singleDeviceOnly && !genericSplit)
@@ -2454,7 +2484,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 {
                     if (placement.CpuExperts) Logs.Warning($"[TextService] Qwen4 may read cold experts from storage. {placement.Reason}");
                     LoadQwen4Split(slot, path, [.. placement.Devices], placement.ContextTokens ?? PlannedContextTokens(request),
-                        policy, request, placement, splitReservation);
+                        policy, request, placement, splitReservation, cancel);
                 }
                 else
                 {
@@ -2552,7 +2582,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 if (hybridPlan.Mode == TextPlacementMode.Offload)
                 {
                     slot.CacheWeightCastsApplied = false;
-                    slot.ExpertOffloads.Add(AttachPlannedExperts(backend, trunk, trunk.EnumerateWeightGroups(false), hybridPlan));
+                    slot.ExpertOffloads.Add(AttachPlannedExperts(backend, trunk, trunk.EnumerateWeightGroups(false), hybridPlan, cancel));
                 }
                 else
                 {
@@ -2568,7 +2598,7 @@ public sealed partial class TextService : ITextService, IDisposable
             // qwen35 ships a Qwen3-VL mmproj sidecar it loads now; qwen4exp's loads on the first image, so its placement is the text-only one.
             if (qwen4)
             {
-                if (!qwen4Resident) AttachQwen4ExpertOffload(slot, backend, placement);
+                if (!qwen4Resident) AttachQwen4ExpertOffload(slot, backend, placement, cancel);
                 MoeExpertOffload? towerOffload = slot.ExpertOffloads.Count > 0 ? slot.ExpertOffloads[^1] : null;
                 AttachQwen4Tower(slot, path, [TowerDevice(backend, towerOffload)]);
             }
@@ -2601,7 +2631,7 @@ public sealed partial class TextService : ITextService, IDisposable
         bool preloadRedundantSplits = request.PreloadRedundantWeightSplits ?? true;
         if (placement?.Mode == TextPlacementMode.Offload)
         {
-            MoeExpertOffload? transformerOffload = AttachExpertOffload(slot, backend, placement, preloadRedundantSplits);
+            MoeExpertOffload? transformerOffload = AttachExpertOffload(slot, backend, placement, preloadRedundantSplits, cancel);
             if (transformerOffload is not null)
             {
                 slot.ExpertOffloads.Add(transformerOffload);
@@ -2711,15 +2741,18 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Plans where the GGUF at <paramref name="path"/> runs, from its header and the devices' free memory now. The
     /// request's own device comes first; the other CUDA devices follow, most free memory first.</summary>
     internal static TextPlacement PlanPlacement(string deviceKey, string path, TextRequest request, IBackend? backend = null,
-        long replaceable = 0, bool autoCandidate = false) =>
-        TextPlacementProbe.PlanGguf(path, deviceKey, TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value),
+        long replaceable = 0, bool autoCandidate = false)
+    {
+        TextPlacement plan = TextPlacementProbe.PlanGguf(path, deviceKey, TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value),
             PlannedContextTokens(request), request.PreloadRedundantWeightSplits ?? true, request, request.Memory ?? new MemoryPolicy(), backend,
-            replaceable: replaceable, autoCandidate: autoCandidate) with
+            replaceable: replaceable, autoCandidate: autoCandidate);
+        return ExpertOffloadSetup.CheckPrefetch(plan, request.Memory, autoCandidate) with
         {
             ReplaceableDeviceBytes = deviceKey == "cpu" ? 0 : replaceable,
             ReplaceableHostBytes = deviceKey == "cpu" ? replaceable : 0,
             AdmissionPolicy = request.Memory, AutoCandidates = request.AutoCandidates,
         };
+    }
 
     private static long AdditionalReserve(MemoryPolicy memory) =>
         Math.Max(0, (memory.VramReserveBytes ?? 0) - TextPlacementPlanner.ReserveBytes);
@@ -2749,8 +2782,9 @@ public sealed partial class TextService : ITextService, IDisposable
         if (policy.SplitRatios is not null && policy.Devices?.SequenceEqual(keys) != true)
             throw new ArgumentException("The stage order must match the devices specified for the ratios.");
         MemoryPolicy effective = policy with { Devices = keys, SplitRatios = policy.SplitRatios ?? ratios?.ToArray() };
-        return TextPlacementProbe.PlanGguf(path, keys[0], TextPlacementMode.Split, PlannedContextTokens(request),
-            false, request, effective, requireAllDevices: true) with { AdmissionPolicy = effective };
+        TextPlacement plan = TextPlacementProbe.PlanGguf(path, keys[0], TextPlacementMode.Split, PlannedContextTokens(request),
+            false, request, effective, requireAllDevices: true);
+        return ExpertOffloadSetup.CheckPrefetch(plan, effective) with { AdmissionPolicy = effective };
     }
 
     private static long? AdmissionRoom(IBackend backend, TextPlacement plan)
@@ -2769,28 +2803,26 @@ public sealed partial class TextService : ITextService, IDisposable
         ], cancel);
 
     private static MoeExpertOffload AttachPlannedExperts(IBackend backend, IExpertOffloadTarget target,
-        IEnumerable<IReadOnlyList<Tensor>> dense, TextPlacement plan)
+        IEnumerable<IReadOnlyList<Tensor>> dense, TextPlacement plan, CancellationToken cancel)
     {
-        if (!plan.CpuExperts)
-        {
-            backend.CacheWeightCasts = false;
-            backend.PreloadWeightGroups(dense);
-        }
-        MoeExpertOffload offload = plan.CpuExperts
-            ? ExpertOffloadSetup.Attach(backend, target, dense, plan.ExpertBudgetBytes, "[TextService]")
-            : ExpertOffloadSetup.AttachDeviceOnly(backend, target, plan.ExpertBudgetBytes, "[TextService]");
+        if (plan.CpuExperts)
+            return ExpertOffloadSetup.AttachPlanned(backend, target, dense, plan.ExpertBudgetBytes, "[TextService]", plan, cancel);
+        ExpertOffloadSetup.PreloadDense(backend, dense, cancel);
+        MoeExpertOffload offload = ExpertOffloadSetup.AttachDeviceOnly(backend, target, plan.ExpertBudgetBytes, "[TextService]");
         try
         {
             if (plan.ExpertHostBudgetBytes is long cap && offload.CacheBase is CudaExpertCache cache)
             {
-                if (!plan.CpuExperts) cache.HostCopyCapBytes = cap;
+                cache.HostCopyCapBytes = cap;
                 cache.LimitHostCopies(cap);
             }
+            cancel.ThrowIfCancellationRequested();
             return offload;
         }
         catch
         {
-            offload.Dispose();
+            try { offload.Dispose(); }
+            catch (Exception cleanup) { Logs.Debug($"[TextService] Disposing failed expert load: {cleanup.Message}"); }
             throw;
         }
     }
@@ -2884,12 +2916,13 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>Sets up expert offload for the model just loaded on <paramref name="slot"/> (see <see cref="ExpertOffloadSetup.Attach"/>);
     /// the slot records that weight casts are no longer cached on its backend.</summary>
-    private static MoeExpertOffload AttachExpertOffload(TextDeviceSlot slot, IBackend backend, TextPlacement placement, bool preloadRedundantSplits)
+    private static MoeExpertOffload AttachExpertOffload(TextDeviceSlot slot, IBackend backend, TextPlacement placement,
+        bool preloadRedundantSplits, CancellationToken cancel)
     {
         GenericTransformer transformer = slot.Model!.Transformer;
         slot.CacheWeightCastsApplied = false;
         return AttachPlannedExperts(backend, transformer,
-            transformer.EnumerateWeightGroups(preloadRedundantSplits, includeExperts: false), placement);
+            transformer.EnumerateWeightGroups(preloadRedundantSplits, includeExperts: false), placement, cancel);
     }
 
     /// <summary>Rounds an expert cache size down to a multiple of 256 MiB so two loads of one model split experts between device and host alike.</summary>
@@ -2946,7 +2979,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Attaches the single-device expert offload a non-resident qwen4exp load needs on CUDA: the routed experts fill the VRAM the
     /// dense weights leave, and the rest run on the host from the mapped checkpoint. The budget is the planner's when it chose offload,
     /// else the trunk's live-free-VRAM figure. A CPU backend needs none — its experts are already host tensors.</summary>
-    private void AttachQwen4ExpertOffload(TextDeviceSlot slot, IBackend backend, TextPlacement? placement)
+    private static void AttachQwen4ExpertOffload(TextDeviceSlot slot, IBackend backend, TextPlacement? placement, CancellationToken cancel)
     {
         if (backend is not CudaBackend || slot.SsmModel?.Model is not Qwen4SsmModel qwen4Model) return;
         Logs.Info("[TextService] Qwen4 load: expert offload (dense weights resident, routed experts cached on the device with host fallback).");
@@ -2960,21 +2993,12 @@ public sealed partial class TextService : ITextService, IDisposable
         // A one-byte cache holds nothing and runs every expert on the host instead.
         if (budget == HostOnlyExpertCacheBytes)
             Logs.Warning("[TextService] Qwen4 expert offload has no device memory for a cache; every routed expert runs on the host.");
-        try
-        {
-            MoeExpertOffload offload = ExpertOffloadSetup.Attach(backend, trunk,
-                trunk.EnumerateStageDenseGroups(0, trunk.Config.NumLayers, last: true), budget, "[TextService] Qwen4");
-            slot.ExpertOffloads.Add(offload);
-            if (placement?.ExpertHostBudgetBytes is long cap && offload.CacheBase is CudaExpertCache cache)
-                cache.LimitHostCopies(cap);
-            slot.CacheWeightCastsApplied = false;
-        }
-        catch
-        {
-            // Without the cache the experts would stay lazy-resident and could not fit; a half-attached model is unloaded rather than kept.
-            UnloadSlot(slot);
-            throw;
-        }
+        // LoadInto owns rollback of the unpublished trunk if attachment or seeding fails.
+        MoeExpertOffload offload = ExpertOffloadSetup.AttachPlanned(backend, trunk,
+            trunk.EnumerateStageDenseGroups(0, trunk.Config.NumLayers, last: true), budget, "[TextService] Qwen4",
+            placement, cancel);
+        slot.ExpertOffloads.Add(offload);
+        slot.CacheWeightCastsApplied = false;
     }
 
     /// <summary>Disposes every backend a slot holds, the last stage's and the others'.</summary>

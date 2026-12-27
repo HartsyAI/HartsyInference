@@ -67,13 +67,29 @@ public sealed class GgufCheckpointRoutingTests : IDisposable
         }
     }
 
-    [Fact]
-    public void RenamedCheckpointsParticipateInAutoFallbackAndPlacementGates()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BareAutoUsesTheServerAllowlistAndStillChecksFallback(bool preview)
+    {
+        using InferenceEngine engine = new("auto", new EngineOptions { Memory = new() { Devices = ["cuda:61329"] } });
+        TextService service = (TextService)engine.Text;
+        TextRequest request = new() { Messages = [], Device = " Auto " };
+        Assert.Equal("cuda:61329", service.ResolveAuto(null, request, preview).Device);
+        Assert.Throws<ArgumentException>(() => service.ResolveAuto(null, request with { Device = "cuda:0" }, preview));
+        using InferenceEngine cpu = new("cpu", new EngineOptions { Memory = new() { CpuFallback = "off" } });
+        Assert.Throws<ArgumentException>(() => ((TextService)cpu.Text).ResolveAuto(null, request, preview));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("auto")]
+    public void RenamedCheckpointsParticipateInAutoFallbackAndPlacementGates(string? device)
     {
         string looped = WriteHeader("looped.bin", "nanbeige");
         using InferenceEngine engine = new("auto", new EngineOptions { Memory = new() { Devices = ["cuda:2", "cuda:3"] } });
         TextService service = (TextService)engine.Text;
-        TextRequest input = new() { Messages = [], Placement = "auto", Memory = new() { RamLimit = "1GiB" } };
+        TextRequest input = new() { Messages = [], Device = device, Placement = "auto", Memory = new() { RamLimit = "1GiB" } };
         Assert.Equal("cpu", service.ResolveAuto(looped, input, preview: true).Device);
         Assert.Equal("cpu", service.ResolveAuto(looped, input, preview: false).Device);
 

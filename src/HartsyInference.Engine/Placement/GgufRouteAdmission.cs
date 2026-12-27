@@ -76,6 +76,7 @@ internal static class GgufRouteAdmission
 
         if (cpu)
         {
+            if (policy.Prefetch == "on") throw new NotSupportedException(ExpertOffloadSetup.PrefetchRequirement);
             if (image && CpuTransformerProfile.Handles(architecture)
                 && (warm is null ? TextService.FindMmproj(path) : warm.VisionPath) is null)
                 throw new NotSupportedException($"This {architecture} GGUF has no image projector. Use a vision checkpoint with its matching mmproj sidecar.");
@@ -96,6 +97,8 @@ internal static class GgufRouteAdmission
         bool planned = warm is not null ? warm.PlannedPlacement is not null
             : hybrid ? !multi && tensorParallelDegree <= 1
             : cuda && !singleOnly && tensorParallelDegree <= 1;
+        if (policy.Prefetch == "on" && (!planned || !cuda))
+            throw new NotSupportedException(ExpertOffloadSetup.PrefetchRequirement);
         bool eagerTower = planned && !hybrid && architecture != SsmLanguageModel.Qwen4GgufArchitecture
             && (warm is null ? TextService.FindMmproj(path) : warm.VisionPath) is not null;
         // ReserveTextRun releases a previous Qwen4 image upload for capped text. The host encoder remains.

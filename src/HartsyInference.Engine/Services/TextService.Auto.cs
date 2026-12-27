@@ -15,6 +15,11 @@ public sealed partial class TextService
     /// <summary>Choose a slot before acquiring its lock. The lock holder rechecks the choice against live budgets before upload.</summary>
     internal TextRequest ResolveAuto(string? path, TextRequest input, bool preview)
     {
+        // A bare Auto requests the same search as an omitted selector. Keep auto:N pinned,
+        // and preserve the original intent for the CPU fallback check on CPU-only machines.
+        string? requested = input.Device;
+        if (string.Equals(requested?.Trim(), "auto", StringComparison.OrdinalIgnoreCase))
+            input = input with { Device = null };
         // An explicit text route does not need the engine's ranked Vulkan backend to choose a default.
         string primary = input.Device ?? input.Memory?.PrimaryDevice ?? _engine.MemoryPolicy?.PrimaryDevice ?? PrimaryDeviceKey();
         // Resolve a ranked Vulkan selection before comparing it with the GPU allowlist.
@@ -24,7 +29,9 @@ public sealed partial class TextService
         TextRequest request = ResolveMemory(source, _engine.MemoryPolicy, primary);
         MemoryPolicy policy = request.Memory ?? new MemoryPolicy();
         string device = NormalizeDeviceKey(request.Device);
-        ValidateCpuSelection(input.Device, _engine.RequestedBackend, device, policy);
+        ValidateCpuSelection(requested, _engine.RequestedBackend, device, policy);
+        if (policy.Prefetch == "on" && (path is null || !IsGgufCheckpoint(path)))
+            throw new NotSupportedException(ExpertOffloadSetup.PrefetchRequirement);
         if (input.Device is not null || policy.PrimaryDevice is not null || device.Contains('+')
             || BackendFactory.HasExplicitOrdinal(_engine.RequestedBackend) || BackendFactory.Kind(device) != "cuda"
             || _engine.Placement.TensorParallelDegree > 1
@@ -37,6 +44,7 @@ public sealed partial class TextService
         string architecture = PeekArchitecture(path);
         bool hybrid = HybridMemoryProfile.Handles(architecture);
         bool cpu = BackendFactory.Kind(_engine.RequestedBackend) == "auto" && policy.AllowsCpuCompute && policy.AllowsCpuFallback
+            && policy.Prefetch != "on"
             && (hybrid || CpuTransformerAdmission.Supports(architecture, path, request));
         if (!hybrid && SingleDeviceOnly(architecture))
         {

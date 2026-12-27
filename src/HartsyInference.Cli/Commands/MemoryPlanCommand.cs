@@ -104,10 +104,6 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         [Description("Batch size. For Depth Anything 3, the number of equal-sized views processed together.")]
         public int Batch { get; init; } = 1;
 
-        [CommandOption("--prefetch")]
-        [Description("Image and video block streaming prefetch (auto or off).")]
-        public string? Prefetch { get; init; }
-
         [CommandOption("--verbose")]
         [Description("Show per-device ranges and planned host and expert memory.")]
         public bool Verbose { get; init; }
@@ -132,12 +128,8 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             if (Width is <= 0 || Height is <= 0 || Frames is <= 0 || Batch <= 0)
                 throw new ArgumentException("Preview dimensions and batch must be positive.");
             MemoryPolicy? policy = Policy();
-            if (Prefetch is not null)
-            {
-                if (Modality is not (Modality.Image or Modality.Video))
-                    throw new ArgumentException("Only image and video support --prefetch.");
-                policy = (policy ?? new MemoryPolicy()) with { Prefetch = Prefetch };
-            }
+            if (Prefetch is not null && Modality is not (Modality.Text or Modality.Image or Modality.Video))
+                throw new ArgumentException("Only text, image and video support --prefetch.");
             TextRequest? text = null;
             bool hasInput = Prompt is not null || Image.Length > 0 || MessagesFile is not null;
             if (hasInput || MaxTokens is not null || Device is not null || Placement is not null || CacheWeightCasts is not null

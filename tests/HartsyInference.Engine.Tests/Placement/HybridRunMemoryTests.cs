@@ -125,15 +125,30 @@ public sealed class HybridRunMemoryTests
         Assert.Contains("vision", Plan(commit - 1).Reason);
     }
 
-    [Fact]
-    public void MissingExpertSnapshotAssumesEmptyCachesAndFullyChargedMappingNeedsNoExtraWindow()
+    [Theory]
+    [InlineData("on")]
+    [InlineData("off")]
+    public void DisablingStorageRechecksTheReclaimableMappingOnceEvenAfterColdAdmission(string previous)
     {
-        MemoryPolicy policy = new() { RamReserve = "0", StorageOffload = "off" };
-        TextPlacement fit = TextService.ForecastHybridRun(Offloaded, policy, 128, 32, 8192, 32768, 8192, false,
-            true, false, 2 * GiB, 4 * GiB, 4 * GiB);
+        TextPlacement loaded = Offloaded with { AdmissionPolicy = new MemoryPolicy { StorageOffload = previous } };
+        const long scratch = 128 * 16;
+        // Without a cache snapshot allow both caches to grow from empty. The 20 GiB mapping
+        // includes the routed window and never consumes system commit.
+        long host = 20 * GiB + GiB + scratch;
+        long commit = 3 * GiB + GiB / 4 + 2 * scratch;
+        TextPlacement Plan(long room, long limit) =>
+            TextService.ForecastHybridRun(loaded, new MemoryPolicy
+            {
+                RamReserve = "0", StorageOffload = "off", RamLimit = limit.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            }, 128, 32, 8192, 32768, 8192, false, true, false, room, commit, 4 * GiB);
+        long total = host + 2 * GiB;
+        TextPlacement fit = Plan(host, total);
         Assert.True(fit.Feasible, fit.Reason);
-        Assert.Equal(2 * GiB + GiB / 4 + 128 * 16 + Reserve, fit.RequiredBytes);
-        Assert.Equal(GiB + 128 * 16, fit.HostRequiredBytes);
+        Assert.Equal(2 * GiB + GiB / 4 + scratch + Reserve, fit.RequiredBytes);
+        Assert.Equal(host, fit.HostRequiredBytes);
+        Assert.Equal(commit, fit.CommitBytes);
+        Assert.Contains("host RAM", Plan(host - 1, total).Reason);
+        Assert.Contains("host RAM limit", Plan(host, total - 1).Reason);
     }
 
     [Fact]
