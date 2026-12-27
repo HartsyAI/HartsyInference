@@ -89,6 +89,20 @@ public sealed class DecisionPolicyTests
         DecisionService.ValidateMemory(new() { Mode = "offload", MultiGpu = "off" }, DeviceKind.Cuda(1), gguf: true);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADeviceTrunkStillNeedsCpuComputationForTheDecisionHead(bool gguf)
+    {
+        foreach (DeviceKind device in new[] { DeviceKind.Cuda(1), DeviceKind.Vulkan(2) })
+        {
+            NotSupportedException failure = Assert.Throws<NotSupportedException>(() =>
+                DecisionService.ValidateMemory(new() { CpuCompute = "off" }, device, gguf));
+            Assert.Contains("cpuCompute", failure.Message);
+            DecisionService.ValidateMemory(new() { CpuCompute = "on" }, device, gguf);
+        }
+    }
+
     [Fact]
     public void APreloadDoesNotGuaranteeResidentDirectoryWeights()
     {

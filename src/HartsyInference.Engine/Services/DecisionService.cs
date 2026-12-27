@@ -87,10 +87,15 @@ public sealed class DecisionService : IDecisionService, IDisposable
             || device.IsGpu && policy.ConstrainsVram)
             throw new NotSupportedException(PrimaryModelAdmission.MissingProfile(Modality.Decision));
 
+        // Nemotron projects the readout against label rows on the host. Clef also normalizes
+        // and pools option spans on the host even when the trunk runs on the device.
+        if (!policy.AllowsCpuCompute)
+            throw new NotSupportedException("Decision heads require CPU computation. Enable cpuCompute to use this model.");
+
         bool offload = gguf && device.IsCuda;
         if (policy.Mode == "offload" && !offload)
             throw new NotSupportedException("Only a CUDA Clef-2 GGUF decision supports expert offload.");
-        if (offload && (!policy.AllowsCpuOffload || !policy.AllowsCpuCompute || policy.Mode == "gpu"))
+        if (offload && (!policy.AllowsCpuOffload || policy.Mode == "gpu"))
             throw new NotSupportedException("CUDA Clef-2 GGUF decisions require host expert offload and CPU computation for cache misses.");
         // Even Nemotron reads embedding and output rows on the host. Its preload can defer individual weights.
         if (!policy.AllowsStorage)
