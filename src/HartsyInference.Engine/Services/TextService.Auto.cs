@@ -175,7 +175,7 @@ public sealed partial class TextService
     internal TextPlacement PreviewSlot(string key, string path, TextRequest request, IBackend? backend = null, bool autoCandidate = false)
     {
         long replaceable = 0;
-        if (BackendFactory.Kind(key) == "cuda" && _slots.TryGetValue(key, out TextDeviceSlot? slot) && slot.Lock.Wait(0))
+        if ((key == "cpu" || BackendFactory.Kind(key) == "cuda") && _slots.TryGetValue(key, out TextDeviceSlot? slot) && slot.Lock.Wait(0))
         {
             try
             {
@@ -192,6 +192,7 @@ public sealed partial class TextService
     /// <summary>Only a uniquely owned backend of the model being replaced can contribute measured cache bytes.</summary>
     internal static long ReplaceableWeights(TextDeviceSlot slot, string key, string path)
     {
+        if (key == "cpu") return ReplaceableCpuWeights(slot, path);
         if (slot.HasLeases || slot.Backend is not { } backend || slot.LoadedPath is null || slot.ExtraStageBackends is not null
             || backend.DeviceKey != key || !ReplacesLoadedModel(slot, path) || BackendFactory.Kind(key) != "cuda") return 0;
         return Math.Max(0, backend.GetDeviceMemoryUsage().WeightBytes);

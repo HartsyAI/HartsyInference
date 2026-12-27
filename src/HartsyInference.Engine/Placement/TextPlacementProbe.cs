@@ -118,7 +118,8 @@ public static class TextPlacementProbe
             && (request?.RawTokenIds is not null || probe.Metadata.ContainsKey("tokenizer.ggml.tokens")));
         bool assumed = !canTokenize || request is null || (request.Messages.Count == 0 && request.RawTokenIds is null && string.IsNullOrEmpty(request.SystemPrompt));
         int prompt = 0;
-        long limit = probe.Metadata.GetUInt32($"{arch}.context_length", uint.MaxValue);
+        // GgufConfigFactory uses 32768 positions when no UInt32 context is declared.
+        long limit = probe.Metadata.GetUInt32($"{arch}.context_length", cpu && generic ? 32_768u : uint.MaxValue);
         int? reply = generic ? request?.ForcedTokenIds?.Count ?? request?.MaxTokens : request?.MaxTokens;
         (long initial, long copied) = (0, 0);
         if (!assumed && request is not null)
@@ -157,9 +158,11 @@ public static class TextPlacementProbe
 
         (long? Host, long? Commit) HostRoom()
         {
-            long? free = MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes());
-            long? remaining = MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes());
-            return (free, checked(remaining + replaceable));
+            // Credit before subtracting pending promises. Adding after a clamp to zero would
+            // erase a competing load's shortfall. A missing reading must stay unknown.
+            long? free = checked(HostMemoryInfo.LoadRoomBytes() + (cpu ? replaceable : 0));
+            long? remaining = checked(HostMemoryInfo.AvailableCommitBytes() + replaceable);
+            return (MemoryReservation.Available("host", free), MemoryReservation.Available("commit", remaining));
         }
 
         long RetentionCopy(TransformerContext value) => value.RetentionCopyBytes(request, requestRows ?? contextTokens, prompt,

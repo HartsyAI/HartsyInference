@@ -2366,7 +2366,7 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             try
             {
-                placement = PlanPlacement(deviceKey, path, request);
+                placement = PlanPlacement(deviceKey, path, request, replaceable: replaceable);
             }
             catch (NotSupportedException unsupported) when (request.AutoFallbackReason is null
                 && policy.AllowsStorage && policy.RamLimitBytes is null && policy.RamReserveBytes is null)
@@ -2708,7 +2708,9 @@ public sealed partial class TextService : ITextService, IDisposable
             PlannedContextTokens(request), request.PreloadRedundantWeightSplits ?? true, request, request.Memory ?? new MemoryPolicy(), backend,
             replaceable: replaceable, autoCandidate: autoCandidate) with
         {
-            ReplaceableDeviceBytes = replaceable, AdmissionPolicy = request.Memory, AutoCandidates = request.AutoCandidates,
+            ReplaceableDeviceBytes = deviceKey == "cpu" ? 0 : replaceable,
+            ReplaceableHostBytes = deviceKey == "cpu" ? replaceable : 0,
+            AdmissionPolicy = request.Memory, AutoCandidates = request.AutoCandidates,
         };
 
     private static long AdditionalReserve(MemoryPolicy memory) =>
@@ -3388,6 +3390,7 @@ public sealed partial class TextService : ITextService, IDisposable
             throw new HartsyInferenceException($"Scheduled requests are still running on '{slot.LoadedPath}'; retry once they finish.");
         // Stopped before the model it drives is freed: its loop must not touch a freed model.
         slot.Scheduler?.Dispose();
+        bool schedulerStopped = slot.Scheduler?.IsLoopAlive != true;
         slot.Scheduler = null;
         slot.SchedulerPool?.Dispose();
         slot.SchedulerPool = null;
@@ -3440,6 +3443,7 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.TpComm = null;
         slot.TpCheckpoint?.Dispose();
         slot.TpCheckpoint = null;
+        if (schedulerStopped) ReleaseCpuWeights(slot);
         slot.Model?.Dispose();
         slot.Model = null;
         slot.Looped?.Dispose();

@@ -188,6 +188,9 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
     /// <summary>Own idle slot bytes credited provisionally. The loader takes a fresh reading after release.</summary>
     public long ReplaceableDeviceBytes { get; init; }
 
+    /// <summary>Owned CPU allocations credited only until the live post-unload admission check.</summary>
+    public long ReplaceableHostBytes { get; init; }
+
     /// <summary>Peak additional non-reclaimable host memory including headroom.</summary>
     public long? HostRequiredBytes { get; init; }
 
