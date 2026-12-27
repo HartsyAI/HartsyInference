@@ -76,6 +76,18 @@ The 3D CLI accepts `--devices`, `--primary-device`, `--vram-limit` and `--vram-r
 
 An explicit image or video budget must cover the resident peak if the executor cannot enforce a maximum number of resident blocks. Automatic block streaming remains available. Use the leased generation APIs for explicit unload after generation. Pinned audio sessions cannot honor unload or per-call VRAM budgets. Close the session before changing those settings.
 
+### Restoration
+
+Use `--restore-device` to choose the device for a standalone SeedVR2 request or the restore stage of a video. The engine checks that selector against server and request permissions, including on a cache hit. Both native restore endpoints accept `request.device` and `request.memory`. For example, with local weights already installed, run
+
+```shell
+hartsy restore input.png -m seedvr2-3b --devices cuda:0,cuda:1 --restore-device cuda:1 --cpu-fallback off --width 640 --height 360
+```
+
+The width and height set a target area. The model preserves the input aspect ratio and crops to multiples of 16. Only an omitted area may shrink automatically. If a specified target cannot fit the untiled VAE on the chosen GPU, the engine reports the cropped size and memory shortfall. Video chains use `--restore-width` and `--restore-height` independently of the generated clip.
+
+SeedVR2 stages the VAE and denoiser separately. A GPU restore requires permission to stage weights from host RAM. A forced resident GPU route, hard memory budgets, disabled storage access, explicit retention or prefetch settings, and multi-device splits cannot currently be guaranteed. The CLI checks incompatible settings before starting a chained video generation. A local `--model-path` can use a sibling VAE and positive embedding. The catalog supplies missing roles when available.
+
 ### Batch transcription
 
 ```shell

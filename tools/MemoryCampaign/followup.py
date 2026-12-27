@@ -28,6 +28,7 @@ BATCHES[RUNS / "kyutai8"] = "kyutai8"
 BATCHES[RUNS / "asr8r"] = "asr8r"
 BATCHES[RUNS / "supplement8"] = "supplement8"
 BATCHES[RUNS / "asr9d"] = "asr9d"
+BATCHES[RUNS / "asr9j"] = "asr9j"
 DEFAULTS = tuple(directory for directory in BATCHES if directory.is_dir())
 Row = namedtuple("Row", "Batch Case Modality Model CatalogVariant SelectorVariant "
                         "OriginalWorktreeCLI Status ElapsedMs PeakWorkingSetBytes "

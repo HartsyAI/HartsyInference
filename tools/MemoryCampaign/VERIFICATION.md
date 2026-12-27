@@ -91,6 +91,19 @@ The local Qwen3.5-0.8B-Q4_K_M GGUF with its adjacent F16 vision projector comple
 
 The forecast matched the loaded CPU mode and device. The process working set sampled after each call ranged from 4.28 to 4.30 GiB. Concurrent host activity prevents drawing a latency conclusion from this sample.
 
+### Granite MoE CPU reuse on December 27
+
+The same warm check ran the local Granite 3.0 1B A400M Instruct Q4_K_M on the CPU with a 12-token output ceiling. Each call stopped after eight tokens. The four completion digests matched, no prompt tokens were credited and both explicit unloads emptied the placement list. Available RAM was 14,193,276 KiB and available commit was 31,916,916 KiB at launch. The worker peaked at 6,445,158,400 working-set bytes with 5,593,485,312 sampled private bytes.
+
+| Cycle | Load state | Additional host bytes forecast | Wall ms | Prefill ms | Decode ms |
+|---|---|---:|---:|---:|---:|
+| 1 | Cold | 6,899,342,512 | 8,087 | 818.40 | 824.41 |
+| 1 | Warm | 541,003,920 | 1,218 | 394.28 | 816.76 |
+| 2 | Cold | 6,899,342,512 | 4,787 | 647.47 | 1,097.51 |
+| 2 | Warm | 541,003,920 | 1,572 | 491.85 | 1,072.81 |
+
+The cold allowance includes 512 MiB of headroom. The 454,184,112-byte difference above observed working set is less than that allowance. The warm figure covers additional allocations while the mapped model and F32 copies remain loaded. These wall times include load and generation. Prefill duration alone does not measure end-to-end time to first token.
+
 ## Additional offline CPU checks
 
 The worktree CLI loaded the local audio packages explicitly, using the earlier Piper and Kokoro test speech for
@@ -173,9 +186,21 @@ The 12 errors include four empty files, three 3-byte test files, two truncated b
 
 Across three roots the catalog returned 877 unresolved entries, 8 with incomplete assets, 35 resolved without an estimate, 30 estimates and 25 unavailable estimates. Twenty-three unavailable estimates were for mesh models. Bernini lacked a profile for conditioning and merged adapters. FastFrames-S used an archive that the generic weight estimator could not read. The later host load check below uses its actual generator loader.
 
+### Explicit GGUF previews
+
+A separate offline CPU sweep of 56 text candidates used the model-only context defaults. It selected each physical file once, used only the first file of a split set, and included text caches and experimental conversions. These are explicit path previews. They do not imply a runnable standalone package.
+
+| CPU verdict | Count | Header architectures |
+|---|---:|---|
+| Resident | 2 | Granite MoE 1B and Qwen3.5 0.8B |
+| Infeasible | 11 | Three Qwen3, three Qwen3.5, two Qwen2, two Llama and one Qwen3.5 MoE |
+| Unknown | 43 | 21 moss_vl, 13 haru, three nanbeige, two qwen3_5, two sensenova_loop, one clef2 and one qwen4exp |
+
+The 122B Haru preview used the two-shard qwen35moe layout. It is distinct from the reported 35B model. The Qwen4 preview began at its 10 MiB first shard. The CPU profiler does not use that shard size as a memory requirement.
+
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 160 results, 63 finished with an output, 92 could not start under current host pressure, three stopped when available RAM dropped during a run, and two timed out. The completed rows cover 33 catalog keys. Twenty-three had no completed CLI run in the original snapshot, bringing combined coverage to 57 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) is a snapshot taken during the next replay. Of 162 results, 64 finished with an output, 93 could not start under current host pressure, three stopped when available RAM dropped during a run, and two timed out. The completed rows cover 33 catalog keys. Twenty-three had no completed CLI run in the original snapshot, bringing combined coverage to 57 of 324. The same key can represent several physical checkpoints. None of the host preflight stops establishes that the model is infeasible in the engine.
 
 The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Untried includes keys without a resolved local checkpoint. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
@@ -231,7 +256,7 @@ For Whisper Small the second cold run retained 1,055,670,272 working-set bytes a
 
 The CPU run of Whisper Medium took 194.118 s and peaked at 3,535,663,104 bytes. Medium.en took 159.606 s and peaked at 3,534,036,992 bytes. Both matched the earlier Whisper Small transcript byte for byte. The two variants used their own local release directories.
 
-A subsequent batch run of DistilWhisper Large v3.5 took 191.370 s with 3,160,424,448 bytes peak working set and 135,630,848 bytes sampled private peak. Whisper Large v3 Turbo took 123.498 s with 5,029,896,192 and 3,379,875,840 bytes respectively. Both transcripts matched Whisper Small on this clip. The guard skipped Large v2 and Large v3 in that batch.
+A subsequent batch run of DistilWhisper Large v3.5 took 191.370 s with 3,160,424,448 bytes peak working set and 135,630,848 bytes sampled private peak. Whisper Large v3 Turbo took 123.498 s with 5,029,896,192 and 3,379,875,840 bytes respectively. Both transcripts matched Whisper Small on this clip. The guard skipped Large v2 and Large v3 in that batch. A first attempt to retry Large v2 failed to start the runtime because the test build directory was missing the CLI runtime configuration. It is excluded from the model results. Running the intact build with 14,179,184,640 bytes free physical RAM and 31,891,709,952 bytes available commit completed Large v2 in 444.708 s. Its peak working set reached 6,912,356,352 bytes and sampled private memory reached 711,299,072 bytes. The transcript matched Whisper Small. Large v3 still did not reach its launch floor.
 
 The streaming transcription service completed all seven additional selectors below on the same short speech clip. Six transcripts matched Whisper Small. Distil Large v3 matched Whisper Tiny instead. This comparison checks output stability on one clip. It does not establish recognition quality, the maximum duration of a stream or an incremental latency bound.
 
@@ -279,6 +304,14 @@ With the existing `framewise-2step.pt`, local sidecars and scaled FP8 umT5, the 
 Each CPU prompt also needs 167,772,160 bytes of temporary storage to widen the largest packed projection for a linear operation. Cached biases remove the first-prompt charge on later calls but leave this CPU scratch requirement unchanged. This extra charge follows the text encoder device, even when the generator uses a different device.
 
 The generator test loaded the 825 selected tensors twice in one process. Peak working sets were 3,223,154,688 and 6,008,954,880 bytes for F16 and F32. After the two disposals the working set fell to 330,571,776 and 331,694,080 bytes. F16 loading checks staging only. The two companion loaders ran together in a separate process with 2,940,133,376 bytes peak working set and 2,021,232,640 private bytes after loading. Loading the local scaled FP8 umT5 through the shared video loader produced a 6,729,461,760-byte peak working set and 4,671,414,272 private bytes after loading. Disposing the registered owners left 427,814,912 bytes of working set and 449,036,288 private bytes. The encoder reported 1,610,612,736 bytes still needed for the first 512-token position biases. The real encoder did not run a forward pass. The table compares the sum of owned tensors against the plan. Process memory also includes checkpoint pages, temporary conversions, the runtime and the test framework. These tests do not measure an end-to-end GPU rollout.
+
+### Additional loader and graph checks
+
+Nine offline checks used the local music and live music assets without generating audio. Five Magenta RealTime 3 TFLite graphs matched the recorded graph structure and its state header matched the decoder fixture. The YuE2 legacy decoder matched the names and shapes of 435 VAE tensors in the full checkpoint. The Ace Flash conditioning tokenizer matched the reference IDs. A separate check loaded the release language model, verified its tokenizer and disposed the loader. That test took 5.744 s including discovery. The latter check used the CPU loader with no model forward pass.
+
+### Restore coverage
+
+The local scan found SeedVR2 operator fixtures but no complete SeedVR2 restore checkpoint. A second search found no matching signature in 486 large safetensors headers. The ZIP tests use synthetic views of shared storage, dropped buffers and transposed matrices. They check that the loader reads only retained tensors. Device refusal, automatic sizing, phase rollback and retries use model-free tests. These results provide no full-size restore peak or output comparison.
 
 ### Other audio
 

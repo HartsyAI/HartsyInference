@@ -27,7 +27,7 @@ public sealed class RestoreCommand : Command<RestoreCommand.Settings>
 
         /// <summary>Whether SeedVR2 may stream denoiser blocks.</summary>
         [CommandOption("--cpu-offload")]
-        [Description("Allow streaming denoiser blocks from host memory (auto, on or off).")]
+        [Description("Allow host weight staging (auto, on or off). GPU restore requires staging.")]
         public string? CpuOffload { get; init; }
 
         /// <summary>Whether the model may reread mapped weights.</summary>

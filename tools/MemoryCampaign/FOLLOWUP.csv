@@ -102,9 +102,11 @@ streaming,case-D59B828F1CFC4545,Transcribe,whisper,,base,completed,host-pressure
 additional,case-4EDC086E4AE1699C,Transcribe,whisper,,base.en,completed,completed,7545,431321088,25571078144,45397471232
 additional,case-7868787B31AF84A4,Transcribe,whisper,,large-v2,completed,host-unavailable,,,7554826240,30885494784
 asr9d,case-16D5E6FD256183DC,Transcribe,whisper,,large-v2,completed,host-unavailable,,,13969604608,34626596864
+asr9j,case-3246DCFBC51EA1E2,Transcribe,whisper,,large-v2,completed,completed,444708,6912356352,14179184640,31891709952
 idle,case-1BAC92A8F6757C88,Transcribe,whisper,,large-v2,completed,host-unavailable,,,14116323328,33200676864
 additional,case-7391B7DFDD058B88,Transcribe,whisper,,large-v3,completed,host-unavailable,,,7555096576,30886572032
 asr9d,case-40A073BD0A004C4C,Transcribe,whisper,,large-v3,completed,host-unavailable,,,14336479232,35007885312
+asr9j,case-68A78BDD6D09487A,Transcribe,whisper,,large-v3,completed,host-unavailable,,,13756698624,31855751168
 idle,case-D87DE1CB91996D53,Transcribe,whisper,,large-v3,completed,host-unavailable,,,17904361472,35236581376
 additional,case-B588812FDBDDBBD1,Transcribe,whisper,,large-v3-turbo,completed,host-unavailable,,,5973716992,29292072960
 asr8r,case-D6DBF02E0375D38D,Transcribe,whisper,,large-v3-turbo,completed,host-unavailable,,,16791232512,34628141056
