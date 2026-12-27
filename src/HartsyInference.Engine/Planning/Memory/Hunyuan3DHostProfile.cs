@@ -75,11 +75,11 @@ internal readonly record struct Hunyuan3DHostProfile(long MappedBytes, long Owne
         return fit with { Host = host };
     }
 
-    private MeshHostAdmission Admission(MeshWorkspaceBudget? workspace)
+    private PartialHostAdmission Admission(MeshWorkspaceBudget? workspace)
     {
         string? phase = workspace is null ? null : $"{workspace.Phase} minimum for grid {workspace.GridResolution}"
             + (FieldOnly ? " (scalar field only, private weight costs are unknown)" : "");
-        return new MeshHostAdmission("Hunyuan3D", WeightsEstimate, workspace?.WorkspaceBytes ?? 0, phase, UnknownDevicePeak: true);
+        return new PartialHostAdmission("Hunyuan3D", WeightsEstimate, workspace?.WorkspaceBytes ?? 0, phase, UnknownDevicePeak: true);
     }
 
     internal MemoryReservation? Reserve(HostMemoryReading machine, MemoryPolicy memory, CancellationToken cancel,

@@ -11,7 +11,7 @@ internal readonly record struct P3SamHostProfile(long OwnedBytes, long MappedByt
             ? new P3SamHostProfile(profile.OwnedBytes, profile.MappedBytes, profile.CpuWorkspaceBytes)
             : null;
 
-    private MeshHostAdmission Admission(bool cpu)
+    private PartialHostAdmission Admission(bool cpu)
     {
         HostMemoryEstimate weights = new()
         {
@@ -22,7 +22,7 @@ internal readonly record struct P3SamHostProfile(long OwnedBytes, long MappedByt
             Parts = [new HostMemoryPart("P3-SAM convolution slices and head weights", OwnedBytes, 0, true),
                 new HostMemoryPart("P3-SAM checkpoint mapping", 0, MappedBytes)],
         };
-        return new MeshHostAdmission("P3-SAM", weights, cpu ? CpuWorkspaceBytes : 0,
+        return new PartialHostAdmission("P3-SAM", weights, cpu ? CpuWorkspaceBytes : 0,
             cpu ? "P3-SAM mask prediction minimum" : null, UnknownDevicePeak: false);
     }
 

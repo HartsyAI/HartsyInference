@@ -25,7 +25,7 @@ public sealed partial class VisionService
 
     internal bool HasDinov3Profile(ModelSpec spec, MemoryEstimateRequest request)
     {
-        if (!IsDinov3Embedding(spec) || !Dinov3RunsOnCpu(request.Memory, request.Vram) || !File.Exists(spec.LocalPath))
+        if (!IsDinov3Embedding(spec) || !StandaloneRunsOnCpu(request.Memory, request.Vram) || !File.Exists(spec.LocalPath))
             return false;
         if (request.Batch != 1 || request.Frames is > 1)
             throw new NotSupportedException("DINOv3 embeds a single image per request.");
@@ -33,8 +33,8 @@ public sealed partial class VisionService
     }
 
     /// <summary>Validate the selector and policy before opening any lazy backend. Only the CPU path
-    /// supports per-request unload and the standalone encoder's byte profile.</summary>
-    private bool Dinov3RunsOnCpu(MemoryPolicy? memory, VramOverrides? vram)
+    /// supports per-request unload and the standalone model's byte profile.</summary>
+    private bool StandaloneRunsOnCpu(MemoryPolicy? memory, VramOverrides? vram)
     {
         PrimaryModelAdmission.Validate(_engine, Modality.Vision, memory, preview: true, deferBackend: true, vram: vram, profiledCpu: true);
         return BackendFactory.Kind(_engine.BackendSelector) is not ("cuda" or "vulkan") && Backend.Device.IsCpu;

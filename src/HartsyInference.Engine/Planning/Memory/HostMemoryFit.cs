@@ -21,6 +21,9 @@ public sealed record HostMemoryFit
     /// <summary>Known extra CPU buffers for mesh part segmentation, separate from model loading.</summary>
     public SegmentationWorkspaceBudget? Segmentation { get; init; }
 
+    /// <summary>Known CPU allocations during a standalone vision request.</summary>
+    public VisionWorkspaceBudget? Vision { get; init; }
+
     /// <summary>A one-line, user-facing explanation that names the requirement.</summary>
     public required string Reason { get; init; }
 }

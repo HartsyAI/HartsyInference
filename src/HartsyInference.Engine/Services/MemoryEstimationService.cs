@@ -73,6 +73,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 Phases = [new MemoryPhase(MemoryComponent.Stage, weights.DeviceWeightBytes, weights.DecodeCacheBytes, 0, false)],
             });
         }
+        if (spec.Modality == Modality.Vision && _engine.VisionInternal.AssessDa3(spec, request, cancel) is { } da3)
+            return Task.FromResult(da3.Estimate!);
         if (spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request))
         {
             PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true, vram: request.Vram, profiledCpu: true);
@@ -110,6 +112,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (spec.Modality == Modality.Transcribe) return Task.FromResult(AssessTranscription(spec, request));
         if (spec.Modality is Modality.Vision or Modality.Embedding)
         {
+            if (spec.Modality == Modality.Vision && _engine.VisionInternal.AssessDa3(spec, request, cancel) is { } da3)
+                return Task.FromResult(da3);
             bool profiled = spec.Modality == Modality.Vision && _engine.VisionInternal.HasDinov3Profile(spec, request);
             PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true,
                 vram: request.Vram, profiledCpu: profiled);

@@ -74,6 +74,7 @@ public static class Conv2DKernels
 
                 try
                 {
+                    Tensor.LifetimeProbe?.OnCpuScratch(colBufferSize * sizeof(float));
                     Im2Col(inputSlice, colBuffer, Cin, H, W, KH, KW, outH, outW, strideH, strideW, padH, padW);
 
                     // GEMM: output[Cout, outH*outW] = weight[Cout, Cin*KH*KW] @ colBuffer[Cin*KH*KW, outH*outW]

@@ -77,8 +77,6 @@ public sealed partial class VisionService : IVisionService, IDisposable
     private readonly Dictionary<string, BiRefNetMatter> _birefnetCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, UpscalePipeline> _upscaleCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DepthPro2Model> _depthPro2Cache = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Da3Model> _da3Cache = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Da3SingleViewModel> _da3SingleViewCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, DepthPro2FocalEstimator> _depthPro2FocalCache = new(StringComparer.Ordinal);
     // All five load via PytorchPickleLoader (raw .pth/.pt), whose Dispose() also disposes its tensors — the
     // loader must stay open for as long as the cached model is used, same as _embedLoaders above.
@@ -103,7 +101,9 @@ public sealed partial class VisionService : IVisionService, IDisposable
             return Rmbg3(spec, request, cancel);
         }
         bool dinov3 = request.Mode == VisionMode.Embed && IsDinov3Embedding(spec);
-        bool profiled = dinov3 && Dinov3RunsOnCpu(request.Memory, request.Vram);
+        bool da3 = request.Mode == VisionMode.Depth && (IsDepthAnything3(spec) || IsDepthAnything3SingleView(spec))
+            || request.Mode == VisionMode.MetricDepth && !IsDepthPro2(spec) && IsDepthAnything3SingleView(spec);
+        bool profiled = (dinov3 || da3) && StandaloneRunsOnCpu(request.Memory, request.Vram);
         PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory, vram: request.Vram, profiledCpu: profiled);
         if (request.Mode != VisionMode.Embed && string.Equals(spec.Catalog?.Id ?? spec.Requested, Dinov3Id, StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("DINOv3 embeds images only. Select Embed mode.");
@@ -139,22 +139,27 @@ public sealed partial class VisionService : IVisionService, IDisposable
     public Task<VisionResult> RunViewsAsync(ModelSpec spec, VisionBatchRequest request, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(spec);
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(request.Images);
+        request = request with { Images = request.Images.ToArray() };
         CheckBatch(request, VisionSequenceKind.Views);
         cancel.ThrowIfCancellationRequested();
-        PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory, vram: request.Vram);
+        bool da3 = request.Mode == VisionMode.Depth && IsDepthAnything3(spec);
+        bool profiled = da3 && StandaloneRunsOnCpu(request.Memory, request.Vram);
+        PrimaryModelAdmission.Validate(_engine, Modality.Vision, request.Memory, vram: request.Vram, profiledCpu: profiled);
         if (IsDepthAnything3SingleView(spec))
         {
             throw new NotSupportedException($"Depth Anything 3 mono/metric large ('{spec.Requested}') runs one image at a time and has no camera or cross-view attention; send the images as separate requests, "
                 + "or use da3-s / da3-b for views of one scene.");
         }
-        if (request.Mode == VisionMode.Depth && IsDepthAnything3(spec))
+        if (da3)
         {
             if (request.Images.Count > Da3Model.MaxViews)
             {
                 throw new ArgumentException($"Depth Anything 3 attends at most {Da3Model.MaxViews} views together; got {request.Images.Count}. "
                     + "Every view's patches attend to every other view's, so the cost grows with the square of the views.");
             }
-            return Task.Run(() => new VisionResult { Views = RunDepthAnything3(spec, request.Images, cancel) }, cancel);
+            return Task.Run(() => new VisionResult { Views = RunDepthAnything3(spec, request.Images, request.Memory, cancel) }, cancel);
         }
         if (request.Mode != VisionMode.MetricDepth || !IsDepthPro2(spec))
             throw NoModelFor(request.Mode, spec, "multi-view ");
@@ -333,13 +338,13 @@ public sealed partial class VisionService : IVisionService, IDisposable
     /// <summary>Depth-Anything-V2: relative-depth grayscale map, min-max normalized to [0,1].</summary>
     private VisionResult Depth(ModelSpec spec, VisionRequest request, CancellationToken cancel)
     {
-        if (IsDepthAnything3(spec)) return RunDepthAnything3(spec, [request.Image], cancel)[0];
+        if (IsDepthAnything3(spec)) return RunDepthAnything3(spec, [request.Image], request.Memory, cancel)[0];
         if (IsDepthAnything3SingleView(spec))
         {
             // The metric row's depth is canonical until a focal length makes it metres, and a focal length only travels with MetricDepth: Depth is the mono model's mode.
             if (spec.Catalog?.Id == Da3Catalog.MetricLargeId)
                 throw new NotSupportedException("Depth Anything 3 metric large (da3-metric-l) gives metres: ask for MetricDepth with the image's focal length (FocalLengthPx), or use da3-mono-l for relative depth.");
-            return RunDepthAnything3SingleView(spec, request.Image, focalLengthPx: null, cancel);
+            return RunDepthAnything3SingleView(spec, request.Image, focalLengthPx: null, request.Memory, cancel);
         }
         string path = RequirePath(spec, "depth-anything");
         DepthAnythingV2Model model = GetOrLoad(_depthCache, path, () =>
@@ -374,31 +379,19 @@ public sealed partial class VisionService : IVisionService, IDisposable
     /// <summary>Depth Anything 3 over one image or the views of one scene (all attended together): one result per view with the relative depth (<see cref="VisionDepthKind.Relative"/>,
     /// larger is farther, one scale for all the views), the camera (intrinsics for the source size, world-to-camera in the model's own units) and a grayscale preview with
     /// near bright, as <see cref="VisionMode.Depth"/> returns for the other depth models. Views must share one size.</summary>
-    private IReadOnlyList<VisionResult> RunDepthAnything3(ModelSpec spec, IReadOnlyList<ImageData> images, CancellationToken cancel)
+    private IReadOnlyList<VisionResult> RunDepthAnything3(ModelSpec spec, IReadOnlyList<ImageData> images, MemoryPolicy? memory, CancellationToken cancel)
     {
         ImageData first = images[0];
         if (images.Any(image => image.Width != first.Width || image.Height != first.Height))
             throw new ArgumentException("Depth Anything 3 views must share one size; resize them to the same width and height first.");
         string path = RequirePath(spec, spec.Catalog?.Id ?? Da3Catalog.SmallId);
-        Da3Model model = GetOrLoad(_da3Cache, path, () => LoadDepthAnything3(path));
-        cancel.ThrowIfCancellationRequested();
-        using Tensor pixels = new Da3Preprocessor().Preprocess([.. images.Select(image => (image.Rgb, image.Width, image.Height))]);
-        Da3Prediction prediction = model.Forward(Backend, pixels);
-        cancel.ThrowIfCancellationRequested();
-        return [.. Enumerable.Range(0, prediction.Views).Select(view => DepthAnything3Result(prediction, view, first.Width, first.Height))];
-    }
-
-    private Da3Model LoadDepthAnything3(string path)
-    {
-        SafeTensorsLoader loader = new SafeTensorsLoader();
-        loader.Load(path);
-        _embedLoaders.Add(loader);
-        IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
-        Da3Preset preset = Da3Preset.FromWeights(weights);
-        Da3Model model = new Da3Model(preset);
-        model.LoadWeights(weights);
-        Logs.Info($"[Vision] Depth Anything 3 {preset.Name} loaded from {path}");
-        return model;
+        return RunDa3<IReadOnlyList<VisionResult>>(path, false, first, images.Count, memory, cancel, (model, backend) =>
+        {
+            using Tensor pixels = new Da3Preprocessor().Preprocess([.. images.Select(image => (image.Rgb, image.Width, image.Height))]);
+            Da3Prediction prediction = ((Da3Model)model).Forward(backend, pixels);
+            cancel.ThrowIfCancellationRequested();
+            return [.. Enumerable.Range(0, prediction.Views).Select(view => DepthAnything3Result(prediction, view, first.Width, first.Height))];
+        });
     }
 
     // One view of a prediction at the source size: depth and camera in source pixels (the network runs at about 504 px on the long side), a near-bright preview.
@@ -427,15 +420,16 @@ public sealed partial class VisionService : IVisionService, IDisposable
     /// <summary>Depth Anything 3 mono or metric large on one image: the network's depth at the source size with the sky filled in as far (<see cref="Da3SkyFill"/>), the sky as
     /// <see cref="VisionDepthMap.ValidMask"/> (0 where the sky logit is at least 0.5, upstream's exported threshold), a near-bright preview, and no camera (the model predicts none).
     /// With <paramref name="focalLengthPx"/> (the source image's focal length in pixels) the depth is metric: upstream's <c>focal·depth/300</c> at the processed size.</summary>
-    private VisionResult RunDepthAnything3SingleView(ModelSpec spec, ImageData image, double? focalLengthPx, CancellationToken cancel)
+    private VisionResult RunDepthAnything3SingleView(ModelSpec spec, ImageData image, double? focalLengthPx, MemoryPolicy? memory, CancellationToken cancel)
     {
         string path = RequirePath(spec, spec.Catalog?.Id ?? Da3Catalog.MonoLargeId);
-        Da3SingleViewModel model = GetOrLoad(_da3SingleViewCache, path, () => LoadDepthAnything3SingleView(path));
-        cancel.ThrowIfCancellationRequested();
-        using Tensor pixels = new Da3Preprocessor().Preprocess([(image.Rgb, image.Width, image.Height)]);
-        Da3SingleViewPrediction prediction = model.Forward(Backend, pixels);
-        cancel.ThrowIfCancellationRequested();
-        return DepthAnything3SingleViewResult(prediction, image.Width, image.Height, focalLengthPx);
+        return RunDa3(path, true, image, 1, memory, cancel, (model, backend) =>
+        {
+            using Tensor pixels = new Da3Preprocessor().Preprocess([(image.Rgb, image.Width, image.Height)]);
+            Da3SingleViewPrediction prediction = ((Da3SingleViewModel)model).Forward(backend, pixels);
+            cancel.ThrowIfCancellationRequested();
+            return DepthAnything3SingleViewResult(prediction, image.Width, image.Height, focalLengthPx);
+        });
     }
 
     /// <summary>MetricDepth with Depth Anything 3 metric large: canonical depth needs the focal length to become metres, and the model predicts none, so the caller must give it (a missing, zero or non-finite one is refused).</summary>
@@ -450,20 +444,7 @@ public sealed partial class VisionService : IVisionService, IDisposable
             throw new ArgumentException("Depth Anything 3 metric large predicts no camera, so its depth needs the image's focal length in pixels (FocalLengthPx, for the image as given) to become metres; "
                 + "use da3-mono-l for depth without one.");
         }
-        return RunDepthAnything3SingleView(spec, request.Image, focal, cancel);
-    }
-
-    private Da3SingleViewModel LoadDepthAnything3SingleView(string path)
-    {
-        SafeTensorsLoader loader = new SafeTensorsLoader();
-        loader.Load(path);
-        _embedLoaders.Add(loader);
-        IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
-        Da3Preset preset = Da3Preset.FromWeights(weights);
-        Da3SingleViewModel model = new Da3SingleViewModel(preset);
-        model.LoadWeights(weights);
-        Logs.Info($"[Vision] Depth Anything 3 single-view large loaded from {path}");
-        return model;
+        return RunDepthAnything3SingleView(spec, request.Image, focal, request.Memory, cancel);
     }
 
     // One image of a single-view prediction at the source size.
@@ -1261,13 +1242,23 @@ public sealed partial class VisionService : IVisionService, IDisposable
         _dino.Dispose();
         _clipSeg.Dispose();
         _sam2.Dispose();
+        _da3Gate.Wait();
+        try
+        {
+            foreach (Da3Entry entry in _da3Cache.Values)
+            {
+                try { entry.Dispose(); }
+                catch (Exception ex) { Logs.Warning($"[Vision] Failed to release DA3 device weights: {ex.Message}"); }
+            }
+            _da3Cache.Clear();
+        }
+        finally { _da3Gate.Release(); }
         lock (_dinov3Lock)
         lock (_embedLock)
         {
             foreach (Dinov3Entry entry in _dinov3Cache.Values) entry.Dispose();
             foreach (BiRefNetMatter matter in _birefnetCache.Values) matter.Dispose();
             foreach (DepthPro2Model model in _depthPro2Cache.Values) model.Dispose();
-            foreach (Da3Model model in _da3Cache.Values) model.Dispose();
             foreach (DepthPro2FocalEstimator estimator in _depthPro2FocalCache.Values) estimator.Dispose();
             foreach (ClipModelLoader loader in _clipCache.Values) loader.Dispose();
             foreach (SafeTensorsLoader loader in _embedLoaders) loader.Dispose();
@@ -1296,9 +1287,13 @@ public sealed partial class VisionService : IVisionService, IDisposable
     {
         get
         {
+            int depthModels;
+            _da3Gate.Wait();
+            try { depthModels = _da3Cache.Count; }
+            finally { _da3Gate.Release(); }
             lock (_embedLock)
             {
-                return _clipCache.Count + _siglipCache.Count + _dinov2Cache.Count + _dinov3Cache.Count + _depthCache.Count + _hedCache.Count + _lineartCache.Count + _normalBaeCache.Count
+                return depthModels + _clipCache.Count + _siglipCache.Count + _dinov2Cache.Count + _dinov3Cache.Count + _depthCache.Count + _hedCache.Count + _lineartCache.Count + _normalBaeCache.Count
                     + _upernetCache.Count + _rmbgCache.Count + _birefnetCache.Count + _upscaleCache.Count + _depthPro2Cache.Count + _depthPro2FocalCache.Count
                     + _embedLoaders.Count + _annotatorLoaders.Count;
             }
