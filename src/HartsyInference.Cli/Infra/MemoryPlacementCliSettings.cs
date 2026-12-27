@@ -4,7 +4,7 @@ using Spectre.Console.Cli;
 
 namespace HartsyInference.Cli.Infra;
 
-/// <summary>Memory budgets for image and video generation with multi-device placement.</summary>
+/// <summary>Memory budgets for generation commands with multi-device placement.</summary>
 public abstract class MemoryPlacementCliSettings : PlacementCliSettings
 {
     /// <summary>Allowed GPU selectors separated by commas, e.g. cuda:0,cuda:2.</summary>

@@ -178,6 +178,36 @@ public sealed class MusicScoreStepsTests : IDisposable
     private static IEnumerable<string> Sorted(IEnumerable<string> names) => names.Order(StringComparer.Ordinal);
 
     [Fact]
+    public async Task UnsupportedCoverLimitPrecedesTranscriptionForEveryScoreRoute()
+    {
+        ModelSpec spec = await Spec();
+        await SeedTranscriber();
+        MusicRequest request = Cover() with { Memory = new() { RamLimit = "1GiB" } };
+        Assert.Throws<NotSupportedException>(() => _engine.Music.Validate(spec, request, scoreOnly: true));
+        await Assert.ThrowsAsync<NotSupportedException>(() => _engine.Music.GenerateAsync(spec, request));
+        await Assert.ThrowsAsync<NotSupportedException>(() => _engine.Music.PlanScoreAsync(spec, request));
+        await Assert.ThrowsAsync<NotSupportedException>(() => _engine.Music.BudgetAsync(spec, request));
+        Assert.Empty(Events);
+        Assert.False(_stt!.Disposed);
+    }
+
+    [Fact]
+    public async Task CoverRetentionReachesTheTranscriberAndTheMusicRunner()
+    {
+        ModelSpec spec = await Spec();
+        await SeedTranscriber();
+        MusicRequest request = Cover() with { Memory = new() { Retention = "keep", VramReserve = "0" } };
+        await _engine.Music.GenerateAsync(spec, request);
+        Assert.False(_stt!.Disposed);
+        Assert.True(_engine.AudioRuntime.Stt.IsResident(TranscriberRepo));
+        Assert.Equal("keep", Rendered!.Memory!.Retention);
+
+        await _engine.Music.BudgetAsync(spec, Cover() with { Memory = new() { Retention = "unload" } });
+        Assert.True(_stt.Disposed);
+        Assert.True(Runner!.Disposed);
+    }
+
+    [Fact]
     public async Task A_cover_transcribes_releases_the_transcriber_then_loads_the_music_model_once_and_renders()
     {
         ModelSpec spec = await Spec();

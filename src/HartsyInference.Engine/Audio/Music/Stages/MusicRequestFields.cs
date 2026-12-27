@@ -75,7 +75,7 @@ internal static class MusicRequestFields
     {
         nameof(MusicRequest.Continuation), nameof(MusicRequest.Repaint), nameof(MusicRequest.RepaintStart), nameof(MusicRequest.RepaintEnd),
         nameof(MusicRequest.Cover), nameof(MusicRequest.ReferenceAudio), nameof(MusicRequest.ReferenceVocal), nameof(MusicRequest.ReferenceInstrumental),
-        nameof(MusicRequest.Video), nameof(MusicRequest.Vram), nameof(MusicRequest.Settings), nameof(MusicRequest.SaveStages),
+        nameof(MusicRequest.Video), nameof(MusicRequest.Memory), nameof(MusicRequest.Vram), nameof(MusicRequest.Settings), nameof(MusicRequest.SaveStages),
         nameof(MusicRequest.ResumeFrom), nameof(MusicRequest.ResumeStage),
     };
 

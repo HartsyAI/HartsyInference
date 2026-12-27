@@ -194,6 +194,9 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
+    /// <summary>Whether a device-specific constraint applies. Resolves Auto only when requested, without opening a backend.</summary>
+    internal bool PrimaryIsGpu => _backend?.Device.IsGpu ?? BackendFactory.IsDeviceKind(BackendFactory.Resolve(_backendSelector));
+
     /// <summary>Validate a fixed primary before resolving a VRAM policy, probing features or opening a backend.</summary>
     internal MemoryPolicy ResolvePrimaryMemory(MemoryPolicy? request)
     {

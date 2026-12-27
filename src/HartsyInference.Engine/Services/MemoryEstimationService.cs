@@ -333,7 +333,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             MemoryReservation.Available("commit", machine.AvailableCommitBytes), profile.DeviceWeightBytes, snapshot.HeldBytes,
             required, room, reserve);
         unknown = unknown with { Audio = plan };
-        if (gpu && (memory.VramLimitBytes.HasValue || memory.VramReserveBytes.HasValue))
+        if (gpu && memory.ConstrainsVram)
         {
             if (!room.HasValue)
                 return unknown with { Reason = "The requested audio device limit requires a runner weight forecast and free VRAM telemetry." };

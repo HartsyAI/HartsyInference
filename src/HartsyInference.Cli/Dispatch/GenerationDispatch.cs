@@ -680,6 +680,7 @@ public static class GenerationDispatch
         return new MusicRequest
         {
             Vram = ParseVramOverrides(parameters),
+            Memory = parameters.Memory,
             Prompt = prompt,
             Genre = parameters.Get("genre"),
             Duration = parameters.GetIntOrNull("duration"),

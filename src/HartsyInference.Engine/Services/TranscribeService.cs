@@ -30,7 +30,7 @@ public sealed class TranscribeService : ITranscribeService
     /// its own music checkpoint and score state, outside the speech runner's weight estimate.</summary>
     internal static string? MissingProfile(bool gpu, MemoryPolicy? memory, bool diarization, bool writesScore)
     {
-        if (!gpu || (memory?.VramLimitBytes is null && memory?.VramReserveBytes is null)) return null;
+        if (!gpu || memory?.ConstrainsVram != true) return null;
         if (writesScore)
             return "SheetSage2 has no verified score transcription memory profile. Cannot verify the requested VRAM limit or reserve.";
         return diarization ? "Diarization adds an unprofiled CAM++ speaker encoder. Cannot verify the requested VRAM limit or reserve." : null;

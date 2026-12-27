@@ -294,7 +294,7 @@ internal sealed class AudioRuntime
         // synchronously evict on final unpin while the caller may already own a device gate.
         if (_memory?.Retention == "unload")
             throw new NotSupportedException("A pinned audio lease cannot unload after each call. Use a single audio request or automatic retention.");
-        if (backend.Device.IsGpu && (_memory?.VramLimitBytes is not null || _memory?.VramReserveBytes is not null))
+        if (backend.Device.IsGpu && _memory?.ConstrainsVram == true)
             throw new NotSupportedException("A pinned audio lease cannot enforce device budgets on subsequent calls. Use a single audio request.");
         int epoch = Volatile.Read(ref _releaseEpoch);
         return RunAsync(backend, new AudioJob(cache, key, estimateWeightBytes), async ct =>
@@ -412,24 +412,35 @@ internal sealed class AudioRuntime
         }
     }
 
+    /// <summary>Check constraints that can be refused before a request opens even its first stage.</summary>
+    internal static void ValidateConstraints(MemoryPolicy memory)
+    {
+        if (!memory.AllowsStorage)
+            throw new NotSupportedException("Audio runners cannot guarantee that all file-backed weights remain in RAM.");
+        if (memory.RamLimitBytes is not null || memory.RamReserveBytes > 0 || memory.PinnedRamLimitBytes is not null)
+            throw new NotSupportedException("Audio runners do not yet expose a bounded host or pinned memory profile.");
+        if (memory.Mode == "offload" || memory.SplitMode is "expert" or "tensor" or "component" || memory.SplitRatios is not null)
+            throw new NotSupportedException("This audio runner does not implement the requested device placement.");
+    }
+
+    /// <summary>Check declared stages before opening them and physical stages again at admission.</summary>
+    internal static void ValidateDevicePolicy(MemoryPolicy memory, bool gpu, bool multipleGpuStages)
+    {
+        if ((gpu || multipleGpuStages) && (!memory.AllowsCpuOffload || memory.Mode == "gpu"))
+            throw new NotSupportedException("Audio runners cannot guarantee fully resident GPU weights.");
+        if ((memory.Mode == "split" || memory.SplitMode == "layer") && (!gpu || !multipleGpuStages))
+            throw new NotSupportedException("The requested audio split requires at least two distinct GPU stages.");
+    }
+
     /// <summary>Checks runner capabilities before admission or a preview. No device buffers are opened here.</summary>
     internal static void ValidatePolicy(IBackend backend, MemoryPolicy? memory, IReadOnlyList<IBackend>? stages)
     {
         if (memory is not null)
         {
             MemoryDevices.RequireAllowed(backend.Device.ToString(), memory);
-            if (backend.Device.IsGpu && (!memory.AllowsCpuOffload || memory.Mode == "gpu"))
-                throw new NotSupportedException("Audio runners cannot guarantee fully resident GPU weights.");
-            if (!memory.AllowsStorage)
-                throw new NotSupportedException("Audio runners cannot guarantee that all file-backed weights remain in RAM.");
-            if (memory.RamLimitBytes is not null || memory.RamReserveBytes is not null || memory.PinnedRamLimitBytes is not null)
-                throw new NotSupportedException("Audio runners do not yet expose a bounded host or pinned memory profile.");
-            if (memory.Mode == "offload" || memory.SplitMode is "expert" or "tensor" or "component" || memory.SplitRatios is not null)
-                throw new NotSupportedException("This audio runner does not implement the requested device placement.");
-            if ((memory.Mode == "split" || memory.SplitMode == "layer")
-                && (!backend.Device.IsGpu || stages is null || !stages.Any(stage => stage.Device.IsGpu && stage.Device != backend.Device)))
-                throw new NotSupportedException("The requested audio split requires at least two distinct GPU stages.");
-            if (stages is { Count: > 0 } && (memory.VramLimitBytes is not null || memory.VramReserveBytes is not null))
+            ValidateConstraints(memory);
+            ValidateDevicePolicy(memory, backend.Device.IsGpu, stages?.Any(stage => stage.Device.IsGpu && stage.DeviceKey != backend.DeviceKey) == true);
+            if (stages is { Count: > 0 } && memory.ConstrainsVram)
                 throw new NotSupportedException("This audio runner does not expose per-stage device memory forecasts.");
             if (stages is { Count: > 0 })
             {
@@ -490,8 +501,7 @@ internal sealed class AudioRuntime
     private AudioJob ResolveJob(AudioJob job) =>
         job with { Memory = job.Memory is null ? _memory : MemoryPolicy.Resolve(_memory, job.Memory) };
 
-    private static bool DeviceBudgeted(AudioJob job) =>
-        job.Memory?.VramLimitBytes is not null || job.Memory?.VramReserveBytes is not null;
+    private static bool DeviceBudgeted(AudioJob job) => job.Memory?.ConstrainsVram == true;
 
     // A later transcription can set a device limit after an unrestricted call promoted or released weights.
     private bool MeasureWarm(IBackend backend, AudioJob job) =>

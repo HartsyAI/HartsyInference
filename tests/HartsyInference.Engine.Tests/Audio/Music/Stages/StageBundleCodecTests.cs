@@ -233,6 +233,7 @@ public sealed class StageBundleCodecTests
         MusicRequest request = new()
         {
             Prompt = "words",
+            Memory = new() { PrimaryDevice = "cuda:987", RamLimit = "12345MiB" },
             Decoder = $@"C:\Users\{Environment.UserName}\{marker}\decoder.safetensors",
             Loras = new LoraStack { Entries = [new LoraEntry { Model = $@"D:\{marker}\loras\style.safetensors", Weight = 0.5 }] },
         };
@@ -247,6 +248,8 @@ public sealed class StageBundleCodecTests
             string text = Encoding.UTF8.GetString(StageBundleCodec.Write(Schema, bundle));
 
             Assert.DoesNotContain(marker, text, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("cuda:987", text);
+            Assert.DoesNotContain("12345MiB", text);
             if (Environment.UserName.Length >= 4) Assert.DoesNotContain(Environment.UserName, text, StringComparison.OrdinalIgnoreCase);
             Assert.Contains("yue2_test.safetensors", text);
             Assert.Contains("style.safetensors@0.5", text);

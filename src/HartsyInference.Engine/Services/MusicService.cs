@@ -6,6 +6,7 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Diffusion.Prompting;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -76,7 +77,7 @@ public sealed partial class MusicService : IMusicService
         string key = checkpointKey + loadContext.CacheSuffix();
         IReadOnlyDictionary<string, string>? plainNotes = PlainNotes(request);
 
-        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext, FootprintOf(descriptor, request)), ct => FlushOnFailure(throttle, async () =>
+        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext, request, FootprintOf(descriptor, request)), ct => FlushOnFailure(throttle, async () =>
         {
             bool resident = _engine.AudioRuntime.Music.IsResident(key);
             StagedProgress staged = new StagedProgress(RunStages(descriptor, request, resident), throttle);
@@ -151,7 +152,7 @@ public sealed partial class MusicService : IMusicService
 
     /// <summary>The one request check behind <see cref="Validate"/>, <see cref="GenerateAsync"/>, <see cref="PlanScoreAsync"/> and <see cref="BudgetAsync"/>: it resolves the
     /// family, its limits and inputs, and the defaults, and opens no backend, loads nothing and logs nothing. <paramref name="scoreWhat"/> is set for a score pass, which a family with no score planning refuses.</summary>
-    private static CheckedRequest Check(ModelSpec spec, MusicRequest request, string? scoreWhat)
+    private CheckedRequest Check(ModelSpec spec, MusicRequest request, string? scoreWhat)
     {
         ArgumentNullException.ThrowIfNull(request);
         // An instrumental song needs no lyrics, and a style is optional too: the steps have words of their own for both.
@@ -178,6 +179,7 @@ public sealed partial class MusicService : IMusicService
         }
         ValidateEditingModes(request);
         IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, constraints, request);
+        request = ResolveMemory(selector, request);
         (StageResume? resume, string? decoderName) = CheckStages(spec, selector, constraints, scoreWhat, ref request, ref ignored);
         ScoreSteps steps = resume is null ? MusicScoreSteps.Decide(constraints, request) : ScoreSteps.None;
         if (steps.Instrumental && !steps.Transcribe && !steps.PlansFirst)
@@ -317,7 +319,7 @@ public sealed partial class MusicService : IMusicService
         string key = checkpointKey + loadContext.CacheSuffix();
         ThrottledProgress? throttle = reportsProgress ? new ThrottledProgress(progress ?? new LoggedProgress(LogTag)) : null;
 
-        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), ct => FlushOnFailure(throttle, async () =>
+        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext, request), ct => FlushOnFailure(throttle, async () =>
         {
             bool resident = _engine.AudioRuntime.Music.IsResident(key);
             StagedProgress? staged = throttle is null ? null : new StagedProgress(SymbolicStages(resident), throttle);
@@ -341,18 +343,70 @@ public sealed partial class MusicService : IMusicService
         }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
     }
 
+    /// <summary>Refuse unsupported constraints before a stage bundle is opened, cover is transcribed
+    /// or secondary backend is constructed. Unrestricted validation does not resolve Auto.</summary>
+    private MusicRequest ResolveMemory(AudioModelSelector selector, MusicRequest request)
+    {
+        if (request.Memory is null && _engine.MemoryPolicy is null) return request;
+        MemoryPolicy memory = _engine.ResolvePrimaryMemory(request.Memory);
+        AudioRuntime.ValidateConstraints(memory);
+        if (memory.Prefetch == "on")
+            throw new NotSupportedException("Music runners do not implement explicit weight prefetch.");
+        bool split = memory.Mode == "split" || memory.SplitMode == "layer";
+        bool sharded = _engine.Placement.ShardDevices.Count >= 2 && MusicCatalog.Resolve(selector.Id).SupportsLayerSharding;
+        if (sharded && !memory.AllowsMultiGpu)
+            throw new ArgumentException("The configured music layer split conflicts with multi-GPU disabled.");
+        if (sharded && (memory.Devices is not null || !memory.AllowsCpuCompute || !memory.AllowsCpuFallback || split))
+            ValidateMusicStages(_engine.Placement.ShardDevices, memory, split);
+        if (split || memory.Mode == "gpu" || !memory.AllowsCpuOffload || memory.ConstrainsVram)
+            ValidateMusicDevice(memory, _engine.PrimaryIsGpu, sharded);
+        return request with { Memory = memory };
+    }
+
+    private static void ValidateMusicDevice(MemoryPolicy memory, bool gpu, bool sharded)
+    {
+        AudioRuntime.ValidateDevicePolicy(memory, gpu, sharded);
+        // Repository sizes are a switch heuristic. They do not describe dtype conversions,
+        // independently loaded conditioners or which weights coexist on the device.
+        if ((gpu || sharded) && memory.ConstrainsVram)
+            throw new NotSupportedException("Music runners cannot verify the requested VRAM limit or reserve for all stages.");
+    }
+
+    private void ValidateMusicStages(IReadOnlyList<string> selectors, MemoryPolicy memory, bool split)
+    {
+        HashSet<string> devices = new(StringComparer.Ordinal);
+        foreach (string selector in selectors)
+        {
+            string device = BackendFactory.CanonicalDeviceKey(selector);
+            // With only a request policy a bare Vulkan secondary is ranked by the backend,
+            // not pinned to ordinal zero. Do not open it to find out whether it was allowed.
+            if (_engine.MemoryPolicy is null && memory.Devices is not null && BackendFactory.Kind(device) == "vulkan"
+                && !BackendFactory.HasExplicitOrdinal(selector))
+                throw new ArgumentException("Select explicit Vulkan ordinals for music stages when restricting GPUs.");
+            MemoryDevices.RequireAllowed(device, memory);
+            if (device != "cpu") devices.Add(device);
+            else if (!memory.AllowsCpuFallback && BackendFactory.Kind(selector) == "auto")
+                throw new ArgumentException("A music stage resolved to CPU but CPU fallback is disabled.");
+        }
+        if (split && devices.Count < 2)
+            throw new NotSupportedException("The requested audio split requires at least two distinct GPU stages.");
+    }
+
     /// <summary>The runtime job for <paramref name="key"/>'s runner, its weights sized from what the descriptor's
     /// <paramref name="checkpointKey"/> names before any <c>|</c>: a placed checkpoint file or folder, or a downloaded
     /// repo. A layer-split load spreads its weights over several devices, so the whole checkpoint is no one device's need.</summary>
-    private AudioJob Job(string key, string checkpointKey, MusicLoadContext loadContext, long? footprint = null)
+    private AudioJob Job(string key, string checkpointKey, MusicLoadContext loadContext, MusicRequest request, long? footprint = null)
     {
         if (loadContext.IsSharded)
         {
-            return new AudioJob(_engine.AudioRuntime.Music, key);
+            return new AudioJob(_engine.AudioRuntime.Music, key) { Memory = request.Memory };
         }
         int bar = checkpointKey.IndexOf('|');
         string weights = bar < 0 ? checkpointKey : checkpointKey[..bar];
-        return new AudioJob(_engine.AudioRuntime.Music, key, () => footprint ?? AudioWeightFootprint.Estimate(weights, "music"));
+        return new AudioJob(_engine.AudioRuntime.Music, key, () => footprint ?? AudioWeightFootprint.Estimate(weights, "music"))
+        {
+            Memory = request.Memory,
+        };
     }
 
     /// <summary>Builds the load-time context: single-device Q4_K (byte-identical to pre-placement behavior) unless the engine placement has ≥2 <c>ShardDevices</c>, in which case the big-LM loaders (YuE) get the resolved shard backends and default to un-quantized weights pooled across them.</summary>
@@ -360,6 +414,11 @@ public sealed partial class MusicService : IMusicService
     {
         IReadOnlyList<string> shardDevices = _engine.Placement.ShardDevices;
         bool sharded = supportsLayerSharding && shardDevices.Count >= 2;
+        if (request.Memory is { } memory)
+        {
+            MemoryDevices.ValidateBackend(primary, memory);
+            ValidateMusicDevice(memory, primary.Device.IsGpu, sharded);
+        }
         List<(string Selector, IBackend Backend)>? stages = null;
         if (sharded)
         {

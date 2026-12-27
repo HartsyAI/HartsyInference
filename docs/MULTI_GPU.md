@@ -109,6 +109,18 @@ The width and height set a target area. The model preserves the input aspect rat
 
 SeedVR2 stages the VAE and denoiser separately. A GPU restore requires permission to stage weights from host RAM. A forced resident GPU route, hard memory budgets, disabled storage access, explicit retention or prefetch settings, and multi-device splits cannot currently be guaranteed. The CLI checks incompatible settings before starting a chained video generation. A local `--model-path` can use a sibling VAE and positive embedding. The catalog supplies missing roles when available.
 
+### Music and scores
+
+Use `--gpu` to pick the CUDA primary and `--devices` to restrict which GPUs may participate. For a single card, run
+
+```shell
+hartsy music "A wooden click" -m musicgen --duration 1 --backend cuda --devices cuda:1 --multi-gpu off --retention unload
+```
+
+For a model with a layer-sharded loader such as YuE, use `--gpu 0 --lm-shard-gpu 1 --devices cuda:0,cuda:1`. Listing cards alone does not split a model. The same memory options apply to `music --batch`, `music --score-only` and `score budget`. A batch row may tighten the command's policy. A saved stage bundle excludes the policy, so a resumed job uses its own device settings.
+
+Both `/v1/native/music` and `/v1/native/music/stream` accept `request.memory`, for example `{"devices":["cuda:1"],"multiGpu":"off","retention":"unload"}` on a server whose primary is CUDA 1. The engine checks constraints before loading, including on warm calls. GPU runners cannot guarantee resident weights when CPU offload is forbidden. Music does not yet have verified RAM, pinned-memory or GPU peaks. Unverifiable limits, disabled storage and forced prefetch return an unsupported error before the stream opens. A CPU-only run ignores GPU limits. Live music sessions have a separate request type.
+
 ### Batch transcription
 
 ```shell

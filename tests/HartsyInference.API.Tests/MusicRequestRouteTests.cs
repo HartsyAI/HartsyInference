@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using HartsyInference.Engine.Services;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -35,6 +36,34 @@ public sealed class MusicRequestRouteTests : IAsyncLifetime
         _http?.Dispose();
         if (_app is not null) await _app.DisposeAsync();
         Directory.Delete(_folder, recursive: true);
+    }
+
+    [Theory]
+    [InlineData("/v1/native/music")]
+    [InlineData("/v1/native/music/stream")]
+    public async Task UnsupportedCpuRamCapReturnsJsonBeforeLoadingOrOpeningTheStream(string route)
+    {
+        MusicService music = Assert.IsType<MusicService>(_app!.Services.GetRequiredService<IInferenceEngine>().Music);
+        int loads = 0;
+        music.RunnerLoader = (_, _, _, _) =>
+        {
+            Interlocked.Increment(ref loads);
+            throw new InvalidOperationException("An unsupported RAM cap reached the music loader.");
+        };
+        using HttpResponseMessage response = await _http.PostAsJsonAsync(route, new
+        {
+            model = "musicgen",
+            modelPath = _model,
+            save = false,
+            request = new { prompt = "A short click", memory = new { ramLimit = "1GiB" } },
+        });
+
+        Assert.Equal(0, loads);
+        Assert.Equal(HttpStatusCode.NotImplemented, response.StatusCode);
+        Assert.Equal("application/json", response.Content.Headers.ContentType?.MediaType);
+        OpenAiError problem = Assert.IsType<OpenAiError>(await response.Content.ReadFromJsonAsync<OpenAiError>());
+        Assert.Equal("invalid_request_error", problem.Error.Type);
+        Assert.Equal("Audio runners do not yet expose a bounded host or pinned memory profile.", problem.Error.Message);
     }
 
     [Theory]

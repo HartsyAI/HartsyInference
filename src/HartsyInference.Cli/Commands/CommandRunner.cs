@@ -10,6 +10,10 @@ namespace HartsyInference.Cli.Commands;
 /// <remarks>The engine owns backend + model load; this only adds the CLI-side header, result presentation, and persistence.</remarks>
 public static class CommandRunner
 {
+    /// <summary>An omitted ordinal lets the engine choose the primary from the policy, including a nonzero first device.</summary>
+    internal static InferenceEngine CreateEngine(string backend, int? gpu, EngineOptions? options) =>
+        gpu is int ordinal ? new InferenceEngine(backend, ordinal, options) : new InferenceEngine(backend, options);
+
     /// <summary>Runs one generation end to end through the engine facade.</summary>
     public static int Run(
         Modality modality,
@@ -28,9 +32,7 @@ public static class CommandRunner
         using IDisposable cancelBinding = BindCancelKey(cts);
         try
         {
-            using InferenceEngine engine = gpuOrdinal is int ordinal
-                ? new InferenceEngine(backendSelector, ordinal, engineOptions)
-                : new InferenceEngine(backendSelector, engineOptions);
+            using InferenceEngine engine = CreateEngine(backendSelector, gpuOrdinal, engineOptions);
             // Before the fetch: a request the model cannot run must not cost a download.
             GenerationDispatch.Validate(engine, spec, prompt, parameters);
             using AcquiredModel acquired = ModelAcquisition.EnsurePresent(spec);
