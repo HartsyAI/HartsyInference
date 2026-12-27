@@ -99,6 +99,46 @@ public sealed class JitWorldBlockTests
     }
 
     [Fact]
+    public void ImmutableMasksKeepDistinctRangesOfTheSameHeightAndTheShortTail()
+    {
+        DuoMaskRect[] rects = [new(0, 2, 0, 3), new(2, 4, 1, 4), new(4, 5, 3, 5)];
+        using CpuBackend backend = new CpuBackend();
+        using MiniMaxH3Transformer.DuoTileMasks tiles = new(rects, 5);
+        tiles.Prepare(backend, 2, CancellationToken.None);
+        Tensor first = tiles.Tile(0, 2);
+        Assert.NotSame(first, tiles.Tile(2, 2));
+        foreach (int start in new[] { 4, 2, 0, 4, 0 })
+        {
+            int count = Math.Min(2, 5 - start);
+            Assert.Equal(DuoAttentionBias.BuildRows(rects, 5, start, count, 5),
+                tiles.Tile(start, count).AsReadOnlySpan<float>().ToArray());
+        }
+        Assert.Same(first, tiles.Tile(0, 2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => tiles.Tile(1, 2));
+        Assert.Throws<ArgumentOutOfRangeException>(() => tiles.Tile(4, 2));
+        Assert.Throws<InvalidOperationException>(() => tiles.Prepare(backend, 2, CancellationToken.None));
+        using MiniMaxH3Transformer.DuoTileMasks fallback = new(rects, 5);
+        Assert.Same(fallback.Tile(0, 2), fallback.Tile(2, 2));
+        using MiniMaxH3Transformer.DuoTileMasks interrupted = new(rects, 5);
+        Assert.Throws<OperationCanceledException>(() => interrupted.Prepare(backend, 2, new CancellationToken(true)));
+    }
+
+    [Fact]
+    public void MaskReuseRequiresBothBudgetsAndHonoursTheCap()
+    {
+        const long gib = 1L << 30;
+        DeviceMemoryUsage memory = new(11 * gib, 12 * gib, 0, 0, 0, 0);
+        MiniMaxH3Config config = new MiniMaxH3Config();
+        MiniMaxH3Transformer.DuoRoute route = MiniMaxH3Transformer.ResolveDuoRoute(14020, int.MaxValue, 56);
+        Assert.True(MiniMaxH3Transformer.JitSession.CanRetainMasks(memory, 8 * gib, config, 14020, route));
+        Assert.False(MiniMaxH3Transformer.JitSession.CanRetainMasks(memory, null, config, 14020, route));
+        Assert.False(MiniMaxH3Transformer.JitSession.CanRetainMasks(memory, 4 * gib, config, 14020, route));
+        Assert.False(MiniMaxH3Transformer.JitSession.CanRetainMasks(memory, 8 * gib, config, 16000, route));
+        Assert.False(MiniMaxH3Transformer.JitSession.CanRetainMasks(memory with { FreeBytes = 8 * gib },
+            8 * gib, config, 14020, route));
+    }
+
+    [Fact]
     public void StagingBudgetCountsReusablePoolPagesButReservesLiveBuffersAndScores()
     {
         const long gib = 1L << 30;
