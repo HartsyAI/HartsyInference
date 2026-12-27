@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.553
+
+- DeFormer S and M accept verified single-file FP32 safetensors exports for local twelve-stem separation.
+
 ## alpha.552
 
 - SheetSage2 corrects octave-high instrumental scores when the recording confirms the lower octave throughout.
