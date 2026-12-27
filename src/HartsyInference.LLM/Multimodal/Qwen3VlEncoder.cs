@@ -205,6 +205,12 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxPixels);
         using GgufLoader header = new();
         header.Load(mmprojPath);
+        return Profile(header).DeviceBytes(maxPixels);
+    }
+
+    /// <summary>Reads the persistent and pixel-dependent parts of the vision estimate from an open projector.</summary>
+    public static Qwen3VlMemory Profile(GgufLoader header)
+    {
         long weights = 0;
         GgufMetadata m = header.Metadata;
         // The tensors DeviceWeights yields: the two patch frames upload as one summed [hidden, 3 * patch * patch] matrix, and the position table stays on the host.
@@ -216,13 +222,8 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
         }
         long patchSide = Math.Max(1u, m.GetUInt32("clip.vision.patch_size", 16u));
         weights += m.GetUInt32("clip.vision.embedding_length") * 3 * patchSide * patchSide * sizeof(float);
-        long patch = Math.Max(1u, m.GetUInt32("clip.vision.patch_size", 16u)), heads = m.GetUInt32("clip.vision.attention.head_count");
-        long hidden = m.GetUInt32("clip.vision.embedding_length"), inter = m.GetUInt32("clip.vision.feed_forward_length");
-        long merge = m.GetUInt32("clip.vision.spatial_merge_size", 2u);
-        long np = maxPixels / (patch * patch);
-        // The scores of every head plus the additive mask, and a dozen [np, width] buffers alive in one block.
-        long activations = (heads + 1) * np * np * sizeof(float) + 12 * np * Math.Max(inter, hidden * merge * merge) * sizeof(float);
-        return weights + activations;
+        return new Qwen3VlMemory(weights, checked((int)patchSide), checked((int)m.GetUInt32("clip.vision.spatial_merge_size", 2u)),
+            m.GetUInt32("clip.vision.attention.head_count"), m.GetUInt32("clip.vision.embedding_length"), m.GetUInt32("clip.vision.feed_forward_length"));
     }
 
     /// <summary>Largest patch count <see cref="Encode"/> accepts. Full attention allocates an <c>[np, np]</c> F32 mask, so 8192 patches is a 256 MiB
