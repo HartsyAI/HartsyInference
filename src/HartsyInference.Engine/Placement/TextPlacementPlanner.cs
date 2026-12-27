@@ -69,8 +69,14 @@ public readonly record struct TextPlacementDemand(long DenseBytes, long ExpertBy
     /// runs in passes of bounded size (qwen4exp). Unbounded by default.</summary>
     public long PrefillBytesBound { get; init; } = long.MaxValue;
 
+    /// <summary>Maximum additional KV allocation while retaining a shortened prefix after decoding.</summary>
+    internal long RetentionCopyBytes { get; init; }
+
+    /// <summary>Prefill workspace has been released when the prefix is copied.</summary>
+    internal long PeakScratchBytes => Math.Max(PrefillBytes, RetentionCopyBytes);
+
     /// <summary>Everything the model needs on one device.</summary>
-    public long TotalBytes => DenseBytes + ExpertBytes + KvBytes + PrefillBytes;
+    public long TotalBytes => checked(DenseBytes + ExpertBytes + KvBytes + PeakScratchBytes);
 
     /// <summary>Whether the CPU can run the routed experts in place: every expert tensor in a format the packed CPU kernels read,
     /// with widths that fit its blocks, and an expert activation the host runtime runs (<c>MoeFeedForward.HostRunsExpertActivation</c>).
@@ -328,7 +334,7 @@ public static class TextPlacementPlanner
     /// Middle stages retain their preference order. For each stage count a longer prefix dominates a shorter one:
     /// every later interval costs no more when it starts further on. The byte planner still chooses the actual cuts.</summary>
     private static IReadOnlyList<TextPlacementDevice> SelectDevices(IReadOnlyList<TextPlacementDevice> devices,
-        long[] layers, long head, long reserve, long perLayer)
+        long[] layers, long head, long reserve, long perLayer, StageRetention retention)
     {
         long[] prefix = new long[layers.Length + 1];
         for (int i = 0; i < layers.Length; i++)
@@ -341,7 +347,7 @@ public static class TextPlacementPlanner
             while (low < high)
             {
                 int mid = low + (high - low + 1) / 2;
-                if (prefix[mid] - prefix[start] <= room) low = mid;
+                if (retention.Interval(prefix, start, mid) <= room) low = mid;
                 else high = mid - 1;
             }
             return low;
@@ -353,7 +359,7 @@ public static class TextPlacementPlanner
         for (int last = 1; first > 0 && last < devices.Count; last++)
         {
             long tail = devices[last].FreeBytes - reserve;
-            if (tail < head || tail - head < prefix[^1] - prefix[^2]) continue;
+            if (tail < head || tail - head < retention.Interval(prefix, layers.Length - 1, layers.Length)) continue;
             Prefix?[] paths = new Prefix?[limit];
             paths[1] = new Prefix(first, 0, null);
             for (int middle = 1; middle < devices.Count && limit > 2; middle++)
@@ -370,7 +376,7 @@ public static class TextPlacementPlanner
             }
             for (int count = 1; count < limit; count++)
             {
-                if (paths[count] is not Prefix path || prefix[^1] - prefix[path.End] > tail - head) continue;
+                if (paths[count] is not Prefix path || retention.Interval(prefix, path.End, layers.Length) > tail - head) continue;
                 int[] selection = new int[count + 1];
                 selection[^1] = last;
                 for (int i = count - 1; i >= 0; i--, path = path.Previous!)
@@ -396,7 +402,7 @@ public static class TextPlacementPlanner
         string[] names = [.. devices.Select(static d => d.Device)];
         long free = devices.Sum(static d => d.FreeBytes);
         long need = demand.TotalBytes + ReserveBytes * devices.Count;
-        if (demand.MissingLayerMap)
+        if (demand.MissingLayerMap || demand.LayerBytes is null && demand.RetentionCopyBytes > 0)
             return new TextPlacement(TextPlacementMode.Split, false, names, 0, need, free,
                 "The checkpoint header has no complete layer map for a safe split.");
         if (demand.SingleDeviceOnly)
@@ -421,19 +427,22 @@ public static class TextPlacementPlanner
             long reserve = checked(ReserveBytes + demand.PrefillBytes + demand.KvFixedBytes);
             long kv = checked(demand.KvBytesPerToken * demand.ContextTokens);
             long perLayer = checked(kv + layers.Length - 1) / layers.Length;
+            StageRetention retention = StageRetention.For(demand.RetentionCopyBytes, demand.PrefillBytes, layers.Length);
             if (choose && devices.Count > 2)
             {
-                devices = SelectDevices(devices, layers, demand.HeadBytes, reserve, perLayer);
+                devices = SelectDevices(devices, layers, demand.HeadBytes, reserve, perLayer, retention);
                 names = [.. devices.Select(static d => d.Device)];
             }
             SplitPlan exact = ByteWeightedSplitPlanner.Plan(names, devices.Select(static d => d.FreeBytes).ToArray(),
-                layers, demand.HeadBytes, reserve, perLayer, demand.Ratios);
+                layers, demand.HeadBytes, reserve, perLayer, demand.Ratios, retention);
             TextDeviceBudget[] budgets = [.. exact.Stages.Select((stage, index) => new TextDeviceBudget(stage.Device,
                 checked(stage.RequiredBytes + reserve), devices[index].FreeBytes, ReserveBytes))];
             TextDeviceBudget limiting = budgets.MaxBy(static b => b.RequiredBytes - b.AvailableBytes)!;
             bool exactFits = limiting.RequiredBytes <= limiting.AvailableBytes;
+            SplitStage peak = exact.Stages[Array.IndexOf(budgets, limiting)];
+            string phase = retention.Extra(peak.EndLayer - peak.StartLayer) > 0 ? "Prefix retention" : "Prefill";
             string exactReason = exactFits ? $"Split across {string.Join(" and ", names)}. Every stage fits including prefill."
-                : $"Prefill on {limiting.Device} needs {Gb(limiting.RequiredBytes)}, {Gb(limiting.AvailableBytes)} available. "
+                : $"{phase} on {limiting.Device} needs {Gb(limiting.RequiredBytes)}, {Gb(limiting.AvailableBytes)} available. "
                     + $"Free {Gb(limiting.RequiredBytes - limiting.AvailableBytes)}.";
             return new TextPlacement(TextPlacementMode.Split, exactFits, names, 0, limiting.RequiredBytes, limiting.AvailableBytes, exactReason)
             {
@@ -551,7 +560,7 @@ public static class TextPlacementPlanner
 
     private static TextPlacement Offload(TextPlacementDemand demand, TextPlacementDevice device, long? hostFreeBytes)
     {
-        long fixedNeed = demand.DenseBytes + demand.KvBytes + demand.PrefillBytes + ReserveBytes;
+        long fixedNeed = checked(demand.DenseBytes + demand.KvBytes + demand.PeakScratchBytes + ReserveBytes);
         if (!demand.IsMoe)
         {
             return new TextPlacement(TextPlacementMode.Offload, false, [device.Device], 0, fixedNeed, device.FreeBytes,
@@ -564,11 +573,19 @@ public static class TextPlacementPlanner
         }
         // A stream of distinct misses can arrive with a full cache. An expert already in the cache needs no second copy.
         long room = device.FreeBytes - fixedNeed;
-        long cacheRoom = demand.Uploads.CacheRoom(room, demand.ExpertBytes);
+        // Temporary expert uploads happen before retention. A larger copy already covers the
+        // difference between the two phases, including when sizing the largest feasible cache.
+        long extra = demand.PeakScratchBytes - demand.PrefillBytes;
+        ExpertUploads window = demand.Uploads with
+        {
+            PrefillSlack = checked(demand.Uploads.PrefillSlack + extra),
+            DecodeSlack = checked(demand.Uploads.DecodeSlack + extra),
+        };
+        long cacheRoom = window.CacheRoom(room, demand.ExpertBytes);
         long budget = Math.Min(cacheRoom, Math.Min(demand.ExpertBytes, demand.ExpertLimit ?? long.MaxValue));
         if (budget < MinExpertBudgetBytes)
         {
-            long uploads = demand.Uploads.Peak(Math.Max(0, demand.ExpertBytes - MinExpertBudgetBytes));
+            long uploads = window.Peak(Math.Max(0, demand.ExpertBytes - MinExpertBudgetBytes));
             long required = checked(fixedNeed + MinExpertBudgetBytes + uploads);
             string reason = demand.ExpertLimit < MinExpertBudgetBytes
                 ? $"Expert cache limit is below the {Gb(MinExpertBudgetBytes)} minimum."
@@ -579,7 +596,7 @@ public static class TextPlacementPlanner
                 device.FreeBytes, reason) { ExpertUploadBytes = uploads };
         }
         long hostExperts = demand.ExpertBytes - budget;
-        long upload = demand.Uploads.Peak(hostExperts);
+        long upload = window.Peak(hostExperts);
         long peak = checked(fixedNeed + budget + upload);
         if (!demand.MappedExperts && hostFreeBytes is long host && hostExperts > host)
         {

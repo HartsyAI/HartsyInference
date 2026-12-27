@@ -9,6 +9,9 @@ internal readonly record struct TransformerContext(long Limit, int Layers, int P
     /// <summary>Recalculate the upload window for each new prompt on a warm offloaded model.</summary>
     internal RoutedExpertWindow ExpertWindow { get; init; }
 
+    /// <summary>Full-model shrink copy cost used to reconstruct the original cold stage totals.</summary>
+    internal long PlannedRetentionCopyBytes { get; init; }
+
     /// <summary>Matches TextGenerationPipeline.Generate and AcquireCache, including the final row and a fresh prefix allocation.</summary>
     internal static int Capacity(TextRequest request, int prompt, long limit, int configured)
     {
@@ -44,7 +47,7 @@ internal readonly record struct TransformerContext(long Limit, int Layers, int P
     }
 
     /// <summary>KV follows the actual cuts; prefill workspace is used independently on each stage.</summary>
-    internal long StageBytes(TextPlacement plan, int index, int rows, long prefill)
+    internal long StageBytes(TextPlacement plan, int index, int rows, long prefill, long retentionCopyBytes = 0)
     {
         checked
         {
@@ -53,8 +56,9 @@ internal readonly record struct TransformerContext(long Limit, int Layers, int P
             {
                 int count = stages[index].EndLayer - stages[index].StartLayer;
                 kv = (kv + Layers - 1) / Layers * count;
+                return kv + prefill + StageRetention.For(retentionCopyBytes, prefill, Layers).Extra(count);
             }
-            return kv + prefill;
+            return kv + Math.Max(prefill, retentionCopyBytes);
         }
     }
 }

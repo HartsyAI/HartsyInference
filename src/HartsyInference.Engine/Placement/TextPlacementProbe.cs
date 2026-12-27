@@ -74,10 +74,12 @@ public static class TextPlacementProbe
                 contextTokens = checked((int)finalRows);
             }
         }
+        int? requestRows = null;
         if (generic && request is not null && (!assumed || request.PrefixCacheCapacityHint.HasValue || request.ForcedTokenIds is not null))
         {
             int configured = EngineKnobs.TextContextTokens.Value;
             int capacity = TransformerContext.Capacity(request, prompt, limit, configured);
+            requestRows = capacity;
             int baseline = assumed ? contextTokens : configured > 0 ? configured : TextPlacementPlanner.MinContextTokens;
             // The fixed CPU cache allocates exactly this request's rows, including any retention hint.
             contextTokens = cpu && !assumed ? capacity : Math.Max(capacity, baseline);
@@ -100,6 +102,13 @@ public static class TextPlacementProbe
         TransformerContext? transformer = generic ? new TransformerContext(limit, demand.LayerCount, contextTokens,
             demand.KvBytesPerToken, demand.PrefillBytesPerToken, demand.PrefillBytes)
             { ExpertWindow = demand.ExpertWindow } : null;
+        if (transformer is { } context)
+        {
+            long copy = context.RetentionCopyBytes(request, requestRows ?? contextTokens, prompt,
+                EngineKnobs.PrefixCacheHeadroomTokens.Value, EngineKnobs.PrefixCacheMaxBytes.Value);
+            demand = demand with { RetentionCopyBytes = copy };
+            transformer = context with { PlannedRetentionCopyBytes = copy };
+        }
         long hostCopyMb = EngineKnobs.MoeExpertHostCopyMb.Value;
         long? host = MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes());
         long? commit = MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes());
@@ -110,8 +119,7 @@ public static class TextPlacementProbe
                 throw new NotSupportedException("CPU admission has no profile for this GGUF architecture or vision sidecar.");
             return CpuTransformerAdmission.Plan(CpuTransformerProfile.Read(probe), transformer!.Value, policy,
                 host, commit, assumed ? null : prompt, reply, request?.AutoFallbackReason,
-                transformer.Value.RetentionCopyBytes(request, contextTokens, prompt,
-                    EngineKnobs.PrefixCacheHeadroomTokens.Value, EngineKnobs.PrefixCacheMaxBytes.Value));
+                transformer.Value.PlannedRetentionCopyBytes);
         }
         BackendCapabilities capabilities = singleBackend?.Capabilities
             ?? new BackendCapabilities { Name = cpu ? "cpu" : "cuda", SupportsQuantized = !cpu };
@@ -146,8 +154,11 @@ public static class TextPlacementProbe
         {
             if (!hybrid || mode is TextPlacementMode.Split or TextPlacementMode.Offload || policy.SplitMode is not null)
                 throw new NotSupportedException("Only resident Qwen35 placement is profiled on Vulkan.");
+            if (!singleBackend.Device.IsVulkan || singleBackend.Device.ToString() != deviceKey)
+                throw new NotSupportedException($"Cannot use {singleBackend.Device} telemetry to forecast {deviceKey}.");
             long free = singleBackend.FreeMemoryBytes();
             if (free < 0) throw new NotSupportedException("Vulkan device memory is unknown.");
+            free = MemoryReservation.Available(singleBackend.DeviceKey, free) ?? 0;
             return PlanSnapshot(demand, profile, [new TextPlacementDevice(deviceKey, free)], TextPlacementMode.Gpu,
                 policy, host, commit, prompt, hostCopyMb) with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = request?.MaxTokens };
         }
@@ -478,8 +489,14 @@ public static class TextPlacementProbe
         return plan with { ContextTokens = demand.ContextTokens };
     }
 
-    private static long GraphicsCommit(TextPlacement plan, long? commit) =>
-        commit is null || !plan.Feasible ? 0 : plan.DeviceBudgets?.Sum(static stage => stage.RequiredBytes) ?? plan.RequiredBytes;
+    private static long GraphicsCommit(TextPlacement plan, long? commit)
+    {
+        if (commit is null || !plan.Feasible) return 0;
+        long sum = plan.DeviceBudgets?.Sum(static stage => stage.RequiredBytes) ?? plan.RequiredBytes;
+        if (plan.Transformer is { } profile)
+            sum -= StageRetention.DisjointBytes(plan, profile.Layers, profile.PlannedPrefill, profile.PlannedRetentionCopyBytes);
+        return sum;
+    }
 
     private static string GiB(long bytes) => FormattableString.Invariant($"{bytes / (double)(1L << 30):0.00} GiB");
 }

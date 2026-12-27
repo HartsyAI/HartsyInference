@@ -67,13 +67,15 @@ public sealed partial class TextService
             ? streaming.HostCopyBytesHeld : 0;
         return ForecastTransformerRun(loaded, request, prompt, EngineKnobs.TextContextTokens.Value, free,
             MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), growth, slot.RetainedKvBytes,
-            MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()), copies, assumed, usage);
+            MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()), copies, assumed, usage,
+            EngineKnobs.PrefixCacheHeadroomTokens.Value, EngineKnobs.PrefixCacheMaxBytes.Value);
     }
 
     /// <summary>Assume a fresh cache without checking out a tenant's retained prefix. Existing caches already affect free readings.</summary>
     internal static TextPlacement ForecastTransformerRun(TextPlacement loaded, TextRequest request, int prompt, int configured,
         IReadOnlyList<long?> free, long? commit, long expertGrowth = 0, long retainedBytes = 0, long? host = null,
-        long copiesHeld = 0, bool assumed = false, IReadOnlyList<DeviceMemoryUsage>? usage = null)
+        long copiesHeld = 0, bool assumed = false, IReadOnlyList<DeviceMemoryUsage>? usage = null,
+        int prefixHeadroom = 0, long prefixLimit = 0)
     {
         TransformerContext profile = loaded.Transformer ?? throw new ArgumentException("Missing transformer profile.", nameof(loaded));
         MemoryPolicy policy = request.Memory ?? new MemoryPolicy();
@@ -83,6 +85,8 @@ public sealed partial class TextService
             + profile.ExpertWindow.GroupedWorkspace(prompt));
         long upload = loaded.Mode == TextPlacementMode.Offload
             ? profile.ExpertWindow.UploadBytes(assumed ? rows : Math.Max(1, prompt), loaded.CpuExperts, loaded.ExpertBudgetBytes) : 0;
+        long retention = assumed ? profile.PlannedRetentionCopyBytes
+            : profile.RetentionCopyBytes(request, rows, prompt, prefixHeadroom, prefixLimit, retainedBytes);
         List<TextDeviceBudget> costs = [];
         // The load estimate includes its original reserve. Replace it with the current reserve and charge
         // the complete copy cache against a cap, but only its unfilled portion against live readings.
@@ -96,8 +100,11 @@ public sealed partial class TextService
             for (int i = 0; i < loaded.Devices.Count; i++)
             {
                 string key = loaded.Devices[i];
-                long run = profile.StageBytes(loaded, i, rows, scratch) + upload;
-                long before = profile.StageBytes(loaded, i, profile.PlannedRows, profile.PlannedPrefill) + loaded.ExpertUploadBytes;
+                long run = profile.StageBytes(loaded, i, rows, scratch + upload, retention);
+                string phase = retention > 0 && run > profile.StageBytes(loaded, i, rows, scratch + upload)
+                    ? "Prefix retention" : "Prefill";
+                long before = profile.StageBytes(loaded, i, profile.PlannedRows, profile.PlannedPrefill,
+                    profile.PlannedRetentionCopyBytes) + loaded.ExpertUploadBytes;
                 TextDeviceBudget stage = loaded.DeviceBudgets![i];
                 long casts = Math.Max(0, usage?[i].WeightCastBytes ?? 0);
                 long pending = loaded.CacheWeightCasts == true ? Math.Max(0, stage.WeightCastBytes - casts) : 0;
@@ -114,18 +121,19 @@ public sealed partial class TextService
                 committed += run + expertGrowth + pending + workspace;
                 costs.Add(stage with { RequiredBytes = incremental, AvailableBytes = free[i] ?? 0, ReserveBytes = reserve });
                 if (policy.VramLimitBytes is long cap && total > cap)
-                    reason ??= $"Prefill on {key} needs {Size(total)} including resident weights. Raise the VRAM limit by {Size(total - cap)}.";
+                    reason ??= $"{phase} on {key} needs {Size(total)} including resident weights. Raise the VRAM limit by {Size(total - cap)}.";
                 else if (free[i] is not long available)
                 {
                     unknown = true;
                     reason ??= $"Missing a live memory reading for {key}.";
                 }
                 else if (incremental > available)
-                    reason ??= $"Prefill on {key} needs {Size(incremental)}. {Size(available)} available. Free {Size(incremental - available)}.";
+                    reason ??= $"{phase} on {key} needs {Size(incremental)}. {Size(available)} available. Free {Size(incremental - available)}.";
             }
         }
+        committed -= StageRetention.DisjointBytes(loaded, profile.Layers, checked(scratch + upload), retention);
         if (commit is long room && committed > room)
-            reason ??= $"Prefill needs {Size(committed)} of host commit. {Size(room)} available. Free {Size(committed - room)}.";
+            reason ??= $"Text execution needs {Size(committed)} of host commit. {Size(room)} available. Free {Size(committed - room)}.";
         if (policy.RamLimitBytes is long limit)
         {
             if (loaded.HostRequiredBytes is long cold)
@@ -153,7 +161,7 @@ public sealed partial class TextService
         {
             TextPlacement smaller = StopCastGrowth(loaded, i => usage[i].WeightCastBytes);
             TextPlacement retry = ForecastTransformerRun(smaller, request, prompt, configured, free, commit, expertGrowth,
-                retainedBytes, host, copiesHeld, assumed, usage);
+                retainedBytes, host, copiesHeld, assumed, usage, prefixHeadroom, prefixLimit);
             if (retry.Feasible) return retry with { Reason = $"{retry.Reason} {smaller.Reason}" };
         }
         TextDeviceBudget worst = costs.MaxBy(static c => c.RequiredBytes - c.AvailableBytes)!;
