@@ -6,6 +6,9 @@ namespace HartsyInference.Engine.Requests;
 /// <summary>Native chat/completion request. Carries the conversation, sampling knobs, tool definitions, and the decode hints the local backend honors. Per-request knobs (temperature/topP/seed/maxTokens) live here; nullable knobs fall back to the model/engine default when unset.</summary>
 public sealed record TextRequest
 {
+    /// <summary>Request restrictions within the engine memory policy.</summary>
+    public Planning.Memory.MemoryPolicy? Memory { get; init; }
+
     /// <summary>The conversation so far, oldest first.</summary>
     public required IReadOnlyList<TextMessage> Messages { get; init; }
 

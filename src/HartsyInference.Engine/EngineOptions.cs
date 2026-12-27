@@ -7,6 +7,9 @@ namespace HartsyInference.Engine;
 /// server maps its own options onto this; the CLI constructs it directly.</summary>
 public sealed class EngineOptions
 {
+    /// <summary>Server-wide limits for placement and admission.</summary>
+    public Planning.Memory.MemoryPolicy? Memory { get; set; }
+
     /// <summary>Optional generation diagnostics; null preserves the ordinary execution path.</summary>
     public Diagnostics.IInferenceDiagnostics? Diagnostics { get; set; }
 

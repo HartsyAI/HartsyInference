@@ -14,6 +14,12 @@ namespace HartsyInference.Engine.Planning.Memory;
 public readonly record struct MemoryEstimateRequest(int Width, int Height, int? Frames = null, int Batch = 1,
     VramOverrides? Vram = null)
 {
+    /// <summary>Text work to size. A missing request uses assumed defaults.</summary>
+    public Requests.TextRequest? Text { get; init; }
+
+    /// <summary>Resource limits supplied with the estimate.</summary>
+    public MemoryPolicy? Memory { get; init; }
+
     /// <summary>Pixels processed per generation (width x height x frames x batch): a single monotone size measure, so
     /// two requests for the same model compare by one number — a larger workload never needs less memory. An unset
     /// frame count counts as one; compare workloads of requests resolved the same way.</summary>
