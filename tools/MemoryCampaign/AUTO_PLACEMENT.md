@@ -47,9 +47,9 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | Core | 1,189 | 2 |
 | ModelAssets | 646 | 4 |
 | LLM | 2,037 | 14 |
-| Engine | 3,250 | 33 |
+| Engine | 3,296 | 33 |
 | API | 320 | 10 |
-| CLI | 257 | 9 |
+| CLI | 258 | 9 |
 | Diffusion | 1,788 | 20 |
 | Audio | 1,179 | 21 |
 | ThreeD | 1,457 | 1 |
@@ -59,7 +59,9 @@ Windows, .NET 10 Release, local weights only. The engine also built for .NET 8 w
 | World | 89 | 0 |
 | WorldViewer | 34 | 0 |
 | WorldViewer.Avalonia | 3 | 0 |
-| **Total** | **12,584** | **115** |
+| **Total** | **12,631** | **115** |
+
+With continuous batching enabled, a request with a memory budget uses the fixed pipeline after scheduled work drains. The warm forecast counts both retained prefixes and allocated scheduler buffers against the limit. Freeing the page indices leaves those buffers allocated. A regression grows two unequal layers, returns every page, and checks admission at the exact limit and one byte below it. Host-only directory executors validate the resolved policy before switching models.
 
 The model-free checks include the packed and expanded forecasts, tied Q8 embedding execution with a partial kernel set, replacement of a GGUF shard under the same timestamp, device selection, exact split cuts, warm cache growth, missing telemetry, atomic admission, release, retry selection and retention. The small Q8 file caught a hidden-state path that tried to read a packed table directly. It now uses the same gather as generation. A fake runner retention test originally depended on available host RAM during concurrent jobs. It now injects the ample host reading the test requires. The CPU totals exclude the separate live generation, component and reference checks.
 
@@ -76,6 +78,8 @@ The last engine run used serial collections after one parallel run failed the wa
 | Audio | 51 | 13 | 0 | 1 |
 | **Total** | **1,257** | **208** | **1** | **2** |
 
-The GPU integration filter includes both CUDA and Vulkan tests. The first parallel diffusion attempt was excluded. The serial diffusion and audio runs hit inactivity limits during `WanActivationPeakGpuTests.TheForwardsActivationsFitTheirReserve` and the real-checkpoint YuE2 LoRA swap. The remaining cases ran separately with the earlier test sequences excluded. Neither interrupted test has a verdict. The integration counts exclude separate CLI checks, the two-card reference and diagnostic reruns.
+The GPU integration filter includes both CUDA and Vulkan tests. The first parallel diffusion attempt was excluded. The serial diffusion and audio runs hit inactivity limits during `WanActivationPeakGpuTests.TheForwardsActivationsFitTheirReserve` and the real-checkpoint YuE2 LoRA swap. The remaining cases ran separately with the earlier test sequences excluded. The integration counts describe that original run and exclude separate CLI checks, the two-card reference and diagnostic reruns.
+
+The isolated Wan rerun on a 4090 completed all four forwards. The test measured 5,478 MiB of activation memory against its 6,753 MiB reserve at 33,390 tokens. This measurement covers activations only. The YuE2 swap still needs a completed isolated run.
 
 The GPU failure is `MovieRollVaeGpuTests.Cuda_PipelineDecode_ReadsNothingBackAndPrintsTheMaxErrorAgainstCpu`. Rerunning the same test assembly and tiny fixtures against both the base and the revised runtime produced the same maximum absolute error of 0.003169 at element 92187 of 96768. Both measured 0.124251232 on CPU and 0.12742044 on CUDA. The test threshold remains 0.0025. The numerical discrepancy is unresolved.

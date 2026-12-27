@@ -115,6 +115,10 @@ The following partial checks are excluded from the completed CLI count.
   behavior. All passed using fixtures byte-identical to the six local RAID copies. Full Restore and World
   checkpoint inference remains unverified.
 
+## Guarded reruns
+
+The first guarded replay of StyleTTS2 LibriTTS on Windows used the `0e1d61922` CPU build. It waited 35.6 s for 6 GiB of free RAM and 8 GiB of available commit. At launch the readings were 6.15 GiB and 14.39 GiB. At 39.6 s the runner stopped its worker because available RAM had fallen to 3.88 GiB, below the 4 GiB running floor. Available commit was still 12.31 GiB. The worker's sampled peak working set was 659 MiB. Other workloads were active. The original catalog table records its earlier timeout. This retry has no inference verdict.
+
 ## Additional vision and mesh checks
 
 A separate CPU sweep used the checked-in 101 by 113 portrait and local model paths. Depth Pro 2 Large and Huge

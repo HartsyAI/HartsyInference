@@ -85,4 +85,6 @@ On Linux the GPU agent built `d85c1eb83` from source for .NET 10 Release. Previe
 
 A forbidden device raised a configuration error. With a 1 MiB VRAM limit both forecast and generation refused. Neither case loaded weights. The agent confirmed unload and lease release. These runs precede the fixed KV and retry review changes.
 
+On the follow-up build `981af4998`, three cold and warm Llama requests produced identical greedy responses. The warm run retained one model slot with zero prefix tokens reused. These measurements show weight reuse only.
+
 On Windows the local review build ran Qwen3.5 4B Q8_0 on Auto after the earlier low-memory refusal. The 8.80 GiB plan saw 10.71 GiB available on CUDA. The same 17-token request completed with eight output tokens, 653 ms to first token and 30.8 decode tokens per second. The CUDA backend reported 3,471 MiB free before cleanup and 11,157 MiB free afterwards. These are snapshots on a shared machine.
