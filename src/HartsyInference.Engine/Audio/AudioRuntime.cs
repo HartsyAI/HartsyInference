@@ -259,9 +259,17 @@ internal sealed class AudioRuntime
         where TRunner : class, IDisposable
         where TLease : AudioRunnerLease
     {
+        ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(cache);
         ArgumentNullException.ThrowIfNull(load);
         ArgumentNullException.ThrowIfNull(create);
+        cancel.ThrowIfCancellationRequested();
+        // Calls through a long-lived lease run outside RunAsync. They cannot recheck live budgets or
+        // synchronously evict on final unpin while the caller may already own a device gate.
+        if (_memory?.Retention == "unload")
+            throw new NotSupportedException("A pinned audio lease cannot unload after each call. Use a single audio request or automatic retention.");
+        if (backend.Device.IsGpu && (_memory?.VramLimitBytes is not null || _memory?.VramReserveBytes is not null))
+            throw new NotSupportedException("A pinned audio lease cannot enforce device budgets on subsequent calls. Use a single audio request.");
         int epoch = Volatile.Read(ref _releaseEpoch);
         return RunAsync(backend, new AudioJob(cache, key, estimateWeightBytes), async ct =>
         {
@@ -406,19 +414,35 @@ internal sealed class AudioRuntime
             }
         }
         bool capped = backend.Device.IsGpu && (_memory?.VramLimitBytes is not null || _memory?.VramReserveBytes is not null);
-        if (capped && !job.Cache.IsResident(job.Key))
+        bool resident = capped && job.Cache.IsResident(job.Key);
+        if (capped)
         {
-            long estimate = EstimateNeedBytes(job);
-            if (estimate == 0 || SafeVramInfo(backend).TotalBytes <= 0)
+            // The cached weights already affect free memory. Check their measured footprint against
+            // a hard cap without reserving a second copy or consulting the checkpoint again.
+            long estimate = resident ? _learnedBytes.GetValueOrDefault(job.ModelKey) : EstimateNeedBytes(job);
+            if ((!resident && estimate == 0) || SafeVramInfo(backend).TotalBytes <= 0)
                 throw new NotSupportedException("The requested audio device limit requires a runner weight forecast and free VRAM telemetry.");
-            if (_memory?.VramLimitBytes is long cap && estimate > cap)
-                throw MemoryReservation.Refusal(new MemoryClaim(backend.DeviceKey, estimate, cap), cap, 0);
+            if (_memory?.VramLimitBytes is long cap)
+            {
+                if (resident && !_learnedBytes.ContainsKey(job.ModelKey))
+                    throw new NotSupportedException("The cached audio runner has no device memory measurement to verify its limit.");
+                if (estimate > cap)
+                    throw MemoryReservation.Refusal(new MemoryClaim(backend.DeviceKey, estimate, cap), cap, 0);
+            }
         }
         long bytes = EvictOthersUnderMemoryPressure(backend, job);
-        if (stages is { Count: > 0 } || bytes == 0 || !backend.Device.IsGpu) return null;
+        if (stages is { Count: > 0 } || !backend.Device.IsGpu || (bytes == 0 && !capped)) return null;
         (long free, long total) = SafeVramInfo(backend);
         if (total <= 0 && capped) throw new NotSupportedException("The audio device stopped reporting free VRAM.");
         if (total <= 0) return null;
+        if (resident)
+        {
+            long raw = Math.Clamp(free, 0, total);
+            long remaining = MemoryReservation.Available(backend.DeviceKey, raw) ?? 0;
+            if (_memory?.VramReserveBytes is long reserve && reserve > remaining)
+                throw MemoryReservation.Refusal(new MemoryClaim(backend.DeviceKey, reserve, raw), remaining, raw - remaining);
+            return null;
+        }
         long available = Math.Max(0, free - (_memory?.VramReserveBytes ?? 0));
         long limit = Math.Min(available, _memory?.VramLimitBytes ?? long.MaxValue);
         // Some runners stream from the checkpoint. Their full file size is an upper bound on device residency.

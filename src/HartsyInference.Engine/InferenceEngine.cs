@@ -12,6 +12,7 @@ using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Variants;
@@ -46,6 +47,8 @@ public sealed class InferenceEngine : IInferenceEngine
     private readonly SemaphoreSlim _constructionGate = new(1, 1);
     private const string ConstructionTurnKey = "construction-turn";
     private readonly Dictionary<string, int> _pipelineLeases = new(StringComparer.OrdinalIgnoreCase);
+    // Explicit keep survives automatic eviction until the caller frees memory or disposes the engine.
+    private readonly HashSet<string> _keptPipelines = new(StringComparer.OrdinalIgnoreCase);
     // Device bytes each cached pipeline held once built, measured under the device gate. Guarded by _pipelineCacheLock.
     private readonly Dictionary<string, long> _residentBytes = new(StringComparer.OrdinalIgnoreCase);
     private string _backendSelector;
@@ -200,8 +203,16 @@ public sealed class InferenceEngine : IInferenceEngine
     public bool IsSupported(Modality modality) => Modalities.All.Contains(modality);
 
     /// <inheritdoc/>
-    public IReadOnlyCollection<string> LoadedPipelineKeys =>
-        [.. _recipePipelines.Keys, .. _videoRecipePipelines.Keys];
+    public IReadOnlyCollection<string> LoadedPipelineKeys
+    {
+        get
+        {
+            lock (_pipelineCacheLock)
+            {
+                return [.. _recipePipelines.Keys, .. _videoRecipePipelines.Keys];
+            }
+        }
+    }
 
     /// <inheritdoc/>
     public IImagesService Images => _images.Value;
@@ -363,6 +374,8 @@ public sealed class InferenceEngine : IInferenceEngine
     /// (or returns a cached) pipeline. Throws when no recipe is registered for the detected family yet.</summary>
     internal IRecipePipeline GetOrConstructRecipe(ModelSpec spec, ImageRequest? request = null, string? alsoKeepPath = null, CancellationToken cancel = default)
     {
+        if (MemoryPolicy.Resolve(MemoryPolicy, request?.Memory).Retention == "unload")
+            throw new NotSupportedException("Unload after generation requires the leased image pipeline API.");
         LeasedRecipe leased = GetOrConstructRecipeLeased(spec, request, alsoKeepPath, cancel);
         leased.Lease.Dispose();
         return leased.Pipeline;
@@ -391,14 +404,14 @@ public sealed class InferenceEngine : IInferenceEngine
         MemoryEstimateRequest geometry = new(request?.Width ?? defaults.Width, request?.Height ?? defaults.Height,
             Batch: request?.Batch ?? 1, Vram: overrides) { Memory = memory };
         string key = $"recipe:{spec.LocalPath}|{variant?.CacheToken}{RecipeCacheKey.Describe(request)}{referenceKey}{_placement.CacheKey()}";
-        key += RecipeMemoryAdmission.CacheSuffix(overrides);
+        key += RecipeMemoryAdmission.CacheSuffix(overrides, memory.Retention);
         IBackend backend = EnsureBackend();
         VramPolicy vram = VramPolicyRegistry.Resolve(backend, overrides);
         LeasedRecipe? hit = null;
         lock (_pipelineCacheLock)
         {
             if (_recipePipelines.TryGetValue(key, out IRecipePipeline? cached))
-                hit = new LeasedRecipe(cached, AcquireLeaseUnderLock(key));
+                hit = new LeasedRecipe(cached, AcquireLeaseUnderLock(key, memory.Retention));
         }
         if (hit is { } warm)
         {
@@ -431,7 +444,7 @@ public sealed class InferenceEngine : IInferenceEngine
             Components = request?.Components,
             Loras = request?.Loras,
             ReferenceAdapter = referenceAdapter,
-            VramPolicy = vram,
+            VramPolicy = RecipeMemoryAdmission.ConstructionPolicy(vram, memory.Retention),
         };
         // Reported BEFORE construction, so a request that then runs out of VRAM has already said which of the
         // operator's memory settings this family was never going to act on.
@@ -448,7 +461,7 @@ public sealed class InferenceEngine : IInferenceEngine
             // Another request may have built this key while this one waited for its turn.
             if (_recipePipelines.TryGetValue(key, out IRecipePipeline? built))
             {
-                return new LeasedRecipe(built, AcquireLeaseUnderLock(key));
+                return new LeasedRecipe(built, AcquireLeaseUnderLock(key, memory.Retention));
             }
         }
         bool victimsReleased = false;
@@ -491,7 +504,7 @@ public sealed class InferenceEngine : IInferenceEngine
             {
                 _residentBytes[key] = residentBytes;
             }
-            return new LeasedRecipe(pipeline, AcquireLeaseUnderLock(key));
+            return new LeasedRecipe(pipeline, AcquireLeaseUnderLock(key, memory.Retention));
         }
     }
 
@@ -534,8 +547,13 @@ public sealed class InferenceEngine : IInferenceEngine
                 // failing pipeline IS cached, so the guarded branch would never fire, and leaving a half-loaded
                 // pipeline's phases resident is the whole defect. Eviction is recoverable — weights re-upload from
                 // their host tensors on next use, the same cycle QwenImagePipeline.EvictResidentTransformer relies on.
-                // A resident audio runner shares this backend and owns weights outside the failing recipe.
-                if (HasResidentAudio) _backend?.TrimMemoryPool();
+                // A kept recipe or audio runner can own weights on this device independently of the failed job.
+                bool protectedRecipe;
+                lock (_pipelineCacheLock)
+                {
+                    protectedRecipe = _keptPipelines.Count > 0;
+                }
+                if (HasResidentAudio || protectedRecipe) _backend?.TrimMemoryPool();
                 else _backend?.FreeAllDeviceMemory();
             }
             catch (Exception cleanupEx)
@@ -594,14 +612,14 @@ public sealed class InferenceEngine : IInferenceEngine
             // nothing has been removed and every pipeline stays cached.
             lock (_pipelineCacheLock)
             {
-                bool anyHeld = _recipePipelines.Keys.Any(IsLeasedUnderLock) || _videoRecipePipelines.Keys.Any(IsLeasedUnderLock);
+                bool anyHeld = _pipelineLeases.Count > 0 || _keptPipelines.Count > 0;
                 if (anyHeld)
                 {
                     ActivationCopyFailureForTests?.Invoke();
                     _backend?.OffloadActivations(long.MaxValue);
                 }
-                idle = RemoveVictims([.. _recipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))],
-                    [.. _videoRecipePipelines.Keys.Where(key => !IsLeasedUnderLock(key))]);
+                idle = RemoveVictims([.. _recipePipelines.Keys.Where(IsReclaimableUnderLock)],
+                    [.. _videoRecipePipelines.Keys.Where(IsReclaimableUnderLock)]);
             }
             ReleaseEvicted(idle);
             turn.Dispose();
@@ -746,6 +764,8 @@ public sealed class InferenceEngine : IInferenceEngine
     internal IVideoRecipePipeline GetOrConstructVideoRecipe(ModelSpec spec, VideoRequest? request = null,
         VideoPlan? plan = null)
     {
+        if (MemoryPolicy.Resolve(MemoryPolicy, request?.Memory).Retention == "unload")
+            throw new NotSupportedException("Unload after generation requires the leased video pipeline API.");
         LeasedVideoRecipe leased = GetOrConstructVideoRecipeLeased(spec, request, plan);
         leased.Lease.Dispose();
         return leased.Pipeline;
@@ -774,19 +794,22 @@ public sealed class InferenceEngine : IInferenceEngine
         if (request?.Memory is not null || MemoryPolicy is not null)
             RecipeMemoryAdmission.ValidatePlacement(memory, _backendSelector, _placement);
         VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request?.Memory, request?.Vram);
+        // Duo releases the live session inside its own device gate. A final-lease eviction cannot reenter that gate.
+        if (memory.Retention == "unload" && request?.Extra.ContainsKey(DuoRecipePipeline.ConversationKey) == true)
+            throw new NotSupportedException("Live Duo sessions do not support automatic pipeline unload.");
         VideoDefaults defaults = recipe.DefaultsFor(variant);
         MemoryEstimateRequest geometry = new(plan?.EffectiveSettings.Width ?? request?.Width ?? defaults.Width,
             plan?.EffectiveSettings.Height ?? request?.Height ?? defaults.Height,
             plan?.EffectiveSettings.Frames ?? request?.Frames ?? defaults.Frames, Vram: overrides) { Memory = memory };
         string key = $"video-recipe:{spec.LocalPath}|{planKey}{variant?.CacheToken}{RecipeCacheKey.Describe(request)}{_placement.CacheKey()}";
-        key += RecipeMemoryAdmission.CacheSuffix(overrides);
+        key += RecipeMemoryAdmission.CacheSuffix(overrides, memory.Retention);
         IBackend backend = EnsureBackend();
         VramPolicy vram = VramPolicyRegistry.Resolve(backend, overrides);
         LeasedVideoRecipe? hit = null;
         lock (_pipelineCacheLock)
         {
             if (_videoRecipePipelines.TryGetValue(key, out IVideoRecipePipeline? cached))
-                hit = new LeasedVideoRecipe(cached, AcquireLeaseUnderLock(key));
+                hit = new LeasedVideoRecipe(cached, AcquireLeaseUnderLock(key, memory.Retention));
         }
         if (hit is { } warm)
         {
@@ -820,7 +843,7 @@ public sealed class InferenceEngine : IInferenceEngine
             VideoPlan = plan,
             VideoSwapModelPath = string.IsNullOrWhiteSpace(request?.VideoSwapModel) ? null : request!.VideoSwapModel,
             VideoSwapPercent = request?.VideoSwapPercent,
-            VramPolicy = vram,
+            VramPolicy = RecipeMemoryAdmission.ConstructionPolicy(vram, memory.Retention),
         };
         if (recipe.RefusesUnhonouredPlacements) UnhonouredBackends.Refuse(context, recipe.Name);
         MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupports, recipe.RefusesUnhonouredPlacements);
@@ -832,7 +855,7 @@ public sealed class InferenceEngine : IInferenceEngine
             // Another request may have built this key while this one waited for its turn.
             if (_videoRecipePipelines.TryGetValue(key, out IVideoRecipePipeline? built))
             {
-                return new LeasedVideoRecipe(built, AcquireLeaseUnderLock(key));
+                return new LeasedVideoRecipe(built, AcquireLeaseUnderLock(key, memory.Retention));
             }
         }
         bool victimsReleased = false;
@@ -872,7 +895,7 @@ public sealed class InferenceEngine : IInferenceEngine
             {
                 _residentBytes[key] = residentBytes;
             }
-            return new LeasedVideoRecipe(pipeline, AcquireLeaseUnderLock(key));
+            return new LeasedVideoRecipe(pipeline, AcquireLeaseUnderLock(key, memory.Retention));
         }
     }
 
@@ -1167,7 +1190,7 @@ public sealed class InferenceEngine : IInferenceEngine
     private static string CanonicalSelector(string selector) =>
         BackendFactory.WithOrdinal(BackendFactory.Resolve(selector), BackendFactory.ParseOrdinal(selector));
 
-    /// <summary>Removes from the cache the pipelines a model switch may evict. Other checkpoints always go. Same-checkpoint
+    /// <summary>Removes from the cache the pipelines a model switch may evict. Explicitly kept pipelines stay. Same-checkpoint
     /// variants (LoRA and component variants) stay cached while the card has room for them beside the incoming model, and
     /// go when it does not. A pipeline still serving a request is never removed: the switch waits for that request, and
     /// fails by name past <see cref="PipelineLeaseWait"/>. Deliberately does NOT touch the other services (Text/Audio/…).</summary>
@@ -1225,6 +1248,8 @@ public sealed class InferenceEngine : IInferenceEngine
                 {
                     List<string> imageVictims = PipelineEvictionPolicy.SelectVictims(_recipePipelines.Keys, imageKeep, imageAlso, evictSameCheckpoint);
                     List<string> videoVictims = PipelineEvictionPolicy.SelectVictims(_videoRecipePipelines.Keys, videoKeep, videoAlso, evictSameCheckpoint);
+                    imageVictims.RemoveAll(_keptPipelines.Contains);
+                    videoVictims.RemoveAll(_keptPipelines.Contains);
                     string? busy = imageVictims.Concat(videoVictims).FirstOrDefault(IsLeasedUnderLock);
                     if (busy is null)
                     {
@@ -1277,6 +1302,7 @@ public sealed class InferenceEngine : IInferenceEngine
             images.Add(new KeyValuePair<string, IRecipePipeline>(victim, _recipePipelines[victim]));
             _recipePipelines.Remove(victim);
             _residentBytes.Remove(victim);
+            _keptPipelines.Remove(victim);
         }
         List<KeyValuePair<string, IVideoRecipePipeline>> videos = new(videoVictims.Count);
         foreach (string victim in videoVictims)
@@ -1284,6 +1310,7 @@ public sealed class InferenceEngine : IInferenceEngine
             videos.Add(new KeyValuePair<string, IVideoRecipePipeline>(victim, _videoRecipePipelines[victim]));
             _videoRecipePipelines.Remove(victim);
             _residentBytes.Remove(victim);
+            _keptPipelines.Remove(victim);
         }
         return new EvictedPipelines(images, videos);
     }
@@ -1319,7 +1346,7 @@ public sealed class InferenceEngine : IInferenceEngine
     {
         lock (_pipelineCacheLock)
         {
-            return _residentBytes.Where(pair => !IsLeasedUnderLock(pair.Key)).Sum(static pair => pair.Value);
+            return _residentBytes.Where(pair => IsReclaimableUnderLock(pair.Key)).Sum(static pair => pair.Value);
         }
     }
 
@@ -1360,31 +1387,48 @@ public sealed class InferenceEngine : IInferenceEngine
     }
 
     /// <summary>Takes a lease on a cached pipeline. Runs under <see cref="_pipelineCacheLock"/>.</summary>
-    private IDisposable AcquireLeaseUnderLock(string key)
+    private IDisposable AcquireLeaseUnderLock(string key, string? retention)
     {
+        if (retention == "keep") _keptPipelines.Add(key);
         _pipelineLeases[key] = _pipelineLeases.TryGetValue(key, out int held) ? held + 1 : 1;
-        return new PipelineLease(key, ReleasePipelineLease);
+        return new PipelineLease(key, retention == "unload" ? ReleaseAndUnloadPipeline : ReleasePipelineLease);
     }
 
     private void ReleasePipelineLease(string key)
     {
         lock (_pipelineCacheLock)
         {
-            if (!_pipelineLeases.TryGetValue(key, out int held))
-            {
-                return;
-            }
-            if (held <= 1)
-            {
-                _pipelineLeases.Remove(key);
-            }
-            else
-            {
-                _pipelineLeases[key] = held - 1;
-            }
-            Monitor.PulseAll(_pipelineCacheLock);
+            ReleaseLeaseUnderLock(key);
         }
     }
+
+    /// <summary>Only the last user can remove the pipeline. Take the construction turn before the device gate,
+    /// as a switch does, so a new upload cannot race the outgoing pipeline's device cleanup.</summary>
+    private void ReleaseAndUnloadPipeline(string key)
+    {
+        using IDisposable turn = AcquireConstructionTurn(CancellationToken.None);
+        EvictedPipelines victims;
+        lock (_pipelineCacheLock)
+        {
+            if (!ReleaseLeaseUnderLock(key)) return;
+            victims = RemoveVictims(_recipePipelines.ContainsKey(key) ? [key] : [],
+                _videoRecipePipelines.ContainsKey(key) ? [key] : []);
+        }
+        if (victims.Count == 0) return;
+        using IDisposable gate = DeviceGate.AcquireAll(GateBackends());
+        ReleaseEvicted(victims);
+    }
+
+    private bool ReleaseLeaseUnderLock(string key)
+    {
+        if (!_pipelineLeases.TryGetValue(key, out int held)) return false;
+        if (held == 1) _pipelineLeases.Remove(key);
+        else _pipelineLeases[key] = held - 1;
+        Monitor.PulseAll(_pipelineCacheLock);
+        return held == 1;
+    }
+
+    private bool IsReclaimableUnderLock(string key) => !IsLeasedUnderLock(key) && !_keptPipelines.Contains(key);
 
     private bool IsLeasedUnderLock(string key) => _pipelineLeases.TryGetValue(key, out int held) && held > 0;
 
@@ -1504,6 +1548,7 @@ public sealed class InferenceEngine : IInferenceEngine
                 ReleaseLogged($"pipeline '{entry.Key}'", entry.Value.Dispose, ref failures);
             _videoRecipePipelines.Clear();
             _residentBytes.Clear();
+            _keptPipelines.Clear();
         }
         // IsValueCreated throughout, so releasing memory never forces a service (and its caches) into existence.
         if (_vision.IsValueCreated)

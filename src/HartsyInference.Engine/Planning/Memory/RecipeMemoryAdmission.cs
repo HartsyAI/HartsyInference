@@ -40,8 +40,16 @@ internal static class RecipeMemoryAdmission
     }
 
     /// <summary>Disambiguates construction settings that cannot be changed by pushing a generation scope on a warm pipeline.</summary>
-    internal static string CacheSuffix(VramOverrides? overrides) =>
-        overrides is null || overrides.IsEmpty ? "" : $"memory:{overrides};";
+    internal static string CacheSuffix(VramOverrides? overrides, string? retention = null)
+    {
+        string levers = overrides is null || overrides.IsEmpty ? "" : $"memory:{overrides};";
+        // Identical low-level overrides can also come from a caller without an engine retention policy.
+        return retention is null ? levers : $"{levers}retention:{retention};";
+    }
+
+    /// <summary>The engine owns final-lease disposal. Do not also ask a recipe to free a possibly shared pipeline.</summary>
+    internal static VramPolicy ConstructionPolicy(VramPolicy policy, string? retention) =>
+        retention == "unload" ? policy with { FreeAfterGeneration = LeverState.Off } : policy;
 
     /// <summary>Validate the selected route before constructing any secondary backend or returning a cache hit.</summary>
     internal static void ValidatePlacement(MemoryPolicy memory, string primary, PlacementConfig placement)
@@ -158,6 +166,13 @@ internal static class RecipeMemoryAdmission
             return null;
         }
         if (!capped && estimate.Accuracy == MemoryEstimateAccuracy.HeaderOnly) return null;
+        if (memory.VramLimitBytes is long cap)
+        {
+            // Effective geometry can differ from the request used to construct a cached recipe.
+            VramPolicy vram = VramPolicyRegistry.Resolve(backend, request.Vram);
+            bool streams = backend.StreamingCache is not null && vram.WeightStreaming != LeverState.Off;
+            _ = DeviceClaimBytes(estimate, vram, memory, streams, cap);
+        }
         long activation = estimate.Phases.Select(static phase => phase.ActivationBytes).DefaultIfEmpty().Max();
         if (activation == 0) return null;
         long? available = DeviceRoom(backend, memory, true, 0);
@@ -173,6 +188,24 @@ internal static class RecipeMemoryAdmission
         }
         long room = Math.Min(free, memory.VramLimitBytes ?? long.MaxValue);
         return MemoryReservation.Acquire([new MemoryClaim(backend.DeviceKey, activation, room)], cancel);
+    }
+
+    /// <summary>BlockStreamingScope sizes its resident prefix against physical free memory. Its minimum window
+    /// is not a per-request budget. With a limit or reserve, charge the full peak or refuse an unenforceable fit.</summary>
+    internal static long DeviceClaimBytes(MemoryEstimate estimate, VramPolicy vram, MemoryPolicy memory, bool streamed, long usable)
+    {
+        bool unload = vram.PhaseUnload != LeverState.Off;
+        long resident = estimate.PeakBytes(unload, static _ => true);
+        long bytes = streamed ? estimate.FloorBytes(unload, static _ => true) : resident;
+        if (DeviceBound(memory) && bytes > usable)
+            throw new OutOfVramException($"The {estimate.FamilyId} peak needs {bytes:N0} bytes, exceeding its {usable:N0} byte budget.")
+                { RetryCannotHelp = true };
+        if (!streamed || (memory.VramLimitBytes is null && memory.VramReserveBytes is not > 0)) return bytes;
+        if (resident > usable)
+            throw new NotSupportedException($"Only the streaming window for {estimate.FamilyId} fits the {usable:N0} byte VRAM budget. "
+                + $"The executor cannot bound the resident blocks under this policy. The resident peak is {resident:N0} bytes. "
+                + "Use automatic VRAM limits and reserves or reduce the workload and preview again.");
+        return resident;
     }
 
     private static List<MemoryClaim> Claims(HostMemoryReading machine, HostMemoryDevice device, IBackend backend, MemoryPolicy memory,
@@ -204,11 +237,7 @@ internal static class RecipeMemoryAdmission
         }
         if (singleDevice && backend.Device.IsGpu)
         {
-            bool unload = device.Policy.PhaseUnload != LeverState.Off;
-            long bytes = streamed ? estimate.FloorBytes(unload, static _ => true) : estimate.PeakBytes(unload, static _ => true);
-            if (gpuBound && bytes > usable)
-                throw new OutOfVramException($"The {estimate.FamilyId} peak needs {bytes:N0} bytes, exceeding its {usable:N0} byte budget.")
-                    { RetryCannotHelp = true };
+            long bytes = DeviceClaimBytes(estimate, device.Policy, memory, streamed, usable);
             if (!cached && (gpuBound || estimate.Accuracy != MemoryEstimateAccuracy.HeaderOnly))
             {
                 if (rawRoom is null && gpuBound) throw new NotSupportedException("The requested VRAM budget requires device telemetry.");
