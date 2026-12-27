@@ -1049,20 +1049,20 @@ public sealed unsafe partial class WanVideoPipeline : DiffusionPipelineBase
     {
         if (_transformer2 is not null || stream?.Streaming == true)
             return null;
-        int contextTokens = (int)Math.Max(promptEmbeds.Shape[0], negativeEmbeds.Shape[0]);
+        int contextTokens = Math.Max(WanDitOps.TextRows(promptEmbeds), WanDitOps.TextRows(negativeEmbeds));
         return OpenTextKvCache(_transformer, Backend, second, contextTokens,
             WanActivationReserveBytes(tokens, _config.InnerDim, blockAct.SizeInBytes), blockAct,
             (request as WanVideoGenerationRequest)?.DenoiserWorkspaceBytes);
     }
 
-    /// <summary>Opens a fully resident transformer's text cross-attention K/V cache for two contexts of <paramref name="contextTokens"/> rows when
+    /// <summary>Opens a fully resident transformer's text cross-attention K/V cache for <paramref name="contexts"/> contexts of <paramref name="contextTokens"/> rows when
     /// every backend the loop runs on keeps <paramref name="reserveBytes"/> free beside it; null otherwise.</summary>
     internal static IDisposable? OpenTextKvCache(WanVideoTransformer transformer, IBackend backend, IBackend? second, int contextTokens,
-        long reserveBytes, DType blockAct, long? denoiserWorkspaceBytes = null)
+        long reserveBytes, DType blockAct, long? denoiserWorkspaceBytes = null, int contexts = 2)
     {
         // The admission gate already reserved F32 workspace. A narrower branch can spend its
         // unused portion on K/V without charging the reservation or the denoiser weights again.
-        long need = checked(reserveBytes + transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, blockAct));
+        long need = checked(reserveBytes + transformer.TextCrossAttentionKvBytes(contextTokens, contexts, blockAct));
         if (need > denoiserWorkspaceBytes) return null;
         long free = backend.FreeMemoryBytes();
         if (free < need || second?.FreeMemoryBytes() < need)

@@ -6,6 +6,7 @@ using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Diffusion.Models.Heads;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Diffusion.Requests;
@@ -75,6 +76,12 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
         internal Func<IEnumerable<Tensor>, long, long, Budget>? ReserveDenoise { get; init; }
     }
 
+    /// <summary>Only prompts that run a forward create cached projections.</summary>
+    internal static (int Rows, int Contexts) TextKvDimensions(Tensor prompt, Tensor? guidedNegative) =>
+        guidedNegative is null
+            ? (WanDitOps.TextRows(prompt), 1)
+            : (Math.Max(WanDitOps.TextRows(prompt), WanDitOps.TextRows(guidedNegative)), 2);
+
     /// <summary>Release this pipeline's weights and reset its resident pin before a capped encoder upload.</summary>
     internal void ReleaseDenoiser() => _placement.Free();
 
@@ -127,8 +134,8 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
         long held = checked(ClipsHeldByAStep * shape.ElementCount * sizeof(float));
         long blocks = WanVideoPipeline.WanActivationReserveBytes(tokens, _dit.InnerDim, activation.SizeInBytes);
         long minimum = checked(held + Math.Max(blocks, _head.WorkspaceBytes(gridHeight, gridWidth, 1)));
-        int contextTokens = (int)Math.Max(prompt.Shape[0], guided ? negative!.Shape[0] : 0);
-        long kv = _transformer.TextCrossAttentionKvBytes(contextTokens, contexts: 2, activation);
+        (int contextTokens, int contexts) = TextKvDimensions(prompt, guided ? negative : null);
+        long kv = _transformer.TextCrossAttentionKvBytes(contextTokens, contexts, activation);
         using Budget? budget = (request as Run)?.ReserveDenoise?.Invoke(_transformer.EnumerateWeights(), minimum,
             checked(held + Math.Max(blocks, _head.WorkspaceBytes(gridHeight, gridWidth, frames)) + kv));
         long cushion = budget?.Reserve ?? ChunkPlanner.PreloadCushionBytes;
@@ -147,7 +154,7 @@ public sealed class PixelVideoPipeline : DiffusionPipelineBase
             if (!placed.Streaming) budget?.Uploaded();
             using (IDisposable? textKv = placed.Streaming ? null
                 : WanVideoPipeline.OpenTextKvCache(_transformer, Backend, second: null, contextTokens, headroom, activation,
-                    budget?.Workspace + cushion))
+                    budget?.Workspace + cushion, contexts))
             {
                 // The cache fills in the first step, so its memory still counts as free here.
                 SizeHead(gridHeight, gridWidth, frames, held + (textKv is null ? 0 : kv), placed.Streaming, budget, blocks);
