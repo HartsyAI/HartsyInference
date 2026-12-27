@@ -13,15 +13,15 @@ internal sealed record PickleTensor(PickleStorage Storage, long Offset, long[] S
 internal sealed record PickleGlobal(string Module, string Name);
 
 /// <summary>Minimal, side-effect-free pickle interpreter covering exactly the opcodes a torch <c>state_dict</c> emits (protocols 2–5). It builds plain CLR objects (dicts, lists, tuples, longs, strings) plus the torch markers above. It never imports modules or executes code — unknown reduce targets resolve to null.</summary>
-internal sealed class PickleMachine
+internal ref struct PickleMachine
 {
     private static readonly object Mark = new();
-    private readonly byte[] _b;
+    private readonly ReadOnlySpan<byte> _b;
     private int _i;
     private readonly List<object?> _stack = [];
     private readonly List<object?> _memo = [];
 
-    public PickleMachine(byte[] data, int start = 0) { _b = data; _i = start; }
+    public PickleMachine(ReadOnlySpan<byte> data, int start = 0) { _b = data; _i = start; }
 
     /// <summary>Byte offset just past the <c>STOP</c> opcode after <see cref="Run"/> returns. Used to parse the legacy <c>torch.save</c> format's five back-to-back pickle streams from one buffer.</summary>
     public int Position => _i;
@@ -200,9 +200,9 @@ internal sealed class PickleMachine
 
     private ushort ReadU16() { ushort v = (ushort)(_b[_i] | (_b[_i + 1] << 8)); _i += 2; return v; }
     private int ReadI32() { int v = _b[_i] | (_b[_i + 1] << 8) | (_b[_i + 2] << 16) | (_b[_i + 3] << 24); _i += 4; return v; }
-    private long ReadI64() { long v = BitConverter.ToInt64(_b, _i); _i += 8; return v; }
+    private long ReadI64() { long v = BitConverter.ToInt64(_b[_i..]); _i += 8; return v; }
     private double ReadF64() { /* BINFLOAT is big-endian */ Span<byte> s = stackalloc byte[8]; for (int k = 0; k < 8; k++) s[k] = _b[_i + 7 - k]; _i += 8; return BitConverter.ToDouble(s); }
-    private string ReadStr(int len) { string s = Encoding.UTF8.GetString(_b, _i, len); _i += len; return s; }
+    private string ReadStr(int len) { string s = Encoding.UTF8.GetString(_b.Slice(_i, len)); _i += len; return s; }
 
     private long ReadLong1()
     {
@@ -218,7 +218,7 @@ internal sealed class PickleMachine
     {
         int start = _i;
         while (_b[_i] != (byte)'\n') _i++;
-        string s = Encoding.ASCII.GetString(_b, start, _i - start);
+        string s = Encoding.ASCII.GetString(_b[start.._i]);
         _i++; // consume newline
         return s;
     }

@@ -1,6 +1,5 @@
 using System.IO.Compression;
 using System.IO.MemoryMappedFiles;
-using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.ModelAssets.PyTorch;
@@ -71,9 +70,9 @@ public sealed class PytorchPickleLoader : IDisposable
         {
             TensorShape shape = new(meta.Size);
             Tensor t = new(shape, meta.Storage.DType);
+            _tensors[name] = t;
             ReadStorageInto(zip, meta, (byte*)t.DataPointer, shape.ElementCount * meta.Storage.DType.SizeInBytes);
             bool reordered = MakeRowMajor(t, meta.Size, meta.Stride, meta.Storage.DType);
-            _tensors[name] = t;
             descriptors[name] = new PytorchTensorDescriptor { Name = name, DType = meta.Storage.DType, Shape = shape, RequiresReorder = reordered };
         }
         Descriptors = descriptors;
@@ -225,20 +224,30 @@ public sealed class PytorchPickleLoader : IDisposable
         return metas;
     }
 
-    /// <summary>Legacy <c>torch.save</c> path (<c>_legacy_save</c>): five back-to-back pickle streams (MAGIC_NUMBER, PROTOCOL_VERSION, sys_info, the state_dict, then the storage-key list) followed by each storage's raw bytes in key-list order, prefixed by an <c>int64</c> element count. No ZIP, no per-storage alignment. The whole file is read into memory (legacy checkpoints predate the &gt;2 GB era; .NET caps a single read at ~2 GB, which this format never exceeds in practice).</summary>
-    private unsafe void LoadLegacy(string filePath, bool recursiveFlatten)
+    /// <summary>Read a legacy torch tensor table and storage extents without materializing tensors.</summary>
+    internal static IReadOnlyDictionary<string, PytorchTensorDescriptor> InspectLegacy(string filePath)
+    {
+        using PytorchPickleLoader reader = new();
+        reader.LoadLegacy(filePath, recursiveFlatten: false, inspect: true);
+        return reader.Descriptors;
+    }
+
+    private unsafe void LoadLegacy(string filePath, bool recursiveFlatten, bool inspect = false)
     {
         // Memory-map instead of File.ReadAllBytes: a legacy T5 encoder (e.g. t5-large's 2.9 GB pytorch_model.bin)
         // exceeds the 2 GB managed-array cap ReadAllBytes enforces. The mapped pointer has no such limit and the
         // storage-table walk below needs 64-bit offsets into the multi-GB tail anyway.
-        long length = LinkedFileLength.Of(filePath);
-        using MemoryMappedFile mmf = MemoryMappedFile.CreateFromFile(filePath, FileMode.Open, mapName: null, capacity: 0, MemoryMappedFileAccess.Read);
+        using FileStream source = File.OpenRead(filePath);
+        long length = source.Length;
+        if (length < 2) throw new InvalidDataException("Expected a legacy torch checkpoint.");
+        using MemoryMappedFile mmf = MemoryMappedFile.CreateFromFile(source, mapName: null, capacity: 0, MemoryMappedFileAccess.Read,
+            HandleInheritability.None, leaveOpen: true);
         using MemoryMappedViewAccessor acc = mmf.CreateViewAccessor(0, 0, MemoryMappedFileAccess.Read);
         byte* pAll = null;
         acc.SafeMemoryMappedViewHandle.AcquirePointer(ref pAll);
         try
         {
-            LoadLegacyCore(pAll, length, recursiveFlatten);
+            LoadLegacyCore(pAll + acc.PointerOffset, Math.Min(length, acc.Capacity), recursiveFlatten, inspect);
         }
         finally
         {
@@ -246,14 +255,14 @@ public sealed class PytorchPickleLoader : IDisposable
         }
     }
 
-    private unsafe void LoadLegacyCore(byte* pAll, long length, bool recursiveFlatten)
+    private unsafe void LoadLegacyCore(byte* pAll, long length, bool recursiveFlatten, bool inspect)
     {
-        // The five pickle streams (metadata + storage-key list) live at the very start and are small; copy just that
-        // prefix into a managed buffer so the byte[]-based pickle VM can parse them. 256 MB is far beyond any real
-        // checkpoint's metadata yet safely under the 2 GB managed-array cap.
-        int headLen = (int)Math.Min(length, 256L * 1024 * 1024);
-        byte[] head = new byte[headLen];
-        fixed (byte* pHead = head) Buffer.MemoryCopy(pAll, pHead, headLen, headLen);
+        if (length < 2 || pAll[0] != 0x80) throw new InvalidDataException("Expected a legacy torch checkpoint.");
+        // Keep previews bounded even when the eager loader supports a larger metadata table.
+        int headLen = (int)Math.Min(length, (inspect ? 2L : 256L) * 1024 * 1024);
+        // The parser borrows only the mapped pages it reaches. A short header in a large storage
+        // no longer allocates and copies the entire 256 MiB eager metadata window.
+        ReadOnlySpan<byte> head = new(pAll, headLen);
 
         // Five sequential pickle streams over the SAME buffer; each Run() stops at its '.' opcode and reports the
         // offset just past it, which seeds the next stream.
@@ -263,7 +272,7 @@ public sealed class PytorchPickleLoader : IDisposable
         off = RunPickle(head, off, out _);                                                  // 3: sys_info
         off = RunPickle(head, off, out object? root);                                       // 4: state_dict
         off = RunPickle(head, off, out object? keysObj);                                    // 5: storage-key list
-        if (off > headLen) throw new InvalidOperationException("Legacy checkpoint metadata exceeds the 256 MB header window.");
+        if (off > headLen) throw new InvalidOperationException("Legacy checkpoint metadata exceeds the header window.");
 
         Dictionary<string, PickleTensor> metas = [];
         if (recursiveFlatten)
@@ -287,18 +296,20 @@ public sealed class PytorchPickleLoader : IDisposable
 
         // Walk the appended storage region once, recording where each key's data bytes start. Each record is an
         // int64 element count followed by numel * element_size raw bytes; records are packed with no padding.
-        Dictionary<string, long> keyDataOffset = new(keyList.Count);
+        Dictionary<string, (long Offset, long Length)> storage = new(keyList.Count);
         long p = off;
         foreach (object? ko in keyList)
         {
             string key = ko as string ?? throw new InvalidOperationException("Legacy storage key is not a string.");
-            if (p + 8 > length) throw new EndOfStreamException("Truncated legacy storage table.");
+            if (p > length - sizeof(long)) throw new EndOfStreamException("Truncated legacy storage table.");
             long numel = *(long*)(pAll + p);
             p += 8;
-            keyDataOffset[key] = p;
+            if (numel < 0) throw new InvalidDataException("Invalid legacy storage size.");
             if (!keyDType.TryGetValue(key, out DType dt))
                 throw new InvalidOperationException($"Legacy storage '{key}' is unreferenced (unknown element size); cannot advance.");
-            p += numel * dt.SizeInBytes;
+            long size = checked(numel * dt.SizeInBytes);
+            storage[key] = (p, size);
+            p = checked(p + size);
             if (p > length) throw new EndOfStreamException($"Legacy storage '{key}' runs past end of file.");
         }
 
@@ -306,20 +317,26 @@ public sealed class PytorchPickleLoader : IDisposable
         foreach ((string name, PickleTensor meta) in metas)
         {
             TensorShape shape = new(meta.Size);
-            Tensor t = new(shape, meta.Storage.DType);
-            long byteCount = shape.ElementCount * meta.Storage.DType.SizeInBytes;
-            long src = keyDataOffset[meta.Storage.Key] + meta.Offset * meta.Storage.DType.SizeInBytes; // storage_offset
-            if (src + byteCount > length) throw new EndOfStreamException($"Tensor '{name}' storage out of range.");
-            Buffer.MemoryCopy(pAll + src, (byte*)t.DataPointer, byteCount, byteCount);
-            bool reordered = MakeRowMajor(t, meta.Size, meta.Stride, meta.Storage.DType);
-            _tensors[name] = t;
+            long byteCount = checked(shape.ElementCount * meta.Storage.DType.SizeInBytes);
+            long offset = checked(meta.Offset * meta.Storage.DType.SizeInBytes);
+            if (!storage.TryGetValue(meta.Storage.Key, out (long Offset, long Length) range)
+                || offset < 0 || byteCount < 0 || offset > range.Length - byteCount)
+                throw new EndOfStreamException($"Tensor '{name}' storage out of range.");
+            bool reordered = RequiresReorder(shape, meta.Stride);
+            if (!inspect)
+            {
+                Tensor t = new(shape, meta.Storage.DType);
+                _tensors[name] = t;
+                Buffer.MemoryCopy(pAll + range.Offset + offset, (byte*)t.DataPointer, byteCount, byteCount);
+                if (reordered) MakeRowMajor(t, meta.Size, meta.Stride, meta.Storage.DType);
+            }
             descriptors[name] = new PytorchTensorDescriptor { Name = name, DType = meta.Storage.DType, Shape = shape, RequiresReorder = reordered };
         }
         Descriptors = descriptors;
     }
 
     /// <summary>Runs one pickle stream starting at <paramref name="start"/>, yields its unpickled root, and returns the offset just past its STOP opcode (i.e. the start of the next stream).</summary>
-    private static int RunPickle(byte[] buf, int start, out object? result)
+    private static int RunPickle(ReadOnlySpan<byte> buf, int start, out object? result)
     {
         PickleMachine m = new(buf, start);
         result = m.Run();
