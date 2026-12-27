@@ -48,6 +48,8 @@ The CPU Qwen35 dense and MoE fixtures each contain one recurrent layer and one a
 
 Model-free Vulkan cases exercise the heap ceiling, the combined physical limit, Windows commit, optional cast retention and reuse. A one-byte deficit in the shared pool refuses the plan even if each component alone would fit. These cases use simulated devices. They provide no hardware peak or throughput measurement.
 
+CPU SenseNova Loop tests use three physical layers visited twice. Each attention visit allocates its own KV, and four linear visits allocate state. The tests compare the forecast with the distinct native weight allocations for both two and four residual streams, reset the model, compare logits and verify disposal. A separate tiny generation checks cold and warm admission. Invalid streams, overflowing loop counts and conflicting recurrent masks fail during header inspection. CPU tests also check separate and tied half-precision heads, widened trunk projections and a decode peak after cache growth. The simulated Vulkan tests cover output scales in either descriptor order.
+
 The CPU AudioGen Medium fixture uses one second of audio and guidance 1. Its 53 decoder rows require 31,260,672 bytes for K and V across 48 layers. The largest F16 decoder projection needs a 37,748,736-byte F32 copy. This is a lower bound. The fixture also changes headers between admission and load and verifies release after failure. Legacy PyTorch metadata is parsed from the mapping. The small-table test allocates less than 2 MiB of managed data with a 12 MiB file. These tests do not establish successful full-size AudioGen inference.
 
 ## CPU execution
@@ -447,6 +449,45 @@ test-host overhead, inference workspace and masks. A checkpoint minimum cannot p
 releases the pending charge for each live input and loaded checkpoint before forwarding, preserving the pending
 preprocessing allocation. Mask packing is checked separately when the result count is known.
 
+### Local CPU header and refusal checks at d04f51f4f
+
+The offline .NET 10 CLI read the existing checkpoints on Windows with CUDA and Vulkan disabled. These figures are forecasts. The four generation commands below used a 1 GiB RAM limit and all stopped at admission with exit code 1, without creating an output file.
+
+For SenseNova Loop 9B the two text previews used the same 11 prompt tokens, 16 requested tokens and 8,192 cache rows. Both forecast a prefill peak. The local Q4 folder includes a separate F16 vision projector. The Q8 folder has no matching sidecar. These are different file sets, so the two totals cannot isolate the effect of quantization.
+
+| GGUF | Required RAM (bytes) | Available RAM (bytes) | Required commit (bytes) | Available commit (bytes) |
+| --- | ---: | ---: | ---: | ---: |
+| Q4_K_M | 49,983,849,284 | 16,811,229,184 | 44,176,190,788 | 40,917,004,288 |
+| Q8_0 | 52,136,286,084 | 17,084,657,664 | 42,348,609,924 | 41,258,975,232 |
+
+The corresponding text commands reported the same required RAM and commit to two decimals in GiB. Free readings changed between calls. No CPU execution of either full 9B model was attempted.
+
+The four F32 Stable Audio Open Small files contain 2,880,573,576 bytes of tensor data. The one-second preview counted 624,179,328 bytes of retained copies and 805,437,440 bytes of Oobleck workspace. The preview and music command agreed on the 1,429,616,768-byte private minimum. The unrestricted preview returned unknown. Denoising, T5 and the complete forward peak still need measurement.
+
+BiRefNet 512 background removal on an 80 × 64 input required at least 1,387,079,792 bytes in both preview and the vision command. At 8192 × 8192 the matte preview retained that minimum. The composite preview rose to 1,417,488,496 bytes because the output buffers were larger than the decoder join. Both unrestricted forecasts remained unknown.
+
+The same CLI also read four local Qwen3.5 GGUFs with the 11-token prompt and 16 requested tokens. The 0.8B Q4_K_M preview required 4.39 GiB and fit the 16.25 GiB then available. The 4B Q8_0 needed 23.76 GiB. The two 9B Q4_K_M paths needed 44.26 and 45.96 GiB. Those three previews exceeded available RAM. These are Windows CPU projections, separate from the reported 35B MoE incident and from any measured forward.
+
+### BiRefNet CPU admission
+
+At the same revision, the offline matting preview opened all 11 local BiRefNet paths from the inventory with a 640 × 480 source. The two matting paths returned the same minimum. All 11 reported an unknown total peak. No inference is counted from this sweep.
+
+| Catalog model | Processed grid | Known minimum (bytes) |
+| --- | --- | ---: |
+| birefnet-512 | 512×512 | 1,387,079,792 |
+| birefnet-dynamic | 640×480 | 1,474,127,984 |
+| birefnet-hr | 2048×2048 | 8,984,012,912 |
+| birefnet-lite-2k | 2560×1440 | 3,626,968,736 |
+| birefnet-lite | 1024×1024 | 1,063,003,808 |
+| birefnet-lucida | 1024×1024 | 2,091,767,072 |
+| birefnet-matting | 1024×1024 | 2,091,767,072 |
+| birefnet-v2-dis5k | 1024×1024 | 3,476,653,060 |
+| birefnet-v2-lite-dis5k | 1024×1024 | 2,368,743,940 |
+| birefnet | 1024×1024 | 2,906,466,416 |
+
+
+Model-free cases exercise F32, F16 and BF16 checkpoint loading, V2 gate dimensions and the different output buffers for matting and compositing. The V2 Lite gate retains 528 channels alongside the normalized RGB. At 1024 × 1024 this phase needs 576 MiB more than the decoder join alone. A byte below a known minimum fails before a forward. A successful minimum check leaves the full estimate unknown.
+
 ### BiRefNet HR on CPU
 
 A retry with a longer deadline launched with 21,779,685,376 available physical bytes and 39,936,888,832 available commit bytes. It ran for 361.066 s. The harness stopped only this worker when available RAM dropped to 7,958,278,144 bytes, below its 7.5 GiB floor. Working set reached 14,261,547,008 bytes and sampled private memory reached 16,554,696,704 bytes. This run did not produce a matte or establish the full peak.
@@ -477,7 +518,7 @@ A separate offline CPU sweep of 56 text candidates used the model-only context d
 
 All 120 distinct GGUF files in the separate header pass parsed. Only 45 contained a tokenizer token table. Of the 40 unknown forecasts, 27 identify a source checkpoint via `hartsy.cache.source` (20 MOSS-VL, five Haru and two Qwen3.5). These are partial weight caches. Two sparse files in the inventory were Haru header fixtures.
 
-Two SenseNova Loop 9B files (Q4_K_M and Q8_0) rendered the embedded Jinja template and produced the same 95 IDs as the saved F32 reference. This verifies tokenization only. The CPU generation forecast remains unknown for both.
+Two SenseNova Loop 9B files (Q4_K_M and Q8_0) rendered the embedded Jinja template and produced the same 95 IDs as the saved F32 reference. This verifies tokenization only. The earlier CPU inventory above predates the Loop profile. See the [later CPU admission results](#local-cpu-header-and-refusal-checks-at-d04f51f4f).
 
 The Granite MoE 1B Q4_K_M checkpoint declares 4,096 tokens. After validating intermediate widths against the actual expert stacks, a separate model-only comparison changed the default forecast from 8,472,284,192 bytes at 8,192 rows to 7,683,947,552 bytes at 4,097 rows. The last row is fixed-cache padding. Explicit context, prompt, generation and retention requests keep their own admission checks. This change affects model-only estimates.
 

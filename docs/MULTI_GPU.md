@@ -84,6 +84,14 @@ Here `views` is a folder containing two images. In the native memory plan, use `
 
 Auto checks RAM and commit again before the forward pass. Insufficient space for the known allocations stops the request. A larger explicit RAM limit or a positive reserve still cannot be guaranteed because the encoder, managed cache and allocator peaks are unknown. Use `request.memory.retention` set to `unload` to release the model and mapping after a successful CPU call.
 
+For BiRefNet, give the preview the original image dimensions. The CPU forecast reads the selected checkpoint and checks the decoder and output buffers for the requested operation. Matting returns an alpha plane. Background removal also builds a full-size RGB composite. A warm call can reuse resident weights. The complete encoder and decoder peaks remain unknown.
+
+```shell
+hartsy memory plan --modality vision -m birefnet-512 --width 1920 --height 1080 --vision-mode removebg --backend cpu --json
+```
+
+Use `--vision-mode matting` for a matte. The HTTP preview accepts `visionMode` set to `matting` or `backgroundRemoval`. An omitted mode assumes matting and labels that assumption.
+
 For standalone SAM 3, use `hartsy vision image.png -m sam3 --model-path sam3.pt --mode segment --prompt "red square" --confidence 0.5 --retention unload`. Unpinned Auto uses the CPU executor when CPU fallback is permitted. A forced GPU returns an unsupported-route error. Preview with `hartsy memory plan --modality vision -m sam3 --model-path sam3.pt --width 80 --height 64 --confidence 0.5 --json`, using the original image dimensions. Send the same `threshold` in the HTTP preview as in the vision request. Its default is 0.25. Changing the threshold requires a new runner. For a supported local checkpoint the preview counts owned source tensors, known backbone casts, rotary tables and preprocessing buffers. The full forward pass and returned masks still have an unknown peak.
 
 Standalone DINOv3 on CPU checks the mapped checkpoint, persistent F32 conversions and memory for one 224-pixel encoder input. The named `dinov3-vitl16` model requires ViT-L/16. A local checkpoint identified as DINOv3 can also use the ViT-S/16 and ViT-B/16 GELU presets with F32, F16 or BF16 weights. Use the same host limits in both commands. A successful response to a native request with `request.memory.retention` set to `unload` releases that encoder and its mapping. This profile covers one image. It does not size GPU runs or 3D conditioning.
@@ -117,14 +125,19 @@ SeedVR2 stages the VAE and denoiser separately. A GPU restore requires permissio
 
 ### Music and scores
 
-Preview the CPU decoder's minimum RAM for the requested duration and guidance with a local combined F32 MusicGen Small checkpoint or the three local AudioGen Medium files.
+Preview the CPU decoder's minimum RAM for the requested duration and guidance with a local combined F32 MusicGen Small checkpoint, the three AudioGen Medium files or the four F32 Stable Audio Open Small files.
 
 ```shell
 hartsy memory plan --modality music -m musicgen --backend cpu --duration 1 --cfg-scale 3 --json
 hartsy memory plan --modality music -m audiogen:medium --backend cpu --duration 1 --cfg-scale 1 --json
+hartsy memory plan --modality music -m stableaudio --backend cpu --duration 1 --json
 ```
 
-The HTTP memory preview takes `duration` in seconds and `cfgScale` at the top level. The response's `host.music` reports decoder rows, positions, incremental bytes, cache reuse and whether the preview used defaults. The loader reserves EnCodec weight copies once and decoder KV for each request. The AudioGen estimate includes the private decoder, codec and T5 copies plus conversion buffers and the largest temporary decoder projection cast. A shortfall against this minimum is infeasible. A fitting minimum remains unknown because text encoding, cross-attention and audio decoding have no verified total peak. A hard RAM limit above the minimum still cannot be enforced.
+The HTTP memory preview takes `duration` in seconds and `cfgScale` at the top level. The response's `host.music` reports decoder rows, positions, incremental bytes, cache reuse and whether the preview used defaults. MusicGen and AudioGen reserve EnCodec weight copies once and decoder KV for each request. The AudioGen estimate includes the private decoder, codec and T5 copies plus conversion buffers and the largest temporary decoder projection cast.
+
+Stable Audio Open Small uses its transformer, conditioner, Oobleck VAE and T5 base files. Its distilled sampler runs one branch and decodes the full latent window before trimming to the requested duration. Shortening the output alone cannot eliminate this workspace. The preview includes retained VAE copies and the overlapping latent and decoder tensors. It excludes the full T5 and denoising workspaces.
+
+A shortfall against the corresponding minimum is infeasible. A fitting minimum remains unknown because text encoding, cross-attention and audio decoding have no verified total peak. A hard RAM limit above the minimum still cannot be enforced.
 
 Use `--gpu` to pick the CUDA primary and `--devices` to restrict which GPUs may participate. For a single card, run
 
