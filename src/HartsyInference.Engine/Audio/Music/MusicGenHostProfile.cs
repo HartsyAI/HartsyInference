@@ -12,10 +12,20 @@ using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Audio;
 
-/// <summary>Private EnCodec weights and one shared mapping for a combined F32 MusicGen Small checkpoint.</summary>
+/// <summary>Retained host weights and decoder workspace for the CPU MusicGen and AudioGen runners.</summary>
 internal sealed record MusicGenHostProfile(long MappedBytes, long FusedBytes, IReadOnlyList<string> Fusions)
 {
     internal const string Small = "facebook/musicgen-small";
+
+    /// <summary>AudioGen eagerly owns its source tensors as well as the split and cast copies.</summary>
+    internal long MaterializedBytes { get; init; }
+
+    internal long OwnedBytes => checked(MaterializedBytes + FusedBytes);
+
+    /// <summary>Largest live F32 widening for one AudioGen decoder FFN during incremental decoding.</summary>
+    internal long DecoderCastBytes { get; init; }
+
+    internal bool AudioGen { get; init; }
 
     /// <summary>Read only a local checkpoint the combined loader prefers. Do not probe the hub or create stand-ins.</summary>
     internal static MusicGenHostProfile? ReadLocal()
@@ -45,11 +55,19 @@ internal sealed record MusicGenHostProfile(long MappedBytes, long FusedBytes, IR
             if (name.StartsWith(codecPrefix, StringComparison.Ordinal))
                 codec.Add(name[codecPrefix.Length..], shape);
         }
+        return FromCodec(mapped, codec, audioGen: false);
+    }
+
+    /// <summary>Replay the SEANet weight-normalization choices on header shapes only.</summary>
+    internal static MusicGenHostProfile? FromCodec(long mapped, Dictionary<string, TensorShape> codec, bool audioGen)
+    {
         Dictionary<string, TensorShape> weights = MusicGenCheckpointConverter.ConvertEnCodec(codec);
         List<string> fusions = [];
         long owned = 0;
-        foreach (string prefix in ConvPrefixes())
+        foreach (string prefix in ConvPrefixes(audioGen ? EnCodecConfig.EnCodec16kHz : EnCodecConfig.EnCodec32kHz))
         {
+            if (prefix.EndsWith(".shortcut.conv.conv", StringComparison.Ordinal) && !weights.ContainsKey(prefix + ".weight_g"))
+                continue;
             if (!weights.TryGetValue(prefix + ".weight_g", out TensorShape g)
                 || !weights.TryGetValue(prefix + ".weight_v", out TensorShape v))
             {
@@ -60,19 +78,21 @@ internal sealed record MusicGenHostProfile(long MappedBytes, long FusedBytes, IR
             owned = checked(owned + Tensor.ComputeByteSize(v, DType.F32));
             fusions.Add(prefix);
         }
-        return new MusicGenHostProfile(mapped, owned, fusions);
+        return new MusicGenHostProfile(mapped, owned, fusions) { AudioGen = audioGen };
     }
 
-    // Both 32 kHz SEANet stacks have a stem, four stages with one residual block each and a final projection.
-    private static IEnumerable<string> ConvPrefixes()
+    // Both presets use four stages with one residual block each and optional learned skips.
+    private static IEnumerable<string> ConvPrefixes(EnCodecConfig config)
     {
         yield return "encoder.model.0.conv.conv";
         yield return "decoder.model.0.conv.conv";
-        for (int i = 0; i < EnCodecConfig.EnCodec32kHz.Ratios.Count; i++)
+        for (int i = 0; i < config.Ratios.Count; i++)
         {
             int index = 3 + 3 * i;
             yield return $"encoder.model.{index}.conv.conv";
             yield return $"decoder.model.{index}.convtr.convtr";
+            yield return $"encoder.model.{index - 2}.shortcut.conv.conv";
+            yield return $"decoder.model.{index + 1}.shortcut.conv.conv";
             foreach (int layer in new[] { 1, 3 })
             {
                 yield return $"encoder.model.{index - 2}.block.{layer}.conv.conv";
@@ -100,23 +120,29 @@ internal sealed record MusicGenHostProfile(long MappedBytes, long FusedBytes, IR
     /// <summary>Budget the decoder's full self-attention KV cache on every request, regardless of cache hits.</summary>
     internal (int Batch, int Capacity, PartialHostAdmission Admission) Plan(MusicRequest request)
     {
-        MusicGenConfig config = MusicGenConfig.Small;
-        (_, int capacity, int batch) = MusicGenPipeline.Geometry(config, MusicCatalog.Seconds(request, audioGen: false),
+        MusicGenConfig config = AudioGen ? MusicGenConfig.AudioGen : MusicGenConfig.Small;
+        (_, int capacity, int batch) = MusicGenPipeline.Geometry(config, MusicCatalog.Seconds(request, AudioGen),
             MusicCatalog.Guidance(request) ?? config.GuidanceScale);
-        long workspace = checked(2L * sizeof(float) * config.NumLayers * config.NumHeads * config.HeadDim * batch * capacity);
+        long workspace = checked(2L * sizeof(float) * config.NumLayers * config.NumHeads * config.HeadDim * batch * capacity
+            + DecoderCastBytes);
+        string name = AudioGen ? "AudioGen" : "MusicGen";
+        string part = AudioGen ? "AudioGen decoder, EnCodec and T5" : "MusicGen combined checkpoint";
         HostMemoryEstimate weights = new()
         {
-            MappedBytes = MappedBytes, OwnedBytes = FusedBytes, StagedBytes = FusedBytes, Declared = false,
-            Parts = [new HostMemoryPart("MusicGen combined checkpoint", FusedBytes, MappedBytes, Firm: true)],
+            MappedBytes = MappedBytes, OwnedBytes = OwnedBytes, StagedBytes = OwnedBytes, Declared = false,
+            Parts = [new HostMemoryPart(part, OwnedBytes, MappedBytes, Firm: true)],
         };
-        return (batch, capacity, new PartialHostAdmission("MusicGen", weights, workspace, "MusicGen decoder KV cache", false));
+        string phase = name + " decoder KV cache" + (DecoderCastBytes == 0 ? "" : " and FFN cast");
+        return (batch, capacity, new PartialHostAdmission(name, weights, workspace, phase, false));
     }
 
     internal MemoryFit Preview(MusicRequest request, HostMemoryReading machine, MemoryPolicy memory, VramTier tier, bool cached, bool assumed)
     {
         (int batch, int capacity, PartialHostAdmission admission) = Plan(request);
-        const string reason = "CPU MusicGen minimum includes EnCodec weight fusion and decoder self-attention KV. "
-            + "Text encoding, cross-attention and audio decoding peaks are unknown.";
+        string reason = (AudioGen
+            ? "CPU AudioGen minimum includes source tensors, converted weights, EnCodec fusions and decoder KV and FFN casts. "
+            : "CPU MusicGen minimum includes EnCodec weight fusion and decoder self-attention KV. ")
+            + "Loading scratch, text encoding, cross-attention and audio decoding peaks are unknown.";
         MemoryFit fit = admission.Preview(machine, memory, tier, cached, reason);
         HostMemoryFit host = fit.Host!;
         long required = checked(host.Load!.RequiredBytes + admission.WorkspaceBytes);
@@ -129,8 +155,8 @@ internal sealed record MusicGenHostProfile(long MappedBytes, long FusedBytes, IR
             Host = host with { Music = music },
             Estimate = new MemoryEstimate
             {
-                FamilyId = "musicgen", Accuracy = MemoryEstimateAccuracy.HeaderOnly,
-                Phases = [new MemoryPhase(MemoryComponent.Stage, checked(MappedBytes + FusedBytes), admission.WorkspaceBytes, FusedBytes, true)],
+                FamilyId = AudioGen ? "audiogen" : "musicgen", Accuracy = MemoryEstimateAccuracy.HeaderOnly,
+                Phases = [new MemoryPhase(MemoryComponent.Stage, checked(MappedBytes + OwnedBytes), admission.WorkspaceBytes, OwnedBytes, true)],
             },
         };
     }

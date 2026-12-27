@@ -15,9 +15,14 @@ public sealed partial class MusicService
     /// <summary>Local header probe separated from the loader so model-free tests never inspect the configured cache.</summary>
     internal Func<MusicGenHostProfile?> MusicGenInventoryReader { get; set; } = MusicGenHostProfile.ReadLocal;
 
-    private static bool IsMusicGenSmall(AudioModelSelector selector) =>
-        MusicCatalog.TryResolve(selector.Id) == MusicCatalog.MusicGen
-        && MusicCatalog.MusicGen.CacheKey(selector) == MusicGenHostProfile.Small;
+    /// <summary>AudioGen uses separate decoder, codec and T5 checkpoints.</summary>
+    internal Func<MusicGenHostProfile?> AudioGenInventoryReader { get; set; } = AudioGenInventory.ReadLocal;
+
+    private static bool HasMusicGenProfile(AudioModelSelector selector)
+    {
+        MusicModelDescriptor? model = MusicCatalog.TryResolve(selector.Id);
+        return model == MusicCatalog.AudioGen || model == MusicCatalog.MusicGen && model.CacheKey(selector) == MusicGenHostProfile.Small;
+    }
 
     /// <summary>Local-only preview. A warm estimate belongs to the runner, even if its source file was replaced.</summary>
     internal MemoryFit PreviewMemory(ModelSpec spec, MusicRequest request, VramTier tier, bool assumed = false)
@@ -25,11 +30,11 @@ public sealed partial class MusicService
         MemoryFit Unknown(string reason) => new() { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Reason = reason };
         AudioModelSelector selector = AudioModelSelector.Parse(spec);
         MemoryPolicy memory = _engine.ResolvePrimaryMemory(request.Memory);
-        if (spec.Modality != Modality.Music || !IsMusicGenSmall(selector) || _engine.PrimaryIsGpu)
-            return Unknown("Only the combined F32 MusicGen Small checkpoint on CPU has a music memory profile.");
+        if (spec.Modality != Modality.Music || !HasMusicGenProfile(selector) || _engine.PrimaryIsGpu)
+            return Unknown("CPU music memory profiles cover combined F32 MusicGen Small and AudioGen Medium.");
 
         request = MusicGenDefaults(selector, request);
-        if (!TryInventory(request, out MusicGenHostProfile? profile, out bool cached, out string reason))
+        if (!TryInventory(selector, request, out MusicGenHostProfile? profile, out bool cached, out string reason))
             return Unknown(reason);
         MemoryFit fit = profile!.Preview(request, _engine.HostMemoryProbe(), NormalizeReserve(memory), tier, cached, assumed);
         if (fit.Verdict == MemoryFitVerdict.Infeasible) return fit;
@@ -55,9 +60,12 @@ public sealed partial class MusicService
     private static MemoryPolicy NormalizeReserve(MemoryPolicy memory) =>
         memory.RamReserveBytes == 0 ? memory with { RamReserve = null } : memory;
 
-    private bool TryInventory(MusicRequest request, out MusicGenHostProfile? profile, out bool cached, out string reason)
+    private bool TryInventory(AudioModelSelector selector, MusicRequest request, out MusicGenHostProfile? profile,
+        out bool cached, out string reason)
     {
-        string key = MusicGenHostProfile.Small + MusicLoadContext.SingleDeviceSuffix(request);
+        MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
+        bool audioGen = descriptor == MusicCatalog.AudioGen;
+        string key = descriptor.CacheKey(selector) + MusicLoadContext.SingleDeviceSuffix(request);
         profile = null;
         cached = false;
         if (_engine.AudioRuntime.PreviewMusicGen(key) is not { } snapshot)
@@ -68,14 +76,16 @@ public sealed partial class MusicService
         cached = snapshot.Cached;
         try
         {
-            profile = cached ? snapshot.Profile : MusicGenInventoryReader();
-            reason = "No verified local combined F32 MusicGen Small checkpoint inventory.";
+            profile = cached ? snapshot.Profile : audioGen ? AudioGenInventoryReader() : MusicGenInventoryReader();
+            reason = audioGen ? "No verified local AudioGen Medium decoder, EnCodec and T5 inventory."
+                : "No verified local combined F32 MusicGen Small checkpoint inventory.";
             return profile is not null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or JsonException
             or HartsyInferenceException or NotSupportedException or ArgumentException or OverflowException)
         {
-            reason = "Cannot read the MusicGen Small checkpoint header. Check the local safetensors file.";
+            reason = audioGen ? "Cannot read the AudioGen Medium checkpoint headers. Check the local decoder, EnCodec and T5 files."
+                : "Cannot read the MusicGen Small checkpoint header. Check the local safetensors file.";
             return false;
         }
     }
@@ -84,9 +94,9 @@ public sealed partial class MusicService
     private void CheckMusicGenLimit(AudioModelSelector selector, MusicRequest request, MemoryPolicy memory, long limit)
     {
         request = MusicGenDefaults(selector, request);
-        if (!TryInventory(request, out MusicGenHostProfile? profile, out bool cached, out _)) return;
+        if (!TryInventory(selector, request, out MusicGenHostProfile? profile, out bool cached, out _)) return;
         MemoryFit fit = profile!.Preview(request, default, NormalizeReserve(memory), VramTier.Auto, cached, assumed: false);
-        long peak = checked(profile.FusedBytes + fit.Host!.Music!.WorkspaceBytes + (memory.AllowsStorage ? 0 : profile.MappedBytes));
+        long peak = checked(profile.OwnedBytes + fit.Host!.Music!.WorkspaceBytes + (memory.AllowsStorage ? 0 : profile.MappedBytes));
         if (peak > limit) throw new OutOfHostMemoryException(fit.Reason, peak, limit, limit);
     }
 
@@ -116,8 +126,8 @@ public sealed partial class MusicService
                 if (_lease is not null && runner is MusicRunner { MusicGenInventory: { } profile })
                 {
                     HostMemoryReading machine = engine.HostMemoryProbe();
-                    _lease.Materialized("host", profile.FusedBytes);
-                    _lease.Materialized("commit", profile.FusedBytes);
+                    _lease.Materialized("host", profile.OwnedBytes);
+                    _lease.Materialized("commit", profile.OwnedBytes);
                     _lease.Recheck("host", machine.LoadRoom(_memory.AllowsStorage));
                     _lease.Recheck("commit", machine.AvailableCommitBytes);
                     cancel.ThrowIfCancellationRequested();

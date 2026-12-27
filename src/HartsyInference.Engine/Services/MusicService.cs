@@ -77,7 +77,7 @@ public sealed partial class MusicService : IMusicService
         string key = checkpointKey + loadContext.CacheSuffix();
         IReadOnlyDictionary<string, string>? plainNotes = PlainNotes(request);
 
-        bool musicGen = backend.Device.IsCpu && descriptor == MusicCatalog.MusicGen && checkpointKey == MusicGenHostProfile.Small;
+        bool musicGen = backend.Device.IsCpu && HasMusicGenProfile(selector);
         AudioJob job = Job(key, checkpointKey, loadContext, request, FootprintOf(descriptor, request));
         return _engine.AudioRuntime.RunWithLoadAsync(backend, job, (ct, _) => FlushOnFailure(throttle, async () =>
         {
@@ -358,7 +358,7 @@ public sealed partial class MusicService : IMusicService
     {
         if (request.Memory is null && _engine.MemoryPolicy is null) return request;
         MemoryPolicy memory = _engine.ResolvePrimaryMemory(request.Memory);
-        if (memory.RamLimitBytes is long limit && IsMusicGenSmall(selector) && !_engine.PrimaryIsGpu)
+        if (memory.RamLimitBytes is long limit && HasMusicGenProfile(selector) && !_engine.PrimaryIsGpu)
             CheckMusicGenLimit(selector, request, memory, limit);
         AudioPlacement.Validate(_engine, memory, MusicCatalog.Resolve(selector.Id).SupportsLayerSharding);
         return request with { Memory = memory };

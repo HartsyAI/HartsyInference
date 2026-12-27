@@ -237,6 +237,11 @@ public sealed unsafe class MusicGenCheckpointConverter
 
     /// <summary>Remaps a Meta AudioCraft LM dump to the HF <c>MusicgenForCausalLM</c> names the engine <c>MusicGenDecoder.LoadWeights(prefix:"model.decoder")</c> consumes. The fused <c>self_attn/cross_attention.in_proj_weight</c> <c>[3d,d]</c> is split into q/k/v <c>[d,d]</c> row-blocks (Q, K, V order — matching torch <c>nn.MultiheadAttention</c> and HF's <c>convert_musicgen_transformers.py</c>).</summary>
     public static Dictionary<string, Tensor> ConvertAudioCraftDecoder(IReadOnlyDictionary<string, Tensor> raw, bool castToF32 = false)
+        => ConvertAudioCraftDecoder(raw, castToF32, null);
+
+    /// <summary>Register private row copies and casts as they are created, including on a later conversion failure.</summary>
+    internal static Dictionary<string, Tensor> ConvertAudioCraftDecoder(IReadOnlyDictionary<string, Tensor> raw,
+        bool castToF32, Action<Tensor>? own)
     {
         Dictionary<string, Tensor> o = new(raw.Count + 128);
         foreach ((string key, Tensor value) in raw)
@@ -244,12 +249,15 @@ public sealed unsafe class MusicGenCheckpointConverter
             if (key.StartsWith("transformer.layers.", StringComparison.Ordinal))
             {
                 if (key.EndsWith(".self_attn.in_proj_weight", StringComparison.Ordinal))
-                { SplitInProj(value, LayerModulePrefix(key, "self_attn"), o); continue; }
+                { SplitInProj(value, LayerModulePrefix(key, "self_attn"), o, own); continue; }
                 if (key.EndsWith(".cross_attention.in_proj_weight", StringComparison.Ordinal))
-                { SplitInProj(value, LayerModulePrefix(key, "encoder_attn"), o); continue; }
+                { SplitInProj(value, LayerModulePrefix(key, "encoder_attn"), o, own); continue; }
             }
             string? mapped = MapAudioCraftDecoderKey(key);
-            if (mapped is not null) o[mapped] = MaybeCastKeepMatmulNative(mapped, value, castToF32);
+            if (mapped is null) continue;
+            Tensor converted = MaybeCastKeepMatmulNative(mapped, value, castToF32);
+            if (!ReferenceEquals(converted, value)) own?.Invoke(converted);
+            o[mapped] = converted;
         }
         return o;
     }
@@ -293,25 +301,26 @@ public sealed unsafe class MusicGenCheckpointConverter
     }
 
     /// <summary>Splits a fused <c>in_proj_weight</c> <c>[3d,d]</c> into <c>{modulePrefix}.{q,k,v}_proj.weight</c> <c>[d,d]</c> row-blocks (Q, K, V order).</summary>
-    private static void SplitInProj(Tensor fused, string modulePrefix, Dictionary<string, Tensor> o)
+    private static void SplitInProj(Tensor fused, string modulePrefix, Dictionary<string, Tensor> o, Action<Tensor>? own)
     {
         // The q/k/v projections are big backend.Linear-only weights (IsGpuMatmulWeight) — keep them native fp16
         // to save host RAM, matching the non-fused decoder/T5 path.
         if (fused.Shape.Rank != 2 || fused.Shape[1] <= 0 || fused.Shape[0] != 3L * fused.Shape[1])
             throw new InvalidDataException($"Invalid fused QKV shape {fused.Shape} in {modulePrefix}. Expected [3d, d].");
         int h = checked((int)fused.Shape[1]);
-        o[$"{modulePrefix}.q_proj.weight"] = RowSlice(fused, 0, h);
-        o[$"{modulePrefix}.k_proj.weight"] = RowSlice(fused, h, h);
-        o[$"{modulePrefix}.v_proj.weight"] = RowSlice(fused, 2 * h, h);
+        o[$"{modulePrefix}.q_proj.weight"] = RowSlice(fused, 0, h, own);
+        o[$"{modulePrefix}.k_proj.weight"] = RowSlice(fused, h, h, own);
+        o[$"{modulePrefix}.v_proj.weight"] = RowSlice(fused, 2 * h, h, own);
     }
 
     /// <summary>Copies rows <c>[startRow, startRow+numRows)</c> of <paramref name="src"/> into a new owned tensor (same dtype). A "row" is the product of all dims after dim-0.</summary>
-    private static Tensor RowSlice(Tensor src, int startRow, int numRows)
+    private static Tensor RowSlice(Tensor src, int startRow, int numRows, Action<Tensor>? own)
     {
         long cols = src.Shape.Rank == 1 ? 1 : src.ElementCount / src.Shape[0];
         int esz = src.DType.SizeInBytes;
         long rowBytes = cols * esz;
         Tensor dst = new(new TensorShape(numRows, cols), src.DType);
+        own?.Invoke(dst);
         byte* sp = (byte*)src.DataPointer + startRow * rowBytes;
         Buffer.MemoryCopy(sp, (void*)dst.DataPointer, numRows * rowBytes, numRows * rowBytes);
         return dst;

@@ -49,9 +49,10 @@ internal static class MusicCatalog
     internal static MusicModelDescriptor AudioGen { get; } = new MusicModelDescriptor
     {
         ManagesOwnWeights = true,
-        CacheKey = _ => "facebook/audiogen-medium",
-        ResolveFiles = (_, cancel) => ResolveMusicGenFilesAsync("facebook/audiogen-medium", audioGen: true, cancel),
-        LoadAsync = (_, _, cancel) => LoadMusicGenFamilyAsync("facebook/audiogen-medium", audioGen: true, cancel),
+        CacheKey = _ => AudioGenInventory.Medium,
+        ResolveFiles = (_, cancel) => ResolveMusicGenFilesAsync(AudioGenInventory.Medium, audioGen: true, cancel),
+        LoadAsync = (context, _, cancel) => LoadMusicGenFamilyAsync(AudioGenInventory.Medium, audioGen: true, cancel,
+            context.Backend.Device.IsCpu ? context.BeforeMusicGenLoad : null),
         Stages = _ => [(MusicStageNames.Tokens, 1)],
     };
 
@@ -63,7 +64,7 @@ internal static class MusicCatalog
         bool audioCraft = audioGen || repo.Contains("large", StringComparison.OrdinalIgnoreCase);
         if (audioCraft)
         {
-            string t5Repo = audioGen ? "google-t5/t5-large" : "google-t5/t5-base";
+            string t5Repo = audioGen ? AudioGenInventory.TextRepo : "google-t5/t5-base";
             return
             [
                 new AudioModelFile("pytorch_model.bin", Repo: t5Repo),
@@ -167,14 +168,30 @@ internal static class MusicCatalog
             string decoderPath = await AudioModelCache.GetAsync(repo, "state_dict.bin", category: "music", ct: cancel).ConfigureAwait(false);
             string codecPath = await AudioModelCache.GetAsync(repo, "compression_state_dict.bin", category: "music", ct: cancel).ConfigureAwait(false);
             // AudioGen conditions on t5-LARGE (enc_to_dec_proj input = 1024); MusicGen-large uses t5-base.
-            string t5Repo = audioGen ? "google-t5/t5-large" : "google-t5/t5-base";
+            string t5Repo = audioGen ? AudioGenInventory.TextRepo : "google-t5/t5-base";
             string t5Path = await AudioModelCache.GetAsync(t5Repo, "pytorch_model.bin", category: "music", ct: cancel).ConfigureAwait(false);
-            (decoderWeights, decoderLoader) = MusicGenCheckpointConverter.LoadDecoderAny(decoderPath, castToF32: true);
-            scope.Add(decoderLoader);
-            (codecWeights, codecLoader) = MusicGenCheckpointConverter.LoadEnCodecAny(codecPath, castToF32: true);
-            scope.Add(codecLoader);
-            (textWeights, textLoader) = MusicGenCheckpointConverter.LoadTextEncoderAny(t5Path, castToF32: true);
-            scope.Add(textLoader);
+            cancel.ThrowIfCancellationRequested();
+            AudioGenInventory.Snapshot? snapshot = beforeLoad is not null && audioGen
+                ? AudioGenInventory.Capture(decoderPath, codecPath, t5Path) : null;
+            if (snapshot is not null)
+            {
+                inventory = snapshot.Profile;
+                beforeLoad!(inventory);
+                LoadScope owner = scope.Add(new LoadScope());
+                decoderLoader = owner;
+                decoderWeights = AudioGenInventory.PrepareDecoder(snapshot.Decoder.Open(owner, cancel), owner);
+                codecWeights = AudioGenInventory.PrepareTower(snapshot.Codec.Open(owner, cancel), owner, text: false);
+                textWeights = AudioGenInventory.PrepareTower(snapshot.Text.Open(owner, cancel), owner, text: true);
+            }
+            else
+            {
+                (decoderWeights, decoderLoader) = MusicGenCheckpointConverter.LoadDecoderAny(decoderPath, castToF32: true);
+                scope.Add(decoderLoader);
+                (codecWeights, codecLoader) = MusicGenCheckpointConverter.LoadEnCodecAny(codecPath, castToF32: true);
+                scope.Add(codecLoader);
+                (textWeights, textLoader) = MusicGenCheckpointConverter.LoadTextEncoderAny(t5Path, castToF32: true);
+                scope.Add(textLoader);
+            }
         }
         else
         {

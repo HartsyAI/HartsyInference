@@ -10,7 +10,7 @@ internal sealed record MusicLoadContext
     /// <summary>The engine's primary compute backend (never disposed by loaders).</summary>
     internal required IBackend Backend { get; init; }
 
-    /// <summary>Cold CPU MusicGen admission after mapping the combined file and before private conversions.</summary>
+    /// <summary>Cold CPU MusicGen or AudioGen admission before private weight copies.</summary>
     internal Action<MusicGenHostProfile>? BeforeMusicGenLoad { get; init; }
 
     /// <summary>Ordered shard stages (selector + resolved backend) when the engine placement has ≥2 <c>ShardDevices</c>; null = single-device. Backends belong to the engine pool — do not dispose.</summary>
