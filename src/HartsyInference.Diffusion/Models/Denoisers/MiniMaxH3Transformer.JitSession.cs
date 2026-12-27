@@ -16,6 +16,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
         private readonly AttentionLayer _tiledAttention;
         private readonly Layer[] _layers;
         private readonly Tensor?[] _times = new Tensor?[JitWorldSampler.Steps];
+        private bool _denseWorkspace;
         private bool _disposed;
 
         internal JitSession(MiniMaxH3Transformer model, IBackend backend)
@@ -46,6 +47,16 @@ public sealed unsafe partial class MiniMaxH3Transformer
             {
                 throw new ArgumentException("The recording session requires its original model, backend and DMD schedule.");
             }
+        }
+
+        /// <summary>Release idle dense scores once before the smaller tiled BF16 workspace takes over.</summary>
+        internal void BeginBody(DuoRoute route)
+        {
+            // Preloads need driver-free memory. An idle dense pool can otherwise strand a body matrix
+            // on the host, so each query tile reads it again even when the BF16 working set fits.
+            if (_denseWorkspace && route.Tiled && _tiledAttention.Config.AllowBf16)
+                _backend.TrimMemoryPool();
+            _denseWorkspace = !route.Tiled;
         }
 
         /// <summary>Reuses each tiled block's matrices and releases only this call's uploads, even on cancellation.</summary>

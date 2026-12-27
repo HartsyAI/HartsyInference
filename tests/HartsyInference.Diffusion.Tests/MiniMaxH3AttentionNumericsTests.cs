@@ -58,11 +58,17 @@ public sealed class MiniMaxH3AttentionNumericsTests
         using Tensor text = MakeTensor(new TensorShape(5, TextDim), Values(31, 5 * TextDim));
         using Tensor video = MakeTensor(new TensorShape(11, VideoIn), Values(32, 11 * VideoIn));
         using Tensor audio = MakeTensor(new TensorShape(2, AudioIn), Values(33, 2 * AudioIn));
+        // A recorded scene starts dense, then carries its projections into the larger tiled continuation.
+        using Tensor dense = model.ForwardJitWorld(cpu, block, text, video, audio, JitWorldSampler.Time(0),
+            chunkRowsOverride: 100, session: session, step: 0);
         using AttentionEvidenceSession evidence = AttentionEvidence.Begin();
         using Tensor result = model.ForwardJitWorld(cpu, block, text, video, audio, JitWorldSampler.Time(0),
             chunkRowsOverride: chunkRows, session: session, step: 0);
         cpu.Sync();
         AttentionEvidenceEvent[] rows = [.. evidence.Snapshot().Where(e => e.Kind == AttentionEvidenceKind.Execution)];
+        float[] expectedRows = dense.AsReadOnlySpan<float>().ToArray();
+        for (int i = 0; i < expectedRows.Length; i++)
+            Assert.InRange(Math.Abs(expectedRows[i] - result.AsReadOnlySpan<float>()[i]), 0f, 1e-5f);
         int tiles = (block.Layout.Length + chunkRows - 1) / chunkRows;
         Assert.True(rows.Length >= tiles);
         Assert.False(model.SelfAttention.Config.AllowBf16);
