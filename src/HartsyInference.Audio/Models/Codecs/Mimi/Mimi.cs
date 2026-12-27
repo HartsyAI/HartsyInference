@@ -48,12 +48,15 @@ public sealed unsafe class Mimi
         _encoder = new MimiSeanetEncoder("encoder", cfg.LatentDim);
     }
 
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w) => LoadWeights(w, expectedCodebookSize: null);
+
+    /// <summary>A paired generator can require the exact vocabulary it emits. Other codecs infer it from the checkpoint.</summary>
+    internal void LoadWeights(IReadOnlyDictionary<string, Tensor> w, int? expectedCodebookSize)
     {
         w = NormalizeKeys(w);
         if (MimiDsmWeights.IsDsm(w))
             w = MimiDsmWeights.Adapt(w);   // moshi-native DSM checkpoint → HF layout for the decode-path loaders
-        _rvq.LoadWeights(w);
+        _rvq.LoadWeights(w, expectedCodebookSize);
         _decoderTransformer.LoadWeights(w);
         _decoder.LoadWeights(w);
         _upsampleW = Whisper.WhisperOps.EnsureF32(w["upsample.conv.weight"]);
@@ -175,13 +178,16 @@ public sealed unsafe class Mimi
         return codes;
     }
 
-    public IEnumerable<Tensor> EnumerateWeights()
+    public IEnumerable<Tensor> EnumerateWeights() => EnumerateWeights(includePartialEncoder: false);
+
+    /// <summary>A file-owning pipeline also releases any encoder weights assigned before an interrupted load.</summary>
+    internal IEnumerable<Tensor> EnumerateWeights(bool includePartialEncoder)
     {
         foreach (Tensor t in _rvq.EnumerateWeights()) yield return t;
         foreach (Tensor t in _decoderTransformer.EnumerateWeights()) yield return t;
         foreach (Tensor t in _decoder.EnumerateWeights()) yield return t;
         if (_upsampleW is not null) yield return _upsampleW;
-        if (_encodeLoaded)
+        if (_encodeLoaded || includePartialEncoder)
         {
             foreach (Tensor t in _encoder.EnumerateWeights()) yield return t;
             foreach (Tensor t in _encoderTransformer.EnumerateWeights()) yield return t;

@@ -9,11 +9,19 @@ internal sealed record AudioLoadProfile(long MappedBytes, long MaterializedBytes
     /// <summary>Private file buffer overlapping the initializers during a cold load only.</summary>
     internal long SourceBufferBytes { get; init; }
 
+    /// <summary>Private scratch released before synthesis. The voice is requested after the runner is ready.</summary>
+    internal long LoadScratchBytes { get; init; }
+    internal long VoiceBytes { get; init; }
+
     internal long ColdPrivateBytes => checked(SourceBufferBytes + MaterializedBytes);
 
     internal long DevicePeakBytes => checked(DeviceWeightBytes + DecodeCacheBytes);
 
-    internal long RequiredHostBytes(bool cached) => checked((cached ? 0 : ColdPrivateBytes) + DecodeCacheBytes);
+    internal long RequiredHostBytes(bool cached)
+    {
+        long run = checked(VoiceBytes + DecodeCacheBytes);
+        return cached ? run : checked(ColdPrivateBytes + Math.Max(LoadScratchBytes, run));
+    }
 
     internal void AddHostClaims(List<MemoryClaim> claims, bool cached, long? room, long? commit)
     {

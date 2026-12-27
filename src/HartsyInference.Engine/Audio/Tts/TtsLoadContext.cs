@@ -8,6 +8,9 @@ internal sealed record TtsLoadContext
     /// <summary>The engine's primary compute backend (never disposed by loaders).</summary>
     internal required IBackend Backend { get; init; }
 
+    /// <summary>Revalidate the exact Kyutai mappings before allocating model weights, including an unrecognized layout.</summary>
+    internal Action<KyutaiTtsHostProfile?>? BeforeKyutaiLoad { get; init; }
+
     /// <summary>Ordered shard stages (selector + resolved backend) when the engine placement has ≥2 <c>ShardDevices</c>; null = single-device. Backends belong to the engine pool — do not dispose.</summary>
     internal IReadOnlyList<(string Selector, IBackend Backend)>? ShardStages { get; init; }
 

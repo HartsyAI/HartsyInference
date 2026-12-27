@@ -1,6 +1,7 @@
 using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Audio.Sampling;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 
@@ -22,6 +23,7 @@ public sealed unsafe class MoshiTtsGenerator : IDisposable
 
     private Tensor? _textW, _textOut1, _textOut2, _textLinear;
     private readonly Tensor?[] _emb = new Tensor?[NumCodebooks];
+    private readonly MoshiWeights _weights = new();
     private int _zeroToken = -1, _disposed;
 
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
@@ -29,11 +31,11 @@ public sealed unsafe class MoshiTtsGenerator : IDisposable
         Backbone.LoadWeights(w);
         Depformer.LoadWeights(w);
         Conditioner.LoadWeights(w);
-        _textW = WhisperOps.EnsureF32(w["text_emb.weight"]);          // [8001,2048]
-        _textOut1 = WhisperOps.EnsureF32(w["text_emb.out1.weight"]);  // [2048,2048]
-        _textOut2 = WhisperOps.EnsureF32(w["text_emb.out2.weight"]);  // [2048,2048]
-        _textLinear = WhisperOps.EnsureF32(w["text_linear.weight"]);  // [8000,2048]
-        for (int k = 0; k < NumCodebooks; k++) _emb[k] = WhisperOps.EnsureF32(w[$"emb.{k}.weight"]);
+        _textW = _weights.Take(w["text_emb.weight"]);          // [8001,2048]
+        _textOut1 = _weights.Take(w["text_emb.out1.weight"]);  // [2048,2048]
+        _textOut2 = _weights.Take(w["text_emb.out2.weight"]);  // [2048,2048]
+        _textLinear = _weights.Take(w["text_linear.weight"]);  // [8000,2048]
+        for (int k = 0; k < NumCodebooks; k++) _emb[k] = _weights.Take(w[$"emb.{k}.weight"]);
     }
 
     /// <summary>Demuxing text embedding (the temporal text stream): the input token packs two streams as
@@ -243,7 +245,7 @@ public sealed unsafe class MoshiTtsGenerator : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        Backbone.Dispose(); Depformer.Dispose(); Conditioner.Dispose();
+        new CompositeDisposable(Backbone, Depformer, Conditioner, _weights).Dispose();
         GC.SuppressFinalize(this);
     }
 }

@@ -41,6 +41,7 @@ public sealed unsafe class MoshiDepformer : IDisposable
     private readonly Tensor?[,] _gateOut;    // [1024,2048]
     private readonly Tensor?[] _norm1, _norm2;
     private readonly Tensor?[] _heads = new Tensor?[DepQ];         // linears[cb] [2048,1024]
+    private readonly MoshiWeights _weights = new();
     private int _disposed;
 
     public MoshiDepformer() : this(Layers) { }
@@ -63,29 +64,29 @@ public sealed unsafe class MoshiDepformer : IDisposable
 
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
     {
-        for (int s = 0; s < Sets; s++) _inProj[s] = WhisperOps.EnsureF32(w[$"depformer_in.{s}.weight"]);
+        for (int s = 0; s < Sets; s++) _inProj[s] = _weights.Take(w[$"depformer_in.{s}.weight"]);
         for (int k = 0; k < DepQ - 1; k++)
         {
-            _embW[k] = WhisperOps.EnsureF32(w[$"depformer_emb.{k}.weight"]);
-            _embLr[k] = WhisperOps.EnsureF32(w[$"depformer_emb.{k}.low_rank.weight"]);
+            _embW[k] = _weights.Take(w[$"depformer_emb.{k}.weight"]);
+            _embLr[k] = _weights.Take(w[$"depformer_emb.{k}.low_rank.weight"]);
         }
-        _textW = WhisperOps.EnsureF32(w["depformer_text_emb.weight"]);
-        _textOut1 = WhisperOps.EnsureF32(w["depformer_text_emb.out1.weight"]);
-        _textOut2 = WhisperOps.EnsureF32(w["depformer_text_emb.out2.weight"]);
+        _textW = _weights.Take(w["depformer_text_emb.weight"]);
+        _textOut1 = _weights.Take(w["depformer_text_emb.out1.weight"]);
+        _textOut2 = _weights.Take(w["depformer_text_emb.out2.weight"]);
         for (int l = 0; l < _layers; l++)
         {
             string p = $"depformer.layers.{l}";
             // Pre-slice the per-weight-set projections at load. Slicing them fresh each Block call allocated a new
             // host tensor per (codebook,layer) every frame, so the device weight cache (keyed by tensor identity)
             // NEVER hit and re-uploaded the weight on every op — the dominant generation cost (H2D_MISS_BIG).
-            Tensor inAll = WhisperOps.EnsureF32(w[$"{p}.self_attn.in_proj_weight"]);   // [11·3·Dim, Dim]
-            Tensor outAll = WhisperOps.EnsureF32(w[$"{p}.self_attn.out_proj.weight"]); // [11·Dim, Dim]
-            _norm1[l] = Flatten(WhisperOps.EnsureF32(w[$"{p}.norm1.alpha"]));
-            _norm2[l] = Flatten(WhisperOps.EnsureF32(w[$"{p}.norm2.alpha"]));
+            Tensor inAll = w[$"{p}.self_attn.in_proj_weight"];   // [11·3·Dim, Dim]
+            Tensor outAll = w[$"{p}.self_attn.out_proj.weight"]; // [11·Dim, Dim]
+            _norm1[l] = _weights.Flatten(w[$"{p}.norm1.alpha"], Dim);
+            _norm2[l] = _weights.Flatten(w[$"{p}.norm2.alpha"], Dim);
             for (int s = 0; s < Sets; s++)
             {
-                _selfIn[l, s] = SliceRows(inAll, s * 3 * Dim, 3 * Dim, Dim);
-                _selfOut[l, s] = SliceRows(outAll, s * Dim, Dim, Dim);
+                _selfIn[l, s] = _weights.Rows(inAll, s * 3 * Dim, 3 * Dim, Dim);
+                _selfOut[l, s] = _weights.Rows(outAll, s * Dim, Dim, Dim);
                 _attn[l, s] = new AttentionLayer(
                     new AttentionLayerConfig
                     {
@@ -94,13 +95,13 @@ public sealed unsafe class MoshiDepformer : IDisposable
                     new AttentionLayerWeights { Qkv = _selfIn[l, s], Output = _selfOut[l, s] });
                 // Pre-split the fused gate|up projection ([2·GateInner, Dim]) so the SwiGLU runs entirely on the
                 // device (Silu + Mul) instead of a per-call host loop that drains the GPU for every codebook.
-                Tensor gin = WhisperOps.EnsureF32(w[$"{p}.gating.{s}.linear_in.weight"]);
-                _gateInGate[l, s] = SliceRows(gin, 0, GateInner, Dim);
-                _gateInUp[l, s] = SliceRows(gin, GateInner, GateInner, Dim);
-                _gateOut[l, s] = WhisperOps.EnsureF32(w[$"{p}.gating.{s}.linear_out.weight"]);
+                Tensor gin = w[$"{p}.gating.{s}.linear_in.weight"];
+                _gateInGate[l, s] = _weights.Rows(gin, 0, GateInner, Dim);
+                _gateInUp[l, s] = _weights.Rows(gin, GateInner, GateInner, Dim);
+                _gateOut[l, s] = _weights.Take(w[$"{p}.gating.{s}.linear_out.weight"]);
             }
         }
-        for (int cb = 0; cb < DepQ; cb++) _heads[cb] = WhisperOps.EnsureF32(w[$"linears.{cb}.weight"]);
+        for (int cb = 0; cb < DepQ; cb++) _heads[cb] = _weights.Take(w[$"linears.{cb}.weight"]);
     }
 
     /// <summary>Greedy (argmax) decode of all 32 codebooks for one temporal frame; returns the per-codebook
@@ -226,23 +227,10 @@ public sealed unsafe class MoshiDepformer : IDisposable
         return outT;
     }
 
-    private static Tensor SliceRows(Tensor w, int r0, int rows, int inDim)
-    {
-        Tensor outT = new(new TensorShape(rows, inDim), DType.F32);
-        Buffer.MemoryCopy((float*)w.DataPointer + (long)r0 * inDim, (void*)outT.DataPointer, (long)rows * inDim * 4, (long)rows * inDim * 4);
-        return outT;
-    }
-
-    private static Tensor Flatten(Tensor alpha)
-    {
-        Tensor outT = new(new TensorShape(Dim), DType.F32);
-        Buffer.MemoryCopy((void*)alpha.DataPointer, (void*)outT.DataPointer, (long)Dim * 4, (long)Dim * 4);
-        return outT;
-    }
-
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _weights.Dispose();
         GC.SuppressFinalize(this);
     }
 }
