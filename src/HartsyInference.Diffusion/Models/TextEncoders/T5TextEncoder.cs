@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Diffusion.Models.TextEncoders;
@@ -20,6 +21,7 @@ public sealed unsafe class T5TextEncoder : IDisposable
     // Final RMSNorm
     private Tensor? _finalNormWeight;
 
+    private readonly List<IDisposable> _ownedCasts = [];
     private int _disposed;
 
     public T5TextEncoder(T5TextEncoderConfig config)
@@ -48,6 +50,8 @@ public sealed unsafe class T5TextEncoder : IDisposable
     /// <summary>Loads all encoder weights from a tensor dictionary (HuggingFace safetensors format).</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights)
     {
+        ThrowIfDisposed();
+        ReleaseOwnedStorage();
         // The encoder's large activations lose too much on the native and 16-bit fp8 GEMMs; it runs once per prompt, so F32 is cheap.
         TextEncoderTensorHelpers.KeepOffNativeFp8Gemm(weights.Values);
         foreach (Tensor weight in weights.Values)
@@ -70,7 +74,7 @@ public sealed unsafe class T5TextEncoder : IDisposable
         {
             throw new KeyNotFoundException("T5 embedding weights not found (expected 'encoder.embed_tokens.weight' or 'shared.weight')");
         }
-        _embedWeight = rawEmbed.DType != DType.F32 ? rawEmbed.CastTo(DType.F32) : rawEmbed;
+        _embedWeight = TensorCasts.EnsureF32(rawEmbed, _ownedCasts);
 
         // Relative position bias. T5 v1.1 stores it once on block 0 and shares across all layers.
         // UMT5 (Pile-T5-XL / AuraFlow) stores a separate learned bias per layer — we must load all
@@ -81,23 +85,23 @@ public sealed unsafe class T5TextEncoder : IDisposable
             for (int i = 0; i < _config.NumLayers; i++)
             {
                 Tensor perLayerBias = weights[$"encoder.block.{i}.layer.0.SelfAttention.relative_attention_bias.weight"];
-                _perLayerPositionBias[i].LoadWeights(perLayerBias);
+                _perLayerPositionBias[i].LoadWeights(TensorCasts.EnsureF32(perLayerBias, _ownedCasts));
             }
         }
         else
         {
             Tensor biasTable = weights["encoder.block.0.layer.0.SelfAttention.relative_attention_bias.weight"];
-            _positionBias!.LoadWeights(biasTable);
+            _positionBias!.LoadWeights(TensorCasts.EnsureF32(biasTable, _ownedCasts));
         }
 
         for (int i = 0; i < _config.NumLayers; i++)
         {
-            _blocks[i].LoadWeights(weights, $"encoder.block.{i}");
+            _blocks[i].LoadWeights(weights, $"encoder.block.{i}", _ownedCasts);
         }
 
         // Final layer norm — must be F32 (goes through backend.RmsNorm with F32 input)
         Tensor rawFinalNorm = weights["encoder.final_layer_norm.weight"];
-        _finalNormWeight = rawFinalNorm.DType != DType.F32 ? rawFinalNorm.CastTo(DType.F32) : rawFinalNorm;
+        _finalNormWeight = TensorCasts.EnsureF32(rawFinalNorm, _ownedCasts);
 
         Logs.Verbose($"T5 encoder loaded: {_config.NumLayers} layers, d_model={_config.DModel}, {_config.NumHeads} heads");
     }
@@ -120,6 +124,19 @@ public sealed unsafe class T5TextEncoder : IDisposable
         {
             foreach (Tensor w in _blocks[i].EnumerateWeights()) yield return w;
         }
+    }
+
+    /// <summary>Additional F32 position bias buffers needed for a full encode. A partial encode can
+    /// leave only some of the per-layer buffers ready. The batch shares these buffers.</summary>
+    internal long MissingPositionBiasBytes(int sequenceLength)
+    {
+        ThrowIfDisposed();
+        ArgumentOutOfRangeException.ThrowIfNegative(sequenceLength);
+        if (_positionBias is not null) return _positionBias.MissingBytes(sequenceLength);
+        long bytes = 0;
+        foreach (T5RelativePositionBias bias in _perLayerPositionBias!)
+            bytes = checked(bytes + bias.MissingBytes(sequenceLength));
+        return bytes;
     }
 
     /// <summary>Encodes token IDs to contextualized embeddings. Returns [B, seqLen, dModel] tensor.</summary>
@@ -228,16 +245,24 @@ public sealed unsafe class T5TextEncoder : IDisposable
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
     }
 
-    /// <summary>Disposes the encoder, freeing all weight tensors. Call this after computing embeddings to reclaim ~10GB for the MMDiT.</summary>
+    /// <summary>Replacing a checkpoint also invalidates biases computed from the previous tables.</summary>
+    private void ReleaseOwnedStorage()
+    {
+        _positionBias?.ReleaseCachedBias();
+        if (_perLayerPositionBias is not null)
+            foreach (T5RelativePositionBias bias in _perLayerPositionBias)
+                bias.ReleaseCachedBias();
+        _embedWeight = null;
+        _finalNormWeight = null;
+        if (_ownedCasts.Count == 0) return;
+        CompositeDisposable casts = new([.. _ownedCasts]);
+        _ownedCasts.Clear();
+        casts.Dispose();
+    }
+
+    /// <summary>Releases position biases and owned F32 casts. The caller manages the original checkpoint tensors.</summary>
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0)
-        {
-            // Note: weight tensors are owned by the tensor dictionary (mmap or loaded),
-            // so we don't dispose them here — the caller manages their lifetime.
-            // We just clear our references.
-            _embedWeight = null;
-            _finalNormWeight = null;
-        }
+        if (Interlocked.Exchange(ref _disposed, 1) == 0) ReleaseOwnedStorage();
     }
 }

@@ -46,11 +46,16 @@ public sealed unsafe class T5Block
     }
 
     /// <summary>Loads weights for this block from named tensors using T5 HuggingFace naming.</summary>
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix)
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix) =>
+        LoadWeights(weights, prefix, null);
+
+    internal void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix, ICollection<IDisposable>? owned)
     {
+        Tensor Norm(Tensor source) => owned is null ? TensorCasts.EnsureF32(source) : TensorCasts.EnsureF32(source, owned);
+
         // Attention sublayer (layer.0)
         // Norm weights must be F32 — they go through backend.RmsNorm with F32 input
-        _attnNormWeight = TensorCasts.EnsureF32(weights[$"{prefix}.layer.0.layer_norm.weight"]);
+        _attnNormWeight = Norm(weights[$"{prefix}.layer.0.layer_norm.weight"]);
         _qWeight = weights[$"{prefix}.layer.0.SelfAttention.q.weight"];
         _kWeight = weights[$"{prefix}.layer.0.SelfAttention.k.weight"];
         _vWeight = weights[$"{prefix}.layer.0.SelfAttention.v.weight"];
@@ -58,7 +63,7 @@ public sealed unsafe class T5Block
 
         // FFN sublayer (layer.1) — named DenseReluDense regardless of flavor. v1.1/UMT5 store a gated pair
         // (wi_0 + wi_1); the original v1.0 (google/t5-base, MusicGen) stores a single wi with ReLU.
-        _ffnNormWeight = TensorCasts.EnsureF32(weights[$"{prefix}.layer.1.layer_norm.weight"]);
+        _ffnNormWeight = Norm(weights[$"{prefix}.layer.1.layer_norm.weight"]);
         if (_gatedFeedForward)
         {
             _wi0Weight = weights[$"{prefix}.layer.1.DenseReluDense.wi_0.weight"];

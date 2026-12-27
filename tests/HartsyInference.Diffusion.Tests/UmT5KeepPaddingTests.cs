@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
@@ -10,6 +11,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// and against the zeroing path it differs only on the padded rows, where the zeroing path writes zeros. It also refuses a token set whose length is
 /// not the batch's.</summary>
 [Trait("Category", "SyntheticSmoke")]
+[Collection(GlobalKnobStore.Name)]
 public sealed class UmT5KeepPaddingTests
 {
     private const int DModel = 16, Heads = 2, DKv = 8, DFf = 32, Layers = 1, Vocab = 20, Buckets = 32, Length = 4;
@@ -88,12 +90,103 @@ public sealed class UmT5KeepPaddingTests
         }
     }
 
-    private static T5TextEncoder Encoder(Dictionary<string, Tensor> weights)
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyMissingPositionBiasBuffersAreChargedAndTheEncoderReleasesThem(bool perLayer)
+    {
+        Dictionary<string, Tensor> weights = TinyWeights(seed: 63);
+        try
+        {
+            // Share the small fixture's checkpoint tables across blocks. Each umT5 block
+            // still owns its computed bias, even when the backing tables happen to alias.
+            Dictionary<string, Tensor> twoBlocks = new(weights);
+            foreach ((string key, Tensor value) in weights)
+                if (key.StartsWith("encoder.block.0.", StringComparison.Ordinal))
+                    twoBlocks[key.Replace("block.0.", "block.1.", StringComparison.Ordinal)] = value;
+            using CpuBackend backend = new();
+            using T5TextEncoder encoder = Encoder(twoBlocks, layers: 2, perLayer: perLayer);
+            using TensorFaultProbe probe = new();
+            int buffers = perLayer ? 2 : 1;
+            const long one = Heads * Length * Length * sizeof(float);
+            Assert.Equal(buffers * one, encoder.MissingPositionBiasBytes(Length));
+            Assert.Empty(probe.Created);
+
+            encoder.EncodeAtLayer(backend, [Full], layerCount: 1, applyFinalNorm: false).Dispose();
+            Assert.Equal(perLayer ? one : 0, encoder.MissingPositionBiasBytes(Length));
+            encoder.Encode(backend, [Full, Padded]).Dispose();
+            Assert.Equal(0, encoder.MissingPositionBiasBytes(Length));
+            TensorFaultProbe.Record[] cached = [.. probe.Created.Where(r => r.Disposals == 0
+                && r.Tensor.Shape.Equals(new TensorShape(1, Heads, Length, Length)))];
+            Assert.Equal(buffers, cached.Length);
+
+            const int shorter = Length - 1;
+            Assert.Equal((long)buffers * Heads * shorter * shorter * sizeof(float), encoder.MissingPositionBiasBytes(shorter));
+            encoder.Encode(backend, [Full[..shorter]]).Dispose();
+            Assert.All(cached, r => Assert.Equal(1, r.Disposals));
+            Assert.Equal(0, encoder.MissingPositionBiasBytes(shorter));
+            Assert.Equal(buffers * one, encoder.MissingPositionBiasBytes(Length));
+            TensorFaultProbe.Record[] replaced = [.. probe.Created.Where(r => r.Disposals == 0
+                && r.Tensor.Shape.Equals(new TensorShape(1, Heads, shorter, shorter)))];
+            Assert.Equal(buffers, replaced.Length);
+
+            encoder.Dispose();
+            encoder.Dispose();
+            Assert.All(replaced, r => Assert.Equal(1, r.Disposals));
+            Assert.Throws<ObjectDisposedException>(() => encoder.MissingPositionBiasBytes(Length));
+            Assert.All(weights.Values, t => Assert.True(float.IsFinite(t.AsReadOnlySpan<float>()[0])));
+        }
+        finally
+        {
+            LongCatTestData.DisposeAll(weights);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DisposingAnEncoderReleasesOnlyItsCastsEvenWhenLoadingFails(bool missingFinalNorm)
+    {
+        Dictionary<string, Tensor> weights = TinyWeights(seed: 97);
+        try
+        {
+            foreach (string name in weights.Keys.ToArray())
+            {
+                Tensor original = weights[name];
+                weights[name] = original.CastTo(DType.F16);
+                original.Dispose();
+            }
+            Dictionary<string, Tensor> input = new(weights);
+            if (missingFinalNorm) input.Remove("encoder.final_layer_norm.weight");
+            using TensorFaultProbe probe = new();
+            using T5TextEncoder encoder = new(new T5TextEncoderConfig
+            {
+                DModel = DModel, DFf = DFf, DKv = DKv, NumHeads = Heads, NumLayers = Layers, VocabSize = Vocab,
+                RelativeAttentionNumBuckets = Buckets,
+            });
+            if (missingFinalNorm) Assert.Throws<KeyNotFoundException>(() => encoder.LoadWeights(input));
+            else encoder.LoadWeights(input);
+            Assert.Equal(missingFinalNorm ? 4 : 5, probe.Created.Count);
+            TensorFaultProbe.Record[] first = [.. probe.Created];
+            encoder.LoadWeights(weights);
+            Assert.All(first, r => Assert.Equal(1, r.Disposals));
+            encoder.Dispose();
+            encoder.Dispose();
+            Assert.All(probe.Created, r => Assert.Equal(1, r.Disposals));
+            Assert.All(weights.Values, weight => Assert.False(weight.AsReadOnlySpan<Half>().IsEmpty));
+        }
+        finally
+        {
+            LongCatTestData.DisposeAll(weights);
+        }
+    }
+
+    private static T5TextEncoder Encoder(Dictionary<string, Tensor> weights, int layers = Layers, bool perLayer = false)
     {
         T5TextEncoder encoder = new(new T5TextEncoderConfig
         {
-            DModel = DModel, DFf = DFf, DKv = DKv, NumHeads = Heads, NumLayers = Layers, VocabSize = Vocab,
-            RelativeAttentionNumBuckets = Buckets,
+            DModel = DModel, DFf = DFf, DKv = DKv, NumHeads = Heads, NumLayers = layers, VocabSize = Vocab,
+            RelativeAttentionNumBuckets = Buckets, UsePerLayerPositionBias = perLayer,
         });
         encoder.LoadWeights(weights);
         return encoder;

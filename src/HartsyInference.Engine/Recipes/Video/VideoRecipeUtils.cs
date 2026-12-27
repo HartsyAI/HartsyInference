@@ -451,10 +451,12 @@ internal static class VideoRecipeUtils
     {
         ArgumentNullException.ThrowIfNull(loaders);
         SafeTensorsLoader umt5Loader = new SafeTensorsLoader();
-        umt5Loader.Load(umt5Path);
         loaders.Add(umt5Loader);
+        umt5Loader.Load(umt5Path);
         Dictionary<string, Tensor> umt5Weights = CheckpointConvertUtils.ApplyFp8ScaledDequant(umt5Loader.GetAllTensors());
         T5TextEncoder umt5 = new T5TextEncoder(T5TextEncoderConfig.Umt5Xxl);
+        // Register before widening the embedding and norms so a partial load also releases its private storage.
+        loaders.Add(umt5);
         umt5.LoadWeights(umt5Weights);
         // Wan, FastFrames and LongCat tokenize with the Hugging Face tokenizer.json of umT5 (no byte fallback).
         return (umt5, T5Tokenizer.CreateUmt5(WanVideoRecipe.TokenLength, SentencePieceIdOptions.HuggingFaceFast));
