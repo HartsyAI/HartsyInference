@@ -1444,8 +1444,9 @@ public sealed partial class TextService : ITextService, IDisposable
         if (ernie)
             RequireRunnableErnie5Placement(ResolveShardDevices(deviceKey), _engine.Placement.TensorParallelDegree);
         bool maxwell = string.Equals(checkpoint.ModelType, MaxwellConfig.ModelType, StringComparison.Ordinal);
-        if (maxwell && deviceKey == "cpu" && MaxwellCpuMemory.Read(checkpoint) is { } minimum)
+        if (maxwell && deviceKey == "cpu")
         {
+            MaxwellCpuMemory minimum = MaxwellCpuMemory.Read(checkpoint);
             // Check before replacement. The projection itself takes a fresh lease after prefill.
             using MemoryReservation check = MaxwellCpuMemory.Reserve(_engine.HostMemoryProbe, minimum.ProjectionBytes, "projection", cancel);
         }

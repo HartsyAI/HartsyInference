@@ -197,7 +197,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             {
                 MaxwellTextModel? loaded = current is not null && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath)
                     ? current.HostReference as MaxwellTextModel : null;
-                MaxwellCpuMemory? maxwell;
+                MaxwellCpuMemory maxwell;
                 try
                 {
                     maxwell = loaded is null ? MaxwellCpuMemory.Read(directory)
@@ -213,8 +213,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                         Reason = "The Maxwell CPU projection header is unreadable. Check config.json, the shard index and weight files.",
                     });
                 }
-                if (maxwell is not null)
-                    return Task.FromResult(maxwell.Preview(_engine.HostMemoryProbe(), limits, tier, loaded is not null));
+                return Task.FromResult(maxwell.Preview(_engine.HostMemoryProbe(), limits, tier, loaded is not null));
             }
             return Task.FromResult(new MemoryFit
             {

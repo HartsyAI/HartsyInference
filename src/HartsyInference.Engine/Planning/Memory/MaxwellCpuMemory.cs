@@ -10,20 +10,20 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// has separate lifetimes. The service checks actual rows again at projection, including batched decode.</summary>
 internal sealed record MaxwellCpuMemory(long ProjectionBytes, long MappedHeadBytes)
 {
-    internal static MaxwellCpuMemory? Read(HfCheckpointInfo info)
+    internal static MaxwellCpuMemory Read(HfCheckpointInfo info)
     {
         string single = Path.Combine(info.Root, "model.safetensors");
         bool indexed = File.Exists(Path.Combine(info.Root, HfCheckpointDirectory.IndexFileName));
-        if (!indexed && !File.Exists(single)) return null;
+        if (!indexed && !File.Exists(single))
+            throw new HartsyInferenceException("Maxwell requires model.safetensors or a model.safetensors.index.json shard index.");
         using ShardedSafeTensorSet set = indexed ? ShardedSafeTensorSet.OpenIndex(info.Root)
             : ShardedSafeTensorSet.OpenFiles([single]);
-        if (!set.Inventory.TryGetValue(MaxwellWeightNames.LmHead, out TensorLocation? weight)
-            || weight.Shape.Rank != 2 || weight.Shape[0] is <= 0 or > int.MaxValue || weight.Shape[1] is <= 0 or > int.MaxValue)
-            return null;
-        int vocab = (int)weight.Shape[0], width = (int)weight.Shape[1];
         MaxwellConfig config = MaxwellConfig.Parse(File.ReadAllText(info.ConfigPath));
-        if (vocab != config.VocabSize || width != config.HiddenSize) return null;
-        long bytes = MaxwellModel.GenerationProjectionBytes(vocab, width, 1, weight.DType);
+        if (!set.Inventory.TryGetValue(MaxwellWeightNames.LmHead, out TensorLocation? weight))
+            throw new HartsyInferenceException($"Maxwell is missing '{MaxwellWeightNames.LmHead}'. Check the output shard and index.");
+        if (weight.Shape.Rank != 2 || weight.Shape[0] != config.VocabSize || weight.Shape[1] != config.HiddenSize)
+            throw new HartsyInferenceException($"Maxwell requires '{MaxwellWeightNames.LmHead}' to have shape [{config.VocabSize}, {config.HiddenSize}].");
+        long bytes = MaxwellModel.GenerationProjectionBytes(config.VocabSize, config.HiddenSize, 1, weight.DType);
         return new MaxwellCpuMemory(bytes, weight.ByteLength);
     }
 

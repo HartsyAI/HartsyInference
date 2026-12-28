@@ -102,11 +102,32 @@ public sealed class MaxwellTextDirectoryTests : IDisposable
         Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
     }
 
-    [Fact]
-    public async Task InvalidHeaderLeavesTheExistingCpuSlotUntouched()
+    [Theory]
+    [InlineData("empty", "header")]
+    [InlineData("missing", "lm_head.weight")]
+    [InlineData("rank", "lm_head.weight")]
+    [InlineData("vocab", "lm_head.weight")]
+    [InlineData("width", "lm_head.weight")]
+    [InlineData("string", "mlp_only_layers")]
+    [InlineData("null", "mlp_only_layers")]
+    [InlineData("fraction", "mlp_only_layers")]
+    public async Task InvalidHeaderLeavesTheExistingCpuSlotUntouched(string problem, string field)
     {
         HfCheckpointInfo info = Info(withTemplate: true);
-        File.WriteAllBytes(Path.Combine(info.Root, "model.safetensors"), []);
+        string path = Path.Combine(info.Root, "model.safetensors");
+        if (problem == "empty") File.WriteAllBytes(path, []);
+        else
+        {
+            string config = ReleaseConfig.Replace("200704", "8", StringComparison.Ordinal);
+            string? entry = problem switch { "string" => "\"0\"", "null" => "null", "fraction" => "0.25", _ => null };
+            if (entry is not null) config = config.Replace("[0, 1, 2]", $"[{entry}, 1, 2]", StringComparison.Ordinal);
+            File.WriteAllText(info.ConfigPath, config);
+            TensorShape shape = problem == "rank" ? new TensorShape(8 * 2048)
+                : new TensorShape(problem == "vocab" ? 7 : 8, problem == "width" ? 2047 : 2048);
+            using Tensor head = new(shape, DType.BF16);
+            string key = problem == "missing" ? "model.embed_tokens.weight" : "lm_head.weight";
+            SafeTensorsWriter.Save(path, new Dictionary<string, Tensor> { [key] = head });
+        }
         using InferenceEngine engine = new("cpu");
         TextDeviceSlot slot = ((TextService)engine.Text).EnsureSlot("cpu");
         CpuBackend previous = new();
@@ -123,7 +144,7 @@ public sealed class MaxwellTextDirectoryTests : IDisposable
         Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
         Assert.Contains("header", preview.Reason, StringComparison.OrdinalIgnoreCase);
         HartsyInferenceException error = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request));
-        Assert.Contains("header", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(field, error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Same(previous, slot.Backend);
         Assert.Equal("previous-model-directory", slot.LoadedPath);
     }
