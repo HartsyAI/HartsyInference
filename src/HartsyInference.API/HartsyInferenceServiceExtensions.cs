@@ -28,8 +28,8 @@ public static class HartsyInferenceServiceExtensions
         HartsyInferenceServerOptions options = new HartsyInferenceServerOptions();
         configure?.Invoke(options);
         // Capture before the lazy engine factory runs. Both the inventory and engine use this same startup snapshot.
-        MemoryPolicy? memory = options.Memory?.Snapshot();
-        services.AddSingleton(memory ?? new MemoryPolicy());
+        EngineOptions engineOptions = EngineOptions.ForMemory(options.Memory, options.TextStreamingBudget);
+        services.AddSingleton(engineOptions.Memory ?? new MemoryPolicy());
         services.AddSingleton(options);
 
         if (!string.IsNullOrWhiteSpace(options.KernelDirectory))
@@ -40,7 +40,7 @@ public static class HartsyInferenceServiceExtensions
         // backend, so every call site must go through the InferenceQueue below rather than calling it directly.
         // The fast queue is built here so the engine's device rounds can wait in it (see InferenceEngine.GpuRoundGate): LLM rounds and image work share one gate.
         InferenceQueue fastQueue = new(options.MaxConcurrency, options.MaxQueueDepth);
-        services.AddSingleton<IInferenceEngine>(_ => new InferenceEngine(options.Backend, new EngineOptions { Memory = memory })
+        services.AddSingleton<IInferenceEngine>(_ => new InferenceEngine(options.Backend, engineOptions)
         {
             // A device round belongs to a request the scheduler already admitted, so the depth bound must not refuse it (see EnqueueAdmittedAsync).
             GpuRoundGate = work => fastQueue.EnqueueAdmittedAsync(async () => { work(); return 0; }, CancellationToken.None),

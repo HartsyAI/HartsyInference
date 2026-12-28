@@ -248,6 +248,19 @@ For a supported routed-expert loader, place the checkpoint on fast local storage
 hartsy memory plan -m ./moe.gguf "Hello" --cpu-offload on --storage-offload on --expert-cache-vram 4GiB --expert-cache-ram 8GiB --verbose
 ```
 
+### Streaming CPU text from a checkpoint directory
+
+For a complete local Hy4 Flash, Ling-3.3-flash or GLM-5.4 directory, set an explicit host budget to opt in to storage reads during generation. Start with a short reply. A slow SSD or a cold file cache can make each token take minutes. The examples below use the same inputs for preview and generation.
+
+```sh
+hartsy memory plan --model-path ./GLM-5.4 "Hello" --backend cpu --text-streaming-budget 18GiB --max-tokens 8 --json
+hartsy text --model-path ./GLM-5.4 "Hello" --backend cpu --text-streaming-budget 18GiB --max-tokens 8
+```
+
+The budget includes at least 4 GiB of free RAM headroom. A smaller RAM limit still applies. The engine checks live RAM, pending reservations and available commit where reported. The budget cannot limit OS file caching or guarantee disk speed. A mapped file can be much larger than RAM. Storage reads and CPU execution must be permitted. These loaders do not split layers across GPUs. GLM accepts at most 512 prompt and reply tokens combined. Ling reserves one position within its 2,048-position window. Count chat formatting and special tokens in the prompt.
+
+For the HTTP host, set `HartsyInference:TextStreamingBudget` at startup, for example with the environment variable `HartsyInference__TextStreamingBudget=18GiB`. The setting belongs alongside `Memory`. A request cannot activate these loaders on a server that has left them disabled. In C#, `EngineOptions.ForMemory(policy, "18GiB")` enables all three. For a single family, set just its individual `EngineOptions` budget in bytes. Leaving the option unset preserves the existing loader defaults. Ordinary GGUF expert offload does not need this option.
+
 ### Server policy and requests
 
 Set defaults and restrictions at startup in `appsettings.json` under `HartsyInference.Memory`. A request can narrow the GPU list, lower a ceiling or raise a reserve. A request cannot turn on a permission the server disabled. The existing engine settings endpoint changes individual runtime knobs. The application reads its memory policy once at startup.

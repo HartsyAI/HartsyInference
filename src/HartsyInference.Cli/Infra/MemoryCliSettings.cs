@@ -90,6 +90,19 @@ public abstract class MemoryCliSettings : DeviceMemoryCliSettings
     [Description("Leave this much host memory free, e.g. 4GiB.")]
     public string? RamReserve { get; init; }
 
+    /// <summary>Explicit host budget for supported CPU text loaders, independent of device selection.</summary>
+    [CommandOption("--text-streaming-budget <SIZE>")]
+    [Description("Opt in to CPU layer streaming for local Hy4 Flash, Ling-3.3-flash or GLM-5.4 text. " +
+        "Positive host budget including headroom (e.g. 16GiB). Layers are read from storage per token. --ram-limit still applies.")]
+    public string? TextStreamingBudget { get; init; }
+
+    /// <summary>Configure the same loader opt-in for execution and preview. Leave omitted settings to the engine.</summary>
+    internal EngineOptions? MemoryOptions()
+    {
+        MemoryPolicy? memory = Policy();
+        return memory is null && TextStreamingBudget is null ? null : EngineOptions.ForMemory(memory, TextStreamingBudget);
+    }
+
     /// <summary>Preserve the unset policy so runs without these options inherit the engine defaults.</summary>
     internal MemoryPolicy? Policy()
     {

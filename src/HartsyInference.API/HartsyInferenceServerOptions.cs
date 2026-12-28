@@ -9,6 +9,8 @@ public sealed class HartsyInferenceServerOptions
     internal void BindConfiguration(IConfigurationSection section)
     {
         section.Bind(this);
+        if (section.GetSection(nameof(TextStreamingBudget)).GetChildren().Any())
+            throw new InvalidOperationException("HartsyInference:TextStreamingBudget requires a single size such as 24GiB.");
         IConfigurationSection memory = section.GetSection(nameof(Memory));
         if (!memory.Exists()) return;
         if (memory.Value is not null || memory[nameof(MemoryPolicy.Devices)] is not null
@@ -23,6 +25,10 @@ public sealed class HartsyInferenceServerOptions
 
     /// <summary>Deployment-wide memory restrictions inherited by requests on this server.</summary>
     public MemoryPolicy? Memory { get; set; }
+
+    /// <summary>Server-only opt-in host working-memory budget for streamed CPU text models, including headroom.
+    /// Set <c>HartsyInference:TextStreamingBudget</c> to a positive size such as <c>24GiB</c>. Omit to leave streaming disabled.</summary>
+    public string? TextStreamingBudget { get; set; }
 
     /// <summary>Explicit PTX/SPIR-V kernel directory override, for hosts that deploy compiled kernels somewhere other than beside the engine assemblies. Applied to <c>BackendFactory.KernelDirOverride</c> at startup; leave null to use the default assembly-relative resolution.</summary>
     public string? KernelDirectory { get; set; }

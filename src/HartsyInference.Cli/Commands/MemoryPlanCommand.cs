@@ -133,8 +133,13 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         public bool Json { get; init; }
 
         /// <summary>Build the same request shape used by generation, preserving unknown context when no prompt is supplied.</summary>
-        internal MemoryEstimateRequest Estimate(bool returnsSvg = false)
+        internal MemoryEstimateRequest Estimate(bool returnsSvg = false) => Estimate(out _, returnsSvg);
+
+        /// <summary>Keep loader budgets on the host, without manufacturing a prompt for a budget-only preview.</summary>
+        internal MemoryEstimateRequest Estimate(out EngineOptions? options, bool returnsSvg = false)
         {
+            if (TextStreamingBudget is not null && Modality != Modality.Text)
+                throw new ArgumentException("--text-streaming-budget requires a text preview.");
             if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision
                 or Modality.Embedding or Modality.Transcribe or Modality.Music or Modality.LiveMusic or Modality.Speech or Modality.Fx))
                 throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
@@ -160,7 +165,8 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
                 throw new ArgumentException("--grid requires a mesh preview and a nonnegative resolution.");
             if (Width is <= 0 || Height is <= 0 || Frames is <= 0 || Batch <= 0)
                 throw new ArgumentException("Preview dimensions and batch must be positive.");
-            MemoryPolicy? policy = Policy();
+            options = MemoryOptions();
+            MemoryPolicy? policy = options?.Memory;
             if (Prefetch is not null && Modality is not (Modality.Text or Modality.Image or Modality.Video))
                 throw new ArgumentException("Only text, image and video support --prefetch.");
             TextRequest? text = null;
@@ -216,9 +222,9 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         try
         {
             ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, settings.Modality);
-            MemoryEstimateRequest request = settings.Estimate(settings.Modality == Modality.Text && TextService.ReturnsSvg(spec.LocalPath));
-            MemoryPolicy? policy = request.Text?.Memory ?? request.Memory;
-            using InferenceEngine engine = new(settings.Backend, policy is null ? null : new EngineOptions { Memory = policy });
+            MemoryEstimateRequest request = settings.Estimate(out EngineOptions? options,
+                settings.Modality == Modality.Text && TextService.ReturnsSvg(spec.LocalPath));
+            using InferenceEngine engine = new(settings.Backend, options);
             MemoryFit fit = engine.MemoryEstimation.AssessAsync(spec, request, cancel.Token).GetAwaiter().GetResult();
             Console.WriteLine(settings.Json ? JsonSerializer.Serialize(fit, MemoryJsonContext.Default.MemoryFit) : $"{fit.Verdict}: {fit.Reason}");
             if (settings.Verbose && !settings.Json)

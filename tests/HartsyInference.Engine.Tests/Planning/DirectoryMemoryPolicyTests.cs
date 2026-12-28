@@ -18,6 +18,30 @@ public sealed class DirectoryMemoryPolicyTests
             policy, device, placement, stages ?? [], static _ => null);
 
     [Fact]
+    public void StreamingOptInUsesTheSameBudgetWithoutRelaxingHostLimits()
+    {
+        string[] devices = ["cuda:1"];
+        MemoryPolicy policy = new() { RamLimit = "12GiB", Devices = devices };
+        EngineOptions options = EngineOptions.ForMemory(policy, "16.5GiB");
+        devices[0] = "cuda:0";
+        Assert.Equal(12L << 30, options.Memory!.RamLimitBytes);
+        Assert.Equal("cuda:1", Assert.Single(options.Memory.Devices!));
+        Assert.Equal(33L << 29, options.Hy4FlashStreamingBudgetBytes);
+        Assert.Equal(options.Hy4FlashStreamingBudgetBytes, options.Ling33FlashStreamingBudgetBytes);
+        Assert.Equal(options.Hy4FlashStreamingBudgetBytes, options.Glm54StreamingBudgetBytes);
+        Assert.Null(EngineOptions.ForMemory(policy, null).Glm54StreamingBudgetBytes);
+    }
+
+    [Theory]
+    [InlineData("auto")]
+    [InlineData("0")]
+    [InlineData("0.5")]
+    [InlineData("1GB")]
+    [InlineData("")]
+    public void StreamingNeedsAnExplicitPositiveBudget(string size) =>
+        Assert.Throws<ArgumentException>(() => EngineOptions.ForMemory(null, size));
+
+    [Fact]
     public void ManualCudaChecksOnlyTheRanksTheDirectoryWillUse()
     {
         List<int> probes = [];

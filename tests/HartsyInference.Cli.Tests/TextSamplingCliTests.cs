@@ -63,6 +63,60 @@ public sealed class TextSamplingCliTests
     }
 
     [Fact]
+    public void TextStreamingBudgetMatchesThePreviewAndPreservesExplicitLimits()
+    {
+        string[] args = ["hello", "--text-streaming-budget", "16GiB", "--device", "cuda:2", "--devices", "cuda:2,cuda:0",
+            "--ram-limit", "12GiB", "--storage-offload", "off"];
+        TextCommand.Settings text = Parse<TextCommand.Settings>("text", args);
+        MemoryPlanCommand.Settings plan = Parse<MemoryPlanCommand.Settings>("plan", args);
+        MemoryEstimateRequest request = plan.Estimate(out EngineOptions? preview);
+        Assert.Equal("cuda:2", text.Device);
+        Assert.Equal(text.Device, request.Text!.Device);
+        Assert.Equal("12GiB", request.Text.Memory!.RamLimit);
+        foreach (EngineOptions options in new[] { text.MemoryOptions()!, preview! })
+        {
+            Assert.Equal(16L << 30, options.Hy4FlashStreamingBudgetBytes);
+            Assert.Equal(16L << 30, options.Ling33FlashStreamingBudgetBytes);
+            Assert.Equal(16L << 30, options.Glm54StreamingBudgetBytes);
+            Assert.Equal("12GiB", options.Memory!.RamLimit);
+            Assert.Equal("off", options.Memory.StorageOffload);
+            Assert.Equal(new[] { "cuda:2", "cuda:0" }, options.Memory.Devices);
+        }
+    }
+
+    [Fact]
+    public void TextStreamingBudgetIsOptInAndDoesNotInventAConversation()
+    {
+        Assert.Null(new TextCommand.Settings().MemoryOptions());
+        Assert.Null(new MemoryPlanCommand.Settings().Estimate(out EngineOptions? defaults).Text);
+        Assert.Null(defaults);
+        EngineOptions capped = new TextCommand.Settings { RamLimit = "16GiB" }.MemoryOptions()!;
+        Assert.Null(capped.Hy4FlashStreamingBudgetBytes);
+        Assert.Null(capped.Ling33FlashStreamingBudgetBytes);
+        Assert.Null(capped.Glm54StreamingBudgetBytes);
+        MemoryPlanCommand.Settings plan = Parse<MemoryPlanCommand.Settings>("plan", ["--text-streaming-budget", "16384MiB"]);
+        Assert.Null(plan.Estimate(out EngineOptions? streaming).Text);
+        Assert.Equal(16L << 30, streaming!.Glm54StreamingBudgetBytes);
+        Assert.Null(streaming.Memory);
+        ArgumentException error = Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings
+        {
+            Modality = Modality.Speech, TextStreamingBudget = "1GiB",
+        }.Estimate());
+        Assert.Contains("--text-streaming-budget", error.Message);
+    }
+
+    [Theory]
+    [InlineData("auto")]
+    [InlineData("")]
+    [InlineData("0MiB")]
+    [InlineData("16GB")]
+    public void InvalidTextStreamingBudgetsAreRejectedOnBothPaths(string value)
+    {
+        Assert.Throws<ArgumentException>(() => new TextCommand.Settings { TextStreamingBudget = value }.MemoryOptions());
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { TextStreamingBudget = value }.Estimate());
+    }
+
+    [Fact]
     public void TextAndPreviewForwardExpertPrefetchEvenWithoutAPrompt()
     {
         foreach (string value in new[] { "auto", "on", "off" })

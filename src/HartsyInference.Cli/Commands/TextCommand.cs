@@ -289,12 +289,21 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             AnsiConsole.MarkupLine("[yellow]--graph-decode requires greedy sampling; forcing --temperature to 0.[/]");
         }
 
+        EngineOptions? options;
+        try
+        {
+            options = settings.MemoryOptions();
+        }
+        catch (ArgumentException ex)
+        {
+            return CliErrors.Report(ex, Modality.Text);
+        }
         ParamState parameters = new(Modality.Text)
         {
             Backend = settings.Backend,
             Model = settings.Model,
             OutputDir = settings.Output,
-            Memory = settings.Policy(),
+            Memory = options?.Memory,
         };
         settings.PutCastPreference(parameters);
         if (settings.MessagesFile is { Length: > 0 } messagesFile) parameters.Put("messages-file", messagesFile);
@@ -358,7 +367,6 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         string label = CommandRunner.ResolveLabel(spec, settings.Model, settings.ModelPath);
 
         return CommandRunner.Run(Modality.Text, spec, prompt, parameters, settings.Backend, settings.Quiet,
-            settings.Output, label, showResponseRule: true,
-            engineOptions: parameters.Memory is null ? null : new EngineOptions { Memory = parameters.Memory });
+            settings.Output, label, showResponseRule: true, engineOptions: options);
     }
 }
