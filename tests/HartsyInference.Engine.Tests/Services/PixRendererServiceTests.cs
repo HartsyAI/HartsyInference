@@ -1,6 +1,9 @@
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests.Services;
@@ -51,6 +54,53 @@ public sealed class PixRendererServiceTests
         PixRendererService service = new(backend, "missing", "missing.safetensors");
         Assert.Throws<NotSupportedException>(() => service.Render(Clip(1), _ => Assert.Fail()));
         Assert.Throws<OperationCanceledException>(() => service.Render(Clip(1), _ => Assert.Fail(), new CancellationToken(true)));
+    }
+
+    [Fact]
+    public void RefusesIncompleteOrAmbiguousPackAndReleasesFile()
+    {
+        string root = Directory.CreateTempSubdirectory().FullName;
+        string file = Path.Combine(root, "pixrenderer-bf16.safetensors");
+        try
+        {
+            using Tensor one = new(new TensorShape(1), DType.F32);
+            SafeTensorsWriter.Save(file, new Dictionary<string, Tensor> { ["readout.align.bias"] = one });
+            Assert.Throws<OperationCanceledException>(() => new PixRendererWeights(file, false, new CancellationToken(true)));
+            Assert.Contains("1074", Assert.Throws<InvalidDataException>(() => new PixRendererWeights(root, false, default)).Message);
+            Directory.CreateDirectory(Path.Combine(root, "streaming"));
+            Assert.Contains("explicitly", Assert.Throws<InvalidDataException>(() => new PixRendererWeights(root, false, default)).Message);
+            Assert.Contains("1074", Assert.Throws<InvalidDataException>(() => new PixRendererWeights(file, true, default)).Message);
+            using FileStream exclusive = File.Open(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [RealWeightsFact("PIXRENDERER_PACKED", "PIXRENDERER_SOURCE_CONFIG")]
+    public void PackedWeightsMatchEveryMappedPublisherTensor()
+    {
+        string root = Path.GetDirectoryName(Environment.GetEnvironmentVariable("PIXRENDERER_SOURCE_CONFIG")!)!;
+        string file = Environment.GetEnvironmentVariable("PIXRENDERER_PACKED")!;
+        using PixRendererWeights original = new(root, true, default);
+        using PixRendererWeights packed = new(file, true, default);
+        Compare(original.Transformer, packed.Transformer);
+        Compare(original.Structure, packed.Structure);
+        Compare(original.Readout, packed.Readout);
+        Compare(original.Appearance!, packed.Appearance!);
+
+        static void Compare(IReadOnlyDictionary<string, Tensor> expected, IReadOnlyDictionary<string, Tensor> actual)
+        {
+            Assert.Equal(expected.Count, actual.Count);
+            foreach ((string key, Tensor tensor) in expected)
+            {
+                Tensor match = actual[key];
+                Assert.Equal(tensor.DType, match.DType);
+                Assert.Equal(tensor.Shape, match.Shape);
+                Assert.True(tensor.AsReadOnlySpan<byte>().SequenceEqual(match.AsReadOnlySpan<byte>()), key);
+            }
+        }
     }
 
     private static PixRendererRequest Clip(int count) => new()

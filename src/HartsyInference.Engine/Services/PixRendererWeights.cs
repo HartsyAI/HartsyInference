@@ -10,12 +10,28 @@ internal sealed class PixRendererWeights : IDisposable
     private readonly List<ShardedSafeTensorSet> _files = [];
     private readonly List<Tensor> _views = [];
 
-    /// <summary>Read the six publisher files. The appearance encoder is only needed for a supplied image.</summary>
+    /// <summary>Read one component-prefixed file or the original snapshot. Appearance is used only for a supplied image.</summary>
     internal PixRendererWeights(string directory, bool appearance, CancellationToken cancel)
     {
         string stream = Path.Combine(directory, "streaming");
         try
         {
+            cancel.ThrowIfCancellationRequested();
+            string single = File.Exists(directory) ? directory : Path.Combine(directory, "pixrenderer-bf16.safetensors");
+            if (File.Exists(single))
+            {
+                if (Directory.Exists(stream))
+                    throw new InvalidDataException("Specify the PixRenderer file explicitly when a streaming snapshot is also present.");
+                ShardedSafeTensorSet packed = Open([single], 828 + 92 + 68 + 86, cancel);
+                Transformer = Read(packed, "transformer.", 828, DType.BF16, cancel, mapWan: true);
+                ValidateTransformer(Transformer);
+                Structure = Read(packed, "structure_encoder.", 92, DType.BF16, cancel);
+                Readout = Read(packed, "readout.", 68, DType.F32, cancel);
+                Dictionary<string, Tensor> encoder = Read(packed, "appearance_encoder.", 86, DType.BF16, cancel);
+                if (appearance)
+                    Appearance = encoder;
+                return;
+            }
             Transformer = Read([
                 Path.Combine(stream, "transformer-00001-of-00003.safetensors"),
                 Path.Combine(stream, "transformer-00002-of-00003.safetensors"),
@@ -39,22 +55,33 @@ internal sealed class PixRendererWeights : IDisposable
     internal IReadOnlyDictionary<string, Tensor> Readout { get; }
     internal IReadOnlyDictionary<string, Tensor>? Appearance { get; }
 
-    private Dictionary<string, Tensor> Read(string[] paths, int count, DType type, CancellationToken cancel, bool mapWan = false)
+    private ShardedSafeTensorSet Open(string[] paths, int count, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
         ShardedSafeTensorSet file = ShardedSafeTensorSet.OpenFiles(paths);
         _files.Add(file);
         if (file.Inventory.Count != count)
             throw new InvalidDataException($"Expected {count} tensors in {paths[0]} and its shards.");
+        return file;
+    }
+
+    private Dictionary<string, Tensor> Read(string[] paths, int count, DType type, CancellationToken cancel, bool mapWan = false) =>
+        Read(Open(paths, count, cancel), "", count, type, cancel, mapWan);
+
+    private Dictionary<string, Tensor> Read(ShardedSafeTensorSet file, string prefix, int count, DType type, CancellationToken cancel, bool mapWan = false)
+    {
         Dictionary<string, Tensor> result = new(count, StringComparer.Ordinal);
-        foreach ((string key, TensorLocation location) in file.Inventory)
+        foreach ((string name, TensorLocation location) in file.Inventory)
         {
             cancel.ThrowIfCancellationRequested();
+            if (!name.StartsWith(prefix, StringComparison.Ordinal))
+                continue;
+            string key = name[prefix.Length..];
             if (location.DType != type || location.ByteLength != type.ComputeByteCount(location.Shape.ElementCount))
                 throw new InvalidDataException($"Invalid {type} tensor {key}.");
             string mapped = mapWan ? WanVideoCheckpointConverter.MapKey(key, fromOriginalNaming: true)
                 ?? throw new InvalidDataException($"Unexpected PixRenderer tensor {key}.") : key;
-            Tensor view = file.GetTensor(key);
+            Tensor view = file.GetTensor(name);
             _views.Add(view);
             if (mapWan && (view.Shape.Rank == 1 || mapped.EndsWith("scale_shift_table", StringComparison.Ordinal) ||
                 mapped is "role_embedding.weight" or "no_reference" or "no_structure"))
@@ -66,6 +93,8 @@ internal sealed class PixRendererWeights : IDisposable
             }
             result.Add(mapped, view);
         }
+        if (result.Count != count)
+            throw new InvalidDataException($"Expected {count} tensors with prefix '{prefix}' in {file.Source}.");
         return result;
     }
 
