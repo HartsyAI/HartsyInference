@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.562
+
+- Fixed exact context limits and removed an unused decode pass for CPU streaming in Hy4 Flash, Ling-3.3-flash and GLM-5.4.
+
 ## alpha.561
 
 - Added opt-in GLM-5.4 CPU text generation for local MXFP8 checkpoints with a host memory budget and a 512-token limit.

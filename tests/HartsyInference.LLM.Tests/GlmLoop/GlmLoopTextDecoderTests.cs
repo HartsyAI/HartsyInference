@@ -167,6 +167,7 @@ public sealed class GlmLoopTextDecoderTests
         File.WriteAllText(Path.Combine(path, "tokenizer_config.json"), """{"eos_token":"<end>"}""");
         File.WriteAllText(Path.Combine(path, "chat_template.jinja"), "{{ messages[0].content }}");
         using GlmLoopTextModel model = GlmLoopTextModel.Load(cpu, path, 64);
+        StreamedDecodeChecks.CheckUnretainedAndRetainedGeneration(model);
         int[] ids = model.Template.Encode(model.Tokenizer, [new("user", "2195")], addGenerationPrompt: true);
         Assert.Equal(new[] { 2, 1, 9, 5 }, ids);
         TextGenerationPipeline pipeline = new(model, model.Tokenizer, model.Template);

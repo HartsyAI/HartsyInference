@@ -137,6 +137,7 @@ public sealed class Hy4FlashTextModelTests(ITestOutputHelper output)
         {
             using CpuBackend backend = new();
             using Hy4FlashTextModel streamed = Hy4FlashTextModel.LoadStreamed(backend, dir, 16, 1L << 30);
+            StreamedDecodeChecks.CheckCapacity(streamed);
             TextGenerationPipeline pipeline = new(streamed.Generation, streamed.Tokenizer, streamed.Template);
             using RetainedSequence retained = new();
             GenerationRequest request = new()
