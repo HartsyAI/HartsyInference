@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.552
+
+- SheetSage2 corrects octave-high instrumental scores when the recording confirms the lower octave throughout.
+
 ## alpha.551
 
 - All CUDA kernels now build from source and ship precompiled in the CUDA package.
