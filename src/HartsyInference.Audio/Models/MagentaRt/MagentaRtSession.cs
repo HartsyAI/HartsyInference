@@ -34,10 +34,12 @@ public sealed class MagentaRtSession : IDisposable
     private readonly int[] _forcedCodes;
     private readonly float[] _discard;
     private readonly int _forcedSilenceFrames;
+    private readonly object _streamLock = new();
     private readonly object _controlLock = new();
     private Control _control;
     private Control? _frameControl;
     private bool _forcing;
+    private bool _faulted;
     private int _disposed;
 
     /// <summary>Starts a stream on <paramref name="backend"/> with <paramref name="model"/> and <paramref name="decoder"/>, which
@@ -136,7 +138,12 @@ public sealed class MagentaRtSession : IDisposable
     /// interleaved samples, and their codes (codebook-relative, frame-major) into <paramref name="codes"/> when it is not empty.</summary>
     public void Generate(int frames, Span<float> audio, Span<int> codes = default)
     {
-        ThrowIfDisposed();
+        lock (_streamLock) GenerateFrames(frames, audio, codes);
+    }
+
+    private void GenerateFrames(int frames, Span<float> audio, Span<int> codes)
+    {
+        CheckStream();
         ArgumentOutOfRangeException.ThrowIfNegative(frames);
         int perFrame = FrameSamples * Channels;
         if (audio.Length < (long)frames * perFrame)
@@ -145,17 +152,29 @@ public sealed class MagentaRtSession : IDisposable
         if (!codes.IsEmpty && codes.Length < (long)frames * Codebooks)
             throw new ArgumentException($"{frames} frames have {(long)frames * Codebooks} codes; the span holds {codes.Length}.",
                 nameof(codes));
-        for (int f = 0; f < frames; f++)
+        try
         {
-            Control control = Volatile.Read(ref _control);
-            FrameStarted?.Invoke(FramesGenerated, control.InputIds);
-            _forcing = FramesGenerated < _forcedSilenceFrames;
-            if (_forcing) _silence.CopyTo(_forcedCodes, 0);
-            Step(control, control.InputIds, audio.Slice(f * perFrame, perFrame));
-            if (!codes.IsEmpty) _codes.CopyTo(codes.Slice(f * Codebooks, Codebooks));
-            FramesGenerated++;
+            for (int f = 0; f < frames; f++)
+            {
+                Control control = Volatile.Read(ref _control);
+                if (FrameStarted is { } started)
+                {
+                    started(FramesGenerated, control.InputIds);
+                    ThrowIfDisposed();
+                }
+                _forcing = FramesGenerated < _forcedSilenceFrames;
+                if (_forcing) _silence.CopyTo(_forcedCodes, 0);
+                Step(control, control.InputIds, audio.Slice(f * perFrame, perFrame));
+                if (!codes.IsEmpty) _codes.CopyTo(codes.Slice(f * Codebooks, Codebooks));
+                FramesGenerated++;
+            }
+            if (frames > 0) RefreshPins();
         }
-        if (frames > 0) RefreshPins();
+        catch
+        {
+            _faulted = true;
+            throw;
+        }
     }
 
     /// <summary>Seeds the stream with known frames before generation (upstream's <c>prefill_state_from_tokens</c>):
@@ -163,7 +182,12 @@ public sealed class MagentaRtSession : IDisposable
     /// style masked, all but the last, which becomes the next frame's previous frame. Their audio is dropped.</summary>
     public void Prefill(ReadOnlySpan<int> codes)
     {
-        ThrowIfDisposed();
+        lock (_streamLock) PrefillFrames(codes);
+    }
+
+    private void PrefillFrames(ReadOnlySpan<int> codes)
+    {
+        CheckStream();
         if (FramesGenerated != 0)
             throw new InvalidOperationException("Prefill comes before the first generated frame.");
         int codebooks = Codebooks;
@@ -179,16 +203,24 @@ public sealed class MagentaRtSession : IDisposable
         int[] masked = new int[_model.Config.InputChannels];
         MagentaRtConditioning.Build(_model.Config, null, 0, control.Role, control.Guidance, masked);
         int frames = codes.Length / codebooks;
-        _forcing = true;
-        for (int s = 0; s < frames - 1; s++)
+        try
         {
-            ReadOnlySpan<int> frame = codes.Slice(s * codebooks, codebooks);
-            _state.PreviousFrame = Absolute(frame);
-            frame.CopyTo(_forcedCodes);
-            Step(control, masked, _discard);
+            _forcing = true;
+            for (int s = 0; s < frames - 1; s++)
+            {
+                ReadOnlySpan<int> frame = codes.Slice(s * codebooks, codebooks);
+                _state.PreviousFrame = Absolute(frame);
+                frame.CopyTo(_forcedCodes);
+                Step(control, masked, _discard);
+            }
+            _state.PreviousFrame = Absolute(codes.Slice((frames - 1) * codebooks, codebooks));
+            if (frames > 1) RefreshPins();
         }
-        _state.PreviousFrame = Absolute(codes.Slice((frames - 1) * codebooks, codebooks));
-        if (frames > 1) RefreshPins();
+        catch
+        {
+            _faulted = true;
+            throw;
+        }
     }
 
     /// <summary>Prefills <paramref name="frames"/> frames of the silent codes (upstream's <c>prefill_silence</c>, 550 frames by
@@ -204,8 +236,11 @@ public sealed class MagentaRtSession : IDisposable
     /// <summary>Frees the session's windows and decode state; the model and the decoder stay.</summary>
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        ReleaseState();
+        lock (_streamLock)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            ReleaseState();
+        }
     }
 
     // A different request can free unpinned activations between calls on this stream.
@@ -290,6 +325,14 @@ public sealed class MagentaRtSession : IDisposable
         {
             Volatile.Write(ref _control, change(_control));
         }
+    }
+
+    // A failed step can leave different windows at different positions. Only a new stream can resume safely.
+    private void CheckStream()
+    {
+        ThrowIfDisposed();
+        if (_faulted)
+            throw new InvalidOperationException("A frame failed during live music generation. Dispose this session and open a new one.");
     }
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);

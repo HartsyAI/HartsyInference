@@ -14,16 +14,26 @@ internal static class SinglePrecisionRope
     {
         int half = headDim / 2;
         Tensor cos = new(new TensorShape(1, headDim), DType.F32);
-        Tensor sin = new(new TensorShape(1, headDim), DType.F32);
-        Span<float> c = cos.AsSpan<float>();
-        Span<float> s = sin.AsSpan<float>();
-        for (int i = 0; i < half; i++)
+        Tensor? sin = null;
+        try
         {
-            float timescale = MathF.Pow(wavelength, 2f * i / headDim);
-            float radians = position / timescale;
-            c[i] = c[i + half] = (float)Math.Cos(radians);
-            s[i] = s[i + half] = (float)Math.Sin(radians);
+            sin = new Tensor(new TensorShape(1, headDim), DType.F32);
+            Span<float> c = cos.AsSpan<float>();
+            Span<float> s = sin.AsSpan<float>();
+            for (int i = 0; i < half; i++)
+            {
+                float timescale = MathF.Pow(wavelength, 2f * i / headDim);
+                float radians = position / timescale;
+                c[i] = c[i + half] = (float)Math.Cos(radians);
+                s[i] = s[i + half] = (float)Math.Sin(radians);
+            }
+            return (cos, sin);
         }
-        return (cos, sin);
+        catch
+        {
+            cos.Dispose();
+            sin?.Dispose();
+            throw;
+        }
     }
 }
