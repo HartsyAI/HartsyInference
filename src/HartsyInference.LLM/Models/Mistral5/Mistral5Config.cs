@@ -28,6 +28,10 @@ public sealed record Mistral5Config
     public required int IndexHeadSize { get; init; }
     /// <summary>The maximum number of selected positions.</summary>
     public required int IndexTopK { get; init; }
+    /// <summary>LayerNorm epsilon in the sparse indexer.</summary>
+    public required float IndexNormEpsilon { get; init; }
+    /// <summary>Whether the sparse indexer round-trips Q and K through FP8.</summary>
+    public required bool IndexUsesFp8 { get; init; }
     /// <summary>Query heads in the gated DeltaProduct mixer.</summary>
     public required int DeltaQueryHeads { get; init; }
     /// <summary>Value heads in the gated DeltaProduct mixer.</summary>
@@ -123,6 +127,8 @@ public sealed record Mistral5Config
             IndexHeads = Positive(sparse, "n_heads"),
             IndexHeadSize = Positive(sparse, "head_dim"),
             IndexTopK = Positive(sparse, "topk"),
+            IndexNormEpsilon = sparse.TryGetProperty("norm_eps", out JsonElement indexEps) ? Finite(indexEps, "norm_eps") : 1e-6f,
+            IndexUsesFp8 = !sparse.TryGetProperty("fp8_indexer", out JsonElement indexFp8) || indexFp8.GetBoolean(),
             DeltaQueryHeads = Positive(delta, "n_qk_heads"),
             DeltaValueHeads = Positive(delta, "n_v_heads"),
             DeltaQueryHeadSize = Positive(delta, "qk_head_dim"),
@@ -144,7 +150,7 @@ public sealed record Mistral5Config
         };
         if (config.ExpertsPerToken > config.Experts || config.AttentionHeads % config.KvHeads != 0
             || config.DeltaValueHeads % config.DeltaQueryHeads != 0 || config.NormEpsilon <= 0
-            || config.RouterScale <= 0 || config.FeedForwardClamp <= 0 || config.ResidualMaxForget is <= 0 or >= 1
+            || config.IndexNormEpsilon <= 0 || config.RouterScale <= 0 || config.FeedForwardClamp <= 0 || config.ResidualMaxForget is <= 0 or >= 1
             || config.DeltaDecayFloor is > 0)
         {
             throw new InvalidDataException("Invalid Mistral 5 decoder dimensions or coefficients.");

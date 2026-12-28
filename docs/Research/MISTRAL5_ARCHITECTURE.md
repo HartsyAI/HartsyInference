@@ -67,6 +67,14 @@ The first inference took 437.38 ms and 20 repeats took 403.91/556.85 ms median/p
 each call. PyTorch pre-expanded its FP8 weights and took 281.10 ms first and 67.34/101.18 ms median/p95.
 The 774.9 MiB process peak includes mapping and F32 temporaries. This is a reference with F32 activations.
 
-The model entry points, text decoding, Tekken integration, image tower, DSA, MoE residual scheduling and the embedded
+Nano slot 5's original NoPE MQA and sparse-indexer projection weights ran on CPU with a three-token fixture.
+The fixture reduces top-k to two so the last token excludes itself. PyTorch picked [0], [0,1], [0,1].
+The maximum error over 9,216 C# output values was 2.682e-7. A dense-causal negative control differed by
+0.12027. Three incremental calls and a three-token call produced the same output bits. The reference uses
+the 128-wide FP8 indexer round trip and a contiguous F32 main K/V cache. The official FP8 main cache is still open.
+C# first inference was 180.38 ms with 151.23/313.79 ms warm median/p95. PyTorch first was 71.15 ms and warm
+38.74/66.00 ms with pre-expanded weights. Process peak was 179.7 MiB.
+
+The model entry points, text decoding, Tekken integration, image tower, FP8 main cache, MoE residual scheduling and the embedded
 MTP drafter remain open. The trained Flash GDP mixer still needs parity on Flash weights. Neither release is
 advertised as runnable.
