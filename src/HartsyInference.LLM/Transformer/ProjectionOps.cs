@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.LLM.Transformer;
@@ -121,6 +122,32 @@ internal static class ProjectionOps
             sin.Dispose();
         }
         return (residentCos, residentSin);
+    }
+
+    /// <summary>Projects [tokens, hidden] into [tokens, vocabulary] on the host. The CPU linear widens
+    /// narrow float weights to F32, so limit the temporary copy to one vocabulary window at a time.</summary>
+    public static void ProjectHostHead(IBackend backend, Tensor logits, Tensor hidden, Tensor head, int windowRows)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(windowRows, 1);
+        int rows = checked((int)hidden.Shape[0]);
+        int width = checked((int)hidden.Shape[1]);
+        int vocabulary = checked((int)head.Shape[0]);
+        if (backend.Device != DeviceKind.Cpu || (head.DType != DType.BF16 && head.DType != DType.F16)
+            || vocabulary <= windowRows || head.LowRankAdjunct is not null || head.QuantInfo is not null)
+        {
+            ProjectHead(backend, logits, hidden, head, width, rows, lowVram: false);
+            return;
+        }
+
+        for (int start = 0; start < vocabulary;)
+        {
+            int count = Math.Min(windowRows, vocabulary - start);
+            using Tensor weight = head.SliceRows(start, count);
+            using Tensor result = new(new TensorShape(rows, count), DType.F32);
+            ProjectHead(backend, result, hidden, weight, width, rows, lowVram: false);
+            StridedCopies.ScatterAxis(backend, logits, result, axis: 1, start);
+            start += count;
+        }
     }
 
     /// <summary>Projects <paramref name="hidden"/> <c>[1, t, hidden]</c> through the lm_head <paramref name="headW"/> into <paramref name="logits"/>: the fused
