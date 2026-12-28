@@ -164,9 +164,10 @@ public sealed unsafe class T5TextEncoder : IDisposable
         int batch = tokenIds.Length;
         int seqLen = tokenIds[0].Length;
 
-        Tensor hidden = EmbeddingLookup(tokenIds, batch, seqLen);
-
-        Tensor? maskTensor = attentionMasks is not null ? BuildMaskTensor(attentionMasks, batch, seqLen) : null;
+        // Reuse one scope across layers. At most the hidden state, mask and two sets of Q/K/V overlap.
+        using TensorScratch scratch = new(8);
+        Tensor hidden = EmbeddingLookup(scratch, tokenIds, batch, seqLen);
+        Tensor? maskTensor = attentionMasks is not null ? BuildMaskTensor(scratch, attentionMasks, batch, seqLen) : null;
 
         // T5 v1.1: compute bias once and reuse across layers (cheaper, identical to diffusers).
         // UMT5: each layer has its own learned bias — fetched per block.
@@ -179,27 +180,26 @@ public sealed unsafe class T5TextEncoder : IDisposable
         {
             Tensor layerBias = sharedBias ?? _perLayerPositionBias![i].ComputeBias(seqLen);
             float qTau = qScale is { } qs && i >= qs.Min && i < qs.Max ? qs.Tau : 1f;
-            Tensor blockOutput = _blocks[i].Forward(backend, hidden, layerBias, maskTensor, qTau);
-            hidden.Dispose();
+            Tensor blockOutput = _blocks[i].ForwardTracked(scratch, backend, hidden, layerBias, maskTensor, qTau);
+            scratch.Release(hidden);
             hidden = blockOutput;
         }
 
-        maskTensor?.Dispose();
-
-        if (!applyFinalNorm) return hidden;
+        if (maskTensor is not null) scratch.Release(maskTensor);
+        if (!applyFinalNorm) return scratch.Detach(hidden);
 
         TensorShape outShape = new TensorShape(batch, seqLen, _config.DModel);
-        Tensor output = new Tensor(outShape, DType.F32);
+        Tensor output = scratch.New(outShape);
         backend.RmsNorm(output, hidden, _finalNormWeight!, _config.LayerNormEpsilon);
-        hidden.Dispose();
-        return output;
+        scratch.Release(hidden);
+        return scratch.Detach(output);
     }
 
     /// <summary>Looks up token embeddings from the embedding table.</summary>
-    private Tensor EmbeddingLookup(int[][] tokenIds, int batch, int seqLen)
+    private Tensor EmbeddingLookup(TensorScratch scratch, int[][] tokenIds, int batch, int seqLen)
     {
         TensorShape shape = new TensorShape(batch, seqLen, _config.DModel);
-        Tensor output = new Tensor(shape, DType.F32);
+        Tensor output = scratch.New(shape);
 
         float* embedPtr = (float*)_embedWeight!.DataPointer;
         float* outPtr = (float*)output.DataPointer;
@@ -223,10 +223,10 @@ public sealed unsafe class T5TextEncoder : IDisposable
     }
 
     /// <summary>Converts attention mask arrays to a [B, seqLen] float tensor.</summary>
-    private static Tensor BuildMaskTensor(int[][] masks, int batch, int seqLen)
+    private static Tensor BuildMaskTensor(TensorScratch scratch, int[][] masks, int batch, int seqLen)
     {
         TensorShape shape = new TensorShape(batch, seqLen);
-        Tensor tensor = new Tensor(shape, DType.F32);
+        Tensor tensor = scratch.New(shape);
         float* ptr = (float*)tensor.DataPointer;
 
         for (int b = 0; b < batch; b++)

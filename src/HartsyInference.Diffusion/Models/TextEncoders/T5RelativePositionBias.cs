@@ -65,8 +65,25 @@ public sealed unsafe class T5RelativePositionBias(int numBuckets, int maxDistanc
         // Look up bias values: output[h, q, k] = biasTable[bucket[q,k], h]
         TensorShape biasShape = new TensorShape(1, _numHeads, seqLen, seqLen);
         Tensor bias = new Tensor(biasShape, DType.F32);
+        try
+        {
+            FillBias(bias, bucketIndices, seqLen);
+        }
+        catch
+        {
+            bias.Dispose();
+            throw;
+        }
 
-        float* tablePtr = (float*)_biasTable.DataPointer;
+        Tensor? previous = _cachedBias;
+        _cachedBias = bias;
+        previous?.Dispose();
+        return bias;
+    }
+
+    private void FillBias(Tensor bias, int[] bucketIndices, int seqLen)
+    {
+        float* tablePtr = (float*)_biasTable!.DataPointer;
         float* outPtr = (float*)bias.DataPointer;
 
         for (int q = 0; q < seqLen; q++)
@@ -83,11 +100,6 @@ public sealed unsafe class T5RelativePositionBias(int numBuckets, int maxDistanc
                 }
             }
         }
-
-        _cachedBias?.Dispose();
-        _cachedBias = bias;
-
-        return bias;
     }
 
     /// <summary>Computes the relative position bucket index using T5's log-linear bucketing scheme. Matches HuggingFace transformers T5Attention._relative_position_bucket exactly.</summary>

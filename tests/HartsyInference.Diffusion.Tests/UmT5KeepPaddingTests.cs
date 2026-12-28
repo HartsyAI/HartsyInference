@@ -98,14 +98,8 @@ public sealed class UmT5KeepPaddingTests
         Dictionary<string, Tensor> weights = TinyWeights(seed: 63);
         try
         {
-            // Share the small fixture's checkpoint tables across blocks. Each umT5 block
-            // still owns its computed bias, even when the backing tables happen to alias.
-            Dictionary<string, Tensor> twoBlocks = new(weights);
-            foreach ((string key, Tensor value) in weights)
-                if (key.StartsWith("encoder.block.0.", StringComparison.Ordinal))
-                    twoBlocks[key.Replace("block.0.", "block.1.", StringComparison.Ordinal)] = value;
             using CpuBackend backend = new();
-            using T5TextEncoder encoder = Encoder(twoBlocks, layers: 2, perLayer: perLayer);
+            using T5TextEncoder encoder = Encoder(TwoBlocks(weights), layers: 2, perLayer: perLayer);
             using TensorFaultProbe probe = new();
             int buffers = perLayer ? 2 : 1;
             const long one = Heads * Length * Length * sizeof(float);
@@ -135,6 +129,75 @@ public sealed class UmT5KeepPaddingTests
             Assert.All(replaced, r => Assert.Equal(1, r.Disposals));
             Assert.Throws<ObjectDisposedException>(() => encoder.MissingPositionBiasBytes(Length));
             Assert.All(weights.Values, t => Assert.True(float.IsFinite(t.AsReadOnlySpan<float>()[0])));
+        }
+        finally
+        {
+            LongCatTestData.DisposeAll(weights);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, true, false)]
+    public void EveryFailedEncodeAllocationReleasesItsIntermediates(bool gated, bool perLayer, bool masked)
+    {
+        Dictionary<string, Tensor> weights = TinyWeights(seed: 71);
+        try
+        {
+            using CpuBackend backend = new();
+            Dictionary<string, Tensor> checkpoint = TwoBlocks(weights, gated);
+            int[][]? masks = masked ? [[1, 1, 1, 1]] : null;
+            int events;
+            float[] expected;
+            using (TensorFaultProbe baseline = new())
+            {
+                using T5TextEncoder encoder = Encoder(checkpoint, layers: 2, perLayer: perLayer, gated: gated);
+                using Tensor output = encoder.Encode(backend, [Full], masks);
+                events = baseline.Events;
+                encoder.Dispose();
+                Assert.Empty(baseline.Leaks(output));
+                expected = output.AsReadOnlySpan<float>().ToArray();
+            }
+            Assert.True(events > 0);
+            for (int at = 1; at <= events; at++)
+            {
+                using TensorFaultProbe probe = new() { FailAtEvent = at };
+                using T5TextEncoder encoder = Encoder(checkpoint, layers: 2, perLayer: perLayer, gated: gated);
+                Assert.Throws<InjectedTensorFault>(() => encoder.Encode(backend, [Full], masks));
+                if (at == events)
+                {
+                    // The final normalization failed after populating all biases. Retry on that same cache.
+                    Assert.Equal(0, encoder.MissingPositionBiasBytes(Length));
+                    using Tensor retry = encoder.Encode(backend, [Full], masks);
+                    Assert.Equal(expected, retry.AsReadOnlySpan<float>().ToArray());
+                }
+                encoder.Dispose();
+                Assert.Empty(probe.Leaks());
+            }
+            Assert.All(weights.Values, t => Assert.True(float.IsFinite(t.AsReadOnlySpan<float>()[0])));
+        }
+        finally
+        {
+            LongCatTestData.DisposeAll(weights);
+        }
+    }
+
+    [Fact]
+    public void ReturnedHiddenStateSurvivesEncoderDisposalAndMatchesTheNormalizedOutput()
+    {
+        Dictionary<string, Tensor> weights = TinyWeights(seed: 72);
+        try
+        {
+            using CpuBackend backend = new();
+            using T5TextEncoder encoder = Encoder(weights);
+            using TensorFaultProbe probe = new();
+            using Tensor hidden = encoder.EncodeAtLayer(backend, [Full, Padded], layerCount: 1, applyFinalNorm: false);
+            using Tensor normalized = encoder.Encode(backend, [Full, Padded]);
+            encoder.Dispose();
+            Assert.Empty(probe.Leaks(hidden, normalized));
+            using Tensor expected = new(hidden.Shape, DType.F32);
+            backend.RmsNorm(expected, hidden, weights["encoder.final_layer_norm.weight"], 1e-6f);
+            Assert.Equal(expected.AsReadOnlySpan<float>().ToArray(), normalized.AsReadOnlySpan<float>().ToArray());
         }
         finally
         {
@@ -247,15 +310,30 @@ public sealed class UmT5KeepPaddingTests
         }
     }
 
-    private static T5TextEncoder Encoder(Dictionary<string, Tensor> weights, int layers = Layers, bool perLayer = false)
+    private static T5TextEncoder Encoder(Dictionary<string, Tensor> weights, int layers = Layers, bool perLayer = false, bool gated = true)
     {
         T5TextEncoder encoder = new(new T5TextEncoderConfig
         {
             DModel = DModel, DFf = DFf, DKv = DKv, NumHeads = Heads, NumLayers = layers, VocabSize = Vocab,
             RelativeAttentionNumBuckets = Buckets, UsePerLayerPositionBias = perLayer,
+            GatedFeedForward = gated, UseReluActivation = !gated,
         });
         encoder.LoadWeights(weights);
         return encoder;
+    }
+
+    private static Dictionary<string, Tensor> TwoBlocks(Dictionary<string, Tensor> weights, bool gated = true)
+    {
+        // Aliased checkpoint tables still produce two independent cached biases on umT5.
+        Dictionary<string, Tensor> checkpoint = new(weights);
+        foreach ((string key, Tensor value) in weights)
+        {
+            if (!key.StartsWith("encoder.block.0.", StringComparison.Ordinal)) continue;
+            string name = gated ? key : key.Replace(".wi_0.", ".wi.", StringComparison.Ordinal);
+            checkpoint[name] = value;
+            checkpoint[name.Replace("block.0.", "block.1.", StringComparison.Ordinal)] = value;
+        }
+        return checkpoint;
     }
 
     /// <summary>The tensors the encoder reads for a one-layer gated umT5-shaped model (shared embedding table, one block, final norm).</summary>

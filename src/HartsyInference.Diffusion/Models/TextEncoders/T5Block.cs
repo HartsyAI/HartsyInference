@@ -94,6 +94,14 @@ public sealed unsafe class T5Block
     /// <summary>Forward pass: input [B, seqLen, dModel] + positionBias [1, numHeads, seqLen, seqLen] + optional attentionMask → output [B, seqLen, dModel].</summary>
     public unsafe Tensor Forward(IBackend backend, Tensor input, Tensor positionBias, Tensor? attentionMask, float qTau = 1f)
     {
+        using TensorScratch scratch = new(6);
+        return scratch.Detach(ForwardTracked(scratch, backend, input, positionBias, attentionMask, qTau));
+    }
+
+    /// <summary>Runs one block with borrowed inputs and leaves the output in the encoder's scratch scope.</summary>
+    internal Tensor ForwardTracked(TensorScratch scratch, IBackend backend, Tensor input, Tensor positionBias,
+        Tensor? attentionMask, float qTau)
+    {
         int batch = (int)input.Shape[0];
         int seqLen = (int)input.Shape[1];
         TensorShape hidShape = new TensorShape(batch, seqLen, _dModel);
@@ -102,11 +110,11 @@ public sealed unsafe class T5Block
 
         // --- Self-Attention sublayer ---
 
-        Tensor normed = new Tensor(hidShape, DType.F32);
+        Tensor normed = scratch.New(hidShape);
         backend.RmsNorm(normed, input, _attnNormWeight!, _eps);
 
         // Q, K, V projections (no bias) — weight shape: [heads·d_kv, dModel]
-        Tensor query = new Tensor(innerShape, DType.F32);
+        Tensor query = scratch.New(innerShape);
         backend.Linear(query, normed, _qWeight!, null);
         if (qTau != 1f)
         {
@@ -115,53 +123,55 @@ public sealed unsafe class T5Block
             long qn = query.Shape.ElementCount;
             for (long qi = 0; qi < qn; qi++) qp[qi] *= qTau;
         }
-        Tensor key = new Tensor(innerShape, DType.F32);
+        Tensor key = scratch.New(innerShape);
         backend.Linear(key, normed, _kWeight!, null);
-        Tensor value = new Tensor(innerShape, DType.F32);
+        Tensor value = scratch.New(innerShape);
         backend.Linear(value, normed, _vWeight!, null);
-        normed.Dispose();
+        scratch.Release(normed);
 
         // Reshape to multi-head: [B, seqLen, heads·d_kv] → [B, numHeads, seqLen, headDim]
         TensorShape mhShape = new TensorShape(batch, _numHeads, seqLen, _headDim);
-        Tensor queryMh = new Tensor(mhShape, DType.F32);
-        Tensor keyMh = new Tensor(mhShape, DType.F32);
-        Tensor valueMh = new Tensor(mhShape, DType.F32);
+        Tensor queryMh = scratch.New(mhShape);
+        Tensor keyMh = scratch.New(mhShape);
+        Tensor valueMh = scratch.New(mhShape);
 
         DiTUtils.ReshapeToMultiHead(queryMh, query, batch, seqLen, _numHeads, _headDim);
         DiTUtils.ReshapeToMultiHead(keyMh, key, batch, seqLen, _numHeads, _headDim);
         DiTUtils.ReshapeToMultiHead(valueMh, value, batch, seqLen, _numHeads, _headDim);
-        query.Dispose();
-        key.Dispose();
-        value.Dispose();
+        scratch.Release(query);
+        scratch.Release(key);
+        scratch.Release(value);
 
         // Attention: scores = Q @ K^T · scale + positionBias [+ attentionMask]
         // Build combined mask: positionBias + attentionMask
-        Tensor? combinedMask = BuildAttentionMask(positionBias, attentionMask, batch, seqLen);
+        Tensor combinedMask = BuildAttentionMask(scratch, positionBias, attentionMask, batch, seqLen);
 
         // T5 does not divide QK by sqrt(d_kv); the relative position bias carries the scale.
-        Tensor attnOut = _attention.AttendHeadMajorOperands(backend, queryMh, keyMh, valueMh, new AttentionCallContext { Bias = combinedMask });
-        // BuildAttentionMask's batch==1/no-mask fast path returns positionBias itself (not a copy) — that
-        // tensor is caller-owned (T5TextEncoder's shared or per-layer cache, reused across blocks/calls), so
-        // only dispose combinedMask when it's a distinct tensor this method actually allocated.
-        if (combinedMask is not null && !ReferenceEquals(combinedMask, positionBias))
-            combinedMask.Dispose();
+        Tensor attnOut = scratch.New(mhShape);
+        _attention.AttendHeadMajorOperands(backend, queryMh, keyMh, valueMh, new AttentionCallContext { Bias = combinedMask },
+            OperandOwnership.None, attnOut);
+        scratch.Release(queryMh);
+        scratch.Release(keyMh);
+        scratch.Release(valueMh);
+        // The unmasked single-item case borrows the encoder's cached position bias.
+        if (!ReferenceEquals(combinedMask, positionBias)) scratch.Release(combinedMask);
 
         // Reshape back: [B, numHeads, seqLen, headDim] → [B, seqLen, heads·d_kv]
-        Tensor merged = new Tensor(innerShape, DType.F32);
+        Tensor merged = scratch.New(innerShape);
         DiTUtils.ReshapeFromMultiHead(merged, attnOut, batch, seqLen, _numHeads, _headDim);
-        attnOut.Dispose();
+        scratch.Release(attnOut);
 
-        Tensor attnProjected = new Tensor(hidShape, DType.F32);
+        Tensor attnProjected = scratch.New(hidShape);
         backend.Linear(attnProjected, merged, _oWeight!, null);
-        merged.Dispose();
+        scratch.Release(merged);
 
-        Tensor attnResidual = new Tensor(hidShape, DType.F32);
+        Tensor attnResidual = scratch.New(hidShape);
         backend.Add(attnResidual, input, attnProjected);
-        attnProjected.Dispose();
+        scratch.Release(attnProjected);
 
         // --- FFN sublayer ---
 
-        Tensor ffnNormed = new Tensor(hidShape, DType.F32);
+        Tensor ffnNormed = scratch.New(hidShape);
         backend.RmsNorm(ffnNormed, attnResidual, _ffnNormWeight!, _eps);
 
         Tensor gated;
@@ -171,20 +181,20 @@ public sealed unsafe class T5Block
             int dFf = (int)_wi0Weight!.Shape[0]; // wi_0 is [dFf, dModel]
             TensorShape ffShape = new TensorShape(batch, seqLen, dFf);
 
-            Tensor gateProj = new Tensor(ffShape, DType.F32);
+            Tensor gateProj = scratch.New(ffShape);
             backend.Linear(gateProj, ffnNormed, _wi0Weight!, null);
-            Tensor linearProj = new Tensor(ffShape, DType.F32);
+            Tensor linearProj = scratch.New(ffShape);
             backend.Linear(linearProj, ffnNormed, _wi1Weight!, null);
-            ffnNormed.Dispose();
+            scratch.Release(ffnNormed);
 
-            Tensor gateActivated = new Tensor(ffShape, DType.F32);
+            Tensor gateActivated = scratch.New(ffShape);
             backend.Gelu(gateActivated, gateProj);
-            gateProj.Dispose();
+            scratch.Release(gateProj);
 
-            gated = new Tensor(ffShape, DType.F32);
+            gated = scratch.New(ffShape);
             backend.Mul(gated, gateActivated, linearProj);
-            gateActivated.Dispose();
-            linearProj.Dispose();
+            scratch.Release(gateActivated);
+            scratch.Release(linearProj);
         }
         else
         {
@@ -193,30 +203,30 @@ public sealed unsafe class T5Block
             int dFf = (int)_wiWeight!.Shape[0]; // wi is [dFf, dModel]
             TensorShape ffShape = new TensorShape(batch, seqLen, dFf);
 
-            Tensor proj = new Tensor(ffShape, DType.F32);
+            Tensor proj = scratch.New(ffShape);
             backend.Linear(proj, ffnNormed, _wiWeight!, null);
-            ffnNormed.Dispose();
+            scratch.Release(ffnNormed);
 
-            gated = new Tensor(ffShape, DType.F32);
+            gated = scratch.New(ffShape);
             if (_useReluActivation) backend.LeakyRelu(gated, proj, 0f); // slope=0 → ReLU
             else backend.Gelu(gated, proj);
-            proj.Dispose();
+            scratch.Release(proj);
         }
 
-        Tensor ffnOutput = new Tensor(hidShape, DType.F32);
+        Tensor ffnOutput = scratch.New(hidShape);
         backend.Linear(ffnOutput, gated, _woWeight!, null);
-        gated.Dispose();
+        scratch.Release(gated);
 
-        Tensor output = new Tensor(hidShape, DType.F32);
+        Tensor output = scratch.New(hidShape);
         backend.Add(output, attnResidual, ffnOutput);
-        attnResidual.Dispose();
-        ffnOutput.Dispose();
+        scratch.Release(attnResidual);
+        scratch.Release(ffnOutput);
 
         return output;
     }
 
     /// <summary>Builds combined attention mask from position bias and optional padding mask. Position bias is additive to attention scores. Padding mask uses large negative values for masked positions.</summary>
-    private Tensor? BuildAttentionMask(Tensor positionBias, Tensor? attentionMask, int batch, int seqLen)
+    private Tensor BuildAttentionMask(TensorScratch scratch, Tensor positionBias, Tensor? attentionMask, int batch, int seqLen)
     {
         if (attentionMask is null)
         {
@@ -226,7 +236,7 @@ public sealed unsafe class T5Block
 
             // Expand [1, H, S, S] to [B, H, S, S] by copying
             TensorShape maskShape = new TensorShape(batch, _numHeads, seqLen, seqLen);
-            Tensor expanded = new Tensor(maskShape, DType.F32);
+            Tensor expanded = scratch.New(maskShape);
             float* srcPtr = (float*)positionBias.DataPointer;
             float* dstPtr = (float*)expanded.DataPointer;
             int singleBatchSize = _numHeads * seqLen * seqLen;
@@ -242,7 +252,7 @@ public sealed unsafe class T5Block
         // attentionMask is [B, seqLen] with 1=attend, 0=mask
         // Convert to [B, 1, 1, seqLen] with 0=attend, -1e9=mask, then add to position bias
         TensorShape combinedShape = new TensorShape(batch, _numHeads, seqLen, seqLen);
-        Tensor combined = new Tensor(combinedShape, DType.F32);
+        Tensor combined = scratch.New(combinedShape);
 
         float* biasPtr = (float*)positionBias.DataPointer;
         float* maskPtr = (float*)attentionMask.DataPointer;
