@@ -54,7 +54,22 @@ Both attempts had an 8 GiB private-memory guard and a 10 GiB free-commit floor. 
 
 The subsequent CPU projection changes apply to the release's plain BF16 head. For one row the old cast alone was 1,644,167,168 bytes. The new 8,192-row slice widens 67,108,864 bytes. Its native output is 32,768 bytes. The copied hidden input takes 8,192 bytes, and the managed and adapter logits each take 802,816 bytes. The resulting 68,755,456-byte private minimum matched the real header preview. The forecast listed 822,083,584 mapped bytes separately and returned Unknown for the full job. A scaled FP8 head instead requires the full F32 matrix during CPU projection. Its F32 block grid is validated before slot replacement.
 
-Fixture checks compare tiled F16 and BF16 results bit for bit with a full projection, including a short final slice. They cover a failing second tile and lease release, dense and sparse cache growth, reset, batch output and invalid headers. The alternating real checkpoint comparison requires four new worker launches. A busy-machine preflight did not launch any worker.
+Fixture checks compare tiled F16 and BF16 results bit for bit with a full projection, including a short final slice. They cover a failing second tile and lease release, dense and sparse cache growth, reset, batch output and invalid headers. The first busy-machine preflight launched no worker. The later completed comparison follows.
+
+### Maxwell CPU alternating comparison on December 28 UTC
+
+Main `f0f702850` and branch `98833146f` ran in fresh Windows CLI processes with .NET 10 Release builds and 257 matching PTX files. Each used the local 38,588,885,068-byte Maxwell-V1.0-Flash FP8 checkpoint, logical processors 4 and 6, 29 input tokens and an eight-token greedy budget with thinking disabled. CUDA was hidden. Windows applied the same external 9 GiB working-set limit and 8 GiB private commit limit to both builds. All four replies matched the expected single byte `4` and ended with `stop`. One output token gives no sustained decode rate.
+
+| Arm | Initial free RAM / commit GiB | Minimum free RAM / commit GiB | Peak working set B | Job peak private B | Sampled private B | First token s | Wall s | CPU s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Main 1 | 23.95 / 34.69 | 13.65 / 32.40 | 9,663,750,144 | 1,984,241,664 | 1,984,204,800 | 529.193 | 570.641 | 193.578 |
+| Branch 1 | 23.28 / 34.38 | 13.76 / 33.63 | 9,663,750,144 | 419,299,328 | 419,254,272 | 525.218 | 602.532 | 195.078 |
+| Main 2 | 23.85 / 35.02 | 13.63 / 32.40 | 9,663,750,144 | 1,986,859,008 | 1,986,854,912 | 482.456 | 526.016 | 193.281 |
+| Branch 2 | 24.04 / 35.15 | 12.10 / 31.80 | 9,663,750,144 | 419,311,616 | 419,278,848 | 421.802 | 512.328 | 197.812 |
+
+The Windows job peak fell by 1,492.45 and 1,494.93 MiB (78.9% in each pair). The projection-only calculation predicted 1,503.97 MiB saved. Process peaks include the surrounding allocations and saved 11.52 and 9.04 MiB less. Both builds reached the working-set ceiling with mapped pages. The host forecast remains a lower bound. Sampling targeted 120 ms with a maximum gap of 141 ms.
+
+Wall time increased by 31.891 seconds in the first pair and decreased by 13.688 seconds in the second. File caches stayed intact. Other disk activity resumed after the quiet preflight and an unrelated test process was visible toward the end of the last run. The job counters do not reliably measure mapped reads. These comparisons establish a private memory saving and output agreement on this input. They do not establish a speedup.
 
 ### IndexTTS 2.5 on December 28 UTC
 
