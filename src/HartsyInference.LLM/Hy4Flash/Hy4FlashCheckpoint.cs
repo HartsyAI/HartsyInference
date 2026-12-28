@@ -67,6 +67,26 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
         return ReadStack(name, expert);
     }
 
+    /// <summary>Reject malformed packed stacks at model load, before any routing decision.</summary>
+    internal void RequirePackedStack(string name, int experts, int rows, int columns)
+    {
+        string key = Hy4FlashWeightMap.StoredKey(Config, name);
+        if (!_set.Inventory.TryGetValue(key, out TensorLocation? weight) || weight.DType != DType.I32
+            || columns % Hy4FlashWeightMap.ValuesPerWord != 0
+            || weight.Shape != new TensorShape(experts, rows, columns / Hy4FlashWeightMap.ValuesPerWord))
+            throw new InvalidDataException($"Expected packed I32 '{key}' for [{experts}, {rows}, {columns}].");
+        PackedScales(Hy4FlashWeightMap.ScaleKey(Config, name), weight.Shape, columns);
+    }
+
+    private TensorLocation PackedScales(string scaleKey, TensorShape shape, long columns)
+    {
+        const int group = Hy4FlashWeightMap.GroupSize;
+        TensorShape grid = new(shape[0], shape[1], (columns + group - 1) / group);
+        if (!_set.Inventory.TryGetValue(scaleKey, out TensorLocation? scales) || scales.DType != DType.BF16 || scales.Shape != grid)
+            throw new InvalidDataException($"Expected BF16 scales '{scaleKey}' of shape {grid}.");
+        return scales;
+    }
+
     private Tensor ReadStack(string name, int? expert)
     {
         string key = Hy4FlashWeightMap.StoredKey(Config, name);
@@ -84,10 +104,7 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
         {
             if (weight.DType != DType.I32) throw new InvalidDataException($"Expected I32 packed words for '{key}'.");
             string scaleKey = Hy4FlashWeightMap.ScaleKey(Config, name);
-            const int group = Hy4FlashWeightMap.GroupSize;
-            TensorShape grid = new(shape[0], shape[1], (columns + group - 1) / group);
-            if (!_set.Inventory.TryGetValue(scaleKey, out TensorLocation? scales) || scales.DType != DType.BF16 || scales.Shape != grid)
-                throw new InvalidDataException($"Expected BF16 scales '{scaleKey}' of shape {grid}.");
+            TensorLocation scales = PackedScales(scaleKey, shape, columns);
             using Tensor packed = Slice(key, weight, expert);
             using Tensor scale = Slice(scaleKey, scales, expert);
             using Tensor factors = ProjectionOps.EnsureF32(scale);
@@ -186,7 +203,8 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
             using Tensor matrix = _set.ReadTensor(name);
             return Fp8BlockF32Codec.Dequantize(matrix, scaleTensor);
         }
-        using Tensor scale = ProjectionOps.EnsureF32(scaleTensor);
+        using Tensor? widened = scaleTensor.DType == DType.F32 ? null : ProjectionOps.EnsureF32(scaleTensor);
+        Tensor scale = widened ?? scaleTensor;
 
         long[] dims = new long[location.Shape.Rank];
         for (int i = 0; i < dims.Length; i++) dims[i] = location.Shape[i];

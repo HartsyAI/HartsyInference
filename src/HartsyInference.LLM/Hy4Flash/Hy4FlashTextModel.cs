@@ -10,8 +10,8 @@ namespace HartsyInference.LLM.Hy4Flash;
 
 /// <summary>Everything the Text path needs to run a Hy4 Flash directory: the generation model, the tokenizer from the checkpoint's <c>tokenizer.json</c>, and the
 /// chat template from its <c>chat_template.jinja</c> (a file without one gets a completion template).</summary>
-/// <remarks>The host reference loads every weight as F32 in host memory, so only checkpoints up to <see cref="MaxHostWeightBytes"/> load; the released 220B
-/// checkpoint is refused by name. Owns the generation model and the checkpoint it reads.</remarks>
+/// <remarks>The host reference computes in F32 and streams mixed INT4 experts. Only checkpoints up to <see cref="MaxHostWeightBytes"/> load.
+/// The released checkpoints exceed that limit. Owns the generation model and the checkpoint it reads.</remarks>
 public sealed class Hy4FlashTextModel : IHostReferenceTextModel
 {
     /// <summary>Largest checkpoint the host reference loads (its safetensors bytes). The tiny test checkpoints are well under it.</summary>
@@ -56,8 +56,8 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
         Hy4FlashConfig.Load(Path.Combine(directory, "config.json"));
         long bytes = WeightBytes(directory);
         if (bytes > maxWeightBytes)
-            throw new HartsyInferenceException($"'{directory}' holds {bytes / (1 << 20)} MiB of weights. The Hy4 Flash host reference loads every weight as F32 in host "
-                + $"memory and runs only checkpoints up to {maxWeightBytes / (1 << 20)} MiB; the released checkpoints need the device path, which is not built.");
+            throw new HartsyInferenceException($"'{directory}' holds {bytes / (1 << 20)} MiB of weights. The Hy4 Flash host reference "
+                + $"runs only checkpoints up to {maxWeightBytes / (1 << 20)} MiB; the released checkpoints need the device path.");
         if (!File.Exists(Path.Combine(directory, "tokenizer.json")))
             throw new HartsyInferenceException($"'{directory}' has no tokenizer.json, which the Hy4 Flash Text path needs to build its prompt.");
     }

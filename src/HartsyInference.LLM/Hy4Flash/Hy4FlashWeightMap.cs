@@ -42,7 +42,7 @@ public static class Hy4FlashWeightMap
     /// <summary>Scale key for a logical model weight.</summary>
     internal static string ScaleKey(Hy4FlashConfig config, string name) => name + (config.IsMixedInt4 ? MixedScaleSuffix : ScaleSuffix);
 
-    /// <summary>Whether the stored key is a scale rather than a model parameter (including the non-quantized hyper-connection scales).</summary>
+    /// <summary>Whether a stored key is a quantization companion. Hyper-connection scales remain model parameters.</summary>
     internal static bool IsCompanion(Hy4FlashConfig config, string key) => config.IsMixedInt4
         ? key.EndsWith(".weight_scale", StringComparison.Ordinal)
             || (Classify(key) == Hy4FlashWeightClass.RoutedExperts && key.EndsWith(MixedScaleSuffix, StringComparison.Ordinal))

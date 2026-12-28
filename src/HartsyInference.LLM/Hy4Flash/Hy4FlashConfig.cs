@@ -173,7 +173,7 @@ public sealed record Hy4FlashConfig
     /// <summary>End-of-sequence id (<c>text_config.eos_token_id</c>).</summary>
     public int? EosTokenId { get; init; }
 
-    /// <summary>Quantisation method of the weights (text config for Hy4 FP8, top level for Hy4.1 INT4), or null for an unquantised checkpoint.</summary>
+    /// <summary>Quantisation method (text config for Hy4 FP8, top level for Hy4.1 INT4), or null for dense weights.</summary>
     public string? QuantMethod { get; init; }
 
     /// <summary>Quantisation format (<c>fmt</c>).</summary>
@@ -267,7 +267,8 @@ public sealed record Hy4FlashConfig
         if (root.TryGetProperty("quantization_config", out JsonElement profile) && profile.ValueKind != JsonValueKind.Null)
         {
             HfConfigFields q = top.Object("quantization_config");
-            if (quantMethod is not null || q.OptionalString("quant_method") != "compressed-tensors" || q.OptionalString("format") != "mixed-precision")
+            if (quantMethod is not null || q.OptionalString("quant_method") != "compressed-tensors"
+                || q.OptionalString("format") != "mixed-precision")
                 throw Bad("Expected a single compressed-tensors mixed-precision profile.");
             quantMethod = "compressed-tensors";
             quantFormat = "mixed-precision";
