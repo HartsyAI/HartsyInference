@@ -1,4 +1,7 @@
+using System.Diagnostics;
 using System.Text.Json;
+using HartsyInference.Tests;
+using Xunit.Abstractions;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.LLM.ChatTemplates;
@@ -7,6 +10,7 @@ using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.Engine.Services;
 
@@ -14,7 +18,7 @@ namespace HartsyInference.Engine.Tests.Services;
 
 /// <summary>The Hy4 Flash Text path at the loader: a directory is probed as a Hugging Face checkpoint, recognised as a host reference family, and loaded as a
 /// <see cref="Hy4FlashTextModel"/>; the refusals name the file or the size. The directory is a tiny synthetic checkpoint built from the reference dump.</summary>
-public sealed class Hy4FlashTextPathTests : IDisposable
+public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "hartsy-hy4-text-" + Guid.NewGuid().ToString("N"));
 
@@ -175,6 +179,95 @@ public sealed class Hy4FlashTextPathTests : IDisposable
         Assert.Contains("num_hidden_layers", ex.Message, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task StreamedBudget_IsCheckedBeforeEviction()
+    {
+        string dir = Synthetic();
+        EngineOptions options = new() { Hy4FlashStreamingBudgetBytes = 1024 };
+        await RefusalKeepsTheLoadedModel(dir, "Insufficient host memory", options);
+        Assert.Throws<HartsyInferenceException>(() => Hy4FlashHostPlanner.Plan(dir, 12L << 30, 1024));
+    }
+
+    [Fact]
+    public async Task BoundedLayerStreaming_MatchesTheDefaultTextService()
+    {
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        TextRequest request = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "Hello" }],
+            Device = "cpu",
+            Temperature = 0,
+            MaxTokens = 4,
+        };
+        using InferenceEngine streamed = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 8L << 30 });
+        using InferenceEngine resident = new("cpu");
+        TextResult expected = await resident.Text.GenerateAsync(spec, request);
+        TextResult actual = await streamed.Text.GenerateAsync(spec, request);
+        TextDeviceSlot slot = ((TextService)streamed.Text).EnsureSlot("cpu");
+        Assert.True(Assert.IsType<Hy4FlashTextModel>(slot.HostReference).Streaming);
+        Assert.NotNull(slot.ResidencyPlan);
+        Assert.Equal(expected.Text, actual.Text);
+        Assert.Equal(expected.Reasoning, actual.Reasoning);
+    }
+
+    [Fact]
+    public async Task RawTokenStreaming_ReportsFiniteScoresForGreedyDecode()
+    {
+        await GreedyDecode(Synthetic(), [1]);
+    }
+
+    [RealWeightsFact("HARTSY_HY41_INT4_INDEX")]
+    [Trait("Category", "Integration")]
+    public async Task ReleasedInt4_StreamsTwoGreedyTokensFromBos()
+    {
+        await GreedyDecode(ReleasedDirectory(), [120000]);
+    }
+
+    [RealWeightsFact("HARTSY_HY41_INT4_INDEX")]
+    [Trait("Category", "Integration")]
+    public async Task ReleasedInt4_StreamsShortCompletion()
+    {
+        // "The quick brown" encoded by the released tokenizer with no chat template.
+        await GreedyDecode(ReleasedDirectory(), [802, 5466, 19405]);
+    }
+
+    private static string ReleasedDirectory()
+    {
+        string index = Environment.GetEnvironmentVariable("HARTSY_HY41_INT4_INDEX")!;
+        return Path.GetDirectoryName(Path.GetFullPath(index))!;
+    }
+
+    private async Task GreedyDecode(string directory, int[] prompt)
+    {
+        ModelSpec spec = new() { Requested = directory, Modality = Modality.Text, LocalPath = directory };
+        TextRequest request = new()
+        {
+            Messages = [],
+            RawTokenIds = prompt,
+            Device = "cpu",
+            Temperature = 0,
+            MaxTokens = 2,
+            ReturnTokenScores = true,
+        };
+        using InferenceEngine engine = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 12L << 30 });
+        Stopwatch timer = Stopwatch.StartNew();
+        TextResult result = await engine.Text.GenerateAsync(spec, request);
+        timer.Stop();
+        using Process process = Process.GetCurrentProcess();
+        output.WriteLine($"Wall {timer.Elapsed.TotalSeconds:F3}s, prefill {result.PrefillMilliseconds:F2} ms, decode {result.DecodeMilliseconds:F2} ms");
+        output.WriteLine($"Test host peak working set {process.PeakWorkingSet64} bytes, output {JsonSerializer.Serialize(result.Text)}");
+        Assert.Equal(prompt.Length, result.PromptTokens);
+        Assert.NotNull(result.TokenScores);
+        output.WriteLine($"Token scores {JsonSerializer.Serialize(result.TokenScores)}");
+        Assert.Equal(2, result.TokenScores.Count);
+        Assert.All(result.TokenScores, static score =>
+        {
+            Assert.True(float.IsFinite(score.LogProb));
+            Assert.Equal(score.TopTokenId, score.TokenId);
+        });
+    }
+
     // A sparse-looking weights file just over the host limit: the size is what is refused, so its contents need not be a model.
     private string Oversize()
     {
@@ -192,7 +285,7 @@ public sealed class Hy4FlashTextPathTests : IDisposable
     }
 
     // The loaded model must survive a refused load: the slot keeps its backend and the path it was loaded from.
-    private async Task RefusalKeepsTheLoadedModel(string dir, string expected)
+    private async Task RefusalKeepsTheLoadedModel(string dir, string expected, EngineOptions? options = null)
     {
         ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
         TextRequest request = new()
@@ -202,7 +295,7 @@ public sealed class Hy4FlashTextPathTests : IDisposable
             Temperature = 0,
             MaxTokens = 1,
         };
-        using InferenceEngine engine = new("cpu");
+        using InferenceEngine engine = new("cpu", options);
         TextService text = (TextService)engine.Text;
         TextDeviceSlot slot = text.EnsureSlot("vulkan:0");
         CpuBackend previous = new();

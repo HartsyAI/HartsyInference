@@ -74,7 +74,11 @@ public sealed class Hy4FlashLayer : IDisposable
     public Action<string, float[]>? Trace { get; set; }
 
     /// <summary>A fresh cache for this layer: latent rows, and the indexer's token keys on an indexed layer.</summary>
-    public DsaAttentionState CreateState(int capacity) => new(capacity, AttentionSettings(_cfg, Index), _cfg.LayerKinds[Index] == Hy4FlashLayerKind.Indexed ? _cfg.IndexHeadDim : 0);
+    public DsaAttentionState CreateState(int capacity) => CreateState(_cfg, Index, capacity);
+
+    /// <summary>Allocates sequence state without loading any of the layer's weights.</summary>
+    internal static DsaAttentionState CreateState(Hy4FlashConfig config, int index, int capacity) =>
+        new(capacity, AttentionSettings(config, index), config.LayerKinds[index] == Hy4FlashLayerKind.Indexed ? config.IndexHeadDim : 0);
 
     /// <summary>Runs the layer on <paramref name="stream"/> (<c>[tokens, hc, hidden]</c>) in place.</summary>
     public void Forward(float[] stream, int tokens, int startPos, DsaAttentionState state)
@@ -216,11 +220,14 @@ public sealed class Hy4FlashLayer : IDisposable
             [m + "shared_expert.down_proj.weight"] = Own(source.Read(m + "shared_experts.down_proj.weight")),
         };
         MoeFeedForward moe = new(MoeSettings(_cfg), _cfg.HiddenSize, lowVram: false);
-        if (source is Hy4FlashCheckpoint { Config.IsMixedInt4: true } checkpoint)
+        if (source is Hy4FlashCheckpoint checkpoint && (checkpoint.Streaming || checkpoint.Config.IsMixedInt4))
         {
             string gateName = m + "experts.gate_up_proj", downName = m + "experts.down_proj";
-            checkpoint.RequirePackedStack(gateName, _cfg.NRoutedExperts, 2 * _cfg.MoeIntermediateSize, _cfg.MoeHiddenSize);
-            checkpoint.RequirePackedStack(downName, _cfg.NRoutedExperts, _cfg.MoeHiddenSize, _cfg.MoeIntermediateSize);
+            if (checkpoint.Config.IsMixedInt4)
+            {
+                checkpoint.RequirePackedStack(gateName, _cfg.NRoutedExperts, 2 * _cfg.MoeIntermediateSize, _cfg.MoeHiddenSize);
+                checkpoint.RequirePackedStack(downName, _cfg.NRoutedExperts, _cfg.MoeHiddenSize, _cfg.MoeIntermediateSize);
+            }
             moe.LoadStreamedExperts(w, p, ex => checkpoint.ReadExpert(gateName, ex), ex => checkpoint.ReadExpert(downName, ex));
             return moe;
         }

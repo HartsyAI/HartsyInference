@@ -40,6 +40,18 @@ public sealed class Hy4FlashWeightMapTests
         Assert.Equal(Tensors(variant).Count, coverage.Keys.Total);
     }
 
+    [Theory]
+    [InlineData("v41")]
+    [InlineData("v41-int4")]
+    public void StreamingPlan_ChargesOnlyTheLiveExpertAndLayer(string variant)
+    {
+        Hy4FlashStreamingProfile profile = Hy4FlashStreamingProfile.Measure(Config(variant), Tensors(variant), 16384);
+        Assert.Equal(27L << 20, profile.ExpertWorkingBytes);
+        Assert.True(profile.ExpertBytes > 70_000_000_000);
+        Assert.True(profile.EngramBytes > 120_000_000_000);
+        Assert.Equal(4_198_790_148L, profile.WorkingSetBytes);
+    }
+
     [Fact]
     public void MixedProfile_RejectsTheWrongGroupSizeOrStorageLayout()
     {

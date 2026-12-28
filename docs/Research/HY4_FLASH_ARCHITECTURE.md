@@ -125,8 +125,40 @@ The host reference widens the weights to F32 and uses F32 activations. It does n
 
 The router groups tokens per selected expert. The mixed checkpoint reader uses byte offsets into each selected expert's two matrices
 and scales, releasing them after that group. A gate/up and down pair occupies 27 MiB decoded. Weight traffic still reaches
-roughly 2.39 GB per decode token for 41 layers with 16 active experts and no host cache. The other projections still need a placement
-plan and the released checkpoint remains outside the host reference's 1 GiB safety limit.
+roughly 2.39 GB of INT4 expert reads per decode token for 41 layers with 16 active experts and no host cache.
+That estimate excludes dense layer and output head reads. The released checkpoint exceeds the resident 1 GiB safety limit.
+
+### Opt-in CPU text streaming
+
+Set `EngineOptions.Hy4FlashStreamingBudgetBytes` before constructing the engine, for example `12L << 30`, then load a local
+Hugging Face model directory through the text service. Null retains resident loading and its 1 GiB checkpoint limit.
+The text-only route omits the vision tower and continuous batching. It uses F32 computations with one active sequence.
+The decoder processes at most 64 prefill rows per forward, releases each layer after use and reads the output head in
+tiles of up to 4,096 rows. Selected experts use the same byte-range path for BF16, block FP8 and packed INT4.
+The engine maps embeddings and Engram tables by row. Engram projection weights remain resident.
+
+`Hy4FlashStreamingProfile` checks every shard header before eviction and estimates a single full 16,384-token context.
+For each pinned Hy4.1 variant the estimate is 3.91 GiB, plus 4 GiB of headroom. The planner checks the lower of the
+configured budget and detected free RAM. This estimate excludes file-cache pages and caller-owned output buffers.
+It is an admission estimate. Peak RSS, throughput and quality of the complete released checkpoints remain unmeasured.
+
+The pinned INT4 snapshot needs 215,391,813,524 bytes for 132 shards. Verify the LFS SHA-256 values and keep the
+full snapshot on fast local storage. One uncached single-row forward reads 8.17 GB of dense layers, 2.39 GB of
+expert weights (16 of 512 pairs in each of 41 layers), the 0.74 GB head and a few embedding and Engram rows.
+Two greedy output tokens from a single input therefore need about 22.62 GB of logical reads plus initial loads.
+A 64-row prefill can touch every expert and reach 85.53 GB in a single chunk. OS caching affects physical reads.
+
+For a CPU smoke test on an idle host, set `HARTSY_HY41_INT4_INDEX` to the complete snapshot's
+`model.safetensors.index.json` and run `ReleasedInt4_StreamsTwoGreedyTokensFromBos` alone in Engine.Tests with
+detailed console logging. It uses a 12 GiB host budget and raw BOS id 120000 to exercise prefill and decode.
+Use `ReleasedInt4_StreamsShortCompletion` to extend the three-token prompt “The quick brown”.
+Compare first and repeat runs for token ids, finite scores, wall time and test-process peak working set.
+
+The optional tokenizer test expects `HARTSY_HY41_TOKENIZER` to name the pinned `tokenizer.json` with its companion
+`tokenizer_config.json`. The two releases use identical blobs. The head test expects `HARTSY_HY41_HEAD_SLICE`
+to point to a stand-alone safetensors file of the first 4,099 BF16 rows of `lm_head.weight` from the BF16 release,
+with `text_config.vocab_size` reduced to 4,099 in a copy of `config.json` alongside the file.
+SHA-256 of the 25,184,256 payload bytes is `f9255dcbde4989dd1fd8a0e5879f5d81ca2d24c82abfd68a1c35314b1a3dd8ab`.
 
 ## Shared pieces other models can use
 
