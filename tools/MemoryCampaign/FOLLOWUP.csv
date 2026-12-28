@@ -198,7 +198,9 @@ streaming,case-8B044C471A86E89D,Vision,depthpro2-s,,,completed,completed,6437,26
 additional,case-1FA1AF1CB42E6B58,Vision,dinov2,,,unexecuted,host-unavailable,,,7664357376,30985375744
 additional,case-EB0A47ECCCB8BC84,Vision,dinov2,,,unexecuted,completed,61829,1320783872,25383333888,45200879616
 idle,case-4CA98C726D1A1291,Vision,dinov2,,,unexecuted,host-unavailable,,,13000454144,31813701632
+day27y-dinov3copy,case-9D4764B10D342801,Vision,dinov3-vitl16,,,failed,completed,17204,1280012288,22024077312,42990247936
 dinov3,case-871C9A984CC0F27E,Vision,dinov3-vitl16,,,failed,completed,21010,1275502592,6848258048,17508954112
+day27y-rmbgcopy,case-FB16A8D97A69B5DD,Vision,rmbg,,,completed,completed,24847,1535569920,22332895232,43474092032
 ab9u-branch1,case-20FDD238FC23A5FA,Vision,yolo11,,,completed,completed,3105,103129088,14751068160,32745017344
 ab9u-branch2,case-20FDD238FC23A5FA,Vision,yolo11,,,completed,completed,1311,2789376,14788014080,33195458560
 rvc10z,case-0284AA1B0B538C40,VoiceConvert,rvc,,withheld,completed,completed,18721,1207771136,11007766528,28602306560
