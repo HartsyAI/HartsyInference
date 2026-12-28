@@ -18,7 +18,7 @@ public sealed class DeFormerWiringTests
         StemSeparatorInfo model = Assert.Single(ModelCatalog.StemSeparators, item => item.Id == id);
         Assert.Equal("deformer", model.Family);
         Assert.Equal(44100, model.SampleRate);
-        Assert.Equal(id + ".pt", Assert.Single(model.CheckpointFiles));
+        Assert.Equal(new[] { id + ".safetensors", id + ".pt" }, model.CheckpointFiles);
         Assert.Equal("drums,bass,vocals,piano,ac_guitar,e_guitar,wind,pitched_perc,keys,sitar,sfx,strings", string.Join(",", model.Sources));
         string missing = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), model.CheckpointFiles[0]);
         ModelSpec spec = new() { Requested = "deformer:" + id, Modality = Modality.Fx, LocalPath = missing };
@@ -30,6 +30,28 @@ public sealed class DeFormerWiringTests
         await Assert.ThrowsAsync<ArgumentException>(() => engine.Fx.SeparateAsync(spec, Request with { LookaheadFrames = 2 }));
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => engine.Fx.SeparateAsync(spec, Request with { Overlap = double.NaN }));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.Fx.SeparateAsync(spec, Request, new CancellationToken(true)));
+    }
+
+    /// <summary>A renamed file with the expected size still needs to match the published digest.</summary>
+    [Fact]
+    public void RejectWrongContentForKnownExportSize()
+    {
+        using InferenceEngine engine = new("cpu");
+        StemSeparatorInfo model = ModelCatalog.StemSeparators.Single(item => item.Id == "deformer_s");
+        string path = Path.GetTempFileName();
+        try
+        {
+            using (FileStream stream = File.OpenWrite(path))
+            {
+                stream.SetLength(184081160);
+            }
+            InvalidDataException error = Assert.Throws<InvalidDataException>(() => engine.Fx.SeparateLocal(model, path, [0], [0]));
+            Assert.Contains("SHA-256", error.Message);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     [Fact]

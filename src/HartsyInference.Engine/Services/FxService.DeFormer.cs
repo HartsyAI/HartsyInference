@@ -34,7 +34,7 @@ public sealed partial class FxService
             throw new ArgumentException("LookaheadFrames applies to voice-isolator-realtime only.", nameof(request));
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
         {
-            throw new FileNotFoundException("DeFormer requires a locally supplied .pt checkpoint (CC BY-NC 4.0).", path);
+            throw new FileNotFoundException("DeFormer requires a local .safetensors or .pt checkpoint (CC BY-NC 4.0).", path);
         }
         (float[] left, float[] right) = AudioClipCodec.DecodeStereo(request.Audio, variant.SampleRate);
         if (left.Length == 0) throw new ArgumentException("The audio to separate decoded to no samples.", nameof(request));

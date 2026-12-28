@@ -1,15 +1,17 @@
 # DeFormer stereo separation
 
-The local FX service reads the original [DeFormer checkpoints](https://huggingface.co/facebook/DeFormer/tree/5e8783ca563f997dc697bc10c0241a1e42d63ee7) under CC BY-NC 4.0. Check your permission for the intended use. Packages include neither the weights nor an automatic downloader. The loader verifies the byte count and SHA-256 before opening the model tensor dictionary with the safe PyTorch reader.
+The local FX service reads the original [DeFormer checkpoints](https://huggingface.co/facebook/DeFormer/tree/5e8783ca563f997dc697bc10c0241a1e42d63ee7) under CC BY-NC 4.0. Check your permission for the intended use. Packages include neither the weights nor an automatic downloader. The loader verifies the byte count and SHA-256 before opening the model tensor dictionary with the corresponding loader. The Hartsy safetensors files contain only the FP32 tensors from the release `model` dictionary, preserving every tensor name, shape and bit (385 for S and 517 for M).
 
 | Model | File | Bytes | SHA-256 |
 | --- | --- | ---: | --- |
 | S | deformer_s.pt | 184163829 | b29e871046261030f0d8a589d7d5f6db57b5779897cd9c0c4ede0c9f18dd2718 |
+| S | deformer_s.safetensors | 184081160 | 5f714a325c6203063590fa7da1ca8a4fbf872c2c594c7abdf2fd4d68d9068855 |
+| M | deformer_m.safetensors | 609997256 | 90bcc58bb99b35badee981a64f4ead06ebdcf261f164adbf1733e3557a777be3 |
 | M | deformer_m.pt | 610106807 | 71e7349625f591af13ecfb2a6dee3411f80609be7066bb278826ef0952d6f7ae |
 
 ## Running with local files
 
-Use `hartsy fx separate clip.wav -m deformer:deformer_s --model-path /absolute/path/deformer_s.pt -b cuda -o output`. For M change both the variant and the file. On the HTTP server, send a POST to `/v1/native/fx/separate` with an absolute path on the server and the input WAV encoded in base64.
+Use `hartsy fx separate clip.wav -m deformer:deformer_s --model-path /absolute/path/deformer_s.safetensors -b cuda -o output`. For M change both the variant and the file. On the HTTP server, send a POST to `/v1/native/fx/separate` with an absolute path on the server and the input WAV encoded in base64.
 
 ```json
 {
