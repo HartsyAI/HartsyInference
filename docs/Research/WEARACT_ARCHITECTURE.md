@@ -37,8 +37,9 @@ indices 5, 6, 7, 8, 8, 8, 8, 8 and emits four frames. RGB and latent indices are
   on later blocks. These match the explicit indices in FlowMatchDmdScheduler. Only token time is truncated.
   The [wrapper](https://github.com/TaobaoTmall-AlgorithmProducts/WearAct/blob/a66095ecdbc322cd8526295cbc9ad4a220c0ad63/demo/third_party/wan_src/utils/wan_wrapper.py#L341-L372)
   uses the full shifted sigma in double precision for the clean estimate, rounding once to the latent dtype.
-- Supply independent initial and intermediate noise streams across the clip, seeded with the requested seed
-  and seed plus one respectively. Apply [fresh noise](https://github.com/TaobaoTmall-AlgorithmProducts/WearAct/blob/a66095ecdbc322cd8526295cbc9ad4a220c0ad63/demo/third_party/wan_src/utils/scheduler.py#L14-L43)
+- Supply independent Torch-compatible initial and intermediate noise streams across the clip, seeded with the
+  requested seed and seed plus one respectively. Draw in frame-major order and BF16-round before converting to
+  the engine's channel-major F32 layout. Apply [fresh noise](https://github.com/TaobaoTmall-AlgorithmProducts/WearAct/blob/a66095ecdbc322cd8526295cbc9ad4a220c0ad63/demo/third_party/wan_src/utils/scheduler.py#L14-L43)
   only between steps. Commit the last clean result once per block without the source tokens.
 
 ## Remaining checks

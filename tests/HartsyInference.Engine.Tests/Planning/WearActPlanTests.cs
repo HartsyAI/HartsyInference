@@ -1,6 +1,8 @@
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
 using HartsyInference.Video.Encoding;
 using Xunit;
 
@@ -68,5 +70,19 @@ public sealed class WearActPlanTests
             138, 156, 70, 151, 179, 30, 164, 202, 62,
             191, 93, 164, 204, 116, 4, 217, 139, 36,
         }, WearActImagePreprocessing.FitDriver(image, 3, 4));
+    }
+
+    [Fact]
+    public void NoiseDrawFollowsTorchFrameOrderAndBfloatRounding()
+    {
+        using Tensor output = new(new TensorShape([1L, 2, 3, 1, 1]), DType.F32);
+        WearActModels.DrawNoise(output, shape =>
+        {
+            Assert.Equal(new TensorShape([1L, 3, 2, 1, 1]), shape);
+            Tensor noise = new(shape, DType.F32);
+            new float[] { 1.001f, 2.002f, 3.003f, -4.004f, 5.005f, 6.006f }.CopyTo(noise.AsSpan<float>());
+            return noise;
+        }, CancellationToken.None);
+        Assert.Equal(new float[] { 1, 3, 5, 2, -4, 6 }, output.AsReadOnlySpan<float>().ToArray());
     }
 }

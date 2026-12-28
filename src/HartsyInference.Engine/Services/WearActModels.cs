@@ -8,6 +8,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Recipes.Video;
@@ -133,8 +134,8 @@ internal sealed class WearActModels(IBackend backend, string checkpoint, string 
         using WanVideoTransformer model = new(Config);
         model.LoadWeights(WanVideoCheckpointConverter.Convert(weights.Weights, weights.Header.Metadata).Transformer);
 
-        NumpyRandomState initial = new((uint)seed);
-        NumpyRandomState intermediate = new(unchecked((uint)seed + 1u));
+        Func<TensorShape, Tensor> initial = CreateNoiseStream(seed);
+        Func<TensorShape, Tensor> intermediate = CreateNoiseStream((long)seed + 1);
         List<Tensor> parts = new(plan.Blocks);
         try
         {
@@ -156,17 +157,35 @@ internal sealed class WearActModels(IBackend backend, string checkpoint, string 
             finally { foreach (Tensor part in parts) part.Dispose(); }
         }
 
-        void DrawInitial(Tensor target, CancellationToken token)
-        {
-            token.ThrowIfCancellationRequested();
-            initial.FillStandardNormal(target.AsSpan<float>());
-        }
+        void DrawInitial(Tensor target, CancellationToken token) => DrawNoise(target, initial, token);
 
-        void DrawIntermediate(Tensor target, CancellationToken token)
+        void DrawIntermediate(Tensor target, CancellationToken token) => DrawNoise(target, intermediate, token);
+    }
+
+    private Func<TensorShape, Tensor> CreateNoiseStream(long seed)
+    {
+        if (backend.LaunchLimits is GpuLaunchLimits limits)
         {
-            token.ThrowIfCancellationRequested();
-            intermediate.FillStandardNormal(target.AsSpan<float>());
+            TorchCudaNoise.Geometry geometry = new(limits.MultiprocessorCount, limits.MaxThreadsPerMultiprocessor);
+            return new TorchCudaNoise.Stream(seed, geometry).Randn;
         }
+        return new TorchCompatibleNoise.Stream(seed).Randn;
+    }
+
+    /// <summary>Draw in WearAct's frame-major order and preserve BF16 rounding before the host sampler.</summary>
+    internal static void DrawNoise(Tensor target, Func<TensorShape, Tensor> draw, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        int channels = (int)target.Shape[1], frames = (int)target.Shape[2];
+        int height = (int)target.Shape[3], width = (int)target.Shape[4];
+        using Tensor frameMajor = draw(new TensorShape([1L, frames, channels, height, width]));
+        Span<float> values = frameMajor.AsSpan<float>();
+        for (int i = 0; i < values.Length; i++)
+        {
+            values[i] = BFloat16Bits.ToFloat(BFloat16Bits.FromFloat(values[i]));
+        }
+        using Tensor channelMajor = Vae3dLayout.FromFrames(frameMajor, 1, channels, frames, height, width);
+        channelMajor.AsReadOnlySpan<float>().CopyTo(target.AsSpan<float>());
     }
 
     private BlockStreamingScope PlaceDenoiser(WearActPlan plan, int references, WanVideoTransformer model)
