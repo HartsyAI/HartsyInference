@@ -22,8 +22,12 @@ public sealed record DsaAttentionWeights
     public required Tensor QB { get; init; }
 
     /// <summary><c>kv_b_proj</c>: key/value latent to <c>Heads * (QkNopeDim + VDim)</c>, each head's key rows before its value rows.
-    /// The layer folds it into per-head absorption matrices once at construction.</summary>
+    /// The layer folds it into per-head absorption matrices once at construction. When <see cref="ValueExpansion"/>
+    /// is present, supply the already absorbed F32 key matrix <c>[heads, nope, kvRank]</c> instead.</summary>
     public required Tensor KvB { get; init; }
+
+    /// <summary>Optional precomputed F32 value expansion <c>[heads, kvRank, valueDim]</c>.</summary>
+    public Tensor? ValueExpansion { get; init; }
 
     /// <summary><c>wo_b</c>: <c>Heads * VDim</c> to the hidden width.</summary>
     public required Tensor WoB { get; init; }

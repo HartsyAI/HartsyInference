@@ -60,3 +60,12 @@ Compare numerically across different CPU implementations.
 The Hartsy layer load and expansion took 3140 ms separately. Concurrent machine load varied, so these are
 observed times for one layer, without a controlled throughput comparison. See the
 [parity record](../Checklists/PARITY_VERIFICATION.md).
+
+## Sparse attention and routing checks
+
+Use all attention tensors from layer 7 and the layer-4 gate and selection bias. Reference source, quantization and
+F32 tolerances are the same as for layer 0. Exercise the released 2048-token selection budget and a reduced
+four-token budget over thirteen rows so a complete block must be dropped. The smaller budget is a test override.
+Compare all attention output values with cosine similarity ≥ 0.99999 and maximum absolute error ≤ 0.001,
+require identical selected expert IDs for the 8-of-512 route and expert weights within 0.00001.
+Neither check is an end-to-end generation test.
