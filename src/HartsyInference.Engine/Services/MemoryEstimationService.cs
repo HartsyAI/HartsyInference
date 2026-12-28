@@ -755,7 +755,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             if (loaded.DeviceKey == device &&
                 TextDeviceSlot.SameModelPath(loaded.ModelPath, path))
             {
-                if (PreviewPrefetchRefusal(loaded.Placement, input, tier) is { } refusal) return refusal;
+                if (service.PreviewWarmPrefetchRefusal(loaded, input) is { } rejected)
+                    return FitFromPlacement(IncludeRefusedCandidate(rejected, input), tier);
                 TextService.ValidateReuse(loaded.Placement, input.Memory ?? new MemoryPolicy(), input);
                 return FitFromPlacement(TextPlacementProbe.IncludeCpuRejection(service.PreviewLoaded(loaded, input), input.CpuRejection), tier);
             }
@@ -800,14 +801,18 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     {
         if (input.Memory?.Prefetch != "on") return null;
         TextPlacement rejected = ExpertOffloadSetup.CheckPrefetch(plan, input.Memory, autoCandidate: true);
-        if (!rejected.PrefetchRejected) return null;
+        return rejected.PrefetchRejected ? FitFromPlacement(IncludeRefusedCandidate(rejected, input), tier) : null;
+    }
+
+    private static TextPlacement IncludeRefusedCandidate(TextPlacement rejected, TextRequest input)
+    {
         string primary = rejected.Devices[0];
         TextPlacementCandidate current = TextPlacementCandidate.Capture(primary, rejected);
         List<TextPlacementCandidate> probes = [.. input.AutoCandidates];
         int index = probes.FindIndex(candidate => candidate.Primary == primary);
         if (index < 0) probes.Add(current);
         else probes[index] = current;
-        return FitFromPlacement(rejected with { AutoCandidates = probes.AsReadOnly() }, tier);
+        return rejected with { AutoCandidates = probes.AsReadOnly() };
     }
 
     /// <summary>A placement as a fit: one GPU and a split are both full-speed residency; expert offload works but runs part of the

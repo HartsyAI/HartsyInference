@@ -76,8 +76,8 @@ public sealed partial class TextService
         return run with
         {
             Feasible = false,
-            Reason = $"Qwen4 needs {needed:N0} context tokens including attention padding. The loaded placement covers {reserved:N0} "
-                + "under the VRAM limit or reserve. Unload the model and resubmit this request to plan the longer context.",
+            Reason = $"Qwen4 needs {needed:N0} context tokens including attention padding. The loaded placement reserves {reserved:N0}. "
+                + "Unload the model and resubmit this request to plan the longer context.",
         };
     }
 
@@ -192,9 +192,11 @@ public sealed partial class TextService
     }
 
     private static TextPlacement Qwen4RunContext(TextDeviceSlot slot, SsmLanguageModel ssm, Qwen4SsmModel model,
-        TextPlacement loaded, TextRequest request, bool preview, List<MemoryClaim> claims)
+        TextPlacement loaded, TextRequest request, bool preview, List<MemoryClaim> claims, bool requireLive = false)
     {
-        if (request.Memory?.ConstrainsVram != true || loaded.Mode == TextPlacementMode.Cpu) return loaded;
+        if (loaded.Mode == TextPlacementMode.Cpu) return loaded;
+        // An unsupported prefetch request still needs a new snapshot, even without a hard VRAM cap.
+        if (request.Memory?.ConstrainsVram != true && !(preview && requireLive)) return loaded;
         TextPlacement run = Qwen4ReuseContextForAdmission(loaded, request, ssm.Tokenizer, ssm.Template,
             model.ContextWindow, model.Trunk.ReservedContextTokens, preview, out IReadOnlyList<int>? prompt);
         if (!run.Feasible || prompt is null) return run;
@@ -225,7 +227,7 @@ public sealed partial class TextService
                 model.Trunk.PendingParameterBytes(first, end)));
         }
         long? commit = HostMemoryInfo.AvailableCommitBytes();
-        run = ForecastQwen4Run(run, stages, request.Memory.VramReserveBytes ?? 0, MemoryReservation.Available("commit", commit));
+        run = ForecastQwen4Run(run, stages, request.Memory?.VramReserveBytes ?? 0, MemoryReservation.Available("commit", commit));
         if (run.Feasible)
         {
             for (int i = 0; i < room.Length; i++)

@@ -55,6 +55,66 @@ public sealed class TextPrefetchPreviewTests
     }
 
     [Fact]
+    public void WarmRefusalUsesNewPromptAndIncrementalBudgetsButKeepsTheAttachedCache()
+    {
+        const long GiB = 1L << 30;
+        LoadedModelPlacement slot = new("cuda:1", "existing.gguf", SmallCache);
+        TextRequest input = Request with
+        {
+            Device = "cuda:1", RawTokenIds = [1, 2, 3, 4], MaxTokens = 128,
+            Memory = Required with { VramReserve = "2GiB" },
+        };
+        TextPlacement refreshed = Assert.IsType<TextPlacement>(TextService.WarmPrefetchRefusal(slot, input,
+            (resident, work, live) =>
+            {
+                Assert.True(live);
+                Assert.Same(slot, resident);
+                Assert.Same(input, work);
+                TextPlacement context = TextService.CheckQwen4Context(resident.Placement, work.RawTokenIds!.Count,
+                    work.MaxTokens, 8192, 1024);
+                TextPlacement run = TextService.ForecastQwen4Run(context, [new(250, 50, 80, 5 * GiB)],
+                    work.Memory!.VramReserveBytes!.Value, 630);
+                return TextService.ForecastQwen4Copies(run with { ExpertHostBudgetBytes = 100 }, 75, 805, 630, 0, run.CommitBytes);
+            }));
+        MemoryFit fit = Assert.IsType<MemoryFit>(MemoryEstimationService.PreviewPrefetchRefusal(refreshed, input, VramTier.Auto));
+        Assert.Equal(MemoryFitVerdict.Unknown, fit.Verdict);
+        Assert.Equal(4, fit.Placement!.PromptTokens);
+        Assert.Equal(128, fit.Placement.MaxNewTokens);
+        Assert.Equal(SmallCache.ExpertBudgetBytes, fit.Placement.ExpertBudgetBytes);
+        Assert.False(fit.Placement.CanPrefetchExperts);
+        TextPlacementCandidate current = Assert.Single(fit.Placement.AutoCandidates);
+        Assert.False(current.Feasible);
+        Assert.False(current.AssumedContext);
+        Assert.Equal(1024, current.ContextTokens);
+        Assert.Equal(25, current.HostRequiredBytes);
+        Assert.Equal(805, current.HostAvailableBytes);
+        Assert.Equal(305, current.CommitBytes);
+        Assert.Equal(630, current.CommitAvailableBytes);
+        TextDeviceBudget stage = Assert.Single(current.DeviceBudgets!);
+        Assert.Equal(2 * GiB + 280, stage.RequiredBytes);
+        Assert.Equal(5 * GiB, stage.AvailableBytes);
+        Assert.Equal(2 * GiB, stage.ReserveBytes);
+        Assert.Equal(4096, slot.Placement.ContextTokens);
+    }
+
+    [Fact]
+    public void BusyWarmRefusalCannotReportThePreviousRequestsReadings()
+    {
+        LoadedModelPlacement slot = new("cuda:1", "existing.gguf", SmallCache);
+        TextPlacement rejected = Assert.IsType<TextPlacement>(TextService.WarmPrefetchRefusal(slot, Request,
+            (resident, _, _) => resident.Placement with { Feasible = false, TelemetryMissing = true, Reason = "Busy." }));
+        Assert.True(rejected.PrefetchRejected);
+        Assert.True(rejected.TelemetryMissing);
+        Assert.Null(rejected.HostAvailableBytes);
+        Assert.Null(rejected.DeviceBudgets);
+        Assert.Null(rejected.CommitAvailableBytes);
+        Assert.Null(rejected.ContextTokens);
+        Assert.Contains("Busy", rejected.Reason);
+        Assert.Null(TextService.WarmPrefetchRefusal(slot, Request with { Memory = new() { Prefetch = "off" } },
+            (_, _, _) => throw new InvalidOperationException("Unexpected probe.")));
+    }
+
+    [Fact]
     public void ForcedSplitRetainsTheSelectedRanksAndLayerCuts()
     {
         TextRequest input = Request with { Placement = "split", Device = "cuda:1+cuda:0" };

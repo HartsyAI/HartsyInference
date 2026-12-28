@@ -25,10 +25,40 @@ public sealed partial class TextService
     internal TextPlacement PreviewLoaded(LoadedModelPlacement loaded, TextRequest request) =>
         PreviewLoadedCore(loaded, request) with { AutoCandidates = request.AutoCandidates };
 
-    private TextPlacement PreviewLoadedCore(LoadedModelPlacement loaded, TextRequest request)
+    /// <summary>The attached cache decides prefetch support. The current prompt, policy and live room
+    /// determine the cost even when the request cannot run. Never substitute a different cold placement.</summary>
+    internal TextPlacement? PreviewWarmPrefetchRefusal(LoadedModelPlacement loaded, TextRequest request) =>
+        request.Memory?.Prefetch == "on" ? WarmPrefetchRefusal(loaded, request, PreviewLoadedCore) : null;
+
+    internal static TextPlacement? WarmPrefetchRefusal(LoadedModelPlacement loaded, TextRequest request,
+        Func<LoadedModelPlacement, TextRequest, bool, TextPlacement> preview)
+    {
+        TextPlacement rejected = ExpertOffloadSetup.CheckPrefetch(loaded.Placement, request.Memory, autoCandidate: true);
+        if (!rejected.PrefetchRejected) return null;
+        TextPlacement current = preview(loaded, request, true);
+        if (!current.Feasible && (current.TelemetryMissing || ReferenceEquals(current.DeviceBudgets, loaded.Placement.DeviceBudgets)))
+        {
+            // Busy slots and early context refusals cannot supply a new budget. Drop the load-time readings.
+            return rejected with
+            {
+                RequiredBytes = 0, AvailableBytes = 0, DeviceBudgets = null, TelemetryMissing = true,
+                HostRequiredBytes = null, HostAvailableBytes = null, HostPeakPhase = null,
+                CommitBytes = 0, CommitAvailableBytes = null, AutoCandidates = request.AutoCandidates,
+                ContextTokens = null, PromptTokens = null, MaxNewTokens = request.MaxTokens, AssumedContext = true,
+                Reason = $"{rejected.Reason} {current.Reason}",
+            };
+        }
+        return current with
+        {
+            Feasible = false, PrefetchRejected = true, Reason = rejected.Reason, AutoCandidates = request.AutoCandidates,
+            CanPrefetchExperts = rejected.CanPrefetchExperts, ExpertBudgetBytes = rejected.ExpertBudgetBytes,
+        };
+    }
+
+    private TextPlacement PreviewLoadedCore(LoadedModelPlacement loaded, TextRequest request, bool requireLive = false)
     {
         TextPlacement plan = loaded.Placement;
-        if (plan.Hybrid is null && plan.Transformer is null && !HasQwen4Copies(plan) && request.Memory?.ConstrainsVram != true
+        if (!requireLive && plan.Hybrid is null && plan.Transformer is null && !HasQwen4Copies(plan) && request.Memory?.ConstrainsVram != true
             && !(request.CacheWeightCasts.HasValue && plan.Qwen4PrefillBytes > 0))
             return plan with { Reason = $"Already loaded. {plan.Reason}" };
         if (!_slots.TryGetValue(loaded.DeviceKey, out TextDeviceSlot? slot) || !slot.Lock.Wait(0))
@@ -43,8 +73,11 @@ public sealed partial class TextService
                 {
                     plan = ReuseQwen4Casts(slot, plan, request, preview: true);
                     if (!plan.Feasible) return plan;
-                    plan = Qwen4RunContext(slot, ssm, model, plan, request, preview: true, claims);
+                    if (requireLive && (!HasTransformerWork(request) || LastImage(request) is not null))
+                        return NoProfile();
+                    plan = Qwen4RunContext(slot, ssm, model, plan, request, preview: true, claims, requireLive);
                 }
+                else if (requireLive) return NoProfile();
                 if (!plan.Feasible) return plan;
                 if (HasQwen4Copies(plan))
                     return Qwen4CopyPlan(slot, plan, request.Memory, claims.Count > 0 ? plan.CommitBytes : 0, out _, out _);
@@ -66,6 +99,11 @@ public sealed partial class TextService
         {
             slot.Lock.Release();
         }
+
+        TextPlacement NoProfile() => plan with
+        {
+            Feasible = false, TelemetryMissing = true, Reason = "No current text workload forecast is available.",
+        };
 
         TextPlacement Unavailable() => plan with
         {

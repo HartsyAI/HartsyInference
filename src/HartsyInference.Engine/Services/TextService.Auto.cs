@@ -128,6 +128,8 @@ public sealed partial class TextService
     {
         if (!_slots.TryGetValue(key, out TextDeviceSlot? slot) || !TextDeviceSlot.SameModelPath(slot.LoadedPath, path) || slot.PlannedPlacement is not { } loaded)
             return PreviewSlot(key, path, request, autoCandidate: true);
+        LoadedModelPlacement resident = new(key, path, loaded);
+        if (PreviewWarmPrefetchRefusal(resident, request) is { } rejected) return rejected;
         try
         {
             ValidateReuse(loaded, policy, request);
@@ -138,7 +140,7 @@ public sealed partial class TextService
         }
         if (slot.Scheduler is not null && ScheduledRouteAllowed(request, LastImage(request) is not null))
             return loaded;
-        TextPlacement current = PreviewLoaded(new LoadedModelPlacement(key, path, loaded), request);
+        TextPlacement current = PreviewLoaded(resident, request);
         // An active scheduler, or a slot whose model is changing, cannot supply a stable snapshot. Avoid
         // creating another copy for a transient busy signal. The caller still performs normal admission.
         return current.TelemetryMissing && (slot.HasLeases || slot.Lock.CurrentCount == 0 || !ReferenceEquals(slot.PlannedPlacement, loaded))
