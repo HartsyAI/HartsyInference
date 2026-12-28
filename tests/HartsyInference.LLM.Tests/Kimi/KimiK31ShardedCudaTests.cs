@@ -3,8 +3,8 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Cuda;
 using HartsyInference.LLM.Kimi;
+using HartsyInference.LLM.Tests.Parity;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace HartsyInference.LLM.Tests.Kimi;
 
@@ -18,21 +18,18 @@ public sealed class KimiK31ShardedCudaTests : IDisposable
 
     private static readonly int[] Tokens = [4, 4, 9, 0, 13, 7];
 
-    private readonly ITestOutputHelper _output;
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "hartsy-kimi-cuda-" + Guid.NewGuid().ToString("N"));
-
-    public KimiK31ShardedCudaTests(ITestOutputHelper output) => _output = output;
 
     public void Dispose()
     {
         if (Directory.Exists(_dir)) Directory.Delete(_dir, recursive: true);
     }
 
-    [Fact]
+    [CudaFact(devices: 2)]
     [Trait("Category", "GpuIntegration")]
     public void TwoRanks_CudaShardedCheckpoint_MatchesTheCpuLogits() => Run(2, KimiSyntheticCheckpoint.ShardedConfig);
 
-    [Fact]
+    [CudaFact(devices: 2)]
     [Trait("Category", "GpuIntegration")]
     public void TwoRanks_PeerAccessDisabled_UsesHostStagingAndMatchesTheCpuLogits()
     {
@@ -40,14 +37,12 @@ public sealed class KimiK31ShardedCudaTests : IDisposable
         Run(2, KimiSyntheticCheckpoint.ShardedConfig, requireHost: true);
     }
 
-    [Fact]
+    [CudaFact(devices: 8)]
     [Trait("Category", "GpuIntegration")]
     public void EightRanks_CudaShardedCheckpoint_MatchesTheCpuLogits() => Run(8, KimiSyntheticCheckpoint.ShardedEightConfig);
 
     private void Run(int ranks, KimiK31Config config, bool requireHost = false)
     {
-        if (!CudaContext.IsAvailable()) { _output.WriteLine("SKIPPED: CUDA unavailable"); return; }
-        if (CudaContext.GetDeviceCount() < ranks) { _output.WriteLine($"SKIPPED: needs {ranks} physical GPUs."); return; }
         KimiSyntheticCheckpoint.WriteSharded(_dir, config, shardFiles: 3, packedExperts: true, bf16Dense: true);
 
         float[] reference;
