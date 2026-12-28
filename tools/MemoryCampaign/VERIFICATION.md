@@ -61,6 +61,10 @@ peak in this comparison. They do not increase the executed model count.
 
 The CPU Qwen35 dense and MoE fixtures each contain one recurrent layer and one attention layer. The KV descriptors held zero host bytes before the first call. Two tokens materialized 4,096 bytes for 32 rows of K and V on the attention layer. The recurrent layer did not allocate K or V. Its state tensors appeared alongside the original state arrays. Mixed F16 and F32 projector fixtures measured the bytes held by owned tensors during splitting and after teardown. The eager projector follows the trunk upload. Its split scratch is gone before the first token.
 
+With a 9,000-token prompt, a simulated CUDA device that supports F16 KV accepts exactly 9,216 rows at 32,768 bytes each. The F32 variant requires another 288 MiB per copy and fails on that same budget. The Vulkan case stays F32. A small CPU generation separately checks the projected cache precision against the actual dtype and capacity reported for the loaded model. No physical GPU or full-size Qwen3.6 execution is implied.
+
+The opt-in text RAM sweep skips the selected path, named deployments, scheduler slots, outstanding leases and explicit keep requests. Tests exercise lock contention, cancellation while acquiring secondary device gates, a free reading rising to the exact threshold, and a warm keep request followed by explicit unload. The CPU loader releases an idle mixed-attention model and can reuse its slot.
+
 Model-free Vulkan cases exercise the heap ceiling, the combined physical limit, Windows commit, optional cast retention and reuse. A one-byte deficit in the shared pool refuses the plan even if each component alone would fit. These cases use simulated devices. They provide no hardware peak or throughput measurement.
 
 CPU SenseNova Loop tests use three physical layers visited twice. Each attention visit allocates its own KV, and four linear visits allocate state. The tests compare the forecast with the distinct native weight allocations for both two and four residual streams, reset the model, compare logits and verify disposal. A separate tiny generation checks cold and warm admission. Invalid streams, overflowing loop counts and conflicting recurrent masks fail during header inspection. CPU tests also check separate and tied half-precision heads, widened trunk projections and a decode peak after cache growth. The simulated Vulkan tests cover output scales in either descriptor order.
@@ -76,6 +80,24 @@ A missing first-open inventory initially left the CPU callback unset. A new regr
 The tiny file-backed Whisper tests load F16 and F32 weights and check the native and mapped counters immediately on disposal. Loading a checkpoint with a missing late tensor or an invalid tokenizer also restores the counters without a forced collection.
 
 Separate local folder fixtures compared the selected name and geometry with the loader for a miniature custom checkpoint. These checks do not establish an end-to-end peak for a production Whisper model.
+
+### Magenta RT3 stream open
+
+The base **synthetic** tensor inventory needs 8,930,746,368 private bytes for F32 depthformer projections. Vectors and the three host lookup tables borrow F32 storage. The all-BF16 case keeps projection width and widens the other tensors, reaching 4,760,693,592 private bytes. Preload candidates are 8,933,182,296 and 4,467,809,112 bytes respectively, excluding the host tables. These counts exclude SpectroStream. They are layout calculations, not measurements of the installed checkpoint.
+
+On the tiny CPU fixtures the native byte deltas for depthformer copies, all decoder convolutions, retained codebooks, distance weights and stream histories matched the inventory. A one-byte shortfall blocks the cold open or the second stream. The warm test preserves the first stream and charges just the new state. The decoder drops its mapping after conversion. Injected faults cover partial codebook conversion, filling causal histories and transposed tails, interrupted upload and cancelled publication beside an unrelated resident weight. The assertions check disposal without relying on a later collection.
+
+A Windows CPU run of the tiny service fixture at `2f3c7d649` compared the forecast with the engine's live native and mapping counters. The test opened two sessions simultaneously without generating frames. Both sessions used the same trunk. The decoder file was no longer mapped after conversion.
+
+| State | Predicted private tensor bytes | Measured native bytes above baseline | Mapped bytes above baseline |
+|---|---:|---:|---:|
+| One open session | 271,336 + 13,420 | 284,756 | 144,768 |
+| Two open sessions | 271,336 + 26,840 | 298,176 | 144,768 |
+| Engine disposed | 0 | 0 | 0 |
+
+The CUDA and Vulkan implementations of `Fill` write the new histories through the host pointer. Every backend therefore charges those host bytes, including on a second opening. GPU plans also reserve space for the histories when processing starts. That reserve is separate from the observed native allocations. Set `MAGENTA_RT3_DIR` to the local base directory and run the opt-in `InstalledColdAndConcurrentOpenOwnExactlyOneTrunkAndTwoHistories` integration test to compare the same counters on the installed model.
+
+A simulated device with 60 bytes free, 28 bytes of preload headroom, 64 bytes of weights and 16 bytes of required histories admits 32 bytes of preload. The second stream reserves another 16 bytes on the device. A reading of 15 then rejects it. Separate tests distinguish missing telemetry from zero and recheck competing claims before uploading. These checks cover opening a stream. Full-size CPU and GPU openings, individual frames, text conditioning, output buffers and first-frame latency remain unverified.
 
 ### DeFormer host admission
 

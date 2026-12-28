@@ -164,6 +164,18 @@ For a model with a layer-sharded loader such as YuE, use `--gpu 0 --lm-shard-gpu
 
 Both `/v1/native/music` and `/v1/native/music/stream` accept `request.memory`, for example `{"devices":["cuda:1"],"multiGpu":"off","retention":"unload"}` on a server whose primary is CUDA 1. The engine checks constraints before loading, including on warm calls. GPU runners cannot guarantee resident weights when CPU offload is forbidden. Music does not yet have verified RAM, pinned-memory or GPU peaks. Unverifiable limits, disabled storage and forced prefetch return an unsupported error before the stream opens. A CPU-only run ignores GPU limits. Live music sessions have a separate request type.
 
+### Live music
+
+Preview a local Magenta RT3 folder before opening a session.
+
+```shell
+hartsy memory plan --modality livemusic -m magenta-rt3 --model-path ./magenta-realtime-3 --backend cpu --json
+```
+
+For the native preview, set `modality` to `liveMusic` and supply `memory` at the top level. In the opening message to `/v1/native/live-music/ws`, use `request.memory`. For example, `{"devices":["cuda:1"],"multiGpu":"off","retention":"keep"}` works with a server configured for CUDA 1. The corresponding `live-music` options are `--devices cuda:1 --multi-gpu off --retention keep`.
+
+Each session pins the runner and holds its own history in host RAM. The GPU opening budget also leaves room for the histories when processing starts. Model files remain mapped during conversion. On Windows the CUDA preload guard can leave selected weights on the host, increasing transfers per frame. Style changes need CPU computation even when the main model runs on the GPU. Unloading after each call, splitting this runner, forced prefetch and hard limits on unprofiled peaks are unsupported. A fitting opening minimum leaves the overall verdict unknown because later frames and style changes can allocate more.
+
 ### Speech synthesis
 
 ```shell
