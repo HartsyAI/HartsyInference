@@ -129,7 +129,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 ?? throw new NotSupportedException($"No device-memory peak is recorded for 3D model '{id}', so there is no estimate."));
         }
         if (spec.Modality == Modality.Text && Directory.Exists(spec.LocalPath)
-            && HfCheckpointDirectory.TryProbe(spec.LocalPath) is { } pinned && HfTextDirectoryLoader.IsPinnedCpuStream(pinned))
+            && HfCheckpointDirectory.TryProbe(spec.LocalPath) is { } pinned
+            && HfTextDirectoryLoader.UsesCpuStream(pinned, _engine.Options.Hy4FlashStreamingBudgetBytes))
         {
             TextRequest input = request.Text ?? new TextRequest { Messages = [], IsLoadOnly = true };
             MemoryPolicy limits = ResolveTextLimits(_engine.MemoryPolicy, request);
@@ -139,6 +140,13 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             HfTextDirectoryLoader.ValidateDirectoryPolicy(pinned, limits, selector, text.Placement,
                 service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree,
                 streamedRequest: text);
+            if (HfTextDirectoryLoader.IsHy4Flash(pinned))
+            {
+                HfTextDirectoryLoader.RequireSupported(pinned, streamHy4: true);
+                Hy4FlashHostPlanner.CheckPrompt(pinned.Root, text, null);
+                return Task.FromResult(Hy4FlashHostPlanner.Estimate(
+                    Hy4FlashStreamingProfile.Inspect(pinned.Root, HfTextDirectoryLoader.MaxSequenceTokens)));
+            }
             if (pinned.ModelType == GlmLoopTextModel.ModelType)
             {
                 GlmLoopHostPlanner.RequireBudget(_engine.Options.Glm54StreamingBudgetBytes);
@@ -148,16 +156,6 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             Ling33FlashHostPlanner.RequireBudget(_engine.Options.Ling33FlashStreamingBudgetBytes);
             CheckLingPrompt(pinned.Root, text, null);
             return Task.FromResult(Ling33FlashHostPlanner.Memory.Estimate());
-        }
-        if (spec.Modality == Modality.Text && _engine.Options.Hy4FlashStreamingBudgetBytes.HasValue
-            && Directory.Exists(spec.LocalPath) && HfCheckpointDirectory.TryProbe(spec.LocalPath) is { } hy4
-            && HfTextDirectoryLoader.IsHy4Flash(hy4))
-        {
-            TextRequest streamed = request.Text ?? new TextRequest { Messages = [], IsLoadOnly = true };
-            Hy4FlashHostPlanner.Context.Validate(ResolveTextLimits(_engine.MemoryPolicy, request), streamed);
-            Hy4FlashHostPlanner.CheckPrompt(hy4.Root, streamed, null);
-            return Task.FromResult(Hy4FlashHostPlanner.Estimate(
-                Hy4FlashStreamingProfile.Inspect(hy4.Root, HfTextDirectoryLoader.MaxSequenceTokens)));
         }
         if (spec.Modality == Modality.Text && TextMemoryProfile.Handles(spec.LocalPath))
         {
@@ -219,7 +217,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             long? hy4Budget = HfTextDirectoryLoader.IsHy4Flash(directory) ? _engine.Options.Hy4FlashStreamingBudgetBytes : null;
             if (HfTextDirectoryLoader.ValidateDirectoryPolicy(directory, limits, selector, text.Placement,
                 service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree,
-                streamedRequest: hy4Budget.HasValue || HfTextDirectoryLoader.IsPinnedCpuStream(directory) ? text : null))
+                streamedRequest: HfTextDirectoryLoader.UsesCpuStream(directory, hy4Budget) ? text : null))
             {
                 if (directory.ModelType == DeepSeekV41Config.ModelType)
                     return Task.FromResult(TextFit(spec.LocalPath, tier, limits));

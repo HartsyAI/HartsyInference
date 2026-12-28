@@ -36,8 +36,7 @@ public sealed partial class TextService
         bool pinned = input.Device is not null || BackendFactory.HasExplicitOrdinal(_engine.RequestedBackend);
         if (pinned && device != "cpu" && Directory.Exists(path)
             && ProbeHfDirectory(path) is { } directory
-            && (HfTextDirectoryLoader.IsPinnedCpuStream(directory)
-                || (HfTextDirectoryLoader.IsHy4Flash(directory) && _engine.Options.Hy4FlashStreamingBudgetBytes.HasValue)))
+            && HfTextDirectoryLoader.UsesCpuStream(directory, _engine.Options.Hy4FlashStreamingBudgetBytes))
             throw new NotSupportedException($"The {directory.ModelType} streaming loader runs only on CPU. Use CPU or Auto placement.");
         if (policy.Prefetch == "on" && (path is null || !IsGgufCheckpoint(path)))
             throw new NotSupportedException(ExpertOffloadSetup.PrefetchRequirement);

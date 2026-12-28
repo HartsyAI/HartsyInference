@@ -2436,7 +2436,7 @@ public sealed partial class TextService : ITextService, IDisposable
             long? hy4Budget = HfTextDirectoryLoader.IsHy4Flash(hfCheckpoint) ? _engine.Options.Hy4FlashStreamingBudgetBytes : null;
             HfTextDirectoryLoader.ValidateDirectoryPolicy(hfCheckpoint, policy, deviceKey, request.Placement,
                 ResolveShardDevices(deviceKey), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree,
-                streamedRequest: hy4Budget.HasValue || HfTextDirectoryLoader.IsPinnedCpuStream(hfCheckpoint) ? request : null);
+                streamedRequest: HfTextDirectoryLoader.UsesCpuStream(hfCheckpoint, hy4Budget) ? request : null);
             if (hy4Budget.HasValue)
                 Hy4FlashHostPlanner.CheckPrompt(hfCheckpoint.Root, request,
                     KeepsLoadedModel(slot, path, hfDirectory: true) ? slot.HostReference as Hy4FlashTextModel : null);

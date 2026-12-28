@@ -202,13 +202,37 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
         TextDeviceSlot slot = ((TextService)engine.Text).EnsureSlot("vulkan:0");
         slot.Backend = new CpuBackend();
         slot.LoadedPath = "prior";
+        NotSupportedException estimate = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.EstimateAsync(spec, new(1, 1) { Text = request }));
         NotSupportedException preview = await Assert.ThrowsAsync<NotSupportedException>(() =>
             engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request }));
         NotSupportedException load = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, request));
         Assert.Contains("only on CPU", load.Message);
+        Assert.Equal(preview.Message, estimate.Message);
         Assert.Equal(preview.Message, load.Message);
         Assert.Equal("prior", slot.LoadedPath);
         Assert.IsType<CpuBackend>(slot.Backend);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task StreamedCpuRejectsConfiguredStagesBeforeOpeningWeights(int degree)
+    {
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        TextRequest request = Prompt();
+        PlacementConfig placement = new() { ShardDevices = ["cuda:0", "cuda:1"], TensorParallelDegree = degree };
+        using InferenceEngine engine = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 8L << 30, Placement = placement });
+        engine.HostMemoryProbe = () => throw new InvalidOperationException("Check the requested route first.");
+        NotSupportedException estimate = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.EstimateAsync(spec, new(1, 1) { Text = request }));
+        NotSupportedException preview = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request }));
+        NotSupportedException load = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Contains("split placement", load.Message);
+        Assert.Equal(preview.Message, estimate.Message);
+        Assert.Equal(preview.Message, load.Message);
     }
 
     [Fact]

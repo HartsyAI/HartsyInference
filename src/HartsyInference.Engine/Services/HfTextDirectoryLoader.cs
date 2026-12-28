@@ -36,6 +36,10 @@ internal static class HfTextDirectoryLoader
     internal static bool IsPinnedCpuStream(HfCheckpointInfo info) =>
         info.ModelType is Ling33FlashTextModel.ModelType or GlmLoopTextModel.ModelType;
 
+    /// <summary>Ling and GLM require the CPU stream. Hy4 also has a resident loader.</summary>
+    internal static bool UsesCpuStream(HfCheckpointInfo info, long? hy4Budget) =>
+        IsPinnedCpuStream(info) || (hy4Budget.HasValue && IsHy4Flash(info));
+
     /// <summary>Check the actual directory executor before a warm return or replacement. Returns true for
     /// the dedicated CPU routes whose admission is handled by <see cref="ValidateHostRoute"/>.</summary>
     internal static bool ValidateDirectoryPolicy(HfCheckpointInfo info, MemoryPolicy limits, string device,
@@ -50,9 +54,14 @@ internal static class HfTextDirectoryLoader
             throw new ArgumentException("A directory split needs distinct devices and multi-GPU enabled.");
         if (limits.PrimaryDevice is string primary && keys[0] != primary)
             throw new ArgumentException($"The first directory stage must run on {primary}.");
-        if (IsPinnedCpuStream(info) && (split || tensorParallelDegree > 1))
+        if ((split || tensorParallelDegree > 1) && (IsPinnedCpuStream(info) || (streamedRequest is not null && IsHy4Flash(info))))
         {
-            string name = info.ModelType == GlmLoopTextModel.ModelType ? GlmLoopHostPlanner.Context.Name : Ling33FlashHostPlanner.Context.Name;
+            string name = info.ModelType switch
+            {
+                GlmLoopTextModel.ModelType => GlmLoopHostPlanner.Context.Name,
+                Ling33FlashTextModel.ModelType => Ling33FlashHostPlanner.Context.Name,
+                _ => Hy4FlashHostPlanner.Context.Name,
+            };
             throw new NotSupportedException($"{name} does not support split placement or tensor parallelism.");
         }
         if (ValidateHostRoute(info, limits, device, placement, streamedRequest)) return true;
