@@ -1390,7 +1390,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 LlavaNextEncoder => LlavaNextImagePreprocessor.RawToNativeTensor(image.Rgb, image.Width, image.Height),
                 _ => VlmImagePreprocessor.Preprocess(image.Rgb, image.Width, image.Height, vision.ImageSize, vision.ImageMean, vision.ImageStd),
             };
-            gen = new MultimodalGenerator(slot.Model!, vision, slot.Backend!, slot.Placement).Generate(px, question, maxTokens, sampling);
+            gen = new MultimodalGenerator(slot.Model!, vision, slot.Backend!, slot.Placement)
+                .Generate(px, question, maxTokens, sampling, cancel);
             if (vision is MuseGlimmerVisionEncoder)
             {
                 if (gen.Reasoning is { Length: > 0 } reasoning)

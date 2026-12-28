@@ -100,8 +100,15 @@ public sealed class MultimodalGenerator
     }
 
     /// <summary>Generates a reply to <paramref name="question"/> about the image given by normalized <paramref name="pixelValues"/> <c>[1, 3, imageSize, imageSize]</c>: builds the family-specific multimodal prompt, splices the image embeddings, and greedy-decodes.</summary>
-    public unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens = 64, SamplingOptions? sampling = null)
+    public VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens = 64, SamplingOptions? sampling = null)
+        => Generate(pixelValues, question, maxTokens, sampling, CancellationToken.None);
+
+    /// <summary>Generates an image reply with cancellation during encoding, prefill, and decoding.</summary>
+    public unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens, SamplingOptions? sampling,
+        CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTokens);
         // Greedy decode on small quantized VLMs is repetition-prone; default to a light sampler.
         SamplerChain sampler = SamplerChain.FromOptions(sampling ?? new SamplingOptions
         {
@@ -116,7 +123,9 @@ public sealed class MultimodalGenerator
         // backend encodes it doesn't matter for correctness, only for where the one-time D2H sync lands.
         IBackend visionBackend = Staged ? _placement!.Stages[0].Backend : _backend;
         long towerStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-        using Tensor imageEmbeds = _vision.Encode(visionBackend, pixelValues);
+        using Tensor imageEmbeds = _vision is MuseGlimmerVisionEncoder museVision
+            ? museVision.Encode(visionBackend, pixelValues, cancel) : _vision.Encode(visionBackend, pixelValues);
+        cancel.ThrowIfCancellationRequested();
         double towerMs = System.Diagnostics.Stopwatch.GetElapsedTime(towerStarted).TotalMilliseconds;
         int imgTokens = (int)imageEmbeds.Shape[1];
         bool muse = _vision is MuseGlimmerVisionEncoder;
@@ -169,26 +178,35 @@ public sealed class MultimodalGenerator
         System.Text.StringBuilder sb = new();
 
         int token;
-        using (Tensor hiddenOut = Forward(model, embeds, seqLen, 0, cache))
+        using (Tensor hiddenOut = Forward(model, embeds, seqLen, 0, cache, cancel))
             token = SampleLast(model, hiddenOut, seqLen, sampler, history);
         double prefillMs = towerMs + System.Diagnostics.Stopwatch.GetElapsedTime(prefillStarted).TotalMilliseconds;
         if (dbg) Console.Error.WriteLine($"[vlm] seqLen={seqLen} (pre={pre.Length} img={imgTokens} post={post.Length}) firstToken={token} decode=[{_text.Tokenizer.Decode([token])}]");
         long decodeStarted = System.Diagnostics.Stopwatch.GetTimestamp();
 
         int pos = seqLen;
-        for (int step = 0; step < maxTokens && !stops.Contains(token); step++)
+        bool stopped = false;
+        for (int step = 0; step < maxTokens; step++)
         {
+            cancel.ThrowIfCancellationRequested();
+            if (stops.Contains(token))
+            {
+                stopped = true;
+                break;
+            }
             if (parser is null) sb.Append(_text.Tokenizer.Decode([token]));
             else parser.Push(token, static _ => { });
             history.Add(token);
+            if (step + 1 == maxTokens) break;
             using Tensor stepEmb = new(new TensorShape(1, 1, model.Config.HiddenSize), DType.F32);
             model.EmbedLookup(stepEmb, new[] { token });
-            using Tensor h = Forward(model, stepEmb, 1, pos, cache);
+            using Tensor h = Forward(model, stepEmb, 1, pos, cache, cancel);
             pos++;
             token = SampleLast(model, h, 1, sampler, history);
         }
+        cancel.ThrowIfCancellationRequested();
         parser?.Finish(static _ => { });
-        return new VisionGeneration(parser?.Result.Content ?? sb.ToString(), StoppedOnToken: stops.Contains(token))
+        return new VisionGeneration(parser?.Result.Content ?? sb.ToString(), StoppedOnToken: stopped)
         {
             Reasoning = parser?.Result.Reasoning,
             PromptTokens = seqLen, Tokens = history.Count, PrefillMilliseconds = prefillMs,
@@ -197,9 +215,9 @@ public sealed class MultimodalGenerator
     }
 
     /// <summary>The hidden-state forward for one step: staged across the placement (plain embeds handoff, no cross-stage copy beyond the existing host-staged boundary) when sharded, else the plain single-backend path.</summary>
-    private Tensor Forward(GenericTransformer model, Tensor embeds, int t, int posStart, IKvCache cache) =>
-        Staged ? model.ForwardEmbedsStaged(_placement!, embeds, t, posStart, cache)
-            : model.ForwardEmbeds(_backend, embeds, t, posStart, cache);
+    private Tensor Forward(GenericTransformer model, Tensor embeds, int t, int posStart, IKvCache cache, CancellationToken cancel) =>
+        Staged ? model.ForwardEmbedsStaged(_placement!, embeds, t, posStart, cache, cancel: cancel)
+            : model.ForwardEmbeds(_backend, embeds, t, posStart, cache, cancel: cancel);
 
     private int SampleLast(GenericTransformer model, Tensor hidden, int t, SamplerChain sampler, List<int> history)
         => VlmDecodeOps.SampleLast(_backend, model, hidden, t, sampler, history);

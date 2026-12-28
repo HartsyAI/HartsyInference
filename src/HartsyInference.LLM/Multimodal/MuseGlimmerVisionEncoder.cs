@@ -134,8 +134,12 @@ public sealed class MuseGlimmerVisionEncoder : IVlmImageEncoder
     }
 
     /// <inheritdoc/>
-    public Tensor Encode(IBackend backend, Tensor pixelValues)
+    public Tensor Encode(IBackend backend, Tensor pixelValues) => Encode(backend, pixelValues, CancellationToken.None);
+
+    /// <summary>Encodes an image while observing cancellation between transformer blocks.</summary>
+    public Tensor Encode(IBackend backend, Tensor pixelValues, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(pixelValues);
         TensorShape shape = pixelValues.Shape;
@@ -165,10 +169,12 @@ public sealed class MuseGlimmerVisionEncoder : IVlmImageEncoder
             Tensor input = x0, output = x1;
             for (int block = 0; block < _layers; block++)
             {
+                cancel.ThrowIfCancellationRequested();
                 Tensor? blockMask = (block + 1) % GlobalInterval == 0 || block + 1 == _layers ? null : mask;
                 RunBlock(backend, output, input, block, cos, sin, blockMask);
                 (input, output) = (output, input);
             }
+            cancel.ThrowIfCancellationRequested();
             Normalize(backend, output, input, "v.post_ln");
             Tensor result = Project(backend, output, rows, cols, tokens);
             TokensPerImage = tokens;
