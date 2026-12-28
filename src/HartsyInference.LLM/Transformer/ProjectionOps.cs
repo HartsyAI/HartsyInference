@@ -10,7 +10,7 @@ internal static class ProjectionOps
     /// <summary>Projection dispatch: float weights always take cuBLAS <see cref="IBackend.Linear"/>; quantized weights take the low-VRAM <see cref="IBackend.QuantizedMatMul"/> when <paramref name="lowVram"/> is set (weight stays compressed, transient dequant), else the faster <see cref="IBackend.Linear"/> path (dequants + caches an F16 weight).</summary>
     public static void Project(IBackend backend, Tensor output, Tensor input, Tensor weight, Tensor? bias, bool lowVram)
     {
-        if (weight.DType.IsQuantized && lowVram) backend.QuantizedMatMul(output, input, weight, bias);
+        if (weight.DType.IsQuantized && lowVram && !backend.Device.IsCpu) backend.QuantizedMatMul(output, input, weight, bias);
         else backend.Linear(output, input, weight, bias);
     }
 
@@ -192,7 +192,7 @@ internal static class ProjectionOps
         bool fusedHead = t <= 8
             && (((headW.DType == DType.Q4_K || headW.DType == DType.Q5_K || headW.DType == DType.Q6_K) && hiddenSize % 256 == 0)
             || ((headW.DType == DType.Q8_0 || headW.DType == DType.Q4_0 || headW.DType == DType.Q5_0) && hiddenSize % 32 == 0));
-        if (fusedHead)
+        if (fusedHead || backend.Device.IsCpu)
         {
             Project(backend, logits, hidden, headW, bias: null, lowVram);
         }

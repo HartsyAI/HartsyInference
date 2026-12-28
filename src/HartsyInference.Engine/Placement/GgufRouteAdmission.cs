@@ -77,6 +77,8 @@ internal static class GgufRouteAdmission
         if (cpu)
         {
             if (policy.Prefetch == "on") throw new NotSupportedException(ExpertOffloadSetup.PrefetchRequirement);
+            if (image && architecture == "muse-glimmer")
+                throw new NotSupportedException("CPU admission for Muse Glimmer currently covers text. No CPU memory forecast for the vision tower and image prompt.");
             if (image && CpuTransformerProfile.Handles(architecture)
                 && (warm is null ? TextService.FindMmproj(path) : warm.VisionPath) is null)
                 throw new NotSupportedException($"This {architecture} GGUF has no image projector. Use a vision checkpoint with its matching mmproj sidecar.");

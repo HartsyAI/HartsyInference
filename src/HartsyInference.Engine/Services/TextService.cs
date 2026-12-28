@@ -700,7 +700,8 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         // A pressure fallback was admitted with one request's KV rows and activation scratch.
         // Keep using the serialized pipeline instead of starting a second paged pool.
-        if (!SchedulerEnabled || slot.PlannedPlacement?.SkipProjectionFusion == true) return null;
+        if (!SchedulerEnabled || slot.PlannedPlacement?.SkipProjectionFusion == true
+            || slot.PlannedPlacement?.CpuTransformer?.MappedQ4K == true) return null;
         TransformerConfig cfg = model.Config;
         // A looped stack needs a pool sized for every visit, and its decode is not batched: it runs on the sequential pipeline.
         if (cfg.LoopCount > 1) return null;
@@ -2737,7 +2738,8 @@ public sealed partial class TextService : ITextService, IDisposable
             throw new InvalidOperationException("Separate F32 projections require a profiled CPU placement.");
         slot.Model = GgufLanguageModel.LoadCore(path, lowVram, dequantize, keepQuantized,
             trackCpuExpertStacks: backend.Device.IsCpu && placement is { Mode: TextPlacementMode.Cpu, CpuTransformer: not null },
-            skipProjectionFusion: placement?.SkipProjectionFusion == true);
+            skipProjectionFusion: placement?.SkipProjectionFusion == true,
+            mappedCpuQ4K: backend.Device.IsCpu && placement?.CpuTransformer?.MappedQ4K == true);
         // Unconditional: PreloadWeights is a no-op on a backend with no device memory, and a backend that HAS
         // device memory wants its weights resident — gating on the class meant Vulkan re-uploaded every weight
         // over PCIe on every op.

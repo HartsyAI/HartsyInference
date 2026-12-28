@@ -184,6 +184,8 @@ public static class TextPlacementProbe
                 throw new NotSupportedException("CPU admission has no profile for this GGUF architecture or vision sidecar.");
             // Use the same widths validated against the CPU loader's tensors for cold and warm requests.
             CpuTransformerProfile weights = CpuTransformerProfile.Read(probe);
+            if (weights.MappedQ4K && TextService.FindMmproj(path) is string sidecar)
+                weights = weights with { Mapped = checked(weights.Mapped + new FileInfo(sidecar).Length) };
             // The default preview should not price a sequence longer than the model supports.
             // Fixed caches keep one spare row. Never shorten a request or a configured context.
             if (assumed && limit > 0 && contextTokens == TextPlacementPlanner.MinContextTokens

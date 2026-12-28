@@ -264,7 +264,8 @@ public sealed class GgufLanguageModel : IDisposable
         => LoadCore(path, lowVramQuant, dequantizeToF32, keepQuantized, trackCpuExpertStacks: false);
 
     internal static GgufLanguageModel LoadCore(string path, bool lowVramQuant, bool dequantizeToF32,
-        IReadOnlySet<DType>? keepQuantized, bool trackCpuExpertStacks, bool skipProjectionFusion = false)
+        IReadOnlySet<DType>? keepQuantized, bool trackCpuExpertStacks, bool skipProjectionFusion = false,
+        bool mappedCpuQ4K = false)
     {
         if (skipProjectionFusion && (!dequantizeToF32 || keepQuantized is { Count: > 0 }))
             throw new ArgumentException("Separate CPU projections require fully widened F32 weights.", nameof(skipProjectionFusion));
@@ -276,9 +277,13 @@ public sealed class GgufLanguageModel : IDisposable
         {
             if (trackCpuExpertStacks && dequantizeToF32 && keepQuantized is not { Count: > 0 } && handle.Architecture == "granitemoe")
                 stacks = [];
+            if (mappedCpuQ4K && (handle.Architecture != "muse-glimmer" || !dequantizeToF32 || keepQuantized is not null))
+                throw new ArgumentException("The mapped CPU route requires a Muse Glimmer checkpoint and CPU weights.", nameof(mappedCpuQ4K));
+            if (mappedCpuQ4K) keepQuantized = new HashSet<DType> { DType.Q4_K };
             (Dictionary<string, Tensor> weights, TransformerConfig config) = PrepareWeights(handle, lowVramQuant, dequantizeToF32, keepQuantized, stacks, converted);
-            transformer = new(config, skipProjectionFusion);
-            transformer.LoadWeightsCore(weights, "model", lmHeadKey: null, rollback: converted);
+            transformer = new(config, skipProjectionFusion || mappedCpuQ4K);
+            transformer.LoadWeightsCore(weights, "model", lmHeadKey: null, rollback: converted,
+                keepPackedEmbedding: mappedCpuQ4K);
 
             ILlmTokenizer tokenizer = BuildTokenizer(handle.Metadata);
             IChatTemplate template = BuildTemplate(handle.Metadata, tokenizer);

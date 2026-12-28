@@ -138,6 +138,71 @@ public static unsafe partial class CpuExpertKernels
             GateUpRows(program, dtypes, hidden, intermediate, (byte*)gate, (byte*)up, (sbyte*)codes, (float*)scales, (int*)sums, rows,
                 (float*)hiddenAct, (int)start, (int)(start + length), simd));
 
+    /// <summary>Projects dense activations against a mapped Q4_K matrix using the same dot product as packed experts.</summary>
+    internal static void ProjectQ4K(Tensor output, Tensor input, Tensor weight, Tensor? bias)
+    {
+        if (weight.Shape.Rank != 2 || weight.Shape[1] <= 0 || weight.Shape[1] % DType.Q4_K.BlockElementCount != 0
+            || input.Shape.Rank == 0 || output.Shape.Rank == 0 || input.DType != DType.F32 || output.DType != DType.F32)
+            throw new ArgumentException("Packed Q4_K linear requires F32 activations and whole blocks per weight row.");
+
+        int columns = checked((int)weight.Shape[1]);
+        int outputs = checked((int)weight.Shape[0]);
+        long rows = input.ElementCount / columns;
+        if (outputs <= 0 || input.Shape[input.Shape.Rank - 1] != columns || output.Shape[output.Shape.Rank - 1] != outputs
+            || output.ElementCount != checked(rows * outputs)
+            || bias is not null && (bias.DType != DType.F32 || bias.ElementCount != outputs))
+            throw new ArgumentException("Packed Q4_K linear activation, weight or bias dimensions differ.");
+
+        // Prefill reuses the same bounded activation workspace, including for prompts much longer than one tile.
+        int tile = (int)Math.Min(rows, MaxRows);
+        int blocks = columns / QuantBlock;
+        sbyte[] codes = ArrayPool<sbyte>.Shared.Rent(checked(tile * columns));
+        float[] scales = ArrayPool<float>.Shared.Rent(checked(tile * blocks));
+        int[] sums = ArrayPool<int>.Shared.Rent(checked(tile * blocks));
+        try
+        {
+            fixed (sbyte* codePtr = codes)
+            fixed (float* scalePtr = scales)
+            fixed (int* sumPtr = sums)
+            {
+                for (long start = 0; start < rows; start += tile)
+                {
+                    int count = (int)Math.Min(tile, rows - start);
+                    QuantizeRows((float*)input.DataPointer + start * columns, count, columns, codePtr, scalePtr, sumPtr);
+                    ProjectQ4KTile(columns, outputs, count, (nint)weight.DataPointer, (nint)((float*)output.DataPointer + start * outputs),
+                        bias is null ? 0 : (nint)bias.DataPointer, (nint)codePtr, (nint)scalePtr, (nint)sumPtr);
+                }
+            }
+        }
+        finally
+        {
+            ArrayPool<sbyte>.Shared.Return(codes);
+            ArrayPool<float>.Shared.Return(scales);
+            ArrayPool<int>.Shared.Return(sums);
+        }
+    }
+
+    private static void ProjectQ4KTile(int columns, int outputs, int rows, nint weight, nint output, nint bias,
+        nint codes, nint scales, nint sums)
+    {
+        bool simd = SimdDispatch.IsAvx2Supported;
+        int blocks = columns / QuantBlock;
+        int rowBytes = checked((int)DType.Q4_K.ComputeByteCount(columns));
+        CpuParallel.ForRanges(outputs, RangeLength(outputs), (long)rows * columns, (start, length) =>
+        {
+            for (long i = start; i < start + length; i++)
+            {
+                byte* packed = (byte*)weight + i * rowBytes;
+                for (int row = 0; row < rows; row++)
+                {
+                    float value = DotRow(DType.Q4_K, packed, (sbyte*)codes + row * columns,
+                        (float*)scales + row * blocks, (int*)sums + row * blocks, columns, simd);
+                    ((float*)output)[(long)row * outputs + i] = bias == 0 ? value : value + ((float*)bias)[i];
+                }
+            }
+        });
+    }
+
     private static void DownParallel(ExpertDTypes dtypes, int hidden, int intermediate, nint down, nint codes, nint scales, nint sums,
         int rows, nint y, bool simd) =>
         CpuParallel.ForRanges(hidden, RangeLength(hidden), (long)rows * intermediate, (start, length) =>

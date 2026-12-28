@@ -14,7 +14,7 @@ internal static class CpuTransformerAdmission
 {
     internal static bool Supports(string architecture, string path, TextRequest? request) =>
         CpuTransformerProfile.Handles(architecture) && (request is null || TextService.LastImage(request) is null)
-        && TextService.FindMmproj(path) is null;
+        && (architecture == "muse-glimmer" || TextService.FindMmproj(path) is null);
 
     /// <summary>Check forced settings even on legacy routes that retain the previous host guard.</summary>
     internal static void Validate(MemoryPolicy policy, TextPlacementMode mode, bool profiled)
@@ -68,7 +68,7 @@ internal static class CpuTransformerAdmission
             needed = checked(needed - avoided);
             refusal = Check(phase, needed, owned, host, commit, policy.RamLimitBytes);
         }
-        string reason = refusal ?? $"The CPU {phase} phase fits with F32 weights. {Size(needed)} of {Size(room!.Value)} available.";
+        string reason = refusal ?? $"The CPU {phase} phase fits with {(weights.MappedQ4K ? "mapped Q4_K weights" : "F32 weights")}. {Size(needed)} of {Size(room!.Value)} available.";
         if (avoided > 0)
             reason += refusal is null ? ProjectionWarning(avoided) : $" This already excludes {Size(avoided)} of optional projection copies.";
         if (fallback is not null)
@@ -145,7 +145,7 @@ internal static class CpuTransformerAdmission
             retention = checked(retention + ((long)(prompt ?? context.PlannedRows) + count) * sizeof(int));
         if (retention > 0 && checked(retention + sampler) > bytes)
             (bytes, phase) = (retention + sampler, "prefix retention");
-        return (checked(bytes + output), phase);
+        return (checked(bytes + output + weights.PackedWorkspace), phase);
     }
 
     /// <summary>The policy limits the total footprint. Live readings already exclude resident allocations.

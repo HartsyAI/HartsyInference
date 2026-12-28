@@ -24,6 +24,8 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
     private (int Experts, int Selected, int Groups, int Width) Router { get; init; }
 
     internal bool Looped => Architecture == "nanbeige";
+    internal bool MappedQ4K => Architecture == "muse-glimmer";
+    internal long PackedWorkspace { get; init; }
 
     /// <summary>The CPU path in MoeFeedForward.ForwardRouted scores every expert, then gathers
     /// one expert at a time. A wide router can peak above even the full top-k FFN allowance.</summary>
@@ -71,10 +73,11 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         }
     }
 
-    internal static bool Handles(string arch) => arch is "llama" or "granitemoe" or "qwen2" or "qwen3" or "nanbeige";
+    internal static bool Handles(string arch) => arch is "llama" or "granitemoe" or "qwen2" or "qwen3" or "nanbeige" or "muse-glimmer";
 
     /// <summary>Mirrors GgufLanguageModel.PrepareWeights and GenericTransformer.LoadWeights for the plain
-    /// dense Llama/Qwen/Nanbeige and routed Granite layouts. Do not infer a layout solely from the architecture string.</summary>
+    /// dense Llama/Qwen/Nanbeige, routed Granite and mapped Muse Glimmer layouts. The descriptors must match
+    /// the executor's exact dimensions and storage.</summary>
     internal static CpuTransformerProfile Read(GgufLoader probe)
     {
         GgufMetadata metadata = probe.Metadata;
@@ -84,6 +87,7 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
         int ReadInt(string key, uint fallback = 0) => checked((int)metadata.GetUInt32($"{arch}.{key}", fallback));
         int experts = ReadInt("expert_count");
         bool looped = arch == "nanbeige";
+        bool mappedQ4K = arch == "muse-glimmer";
         // An exported scratch GGUF pads every dimension to rank four. The dense CPU executor
         // requires matrices and vectors. This is invalid input, not a reason to try the legacy guard.
         if (looped && probe.Descriptors.Values.Any(static tensor => tensor.Shape.Rank > 2))
@@ -161,11 +165,17 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
                     copies += AttentionVector(prefix + "attn_k.bias", kv);
                     copies += AttentionVector(prefix + "attn_v.bias", kv);
                 }
-                else if (arch == "qwen3")
+                else if (arch is "qwen3" or "muse-glimmer")
                 {
                     // Per-head RMSNorm consumes the widened vectors in place. QDim may exceed hidden.
                     AttentionVector(prefix + "attn_q_norm.weight", dim);
                     AttentionVector(prefix + "attn_k_norm.weight", dim);
+                }
+                if (mappedQ4K)
+                {
+                    Add(prefix + "attn_gate.weight", hidden, q);
+                    Add(prefix + "post_attention_norm.weight", hidden);
+                    Add(prefix + "post_ffw_norm.weight", hidden);
                 }
                 if (experts == 0)
                 {
@@ -191,16 +201,27 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
 
         // CastTo and DequantizeToF32 write directly into final storage, and ConcatRows copies directly
         // into the retained fusion. No temporary full-weight scratch coexists with these destinations.
-        long owned = checked(widened + copies);
+        long owned = mappedQ4K ? fixedCopies : checked(widened + copies);
         long prefill = TextPlacementDemandReader.PrefillBufferBytes(hidden, 2L * (q + (long)kv), (long)intermediate * topK);
         // A narrow FFN can leave too little allowance for wide attention. Forward keeps the input
         // embeddings, hidden state, pre-norm and both RoPE tables while ProjectQkv slices the fused
         // result into Q, K and V. This also bounds the separate path's subsequent K/V permutations.
-        long attention = checked((3L * hidden + 2L * dim + 2L * q + 4L * kv) * sizeof(float));
+        long attention = checked((3L * hidden + 2L * dim + (mappedQ4K ? 4L : 2L) * q + 4L * kv) * sizeof(float));
+        long packedWorkspace = 0;
+        if (mappedQ4K)
+        {
+            // Packed linear keeps at most eight rows of codes, scales and sums in pooled arrays.
+            // Account for rounding each pool bucket up to the next power of two.
+            long width = Math.Max(hidden, Math.Max(q, intermediate));
+            const int tile = HartsyInference.Core.Backends.Cpu.Moe.CpuExpertKernels.MaxRows;
+            const int block = HartsyInference.Core.Backends.Cpu.Moe.CpuExpertKernels.QuantBlock;
+            packedWorkspace = checked(2 * tile * (width + width / block * (sizeof(float) + sizeof(int))));
+        }
         return new CpuTransformerProfile(parts.Values.Sum(), owned, owned)
         {
             Architecture = arch, HiddenSize = hidden, VocabSize = vocab,
-            ProjectionCopyBytes = looped ? 0 : checked(copies - fixedCopies),
+            ProjectionCopyBytes = looped || mappedQ4K ? 0 : checked(copies - fixedCopies),
+            PackedWorkspace = packedWorkspace,
             Layers = layers,
             Router = experts == 0 ? default : (experts, topK, ReadInt("expert_group_count"), intermediate),
             KvPerRow = checked(2L * layers * loops * kv * sizeof(float)),
@@ -233,6 +254,8 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
                 elements = checked(elements * dimensions[axis]);
             }
             DType type = tensor.DType;
+            if (mappedQ4K && type != (dimensions.Length == 1 ? DType.F32 : DType.Q4_K))
+                throw new NotSupportedException($"The mapped Muse Glimmer CPU profile requires Q4_K matrices and F32 vectors. Tensor '{name}' is {type}.");
             if (looped && (dimensions.Length == 1 ? type != DType.F32
                 : type != DType.Q8_0 && type != DType.Q4_K && type != DType.Q5_K && type != DType.Q6_K))
                 throw new NotSupportedException($"Unprofiled nanbeige CPU storage {type} for '{name}'.");
@@ -263,7 +286,7 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
             if (tensor.RelativeOffset < 0 || tensor.AbsoluteOffset < 0 || tensor.AbsoluteOffset > length - bytes)
                 throw Truncated(name);
             visited++;
-            if (type != DType.F32) widened = checked(widened + f32);
+            if (!mappedQ4K && type != DType.F32) widened = checked(widened + f32);
             return f32;
         }
 
