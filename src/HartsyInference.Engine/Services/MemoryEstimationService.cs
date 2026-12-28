@@ -150,11 +150,11 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             if (pinned.ModelType == GlmLoopTextModel.ModelType)
             {
                 GlmLoopHostPlanner.RequireBudget(_engine.Options.Glm54StreamingBudgetBytes);
-                CheckGlmPrompt(pinned.Root, text, null);
+                CheckGlmPrompt(pinned.Root, text, null, cancel);
                 return Task.FromResult(GlmLoopHostPlanner.Memory().Estimate());
             }
             Ling33FlashHostPlanner.RequireBudget(_engine.Options.Ling33FlashStreamingBudgetBytes);
-            CheckLingPrompt(pinned.Root, text, null);
+            CheckLingPrompt(pinned.Root, text, null, cancel);
             return Task.FromResult(Ling33FlashHostPlanner.Memory.Estimate());
         }
         if (spec.Modality == Modality.Text && TextMemoryProfile.Handles(spec.LocalPath))
@@ -230,7 +230,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                         ? current.HostReference as Ling33FlashTextModel : null;
                     StreamedTextMemory.Admission admission = Ling33FlashHostPlanner.Memory.Assess(limit, limits, _engine.HostMemoryProbe,
                         cancel, cached: loadedLing is not null);
-                    if (admission.Plan.Verdict == MemoryFitVerdict.Streamed) CheckLingPrompt(directory.Root, text, loadedLing);
+                    if (admission.Plan.Verdict == MemoryFitVerdict.Streamed) CheckLingPrompt(directory.Root, text, loadedLing, cancel);
                     return Task.FromResult(admission.Preview(tier));
                 }
                 if (hy4Budget is long budget)
@@ -847,29 +847,30 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 ? warm.HostReference as GlmLoopTextModel : null;
             StreamedTextMemory.Admission admission = GlmLoopHostPlanner.Memory(loaded?.FoldedBytes ?? 0)
                 .Assess(budget, limits, _engine.HostMemoryProbe, cancel, cached: loaded is not null);
-            if (admission.Plan.Verdict == MemoryFitVerdict.Streamed) CheckGlmPrompt(directory, text, loaded);
+            if (admission.Plan.Verdict == MemoryFitVerdict.Streamed) CheckGlmPrompt(directory, text, loaded, cancel);
             return admission.Preview(tier);
         }
         finally { warm?.Lock.Release(); }
     }
 
-    private static void CheckGlmPrompt(string directory, TextRequest request, GlmLoopTextModel? loaded)
+    private static void CheckGlmPrompt(string directory, TextRequest request, GlmLoopTextModel? loaded, CancellationToken cancel)
     {
-        if (loaded is null) GlmLoopHostPlanner.RequireRelease(directory);
+        using VerifiedTextCheckpoint? release = loaded is null ? GlmLoopHostPlanner.RequireRelease(directory, cancel) : null;
         if (request.RawTokenIds is not null || request.IsLoadOnly) return;
         (ModelAssets.Tokenizers.ILlmTokenizer tokenizer, LLM.ChatTemplates.IChatTemplate template) = loaded is null
-            ? GlmLoopTextModel.ReadPromptAssets(directory) : (loaded.Tokenizer, loaded.Template);
+            ? GlmLoopTextModel.ReadPromptAssets(directory, release!.Template) : (loaded.Tokenizer, loaded.Template);
         GlmLoopHostPlanner.Context.CheckPrompt(request, tokenizer, template);
     }
 
-    private static void CheckLingPrompt(string directory, TextRequest request, Ling33FlashTextModel? loaded)
+    private static void CheckLingPrompt(string directory, TextRequest request, Ling33FlashTextModel? loaded, CancellationToken cancel)
     {
-        if (loaded is null) Ling33FlashHostPlanner.RequireRelease(directory);
+        using VerifiedTextCheckpoint? release = loaded is null ? Ling33FlashHostPlanner.RequireRelease(directory, cancel) : null;
         if (request.RawTokenIds is not null || request.IsLoadOnly) return;
         if (loaded is not null) Ling33FlashHostPlanner.Context.CheckPrompt(request, loaded.Tokenizer, loaded.Template);
         else
         {
-            (ModelAssets.Tokenizers.ILlmTokenizer tokenizer, LLM.ChatTemplates.IChatTemplate template) = TextService.LingPromptAssets(directory);
+            (ModelAssets.Tokenizers.ILlmTokenizer tokenizer, LLM.ChatTemplates.IChatTemplate template) =
+                TextService.LingPromptAssets(directory, release!.Template);
             Ling33FlashHostPlanner.Context.CheckPrompt(request, tokenizer, template);
         }
     }

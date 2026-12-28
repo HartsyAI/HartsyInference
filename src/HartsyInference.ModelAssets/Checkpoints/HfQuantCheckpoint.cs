@@ -69,15 +69,7 @@ public sealed partial class HfQuantCheckpoint : IDisposable
         ShardedSafeTensorSet set = File.Exists(Path.Combine(directory, "model.safetensors.index.json"))
             ? ShardedSafeTensorSet.OpenIndex(directory, setOptions)
             : ShardedSafeTensorSet.OpenFiles([Path.Combine(directory, "model.safetensors")], setOptions);
-        try
-        {
-            return new HfQuantCheckpoint(set, gptqGroupSize, fp8BlockSize);
-        }
-        catch
-        {
-            set.Dispose();
-            throw;
-        }
+        return FromShards(set, gptqGroupSize, fp8BlockSize);
     }
 
     /// <summary>Opens the given safetensors files as one checkpoint.</summary>
@@ -90,7 +82,13 @@ public sealed partial class HfQuantCheckpoint : IDisposable
     {
         ArgumentNullException.ThrowIfNull(files);
         ArgumentNullException.ThrowIfNull(setOptions);
-        ShardedSafeTensorSet set = ShardedSafeTensorSet.OpenFiles(files, setOptions);
+        return FromShards(ShardedSafeTensorSet.OpenFiles(files, setOptions), gptqGroupSize, fp8BlockSize);
+    }
+
+    /// <summary>Assumes ownership of the already inspected headers, including when logical weight indexing fails.</summary>
+    internal static HfQuantCheckpoint FromShards(ShardedSafeTensorSet set, int gptqGroupSize = 128,
+        int fp8BlockSize = Fp8BlockF32Codec.DefaultBlock)
+    {
         try
         {
             return new HfQuantCheckpoint(set, gptqGroupSize, fp8BlockSize);

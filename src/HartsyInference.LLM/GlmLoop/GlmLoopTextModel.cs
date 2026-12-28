@@ -46,26 +46,27 @@ public sealed class GlmLoopTextModel : HostReplayGenerationModel, IHostReference
         Load(backend, directory, capacity, null, null, CancellationToken.None);
 
     /// <summary>Reads the prompt assets before mapping weights so admission can use the actual prompt length.</summary>
-    internal static (ILlmTokenizer Tokenizer, IChatTemplate Template) ReadPromptAssets(string directory)
+    internal static (ILlmTokenizer Tokenizer, IChatTemplate Template) ReadPromptAssets(string directory, string? template = null)
     {
         using JsonDocument json = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(directory, "config.json")));
         GlmLoopTextConfig config = new(json.RootElement);
-        return ReadPromptAssets(directory, json.RootElement, config.Vocabulary);
+        return ReadPromptAssets(directory, json.RootElement, config.Vocabulary, template);
     }
 
-    private static (ILlmTokenizer Tokenizer, IChatTemplate Template) ReadPromptAssets(string directory, JsonElement json, int vocabulary)
+    private static (ILlmTokenizer Tokenizer, IChatTemplate Template) ReadPromptAssets(string directory, JsonElement json, int vocabulary,
+        string? template = null)
     {
         HfConfigFields root = new(json, "config", "GLM loop");
         int[] stops = root.Ints("eos_token_id");
         if (stops.Length == 0 || stops.Any(id => (uint)id >= (uint)vocabulary))
             throw new InvalidDataException("GLM-5.4 needs end token IDs in its vocabulary.");
         (string? bos, string? eos) = HfChatAssets.SpecialTokenLiterals(directory);
-        return HfChatAssets.Load(directory, stops, bos, eos, hfWhitespace: true);
+        return HfChatAssets.Load(directory, stops, bos, eos, hfWhitespace: true, template);
     }
 
     /// <summary>Reuses the tokenizer and template used for admission when supplied.</summary>
     internal static GlmLoopTextModel Load(IBackend backend, string directory, int capacity, ILlmTokenizer? tokenizer,
-        IChatTemplate? template, CancellationToken cancel)
+        IChatTemplate? template, CancellationToken cancel, Func<GlmLoopCheckpoint>? open = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         cancel.ThrowIfCancellationRequested();
@@ -78,7 +79,7 @@ public sealed class GlmLoopTextModel : HostReplayGenerationModel, IHostReference
         ArgumentNullException.ThrowIfNull(tokenizer);
         ArgumentNullException.ThrowIfNull(template);
         cancel.ThrowIfCancellationRequested();
-        GlmLoopCheckpoint source = new(directory);
+        GlmLoopCheckpoint source = open is null ? new(directory) : open();
         try
         {
             return new GlmLoopTextModel(backend, config, source, tokenizer, template, capacity, cancel);

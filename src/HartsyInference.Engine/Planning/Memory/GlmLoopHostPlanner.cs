@@ -1,9 +1,7 @@
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
-using HartsyInference.Core.Runtime;
 using HartsyInference.Engine.Placement;
 using HartsyInference.LLM.GlmLoop;
-using HartsyInference.ModelAssets.Metadata;
 
 namespace HartsyInference.Engine.Planning.Memory;
 
@@ -68,27 +66,16 @@ internal static class GlmLoopHostPlanner
         return new StreamedTextMemory(Context.Name, Context.Family, demand, Stored);
     }
 
-    // Pin the layout the estimate sizes. The low-level decoder also accepts tiny and floating-point checkpoints.
-    internal static void RequireRelease(string directory)
-    {
-        Require("config.json", "373d86231c3e19337c4bb57c3482efc528404b27e43b3335ef8f583d6718fd1f");
-        Require("tokenizer.json", "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d");
-        Require("tokenizer_config.json", "1bcaf12d1c8d92dbeda0c41c93de2907f2f4053a0e3029fc2ceffd09dee8dd81");
-        Require("chat_template.jinja", "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4");
-        Require("model.safetensors.index.json", "2a3cb217dc1bd208fdd2425f35a2ab1fb01b71d707a761fc976790dea73a3def");
-        long bytes = 0;
-        for (int shard = 1; shard <= 282; shard++)
-        {
-            string path = Path.Combine(directory, $"model-{shard:D5}-of-00282.safetensors");
-            if (!File.Exists(path)) throw new HartsyInferenceException($"GLM-5.4 needs all 282 shards. Missing '{path}'.");
-            bytes = checked(bytes + LinkedFileLength.Of(path));
-        }
-        if (bytes != Stored) throw new HartsyInferenceException($"GLM-5.4 shards total {bytes} bytes. Expected {Stored}.");
+    private static readonly PinnedTextRelease Release = new(
+        "zai-org/GLM-5.4 e123c58",
+        Config: "373d86231c3e19337c4bb57c3482efc528404b27e43b3335ef8f583d6718fd1f",
+        Tokenizer: "19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+        Template: "2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4",
+        Index: "2a3cb217dc1bd208fdd2425f35a2ab1fb01b71d707a761fc976790dea73a3def",
+        Inventory: "5125c3168e7f7ca6e1e09043ba67d823dfbc6210bcdcee1e77a5362157704e5b",
+        PayloadBytes: 780_221_386_756, ShardedBytes: Stored, ShardCount: 282,
+        TokenizerConfig: "1bcaf12d1c8d92dbeda0c41c93de2907f2f4053a0e3029fc2ceffd09dee8dd81", AdviseRandom: true);
 
-        void Require(string file, string hash)
-        {
-            if (ArtifactProvenance.HashFile(Path.Combine(directory, file)) != hash)
-                throw new HartsyInferenceException($"Expected the original zai-org/GLM-5.4 e123c58 '{file}' (SHA-256 {hash}).");
-        }
-    }
+    /// <summary>Checks the release pins and the exact weight inventory before replacing a loaded model.</summary>
+    internal static VerifiedTextCheckpoint RequireRelease(string directory, CancellationToken cancel = default) => Release.Open(directory, cancel);
 }
