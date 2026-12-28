@@ -89,8 +89,8 @@ public sealed class MuseGlimmerVisionTests
     {
         string[] controls = ["<|bos|>", "<|patch|>", "<|image_start|>", "<|image_end|>",
             "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"];
-        string[] text = "assistant to=userXĠ".Distinct().Select(c => c.ToString()).ToArray();
-        GgufTokenizer tokenizer = new([.. controls, .. text], [],
+        string[] text = [.. "assistant to=userXĠ".Distinct().Select(c => c.ToString()), "XX"];
+        GgufTokenizer tokenizer = new([.. controls, .. text], ["X X"],
             [.. Enumerable.Repeat(3, controls.Length), .. Enumerable.Repeat(1, text.Length)], bosId: 0, eosId: null);
         JinjaChatTemplate template = new("""
             {%- for message in messages -%}
