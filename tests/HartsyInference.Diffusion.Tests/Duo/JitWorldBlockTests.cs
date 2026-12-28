@@ -124,6 +124,18 @@ public sealed class JitWorldBlockTests
     }
 
     [Fact]
+    public void HostCopyBudgetLeavesHeadroomAndRequiresExplicitCapacity()
+    {
+        const long gib = 1L << 30;
+        Assert.Equal(0, MiniMaxH3Transformer.JitSession.CopyBudget(0, 32 * gib));
+        Assert.Equal(0, MiniMaxH3Transformer.JitSession.CopyBudget(1024, null));
+        Assert.Equal(0, MiniMaxH3Transformer.JitSession.CopyBudget(1024, 6 * gib));
+        Assert.Equal(0, MiniMaxH3Transformer.JitSession.CopyBudget(1024, long.MinValue));
+        Assert.Equal(gib, MiniMaxH3Transformer.JitSession.CopyBudget(1024, 16 * gib));
+        Assert.Equal(9 * gib, MiniMaxH3Transformer.JitSession.CopyBudget(long.MaxValue, 15 * gib));
+    }
+
+    [Fact]
     public void MaskReuseRequiresBothBudgetsAndHonoursTheCap()
     {
         const long gib = 1L << 30;
