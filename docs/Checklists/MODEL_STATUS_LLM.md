@@ -56,6 +56,13 @@ work, not a claim that the family is unimplemented. Current throughput belongs i
 
 Qwen-MoE shared-expert path is unit-test-verified against an HF reference (no 14 GB GGUF needed).
 
+## Mistral 5 Nano — local CPU text generation
+
+The complete native checkpoint ran through Engine `TextService` from its indexed directory and a
+verified consolidated safetensors file. The two layouts produced the same outputs and selected scores
+across three short greedy prompts. Flash evidence covers trained components. See the
+[Mistral 5 validation and CPU timings](../Research/MISTRAL5_ARCHITECTURE.md#complete-nano-cpu-generation).
+
 ## Ling-3.3-flash — CPU text reference
 
 [Token IDs to logits](../Research/LING_33_FLASH_ARCHITECTURE.md#running-a-local-text-checkpoint) with streamed layers,

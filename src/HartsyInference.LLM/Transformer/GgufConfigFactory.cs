@@ -99,6 +99,7 @@ public static class GgufConfigFactory
         // Muse Spark (Meta Muse Spark Open, llama.cpp muse-spark): sandwich norms with a weightless post-attention norm and an
         // input-scaled post-FFN norm, gated attention output, residual gates, NoPE full-attention layers, and a latent MoE.
         bool isMuseSpark = arch == "muse-spark";
+        bool isMuseGlimmer = arch == "muse-glimmer";
         int perLayerEmbedDim = isGemma4 ? (int)metadata.GetUInt32($"{arch}.embedding_length_per_layer_input", 0u) : 0;
         // Gemma-4's mobile-oriented E2B/E4B variants (Gemma-3n lineage) skip computing K/V on their last N
         // layers entirely, reusing an earlier "donor" layer's cache slot instead (see TransformerConfig.KvDonorLayer
@@ -120,15 +121,17 @@ public static class GgufConfigFactory
         // period every other sliding-window architecture here uses — read it directly rather than guessing a
         // period from a single scalar (a bool array silently misread as a scalar UINT32 defaults to 0, which
         // made every layer read back as "global" and corrupted per-layer head-dim sizing).
-        bool[]? swaArray = isGemma4 || isKolibri1 || isMuseSpark || arch == "flint"
+        bool[]? swaArray = isGemma4 || isKolibri1 || isMuseSpark || isMuseGlimmer || arch == "flint"
             ? metadata.GetBoolArray($"{arch}.attention.sliding_window_pattern") : null;
+        if (isMuseGlimmer && swaArray is not null && swaArray.Length != decoderLayers)
+            throw new InvalidDataException($"Muse Glimmer has {swaArray.Length} window settings for {decoderLayers} layers.");
         bool[]? globalLayers = swaArray is { Length: > 0 } ? new bool[decoderLayers] : null;
         if (globalLayers is not null)
             for (int i = 0; i < decoderLayers; i++) globalLayers[i] = !swaArray![i];   // is_swa=true -> local -> NOT global
         // GLM-4 (LLM_ARCH_GLM4, 0414 lineage): Gemma-style sandwich norm but RMSNorm + QKV biases + fused gate/up
         // FFN + partial RoPE + NORM (interleaved) rope. The fused gate/up is split in GgufLanguageModel.
         bool isGlm4 = arch == "glm4";
-        bool sandwich = (isGemma || isGlm4 || isKolibri1 || isMuseSpark)
+        bool sandwich = (isGemma || isGlm4 || isKolibri1 || isMuseSpark || isMuseGlimmer)
             && weights.ContainsKey("model.layers.0.post_feedforward_layernorm.weight");
         float embScale = isGemma ? (float)Math.Sqrt(hidden) : 1f;
         // Gemma-4 hardcodes attention scaling to 1.0 (no query_pre_attn_scalar) — forcing QueryPreAttnScalar=1
@@ -136,18 +139,18 @@ public static class GgufConfigFactory
         float queryPreAttn = isGemma4 ? 1f : metadata.GetFloat32($"{arch}.attention.query_pre_attn_scalar", 0f);
         // Gemma-3's local (SWA) RoPE base is `rope.local_freq_base`; Gemma-4 renamed the key to `rope.freq_base_swa`.
         float localTheta = isGemma3 ? metadata.GetFloat32($"{arch}.rope.local_freq_base", 10_000f)
-            : isGemma4 || isMuseSpark ? metadata.GetFloat32($"{arch}.rope.freq_base_swa", ropeTheta) : 0f;
+            : isGemma4 || isMuseSpark || isMuseGlimmer ? metadata.GetFloat32($"{arch}.rope.freq_base_swa", ropeTheta) : 0f;
         int swWindow = (int)metadata.GetUInt32($"{arch}.attention.sliding_window", 0u);
         // Sliding-window layer cadence. GPT-OSS alternates SWA every other layer (period 2); Gemma-3 = 5 local : 1
         // global (6); Gemma-2 alternates (2); Cohere2 = 3 local : 1 global (4). 0 = all-global. Gemma-4 always
         // ships this key explicitly (its hybrid design is central to the architecture) so no arch-specific default
         // is needed for it here.
         int swPattern = (int)metadata.GetUInt32($"{arch}.attention.sliding_window_pattern",
-            isGemma3 ? 6u : isGemma2 ? 2u : arch == "cohere2" ? 4u : arch is "gpt-oss" or "gptoss" ? 2u : 0u);
+            isGemma3 ? 6u : isGemma2 ? 2u : isMuseGlimmer || arch == "cohere2" ? 4u : arch is "gpt-oss" or "gptoss" ? 2u : 0u);
         float attnCap = isGemma2 ? metadata.GetFloat32($"{arch}.attn_logit_softcapping", 0f) : 0f;
-        float finalCap = isGemma2 || isGemma4 || isMuseSpark ? metadata.GetFloat32($"{arch}.final_logit_softcapping", 0f) : 0f;
+        float finalCap = isGemma2 || isGemma4 || isMuseSpark || isMuseGlimmer ? metadata.GetFloat32($"{arch}.final_logit_softcapping", 0f) : 0f;
         // Muse Spark's post-attention, post-FFN and per-expert norms use their own epsilon (1e-8 on the released checkpoint).
-        float postNormEps = isMuseSpark ? metadata.GetFloat32($"{arch}.post_norm_epsilon", rmsEps) : 0f;
+        float postNormEps = isMuseGlimmer ? 1e-8f : isMuseSpark ? metadata.GetFloat32($"{arch}.post_norm_epsilon", rmsEps) : 0f;
 
         // Granite: scalar multipliers (embedding/attention/residual/logit). Granite shares the llama tensor
         // dialect; these knobs are all no-ops (1/standard) for other archs.
@@ -230,7 +233,7 @@ public static class GgufConfigFactory
             crossAttnLayers = b.ToImmutable();
         }
         float logitScale = isGraniteLike ? metadata.GetFloat32($"{arch}.logit_scale", 1f)
-            : isCohere || isMuseSpark ? 1f / metadata.GetFloat32($"{arch}.logit_scale", 1f)
+            : isCohere || isMuseSpark || isMuseGlimmer ? 1f / metadata.GetFloat32($"{arch}.logit_scale", 1f)
             : 1f;
 
         // DeepSeek-V2/V3 (deepseek2) Multi-head Latent Attention: head_dim (key_length) is the full qk dim
@@ -380,7 +383,7 @@ public static class GgufConfigFactory
             //   - qwen2/qwen3: no permute, ggml uses NEOX rope (split-half pairs i,i+half) → SplitHalf.
             // Using the wrong pairing leaves attention rotating mismatched dimensions → coherent-looking garbage.
             Rope = arch is "llama" or "nanbeige" or "cohere2" or "command-r" or "mllama" or "internlm2" or "minicpm" or "glm4" or "granite" or "granitemoe"
-                or "muse-spark" ? RopeStyle.Interleaved : RopeStyle.SplitHalf,
+                or "muse-spark" or "muse-glimmer" ? RopeStyle.Interleaved : RopeStyle.SplitHalf,
             RopeScaling = BuildRopeScaling(metadata, arch, weights, headDim),
             LowVramQuant = lowVramQuant,
             // Activation: Gemma/GPT-2/BLOOM = tanh-approx GELU; Nemotron = squared ReLU; everything else SwiGLU SiLU.
@@ -406,7 +409,7 @@ public static class GgufConfigFactory
             AlibiSlopes = alibiMaxBias > 0f ? TransformerConfig.ComputeAlibiSlopes(heads, alibiMaxBias) : System.Array.Empty<float>(),
             ParallelResidual = isCohere || gptneoxParallel,
             // cohere2 = sliding-window+RoPE on 3 of every 4 layers, full-attention+NoPE on the 4th.
-            NoRopeOnGlobalLayers = arch is "cohere2" or "kolibri1" or "muse-spark" or "flint",
+            NoRopeOnGlobalLayers = arch is "cohere2" or "kolibri1" or "muse-spark" or "muse-glimmer" or "flint",
             RopeLocalTheta = localTheta,
             Architecture = arch,
             SlidingWindow = swWindow,
@@ -426,9 +429,9 @@ public static class GgufConfigFactory
             HeadDimSwa = headDimSwa,
             RotaryDimSwa = rotaryDimSwa,
             GlobalLayers = globalLayers,
-            EmbeddingRmsNorm = isMuseSpark,
+            EmbeddingRmsNorm = isMuseSpark || isMuseGlimmer,
             AttnHeadOutputNorm = isMuseSpark,
-            AttnOutputGate = isMuseSpark && weights.ContainsKey("model.layers.0.self_attn.gate_proj.weight"),
+            AttnOutputGate = (isMuseSpark || isMuseGlimmer) && weights.ContainsKey("model.layers.0.self_attn.gate_proj.weight"),
             PostAttnNormWeightless = isMuseSpark,
             PostFfnNormScalesInput = isMuseSpark,
             PostNormEps = postNormEps,

@@ -105,10 +105,39 @@ Flash's original slot 0 GDP mixer matched all 16,896 C# outputs to the PyTorch F
 four instances of Flash's -20 log-decay floor. First call took 109.17 ms and warm repeats took
 39.92/50.33 ms median/p95. PyTorch took 89.66 ms first and 89.39/94.74 ms warm.
 
-The Engine text service resolves the native indexed directory or an explicit consolidated safetensors
-file on CPU. The synthetic checkpoint produced token 232 through both paths. Cold Engine request time
-was 565.79 ms including load, with 1.13/1.31 ms warm median/p95. The fixture generated a single byte
-that the tokenizer rendered as a replacement character. This tests token selection and the public
-service path, while the trained releases still need a full generation run.
+## Complete Nano CPU generation
 
-The image tower and embedded MTP drafter remain open. Neither full release is advertised as runnable.
+The CPU text service loads a local native checkpoint from its original indexed directory or an explicit
+consolidated safetensors file. Keep the native `params.json` and `tekken.json` beside the single file.
+Use the CPU device for the request. The tested path covers text decoding and separates native
+`[THINK]` sections from answer text.
+
+The i7-9700K run used two CPU workers and greedy sampling. An independent PyTorch F32 implementation
+read the same original checkpoint and replayed the full prefix for each token. HartsyInference ran
+incrementally through `TextService` with the official packed expert weights on disk.
+
+| Prompt token IDs | Output token IDs | Decoded output | Indexed TTFT / decode / wall | Single file TTFT / decode / wall | PyTorch replay |
+|---|---|---|---|---|---|
+| `[1]` | `[1035]` | `#` | 12.329 s / — / 22.233 s | 40.624 s / — / 116.303 s | 119.301 s |
+| `[1,21424]` | `[1266]` | Two newlines | 13.135 s / — / 13.138 s | 24.271 s / — / 24.274 s | 33.629 s |
+| `[1,2599,9056,1398,10188,1460]` | `[13125,1046]` | ` Paris.` | 23.806 s / 9.246 s / 33.055 s | 59.727 s / 14.285 s / 74.014 s | 85.355 s / 55.949 s |
+
+Both Engine layouts returned identical token IDs, decoded output and selected float32 log-probabilities.
+The largest selected log-probability difference against PyTorch was 0.00024448 across four generated tokens.
+The first request in each process includes model startup and service overhead of about 9.904 s indexed and
+75.679 s consolidated. Peak working sets were 23.63 GB and 23.55 GB respectively. The indexed process
+followed PyTorch's random accesses to the original shards. The consolidated process followed the new file's
+write and sequential digest read-back. The timings have different file-cache histories and cannot isolate a
+checkpoint layout effect.
+
+The consolidation preserved all 60,861 tensor names, shapes, dtypes and payload lengths in a
+63,290,618,935-byte file. The merge's read-back payload SHA-256 was
+`4b756d3a67906edbb6d47bbd8a3549171f0823c3205987d204b28aea94741d46`.
+The merge and digest read-back took 1,866.23 s on the local RAID volume.
+
+## Remaining validation
+
+Flash has trained component evidence for the GDP mixer and a selected routed expert. The full Flash
+checkpoint still needs end-to-end generation. Its current resident CPU admission estimate at 4,097
+positions and a 32-token prefill chunk is 60.25 GB before operating headroom. Nano vision, MTP, GPU
+execution and comparison with the pinned upstream GPU runtime remain open.

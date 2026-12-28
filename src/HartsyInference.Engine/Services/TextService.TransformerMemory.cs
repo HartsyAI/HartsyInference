@@ -6,6 +6,7 @@ using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Multimodal;
 
 namespace HartsyInference.Engine.Services;
 
@@ -36,12 +37,23 @@ public sealed partial class TextService
     {
         if (slot.PlannedPlacement is not { Transformer: not null } loaded || slot.Model is not { } model || slot.Backend is null)
             return null;
-        if (LastImage(request) is not null || slot.Scheduler is not null && ScheduledRouteAllowed(request, false))
+        ImageData? image = LastImage(request);
+        if (image is not null && loaded.CpuTransformer?.MappedQ4K != true
+            || slot.Scheduler is not null && ScheduledRouteAllowed(request, false))
             return null;
         bool assumed = preview && !HasTransformerWork(request);
+        CpuTransformerAdmission.VisionDemand? vision = null;
+        if (image is not null)
+        {
+            if (slot.SpliceVision is not MuseGlimmerVisionEncoder encoder)
+                throw new NotSupportedException("The loaded Muse Glimmer model has no usable vision sidecar.");
+            vision = CpuTransformerAdmission.MeasureVision(encoder, image, request, model.Tokenizer, model.Template,
+                loaded.Transformer.Value.Limit);
+        }
         request = TextSamplingDefaults.WithDefaultThinking(request, model.Architecture);
         int prompt;
-        if (assumed) prompt = 0;
+        if (vision is { } imageDemand) prompt = imageDemand.PromptTokens;
+        else if (assumed) prompt = 0;
         else if (request.RawTokenIds is { } ids) prompt = ids.Count;
         else
         {
@@ -54,7 +66,7 @@ public sealed partial class TextService
             return CpuTransformerAdmission.Forecast(loaded, request, prompt, EngineKnobs.TextContextTokens.Value,
                 MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()),
                 MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), slot.RetainedKvBytes, assumed,
-                EngineKnobs.PrefixCacheHeadroomTokens.Value, EngineKnobs.PrefixCacheMaxBytes.Value);
+                EngineKnobs.PrefixCacheHeadroomTokens.Value, EngineKnobs.PrefixCacheMaxBytes.Value, vision);
         long?[] free = new long?[loaded.Devices.Count];
         DeviceMemoryUsage[] usage = new DeviceMemoryUsage[free.Length];
         for (int i = 0; i < free.Length; i++)
