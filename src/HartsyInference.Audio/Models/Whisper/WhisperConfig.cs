@@ -152,8 +152,8 @@ public sealed record WhisperConfig
     /// <summary>distil-medium.en — 24/2, 80 mel, English-only token layout (its config.json: vocab 51864, SOT 50257).</summary>
     public static WhisperConfig DistilMediumEn => MediumEn with { DecoderLayers = 2 };
 
-    /// <summary>distil-small.en — 12/2, 80 mel, English-only token layout (its config.json: vocab 51864, SOT 50257).</summary>
-    public static WhisperConfig DistilSmallEn => SmallEn with { DecoderLayers = 2 };
+    /// <summary>distil-small.en retains four decoder layers. Loading only two silently drops the final blocks.</summary>
+    public static WhisperConfig DistilSmallEn => SmallEn with { DecoderLayers = 4 };
 
     /// <summary>tiny.en — English-only tiny; the shape of <see cref="Tiny"/> with the English-only vocabulary.</summary>
     public static WhisperConfig TinyEn => EnglishOnly(Tiny);

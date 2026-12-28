@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.555
+
+- Added support for transcription with the four-layer Distil-Whisper Small.en decoder.
+
 ## alpha.554
 
 - JiT-World supports opt-in BF16 attention for tiled recording blocks with `numerics.jitWorldBf16`.
