@@ -334,6 +334,39 @@ public sealed class HybridCpuReplacementTests
     }
 
     [Fact]
+    public async Task IdleReclamationRespectsWarmKeepUntilExplicitUnloadAndProtectsNamedDeployments()
+    {
+        using IDisposable settings = Settings();
+        using Fixture fixture = new(moe: false, untile: true, loopStreams: 2);
+        using InferenceEngine engine = new("cpu");
+        MemoryPolicy automatic = Policy with { Retention = null };
+        TextRequest work = new()
+        {
+            Messages = [], RawTokenIds = [65, 66], MaxTokens = 1, Temperature = 0, Memory = automatic, AlwaysFreeMemory = false,
+        };
+        await engine.Text.GenerateAsync(fixture.Request.Model, work);
+        TextDeviceSlot slot = ((TextService)engine.Text).SlotFor("cpu")!;
+        Assert.False(slot.KeepUntilUnload);
+        Assert.NotNull(slot.SsmModel);
+        await engine.Text.GenerateAsync(fixture.Request.Model, work with { Memory = Policy });
+        Assert.True(slot.KeepUntilUnload);
+        Assert.Equal(0, engine.Text.ReleaseIdleModels(long.MaxValue));
+        Assert.True(engine.Text.Unload("cpu"));
+        Assert.False(slot.KeepUntilUnload);
+
+        await engine.Text.GenerateAsync(fixture.Request.Model, work);
+        Assert.Equal(1, engine.Text.ReleaseIdleModels(long.MaxValue));
+        Assert.Null(slot.SsmModel);
+        Assert.Null(slot.Backend);
+
+        DeploymentStatus deployed = await engine.Text.DeployAsync(fixture.Request with { Memory = automatic });
+        Assert.True(deployed.State == DeploymentState.Ready, deployed.Problem);
+        Assert.False(slot.KeepUntilUnload);
+        Assert.Equal(0, engine.Text.ReleaseIdleModels(long.MaxValue));
+        Assert.NotNull(slot.SsmModel);
+    }
+
+    [Fact]
     public async Task RequiresIdleExclusiveProfileButIndependentVisionDoesNotHideTheTrunk()
     {
         using IDisposable settings = Settings();

@@ -2172,6 +2172,7 @@ public sealed partial class TextService : ITextService, IDisposable
             {
                 cancel.ThrowIfCancellationRequested();
                 LoadCore(slot, deviceKey, spec, request, policy, cancel, ref attempted);
+                slot.KeepUntilUnload |= policy.Retention == "keep";
                 if (retryReason is not null && slot.PlannedPlacement is { } actual)
                     slot.PlannedPlacement = actual with { UploadRetryReason = retryReason };
                 return;
@@ -3391,13 +3392,14 @@ public sealed partial class TextService : ITextService, IDisposable
             // Best-effort and non-blocking: a slot mid-generation is skipped rather than waited on, since this is
             // background hygiene (pool slack an idle point returns to the driver), never something a live request
             // should queue behind.
-            // A lease is taken only while the slot lock is held, so none can start between these two checks; that is what makes them race-free.
-            if (slot.HasLeases || !await slot.Lock.WaitAsync(0).ConfigureAwait(false))
+            if (!await slot.Lock.WaitAsync(0).ConfigureAwait(false))
             {
                 continue;
             }
             try
             {
+                // A scheduler takes its lease under this lock and runs without it. Check only after acquiring it.
+                if (slot.HasLeases) continue;
                 slot.Backend?.TrimMemoryPool();
                 if (slot.ExtraStageBackends is not null)
                 {
@@ -3538,6 +3540,7 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.LoggedSettingMismatches.Clear();
         bool hadModel = slot.LoadedPath is not null;
         slot.LoadedPath = null;
+        slot.KeepUntilUnload = false;
         // Every path that frees a model comes here (an unload, a reload, AlwaysFreeMemory), so the deployments it served are recorded once, here.
         if (hadModel)
             RetireDeploymentsOn(slot);

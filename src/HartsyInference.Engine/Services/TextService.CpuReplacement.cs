@@ -27,12 +27,7 @@ public sealed partial class TextService
             || slot.LoadedPath is not string path || !File.Exists(path)
             || !CpuTransformerAdmission.Supports(profile.Architecture, path, request))
             return warm;
-        lock (_deploymentsGate)
-        {
-            if (_deployedList.Any(record => record.DeviceKey == "cpu"
-                && record.State is DeploymentState.Ready or DeploymentState.Degraded or DeploymentState.Loading))
-                return warm;
-        }
+        if (DeploymentUses("cpu")) return warm;
 
         long owned = OwnedCpuWeights(slot).Sum(static tensor => tensor.OwnedHostBytes);
         if (owned == 0) return warm;
@@ -41,7 +36,7 @@ public sealed partial class TextService
         if (!reload.Feasible)
             return warm with { Reason = $"{warm.Reason} Reloading with separate projections also fails. {reload.Reason}" };
         if (request.AlwaysFreeMemory == false || request.Memory is { Retention: "keep" } or { AllowFallback: false }
-            || warm.AdmissionPolicy?.Retention == "keep")
+            || slot.KeepUntilUnload || warm.AdmissionPolicy?.Retention == "keep")
             return warm with { Reason = $"{warm.Reason} After an explicit unload the request fits with separate F32 projections." };
         return reload with { Reason = $"Reloading the idle CPU model. {reload.Reason}" };
     }

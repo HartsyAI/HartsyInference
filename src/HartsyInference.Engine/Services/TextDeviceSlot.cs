@@ -105,6 +105,9 @@ internal sealed class TextDeviceSlot
     /// <summary>Full path of the currently-loaded model (a GGUF file or a Hugging Face directory), or null if nothing is loaded.</summary>
     public string? LoadedPath { get; set; }
 
+    /// <summary>An explicit keep on any successful load or reuse prevents opportunistic eviction until this model leaves the slot.</summary>
+    internal bool KeepUntilUnload { get; set; }
+
     /// <summary>Compare checkpoint paths consistently before preview, reuse, lease waits and replacement.
     /// Keep case and link spelling significant. A different path can select different adjacent sidecars.</summary>
     internal static bool SameModelPath(string? loaded, string? requested) =>
