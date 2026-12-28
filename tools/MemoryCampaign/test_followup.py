@@ -1,6 +1,9 @@
 """Coverage checks for the offline replay report."""
 
 import csv
+import json
+from pathlib import Path
+import tempfile
 import unittest
 
 import followup
@@ -80,3 +83,53 @@ class FollowupTests(unittest.TestCase):
                                          "Speech", "voice:/local/private/checkpoint")
         self.assertEqual(key, ("Speech", "voice", ""))
         self.assertEqual(hint, "withheld")
+
+    def test_reviewed_nano_case_substitutes_one_checkpoint_without_changing_cli_coverage(self):
+        full = ("Transcribe", "coheretranscribe", "")
+        nano = followup.NANO_KEY
+        catalog = {full: "unexecuted", nano: "unexecuted"}
+        with tempfile.TemporaryDirectory() as temp:
+            batch = Path(temp)
+            def report(fingerprint, model, status="completed"):
+                folder = batch / fingerprint
+                folder.mkdir(exist_ok=True)
+                data = dict(Modality="Transcribe", Model=f"coheretranscribe:local/{model}", Backend="cpu",
+                            Status=status, ExitCode=0 if status == "completed" else None, Outputs=["output"])
+                (folder / "result.json").write_text(json.dumps(data), encoding="utf-8")
+
+            report(followup.NANO_CASE, "cohere-transcribe-2-nano")
+            rows, _, equivalents = followup.summarize(catalog, [batch])
+            self.assertEqual(rows[0].Model, full[1])
+            self.assertEqual(followup.checkpoint_coverage(catalog, rows, equivalents), {nano})
+            report("A" * 64, "cohere-transcribe-2")
+            rows, _, equivalents = followup.summarize(catalog, [batch])
+            self.assertEqual(followup.modality_coverage(catalog, rows)["Transcribe"], [1, 0, 0, 1])
+            self.assertEqual(followup.checkpoint_coverage(catalog, rows, equivalents), {full, nano})
+
+            report(followup.NANO_CASE, "cohere-transcribe-2-nano", "host-unavailable")
+            report(followup.NANO_CASE[:16] + "0" * 48, "cohere-transcribe-2-nano")
+            rows, _, equivalents = followup.summarize(catalog, [batch])
+            self.assertFalse(equivalents)
+            self.assertEqual(followup.checkpoint_coverage(catalog, rows, equivalents), {full})
+            report(followup.NANO_CASE, "cohere-transcribe-2")
+            self.assertFalse(followup.summarize(catalog, [batch])[2])
+
+    def test_partial_report_cannot_discard_batches_or_cases(self):
+        catalog = {("Speech", "voice", ""): "unexecuted"}
+        first = followup.observation(catalog, "one", "a", dict(
+            Modality="Speech", Model="voice", Backend="cpu", Status="host-unavailable"))
+        other = first._replace(Batch="two")
+        retry = first._replace(Case="b")
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "report.csv"
+            followup.publish(path, [first, other])
+            before = path.read_bytes()
+            for subset in ([first], [other, retry], []):
+                with self.assertRaisesRegex(ValueError, "--dry-run"):
+                    followup.publish(path, subset)
+                self.assertEqual(path.read_bytes(), before)
+            followup.publish(path, [first._replace(Status="completed"), other, retry])
+            with path.open(encoding="utf-8", newline="") as updated:
+                rows = list(csv.DictReader(updated))
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(rows[0]["Status"], "completed")

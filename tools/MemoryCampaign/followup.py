@@ -3,7 +3,8 @@
 Run python tools/MemoryCampaign/followup.py after any batch. Positional paths
 replace the default CPU result directories. Each batch retains one current
 result per case, including preflight refusals. Completion counts deduplicate
-(modality, model, catalog variant) and certify nonempty output only.
+(modality, model, catalog variant) and certify nonempty output only. Use
+--dry-run for a subset. Publishing refuses to discard previous cases.
 """
 
 import argparse
@@ -12,6 +13,7 @@ import csv
 import json
 from pathlib import Path
 import re
+import tempfile
 
 
 HERE = Path(__file__).resolve().parent
@@ -44,6 +46,11 @@ HINTS = set("""
     air v1-base 1.4 1.5 v1_5 0.6B-CustomVoice 0.6B-Base 1.7B-CustomVoice 1.7B-Base
     1.7B-VoiceDesign 0.5B 2-0.5b transformer 1.6b-en-fr 1b 1.5b 1.6b
 """.split())
+
+# The additional-day2 manifest and CLI log identify a local Nano folder under
+# the full-family selector. A folder name or the public short ID alone is insufficient.
+NANO_CASE = "7D4EF1D6CB0F53CF323834E0BC9DBF376C5775B4ADDA7952EB145E56229A1088"
+NANO_KEY = ("Transcribe", "coheretranscribenano", "")
 
 
 def catalog_key(catalog, modality, selector):
@@ -92,6 +99,7 @@ def observation(catalog, batch, case, result):
 
 def summarize(catalog, directories):
     rows = []
+    equivalents = {}
     pending = 0
     for index, directory in enumerate(dict.fromkeys(d.resolve() for d in directories), 1):
         batch = BATCHES.get(directory, f"batch-{index}")
@@ -105,8 +113,43 @@ def summarize(catalog, directories):
             # The opaque case fingerprint distinguishes explicit checkpoints with
             # identical model IDs. Never open generated files or copy log messages.
             result = json.loads(report.read_text(encoding="utf-8-sig"))
-            rows.append(observation(catalog, batch, "case-" + folder.name[:16], result))
-    return sorted(rows, key=lambda r: (r.Modality, r.Model, r.CatalogVariant, r.SelectorVariant, r.Batch, r.Case)), pending
+            row = observation(catalog, batch, "case-" + folder.name[:16], result)
+            rows.append(row)
+            if (folder.name == NANO_CASE and row.Status == "completed" and NANO_KEY in catalog
+                    and (row.Modality, row.Model, row.CatalogVariant, row.SelectorVariant)
+                    == ("Transcribe", "coheretranscribe", "", "cohere-transcribe-2-nano")):
+                equivalents[row] = NANO_KEY
+    rows.sort(key=lambda r: (r.Modality, r.Model, r.CatalogVariant, r.SelectorVariant, r.Batch, r.Case))
+    return rows, pending, equivalents
+
+
+def checkpoint_coverage(catalog, rows, equivalents):
+    """Substitute a reviewed checkpoint identity for its selector, never credit both from one run."""
+    covered = {key for key, status in catalog.items() if status == "completed"}
+    for row in rows:
+        if row.Status == "completed":
+            covered.add(equivalents.get(row, (row.Modality, row.Model, row.CatalogVariant)))
+    return covered
+
+
+def publish(path, rows):
+    """Keep the old report intact on incomplete scans or interrupted writes."""
+    if path.exists():
+        with path.open(encoding="utf-8-sig", newline="") as source:
+            previous = {(r["Batch"], r["Case"]) for r in csv.DictReader(source)}
+        missing = previous - {(r.Batch, r.Case) for r in rows}
+        if missing:
+            raise ValueError(f"Missing {len(missing)} previously reported cases. Include all batches or use --dry-run.")
+    target = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", newline="", delete=False)
+    temporary = Path(target.name)
+    try:
+        with target:
+            writer = csv.writer(target, lineterminator="\n")
+            writer.writerow(Row._fields)
+            writer.writerows(rows)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def modality_coverage(catalog, rows):
@@ -179,8 +222,10 @@ def update_table(document, table):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directories", type=Path, nargs="*")
-    parser.add_argument("--table-only", action="store_true",
-                        help="Update the verification table from the published CSVs without local reports.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--table-only", action="store_true",
+                      help="Update the verification table from the published CSVs without local reports.")
+    mode.add_argument("--dry-run", action="store_true", help="Print results without replacing FOLLOWUP.csv.")
     args = parser.parse_args()
     catalog, resolutions = read_catalog()
     if args.table_only:
@@ -191,18 +236,23 @@ def main():
         doc = HERE / "VERIFICATION.md"
         doc.write_text(update_table(doc.read_text(encoding="utf-8"), coverage_table(catalog, rows)), encoding="utf-8")
         return
-    rows, pending = summarize(catalog, args.directories or DEFAULTS)
+    rows, pending, equivalents = summarize(catalog, args.directories or DEFAULTS)
     if not rows:
         parser.error("No finished cases found. Previous report left intact.")
-    with (HERE / "FOLLOWUP.csv").open("w", encoding="utf-8", newline="") as target:
-        writer = csv.writer(target, lineterminator="\n")
-        writer.writerow(Row._fields)
-        writer.writerows(rows)
+    if not args.dry_run:
+        try:
+            publish(HERE / "FOLLOWUP.csv", rows)
+        except ValueError as error:
+            parser.error(str(error))
     prior = {key for key, status in catalog.items() if status == "completed"}
     passed = [(r.Modality, r.Model, r.CatalogVariant) for r in rows if r.Status == "completed"]
     print(f"Completed {len(passed)}/{len(rows)} reported attempts. {pending} case directories lack results.")
     print(f"{len(set(passed))} distinct completed keys, {len(set(passed) - prior)} newly completed.")
     print(f"Original {len(prior)}/{len(catalog)}. Combined {len(prior.union(passed))}/{len(catalog)}.")
+    for row, key in equivalents.items():
+        print(f"Reviewed checkpoint substitution: {row.Batch}/{row.Case} {row.Model} -> {key[1]}.")
+    print(f"Checkpoint-equivalent coverage: {len(checkpoint_coverage(catalog, rows, equivalents))}/{len(catalog)}. "
+          "The table below counts CLI selectors.")
     for resolution, total in sorted(untried_by_resolution(catalog, resolutions, rows).items()):
         print(f"Untried ({resolution}) = {total}")
     print(coverage_table(catalog, rows))
