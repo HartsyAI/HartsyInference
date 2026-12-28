@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
@@ -53,6 +54,24 @@ public sealed class SafeTensorsMergeServiceTests : IDisposable
         SafeTensorsLoader loader = new();
         loader.Load(path);
         return loader;
+    }
+
+    [Fact]
+    public void LargeFileAndPayloadHashesRespectHeaderAndPartialLastBlock()
+    {
+        string source = Path.Combine(_dir, "weights.safetensors");
+        using Tensor weights = new(new TensorShape(2 * 1024 * 1024 + 3), DType.F32);
+        Span<byte> bytes = weights.AsSpan<byte>();
+        new Random(41).NextBytes(bytes);
+        SafeTensorsWriter.Save(source, new Dictionary<string, Tensor> { ["weights"] = weights });
+        string fullHash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(source))).ToLowerInvariant();
+        Assert.Equal(fullHash, ArtifactProvenance.HashFile(source));
+        Assert.Null(ArtifactProvenance.HashFile(Path.Combine(_dir, "missing")));
+
+        string output = Path.Combine(_dir, "merged.safetensors");
+        SafeTensorsMergeReport report = SafeTensorsMergeService.Merge(
+            new SafeTensorsMergeJob { InputPaths = [source], OutputPath = output });
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), report.PayloadSha256);
     }
 
     [Fact]

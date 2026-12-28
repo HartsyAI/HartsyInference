@@ -163,7 +163,7 @@ public static class SafeTensorsMergeService
         Span<byte> lengthPrefix = stackalloc byte[8];
         stream.ReadExactly(lengthPrefix);
         stream.Seek(8 + BitConverter.ToInt64(lengthPrefix), SeekOrigin.Begin);
-        return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        return ArtifactProvenance.HashRemainder(stream);
     }
 
     /// <summary>The precision the file is stored in, named as the repacker names it (<c>bf16</c>, <c>fp16</c>, <c>fp32</c>): the

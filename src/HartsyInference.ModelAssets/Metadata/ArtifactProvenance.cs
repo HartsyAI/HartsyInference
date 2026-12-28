@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Security.Cryptography;
 
 namespace HartsyInference.ModelAssets.Metadata;
@@ -60,7 +61,7 @@ public sealed record ArtifactProvenance
         try
         {
             using FileStream stream = File.OpenRead(path);
-            return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+            return HashRemainder(stream);
         }
         catch (IOException)
         {
@@ -69,6 +70,32 @@ public sealed record ArtifactProvenance
         catch (UnauthorizedAccessException)
         {
             return null;
+        }
+    }
+
+    /// <summary>Hashes from the current offset to EOF. Large sequential reads limit seeks on shared model disks.</summary>
+    internal static string HashRemainder(FileStream stream)
+    {
+        const int blockBytes = 8 * 1024 * 1024;
+        if (!stream.CanSeek || stream.Length - stream.Position < blockBytes)
+        {
+            return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
+        }
+
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] block = ArrayPool<byte>.Shared.Rent(blockBytes);
+        try
+        {
+            int read;
+            while ((read = stream.Read(block, 0, blockBytes)) != 0)
+            {
+                hash.AppendData(block, 0, read);
+            }
+            return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(block);
         }
     }
 }
