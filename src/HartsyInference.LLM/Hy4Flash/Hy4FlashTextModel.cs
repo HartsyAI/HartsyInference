@@ -1,7 +1,6 @@
 using System.Text.Json;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
-using HartsyInference.Core.Runtime;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -60,8 +59,14 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
     public static void RequireLoadable(string directory, long maxWeightBytes = MaxHostWeightBytes)
     {
         ArgumentException.ThrowIfNullOrEmpty(directory);
-        Hy4FlashConfig.Load(Path.Combine(directory, "config.json"));
-        long bytes = WeightBytes(directory);
+        using Hy4FlashCheckpoint checkpoint = Hy4FlashCheckpoint.Open(directory);
+        RequireResident(directory, checkpoint, maxWeightBytes);
+    }
+
+    private static void RequireResident(string directory, Hy4FlashCheckpoint checkpoint, long maxWeightBytes)
+    {
+        // Use the exact files selected by the loader, including their headers and the targets of links.
+        long bytes = checkpoint.Set.Shards.Sum(static shard => shard.Header.FileLength);
         if (bytes > maxWeightBytes)
             throw new HartsyInferenceException($"'{directory}' holds {bytes / (1 << 20)} MiB of weights. The Hy4 Flash host reference "
                 + $"runs only checkpoints up to {maxWeightBytes / (1 << 20)} MiB by default. Use the streaming option for text.");
@@ -91,9 +96,11 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
         LoadCore(backend, directory, maxSequenceTokens, MaxHostWeightBytes, workingSetBytes);
 
     /// <summary>Read the same tokenizer and template for pre-eviction context checks without opening a weight shard.</summary>
-    internal static (ILlmTokenizer Tokenizer, IChatTemplate Template) ReadPromptAssets(string directory)
+    internal static (ILlmTokenizer Tokenizer, IChatTemplate Template) ReadPromptAssets(string directory) =>
+        ReadPromptAssets(directory, Hy4FlashConfig.Load(Path.Combine(directory, "config.json")));
+
+    private static (ILlmTokenizer Tokenizer, IChatTemplate Template) ReadPromptAssets(string directory, Hy4FlashConfig config)
     {
-        Hy4FlashConfig config = Hy4FlashConfig.Load(Path.Combine(directory, "config.json"));
         string tokenizerPath = Path.Combine(directory, "tokenizer.json"), chatPath = Path.Combine(directory, "chat_template.jinja");
         (string? bosLiteral, string? eosLiteral) = HfChatAssets.SpecialTokenLiterals(directory);
         List<int> stopIds = HfStopIds.Read(directory, config.EosTokenId);
@@ -124,15 +131,16 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentException.ThrowIfNullOrEmpty(directory);
-        if (streamingBudget is null) RequireLoadable(directory, maxWeightBytes);
-        else if (backend.Device.IsGpu) throw new NotSupportedException("Hy4 Flash layer streaming requires a CPU backend.");
-        (ILlmTokenizer tokenizer, IChatTemplate template) = ReadPromptAssets(directory);
+        if (streamingBudget.HasValue && backend.Device.IsGpu)
+            throw new NotSupportedException("Hy4 Flash layer streaming requires a CPU backend.");
         Hy4FlashCheckpoint checkpoint = Hy4FlashCheckpoint.Open(directory);
         Hy4FlashModel? model = null;
         Hy4FlashVisionTower? vision = null;
         try
         {
             if (streamingBudget is long budget) checkpoint.EnableStreaming(maxSequenceTokens, budget);
+            else RequireResident(directory, checkpoint, maxWeightBytes);
+            (ILlmTokenizer tokenizer, IChatTemplate template) = ReadPromptAssets(directory, checkpoint.Config);
             model = new Hy4FlashModel(backend, checkpoint.Config, checkpoint, maxSequenceTokens);
             if (!checkpoint.Streaming) vision = new Hy4FlashVisionTower(backend, checkpoint.Config.Vision, checkpoint);
             Hy4FlashGenerationModel generation = new(model, backend, maxSequenceTokens);
@@ -158,8 +166,4 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
         Generation.Dispose();
         _checkpoint.Dispose();
     }
-
-    // The bytes of every .safetensors file the directory holds (the shard index is not read; the sizes are the files' own).
-    private static long WeightBytes(string directory) =>
-        Directory.GetFiles(directory, "*.safetensors").Sum(LinkedFileLength.Of);
 }

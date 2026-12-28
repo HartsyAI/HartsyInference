@@ -1,8 +1,11 @@
 using System.Text.Json;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.IO;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.BlockScale;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.LLM.Hy4Flash;
@@ -42,7 +45,8 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
     /// <summary>The shard set the tensors are read from.</summary>
     internal ShardedSafeTensorSet Set => _set;
 
-    /// <summary>Opens <paramref name="directory"/>: its <c>config.json</c> and either the sharded index or every <c>.safetensors</c> file in it.</summary>
+    /// <summary>Opens a consolidated <c>model.safetensors</c>, the indexed shards or a legacy unindexed file set.
+    /// An index alongside the consolidated file must describe that same file.</summary>
     /// <exception cref="FileNotFoundException">No <c>config.json</c>.</exception>
     public static Hy4FlashCheckpoint Open(string directory)
     {
@@ -50,10 +54,31 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
         Hy4FlashConfig config = Hy4FlashConfig.Load(Path.Combine(directory, "config.json"));
         // Only the embedding and Engram tables are mapped, and they are read by row; everything else is pread.
         ShardSetOptions options = new() { AdviseRandom = true };
-        ShardedSafeTensorSet set = File.Exists(Path.Combine(directory, "model.safetensors.index.json"))
+        const string single = "model.safetensors";
+        bool consolidated = File.Exists(Path.Combine(directory, single));
+        bool indexed = File.Exists(Path.Combine(directory, HfCheckpointDirectory.IndexFileName));
+        ShardedSafeTensorSet set = indexed
             ? ShardedSafeTensorSet.OpenIndex(directory, options)
             : ShardedSafeTensorSet.OpenFiles([.. Directory.GetFiles(directory, "*.safetensors").Order(StringComparer.Ordinal)], options);
-        return new Hy4FlashCheckpoint(config, set);
+        try
+        {
+            if (consolidated)
+            {
+                if (set.Shards.Count != 1 || !CaseInsensitivePath.PathComparer.Equals(set.Shards[0].FileName, single))
+                    throw new HartsyInferenceException($"Hy4 Flash found both {single} and a different checkpoint in '{directory}'. "
+                        + "Keep the consolidated file and the original shards in separate directories.");
+                // Validation already ruled out overlapping extents. Without an index total, also catch gaps and trailing data.
+                SafeTensorHeader header = set.Shards[0].Header;
+                if (set.TotalTensorBytes != header.FileLength - header.DataStart)
+                    throw new HartsyInferenceException($"The tensors in '{single}' do not cover the full Hy4 Flash payload.");
+            }
+            return new Hy4FlashCheckpoint(config, set);
+        }
+        catch
+        {
+            set.Dispose();
+            throw;
+        }
     }
 
     /// <inheritdoc />
