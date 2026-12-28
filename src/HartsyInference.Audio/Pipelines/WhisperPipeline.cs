@@ -266,7 +266,7 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
             string? known = WhisperWordSplitter.NormalizeKnownText(knownText);
             if (known is null)
             {
-                using WhisperDecoder.DecodeState state = _decoder.StartDecode(backend, encoded);
+                using WhisperDecoder.DecodeState state = _decoder.StartDecodeWithBudget(backend, encoded, opts.PendingDecodeBytes);
                 state.Timer = timer;
                 text = GreedyDecode(backend, state, opts, timer);
             }
@@ -300,7 +300,7 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
 
         int frames = Math.Clamp((int)(audioSeconds * WhisperWordTimings.FramesPerSecond), 1, _cfg.MaxAudioPositions);
         WhisperAttentionProbe probe = new(_alignmentHeads, frames);
-        using WhisperDecoder.DecodeState state = _decoder.StartDecode(backend, encoded);
+        using WhisperDecoder.DecodeState state = _decoder.StartDecodeWithBudget(backend, encoded, opts.PendingDecodeBytes);
         _decoder.DecodeStep(backend, sequence, state, probe).Dispose();
         IReadOnlyList<WhisperWordTokens> words = WhisperWordSplitter.Split(ids => _tokenizer.Decode(ids.Span), text.ToArray(), opts.Language);
         return WhisperWordTimings.Compute(probe, prompt.Length, words);
@@ -376,7 +376,7 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
 
         try
         {
-            using WhisperDecoder.DecodeState state = _decoder.StartDecode(backend, encoded);
+            using WhisperDecoder.DecodeState state = _decoder.StartDecodeWithBudget(backend, encoded, options.PendingDecodeBytes);
             timer?.Mark("crossKv");
             state.Timer = timer;
             List<int> tokens = GreedyDecode(backend, state, options, timer);

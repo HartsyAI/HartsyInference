@@ -33,8 +33,22 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     }
 
     /// <summary>Long-form decoding reuses one window at a time. Calls are serialized by BeginCall.</summary>
-    private MemoryReservation? ReserveDecode() =>
-        _decodeBytes > 0 && _probe is not null ? MemoryReservation.AcquireHost(_probe, _decodeBytes, Closing) : null;
+    private AudioHostWindow? ReserveDecode(ref AudioRequest request)
+    {
+        if (_probe is null || _decodeBytes == 0) return null;
+        AudioHostWindow window = AudioHostWindow.ForDecode(_probe, Closing);
+        try
+        {
+            window.Claim(_decodeBytes);
+            if (_backend.Device.IsCpu) request = request with { PendingDecodeBytes = window.Claim };
+            return window;
+        }
+        catch
+        {
+            window.Dispose();
+            throw;
+        }
+    }
 
     /// <inheritdoc/>
     public void PlaceWeights()
@@ -61,7 +75,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         using (BeginCall())
         {
             ThrowIfClosed();
-            using MemoryReservation? decode = ReserveDecode();
+            using AudioHostWindow? decode = ReserveDecode(ref options);
             try
             {
                 text = windows.Count > 1
@@ -94,7 +108,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         using (BeginCall())
         {
             ThrowIfClosed();
-            using MemoryReservation? decode = ReserveDecode();
+            using AudioHostWindow? decode = ReserveDecode(ref timed);
             try
             {
                 segments = windows.Count > 1

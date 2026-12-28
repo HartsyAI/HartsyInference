@@ -404,8 +404,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         {
             return unknown with { Reason = unsupported.Message };
         }
-        AudioJob job = _engine.TranscribeInternal.BatchJob(spec, repo);
-        if (_engine.AudioRuntime.PreviewWeights(job, out AudioLoadProfile? profile) is not { } snapshot)
+        AudioJob job = _engine.TranscribeInternal.BatchJob(spec, repo, backend.Device.IsCpu) with { Memory = memory };
+        if (_engine.AudioRuntime.PreviewWeights(job, out AudioLoadProfile? profile, out long reclaimable) is not { } snapshot)
             return unknown with { Reason = "Audio is busy. Preview again after the current request finishes." };
         if (profile is null)
             return unknown with { Reason = "No verified local Whisper inventory for this runner. Check the selected variant and its local model files." };
@@ -425,7 +425,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         AudioMemoryPlan plan = new(backend.Device.ToString(), snapshot.Cached, profile.MappedBytes, profile.MaterializedBytes,
             profile.DecodeCacheBytes, profile.RequiredHostBytes(snapshot.Cached), MemoryReservation.Available("host", hostRoom),
             MemoryReservation.Available("commit", machine.AvailableCommitBytes), profile.DeviceWeightBytes, snapshot.HeldBytes,
-            required, room, reserve);
+            required, room, reserve) { ReclaimableHostBytes = reclaimable };
         unknown = unknown with { Audio = plan };
         if (gpu && memory.ConstrainsVram)
         {
@@ -442,6 +442,13 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         }
         catch (OutOfHostMemoryException refused)
         {
+            long deficit = AudioRuntime.HostDeficit(plan.RequiredHostBytes, plan.AvailableHostBytes, plan.AvailableCommitBytes, default);
+            if (deficit > 0 && reclaimable >= deficit)
+                return unknown with
+                {
+                    Reason = $"Unloading idle audio models could release up to {MemoryReservation.Size(reclaimable)}. "
+                        + "The engine will recheck RAM and commit before transcription.",
+                };
             return unknown with { Verdict = MemoryFitVerdict.Infeasible, Reason = refused.Message };
         }
         string device = !gpu ? "" : room is null ? " Free device memory is unknown."

@@ -97,24 +97,37 @@ public sealed class TranscriptionMemoryTests
         runtime.HostRoomProbe = () => room;
         AudioJob job = engine.TranscribeInternal.BatchJob(spec, repo) with { ReadProfile = static () => Profile };
         int loads = 0, calls = 0;
-        void DuringDecode()
+        void DuringDecode(AudioRequest input)
         {
+            Action<long> pending = Assert.IsType<Action<long>>(input.PendingDecodeBytes);
             Assert.Equal((10L, 10L), MemoryReservation.PendingHost());
+            for (int window = 0; window < 2; window++)
+            {
+                pending(10);
+                Assert.Equal((10L, 10L), MemoryReservation.PendingHost());
+                pending(4);
+                Assert.Equal((4L, 4L), MemoryReservation.PendingHost());
+                pending(0);
+                Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+                using MemoryReservation other = MemoryReservation.AcquireHost(new HostMemoryReading(1000, 10, 10),
+                    10, CancellationToken.None);
+                Assert.Throws<OutOfHostMemoryException>(() => pending(10));
+            }
             calls++;
         }
         Task<ITranscriberLease> Open() => engine.TranscribeInternal.OpenRunnerAsync(job, 16_000, _ =>
         {
             loads++;
             Assert.Equal((30L, 30L), MemoryReservation.PendingHost());
-            SttRunner runner = new((_, _, _) =>
+            SttRunner runner = new((_, _, input) =>
             {
-                DuringDecode();
+                DuringDecode(input);
                 return "ok";
             })
             {
-                Timed = (_, _, _) =>
+                Timed = (_, _, input) =>
                 {
-                    DuringDecode();
+                    DuringDecode(input);
                     return [new SttSegment { Text = "ok", IsWord = true, Start = 0, End = 0.1 }];
                 },
             };
@@ -148,6 +161,7 @@ public sealed class TranscriptionMemoryTests
         await engine.Transcribe.RunAsync(spec, request);
         Assert.Equal(1, loads);
         Assert.Equal(3, calls);
+        Assert.Null(request.PendingDecodeBytes);
         Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
     }
 

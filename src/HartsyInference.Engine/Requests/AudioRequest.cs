@@ -7,6 +7,9 @@ namespace HartsyInference.Engine.Requests;
 /// <summary>Native speech-to-text request: the audio to transcribe plus decode options. The timestamp/diarization toggles request the richer <see cref="TranscriptResult"/> outputs when the model supports them.</summary>
 public sealed record AudioRequest
 {
+    /// <summary>Remaining host allocation for the active decoder pass. Set only by the service or lease.</summary>
+    internal Action<long>? PendingDecodeBytes { get; init; }
+
     /// <summary>The audio to transcribe.</summary>
     public required AudioClip Audio { get; init; }
 

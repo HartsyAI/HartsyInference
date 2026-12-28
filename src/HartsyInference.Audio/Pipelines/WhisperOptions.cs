@@ -6,6 +6,9 @@ namespace HartsyInference.Audio.Pipelines;
 /// per audio chunk.</summary>
 public sealed record WhisperOptions
 {
+    /// <summary>CPU cache bytes still to allocate for this decode pass, including fresh windows and alignment.</summary>
+    internal Action<long>? PendingDecodeBytes { get; init; }
+
     /// <summary>Language code (e.g., <c>"en"</c>, <c>"zh"</c>) or <c>null</c> to skip the
     /// language token entirely. English-only (<c>*.en</c>) checkpoints have no language slot
     /// and ignore this field. Set to <c>"auto"</c> to request automatic detection — not yet

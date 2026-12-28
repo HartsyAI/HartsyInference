@@ -117,6 +117,9 @@ public sealed unsafe class WhisperDecoder : IDisposable
         /// <summary>Stage attribution for each step's embed / layers / logits parts; null unless profiling.</summary>
         internal StageTimer? Timer { get; set; }
 
+        /// <summary>Cleared once every layer has written its lazy self-attention cache.</summary>
+        internal Action<long>? PendingDecodeBytes { get; set; }
+
         public DecodeState(WhisperConfig cfg, int encoderSeqLen)
         {
             _cfg = cfg;
@@ -146,6 +149,9 @@ public sealed unsafe class WhisperDecoder : IDisposable
 
     /// <summary>Allocates fresh decoder state and precomputes cross-attention K/V from the encoder output; the pipeline calls this once per audio chunk.</summary>
     public DecodeState StartDecode(IBackend backend, Tensor encoderHidden)
+        => StartDecodeWithBudget(backend, encoderHidden, null);
+
+    internal DecodeState StartDecodeWithBudget(IBackend backend, Tensor encoderHidden, Action<long>? pendingDecodeBytes)
     {
         ThrowIfDisposed();
         if (!_weightsLoaded) throw new InvalidOperationException("Call LoadWeights before StartDecode.");
@@ -153,6 +159,14 @@ public sealed unsafe class WhisperDecoder : IDisposable
         int batch = (int)encoderHidden.Shape[0];
         if (batch != 1) throw new NotSupportedException("WhisperDecoder currently supports batch=1 only.");
         int encSeq = (int)encoderHidden.Shape[1];
+        long selfBytes = 0;
+        if (pendingDecodeBytes is not null && backend.Device.IsCpu)
+        {
+            long bytesPerRow = checked(2L * sizeof(float) * _cfg.DecoderLayers * _cfg.NumHeads * _cfg.HeadDim);
+            selfBytes = checked(bytesPerRow * _cfg.MaxTextPositions);
+            pendingDecodeBytes(checked(selfBytes + bytesPerRow * encSeq));
+        }
+        else pendingDecodeBytes = null;
 
         // Idempotent, so an eviction since the last utterance is simply undone; small tensors (biases, norms) are
         // below the auto-promotion floor and would otherwise upload on every op of every step.
@@ -167,6 +181,9 @@ public sealed unsafe class WhisperDecoder : IDisposable
                 backend.ResidentAllocateKv(state.SelfValue[i]);
                 _layers[i].PrecomputeCrossKv(backend, encoderHidden, state.CrossKey[i], state.CrossValue[i], encSeq);
             }
+            // ResidentAllocateKv does nothing on CPU. The first KvCacheAppend touches the entire self buffer.
+            pendingDecodeBytes?.Invoke(selfBytes);
+            state.PendingDecodeBytes = pendingDecodeBytes;
         }
         catch
         {
@@ -198,13 +215,11 @@ public sealed unsafe class WhisperDecoder : IDisposable
 
         // Embed the new tokens. hidden shape: [1, newCount, d_model].
         Tensor hidden = new(new TensorShape(1, newCount, d), DType.F32);
-        EmbedAndAddPos(hidden, tokenIds, posStart, d);
-        state.Timer?.Accumulate("step.embed");
-
-        // Run through decoder layers; every layer sees the same causal mask for these positions.
-        Tensor causalMask = WhisperDecoderLayer.BuildIncrementalCausalMask(posStart, newCount, totalPos);
         try
         {
+            EmbedAndAddPos(hidden, tokenIds, posStart, d);
+            state.Timer?.Accumulate("step.embed");
+            using Tensor causalMask = WhisperDecoderLayer.BuildIncrementalCausalMask(posStart, newCount, totalPos);
             for (int i = 0; i < _layers.Length; i++)
             {
                 Tensor next = _layers[i].Forward(backend, hidden,
@@ -214,10 +229,16 @@ public sealed unsafe class WhisperDecoder : IDisposable
                 hidden.Dispose();
                 hidden = next;
             }
+            if (state.PendingDecodeBytes is { } pending)
+            {
+                pending(0);
+                state.PendingDecodeBytes = null;
+            }
         }
-        finally
+        catch
         {
-            causalMask.Dispose();
+            hidden.Dispose();
+            throw;
         }
         state.Timer?.Accumulate("step.layers");
 
@@ -355,12 +376,11 @@ internal sealed unsafe class WhisperDecoderLayer
     {
         int d = _cfg.HiddenSize;
         // Project K, V from encoder hidden [1, encSeq, d] → [1, encSeq, d].
-        Tensor k = WhisperOps.ProjectLinear(backend, encHidden, _crossKW!, bias: null, 1, encSeqLen, d, d);
-        Tensor v = WhisperOps.ProjectLinear(backend, encHidden, _crossVW!, _crossVB, 1, encSeqLen, d, d);
+        using Tensor k = WhisperOps.ProjectLinear(backend, encHidden, _crossKW!, bias: null, 1, encSeqLen, d, d);
+        using Tensor v = WhisperOps.ProjectLinear(backend, encHidden, _crossVW!, _crossVB, 1, encSeqLen, d, d);
         // Permute into [1, H, encSeq, headDim] directly into the state tensors, which stay on the device.
         backend.Permute0213(outK, k, encSeqLen, _cfg.NumHeads, _cfg.HeadDim);
         backend.Permute0213(outV, v, encSeqLen, _cfg.NumHeads, _cfg.HeadDim);
-        k.Dispose(); v.Dispose();
     }
 
     /// <summary>Forward pass for a chunk of <paramref name="newCount"/> new positions starting at absolute position <paramref name="posStart"/>; updates the self-attn KV cache slots [posStart, posStart+newCount). <paramref name="causalMask"/> is <see cref="BuildIncrementalCausalMask"/> for these positions.</summary>
@@ -380,18 +400,25 @@ internal sealed unsafe class WhisperDecoderLayer
 
         TensorShape mhNew = new(1, heads, newCount, headDim);
         Tensor qMh = new(mhNew, DType.F32);
-        backend.Permute0213(qMh, q, newCount, heads, headDim);
-        q.Dispose();
-
-        // Write new K, V into the cache slots [posStart..posStart+newCount).
-        Tensor kMhNew = new(mhNew, DType.F32);
-        Tensor vMhNew = new(mhNew, DType.F32);
-        backend.Permute0213(kMhNew, k, newCount, heads, headDim);
-        backend.Permute0213(vMhNew, v, newCount, heads, headDim);
-        k.Dispose(); v.Dispose();
-        backend.KvCacheAppend(selfK, kMhNew, posStart);
-        backend.KvCacheAppend(selfV, vMhNew, posStart);
-        kMhNew.Dispose(); vMhNew.Dispose();
+        try
+        {
+            using Tensor kMhNew = new(mhNew, DType.F32);
+            using Tensor vMhNew = new(mhNew, DType.F32);
+            using (k)
+            using (v)
+            {
+                using (q) backend.Permute0213(qMh, q, newCount, heads, headDim);
+                backend.Permute0213(kMhNew, k, newCount, heads, headDim);
+                backend.Permute0213(vMhNew, v, newCount, heads, headDim);
+            }
+            backend.KvCacheAppend(selfK, kMhNew, posStart);
+            backend.KvCacheAppend(selfV, vMhNew, posStart);
+        }
+        catch
+        {
+            qMh.Dispose();
+            throw;
+        }
 
         // Contiguous [1, H, totalPos, D] copies of the valid prefix: attention reads exactly the keys and values it
         // always did, through the same kernel.

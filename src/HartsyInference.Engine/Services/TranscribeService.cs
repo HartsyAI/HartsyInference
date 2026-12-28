@@ -46,7 +46,10 @@ public sealed class TranscribeService : ITranscribeService
         if (MissingProfile(backend.Device.IsGpu, request.Memory, request.Diarization, descriptor.WritesScore) is string reason)
             throw new NotSupportedException(reason);
 
-        return _engine.AudioRuntime.RunWithLoadAsync(backend, BatchJob(spec, repo) with { Memory = request.Memory }, async (ct, weightsLoaded) =>
+        AudioJob job = BatchJob(spec, repo, backend.Device.IsCpu) with { Memory = request.Memory };
+        if (job.HostWindow is { } window)
+            request = request with { PendingDecodeBytes = window.Claim };
+        return _engine.AudioRuntime.RunWithLoadAsync(backend, job, async (ct, weightsLoaded) =>
         {
             // Decode straight to the rate the pipeline wants (it would resample otherwise).
             float[] audio = AudioClipCodec.DecodeMono(request.Audio, descriptor.InputSampleRate);
@@ -253,12 +256,13 @@ public sealed class TranscribeService : ITranscribeService
     }
 
     /// <summary>The service and preview resolve the same local inventory without invoking a download.</summary>
-    internal AudioJob BatchJob(ModelSpec spec, string repo)
+    internal AudioJob BatchJob(ModelSpec spec, string repo, bool cpu = false)
     {
         AudioJob ordinary = Job(repo);
         if (!SttCatalog.IsWhisperFamily(AudioModelSelector.Parse(spec).Id)) return ordinary;
         return ordinary with
         {
+            HostWindow = cpu ? new AudioHostWindow(_engine.HostMemoryProbe, static weights => weights) : null,
             ReadProfile = () => WhisperWeightInventory.TryRead(repo, out WhisperWeightInventory? weights, out _)
                 ? WhisperProfile(weights) : null,
         };

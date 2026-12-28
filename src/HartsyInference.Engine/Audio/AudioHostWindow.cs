@@ -21,6 +21,11 @@ internal sealed class AudioHostWindow(Func<HostMemoryReading> probe, Func<AudioL
 
     internal AudioLoadProfile? Weights { get; private set; }
 
+    /// <summary>A pinned transcriber already owns its weights. The first call and every later
+    /// decoder pass still need room for their own cache.</summary>
+    internal static AudioHostWindow ForDecode(Func<HostMemoryReading> probe, CancellationToken cancel) =>
+        new(probe, static weights => weights) { _cancel = cancel };
+
     /// <summary>Measure the current room before and after reclaiming an idle runner.</summary>
     internal HostMemoryReading ReadHost() => probe();
 
