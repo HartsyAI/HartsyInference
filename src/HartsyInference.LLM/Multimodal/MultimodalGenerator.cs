@@ -32,10 +32,10 @@ public sealed class MultimodalGenerator
     }
 
     /// <summary>Builds the family-specific text segments that wrap the image embeddings: tokens before and after the image, which is spliced in between.</summary>
-    private (int[] pre, int[] post) BuildPrompt(string question)
+    private (int[] pre, int[] post) BuildPrompt(string question, bool directMuseAnswer)
     {
         if (_vision is MuseGlimmerVisionEncoder)
-            return BuildMusePrompt(_text.Template, _text.Tokenizer, question);
+            return BuildMusePrompt(_text.Template, _text.Tokenizer, question, directMuseAnswer);
         if (_vision.Family == "idefics3")
         {
             // SmolVLM / Idefics3: "<|im_start|>User:<fake_token_around_image><global-img> [image] <fake_token_around_image>{q}<end_of_utterance>\nAssistant:"
@@ -83,7 +83,8 @@ public sealed class MultimodalGenerator
     }
 
     /// <summary>Renders the publisher's image placeholder and splits the prompt at its embedding insertion point.</summary>
-    internal static (int[] Pre, int[] Post) BuildMusePrompt(IChatTemplate template, ILlmTokenizer tokenizer, string question)
+    internal static (int[] Pre, int[] Post) BuildMusePrompt(IChatTemplate template, ILlmTokenizer tokenizer, string question,
+        bool directAnswer = false)
     {
         string source = template.Source ?? throw new InvalidOperationException("Muse Glimmer requires the GGUF chat template.");
         int Token(string literal) => tokenizer.SpecialId(literal)
@@ -91,7 +92,19 @@ public sealed class MultimodalGenerator
         int marker = Token("<|patch|>");
         JinjaChatTemplate multimodal = new(source, prependBos: true, renderImageBlocks: true);
         ChatMessage user = ChatMessage.User(question) with { Blocks = [new ImageBlock(0), new TextBlock(question)] };
-        int[] ids = multimodal.Encode(tokenizer, [user], addGenerationPrompt: true);
+        int[] ids = directAnswer
+            ? multimodal.Encode(tokenizer, [user, ChatMessage.Assistant("")], addGenerationPrompt: false)
+            : multimodal.Encode(tokenizer, [user], addGenerationPrompt: true);
+        if (directAnswer)
+        {
+            // The template has a reasoning effort level but no off switch. Render its ordinary user-facing
+            // assistant header and remove the empty turn's close token to continue straight into the answer.
+            int[] header = SpecialLiteralEscaper.EncodeRendered("<|start|>assistant to=user<|message|>", tokenizer);
+            if (ids.Length <= header.Length || ids[^1] != Token("<|eot|>")
+                || !ids.AsSpan(ids.Length - header.Length - 1, header.Length).SequenceEqual(header))
+                throw new InvalidOperationException("Muse Glimmer did not render a user-facing assistant answer header.");
+            ids = ids[..^1];
+        }
         int offset = Array.IndexOf(ids, marker);
         if (offset < 0 || offset != Array.LastIndexOf(ids, marker))
             throw new InvalidOperationException("Muse Glimmer chat template did not render exactly one image placeholder.");
@@ -104,8 +117,11 @@ public sealed class MultimodalGenerator
         => Generate(pixelValues, question, maxTokens, sampling, CancellationToken.None);
 
     /// <summary>Generates an image reply with cancellation during encoding, prefill, and decoding.</summary>
-    public unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens, SamplingOptions? sampling,
-        CancellationToken cancel)
+    public VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens, SamplingOptions? sampling,
+        CancellationToken cancel) => Generate(pixelValues, question, maxTokens, sampling, cancel, noThinking: false);
+
+    internal unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens, SamplingOptions? sampling,
+        CancellationToken cancel, bool noThinking)
     {
         cancel.ThrowIfCancellationRequested();
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxTokens);
@@ -142,7 +158,8 @@ public sealed class MultimodalGenerator
             Console.Error.WriteLine($"[vlm] imageEmbeds: tokens={imgTokens} dim={hidden} mean={sum / n:F4} maxabs={max:F4} finite={fin} first8=[{ie[0]:F3},{ie[1]:F3},{ie[2]:F3},{ie[3]:F3},{ie[4]:F3},{ie[5]:F3},{ie[6]:F3},{ie[7]:F3}]");
         }
         // 2. Tokenize the family-specific prompt segments that wrap the image.
-        (int[] pre, int[] post) = BuildPrompt(question);
+        bool directMuseAnswer = muse && noThinking;
+        (int[] pre, int[] post) = BuildPrompt(question, directMuseAnswer);
 
         // 3. Assemble the input embedding sequence: [pre tokens][image tokens][post tokens]. The prefill's time runs from here and adds the
         // tower's; building and tokenizing the prompt stay outside, as on the text route.
@@ -171,9 +188,12 @@ public sealed class MultimodalGenerator
 
         // 4. Prefill on the spliced embeddings, then greedy-decode token by token.
         HashSet<int> stops = new(_text.Tokenizer.StopIds);
-        MuseSparkOutputParser? parser = muse ? new(_text.Tokenizer) : null;
+        MuseSparkOutputParser? parser = muse ? new(_text.Tokenizer, tools: null, startsInContent: directMuseAnswer) : null;
         if (muse && _text.Tokenizer.SpecialId("<|eom|>") is int intermediateStop)
-            stops.Remove(intermediateStop);
+        {
+            if (directMuseAnswer) stops.Add(intermediateStop);
+            else stops.Remove(intermediateStop);
+        }
         using FixedKvCache cache = new(model.Config.NumLayers, 1, model.Config.NumKvHeads, model.Config.HeadDim, seqLen + maxTokens + 1);
         System.Text.StringBuilder sb = new();
 

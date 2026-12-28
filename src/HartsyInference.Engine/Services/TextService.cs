@@ -1392,7 +1392,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 _ => VlmImagePreprocessor.Preprocess(image.Rgb, image.Width, image.Height, vision.ImageSize, vision.ImageMean, vision.ImageStd),
             };
             gen = new MultimodalGenerator(slot.Model!, vision, slot.Backend!, slot.Placement)
-                .Generate(px, question, maxTokens, sampling, cancel);
+                .Generate(px, question, maxTokens, sampling, cancel, noThinking: request.EnableThinking == false);
             if (vision is MuseGlimmerVisionEncoder)
             {
                 if (gen.Reasoning is { Length: > 0 } reasoning)

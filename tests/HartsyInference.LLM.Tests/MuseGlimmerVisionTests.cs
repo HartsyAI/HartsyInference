@@ -1,6 +1,7 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Multimodal;
+using HartsyInference.LLM.OutputParsing;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
@@ -81,5 +82,41 @@ public sealed class MuseGlimmerVisionTests
         Assert.Equal(3, post[0]);
         Assert.Contains(4, post);
         Assert.DoesNotContain(1, post);
+    }
+
+    [Fact]
+    public void DirectAnswerContinuesTheTemplatesUserChannelAndParsesItsBody()
+    {
+        string[] controls = ["<|bos|>", "<|patch|>", "<|image_start|>", "<|image_end|>",
+            "<|start|>", "<|message|>", "<|eom|>", "<|eot|>", "<|end_of_text|>"];
+        string[] text = "assistant to=userXĠ".Distinct().Select(c => c.ToString()).ToArray();
+        GgufTokenizer tokenizer = new([.. controls, .. text], [],
+            [.. Enumerable.Repeat(3, controls.Length), .. Enumerable.Repeat(1, text.Length)], bosId: 0, eosId: null);
+        JinjaChatTemplate template = new("""
+            {%- for message in messages -%}
+                {%- if message.role == 'assistant' -%}
+                    {{- '<|start|>assistant to=user<|message|>' ~ message.content ~ '<|eot|>' -}}
+                {%- else -%}
+                    {{- '<|patch|>X<|eot|>' -}}
+                {%- endif -%}
+            {%- endfor -%}
+            {%- if add_generation_prompt -%}
+                {{- '<|start|>assistant' -}}
+            {%- endif -%}
+            """);
+
+        (int[] pre, int[] post) = MultimodalGenerator.BuildMusePrompt(template, tokenizer, "X", directAnswer: true);
+        (int[] defaultPre, int[] defaultPost) = MultimodalGenerator.BuildMusePrompt(template, tokenizer, "X");
+        Assert.Equal(defaultPre, pre);
+        Assert.Equal(3, post[0]);
+        Assert.Equal(5, post[^1]);
+        Assert.NotEqual(post[^1], defaultPost[^1]);
+
+        MuseSparkOutputParser parser = new(tokenizer, tools: null, startsInContent: true);
+        parser.Push(Assert.Single(tokenizer.Encode("X", addSpecial: false)), static _ => { });
+        parser.Finish(static _ => { });
+        Assert.Equal("X", parser.Result.Content);
+        Assert.Empty(parser.Result.Reasoning);
+        Assert.False(parser.Result.Malformed);
     }
 }

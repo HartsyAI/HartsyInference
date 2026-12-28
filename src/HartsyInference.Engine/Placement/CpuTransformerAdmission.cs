@@ -29,7 +29,8 @@ internal static class CpuTransformerAdmission
         TextRequest request, ILlmTokenizer tokenizer, IChatTemplate template, long limit)
     {
         (int tokens, long workspace) = encoder.CpuImageWorkspace(image.Width, image.Height);
-        (int[] pre, int[] post) = MultimodalGenerator.BuildMusePrompt(template, tokenizer, TextService.VisionQuestion(request));
+        (int[] pre, int[] post) = MultimodalGenerator.BuildMusePrompt(template, tokenizer, TextService.VisionQuestion(request),
+            directAnswer: request.EnableThinking == false);
         int prompt = checked(pre.Length + tokens + post.Length);
         // Image generation uses its own fresh cache and never uses prefix-retention hints.
         int rows = TransformerContext.Capacity(request with { ForcedTokenIds = null, PrefixCacheCapacityHint = null },
