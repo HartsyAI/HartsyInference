@@ -223,7 +223,8 @@ public sealed class HunyuanVideo15Vae : IDisposable
         int pixelHeight = h * _config.SpatialCompression, pixelWidth = w * _config.SpatialCompression;
         int pixelFrames = _config.TemporalCompression * (t - 1) + 1;
         Tensor output = new(new TensorShape([1L, 3L, pixelFrames, pixelHeight, pixelWidth]), DType.F32);
-        using CausalStreamCache cache = new(backend, 2);
+        // No partial decode escapes this call, so no earlier state is needed for replay.
+        using CausalStreamCache cache = CausalStreamCache.ForDecode(backend, frameAxis: 2, passes: 1 + (t - 1) / chunkFrames);
         using HunyuanVideo15VaeShuffle.AttentionHistory history = new();
         int written = 0;
         try
@@ -276,26 +277,28 @@ public sealed class HunyuanVideo15Vae : IDisposable
         // Preserve F32 mantissas across the decoder's repeated per-tap Conv2D projections.
         using F32ProjectionScope projections = new(backend);
         int c0 = _config.BlockOutChannels[^1];
-        Tensor conv = _decConvIn!.ForwardStreaming(backend, latent, cache);
-        Tensor repeat = HunyuanVideo15VaeShuffle.RepeatToChannels(backend, latent, c0);
-        Tensor h = new(conv.Shape, DType.F32);
-        backend.Add(h, conv, repeat);
-        conv.Dispose();
-        repeat.Dispose();
-
-        h = Next(h, _decMid1!.Forward(backend, h, cache));
-        h = Next(h, _decAttn!.Forward(backend, h, history));
-        h = Next(h, _decMid2!.Forward(backend, h, cache));
-        foreach (DecoderLevel level in _decLevels)
+        Tensor h, normed;
+        using (Tensor conv = _decConvIn!.ForwardStreaming(backend, latent, cache))
+        using (Tensor repeat = HunyuanVideo15VaeShuffle.RepeatToChannels(backend, latent, c0))
+            h = HunyuanVideo15VaeShuffle.Add(backend, conv, repeat);
+        try
         {
-            foreach (HunyuanVideo15VaeResnet resnet in level.Resnets) h = Next(h, resnet.Forward(backend, h, cache));
-            if (level.Upsample is not null) h = Next(h, level.Upsample.Forward(backend, h, cache));
+            h = Next(h, _decMid1!.Forward(backend, h, cache));
+            h = Next(h, _decAttn!.Forward(backend, h, history));
+            h = Next(h, _decMid2!.Forward(backend, h, cache));
+            foreach (DecoderLevel level in _decLevels)
+            {
+                foreach (HunyuanVideo15VaeResnet resnet in level.Resnets) h = Next(h, resnet.Forward(backend, h, cache));
+                if (level.Upsample is not null) h = Next(h, level.Upsample.Forward(backend, h, cache));
+            }
+            normed = ConsumingOps.Silu(backend, _decNormOut!.Forward(backend, h));
         }
-        Tensor normed = ConsumingOps.Silu(backend, _decNormOut!.Forward(backend, h));
-        h.Dispose();
-        Tensor output = _decConvOut!.ForwardStreaming(backend, normed, cache);
-        normed.Dispose();
-        return output;
+        finally
+        {
+            h.Dispose();
+        }
+        using (normed)
+            return _decConvOut!.ForwardStreaming(backend, normed, cache);
     }
 
     private static void RequireShape(IReadOnlyDictionary<string, Tensor> weights, string key, params int[] expected)

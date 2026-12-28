@@ -1,10 +1,13 @@
+using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
@@ -13,6 +16,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// level) against <c>tests/python-reference/movieroll_reference/dump_hy15_vae_tiny.py</c>, which runs MovieRoll's own Encoder and Decoder. The
 /// per-stage tests check each DCAE resampler (main path plus shortcut) and each mid attention in isolation, so a failure names its branch.
 /// This pins the DCAE index maps, the RMS norm, the frame-causal mid attention and the strict loader. It is not parity with real weights.</summary>
+[Collection(GlobalKnobStore.Name)]
 public sealed class HunyuanVideo15VaeTests
 {
     private const float Tolerance = 1e-4f;
@@ -101,6 +105,125 @@ public sealed class HunyuanVideo15VaeTests
         Assert.Equal(whole.Shape, chunked.Shape);
         Assert.Equal(4 * (5 - 1) + 1, (int)whole.Shape[2]);
         AssertClose(whole, chunked, $"chunked decode, {chunkFrames} latent frame(s) per chunk", 1e-5f);
+    }
+
+    [Fact]
+    public void DecodeReplacesEachTailAtLastUseAndNeverStagesTheFinalChunk()
+    {
+        using Fixture fixture = new();
+        using Tensor latent = TorchCompatibleNoise.Randn(new TensorShape([1L, 2, 3, 2, 3]), 11);
+        IBackend backend = TailObserver.Wrap(fixture.Backend, out TailObserver watch);
+        using Tensor actual = fixture.Vae.Decode(backend, latent, chunkFrames: 1);
+        int layers = fixture.CausalDecoderConvs;
+        Assert.True(layers > 1);
+        Assert.Equal(layers * 2, watch.Pins.Count);
+        Assert.Equal(layers + 1, watch.Peak);
+        // The second pass still has to replicate a short tail. Only the third
+        // pass can feed the pinned tail directly to BuildPaddedFrames.
+        Assert.Equal(layers, watch.Borrowed);
+        watch.AssertReleased();
+        using Tensor whole = fixture.Vae.Decode(fixture.Backend, latent);
+        AssertClose(whole, actual, "one-pass tail replacement", 1e-5f);
+    }
+
+    [Theory]
+    [InlineData(nameof(IBackend.PinActivation))]
+    [InlineData(nameof(IBackend.UnpinActivation))]
+    public void FailedTailReplacementReleasesBothGenerations(string operation)
+    {
+        using Fixture fixture = new();
+        using Tensor latent = TorchCompatibleNoise.Randn(new TensorShape([1L, 2, 3, 2, 3]), 17);
+        IBackend backend = TailObserver.Wrap(fixture.Backend, out TailObserver watch);
+        watch.FailOn = operation;
+        watch.FailAtPin = fixture.CausalDecoderConvs + 1;
+        InjectedTensorFault error = Assert.Throws<InjectedTensorFault>(() => fixture.Vae.Decode(backend, latent, chunkFrames: 1));
+        Assert.Equal(operation, error.Message);
+        watch.AssertReleased();
+        using Tensor retry = fixture.Vae.Decode(fixture.Backend, latent, chunkFrames: 1);
+        Assert.Equal(9, retry.Shape[2]);
+    }
+
+    [Fact]
+    public void HistoryReleasesNewKeysWhenValueAllocationFails()
+    {
+        using CpuBackend cpu = new();
+        using HunyuanVideo15VaeShuffle.AttentionHistory history = new();
+        using Tensor chunk = TorchCompatibleNoise.Randn(new TensorShape([1L, 1, 2, 8]), 17);
+        using TensorFaultProbe probe = new() { FailAtEvent = 2 };
+        Assert.Throws<InjectedTensorFault>(() => history.Append(cpu, chunk, chunk, frames: 1, hw: 2, c: 8));
+        Assert.Single(probe.Created);
+        Assert.Empty(probe.Leaks());
+        Assert.Null(history.Keys);
+        Assert.Null(history.Values);
+        Assert.Equal(0, history.Frames);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void HistoryFailureReleasesOnlyTheUncommittedPair(int scatter)
+    {
+        using CpuBackend cpu = new();
+        using HunyuanVideo15VaeShuffle.AttentionHistory history = new();
+        using Tensor keys = TorchCompatibleNoise.Randn(new TensorShape([1L, 1, 2, 8]), 17);
+        using Tensor values = TorchCompatibleNoise.Randn(keys.Shape, 29);
+        history.Append(cpu, keys, values, frames: 1, hw: 2, c: 8);
+        Tensor firstKeys = history.Keys!, firstValues = history.Values!;
+        IBackend proxy = DispatchProxy.Create<IBackend, ConvPixelHeadFaultTests.FailingOperation>();
+        ConvPixelHeadFaultTests.FailingOperation fault = (ConvPixelHeadFaultTests.FailingOperation)proxy;
+        (fault.Inner, fault.FailAt) = (cpu, scatter);
+        using (TensorFaultProbe probe = new())
+        {
+            InjectedTensorFault error = Assert.Throws<InjectedTensorFault>(() => history.Append(proxy, keys, values, 1, 2, 8));
+            Assert.Equal(nameof(IBackend.CopyStrided), error.Message);
+            Assert.Equal(2, probe.Created.Count);
+            Assert.Empty(probe.Leaks());
+        }
+        Assert.Equal(1, history.Frames);
+        Assert.Same(firstKeys, history.Keys);
+        Assert.Same(firstValues, history.Values);
+        AssertClose(keys, firstKeys, "old keys", 0f);
+        AssertClose(values, firstValues, "old values", 0f);
+        history.Append(cpu, keys, values, 1, 2, 8);
+        Assert.Equal(2, history.Frames);
+        Assert.Equal(0, firstKeys.OwnedHostBytes);
+        Assert.Equal(0, firstValues.OwnedHostBytes);
+    }
+
+    [Theory]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void FailedResidualPinReleasesTheCurrentActivationAndConvolutionInputs(int pin)
+    {
+        using Fixture fixture = new();
+        using Tensor latent = TorchCompatibleNoise.Randn(new TensorShape([1L, 2, 2, 2, 3]), 17);
+        // Keep the lazy tap weights outside the scope that tracks request-owned activations.
+        fixture.Vae.Decode(fixture.Backend, latent, chunkFrames: 1).Dispose();
+        IBackend backend = TailObserver.Wrap(fixture.Backend, out TailObserver watch);
+        watch.FailOn = nameof(IBackend.PinActivation);
+        watch.FailAtPin = pin;
+        using TensorFaultProbe probe = new();
+        Assert.Throws<InjectedTensorFault>(() => fixture.Vae.Decode(backend, latent, chunkFrames: 1));
+        Assert.Equal(pin, watch.Pins.Count);
+        watch.AssertReleased();
+        Assert.Empty(probe.Leaks());
+    }
+
+    [Fact]
+    public void DecodeCannotReplayAnIncompleteDiscardedOrFinalPass()
+    {
+        using CpuBackend backend = new();
+        using CausalStreamCache cache = CausalStreamCache.ForDecode(backend, frameAxis: 2, passes: 1);
+        cache.BeginPass();
+        Assert.Throws<InvalidOperationException>(cache.BeginPass);
+        cache.Commit();
+        Assert.Throws<InvalidOperationException>(cache.BeginPass);
+        using CausalStreamCache aborted = CausalStreamCache.ForDecode(backend, frameAxis: 2, passes: 2);
+        aborted.BeginPass();
+        aborted.Discard();
+        Assert.Throws<ObjectDisposedException>(aborted.BeginPass);
     }
 
     [Fact]
@@ -247,6 +370,54 @@ public sealed class HunyuanVideo15VaeTests
         Assert.True(max <= tolerance, $"{label}: max abs error {max:E3} exceeds {tolerance:E0}.");
     }
 
+    /// <summary>Keep every tail reachable so finalization cannot hide a failed transfer or release.</summary>
+    public class TailObserver : DispatchProxy
+    {
+        private readonly HashSet<Tensor> _live = new(ReferenceEqualityComparer.Instance);
+        private IBackend _cpu = null!;
+        internal List<Tensor> Pins { get; } = [];
+        internal int Peak { get; private set; }
+        internal int Borrowed { get; private set; }
+        internal string? FailOn { get; set; }
+        internal int FailAtPin { get; set; }
+
+        internal static IBackend Wrap(IBackend cpu, out TailObserver observer)
+        {
+            IBackend intercept = Create<IBackend, TailObserver>();
+            observer = (TailObserver)intercept;
+            observer._cpu = cpu;
+            HashSet<string> methods = [nameof(IBackend.PinActivation), nameof(IBackend.UnpinActivation), nameof(IBackend.BuildPaddedFrames)];
+            return ForwardingBackend.Create(cpu, intercept: intercept, intercepted: methods);
+        }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            string op = targetMethod!.Name;
+            if (op == nameof(IBackend.BuildPaddedFrames))
+            {
+                if (args![2] is Tensor history && _live.Contains(history)) Borrowed++;
+                return targetMethod.Invoke(_cpu, args);
+            }
+            Tensor tail = (Tensor)args![0]!;
+            bool pin = op == nameof(IBackend.PinActivation);
+            if (pin) Pins.Add(tail);
+            if (FailOn == op && Pins.Count == FailAtPin)
+            {
+                FailOn = null;
+                throw new InjectedTensorFault(op);
+            }
+            Assert.True(pin ? _live.Add(tail) : _live.Remove(tail));
+            Peak = Math.Max(Peak, _live.Count);
+            return null;
+        }
+
+        internal void AssertReleased()
+        {
+            Assert.Empty(_live);
+            Assert.All(Pins, static tensor => Assert.Equal(0, tensor.OwnedHostBytes));
+        }
+    }
+
     private sealed class Fixture : IDisposable
     {
         public Fixture()
@@ -265,6 +436,8 @@ public sealed class HunyuanVideo15VaeTests
         public Dictionary<string, Tensor> Weights { get; }
         public IBackend Backend { get; }
         public HunyuanVideo15Vae Vae { get; }
+        public int CausalDecoderConvs => Weights.Count(pair => pair.Key.StartsWith("decoder.", StringComparison.Ordinal)
+            && pair.Value.Shape.Rank == 5 && pair.Value.Shape[2] == 3);
 
         public Tensor Reference(string name) => Loader.GetTensor(name);
 
@@ -275,6 +448,11 @@ public sealed class HunyuanVideo15VaeTests
             return sum;
         }
 
-        public void Dispose() => Loader.Dispose();
+        public void Dispose()
+        {
+            Vae.Dispose();
+            Backend.Dispose();
+            Loader.Dispose();
+        }
     }
 }
