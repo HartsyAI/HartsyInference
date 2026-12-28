@@ -191,19 +191,26 @@ public sealed partial class TextService
     internal TextPlacement PreviewSlot(string key, string path, TextRequest request, IBackend? backend = null, bool autoCandidate = false)
     {
         long replaceable = 0;
+        bool? liveCudaF16 = null;
         if ((key == "cpu" || BackendFactory.Kind(key) == "cuda") && _slots.TryGetValue(key, out TextDeviceSlot? slot) && slot.Lock.Wait(0))
         {
             try
             {
                 replaceable = ReplaceableWeights(slot, key, path);
+                liveCudaF16 = LiveCudaKvSupport(slot, key);
             }
             finally
             {
                 slot.Lock.Release();
             }
         }
-        return PlanPlacement(key, path, request, backend, replaceable, autoCandidate);
+        return PlanPlacement(key, path, request, backend, replaceable, autoCandidate, liveCudaF16);
     }
+
+    /// <summary>Capture only capabilities from a backend the next single-device load can reuse.</summary>
+    private static bool? LiveCudaKvSupport(TextDeviceSlot slot, string key) =>
+        key.StartsWith("cuda:", StringComparison.Ordinal) && slot.ExtraStageBackends is null
+            && slot.Backend is { } backend && backend.DeviceKey == key ? backend.SupportsF16KvCache : null;
 
     /// <summary>Only a uniquely owned backend of the model being replaced can contribute measured cache bytes.</summary>
     internal static long ReplaceableWeights(TextDeviceSlot slot, string key, string path)

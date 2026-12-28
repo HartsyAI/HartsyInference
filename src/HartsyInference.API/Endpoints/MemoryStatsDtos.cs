@@ -60,6 +60,9 @@ public sealed record LoadedModelPlacementDto
     [JsonPropertyName("host_available_bytes")] public long? HostAvailableBytes { get; init; }
     [JsonPropertyName("host_peak_phase")] public string? HostPeakPhase { get; init; }
     [JsonPropertyName("context_tokens")] public int? ContextTokens { get; init; }
+    [JsonPropertyName("kv_cache_type")] public string? KvCacheType { get; init; }
+    [JsonPropertyName("current_kv_cache_type")] public string? CurrentKvCacheType { get; init; }
+    [JsonPropertyName("current_kv_capacity_tokens")] public int? CurrentKvCapacityTokens { get; init; }
     [JsonPropertyName("storage_backed")] public bool StorageBacked { get; init; }
     [JsonPropertyName("cpu_experts")] public bool CpuExperts { get; init; }
     [JsonPropertyName("assumed_context")] public bool AssumedContext { get; init; }
@@ -93,6 +96,9 @@ public sealed record LoadedModelPlacementDto
         HostAvailableBytes = loaded.Placement.HostAvailableBytes,
         HostPeakPhase = loaded.Placement.HostPeakPhase,
         ContextTokens = loaded.Placement.ContextTokens,
+        KvCacheType = loaded.Placement.KvCacheType,
+        CurrentKvCacheType = loaded.Placement.CurrentKvCacheType,
+        CurrentKvCapacityTokens = loaded.Placement.CurrentKvCapacityTokens,
         StorageBacked = loaded.Placement.StorageBacked,
         CpuExperts = loaded.Placement.CpuExperts,
         AssumedContext = loaded.Placement.AssumedContext,

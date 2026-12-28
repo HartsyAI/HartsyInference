@@ -48,7 +48,8 @@ public sealed class MemoryCliTests
     public void VerbosePlanDistinguishesMissingReadingsFromActualRefusals(bool feasible, bool unknown, string expected)
     {
         TextPlacementCandidate candidate = new("cuda:1", "cuda:1+cuda:2", TextPlacementMode.Split, feasible, unknown, 21, 12, "stage detail");
-        string message = MemoryPlanCommand.DescribeCandidate(candidate);
+        string message = MemoryPlanCommand.DescribeCandidate(candidate with { KvCacheType = "F16" });
+        Assert.Contains("KV cache uses F16", message);
         Assert.Contains(expected, message);
         Assert.Contains(candidate.DeviceKey, message);
         Assert.Contains(candidate.Reason, message);

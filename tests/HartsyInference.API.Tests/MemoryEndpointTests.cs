@@ -376,6 +376,20 @@ public sealed class MemoryEndpointTests
     }
 
     [Fact]
+    public void LoadedHybridReportsPlannedAndActualCacheSeparately()
+    {
+        TextPlacement plan = new(TextPlacementMode.Gpu, true, ["cuda:2"], 0, 100, 1000, "loaded")
+        {
+            ContextTokens = 12288, KvCacheType = "F32", CurrentKvCapacityTokens = 9216, CurrentKvCacheType = "F16",
+        };
+        LoadedModelPlacementDto dto = LoadedModelPlacementDto.For(new LoadedModelPlacement(plan.DeviceKey, "model", plan));
+        Assert.Equal(12288, dto.ContextTokens);
+        Assert.Equal("F32", dto.KvCacheType);
+        Assert.Equal(9216, dto.CurrentKvCapacityTokens);
+        Assert.Equal("F16", dto.CurrentKvCacheType);
+    }
+
+    [Fact]
     public void LoadedCpuProjectionChoiceIsVisibleInTheAdminReport()
     {
         TextPlacement plan = new(TextPlacementMode.Cpu, true, ["cpu"], 0, 8192, 12288, "Separate CPU projections.")

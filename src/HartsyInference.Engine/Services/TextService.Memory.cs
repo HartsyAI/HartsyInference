@@ -236,6 +236,10 @@ public sealed partial class TextService
         return bytes;
     }
 
+    internal static bool HybridKvChanged(TextPlacement plan, bool supportsF16KvCache, bool? preference) =>
+        (plan.KvCacheType == nameof(DType.F16)) != Qwen35Model.UseF16KvCache(supportsF16KvCache,
+            plan.PromptTokens ?? 0, Qwen35Model.MaxAttnSeqLen, preference);
+
     private static TextPlacement? HybridRunPlan(TextDeviceSlot slot, TextRequest request)
     {
         if (slot.PlannedPlacement is not { Hybrid: not null } loaded || slot.SsmModel is not { Model: Qwen35Model model } ssm
@@ -265,8 +269,7 @@ public sealed partial class TextService
         if (ContextSetByUser && (long)prompt + Math.Max(0, request.MaxTokens) + 8 > PlannedContextTokens(request))
             return loaded with { Feasible = false, Reason = $"Prompt and reply exceed the configured {PlannedContextTokens(request):N0} tokens." };
         // An explicit context constrains the request. It does not change the alignment of the actual cache allocation.
-        bool f16 = backend.SupportsF16KvCache && EngineKnobs.TextKvF16.Value != false
-            && ((long)prompt + 8 > model.BuiltContext || EngineKnobs.TextKvF16.Value == true);
+        bool f16 = Qwen35Model.UseF16KvCache(backend.SupportsF16KvCache, prompt, model.BuiltContext, EngineKnobs.TextKvF16.Value);
         long? free = null;
         long castsHeld = 0;
         if (!backend.Device.IsCpu)
@@ -401,6 +404,7 @@ public sealed partial class TextService
             return loaded with
             {
                 Feasible = reason is null, TelemetryMissing = unknown, HostPeakPhase = phase, ContextTokens = (int)capacity,
+                KvCacheType = nextF16 ? nameof(DType.F16) : nameof(DType.F32),
                 HostRequiredBytes = ramNeed, HostAvailableBytes = host, CommitBytes = commitDelta, CommitAvailableBytes = commit,
                 AssumedContext = false, PromptTokens = prompt, MaxNewTokens = reply,
                 RequiredBytes = cpu ? ramNeed : gpuNeed, AvailableBytes = (cpu ? host : device) ?? 0,

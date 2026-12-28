@@ -173,11 +173,16 @@ public sealed class HybridCpuReplacementTests
         Assert.Equal(cold.Placement.PromptTokens, result.PromptTokens);
         TextDeviceSlot slot = ((TextService)engine.Text).SlotFor("cpu")!;
         Qwen35Model trunk = Assert.IsType<Qwen35Model>(slot.SsmModel!.Model);
+        Assert.Equal("F32", cold.Placement.KvCacheType);
+        Assert.Equal(cold.Placement.KvCacheType, loaded.KvCacheType);
+        Assert.Equal(trunk.KvStorageDType.ToString(), loaded.CurrentKvCacheType);
+        Assert.Equal(trunk.ContextCapacity, loaded.CurrentKvCapacityTokens);
         int position = trunk.CurrentPosition;
         Assert.InRange(position, 2, 3);
         MemoryFit warm = await Preview(work);
         Assert.Equal(MemoryFitVerdict.Resident, warm.Verdict);
         Assert.True(warm.Placement!.HostRequiredBytes < loaded.HostRequiredBytes);
+        Assert.Equal(loaded.CurrentKvCacheType, warm.Placement.KvCacheType);
         await engine.Text.GenerateAsync(spec, work);
         Assert.Same(trunk, slot.SsmModel!.Model);
         Assert.Equal(position, trunk.CurrentPosition);

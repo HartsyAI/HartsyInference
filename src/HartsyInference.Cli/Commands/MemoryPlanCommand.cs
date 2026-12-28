@@ -273,6 +273,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             Console.WriteLine($"{budget.Device} needs {Size(budget.RequiredBytes)} including {Size(budget.ReserveBytes)} reserve, {Size(budget.AvailableBytes)} available");
         if (plan.ContextTokens is int tokens)
             Console.WriteLine($"Context: {tokens} tokens{(plan.AssumedContext ? " (assumed)" : "")}");
+        if (plan.KvCacheType is string type) Console.WriteLine($"KV cache uses {type} storage");
         if (plan.CommitAvailableBytes is long commit)
             Console.WriteLine($"System commit needs {Size(plan.CommitBytes)}, {Size(commit)} available");
         if (plan.SharesHostMemory)
@@ -301,6 +302,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
     {
         string status = candidate.TelemetryMissing ? "unverified" : candidate.Feasible ? "feasible" : "rejected";
         string summary = $"Auto checked {candidate.Primary} for {candidate.Mode} on {candidate.DeviceKey} ({status}). {candidate.Reason}";
+        if (candidate.KvCacheType is string type) summary += $" KV cache uses {type} storage.";
         if (candidate.Feasible && !candidate.TelemetryMissing) return summary;
         if (candidate.DeviceBudgets is { Count: > 1 } stages)
         {

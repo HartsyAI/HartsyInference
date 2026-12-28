@@ -32,6 +32,15 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
         static long Round(long count) => (count + 1023) / 1024 * 1024;
     }
 
+    /// <summary>Project only this request's KV rows. Conversion happens before the lazy cache
+    /// is written. Keep the original F32 rates for forecasting a different request on a warm slot.</summary>
+    internal HybridMemoryProfile WithHalfKv(int capacity) => this with
+    {
+        Execution = checked(Execution - HostKvPerToken / 2 * capacity),
+        HostKvPerToken = HostKvPerToken / 2,
+        AttentionKvPerToken = AttentionKvPerToken / 2,
+    };
+
     /// <summary>Initial rows and largest pair of simultaneous cache buffers for this request.</summary>
     internal (long Initial, long CopyPeak) Growth { get; init; }
 

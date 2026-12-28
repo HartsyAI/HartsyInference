@@ -185,6 +185,9 @@ public sealed record TextPlacementCandidate(string Primary, string DeviceKey, Te
     /// <summary>Context used when sizing the candidate.</summary>
     public int? ContextTokens { get; init; }
 
+    /// <summary>KV storage type used to price this request when known, such as F16 or F32.</summary>
+    public string? KvCacheType { get; init; }
+
     /// <summary>True for a preview based on an assumed request.</summary>
     public bool AssumedContext { get; init; }
 
@@ -207,6 +210,7 @@ public sealed record TextPlacementCandidate(string Primary, string DeviceKey, Te
             CommitBytes = plan.CommitBytes > 0 || plan.CommitAvailableBytes.HasValue ? plan.CommitBytes : null,
             CommitAvailableBytes = plan.CommitAvailableBytes,
             ContextTokens = plan.ContextTokens,
+            KvCacheType = plan.KvCacheType,
             AssumedContext = plan.AssumedContext,
             SharesHostMemory = plan.SharesHostMemory,
             DeviceBudgetEstimated = plan.DeviceBudgetEstimated,
@@ -296,6 +300,15 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
 
     /// <summary>Sequence length charged to the placement.</summary>
     public int? ContextTokens { get; init; }
+
+    /// <summary>KV storage type used to price this request when known, such as F16 or F32.</summary>
+    public string? KvCacheType { get; init; }
+
+    /// <summary>KV storage seen after the most recent run on the loaded hybrid, if any.</summary>
+    public string? CurrentKvCacheType { get; init; }
+
+    /// <summary>Actual capacity after that run. Early termination can leave it below the forecast.</summary>
+    public int? CurrentKvCapacityTokens { get; init; }
 
     /// <summary>Whether the forecast used a default context.</summary>
     public bool AssumedContext { get; init; }

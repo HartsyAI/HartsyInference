@@ -111,7 +111,7 @@ public static class TextPlacementProbe
     /// <summary>Projects actual request settings before the loader constructs a backend.</summary>
     internal static TextPlacement PlanGguf(string path, string deviceKey, TextPlacementMode mode, int contextTokens,
         bool includeRedundantSplits, TextRequest? request, MemoryPolicy policy, IBackend? singleBackend = null,
-        bool requireAllDevices = false, long replaceable = 0, bool autoCandidate = false)
+        bool requireAllDevices = false, long replaceable = 0, bool autoCandidate = false, bool? liveCudaF16 = null)
     {
         using GgufLoader probe = new();
         probe.Load(path, reuseHeaders: true);
@@ -257,7 +257,7 @@ public static class TextPlacementProbe
                 AutoFallbackReason = request?.AutoFallbackReason,
                 TelemetryMissing = !host.HasValue, ContextTokens = contextTokens, HostRequiredBytes = required, HostAvailableBytes = available,
                 HostPeakPhase = phase, CommitBytes = owned, CommitAvailableBytes = commit, AssumedContext = assumed,
-                Hybrid = hostModel, HybridPrefillBytesPerToken = cpuRow,
+                Hybrid = hostModel, HybridPrefillBytesPerToken = cpuRow, KvCacheType = nameof(DType.F32),
             };
         }
         if (singleBackend is not null && deviceKey.StartsWith("vulkan:", StringComparison.Ordinal))
@@ -292,6 +292,13 @@ public static class TextPlacementProbe
         if (UnsupportedPrimary(first, mode) is { } unsupported)
             return IncludeCpuRejection(unsupported, request?.CpuRejection);
         List<TextPlacementDevice> devices = [Read(first)];
+        // An unopened CUDA device has no kernel handles. Inspect the optional PTX modules
+        // only for a request that could use F16, then check the actual backend before loading.
+        bool? preference = hybrid ? EngineKnobs.TextKvF16.Value : null;
+        bool supportsF16 = hybrid && Qwen35Model.UseF16KvCache(true, prompt, Qwen35Model.MaxAttnSeqLen, preference)
+            && (liveCudaF16 ?? (singleBackend is not null && singleBackend.DeviceKey == deviceKey
+                ? singleBackend.SupportsF16KvCache
+                : CudaBackend.CanLoadF16KvCache(BackendFactory.KernelDir(BackendFactory.PtxDirName), CudaArch.Sm(first.CcMajor, first.CcMinor))));
         // Keep the existing unprofiled-transformer host guard in both callers. Account for every part
         // when the first GGUF is just one shard, and never add mapped weights a second time for misses.
         long residentHost = 0, expandedHost = 0;
@@ -323,7 +330,7 @@ public static class TextPlacementProbe
         {
             bool specialized = arch == SsmLanguageModel.Qwen4GgufArchitecture && devices.Count > 1;
             TextPlacement result = PlanSnapshot(demand, profile, specialized ? [devices[0]] : devices, mode, policy, host, commit, prompt,
-                hostCopyMb, request?.CacheWeightCasts, expandedHost)
+                hostCopyMb, request?.CacheWeightCasts, expandedHost, supportsF16, preference)
                 with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = reply, Transformer = transformer };
             if (hybrid) return result;
             if (specialized) result = Qwen4StagePlacement.Select(probe, demand, devices, policy, mode, result);
@@ -451,7 +458,23 @@ public static class TextPlacementProbe
     /// <summary>Applies host and device caps to the same demand consumed by the loader.</summary>
     internal static TextPlacement PlanSnapshot(TextPlacementDemand demand, HybridMemoryProfile? hybrid,
         IReadOnlyList<TextPlacementDevice> devices, TextPlacementMode mode, MemoryPolicy policy, long? host, long? commit, int prompt, long hostCopyMb = -1,
-        bool? cacheWeightCasts = null, long expandedHost = 0)
+        bool? cacheWeightCasts = null, long expandedHost = 0, bool supportsF16KvCache = false, bool? kvF16Preference = null)
+    {
+        bool half = hybrid.HasValue && devices.Count == 1 && devices[0].Device.StartsWith("cuda:", StringComparison.Ordinal)
+            && Qwen35Model.UseF16KvCache(supportsF16KvCache, prompt, Qwen35Model.MaxAttnSeqLen, kvF16Preference);
+        HybridMemoryProfile? priced = half ? hybrid?.WithHalfKv(demand.ContextTokens) : hybrid;
+        TextPlacement plan = SelectSnapshot(demand, priced, devices, mode, policy, host, commit, prompt, hostCopyMb,
+            cacheWeightCasts, expandedHost);
+        return hybrid is null ? plan : plan with
+        {
+            Hybrid = hybrid,
+            KvCacheType = half ? nameof(DType.F16) : nameof(DType.F32),
+        };
+    }
+
+    private static TextPlacement SelectSnapshot(TextPlacementDemand demand, HybridMemoryProfile? hybrid,
+        IReadOnlyList<TextPlacementDevice> devices, TextPlacementMode mode, MemoryPolicy policy, long? host, long? commit, int prompt,
+        long hostCopyMb, bool? cacheWeightCasts, long expandedHost)
     {
         // Required prefetch needs a CPU-miss cache even when all the experts would fit on the GPU.
         // Filter Auto here, before the resident shortcut and optional cast retention, so the ordinary

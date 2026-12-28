@@ -560,6 +560,7 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             // The round gate (when the server sets one) is taken before the device gate, the order scheduled rounds take them in, so the two cannot deadlock.
             using IDisposable gate = DeviceGate.AcquireAllOrdinals(GateOrdinalsFor(slot, deviceKey), cancel);
+            bool started = false;
             try
             {
                 ImageData? image = LastImage(request);
@@ -576,6 +577,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 if (slot.MossVl is null) RequireNoVideo(request);
                 using MemoryReservation? running = ReserveTextRun(slot, spec, request, cancel);
                 ApplyExpertPrefetch(slot, request.Memory);
+                started = true;
                 outcome = slot.DeepseekOcr is not null ? RunDeepseekOcr(slot, request, sink, cancel)
                     : slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
                     : image is not null && slot.HostReference is KimiK31TextModel kimi ? RunKimiVision(kimi, request, sink, cancel)
@@ -590,6 +592,14 @@ public sealed partial class TextService : ITextService, IDisposable
                 // the caller holds the slot lock.
                 if (request.AlwaysFreeMemory == true)
                     freed = ReleaseSlotModel(slot);
+                else if (started && slot.PlannedPlacement is { Hybrid: not null } admitted && slot.SsmModel?.Model is Qwen35Model hybrid)
+                {
+                    // Keep the cold plan intact. A warm request can change precision or stop before
+                    // reaching the planned capacity. Publish actual storage under the slot lock.
+                    string type = hybrid.KvStorageDType.ToString();
+                    if (admitted.CurrentKvCacheType != type || admitted.CurrentKvCapacityTokens != hybrid.ContextCapacity)
+                        slot.PlannedPlacement = admitted with { CurrentKvCacheType = type, CurrentKvCapacityTokens = hybrid.ContextCapacity };
+                }
             }
         };
         // With continuous batching on, the API does not queue text requests itself, so a pipeline request takes the engine's pipeline gate here: the same
@@ -2412,7 +2422,8 @@ public sealed partial class TextService : ITextService, IDisposable
             }
         }
         else if ((hybrid && deviceKey == "cpu") || ((hybrid || !singleDeviceOnly) && PlacementApplies(deviceKey, path)))
-            placement = PlanPlacement(deviceKey, path, request, replaceable: replaceable);
+            placement = PlanPlacement(deviceKey, path, request, replaceable: replaceable,
+                liveCudaF16: hybrid ? LiveCudaKvSupport(slot, deviceKey) : null);
         if (placement is { Feasible: false }) throw new HartsyInferenceException(placement.Reason);
         TextPlacement? hybridPlan = hybrid ? placement : null;
         if (!qwen4 && placement?.Mode == TextPlacementMode.Offload) attempted = (placement, false);
@@ -2428,7 +2439,7 @@ public sealed partial class TextService : ITextService, IDisposable
             // The previous estimate was conditional on releasing this slot. The driver may keep
             // allocations or another process may take the freed memory. Only live readings can admit.
             cancel.ThrowIfCancellationRequested();
-            placement = PlanPlacement(deviceKey, path, request);
+            placement = PlanPlacement(deviceKey, path, request, liveCudaF16: hybrid ? LiveCudaKvSupport(slot, deviceKey) : null);
             if (!placement.Feasible) throw new HartsyInferenceException(placement.Reason);
             if (hybrid) hybridPlan = placement;
             if (!qwen4) attempted = (placement.Mode == TextPlacementMode.Offload ? placement : null, false);
@@ -2521,10 +2532,13 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         IBackend backend = SingleDeviceBackend(slot, buildSelector);
         MemoryDevices.ValidateBackend(backend, policy);
-        if (hybrid && hybridPlan is null && deviceKey.StartsWith("vulkan:", StringComparison.Ordinal))
+        if (hybrid && (hybridPlan is null && deviceKey.StartsWith("vulkan:", StringComparison.Ordinal)
+            || hybridPlan is not null && backend.Device.IsCuda
+                && HybridKvChanged(hybridPlan, backend.SupportsF16KvCache, EngineKnobs.TextKvF16.Value)))
         {
             placement = hybridPlan = PlanPlacement(deviceKey, path, request, backend);
             if (!hybridPlan.Feasible) throw new HartsyInferenceException(hybridPlan.Reason);
+            attempted = (hybridPlan.Mode == TextPlacementMode.Offload ? hybridPlan : null, false);
         }
         ApplySingleDeviceCasts(slot, backend, request, placement);
         // A backend that cannot read quantized weights needs them dequantized on the way in. Asking the backend
@@ -2745,11 +2759,11 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Plans where the GGUF at <paramref name="path"/> runs, from its header and the devices' free memory now. The
     /// request's own device comes first; the other CUDA devices follow, most free memory first.</summary>
     internal static TextPlacement PlanPlacement(string deviceKey, string path, TextRequest request, IBackend? backend = null,
-        long replaceable = 0, bool autoCandidate = false)
+        long replaceable = 0, bool autoCandidate = false, bool? liveCudaF16 = null)
     {
         TextPlacement plan = TextPlacementProbe.PlanGguf(path, deviceKey, TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value),
             PlannedContextTokens(request), request.PreloadRedundantWeightSplits ?? true, request, request.Memory ?? new MemoryPolicy(), backend,
-            replaceable: replaceable, autoCandidate: autoCandidate);
+            replaceable: replaceable, autoCandidate: autoCandidate, liveCudaF16: liveCudaF16);
         return ExpertOffloadSetup.CheckPrefetch(plan, request.Memory, autoCandidate) with
         {
             ReplaceableDeviceBytes = deviceKey == "cpu" ? 0 : replaceable,

@@ -465,6 +465,71 @@ public sealed class HybridMemoryTests
         Assert.Equal(facts.Experts, facts.LargestExpertLayer);
     }
 
+    [Theory]
+    [InlineData(8184, true, null, false)]
+    [InlineData(8185, true, null, true)]
+    [InlineData(8185, true, false, false)]
+    [InlineData(8185, false, null, false)]
+    [InlineData(128, true, true, true)]
+    [InlineData(128, false, true, false)]
+    public void ColdAndWarmHybridPlansUseTheExecutorPrecisionAcrossGrowth(int prompt, bool capable, bool? preference, bool half)
+    {
+        const int reply = 11000;
+        (long initial, long final, long simultaneous) = HybridMemoryProfile.CacheRows(8192, 32768, prompt, reply);
+        Assert.True(simultaneous > final);
+        HybridMemoryProfile facts = new(0, 0, final * 32, 0, 0, 0, 8, 32, 0, 0)
+        {
+            Growth = (initial, simultaneous),
+        };
+        MemoryPolicy policy = new() { RamReserve = "0" };
+        TextPlacement cold = TextPlacementProbe.PlanSnapshot(new(0, 0, 4, 0, (int)final, 1), facts,
+            [new("cuda:0", 12 * GiB)], TextPlacementMode.Auto, policy, GiB, null, prompt,
+            supportsF16KvCache: capable, kvF16Preference: preference) with { PromptTokens = prompt };
+        Assert.True(cold.Feasible, cold.Reason);
+        Assert.Equal(half ? "F16" : "F32", cold.KvCacheType);
+        Assert.Equal(cold.KvCacheType, TextPlacementCandidate.Capture("cuda:0", cold).KvCacheType);
+        Assert.False(TextService.HybridKvChanged(cold, capable, preference));
+        Assert.True(TextService.HybridKvChanged(cold, true, !half));
+        Assert.Equal(facts, cold.Hybrid);
+        Assert.Equal("KV growth", cold.HostPeakPhase);
+        Assert.Equal(simultaneous * (half ? 16 : 32), cold.HostRequiredBytes);
+        Assert.Equal(simultaneous * (half ? 4 : 8) + TextPlacementPlanner.ReserveBytes, cold.RequiredBytes);
+
+        TextPlacement Warm(bool next) => TextService.ForecastHybridRun(cold, policy, prompt, reply, 8192, 32768, 8192,
+            currentF16: false, populated: false, nextF16: next, host: GiB, commit: null, device: 12 * GiB);
+        TextPlacement warm = Warm(half);
+        Assert.True(warm.Feasible, warm.Reason);
+        Assert.Equal(cold.KvCacheType, warm.KvCacheType);
+        Assert.Equal(cold.HostRequiredBytes, warm.HostRequiredBytes);
+        Assert.Equal(cold.RequiredBytes, warm.RequiredBytes);
+        Assert.Equal(simultaneous * 8 + TextPlacementPlanner.ReserveBytes, Warm(false).RequiredBytes);
+        Assert.Equal(simultaneous * 4 + TextPlacementPlanner.ReserveBytes, Warm(true).RequiredBytes);
+    }
+
+    [Fact]
+    public void HalfKvAdmitsOnlyTheVerifiedCudaPathAndPreservesNonCacheBytes()
+    {
+        const int prompt = 9000, rows = 9216;
+        const long row = 65536, weights = 2 * GiB, state = 1 << 20;
+        HybridMemoryProfile facts = new(0, 3 * state, weights + state + row * rows, state, weights, 0, row, row, 0, 0)
+        {
+            Growth = (rows, 0),
+        };
+        long available = weights + state + row / 2 * rows + prompt + TextPlacementPlanner.ReserveBytes;
+        TextPlacement Plan(string device, bool support) =>
+            TextPlacementProbe.PlanSnapshot(new(0, 0, 4, 0, rows, 1), facts, [new(device, available)],
+                TextPlacementMode.Gpu, new MemoryPolicy { RamReserve = "0" }, 8 * GiB, null, prompt, supportsF16KvCache: support);
+        TextPlacement fit = Plan("cuda:1", true);
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.Equal(available, fit.RequiredBytes);
+        Assert.Equal(weights + state + row / 2 * rows + prompt, fit.HostRequiredBytes);
+        Assert.Equal("F16", fit.KvCacheType);
+        Assert.False(Plan("cuda:1", false).Feasible);
+        TextPlacement vulkan = Plan("vulkan:1", true);
+        Assert.False(vulkan.Feasible);
+        Assert.Equal("F32", vulkan.KvCacheType);
+    }
+
     [Fact]
     public void ColdAndWarmCachePeaksUseTheSameGrowthSchedule()
     {
