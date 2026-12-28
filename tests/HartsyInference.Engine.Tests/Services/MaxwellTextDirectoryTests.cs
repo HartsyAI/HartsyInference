@@ -103,6 +103,32 @@ public sealed class MaxwellTextDirectoryTests : IDisposable
     }
 
     [Fact]
+    public async Task InvalidHeaderLeavesTheExistingCpuSlotUntouched()
+    {
+        HfCheckpointInfo info = Info(withTemplate: true);
+        File.WriteAllBytes(Path.Combine(info.Root, "model.safetensors"), []);
+        using InferenceEngine engine = new("cpu");
+        TextDeviceSlot slot = ((TextService)engine.Text).EnsureSlot("cpu");
+        CpuBackend previous = new();
+        slot.Backend = previous;
+        slot.LoadedPath = "previous-model-directory";
+        ModelSpec spec = new() { Requested = _root, Modality = Modality.Text, LocalPath = _root };
+        TextRequest request = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "Hello" }],
+            Device = "cpu", Temperature = 0, MaxTokens = 1,
+        };
+
+        MemoryFit preview = await engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request });
+        Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+        Assert.Contains("header", preview.Reason, StringComparison.OrdinalIgnoreCase);
+        HartsyInferenceException error = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Contains("header", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Same(previous, slot.Backend);
+        Assert.Equal("previous-model-directory", slot.LoadedPath);
+    }
+
+    [Fact]
     public void Directory_WithoutChatTemplate_IsRefusedBeforeAnyLoad()
     {
         HartsyInferenceException error = Assert.Throws<HartsyInferenceException>(() => HfTextDirectoryLoader.RequireSupported(Info(withTemplate: false)));

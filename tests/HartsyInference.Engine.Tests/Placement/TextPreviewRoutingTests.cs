@@ -32,6 +32,7 @@ public sealed class TextPreviewRoutingTests
             MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, request);
             Assert.Equal(MemoryFitVerdict.Unknown, fit.Verdict);
             Assert.Contains("cpu", fit.Reason, StringComparison.OrdinalIgnoreCase);
+            if (directory) Assert.Contains("header is unreadable", fit.Reason, StringComparison.OrdinalIgnoreCase);
             Assert.Equal(VramTier.Balanced, fit.EffectiveTier);
             using IDisposable scope = VramPolicyScope.Push(VramPolicy.For(VramTier.Maximum));
             Assert.Equal(VramTier.Maximum, (await engine.MemoryEstimation.AssessAsync(spec, request)).EffectiveTier);

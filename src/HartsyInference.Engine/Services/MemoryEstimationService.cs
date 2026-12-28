@@ -197,8 +197,22 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             {
                 MaxwellTextModel? loaded = current is not null && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath)
                     ? current.HostReference as MaxwellTextModel : null;
-                MaxwellCpuMemory? maxwell = loaded is null ? MaxwellCpuMemory.Read(directory)
-                    : new MaxwellCpuMemory(loaded.Model.CpuHead.ProjectionBytes, loaded.Model.CpuHead.HeadBytes);
+                MaxwellCpuMemory? maxwell;
+                try
+                {
+                    maxwell = loaded is null ? MaxwellCpuMemory.Read(directory)
+                        : new MaxwellCpuMemory(loaded.Model.CpuHead.ProjectionBytes, loaded.Model.CpuHead.HeadBytes);
+                }
+                catch (Exception unread) when (unread is IOException or UnauthorizedAccessException or HartsyInferenceException
+                    or System.Text.Json.JsonException or InvalidDataException or OverflowException)
+                {
+                    // An incomplete directory can still identify the requested route. Loading validates it strictly.
+                    return Task.FromResult(new MemoryFit
+                    {
+                        Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier,
+                        Reason = "The Maxwell CPU projection header is unreadable. Check config.json, the shard index and weight files.",
+                    });
+                }
                 if (maxwell is not null)
                     return Task.FromResult(maxwell.Preview(_engine.HostMemoryProbe(), limits, tier, loaded is not null));
             }
