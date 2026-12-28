@@ -49,6 +49,9 @@ internal sealed class DinoMemoryProfile
     /// <summary>File bytes consumed by the encoder, including sources that become reclaimable after conversion.</summary>
     internal long MappedBytes { get; }
 
+    /// <summary>No encoder weight still needs its file view after conversion. Unused mask tokens do not count.</summary>
+    internal bool FullyConverted => _borrowedBytes == 0;
+
     /// <summary>Persistent anonymous F32 copies created by the loader.</summary>
     internal long OwnedBytes { get; }
 

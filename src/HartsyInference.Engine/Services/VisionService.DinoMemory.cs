@@ -16,7 +16,7 @@ public sealed partial class VisionService
     private readonly Dictionary<string, DinoEntry> _dinoCache = new(StringComparer.Ordinal);
 
     /// <summary>F32 views borrow the mapping until all encoder storage has been released.</summary>
-    private sealed record DinoEntry(IDinoVisionEncoder Encoder, SafeTensorsLoader Mapping, DinoMemoryProfile Profile,
+    private sealed record DinoEntry(IDinoVisionEncoder Encoder, SafeTensorsLoader? Mapping, DinoMemoryProfile Profile,
         VisionCheckpointStamp Stamp) : IDisposable
     {
         // Engine teardown releases promoted device copies in its own bounded sweep. Never queue
@@ -24,7 +24,7 @@ public sealed partial class VisionService
         public void Dispose()
         {
             try { Encoder.Dispose(); }
-            finally { Mapping.Dispose(); }
+            finally { Mapping?.Dispose(); }
         }
     }
 
@@ -125,7 +125,8 @@ public sealed partial class VisionService
                 }
                 // GPU execution also widens mapped tensors on the host. Validate their spans before taking any views.
                 DinoMemoryProfile profile = SelectDinov3(spec, entry?.Profile ?? DinoMemoryProfile.Read(mapping!.Descriptors, v3));
-                if (backend.Device.IsCpu)
+                bool cpu = backend.Device.IsCpu;
+                if (cpu)
                 {
                     (HostMemoryReading raw, HostMemoryReading available) = MemoryReservation.SampleHost(_engine.HostMemoryProbe, cancel);
                     MemoryFit fit = Assess(profile, policy, cached, raw, available);
@@ -142,7 +143,7 @@ public sealed partial class VisionService
                     cancel.ThrowIfCancellationRequested();
                     if (lease is not null)
                         profile.Recheck(lease, _engine.HostMemoryProbe, policy, OperatingSystem.IsWindows(), cancel);
-                    entry = LoadDino(mapping!, profile, stamp);
+                    entry = LoadDino(mapping!, profile, stamp, cpu);
                     mapping = null;
                     if (lease is not null)
                     {
@@ -218,7 +219,7 @@ public sealed partial class VisionService
     }
 
     private static DinoEntry LoadDino(SafeTensorsLoader loader, DinoMemoryProfile profile,
-        VisionCheckpointStamp stamp)
+        VisionCheckpointStamp stamp, bool cpu)
     {
         IReadOnlyDictionary<string, Tensor> weights = loader.GetAllTensors();
         if (profile.HubLayout)
@@ -227,6 +228,15 @@ public sealed partial class VisionService
         try
         {
             encoder.LoadWeights(weights);
+            if (cpu && encoder is Dinov2VisionEncoder && profile.FullyConverted)
+            {
+                // Half inputs are now independent F32 copies. Confirm ownership before closing the
+                // source and let the pre-forward host probe measure any pages the OS actually freed.
+                if (encoder.EnumerateWeights().Any(static weight => weight.OwnedHostBytes == 0))
+                    throw new InvalidDataException("DINOv2 retained a borrowed weight after full conversion.");
+                loader.Dispose();
+                return new DinoEntry(encoder, null, profile, stamp);
+            }
             return new DinoEntry(encoder, loader, profile, stamp);
         }
         catch

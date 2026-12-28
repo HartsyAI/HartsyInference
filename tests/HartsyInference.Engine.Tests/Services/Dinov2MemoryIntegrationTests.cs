@@ -42,6 +42,11 @@ public sealed class Dinov2MemoryIntegrationTests(ITestOutputHelper output)
             Assert.True(fit.Verdict == MemoryFitVerdict.Resident, fit.Reason);
             ImageEmbeddingBudget budget = Assert.IsType<ImageEmbeddingBudget>(fit.Host!.ImageEmbedding);
             Assert.Equal(cached, budget.Cached);
+            if (cached)
+            {
+                if (fit.Host.Estimate.MappedBytes == 0) Assert.Equal(mapped, MmapHandle.LiveMappedBytes);
+                else Assert.True(MmapHandle.LiveMappedBytes > mapped);
+            }
             MemoryPolicy tight = limits with { RamLimit = "1MiB" };
             MemoryFit denied = await engine.MemoryEstimation.AssessAsync(spec, work with { Memory = tight });
             Assert.Equal(MemoryFitVerdict.Infeasible, denied.Verdict);
@@ -68,7 +73,6 @@ public sealed class Dinov2MemoryIntegrationTests(ITestOutputHelper output)
             Assert.InRange(probe.WithScratch, 1, budget.CommitBytes);
             Assert.Equal(cached ? 0 : budget.WeightCopyBytes, retained);
             if (cached) Assert.Equal(0, retainedMapping);
-            else Assert.True(retainedMapping > 0);
             Assert.Equal(cached ? 0 : 1, engine.VisionInternal.CachedModelCount);
             float[] vector = Assert.IsType<float[]>(result.Embedding);
             Assert.Contains(vector.Length, new[] { Dinov2Preset.Small.HiddenSize, Dinov2Preset.Base.HiddenSize,

@@ -3,6 +3,7 @@ using System.Text.Json;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning.Memory;
@@ -128,6 +129,37 @@ public sealed class Dinov2ServiceTests : IDisposable
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task CpuForwardRecheckSeesOnlyTheMappingsStillBorrowedByTheEncoder(bool bf16, bool mixed)
+    {
+        WriteSmall(half: bf16 ? DType.BF16 : DType.F16, borrowedBias: mixed);
+        using InferenceEngine engine = HeaderOnlyEngine();
+        ModelSpec spec = ModelResolver.Resolve("dinov2", _path, Modality.Vision);
+        MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(2, 1));
+        ImageEmbeddingBudget budget = Assert.IsType<ImageEmbeddingBudget>(fit.Host!.ImageEmbedding);
+        Assert.True(budget.WeightCopyBytes > 0);
+        long mapped = MmapHandle.LiveMappedBytes, native = NativeBuffer.LiveBytes;
+        long fileBytes = new FileInfo(_path).Length;
+        using CancellationTokenSource stop = new();
+        List<(long Mapping, long Owned)> readings = [];
+        engine.HostMemoryProbe = () =>
+        {
+            readings.Add((MmapHandle.LiveMappedBytes - mapped, NativeBuffer.LiveBytes - native));
+            if (readings.Count == 3) stop.Cancel();
+            return new HostMemoryReading(16L << 30, 8L << 30, 8L << 30);
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.Vision.RunAsync(spec, Image, stop.Token));
+        Assert.Equal(3, readings.Count);
+        Assert.Equal((fileBytes, 0L), readings[1]);
+        Assert.Equal((mixed ? fileBytes : 0L, budget.WeightCopyBytes), readings[2]);
+        Assert.Equal(native, NativeBuffer.LiveBytes);
+        Assert.Equal(mapped, MmapHandle.LiveMappedBytes);
+        Assert.Equal(0, engine.VisionInternal.CachedModelCount);
+    }
+
+    [Theory]
     [InlineData(2)] // before conversion
     [InlineData(3)] // before forward
     public async Task CancellationDuringCpuRecheckReleasesTheColdEntryBeforeEncoding(int cancelAt)
@@ -199,10 +231,11 @@ public sealed class Dinov2ServiceTests : IDisposable
         };
     }
 
-    private long WriteSmall(bool malformed = false)
+    private long WriteSmall(bool malformed = false, DType? half = null, bool borrowedBias = false)
     {
         Dictionary<string, TensorShape> shapes = Dinov2InventoryTests.Shapes(Dinov2Preset.Small);
         if (malformed) shapes[LastBias] = new TensorShape(1);
+        if (half.HasValue) shapes["embeddings.mask_token"] = new TensorShape(1, Dinov2Preset.Small.HiddenSize);
         long offset = 0;
         using FileStream file = File.Create(_path);
         file.Position = sizeof(long);
@@ -211,14 +244,15 @@ public sealed class Dinov2ServiceTests : IDisposable
             header.WriteStartObject();
             foreach ((string key, TensorShape shape) in shapes)
             {
+                DType dtype = key == "embeddings.mask_token" || borrowedBias && key == LastBias ? DType.F32 : half ?? DType.F32;
                 header.WriteStartObject(key);
-                header.WriteString("dtype", "F32");
+                header.WriteString("dtype", dtype.Name);
                 header.WriteStartArray("shape");
                 for (int i = 0; i < shape.Rank; i++) header.WriteNumberValue(shape[i]);
                 header.WriteEndArray();
                 header.WriteStartArray("data_offsets");
                 header.WriteNumberValue(offset);
-                offset += Tensor.ComputeByteSize(shape, DType.F32);
+                offset += Tensor.ComputeByteSize(shape, dtype);
                 header.WriteNumberValue(offset);
                 header.WriteEndArray();
                 header.WriteEndObject();

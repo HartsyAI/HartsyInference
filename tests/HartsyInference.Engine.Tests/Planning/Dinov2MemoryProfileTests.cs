@@ -54,6 +54,7 @@ public sealed class Dinov2MemoryProfileTests
         DinoMemoryProfile plan = DinoMemoryProfile.Read(header, v3: false);
         const long borrowed = 8192L * 1536 * 4;
         const long owned = 4_545_916_928 - borrowed;
+        Assert.False(plan.FullyConverted);
         Assert.Equal(owned, plan.OwnedBytes);
         Assert.Equal(borrowed + owned / 2, plan.MappedBytes);
         Assert.Equal(plan.MappedBytes + owned + Margin, plan.PeakBytes);
@@ -66,6 +67,35 @@ public sealed class Dinov2MemoryProfileTests
         Assert.Equal(MemoryFitVerdict.Resident, plan.Assess(warm, new(), VramTier.Auto, true, true).Verdict);
         Assert.Equal(borrowed + owned + plan.WorkingBytes, plan.EstimateFor(true).PeakResidentBytes);
         Assert.Contains("RAM limit", plan.Assess(warm, new() { RamLimit = "4GiB" }, VramTier.Auto, true, true).Reason);
+    }
+
+    [Fact]
+    public void FullyConvertedWarmWeightsNeedWorkspaceOnlyButStillCountAgainstTheCap()
+    {
+        Dictionary<string, SafeTensorDescriptor> header = Header(Dinov2Preset.Giant, DType.F16);
+        header["embeddings.mask_token"] = Descriptor("embeddings.mask_token", new(1, 1536), DType.F32);
+        DinoMemoryProfile plan = DinoMemoryProfile.Read(header, v3: false);
+        Assert.True(plan.FullyConverted);
+        HostMemoryReading room = new(null, plan.WorkingBytes, plan.WorkingBytes);
+        MemoryFit fit = plan.Assess(room, new(), VramTier.Auto, cached: true, requireCommit: true);
+        Assert.Equal(MemoryFitVerdict.Resident, fit.Verdict);
+        Assert.Equal(0, fit.Host!.Estimate.MappedBytes);
+        Assert.Equal(plan.WorkingBytes, fit.Host.Estimate.TotalBytes);
+        Assert.Equal(plan.OwnedBytes + plan.WorkingBytes, fit.Estimate!.PeakResidentBytes);
+        MemoryFit capped = plan.Assess(room, new() { RamLimit = "4GiB" }, VramTier.Auto, cached: true, requireCommit: true);
+        Assert.Equal("RAM limit", capped.Host!.ImageEmbedding!.Shortfall!.Resource);
+    }
+
+    [Fact]
+    public void WarmHubViewsStillNeedTheEntireFusedMapping()
+    {
+        DinoMemoryProfile plan = DinoMemoryProfile.Read(Dinov2HubInventoryTests.Header(), v3: false);
+        Assert.False(plan.FullyConverted);
+        HostMemoryReading room = new(null, plan.MappedBytes + plan.WorkingBytes - 1, plan.WorkingBytes);
+        MemoryFit fit = plan.Assess(room, new(), VramTier.Auto, cached: true, requireCommit: true);
+        Assert.Equal(MemoryFitVerdict.Infeasible, fit.Verdict);
+        Assert.Equal(plan.MappedBytes, fit.Host!.Estimate.MappedBytes);
+        Assert.Equal(1, fit.Host.ImageEmbedding!.Shortfall!.DeficitBytes);
     }
 
     [Fact]
