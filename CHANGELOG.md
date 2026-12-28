@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.563
+
+- Added model-aware memory planning with GPU selection, RAM and VRAM limits, and CPU and storage offload controls in the engine, CLI and HTTP API.
+
 ## alpha.562
 
 - Fixed exact context limits and removed an unused decode pass for CPU streaming in Hy4 Flash, Ling-3.3-flash and GLM-5.4.
