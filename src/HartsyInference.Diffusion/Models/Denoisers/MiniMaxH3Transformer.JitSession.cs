@@ -16,6 +16,10 @@ public sealed unsafe partial class MiniMaxH3Transformer
         private readonly AttentionLayer _tiledAttention;
         private readonly Layer[] _layers;
         private readonly Tensor?[] _times = new Tensor?[JitWorldSampler.Steps];
+        private readonly long _requestedMb = EngineKnobs.StreamHostCopyMb.Value;
+        private IStreamingWeightCache? _copies;
+        private int _cachedLayers;
+        private bool _planned;
         private bool _denseWorkspace;
         private bool _disposed;
 
@@ -65,6 +69,8 @@ public sealed unsafe partial class MiniMaxH3Transformer
         {
             bool preload = _backend.StreamingCache is not null
                 && CanStage(_backend.GetDeviceMemoryUsage(), _model.Config, (int)stream.Shape[0], route);
+            if (preload && !_planned)
+                PlanCopies(_backend.StreamingCache!);
             for (int i = 0; i < _layers.Length; i++)
             {
                 cancel.ThrowIfCancellationRequested();
@@ -73,7 +79,8 @@ public sealed unsafe partial class MiniMaxH3Transformer
                     Build(layer, preload, cancel);
                 List<Tensor> staged = layer.Staged;
                 staged.Clear();
-                if (preload && route.Tiled)
+                IStreamingWeightCache? cache = preload && i < _cachedLayers ? _copies : null;
+                if (preload && (route.Tiled || cache is not null))
                 {
                     foreach (Tensor matrix in layer.Body)
                     {
@@ -84,9 +91,15 @@ public sealed unsafe partial class MiniMaxH3Transformer
                 try
                 {
                     if (staged.Count != 0)
-                        _backend.PreloadWeights(staged);
+                    {
+                        if (cache is null)
+                            _backend.PreloadWeights(staged);
+                        else
+                            cache.AwaitWeights(cache.BeginUploadAsync(staged));
+                    }
                     cancel.ThrowIfCancellationRequested();
-                    using MappedTensorPrefetch.Batch read = staged.Count > 0 && i + 1 < _layers.Length && _layers[i + 1].Ready
+                    using MappedTensorPrefetch.Batch read = staged.Count > 0 && i + 1 >= _cachedLayers
+                        && i + 1 < _layers.Length && _layers[i + 1].Ready
                         ? MappedTensorPrefetch.Begin(_layers[i + 1].Body, 1) : default;
                     _model.ForwardNamedBlock(_backend, ref stream, time, indices, cos, sin, layer.Prefix,
                         route.ChunkRows, attention, projected: layer.Rows[step], tiledAttention: _tiledAttention);
@@ -94,9 +107,61 @@ public sealed unsafe partial class MiniMaxH3Transformer
                 finally
                 {
                     if (staged.Count != 0)
-                        _backend.FreeWeights(staged);
+                    {
+                        if (cache is null)
+                            _backend.FreeWeights(staged);
+                        else
+                            cache.EvictAsync(staged);
+                    }
                 }
             }
+        }
+
+        // The cache belongs to the backend. Leave an existing controller's copies alone and
+        // only request complete layers, so read-ahead can skip their files on every later step.
+        private void PlanCopies(IStreamingWeightCache cache)
+        {
+            _planned = true;
+            if (_requestedMb <= 0 || cache.HostCopyCapBytes != 0)
+                return;
+            long budget = CopyBudget(_requestedMb, HostMemoryInfo.AvailableBytes());
+            long bytes = 0;
+            int count = 0;
+            foreach (Layer layer in _layers)
+            {
+                long size = 0;
+                foreach (Tensor matrix in layer.Body)
+                {
+                    if (matrix.DType != DType.BF16 || matrix.LowRankAdjunct is not null
+                        || !MappedTensorReads.IsMappedView(matrix) || _backend.IsWeightResident(matrix))
+                    {
+                        size = 0;
+                        break;
+                    }
+                    size += matrix.DType.ComputeByteCount(matrix.ElementCount);
+                }
+                if (size == 0 || size > budget - bytes)
+                    break;
+                bytes += size;
+                count++;
+            }
+            if (count == 0)
+                return;
+            cache.HostCopyCapBytes = bytes;
+            if (cache.HostCopyCapBytes > 0)
+            {
+                _copies = cache;
+                _cachedLayers = count;
+            }
+        }
+
+        /// <summary>Leave room for the system, mask tiles and staging even with an oversized request.</summary>
+        internal static long CopyBudget(long requestedMb, long? available)
+        {
+            const long reserve = 6L << 30;
+            if (requestedMb <= 0 || available is not long free || free <= reserve)
+                return 0;
+            return Math.Min(requestedMb, (free - reserve) >> 20) << 20;
         }
 
         /// <summary>Retain at most three tile budgets and leave room for the streamed block on both devices.</summary>
@@ -153,6 +218,9 @@ public sealed unsafe partial class MiniMaxH3Transformer
             foreach (Layer layer in _layers)
                 foreach (Tensor? row in layer.Rows)
                     row?.Dispose();
+            // Changing the cap drains pending DMA before freeing its sources.
+            if (_copies is not null)
+                _copies.HostCopyCapBytes = 0;
         }
 
         private sealed class Layer(string prefix, Tensor projection, Tensor[] body)
