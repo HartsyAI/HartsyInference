@@ -17,7 +17,8 @@ public sealed class OutOfVramException : HartsyInferenceException
     /// leave a partial upload to clean up. Retry policy alone does not distinguish the two.</summary>
     internal bool IsAdmissionRefusal { get; }
 
-    internal OutOfVramException(string message, long requestedBytes, long availableBytes) : base(message)
+    /// <summary>Records a memory plan rejected before allocation. Use the numeric overloads for a driver allocation failure.</summary>
+    public OutOfVramException(string message, long requestedBytes, long availableBytes) : base(message)
     {
         RequestedBytes = requestedBytes;
         AvailableBytes = availableBytes;

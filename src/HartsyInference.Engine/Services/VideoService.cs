@@ -454,8 +454,10 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
                 using IDisposable videoLease = leased.Lease;
                 IVideoRecipePipeline pipeline = leased.Pipeline;
                 VideoRequest run = GenerationRequest(pipeline, effectiveRequest);
-                VideoGenerationResult result = _engine.GenerateWithVramCleanup(
-                    () => pipeline.Generate(run, executionPlan.EffectiveSettings, progress, cancel),
+                VideoGenerationResult result = _engine.GenerateWithReservation(
+                    reservation => pipeline is MovieRollRecipePipeline movie
+                        ? movie.Generate(run, executionPlan.EffectiveSettings, progress, cancel, reservation)
+                        : pipeline.Generate(run, executionPlan.EffectiveSettings, progress, cancel),
                     executionPlan.Model, GenerationWork(executionPlan.EffectiveSettings, effectiveRequest, leased), cancel);
                 // An explicit request fps always wins; else a pipeline-pinned rate (e.g. a decoded driving clip's,
                 // so motion speed matches the driving video); else the family default the resolver applied.
@@ -544,7 +546,7 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
 
     /// <summary>The admission gate and the executing phase handoff must see the same server limits.</summary>
     private VideoRequest GenerationRequest(IVideoRecipePipeline pipeline, VideoRequest request) =>
-        pipeline is PixVidRecipePipeline or WanVideoRecipePipeline && (request.Memory is not null || _engine.MemoryPolicy is not null)
+        pipeline is PixVidRecipePipeline or WanVideoRecipePipeline or MovieRollRecipePipeline && (request.Memory is not null || _engine.MemoryPolicy is not null)
             ? request with { Memory = RecipeMemoryAdmission.GenerationMemory(_engine.MemoryPolicy, request.Memory) }
             : request;
 

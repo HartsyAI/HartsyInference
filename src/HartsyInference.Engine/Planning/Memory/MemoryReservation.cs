@@ -178,6 +178,33 @@ internal sealed class MemoryReservation : IDisposable
         return lease;
     }
 
+    /// <summary>Replace a drained device phase in one transaction. The selector does arithmetic only, using
+    /// the free reading net of other claims. A refusal or cancellation leaves the previous claim intact.</summary>
+    internal static MemoryReservation NextDevicePhase(MemoryReservation? previous, string device, long room,
+        Func<long, long> selectBytes, CancellationToken cancel)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(device);
+        ArgumentOutOfRangeException.ThrowIfNegative(room);
+        if (device.ToLowerInvariant() is "host" or "commit" or "pinned") throw new ArgumentException("Expected a device.", nameof(device));
+        MemoryReservation next = new();
+        lock (Sync)
+        {
+            cancel.ThrowIfCancellationRequested();
+            long own = previous?._claims.GetValueOrDefault(device).RequiredBytes ?? 0;
+            long other = Pending.GetValueOrDefault(device) - own;
+            long available = Math.Max(0, room - other);
+            long required = selectBytes(available);
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(required);
+            MemoryClaim claim = new(device, required, room);
+            if (required > available) throw Refusal(claim, available, other);
+            cancel.ThrowIfCancellationRequested();
+            next._claims.Add(device, claim);
+            Pending[device] = checked(other + required);
+            previous?._claims.Remove(device);
+        }
+        return next;
+    }
+
     /// <summary>Checks a fresh reading before allocation, after any wait for the device or eviction. Does not count this lease twice.</summary>
     internal void Recheck(string resource, long? availableBytes)
     {

@@ -2,6 +2,9 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Diffusion.Pipelines.MovieRoll;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
@@ -26,6 +29,82 @@ public sealed class HostMemoryPlanningTests : IDisposable
         .With(EngineKnobs.ModelsRoot, Path.Combine(Path.GetTempPath(), "host-memory-no-models")).Push();
 
     public HostMemoryPlanningTests() => Directory.CreateDirectory(_dir);
+
+    [Theory]
+    [InlineData(1, 1, "auto")]
+    [InlineData(81, 5, "auto")]
+    [InlineData(81, 5, "f16")]
+    [InlineData(816, 51, "f32")]
+    public void MovieRollPreviewAndCapUseTheActualRollingWindowAndEmittedFrames(int requested, int chunks, string storage)
+    {
+        using IDisposable knobs = KnobProfile.Create("movie-roll-profile").With(EngineKnobs.MovieRollKv, storage).Push();
+        ModelSpec spec = new() { Requested = "movieroll", Modality = Modality.Video, LocalPath = WriteTinyTransformer(DType.BF16, out _) };
+        CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(spec);
+        MemoryEstimate forecast = profile.Estimate(new(865, 481, requested), static _ => true);
+        Assert.Equal(MemoryEstimateAccuracy.HeaderOnly, forecast.Accuracy);
+        MemoryPhase denoiser = forecast.Phases.Single(static p => p.Component == MemoryComponent.Denoiser);
+        MemoryPhase decoder = forecast.Phases.Single(static p => p.Component == MemoryComponent.Vae);
+        HunyuanVideo15Config dit = HunyuanVideo15Config.Full;
+        MovieRollSamplerOptions options = MovieRollRecipe.SamplerOptions(chunks);
+        MovieRollMemoryPlan.Estimate actual = MovieRollMemoryPlan.Plan(options, MovieRollRecipe.DenoisingSteps.Length, dit.NumBlocks,
+            30, 54, dit.HiddenSize, dit.MlpDim, storage == "f16" ? DType.F16 : DType.F32);
+        Assert.Equal(actual.HeadroomBytes, denoiser.ActivationBytes);
+        using HunyuanVideo15Vae vae = new(HunyuanVideo15VaeConfig.Default);
+        Assert.Equal(MovieRollDecodePlan.For(vae, 0, 30, 54, options.OutputLatentFrames).MinimumBytes, decoder.ActivationBytes);
+        if (chunks == 5 && storage == "auto")
+        {
+            Assert.True(actual.KvBytes > 13 * GiB);
+            long cap = denoiser.ResidentBytes - 1;
+            MemoryPolicy memory = new() { VramLimit = FormattableString.Invariant($"{cap}") };
+            OutOfVramException error = Assert.Throws<OutOfVramException>(() =>
+                RecipeMemoryAdmission.DeviceClaimBytes(forecast, VramPolicy.For(VramTier.Auto), memory, streamed: false, cap));
+            Assert.True(error.RequestedBytes > cap);
+        }
+    }
+
+    [Fact]
+    public void MovieRollRechecksBothSidecarStampsAndOnlyUploadsTheF32Decoder()
+    {
+        string root = Path.Combine(_dir, "movie-assets");
+        using IDisposable knobs = KnobProfile.Create("movie-roll-sidecars").With(EngineKnobs.ModelsRoot, root)
+            .With(EngineKnobs.SideModelAutofetch, false).Push();
+        ModelSpec spec = new() { Requested = "movieroll", Modality = Modality.Video, LocalPath = WriteTinyTransformer(DType.BF16, out _) };
+        string path = ModelDownloader.TargetPath(SideModels.MovieRollVae);
+        string text = ModelDownloader.TargetPath(SideModels.Qwen25Vl7BHunyuan);
+        Assert.StartsWith(root, path);
+        Assert.StartsWith(root, text);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(text)!);
+        void WriteVae(int elements)
+        {
+            using Tensor encoder = new(new TensorShape(5), DType.F32);
+            using Tensor decoder = new(new TensorShape(elements), DType.F16);
+            SafeTensorsWriter.Save(path, new Dictionary<string, Tensor>
+            {
+                ["encoder.norm_out.gamma"] = encoder,
+                ["decoder.norm_out.gamma"] = decoder,
+            });
+        }
+        Assert.Contains("VAE", CheckpointMemoryProfile.For(spec).MissingStagedComponent);
+        WriteVae(7);
+        Assert.Contains("text encoder", CheckpointMemoryProfile.For(spec).MissingStagedComponent);
+        using Tensor embedding = new(new TensorShape(4, 2), DType.F32);
+        SafeTensorsWriter.Save(text, new Dictionary<string, Tensor> { ["model.embed_tokens.weight"] = embedding });
+        CheckpointMemoryProfile first = CheckpointMemoryProfile.For(spec);
+        Assert.Null(first.MissingStagedComponent);
+        MemoryPhase Decoder(CheckpointMemoryProfile profile) => profile.Estimate(new(480, 272, 17), static _ => true)
+            .Phases.Single(static entry => entry.Component == MemoryComponent.Vae);
+        Assert.Equal(28, Decoder(first).WeightBytes);
+        HostMemoryPart vae = first.HostEstimate(streamed: false).Parts.Single(static entry => entry.Name == "VAE");
+        Assert.Equal(48, vae.OwnedBytes);
+        Assert.Equal(34, vae.MappedBytes);
+        WriteVae(9);
+        Assert.Equal(36, Decoder(CheckpointMemoryProfile.For(spec)).WeightBytes);
+        File.Delete(text);
+        Assert.Contains("text encoder", CheckpointMemoryProfile.For(spec).MissingStagedComponent);
+        File.Delete(path);
+        Assert.Contains("VAE", CheckpointMemoryProfile.For(spec).MissingStagedComponent);
+    }
 
     [Fact]
     public void UnknownCommitDoesNotEraseOwnedBytesBeforeAnotherLoadGetsAReading()

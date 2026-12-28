@@ -27,6 +27,14 @@ public sealed record MovieRollSamplerOptions
     /// <summary>Real output chunks. The queue runs <c>NumChunks + window</c> rounds, so the drain chunks are denoised but never emitted.</summary>
     public required int NumChunks { get; init; }
 
+    /// <summary>Only real chunks are concatenated. Padding that drains the sampler window never reaches the VAE.</summary>
+    internal int OutputLatentFrames => checked((FirstChunkFrames > 0 ? FirstChunkFrames : ChunkFrames) + (NumChunks - 1) * ChunkFrames);
+
+    /// <summary>The request's VRAM cap and the engine's per-request handoff from sampling to decode.</summary>
+    internal long? DecodeLimitBytes { get; init; }
+
+    internal Func<MovieRollDecodePlan, long, MovieRollDecodeLease>? ReserveDecode { get; init; }
+
     /// <summary>Blocks below this index keep their whole history; the rest are sink-recent.</summary>
     public int FullHistoryBlocks { get; init; }
 

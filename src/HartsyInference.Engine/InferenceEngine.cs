@@ -576,16 +576,20 @@ public sealed class InferenceEngine : IInferenceEngine
     /// a validation error must not evict a healthy resident model (vram.keepModels) and pay a re-upload for nothing.
     /// The reclaim is best-effort — an exception inside it must never replace the real one the caller needs to see.</remarks>
     internal T GenerateWithVramCleanup<T>(Func<T> generate, ModelSpec? spec = null, MemoryEstimateRequest? work = null,
-        CancellationToken cancel = default)
+        CancellationToken cancel = default) => GenerateWithReservation(_ => generate(), spec, work, cancel);
+
+    /// <summary>Expose only this generation's claim to recipes which replace it at a phase boundary.</summary>
+    internal T GenerateWithReservation<T>(Func<MemoryReservation?, T> generate, ModelSpec? spec, MemoryEstimateRequest? work,
+        CancellationToken cancel)
     {
         // Per-device serialization: with two backends sharing one GPU (two SwarmUI backends, or image + LLM
         // slots), state is isolated per backend but concurrent same-device execution is not yet in contract.
         // ALL placement devices are gated (CFG-parallel/TE/VAE/shard stages), not just the primary — a sibling
         // engine gated on one of THOSE ordinals must not run concurrently with the branch/stage work there.
-        using IDisposable gate = EnterRecipeGeneration(spec, work, cancel);
+        using IDisposable gate = EnterRecipeGeneration(spec, work, cancel, out MemoryReservation? reservation);
         try
         {
-            return generate();
+            return generate(reservation);
         }
         catch (Exception ex) when (NeedsVramCleanup(ex))
         {
@@ -618,8 +622,13 @@ public sealed class InferenceEngine : IInferenceEngine
         RecipeMemoryAdmission.EffectivePlacement(_placement, PlacementSelector, _backendSelector, MemoryPolicy is not null);
 
     /// <summary>Entered on the thread driving the pipeline, so a dropped stream cannot release the gate while decoding continues.</summary>
-    internal IDisposable EnterRecipeGeneration(ModelSpec? spec, MemoryEstimateRequest? work, CancellationToken cancel)
+    internal IDisposable EnterRecipeGeneration(ModelSpec? spec, MemoryEstimateRequest? work, CancellationToken cancel) =>
+        EnterRecipeGeneration(spec, work, cancel, out _);
+
+    private IDisposable EnterRecipeGeneration(ModelSpec? spec, MemoryEstimateRequest? work, CancellationToken cancel,
+        out MemoryReservation? active)
     {
+        active = null;
         cancel.ThrowIfCancellationRequested();
         IDisposable gate = DeviceGate.AcquireAll(GateBackends(), cancel);
         try
@@ -629,6 +638,7 @@ public sealed class InferenceEngine : IInferenceEngine
             MemoryReservation? reservation = RecipeMemoryAdmission.ReserveActivations(spec, request, Backend, memory,
                 request.EffectivePlacement ?? RecipePlacement, EnsureBackend, HostMemoryProbe, cancel);
             if (reservation is null) return gate;
+            active = reservation;
             return new PipelineLease(spec.Requested, _ =>
             {
                 try
