@@ -108,6 +108,9 @@ public sealed class MaxwellTextDirectoryTests : IDisposable
     [InlineData("rank", "lm_head.weight")]
     [InlineData("vocab", "lm_head.weight")]
     [InlineData("width", "lm_head.weight")]
+    [InlineData("fp8", "lm_head.weight_scale_inv")]
+    [InlineData("fp8-shape", "lm_head.weight_scale_inv")]
+    [InlineData("fp8-type", "lm_head.weight_scale_inv")]
     [InlineData("string", "mlp_only_layers")]
     [InlineData("null", "mlp_only_layers")]
     [InlineData("fraction", "mlp_only_layers")]
@@ -124,9 +127,13 @@ public sealed class MaxwellTextDirectoryTests : IDisposable
             File.WriteAllText(info.ConfigPath, config);
             TensorShape shape = problem == "rank" ? new TensorShape(8 * 2048)
                 : new TensorShape(problem == "vocab" ? 7 : 8, problem == "width" ? 2047 : 2048);
-            using Tensor head = new(shape, DType.BF16);
+            using Tensor head = new(shape, problem.StartsWith("fp8", StringComparison.Ordinal) ? DType.F8E4M3 : DType.BF16);
             string key = problem == "missing" ? "model.embed_tokens.weight" : "lm_head.weight";
-            SafeTensorsWriter.Save(path, new Dictionary<string, Tensor> { [key] = head });
+            Dictionary<string, Tensor> tensors = new() { [key] = head };
+            using Tensor scale = new(new TensorShape(1, problem == "fp8-shape" ? 15 : 16),
+                problem == "fp8-type" ? DType.U8 : DType.F32);
+            if (problem is "fp8-shape" or "fp8-type") tensors["lm_head.weight_scale_inv"] = scale;
+            SafeTensorsWriter.Save(path, tensors);
         }
         using InferenceEngine engine = new("cpu");
         TextDeviceSlot slot = ((TextService)engine.Text).EnsureSlot("cpu");
@@ -147,6 +154,20 @@ public sealed class MaxwellTextDirectoryTests : IDisposable
         Assert.Contains(field, error.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Same(previous, slot.Backend);
         Assert.Equal("previous-model-directory", slot.LoadedPath);
+    }
+
+    [Fact]
+    public void ScaledHeadCountsTheGridAndTheWholeDecode()
+    {
+        HfCheckpointInfo info = Info(withTemplate: true);
+        File.WriteAllText(info.ConfigPath, ReleaseConfig.Replace("200704", "8", StringComparison.Ordinal));
+        using Tensor head = new(new TensorShape(8, 2048), DType.F8E4M3);
+        using Tensor scale = new(new TensorShape(1, 16), DType.F32);
+        SafeTensorsWriter.Save(Path.Combine(_root, "model.safetensors"),
+            new Dictionary<string, Tensor> { ["lm_head.weight"] = head, ["lm_head.weight_scale_inv"] = scale });
+        MaxwellCpuMemory profile = MaxwellCpuMemory.Read(info);
+        Assert.Equal(8 * 2048 + 16 * sizeof(float), profile.MappedHeadBytes);
+        Assert.Equal((2048 + 2 * 8 + 8 * 2048) * sizeof(float), profile.ProjectionBytes);
     }
 
     [Fact]

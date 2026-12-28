@@ -1,6 +1,8 @@
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Maxwell;
+using HartsyInference.ModelAssets.BlockScale;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.SafeTensors;
 
@@ -23,8 +25,19 @@ internal sealed record MaxwellCpuMemory(long ProjectionBytes, long MappedHeadByt
             throw new HartsyInferenceException($"Maxwell is missing '{MaxwellWeightNames.LmHead}'. Check the output shard and index.");
         if (weight.Shape.Rank != 2 || weight.Shape[0] != config.VocabSize || weight.Shape[1] != config.HiddenSize)
             throw new HartsyInferenceException($"Maxwell requires '{MaxwellWeightNames.LmHead}' to have shape [{config.VocabSize}, {config.HiddenSize}].");
+        long mapped = weight.ByteLength;
+        if (weight.DType == DType.F8E4M3)
+        {
+            const string key = MaxwellWeightNames.LmHead + MaxwellWeightNames.ScaleSuffix;
+            long block = config.Fp8Block > 0 ? config.Fp8Block : Fp8BlockF32Codec.DefaultBlock;
+            long rows = (config.VocabSize + block - 1) / block, cols = (config.HiddenSize + block - 1) / block;
+            if (!set.Inventory.TryGetValue(key, out TensorLocation? scale) || scale.DType != DType.F32
+                || scale.Shape.Rank != 2 || scale.Shape[0] != rows || scale.Shape[1] != cols)
+                throw new HartsyInferenceException($"Maxwell requires the F32 block scale '{key}' with shape [{rows}, {cols}].");
+            mapped = checked(mapped + scale.ByteLength);
+        }
         long bytes = MaxwellModel.GenerationProjectionBytes(config.VocabSize, config.HiddenSize, 1, weight.DType);
-        return new MaxwellCpuMemory(bytes, weight.ByteLength);
+        return new MaxwellCpuMemory(bytes, mapped);
     }
 
     internal MemoryFit Preview(HostMemoryReading machine, MemoryPolicy limits, VramTier tier, bool cached)

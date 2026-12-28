@@ -72,8 +72,12 @@ public sealed class MaxwellModel : IDisposable, IExpertOffloadTarget
             RequireMatrix(_embedding, config.VocabSize, config.HiddenSize, MaxwellWeightNames.Embedding);
             RequireMatrix(_lmHead, config.VocabSize, config.HiddenSize, MaxwellWeightNames.LmHead);
             if (backend.Device.IsCpu)
-                CpuHead = (GenerationProjectionBytes(config.VocabSize, config.HiddenSize, 1, _lmHead.DType, IsPlain(_lmHead)),
-                    Tensor.ComputeByteSize(_lmHead.Shape, _lmHead.DType));
+            {
+                long mapped = Tensor.ComputeByteSize(_lmHead.Shape, _lmHead.DType);
+                if (_lmHead.QuantInfo?.Fp8BlockScaleInv is { } scale)
+                    mapped = checked(mapped + Tensor.ComputeByteSize(scale.Shape, scale.DType));
+                CpuHead = (GenerationProjectionBytes(config.VocabSize, config.HiddenSize, 1, _lmHead.DType, IsPlain(_lmHead)), mapped);
+            }
             if (options.ResidentWeights)
                 for (int i = 0; i < _layers.Length; i++) _layers[i] = new MaxwellLayer(backend, config, i, source, _rope);
         }
@@ -283,7 +287,8 @@ public sealed class MaxwellModel : IDisposable, IExpertOffloadTarget
     /// With an unprofiled head we can still reserve the destination.</summary>
     internal static long GenerationProjectionBytes(int vocab, int width, int rows, DType type, bool plain = true)
     {
-        long scratch = plain ? CpuProjectionBytes(vocab, width, rows, type, CpuHeadChunkRows(vocab, width)) : 0;
+        // A scaled FP8 head goes through CpuBackend.Fp8BlockLinear, which decodes the whole matrix per call.
+        long scratch = plain || type == DType.F8E4M3 ? CpuProjectionBytes(vocab, width, rows, type, CpuHeadChunkRows(vocab, width)) : 0;
         return checked(scratch + (long)rows * vocab * sizeof(float));
     }
 
@@ -297,7 +302,8 @@ public sealed class MaxwellModel : IDisposable, IExpertOffloadTarget
             long input = (long)rows * width * sizeof(float);
             long result = (long)rows * vocab * sizeof(float);
             if (type == DType.F32) return input + 2 * result;
-            if (type != DType.BF16 && type != DType.F16) return 0;
+            if (type == DType.F8E4M3) chunkRows = vocab;
+            else if (type != DType.BF16 && type != DType.F16) return 0;
             if (chunkRows >= vocab) return input + result + Math.Max(result, (long)vocab * width * sizeof(float));
             return input + result + chunkRows * ((long)width + rows) * sizeof(float);
         }

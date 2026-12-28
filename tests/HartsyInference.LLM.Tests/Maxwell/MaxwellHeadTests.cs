@@ -19,6 +19,7 @@ public sealed class MaxwellHeadTests
         Assert.Equal((64L << 20) + (8192 + width + vocab) * sizeof(float),
             MaxwellModel.CpuProjectionBytes(vocab, width, 1, DType.BF16, 8192));
         Assert.Equal(8192, MaxwellModel.CpuHeadChunkRows(8192, width));
+        Assert.Equal(1_645_780_992, MaxwellModel.GenerationProjectionBytes(vocab, width, 1, DType.F8E4M3, plain: false));
         // Even just over the threshold the managed result can coexist with the tile without raising the peak.
         foreach (int rows in new[] { 1, width, 16384 })
         {
