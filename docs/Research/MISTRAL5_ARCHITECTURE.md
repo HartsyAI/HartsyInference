@@ -85,6 +85,14 @@ The low-level CPU decoder accepts token IDs and combines the trained-layout bloc
 wide readout and tiled vocabulary projection. A synthetic two-block fixture returned all 36 expected
 PyTorch logits within 1.073e-6, with identical batched and incremental output. The full release was not loaded.
 
-The engine text-service entry point, Tekken integration, image tower, FP8 main cache and the embedded
-MTP drafter remain open. The trained Flash GDP mixer still needs parity on Flash weights. Neither release is
+The original Nano Tekken file matched an independent rank-based encoder on all eight prompt vectors.
+The corpus included multilingual text, literal control markers and mixed whitespace. Loading the native
+table took 5.744 s. A four-token prompt took 0.0067 ms first and 0.0025/0.0031 ms median/p95.
+The shared CPU text generation pipeline then matched the reference greedy token on a separate synthetic
+checkpoint. It chose token 232 with an absolute log-probability error of 7.90e-7 against PyTorch.
+The 101-call test used two-token prefill chunks and checked that every request produced the same token.
+First request took 99.73 ms and warm median/p95 took 0.56/0.71 ms.
+
+The engine text-service entry point, image tower, native FP8 main cache and the embedded MTP drafter
+remain open. The trained Flash GDP mixer still needs parity on Flash weights. Neither release is
 advertised as runnable.

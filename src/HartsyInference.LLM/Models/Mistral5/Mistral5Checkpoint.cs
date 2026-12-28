@@ -53,6 +53,20 @@ public sealed class Mistral5Checkpoint : IDisposable
                     weights += location.ByteLength;
             }
 
+            long scratch = (long)Config.HiddenSize * Math.Max(Config.DenseIntermediateSize, 4096)
+                + (long)maxChunk * (Config.VocabularySize + Config.DenseIntermediateSize + 12L * Config.HiddenSize)
+                + capacity * (2L * Config.KvHeads * Config.AttentionHeadSize + Config.IndexHeadSize + 1);
+            return weights + EstimateSequenceBytes(capacity) + scratch * sizeof(float);
+        }
+    }
+
+    /// <summary>Estimates recurrent and sparse attention state bytes for one sequence.</summary>
+    internal long EstimateSequenceBytes(int capacity)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(capacity, Config.ContextLength);
+        checked
+        {
             long cache = 0;
             foreach (Mistral5Block block in Config.Blocks)
             {
@@ -70,10 +84,7 @@ public sealed class Mistral5Checkpoint : IDisposable
                 }
             }
 
-            long scratch = (long)Config.HiddenSize * Math.Max(Config.DenseIntermediateSize, 4096)
-                + (long)maxChunk * (Config.VocabularySize + Config.DenseIntermediateSize + 12L * Config.HiddenSize)
-                + capacity * (2L * Config.KvHeads * Config.AttentionHeadSize + Config.IndexHeadSize + 1);
-            return weights + (cache + scratch) * sizeof(float);
+            return cache * sizeof(float);
         }
     }
 

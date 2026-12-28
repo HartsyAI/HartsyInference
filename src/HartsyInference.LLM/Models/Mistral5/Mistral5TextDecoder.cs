@@ -45,7 +45,7 @@ public sealed class Mistral5TextDecoder : IDisposable
             TensorShape matrix = new(_config.VocabularySize, _config.HiddenSize);
             _embedding = Read(checkpoint, embedding, matrix);
             _head = Read(checkpoint, "output.weight", matrix);
-            using Tensor gamma = Read(checkpoint, "norm.weight", new TensorShape(_config.HiddenSize));
+            Tensor gamma = Read(checkpoint, "norm.weight", new TensorShape(_config.HiddenSize));
             _norm = Own(gamma.CastTo(DType.F32));
             _readout = Mistral5WideResidual.LoadReadout(checkpoint, "wide_residual_readout.read_logit");
             for (int i = 0; i < _blocks.Length; i++)
@@ -62,7 +62,9 @@ public sealed class Mistral5TextDecoder : IDisposable
     }
 
     /// <summary>Appends a chunk and returns caller-owned logits [tokens, vocabulary]. Reset after an interrupted append.</summary>
-    public Tensor Forward(ReadOnlySpan<int> tokens, CancellationToken cancel = default)
+    public Tensor Forward(ReadOnlySpan<int> tokens, CancellationToken cancel = default) => Append(tokens, project: true, cancel);
+
+    internal Tensor Append(ReadOnlySpan<int> tokens, bool project, CancellationToken cancel)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         cancel.ThrowIfCancellationRequested();
@@ -87,7 +89,7 @@ public sealed class Mistral5TextDecoder : IDisposable
             _backend.CopyTo(stream, embed);
         }
 
-        Tensor logits = new(new TensorShape(tokens.Length, _config.VocabularySize), DType.F32);
+        Tensor result = new(project ? new TensorShape(tokens.Length, _config.VocabularySize) : rows, DType.F32);
         try
         {
             _needsReset = true;
@@ -100,18 +102,22 @@ public sealed class Mistral5TextDecoder : IDisposable
             using Tensor scratch = new(rows, DType.F32);
             _readout.Read(_backend, embed, streams, scratch);
             _backend.RmsNorm(embed, embed, _norm, _config.NormEpsilon);
-            ProjectionOps.ProjectHostHead(_backend, logits, embed, _head, windowRows: 4096, cancel);
+            if (project) Project(result, embed, cancel);
+            else _backend.CopyTo(result, embed);
             cancel.ThrowIfCancellationRequested();
             Length += tokens.Length;
             _needsReset = false;
-            return logits;
+            return result;
         }
         catch
         {
-            logits.Dispose();
+            result.Dispose();
             throw;
         }
     }
+
+    internal void Project(Tensor output, Tensor hidden, CancellationToken cancel) =>
+        ProjectionOps.ProjectHostHead(_backend, output, hidden, _head, windowRows: 4096, cancel);
 
     /// <summary>Clears the sequence state for a new request.</summary>
     public void Reset()

@@ -20,7 +20,7 @@ public static class TiktokenConverter
         IReadOnlyList<(string Token, int Id)>? addedTokens = null)
     {
         List<byte[]> byRank = [];
-        Dictionary<string, int> rankOf = new(StringComparer.Ordinal);
+
         foreach (string line in File.ReadLines(tiktokenPath))
         {
             if (string.IsNullOrWhiteSpace(line))
@@ -31,8 +31,18 @@ public static class TiktokenConverter
             if (rank != byRank.Count)
                 throw new InvalidDataException($"'{tiktokenPath}' ranks are not dense and ordered (expected {byRank.Count}, got {rank}).");
             byRank.Add(token);
-            rankOf[Latin1(token)] = rank;
         }
+
+        return BuildJson(byRank, firstRankId: 0, splitPattern, normalizer, addedTokens);
+    }
+
+    /// <summary>Builds byte-level tokenizer JSON for a dense rank table with a reserved ID prefix.</summary>
+    internal static byte[] BuildJson(IReadOnlyList<byte[]> byRank, int firstRankId, string splitPattern, string? normalizer,
+        IReadOnlyList<(string Token, int Id)>? addedTokens)
+    {
+        Dictionary<string, int> rankOf = new(byRank.Count, StringComparer.Ordinal);
+        for (int rank = 0; rank < byRank.Count; rank++)
+            rankOf[Latin1(byRank[rank])] = rank;
 
         // TikTokenConverter: every split of a token into two ranked pieces is a merge; within a token the candidates
         // order by (rank(left), rank(right)); overall they order, stably, by the merged token's rank.
@@ -77,7 +87,7 @@ public static class TiktokenConverter
         {
             if (rank > 0)
                 json.Append(',');
-            json.Append(Quote(ByteLevelCodec.EncodeBytes(byRank[rank]))).Append(':').Append(rank);
+            json.Append(Quote(ByteLevelCodec.EncodeBytes(byRank[rank]))).Append(':').Append(checked(firstRankId + rank));
         }
         json.Append("},\"merges\":[");
         for (int i = 0; i < merges.Count; i++)
