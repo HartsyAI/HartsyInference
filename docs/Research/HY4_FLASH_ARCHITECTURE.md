@@ -108,6 +108,26 @@ FP8 layout: `quantization_config` sits **inside `text_config`** (`quant_method f
 `q_b_proj`, `linear_gate` (`*.weight_scale_inv`, BF16). `modules_to_not_convert` (744 entries) keeps embed, head, hc fns, indexers, q_a/kv_a/kv_b, shared experts, router, engram, ViT in BF16. The scales are **BF16**, not the F32 grids the
 engine's `Fp8BlockLinear` reads today: needs a BF16 grid reader. `hc_*`, `e_score_correction_bias`, sinks, the indexer pooling projections, key norm and `intra_group_ape` are F32 in both checkpoints; the router `mlp.gate.weight`, the Engram tables and the small Engram tensors are BF16; `lookup_table` is I32 (checked against the header inventories by `Hy4FlashWeightMap.Check`).
 
+### Hy4.1 Flash checkpoints
+
+Both [BF16](https://huggingface.co/tencent/Hy4.1-flash/tree/e08355106a4203e212bc512c809912a28d2509ff)
+and [INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4/tree/511b3709fccd1889fbc2f5abb8b957fbdbaf1872) use the same
+backbone and chat template. Their 132-shard sets occupy 440,533,923,580 and 215,391,813,524 bytes respectively, including headers.
+The inventories under `Fixtures/Hy4Flash/v41*.tensors.json.gz` contain names, shapes, dtypes and byte counts from the headers.
+They cover 1,877 backbone keys in each variant plus 91 or 131 skipped speculative keys. INT4 adds 205 scale companions.
+
+The mixed profile lives in the root `quantization_config`. Layers 1–41 store gate/up and down as I32 `_packed` stacks with eight
+values per word. Each low-to-high nibble represents its unsigned value minus eight, following the
+[compressed-tensors unpacker](https://github.com/vllm-project/compressed-tensors/blob/c5128863a2cbd301f02905a0a5e7b241d78f9b38/src/compressed_tensors/compressors/pack_quantized/helpers.py).
+A BF16 `_scale` applies to 128 input columns per output row. For gate/up, the payload shape is `[512,3072,192]` and the grid
+is `[512,3072,12]`. Down has 1536 output rows. Attention q_b, o and linear_gate use E4M3 with BF16 128×128 `weight_scale` grids.
+The host reference widens the weights to F32 and uses F32 activations. It does not simulate dynamic activation quantization.
+
+The router groups tokens per selected expert. The mixed checkpoint reader uses byte offsets into each selected expert's two matrices
+and scales, releasing them after that group. A gate/up and down pair occupies 27 MiB decoded. Weight traffic still reaches
+roughly 2.39 GB per decode token for 41 layers with 16 active experts and no host cache. The other projections still need a placement
+plan and the released checkpoint remains outside the host reference's 1 GiB safety limit.
+
 ## Shared pieces other models can use
 
 - `ActivationKind.SwigluClamped`: plain SwiGLU with `min(gate, limit)` and `clamp(up, +-limit)`; limit is `MoeConfig.SwigluLimit`. In `MoeFeedForward` it clamps the routed experts only, the shared expert runs plain SiLU. The device and offload expert kernels do not run it yet.

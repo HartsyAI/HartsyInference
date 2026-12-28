@@ -1378,6 +1378,8 @@ public static class ModelCatalog
             Hy4FlashCatalog.Instruct(),
             Hy4FlashCatalog.Fp8(),
             Hy4FlashCatalog.Base(),
+            Hy4FlashCatalog.Instruct41(),
+            Hy4FlashCatalog.Int4(),
             // Text / LLM — Maxwell-V1.0-Flash: host reference model (MaxwellModel, block-sparse attention with its indexer) on the Text path; CUDA real-weight run passed through TextService, reference token comparison pending.
             MaxwellCatalog.Build(),
 

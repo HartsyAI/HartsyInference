@@ -9,7 +9,7 @@ namespace HartsyInference.LLM.Hy4Flash;
 /// <summary>One Hy4 Flash decoder layer (transformers <c>HYV4FlashDecoderLayer</c>): an indexed or sliding gated-MLA attention and a dense or latent-MoE FFN, each between its own
 /// identity hyper-connection, with a sandwich norm around every sublayer. The Engram residual, when the layer has one, is added by the model before this runs.</summary>
 /// <remarks>Order per sublayer: collapse the stream, RMS norm, sublayer, RMS norm, expand. The MoE block ends in its own <c>combine_output_norm</c> over routed plus shared output; the dense layer ends in
-/// <c>post_fc2_norm</c>. Weights are read once and kept (host F32 reference); <see cref="Trace"/> names the stages the HF dump records.</remarks>
+/// <c>post_fc2_norm</c>. The INT4 checkpoint streams selected experts. <see cref="Trace"/> names the stages the HF dump records.</remarks>
 public sealed class Hy4FlashLayer : IDisposable
 {
     private readonly IBackend _backend;
@@ -215,11 +215,19 @@ public sealed class Hy4FlashLayer : IDisposable
             [m + "shared_expert.up_proj.weight"] = Own(source.Read(m + "shared_experts.up_proj.weight")),
             [m + "shared_expert.down_proj.weight"] = Own(source.Read(m + "shared_experts.down_proj.weight")),
         };
+        MoeFeedForward moe = new(MoeSettings(_cfg), _cfg.HiddenSize, lowVram: false);
+        if (source is Hy4FlashCheckpoint { Config.IsMixedInt4: true } checkpoint)
+        {
+            string gateName = m + "experts.gate_up_proj", downName = m + "experts.down_proj";
+            checkpoint.RequirePackedStack(gateName, _cfg.NRoutedExperts, 2 * _cfg.MoeIntermediateSize, _cfg.MoeHiddenSize);
+            checkpoint.RequirePackedStack(downName, _cfg.NRoutedExperts, _cfg.MoeHiddenSize, _cfg.MoeIntermediateSize);
+            moe.LoadStreamedExperts(w, p, ex => checkpoint.ReadExpert(gateName, ex), ex => checkpoint.ReadExpert(downName, ex));
+            return moe;
+        }
         Tensor gateUp = Own(source.Read(m + "experts.gate_up_proj")), down = Own(source.Read(m + "experts.down_proj"));
         StackedExperts.SplitGateUp(w, gateUp, m + "experts.{0}.gate_proj.weight", m + "experts.{0}.up_proj.weight", _cfg.NRoutedExperts,
             _cfg.MoeIntermediateSize, _cfg.MoeHiddenSize);
         StackedExperts.Split(w, down, m + "experts.{0}.down_proj.weight", _cfg.NRoutedExperts, _cfg.MoeHiddenSize, _cfg.MoeIntermediateSize);
-        MoeFeedForward moe = new(MoeSettings(_cfg), _cfg.HiddenSize, lowVram: false);
         moe.LoadWeights(w, p);
         return moe;
     }

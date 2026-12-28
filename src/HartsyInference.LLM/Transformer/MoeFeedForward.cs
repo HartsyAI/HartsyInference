@@ -202,6 +202,17 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// <summary>Experts this block holds.</summary>
     internal int LocalExperts => _localExperts;
 
+    private (Func<int, Tensor> GateUp, Func<int, Tensor> Down)? _readExpert;
+
+    /// <summary>Load the router and dense projections, then read owned F32 matrices only for selected experts on the host path.</summary>
+    internal void LoadStreamedExperts(IReadOnlyDictionary<string, Tensor> weights, string prefix, Func<int, Tensor> gateUp, Func<int, Tensor> down)
+    {
+        LoadWeights(weights, prefix);
+        if (!_moe.GatedRoutedExperts || IsExpertShard || _upW.Length != 0 || UseHostExpertRuntime)
+            throw new InvalidOperationException("Streamed experts require a complete gated bank without resident projections or a host cache.");
+        _readExpert = (gateUp, down);
+    }
+
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix) =>
         LoadWeights(w, prefix, owned: null);
 
@@ -211,6 +222,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     {
         MoeTopologyFactory.RejectGroupLimitedLogitAdd(_moe);
         // The opt-in runtime caches the layer's weights on first use; a reload must not keep serving the old copies.
+        _readExpert = null;
         _hostCache?.Dispose();
         _hostCache = null;
         _hostWeights = null;
@@ -825,13 +837,16 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                     if (ex == _prefetchLast) prefetch.Dispose();
                 }
 
-                Tensor gathered = new(new TensorShape(1, ne, _hidden), DType.F32);
+                using Tensor gathered = new(new TensorShape(1, ne, _hidden), DType.F32);
                 backend.GatherRows(gathered, x, idx);
-                Tensor expOut = RoutedExpert(backend, gathered, ne, ex);
-                gathered.Dispose();
+                using Tensor expOut = RoutedExpert(backend, gathered, ne, ex);
                 backend.ScatterAddRows(output, expOut, idx, wts);
-                expOut.Dispose();
             }
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
         }
         finally
         {
@@ -853,7 +868,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             _prefetchFirst = new int[expertTokens.Length];
             _prefetchEnd = new int[expertTokens.Length];
         }
-        if (threads == 0)
+        if (threads == 0 || _readExpert is not null)
         {
             Array.Clear(_prefetchFirst);
             Array.Clear(_prefetchEnd);
@@ -898,6 +913,17 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     {
         // The bank arrays hold this block's range; a whole block's range starts at expert 0, so the offset is zero there.
         int local = expert - _firstExpert;
+        if (_readExpert is { } read)
+        {
+            int intermediate = _moe.MoeIntermediateSize;
+            using Tensor fused = read.GateUp(expert);
+            using Tensor down = read.Down(expert);
+            RequireShape(fused, "gate_up_proj", 2 * intermediate, _hidden);
+            RequireShape(down, "down_proj", _hidden, intermediate);
+            using Tensor gate = fused.SliceRows(0, intermediate);
+            using Tensor up = fused.SliceRows(intermediate, intermediate);
+            return NormExpertRows(backend, SwiGlu(backend, x, rows, gate, up, down, intermediate, _hidden), expert);
+        }
         Tensor raw = _packed is not null
             ? PackedSwiGlu(backend, x, rows, _packed[local])
             : _moe.GatedRoutedExperts
