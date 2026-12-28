@@ -407,14 +407,15 @@ public sealed partial class AttentionLayer
     /// the result.</summary>
     public Tensor MergeHeads(IBackend backend, Tensor attnMh, TensorShape flatShape)
     {
-        Tensor flat = new(flatShape, attnMh.DType);
+        Tensor? flat = null;
         try
         {
+            flat = new Tensor(flatShape, attnMh.DType);
             backend.Permute0213(flat, attnMh, _config.Heads, (int)attnMh.Shape[2], _config.HeadDim);
         }
         catch
         {
-            flat.Dispose();
+            flat?.Dispose();
             throw;
         }
         finally

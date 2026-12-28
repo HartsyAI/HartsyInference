@@ -221,15 +221,25 @@ public sealed class TensorParallelLoadTests
         Assert.All(checkpoint.Weights.Values, weight => Assert.False(weight.AsReadOnlySpan<float>().IsEmpty));
     }
 
-    [Fact]
-    public void FailedForwardCopiesAndFinalNormReleaseOutputsWithoutAdvancingCaches()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedForwardReleasesAllRankTemporariesWithoutAdvancingCaches(bool qkNorm)
     {
         using CpuReplacementTests.Fixture fixture = new(separateHead: false, allFloat: true, checkpointOnly: true);
         using GgufLanguageModel.TpCheckpoint checkpoint = GgufLanguageModel.LoadForTensorParallel(fixture.Path);
         using CpuBackend first = new(), last = new();
         using HostStagedComm comm = new(2);
-        using TensorParallelTransformer tp = new(checkpoint.Config, new TpPlacement([first, last], comm));
-        tp.LoadWeights(checkpoint.Weights, "model");
+        TransformerConfig config = checkpoint.Config with { QkNorm = qkNorm };
+        using Tensor norm = new(new TensorShape(config.HeadDim), DType.F32);
+        norm.AsSpan<float>().Fill(1f);
+        Dictionary<string, Tensor> weights = new(checkpoint.Weights)
+        {
+            ["model.layers.0.self_attn.q_norm.weight"] = norm,
+            ["model.layers.0.self_attn.k_norm.weight"] = norm,
+        };
+        using TensorParallelTransformer tp = new(config, new TpPlacement([first, last], comm));
+        tp.LoadWeights(weights, "model");
         int Forward(int failAt)
         {
             KvCache[] caches = tp.CreateKvCaches();
@@ -247,12 +257,29 @@ public sealed class TensorParallelLoadTests
         }
 
         int total = Forward(0);
-        // Creation and first host write are separate events. Fail at the first clone, the
-        // last residual write and the allocation and first write of the final normalization.
-        Forward(4);
-        Forward(total - 2);
-        Forward(total - 1);
-        Forward(total);
+        // Cover creation and first host write separately, including every rank partial,
+        // head permutation, cache copy, residual addition and final normalization.
+        Assert.True(total > 0);
+        for (int at = 1; at <= total; at++) Forward(at);
+        Assert.Equal(1f, norm.AsReadOnlySpan<float>()[0]);
+    }
+
+    [Fact]
+    public void FailedLogitProjectionReleasesOutputAndPreservesHiddenState()
+    {
+        using CpuReplacementTests.Fixture fixture = new(separateHead: false, allFloat: true, checkpointOnly: true);
+        using GgufLanguageModel.TpCheckpoint checkpoint = GgufLanguageModel.LoadForTensorParallel(fixture.Path);
+        using CpuBackend first = new(), last = new();
+        using HostStagedComm comm = new(2);
+        using TensorParallelTransformer tp = new(checkpoint.Config, new TpPlacement([first, last], comm));
+        tp.LoadWeights(checkpoint.Weights, "model");
+        using Tensor hidden = new(new TensorShape(1, 1, checkpoint.Config.HiddenSize), DType.F32);
+        hidden.AsSpan<float>().Fill(1f);
+        void Project() => tp.ProjectLogits(hidden, 1).Dispose();
+        int total = TraceCopies(Project);
+        Assert.True(total >= 2);
+        for (int at = 1; at <= total; at++) TraceCopies(Project, at);
+        Assert.Equal(1f, hidden.AsReadOnlySpan<float>()[0]);
     }
 
     [Fact]

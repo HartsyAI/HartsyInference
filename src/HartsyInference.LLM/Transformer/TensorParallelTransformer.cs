@@ -288,6 +288,7 @@ public sealed unsafe class TensorParallelTransformer : IDisposable
                     afterAttn[r] = new Tensor(flat, DType.F32);
                     backend.Add(afterAttn[r]!, hidden[r], partial[r]!);
                     partial[r]!.Dispose();
+                    partial[r] = null;
                     partial[r] = MlpPartial(r, l, afterAttn[r]!, t);
                 }
                 _placement.Comm.AllReduceSum(NonNull(partial));
@@ -337,19 +338,27 @@ public sealed unsafe class TensorParallelTransformer : IDisposable
         Tensor headW = _head ?? throw new InvalidOperationException("weights not loaded.");
         IBackend backend = _placement.RankBackends[0];
         Tensor logits = new(new TensorShape(1, t, _cfg.VocabSize), DType.F32);
-        GenericTransformer.Project(backend, logits, hidden, headW, bias: null, _cfg.LowVramQuant);
-        if (_cfg.LogitScale != 1f)
+        try
         {
-            backend.Scale(logits, logits, 1f / _cfg.LogitScale);
+            GenericTransformer.Project(backend, logits, hidden, headW, bias: null, _cfg.LowVramQuant);
+            if (_cfg.LogitScale != 1f)
+            {
+                backend.Scale(logits, logits, 1f / _cfg.LogitScale);
+            }
+            if (_cfg.FinalLogitSoftcap > 0f)
+            {
+                float cap = _cfg.FinalLogitSoftcap;
+                backend.Scale(logits, logits, 1f / cap);
+                backend.Tanh(logits, logits);
+                backend.Scale(logits, logits, cap);
+            }
+            return logits;
         }
-        if (_cfg.FinalLogitSoftcap > 0f)
+        catch
         {
-            float cap = _cfg.FinalLogitSoftcap;
-            backend.Scale(logits, logits, 1f / cap);
-            backend.Tanh(logits, logits);
-            backend.Scale(logits, logits, cap);
+            logits.Dispose();
+            throw;
         }
-        return logits;
     }
 
     /// <summary>Host embedding gather into <paramref name="output"/> <c>[1, T, hidden]</c> (rank-0 table), mirroring <see cref="GenericTransformer.EmbedLookup"/> including <see cref="TransformerConfig.EmbeddingScale"/>.</summary>
@@ -396,50 +405,69 @@ public sealed unsafe class TensorParallelTransformer : IDisposable
         int d = _cfg.HeadDim;
         TensorShape flat = new(1, t, _cfg.HiddenSize);
 
-        Tensor pre = new(flat, DType.F32);
-        backend.RmsNorm(pre, hidden, rl.InNorm, _cfg.RmsNormEps);
-
-        Tensor q = new(new TensorShape(1, t, hqR, d), DType.F32);
-        Tensor k = new(new TensorShape(1, t, hkvR, d), DType.F32);
-        Tensor v = new(new TensorShape(1, t, hkvR, d), DType.F32);
-        GenericTransformer.Project(backend, q, pre, rl.QW, rl.QB, _cfg.LowVramQuant);
-        GenericTransformer.Project(backend, k, pre, rl.KW, rl.KB, _cfg.LowVramQuant);
-        GenericTransformer.Project(backend, v, pre, rl.VW, rl.VB, _cfg.LowVramQuant);
-        pre.Dispose();
-
-        // Per-head QK-norm: the [headDim] weight is head-shared, so the replicated copy serves every rank's
-        // head slice unchanged.
-        if (_cfg.QkNorm)
+        Tensor? q = null, k = null, v = null;
+        try
         {
-            Tensor qN = new(new TensorShape(1, t, hqR, d), DType.F32);
-            backend.RmsNorm(qN, q, rl.QNorm!, _cfg.RmsNormEps);
-            q.Dispose();
-            q = qN;
-            Tensor kN = new(new TensorShape(1, t, hkvR, d), DType.F32);
-            backend.RmsNorm(kN, k, rl.KNorm!, _cfg.RmsNormEps);
-            k.Dispose();
-            k = kN;
+            using (Tensor pre = new(flat, DType.F32))
+            {
+                backend.RmsNorm(pre, hidden, rl.InNorm, _cfg.RmsNormEps);
+                q = new Tensor(new TensorShape(1, t, hqR, d), DType.F32);
+                k = new Tensor(new TensorShape(1, t, hkvR, d), DType.F32);
+                v = new Tensor(new TensorShape(1, t, hkvR, d), DType.F32);
+                GenericTransformer.Project(backend, q, pre, rl.QW, rl.QB, _cfg.LowVramQuant);
+                GenericTransformer.Project(backend, k, pre, rl.KW, rl.KB, _cfg.LowVramQuant);
+                GenericTransformer.Project(backend, v, pre, rl.VW, rl.VB, _cfg.LowVramQuant);
+            }
+
+            // The replicated head scale applies to each local head. Release one source
+            // before allocating the next normalized output.
+            if (_cfg.QkNorm)
+            {
+                q = NormalizeHeads(backend, q, rl.QNorm!);
+                k = NormalizeHeads(backend, k, rl.KNorm!);
+            }
+
+            if (_cfg.Rope == RopeStyle.Interleaved)
+            {
+                backend.Rotary(RotaryCall.TokenMajor(q, cos, sin, RotaryPairing.Interleaved, RopeTableLayout.InterleavedPrefix, _cfg.RotaryDim));
+                backend.Rotary(RotaryCall.TokenMajor(k, cos, sin, RotaryPairing.Interleaved, RopeTableLayout.InterleavedPrefix, _cfg.RotaryDim));
+            }
+            else
+            {
+                backend.Rotary(RotaryCall.TokenMajor(q, cos, sin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, _cfg.RotaryDim));
+                backend.Rotary(RotaryCall.TokenMajor(k, cos, sin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, _cfg.RotaryDim));
+            }
+        }
+        catch
+        {
+            q?.Dispose();
+            k?.Dispose();
+            v?.Dispose();
+            throw;
         }
 
-        if (_cfg.Rope == RopeStyle.Interleaved)
-        {
-            backend.Rotary(RotaryCall.TokenMajor(q, cos, sin, RotaryPairing.Interleaved, RopeTableLayout.InterleavedPrefix, _cfg.RotaryDim));
-            backend.Rotary(RotaryCall.TokenMajor(k, cos, sin, RotaryPairing.Interleaved, RopeTableLayout.InterleavedPrefix, _cfg.RotaryDim));
-        }
-        else
-        {
-            backend.Rotary(RotaryCall.TokenMajor(q, cos, sin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, _cfg.RotaryDim));
-            backend.Rotary(RotaryCall.TokenMajor(k, cos, sin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, _cfg.RotaryDim));
-        }
-
+        // AttendOverKv takes ownership of all three projections on entry.
         // GQA group is degree-invariant: (hq/deg) / (hkv/deg) == KvGroup, so each rank's Q-head slice reads
         // exactly its own KV-head slice — no cross-rank attention traffic in the dense TP shape.
         Tensor attn = _attn.AttendOverKv(backend, q, k, v, cache, layer, layer, new KvAttentionCall { KvLength = posStart + t, QueryOffset = posStart });
-        Tensor attnFlat = _attn.MergeHeads(backend, attn, new TensorShape(1, t, hqR * d));
-        Tensor outp = new(flat, DType.F32);
-        GenericTransformer.Project(backend, outp, attnFlat, rl.OW, rl.OB, _cfg.LowVramQuant);
-        attnFlat.Dispose();
-        return outp;
+        using Tensor attnFlat = _attn.MergeHeads(backend, attn, new TensorShape(1, t, hqR * d));
+        return ProjectPartial(backend, flat, attnFlat, rl.OW, rl.OB);
+    }
+
+    private Tensor NormalizeHeads(IBackend backend, Tensor input, Tensor scale)
+    {
+        Tensor output = new(input.Shape, DType.F32);
+        try
+        {
+            backend.RmsNorm(output, input, scale, _cfg.RmsNormEps);
+            input.Dispose();
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Rank <paramref name="rank"/>'s FFN partial for one layer: pre-MLP norm → its gate/up column slice → activation·up → its down_proj column slice. Returns a PARTIAL <c>[1, T, hidden]</c> sum — callers AllReduce before the residual add.</summary>
@@ -450,24 +478,40 @@ public sealed unsafe class TensorParallelTransformer : IDisposable
         TensorShape flat = new(1, t, _cfg.HiddenSize);
         TensorShape ff = new(1, t, (int)rl.UpW.Shape[0]);
 
-        Tensor preMlp = new(flat, DType.F32);
-        backend.RmsNorm(preMlp, afterAttn, rl.PostNorm, _cfg.RmsNormEps);
-        Tensor gate = new(ff, DType.F32);
-        Tensor up = new(ff, DType.F32);
-        GenericTransformer.Project(backend, gate, preMlp, rl.GateW, bias: null, _cfg.LowVramQuant);
-        GenericTransformer.Project(backend, up, preMlp, rl.UpW, bias: null, _cfg.LowVramQuant);
-        preMlp.Dispose();
-        Tensor act = new(ff, DType.F32);
-        Activate(backend, act, gate);
-        gate.Dispose();
-        Tensor comb = new(ff, DType.F32);
-        backend.Mul(comb, act, up);
-        act.Dispose();
-        up.Dispose();
-        Tensor outp = new(flat, DType.F32);
-        GenericTransformer.Project(backend, outp, comb, rl.DownW, bias: null, _cfg.LowVramQuant);
-        comb.Dispose();
-        return outp;
+        // The wrappers are lazy. Keep the same first writes and release each buffer
+        // after its last read, including on a failed projection, activation or multiply.
+        using Tensor comb = new(ff, DType.F32);
+        using (Tensor up = new(ff, DType.F32))
+        using (Tensor act = new(ff, DType.F32))
+        {
+            using (Tensor gate = new(ff, DType.F32))
+            {
+                using (Tensor preMlp = new(flat, DType.F32))
+                {
+                    backend.RmsNorm(preMlp, afterAttn, rl.PostNorm, _cfg.RmsNormEps);
+                    GenericTransformer.Project(backend, gate, preMlp, rl.GateW, bias: null, _cfg.LowVramQuant);
+                    GenericTransformer.Project(backend, up, preMlp, rl.UpW, bias: null, _cfg.LowVramQuant);
+                }
+                Activate(backend, act, gate);
+            }
+            backend.Mul(comb, act, up);
+        }
+        return ProjectPartial(backend, flat, comb, rl.DownW, bias: null);
+    }
+
+    private Tensor ProjectPartial(IBackend backend, TensorShape shape, Tensor input, Tensor weight, Tensor? bias)
+    {
+        Tensor output = new(shape, DType.F32);
+        try
+        {
+            GenericTransformer.Project(backend, output, input, weight, bias, _cfg.LowVramQuant);
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Gate activation (elementwise, so column-parallel slices activate identically to the full tensor) — mirrors <c>GenericTransformer.Layer.Activate</c>.</summary>
