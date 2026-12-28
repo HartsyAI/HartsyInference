@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Cuda;
 using HartsyInference.LLM.Kimi;
 using Xunit;
@@ -33,9 +34,17 @@ public sealed class KimiK31ShardedCudaTests : IDisposable
 
     [Fact]
     [Trait("Category", "GpuIntegration")]
+    public void TwoRanks_PeerAccessDisabled_UsesHostStagingAndMatchesTheCpuLogits()
+    {
+        using IDisposable knobs = KnobProfile.Create("kimi-no-peer").With(EngineKnobs.P2pDisable, true).Push();
+        Run(2, KimiSyntheticCheckpoint.ShardedConfig, requireHost: true);
+    }
+
+    [Fact]
+    [Trait("Category", "GpuIntegration")]
     public void EightRanks_CudaShardedCheckpoint_MatchesTheCpuLogits() => Run(8, KimiSyntheticCheckpoint.ShardedEightConfig);
 
-    private void Run(int ranks, KimiK31Config config)
+    private void Run(int ranks, KimiK31Config config, bool requireHost = false)
     {
         if (!CudaContext.IsAvailable()) { _output.WriteLine("SKIPPED: CUDA unavailable"); return; }
         if (CudaContext.GetDeviceCount() < ranks) { _output.WriteLine($"SKIPPED: needs {ranks} physical GPUs."); return; }
@@ -54,6 +63,7 @@ public sealed class KimiK31ShardedCudaTests : IDisposable
         {
             for (int d = 0; d < ranks; d++) backends.Add(new CudaBackend(d, PtxDir()));
             comm = CollectiveComm.Create(backends);
+            if (requireHost) Assert.IsType<HostStagedComm>(comm);
             using KimiK31Checkpoint sharded = KimiK31Checkpoint.Load(_dir, backends, comm, maxPositions: 16);
             float[] actual = Forward(sharded, ranks);
             Assert.Equal(reference.Length, actual.Length);

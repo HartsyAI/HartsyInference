@@ -1,9 +1,10 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
 
 namespace HartsyInference.Cuda;
 
-/// <summary>Factory for <see cref="ICollectiveComm"/>: NCCL when every rank is a distinct-device <see cref="CudaBackend"/> and libnccl resolves, else the host-staged fallback. Never throws for a missing library — the transport decision is logged either way (greppable <c>[Collective]</c>).</summary>
+/// <summary>Factory for <see cref="ICollectiveComm"/>: NCCL when peer access is permitted, every rank is a distinct-device <see cref="CudaBackend"/> and libnccl resolves, else the host-staged fallback. Never throws for a missing library — the transport decision is logged either way (greppable <c>[Collective]</c>).</summary>
 public static class CollectiveComm
 {
     /// <summary>Creates the best available communicator over one backend per rank.</summary>
@@ -32,6 +33,12 @@ public static class CollectiveComm
         {
             fallbackReason = "duplicate CUDA ordinals (NCCL needs one distinct device per rank)";
         }
+        // NCCL can enable peer access independently of CudaPeerAccess. Respect this request's
+        // setting without changing the process-wide NCCL environment or touching other engines.
+        if (fallbackReason is null && EngineKnobs.P2pDisable.Value)
+        {
+            fallbackReason = "vram.p2pDisable=true. Staging collectives through host RAM can reduce throughput.";
+        }
         if (fallbackReason is null && !NcclApi.IsLoadable)
         {
             fallbackReason = "libnccl not resolvable (set paths.ncclDir or place libnccl.so.2 in a probe dir)";
@@ -50,7 +57,9 @@ public static class CollectiveComm
                 fallbackReason = $"NCCL init failed: {ex.Message}";
             }
         }
-        Logs.Info($"[Collective] transport=host-staged ranks={backends.Count} ({fallbackReason})");
+        string message = $"[Collective] transport=host-staged ranks={backends.Count} ({fallbackReason})";
+        if (cuda.Count == backends.Count) Logs.Warning(message);
+        else Logs.Info(message);
         return new HostStagedComm(backends.Count);
     }
 }
