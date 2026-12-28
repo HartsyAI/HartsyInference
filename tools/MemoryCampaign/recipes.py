@@ -5,6 +5,7 @@ override the primary file for image, video or vision. This lets a checkpoint
 live outside the root that supplies its side models. Use --image for vision,
 Hunyuan3D shape or Idol. Idol needs a cutout PNG and Pillow for its alpha check.
 Mesh and FastFrames-S use catalog paths only.
+Magenta RT3 takes its release folder directly and renders without a text style.
 Speech enumerates installed English voices. Set ESPEAK_DATA_DIR for Kokoro and
 keep it unchanged when running the CLI. An explicit --voice limits the sweep.
 For Haru only, point MODELS_ROOT directly at the existing audio cache and
@@ -71,7 +72,7 @@ def case(family, root, modality, files, arguments, extension, launch, timeout, p
     paths = list(dict.fromkeys(files))
     for path in paths:
         require(path.is_file() and path.stat().st_size > 0, f"Missing asset {path}")
-    idle = modality in ("Image", "Video", "Mesh")
+    idle = modality in ("Image", "Video", "Mesh", "LiveMusic")
     guard = dict(LaunchRamMiB=launch, LaunchCommitMiB=launch + (4096 if idle else 2048),
                  MinimumRamMiB=8192 if idle else 3072, MinimumCommitMiB=10240 if idle else 5120,
                  WaitSeconds=0)
@@ -242,6 +243,19 @@ def haru(scan, root, recording):
     return job
 
 
+MAGENTA_FILES = {
+    "checkpoints/mrt3_base.safetensors": (510, 9473004112),
+    "resources/spectrostream/decoder.safetensors": (49, 209853216),
+}
+
+
+def magenta(scan, root):
+    # The first 40 ms belong to SpectroStream lookahead. Request one more frame for the PCM check.
+    files = [release_weight(scan, root / name, *stamp) for name, stamp in MAGENTA_FILES.items()]
+    args = ["live-music", "--model-path", str(root), "--seconds", "0.08", "--temperature", "0", "--seed", "0"]
+    return case("magenta-rt3", root, "LiveMusic", files, args, ".wav", 28672, 1200, 22528)
+
+
 def shape_files(scan, folder, release):
     count, size, digest = release
     weights = release_weight(scan, folder / "model.fp16.safetensors", count, size)
@@ -374,7 +388,7 @@ def visual(scan, family, root, weights=None, image=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("headers", type=Path)
-    parser.add_argument("family", choices=["pockettts", "kokoro", "haru", *PROFILES, *SHAPE, *IDOL_DENOISERS, "fastframes-s"])
+    parser.add_argument("family", choices=["pockettts", "kokoro", "haru", "magenta-rt3", *PROFILES, *SHAPE, *IDOL_DENOISERS, "fastframes-s"])
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--voice")
@@ -391,6 +405,10 @@ def main():
             require(args.voice is None and args.weights is None and args.image is None,
                     "Haru accepts only --recording and the installed native cache")
             jobs = [haru(scan, root, args.recording)]
+        elif args.family == "magenta-rt3":
+            require(args.voice is None and args.weights is None and args.image is None,
+                    "Magenta RT3 requires only its installed release directory")
+            jobs = [magenta(scan, root)]
         elif args.family in SHAPE or args.family in IDOL_DENOISERS or args.family == "fastframes-s":
             require(args.weights is None and args.voice is None, "Catalog-only profile: omit --weights and --voice")
             jobs = [catalog_case(scan, args.family, root, args.image)]

@@ -198,6 +198,19 @@ python -B tools/MemoryCampaign/recipes.py $headers haru $root $manifest --record
 
 This case exercises the native duplex loader. The manifest checks the recorded inventory and both companion hashes. The CLI checks the original checkpoint under the worker guard. The runner disables downloads, uses an empty settings file and rejects stand-ins. The 24-frame bound covers the recording and reply. The language model still allocates its normal context. Launch requires at least 24 GiB of free RAM and 30 GiB of commit. Stop at 8 GiB of remaining RAM, 10 GiB of remaining commit, a 16 GiB worker limit or 1,800 seconds. These are test safeguards. They do not predict the model's peak. Completion requires one nonconstant mono WAV with the input length rounded up to 3,200-sample frames. This does not assess conversation quality.
 
+### Magenta RT3 on CPU
+
+Point `$root` at the installed Magenta RealTime 3 release containing `checkpoints/mrt3_base.safetensors` and `resources/spectrostream/decoder.safetensors`. Use the current header scan and a fresh manifest.
+
+```powershell
+python -B tools/MemoryCampaign/recipes.py $headers magenta-rt3 $root $manifest
+& $runner run $cli $manifest $results
+```
+
+The worker opens a stream without a text style and runs two greedy steps. SpectroStream withholds the first 40 ms for lookahead. Completion and resume both require one 48 kHz stereo PCM16 WAV with a silent first frame and a nonconstant second frame on each channel. This checks one output frame. It does not exercise MusicCoCa or establish audio quality.
+
+The worker skips immediately below 28 GiB of available RAM or 32 GiB of available Windows commit. It stops below 8 GiB of remaining RAM or 10 GiB of remaining commit, at a sampled process limit of 22 GiB or after 1,200 seconds. These thresholds are test safeguards.
+
 ### PixVid sampler on CPU
 
 To isolate the real 1.3B transformer and convolutional pixel head from the large text encoder, point `HARTSY_PIXVID_1P3B` to the existing 480p safetensors file with its config and index alongside it. On an idle host with sufficient RAM and commit, run the following check with a process monitor.

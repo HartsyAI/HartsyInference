@@ -12,14 +12,14 @@ These are historical **execution** results across revisions. The [initial CLI re
 
 | Modality | Representative catalog IDs with output | Open checks and limits |
 |---|---|---|
-| Decision | — | Tiny Clef-2 service fixture and real head checks only. |
+| Decision | — | Clef, Clef-2 and Nemotron fixtures. The installed Nemotron NVFP4 package still needs a full run. |
 | Embedding | — | Qwen3-Embedding HF component ran. The service needs a complete GGUF. |
 | Fx | `demucs`, `kim-vocal-2`, `resemble-enhance`, `voice-isolator`, `voice-isolator-realtime` | The realtime isolator is causal. DeFormer S timed out. |
 | Image | `sd15`, `sdxl` | SDXL failed on the 3060. Check the Flux2 Klein package separately. |
-| LiveMusic | — | Opening a Magenta RT3 stream alone cannot verify inference. |
+| LiveMusic | — | Magenta RT3 needs a full run through the first audible frame. A one-frame stream returns lookahead silence. |
 | Mesh | `budget3d-idol`, `hunyuan3d-mini`, `hunyuan3d-part` | Idol, shape and P3-SAM are separate. Check the YAML before grouping other Hunyuan3D builds. |
 | Music | `musicgen`, `stableaudio` | MusicGen Small and Stable Audio Open Small ran. AudioGen shares a decoder but its loader remains untested end to end. |
-| Restore | — | The scan found SeedVR2 fixtures only. |
+| Restore | — | SeedVR2 conversion, host profile and phase fixtures. No complete checkpoint located. |
 | Signal | `universal-brain-base` | Base case only. |
 | Speech | `bark`, `chatterbox`, `cosyvoice`, `csm`, `f5`, `fishspeech`, `gptsovits`, `indextts`, `kokoro`, `melotts`, `neutts`, `piper`, `pockettts`, `qwen3tts`, `sparktts`, `styletts2`, `zipvoice` | Kyutai TTS, Haru and IndexTTS2 still need synthesis. Each speaker pack uses its parent architecture. |
 | Text | `granite-moe`, `llama3`, `qwen35` | Both Nanbeige 3B quants generated tokens without visible text. Dense Qwen3.5 cannot verify [the reported MoE path](AUTO_PLACEMENT.md#qwen-regression). |
@@ -27,7 +27,9 @@ These are historical **execution** results across revisions. The [initial CLI re
 | Video | `bernini-r-1.3b` | Five PNG frames matched. FastFrames and PixVid still need full runs. |
 | Vision | `birefnet`, `birefnet-v2-dis5k`, `da3-s`, `da3-mono-l`, `depth-anything`, `depthpro2-s`, `dinov2`, `dinov3-vitl16`, `grounding-dino`, `real-esrgan-x4plus`, `rmbg`, `sam3`, `yolo11` | BiRefNet general passed the shapes control after a zero portrait mask. YOLO used an explicit detector. |
 | VoiceConvert | `openvoice`, `rvc` | Non-silent audio. Voice quality remains unchecked. |
-| World | — | No full checkpoint execution recorded. |
+| World | — | Tiny SANA-WM components and scripted clips. No full checkpoint execution recorded. |
+
+The December 28 offline follow-up on the pre-transport build ran 174 checks across the five rows with no full run. Decision contributed 37, Embedding 5 injected service checks, World 103, Restore 22 and LiveMusic 7. These tests do not change the table counts. The [Magenta case](README.md) uses two 40 ms frames. It checks for exact lookahead silence followed by nonconstant PCM on each channel. The installed Magenta and Nemotron packages require more RAM than was available during a concurrent disk benchmark.
 
 To reproduce the grouping for this snapshot, start with one completed result per CLI key and exclude the two Nanbeige cases pending visible output. Count Whisper, Distil-Whisper and the LocalAgreement wrapper together. Both Cohere sizes already use one CLI key. Among the 25 Vision keys, count nine BiRefNet results as two generations, four DA3 results as any-view and single-view, and four DepthPro2 sizes as one. See the [BiRefNet](../../src/HartsyInference.Engine/Registry/BiRefNetCatalog.cs) and [DA3](../../src/HartsyInference.Engine/Registry/Da3Catalog.cs) definitions. Preserve the original device, variant, failure and timing records for diagnosis. The open checks above are examples. Reconcile new local packages against the inventory before scheduling another run.
 

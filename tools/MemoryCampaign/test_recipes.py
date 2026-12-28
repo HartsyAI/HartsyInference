@@ -77,6 +77,32 @@ class RecipeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "speaker state"):
             list(recipes.speech(self.scan, "pockettts", self.root, "anna"))
 
+    def test_magenta_cpu_uses_one_frame_after_lookahead_without_text(self):
+        files = [self.header(name, {"test": [1]}) for name in recipes.MAGENTA_FILES]
+        stamps = {name: (1, path.stat().st_size) for name, path in zip(recipes.MAGENTA_FILES, files)}
+        with self.assertRaisesRegex(ValueError, "Unexpected catalog release"):
+            recipes.magenta(self.scan, self.root)
+        log = self.write("headers.jsonl", b"\n".join(json.dumps(row).encode() for row in self.scan.values()))
+        manifest = self.root / "magenta.json"
+        argv = ["recipes.py", str(log), "magenta-rt3", str(self.root), str(manifest)]
+        with patch.dict(recipes.MAGENTA_FILES, stamps), patch("sys.stdout", StringIO()):
+            with patch("sys.argv", argv + ["--weights", str(files[0])]), patch("sys.stderr", StringIO()), self.assertRaises(SystemExit):
+                recipes.main()
+            self.assertFalse(manifest.exists())
+            with patch("sys.argv", argv):
+                recipes.main()
+            files[1].write_bytes(b"stale")
+            with self.assertRaisesRegex(ValueError, "stale header"):
+                recipes.magenta(self.scan, self.root)
+        job, = json.loads(manifest.read_bytes())
+        self.assertEqual((job["Modality"], job["Model"], job["Backend"], job["Extension"], job["TimeoutSeconds"]),
+                         ("LiveMusic", "magenta-rt3", "cpu", ".wav", 1200))
+        self.assertEqual(job["Files"], list(map(str, files)))
+        self.assertEqual(job["Arguments"], ["live-music", "--model-path", str(self.root), "--seconds", "0.08",
+                                             "--temperature", "0", "--seed", "0"])
+        self.assertEqual(job["HostGuard"], dict(LaunchRamMiB=28672, LaunchCommitMiB=32768, MinimumRamMiB=8192,
+                                                 MinimumCommitMiB=10240, MaximumProcessMiB=22528, WaitSeconds=0))
+
     def haru_fixture(self):
         repo = Path("tts/higurashi-ai--Haru-4B")
         weights = self.header(repo / "model.safetensors", {"test": [1]})

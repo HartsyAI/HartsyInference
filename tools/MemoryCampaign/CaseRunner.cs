@@ -39,7 +39,8 @@ internal static class CaseRunner
             if (File.Exists(report) && JsonSerializer.Deserialize(File.ReadAllText(report), CaseJson.Default.Observation)
                 is { Status: "completed", Outputs.Length: > 0 } previous &&
                 previous.Outputs.All(path => new FileInfo(path) is { Exists: true, Length: > 0 }) &&
-                (work.Arguments[0] != "duplex" || ValidHaruReply(work, previous.Outputs)))
+                (work.Arguments[0] != "duplex" || ValidHaruReply(work, previous.Outputs)) &&
+                (work.Arguments[0] != "live-music" || ValidMagentaOutput(previous.Outputs)))
             {
                 Console.WriteLine($"{work.Model}: already completed");
                 continue;
@@ -82,6 +83,8 @@ internal static class CaseRunner
         work.HostGuard?.Validate();
         if (work.Arguments[0] == "duplex")
             ValidateHaru(work);
+        else if (work.Arguments[0] == "live-music")
+            ValidateMagenta(work);
         else if (work.Arguments[0] is not ("image" or "text" or "transcribe" or "signal" or "speak" or "3d" or "vision" or
             "music" or "convert" or "fx" or "video" or "restore" or "world"))
             throw new InvalidDataException("Expected a local inference command.");
@@ -91,6 +94,39 @@ internal static class CaseRunner
                 "--set" or "--profile" or "-m" or "--model" or "-o" or "--output" or "-b" or "--backend")
                 throw new InvalidDataException("Settings, backend, model and output are supplied by the offline worker.");
         }
+    }
+
+    private static void ValidateMagenta(Workload work)
+    {
+        if (work.Modality != "LiveMusic" || work.Model != "magenta-rt3" || work.Backend != "cpu" || work.Extension != ".wav"
+            || work.Arguments is not ["live-music", "--model-path", _, "--seconds", "0.08", "--temperature", "0", "--seed", "0"]
+            || !Path.IsPathFullyQualified(work.Root) || work.Arguments[2] != work.Root)
+            throw new InvalidDataException("Expected the short Magenta RT3 CPU case without a text style.");
+        if (work.TimeoutSeconds > 1200 || work.HostGuard is not
+            { LaunchRamMiB: >= 28672, LaunchCommitMiB: >= 32768, MinimumRamMiB: >= 8192, MinimumCommitMiB: >= 10240,
+                MaximumProcessMiB: <= 22528, WaitSeconds: 0 })
+            throw new InvalidDataException("Magenta RT3 requires the bounded idle CPU guard from recipes.py.");
+        string[] required = [Path.Combine(work.Root, "checkpoints", "mrt3_base.safetensors"),
+            Path.Combine(work.Root, "resources", "spectrostream", "decoder.safetensors")];
+        if (!work.Files.SequenceEqual(required, StringComparer.Ordinal))
+            throw new InvalidDataException("List the Magenta RT3 base and SpectroStream decoder from the release folder.");
+    }
+
+    private static bool ValidMagentaOutput(string[] files)
+    {
+        if (files.Length != 1 || !Path.GetExtension(files[0]).Equals(".wav", StringComparison.OrdinalIgnoreCase)) return false;
+        const int headerBytes = 44, frame = 1920, samples = frame * 2;
+        using FileStream stream = File.OpenRead(files[0]);
+        if (stream.Length != WavFile.FileBytes(samples, 2, WavSampleFormat.Pcm16)) return false;
+        Span<byte> header = stackalloc byte[headerBytes];
+        stream.ReadExactly(header);
+        byte[] expected = WavFile.Encode([new float[samples], new float[samples]], 48000, WavSampleFormat.Pcm16);
+        if (!header.SequenceEqual(expected.AsSpan(0, headerBytes))) return false;
+        stream.Position = 0;
+        // A fresh decoder withholds one frame for lookahead. Check both channels after that silence.
+        foreach (float[] channel in WavFile.Read(stream).Channels)
+            if (channel.AsSpan(0, frame).ContainsAnyExcept(0f) || !channel.AsSpan(frame).ContainsAnyExcept(channel[frame])) return false;
+        return true;
     }
 
     // A fixed, native-precision recording replay. Root is the existing AudioModelCache itself. Do not accept
@@ -148,6 +184,7 @@ internal static class CaseRunner
         if (missing.Length > 0 || !Directory.Exists(work.Root))
             return row with { Status = "missing-assets", Missing = missing };
         bool haru = work.Arguments[0] == "duplex";
+        bool magenta = work.Arguments[0] == "live-music";
         if (haru && HaruSamples(work.Arguments[1]) == 0)
             return row with { Status = "failed", Error = "Expected nonconstant mono PCM16 at 24 kHz, up to 24 Haru frames." };
         Stopwatch wait = Stopwatch.StartNew();
@@ -175,15 +212,18 @@ internal static class CaseRunner
         foreach (string argument in new[] { "--model", work.Model, "--backend", work.Backend, "--output", trial,
             "--set", "paths.allowDownloads=false", "--set", $"paths.modelsRoot={Path.GetFullPath(work.Root)}" })
             start.ArgumentList.Add(argument);
-        if (haru)
+        if (haru || magenta)
         {
-            // Ignore user settings (including precision overrides) on this fixed native replay.
+            // Keep the fixed recipes independent of user settings.
             string settings = Path.Combine(trial, "settings.json");
             File.WriteAllText(settings, "{\"settings\":{}}");
             start.ArgumentList.Add("--settings-file");
             start.ArgumentList.Add(settings);
-            start.ArgumentList.Add("--set");
-            start.ArgumentList.Add($"paths.modelCacheRoot={Path.GetFullPath(work.Root)}");
+            if (haru)
+            {
+                start.ArgumentList.Add("--set");
+                start.ArgumentList.Add($"paths.modelCacheRoot={Path.GetFullPath(work.Root)}");
+            }
         }
         Stopwatch watch = Stopwatch.StartNew();
         using FileStream output = File.Create(Path.Combine(trial, "stdout.log"));
@@ -250,6 +290,8 @@ internal static class CaseRunner
             .Where(p => Path.GetExtension(p).Equals(work.Extension, StringComparison.OrdinalIgnoreCase) && new FileInfo(p).Length > 0)];
         if (haru && stop is null && child.ExitCode == 0 && files.Length > 0 && !ValidHaruReply(work, files))
             row = row with { Error = "Expected one nonconstant mono Haru reply covering the padded input." };
+        if (magenta && stop is null && child.ExitCode == 0 && files.Length > 0 && !ValidMagentaOutput(files))
+            row = row with { Error = "Expected 48 kHz stereo PCM16 with one silent lookahead frame and one nonconstant frame." };
         return row with
         {
             Status = stop ?? (child.ExitCode != 0 || row.Error is not null ? "failed" : files.Length == 0 ? "missing-output" : "completed"),
