@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.ModelAssets.SafeTensors;
@@ -68,10 +69,22 @@ public static class SafeTensorsMerger
                     if (outType == source.DType)
                     {
                         // Copied by byte count: a block-packed dtype (F4_E2M1, …) has no per-element size.
-                        byte* raw = (byte*)source.DataPointer;
+                        TensorFileExtents.TryGet(source, out MmapHandle? mappedFile, out long fileOffset);
+                        byte* raw = mappedFile is null ? (byte*)source.DataPointer : null;
                         for (long offset = 0; offset < outBytes; offset += buffer.Length)
                         {
-                            ReadOnlySpan<byte> part = new(raw + offset, (int)Math.Min(buffer.Length, outBytes - offset));
+                            int countBytes = (int)Math.Min(buffer.Length, outBytes - offset);
+                            ReadOnlySpan<byte> part;
+                            if (mappedFile is not null)
+                            {
+                                Span<byte> read = buffer.AsSpan(0, countBytes);
+                                mappedFile.ReadAt(fileOffset + offset, read);
+                                part = read;
+                            }
+                            else
+                            {
+                                part = new ReadOnlySpan<byte>(raw + offset, countBytes);
+                            }
                             hash.AppendData(part);
                             output.Write(part);
                         }

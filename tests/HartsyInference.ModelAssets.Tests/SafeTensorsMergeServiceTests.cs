@@ -60,7 +60,7 @@ public sealed class SafeTensorsMergeServiceTests : IDisposable
     public void LargeFileAndPayloadHashesRespectHeaderAndPartialLastBlock()
     {
         string source = Path.Combine(_dir, "weights.safetensors");
-        using Tensor weights = new(new TensorShape(2 * 1024 * 1024 + 3), DType.F32);
+        using Tensor weights = new(new TensorShape(4 * 1024 * 1024 + 3), DType.F32);
         Span<byte> bytes = weights.AsSpan<byte>();
         new Random(41).NextBytes(bytes);
         SafeTensorsWriter.Save(source, new Dictionary<string, Tensor> { ["weights"] = weights });
