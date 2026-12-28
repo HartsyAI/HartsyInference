@@ -3,6 +3,7 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Pipelines.MovieRoll;
 using HartsyInference.Engine.Dispatch;
@@ -88,16 +89,66 @@ public sealed class HostMemoryPlanningTests : IDisposable
         Assert.Contains("VAE", CheckpointMemoryProfile.For(spec).MissingStagedComponent);
         WriteVae(7);
         Assert.Contains("text encoder", CheckpointMemoryProfile.For(spec).MissingStagedComponent);
-        using Tensor embedding = new(new TensorShape(4, 2), DType.F32);
-        SafeTensorsWriter.Save(text, new Dictionary<string, Tensor> { ["model.embed_tokens.weight"] = embedding });
+        using Tensor embedding = new(new TensorShape(4, 2), DType.BF16);
+        using Tensor final = new(new TensorShape(2), DType.F32);
+        using Tensor scale = new(new TensorShape(2), DType.F16);
+        using Tensor projection = new(new TensorShape(2, 2), DType.F8E4M3);
+        Dictionary<string, Tensor> tensors = new()
+        {
+            ["model.embed_tokens.weight"] = embedding,
+            ["model.norm.weight"] = final,
+            ["visual.patch_embed.proj.weight"] = projection,
+            ["lm_head.weight"] = embedding,
+            ["model.layers.0.self_attn.k_proj.bias"] = scale,
+        };
+        SafeTensorsWriter.Save(text, tensors);
+        Assert.Contains("text encoder", CheckpointMemoryProfile.For(spec).MissingStagedComponent);
+        LlamaStyleEncoderConfig config = LlamaStyleEncoderConfig.Qwen2_5_VL_7B;
+        for (int i = 0; i < config.NumLayers; i++)
+        {
+            string layer = $"model.layers.{i}.";
+            tensors[layer + "input_layernorm.weight"] = scale;
+            tensors[layer + "post_attention_layernorm.weight"] = scale;
+            foreach (string key in new[] { "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" })
+                tensors[layer + key + ".weight"] = projection;
+        }
+        SafeTensorsWriter.Save(text, tensors);
         CheckpointMemoryProfile first = CheckpointMemoryProfile.For(spec);
         Assert.Null(first.MissingStagedComponent);
         MemoryPhase Decoder(CheckpointMemoryProfile profile) => profile.Estimate(new(480, 272, 17), static _ => true)
             .Phases.Single(static entry => entry.Component == MemoryComponent.Vae);
         Assert.Equal(28, Decoder(first).WeightBytes);
-        HostMemoryPart vae = first.HostEstimate(streamed: false).Parts.Single(static entry => entry.Name == "VAE");
+        long preload = first.Estimate(new(480, 272, 17), static _ => true)
+            .Phases.Single(static entry => entry.Component == MemoryComponent.TextEncoder).WeightBytes;
+        using (SafeTensorsLoader loader = new())
+        using (LlamaStyleEncoder model = new(config))
+        {
+            loader.Load(text);
+            model.LoadWeights(loader.GetAllTensors());
+            Assert.Equal(model.EnumerateWeights().Sum(static t => Tensor.ComputeByteSize(t.Shape, t.DType)), preload);
+        }
+        HostMemoryEstimate host = first.HostEstimate(streamed: false);
+        HostMemoryPart vae = host.Parts.Single(static entry => entry.Name == "VAE");
         Assert.Equal(48, vae.OwnedBytes);
         Assert.Equal(34, vae.MappedBytes);
+        Assert.Equal(32 + 16 * config.NumLayers, host.Parts.Single(static entry => entry.Name == "text encoder").OwnedBytes);
+        Assert.Equal(host.Parts.Sum(static part => part.MappedBytes) - vae.MappedBytes, host.AdditionalMappedBytes(cached: true));
+        // Cold admission includes both live F32 copies even on a fully resident GPU path. The source
+        // VAE mapping closed before the larger text sidecar opened. Neither copy is charged twice on reuse.
+        Assert.Equal(host.AdditionalMappedBytes(cached: true), host.AdditionalMappedBytes(cached: false));
+        foreach (bool streamed in new[] { false, true })
+        {
+            HostMemoryEstimate estimate = first.HostEstimate(streamed);
+            long minimum = 48 + 32 + 16 * config.NumLayers;
+            Assert.Equal(minimum, estimate.StagedBytes);
+            HostMemoryReading machine = new(8 * GiB, 6 * GiB, minimum - 1);
+            OutOfHostMemoryException refused = Assert.Throws<OutOfHostMemoryException>(() =>
+                MemoryReservation.Acquire(RecipeMemoryAdmission.HostClaims(machine, new(), false, estimate, streamed)));
+            Assert.Equal(minimum, refused.RequiredBytes);
+            Assert.Contains("commit", refused.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Empty(RecipeMemoryAdmission.HostClaims(machine, new(), true, estimate, streamed));
+        }
         WriteVae(9);
         Assert.Equal(36, Decoder(CheckpointMemoryProfile.For(spec)).WeightBytes);
         File.Delete(text);

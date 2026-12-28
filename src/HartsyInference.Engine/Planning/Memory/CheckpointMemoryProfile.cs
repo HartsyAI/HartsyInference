@@ -88,12 +88,13 @@ internal sealed class CheckpointMemoryProfile
     internal string? MissingStagedComponent => UsesPixVidEncoder && PixVidEncoder is null
         ? $"PixVid umT5 '{SideModels.Umt5Xxl.FileName}'"
         : MovieRoll is not null && Vae is null ? $"MovieRoll VAE '{SideModels.MovieRollVae.FileName}'"
-        : MovieRoll is not null && TextEncoder is null ? $"MovieRoll text encoder '{SideModels.Qwen25Vl7BHunyuan.FileName}'"
+        : MovieRoll is not null && MovieRollEncoder is null ? $"MovieRoll text encoder '{SideModels.Qwen25Vl7BHunyuan.FileName}'"
         : StagesAllWeights && Model?.Vae is { } asset && Vae is null ? $"VAE '{asset.FileName}'" : null;
 
     internal bool UsesPixVidEncoder { get; private init; }
     // This loader has verified geometry formulas but an incomplete side-model inventory. Keep HeaderOnly.
     private MovieRollRecipe? MovieRoll { get; init; }
+    private HunyuanQwenWeights? MovieRollEncoder { get; init; }
     private long MovieRollDecoderBytes { get; init; }
 
     private bool UsesAuraFlow => FamilyId.Equals("auraflow", StringComparison.OrdinalIgnoreCase);
@@ -193,12 +194,12 @@ internal sealed class CheckpointMemoryProfile
                 }
                 else if (MovieRoll is not null && Vae is not null)
                 {
-                    CheckpointWeightInventory? text = SideInventory(SideModelSet.Of(asset), MemoryComponent.TextEncoder);
-                    if (text?.Has(MemoryComponent.TextEncoder) != true) return this;
+                    if (HunyuanQwenWeights.Read(file.FullName) is not { } encoder) return this;
                     resolved = new CheckpointMemoryProfile(FamilyId, DefaultFrames, Capabilities, Checkpoint,
-                        text, Vae, Model, HostModel, HostCheckpoint)
+                        TextEncoder, Vae, Model, HostModel, HostCheckpoint)
                     {
                         MovieRoll = this.MovieRoll,
+                        MovieRollEncoder = encoder,
                         MovieRollDecoderBytes = this.MovieRollDecoderBytes,
                     };
                 }
@@ -301,7 +302,8 @@ internal sealed class CheckpointMemoryProfile
         }
 
         List<MemoryPhase> phases = [];
-        long textEncoderBytes = PixVidEncoder?.PreloadBytes ?? ComponentBytes(MemoryComponent.TextEncoder, TextEncoder, supportsResidentQuant);
+        long textEncoderBytes = MovieRollEncoder?.PreloadBytes ?? PixVidEncoder?.PreloadBytes
+            ?? ComponentBytes(MemoryComponent.TextEncoder, TextEncoder, supportsResidentQuant);
         if (textEncoderBytes > 0)
         {
             long activation = UsesPixVidEncoder ? PixVidRecipePipeline.EncoderActivationBytes : TextEncodeActivationBytes;
@@ -374,8 +376,13 @@ internal sealed class CheckpointMemoryProfile
         }
         else parts.Add(new HostMemoryPart("denoiser", ditOwned, ditMapped, firm));
         CheckpointWeightInventory? encoder = HostCheckpoint.Has(MemoryComponent.TextEncoder) ? HostCheckpoint : TextEncoder;
-        long stagedPeak = 0;
-        if (PixVidEncoder is { } umt5)
+        long stagedPeak = 0, vaeSource = 0;
+        if (MovieRollEncoder is { } qwen)
+        {
+            parts.Add(new HostMemoryPart("text encoder", qwen.Retained, qwen.Mapped, true));
+            stagedPeak = qwen.Retained;
+        }
+        else if (PixVidEncoder is { } umt5)
         {
             // The mmap stays open after the F32 tables have been prepared. Both 512-token
             // prompts share one bias cache. CPU Linear widens one packed matrix at a time.
@@ -400,13 +407,17 @@ internal sealed class CheckpointMemoryProfile
             {
                 owned = vae.StagedBytes(MemoryComponent.Vae, DType.F32);
                 mapped = vae.StoredBytes(MemoryComponent.Vae);
+                // The sampler retains both F32 VAE halves beside the widened text weights.
+                // Its VAE source closes before the text encoder opens.
+                stagedPeak = checked(stagedPeak + owned);
+                vaeSource = mapped;
             }
             if (pair is { Missing: null })
             {
                 // The VAE source remains open beside LoadWanVae's converted tensors.
                 (owned, _) = vae.HostBytes(MemoryComponent.Vae, static _ => DType.F32, null, embeddingToF32: false);
             }
-            parts.Add(new HostMemoryPart("VAE", owned, mapped));
+            parts.Add(new HostMemoryPart("VAE", owned, mapped, MovieRoll is not null));
         }
         long conversionScratch = 0;
         if (pair is { Missing: null })
@@ -425,10 +436,20 @@ internal sealed class CheckpointMemoryProfile
             long window = HostCheckpoint.DenoiserWidestBlockBytes * Math.Min(StreamWindowBlocks, HostCheckpoint.DenoiserBlockCount);
             parts.Add(new HostMemoryPart("streaming staging", (long)((Int128)window * (ditOwned + ditMapped) / stored), 0));
         }
+        long retainedBytes = parts.Sum(part => part.OwnedBytes);
+        long mappedBytes = parts.Sum(part => part.MappedBytes) - vaeSource;
+        long? loadPeak = null;
+        if (vaeSource > 0)
+        {
+            long later = checked(retainedBytes + mappedBytes);
+            long text = checked((MovieRollEncoder?.Retained ?? 0) + (MovieRollEncoder?.Mapped ?? 0));
+            loadPeak = Math.Max(later, checked(later - text + vaeSource));
+        }
         return new HostMemoryEstimate
         {
-            OwnedBytes = parts.Sum(part => part.OwnedBytes),
-            MappedBytes = parts.Sum(part => part.MappedBytes),
+            OwnedBytes = retainedBytes,
+            MappedBytes = mappedBytes,
+            LoadPeakWithMappings = loadPeak,
             Declared = HostModel is not null,
             StagedBytes = stagedPeak, ConversionScratchBytes = conversionScratch,
             FirstPromptBytes = PixVidEncoder?.PromptBytes ?? 0,
