@@ -59,7 +59,9 @@ attention scores and logit buffers. Disposing the decoder releases its caches, w
 
 The loader pairs each E4M3 projection with its row-major `weight_scale_inv` grid of one E8M0 byte per 32 inputs.
 The opt-in CPU path widens only a selected projection's scale grid. For the matrix product the existing CPU
-block-linear operation also expands that weight to a temporary F32 matrix. The operating system can retain mapped
+block-linear operation also expands that weight to a temporary F32 matrix. The BF16 language head runs in windows
+of 4,096 vocabulary rows. At width 6,144 the widened window takes 96 MiB, compared with about 3.54 GiB for a
+single copy of all 154,880 rows. The operating system can retain mapped
 pages and the indexers and all cache visits allocate sequence state. Memory depends on the chosen capacity and
 working set. The layer caches also retain the per-head folded key/value projection in F32. At the published shape
 those matrices alone occupy about 4.3 GiB. The decoder drops each layer's unfolded source after construction,
@@ -106,7 +108,10 @@ A local F32 PyTorch 2.6 reference expanded each key and value and applied ordina
 20 keys fit in the 2,048 index positions. The 20 × 6,144 residuals after layer 0 had maximum absolute error
 1.20e-7 and mean absolute error 1.80e-9. The committed test checks the token IDs, a sample of the first and
 last rows and the overall norm. This exercises real embedding lookup, dense attention and the feed-forward
-path. It does not establish real-weight parity for sparse selection, later layers or generated answers.
+path. A second check runs the original BF16 output head on one diagnostic row, with coordinate i set to
+`(i % 17 - 8) / 32`. All 154,880 values differed from the PyTorch F32 reference by at most 2.99e-7. The test
+covers a window boundary, the final short window and the output norm. These checks do not establish real-weight
+parity for sparse selection, later layers or generated answers.
 
 `GlmLoopTests` checks the schedule and compares F32 outputs with PyTorch for a three-row damping example and
 identity-projection attention under chunk sizes 1, 2 and 3. The absolute tolerance is 0.000002. The attention

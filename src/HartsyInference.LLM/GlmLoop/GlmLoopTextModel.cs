@@ -108,7 +108,7 @@ public sealed class GlmLoopTextModel : HostReplayGenerationModel, IHostReference
     {
         using Tensor input = HostMath.Tensor(hidden, rows, Info.HiddenSize);
         using Tensor output = new(new TensorShape(rows, Info.VocabSize), DType.F32);
-        _decoder.Project(output, input, rows);
+        _decoder.Project(output, input);
         output.AsReadOnlySpan<float>().CopyTo(logits);
     }
 

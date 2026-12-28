@@ -171,7 +171,7 @@ public sealed class GlmLoopTextDecoder : IDisposable
             }
             cancel.ThrowIfCancellationRequested();
             _backend.RmsNorm(norm, stream, _norm, _config.Attention.NormEps);
-            if (project) Project(result, norm, ids.Length);
+            if (project) Project(result, norm);
             else _backend.CopyTo(result, norm);
             return result;
         }
@@ -184,8 +184,8 @@ public sealed class GlmLoopTextDecoder : IDisposable
         }
     }
 
-    internal void Project(Tensor logits, Tensor hidden, int rows) =>
-        ProjectionOps.ProjectHead(_backend, logits, hidden, _head, _config.Attention.Dim, rows, lowVram: false);
+    internal void Project(Tensor logits, Tensor hidden) =>
+        ProjectionOps.ProjectHostHead(_backend, logits, hidden, _head, windowRows: 4096);
 
     /// <summary>Reuse the allocated caches for a new sequence.</summary>
     public void Reset()

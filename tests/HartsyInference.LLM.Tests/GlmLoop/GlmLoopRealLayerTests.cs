@@ -6,6 +6,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.DeepSeekV41;
 using HartsyInference.LLM.GlmLoop;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.LLM.Transformer.Dsa;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -28,6 +29,33 @@ public sealed class GlmLoopRealLayerTests(ITestOutputHelper output)
             if (string.IsNullOrEmpty(path) || !File.Exists(Path.Combine(path, FirstShard)))
                 Skip = $"Set {DirectoryVariable} to the local GLM-5.4 directory with tokenizer, chat template, config and first shard.";
         }
+    }
+
+    [FirstLayerFact]
+    [Trait("Category", "Integration")]
+    public void ReleasedBf16HeadCoversEveryVocabularyRow()
+    {
+        string path = Environment.GetEnvironmentVariable(DirectoryVariable)!;
+        using CpuBackend cpu = new();
+        using GlmLoopCheckpoint source = new(ShardedSafeTensorSet.OpenFiles([Path.Combine(path, FirstShard)], new ShardSetOptions { AdviseRandom = true }));
+        using Tensor head = source.Read("lm_head.weight");
+        Assert.Equal(DType.BF16, head.DType);
+        using Tensor hidden = new(new TensorShape(1, 6144), DType.F32);
+        Span<float> row = hidden.AsSpan<float>();
+        for (int i = 0; i < row.Length; i++) row[i] = (i % 17 - 8) / 32f;
+        using Tensor logits = new(new TensorShape(1, 154880), DType.F32);
+        Stopwatch elapsed = Stopwatch.StartNew();
+        ProjectionOps.ProjectHostHead(cpu, logits, hidden, head, windowRows: 4096);
+        output.WriteLine($"Language head, one diagnostic row: {elapsed.Elapsed.TotalMilliseconds:F2} ms.");
+        ReadOnlySpan<float> y = logits.AsReadOnlySpan<float>();
+        // F32 PyTorch reference on an independent 2,048-row partition. Include a window boundary and the short tail.
+        ReadOnlySpan<int> positions = [0, 1, 4094, 4095, 4096, 4097, 154878, 154879];
+        ReadOnlySpan<float> values = [-0.012690011f, 0.143649846f, -0.282795787f, 0.138683662f, 0.039531164f, 0.100589126f, -0.017435085f, -0.017441234f];
+        for (int i = 0; i < positions.Length; i++)
+            Assert.InRange(Math.Abs(y[positions[i]] - values[i]), 0, 0.000002f);
+        double sumSquares = 0;
+        foreach (float value in y) sumSquares += (double)value * value;
+        Assert.InRange(Math.Abs(Math.Sqrt(sumSquares) - 84.59715), 0, 0.0002);
     }
 
     [FirstLayerFact]

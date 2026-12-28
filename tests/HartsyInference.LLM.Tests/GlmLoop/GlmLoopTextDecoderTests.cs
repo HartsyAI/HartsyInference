@@ -111,6 +111,23 @@ public sealed class GlmLoopTextDecoderTests
         Assert.All(logits.AsReadOnlySpan<float>().ToArray(), x => Assert.True(float.IsFinite(x)));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WindowedNarrowHeadMatchesWholeProjectionIncludingTheTail(bool bf16)
+    {
+        using CpuBackend cpu = new();
+        TinyWeights weights = new();
+        using Tensor head = weights.Read("lm_head.weight");
+        using Tensor narrow = head.CastTo(bf16 ? DType.BF16 : DType.F16);
+        using Tensor input = weights.Read("model.language_model.layers.0.mlp.gate_proj.weight");
+        using Tensor expected = new(new TensorShape(8, 11), DType.F32);
+        using Tensor actual = new(expected.Shape, DType.F32);
+        cpu.Linear(expected, input, narrow, bias: null);
+        ProjectionOps.ProjectHostHead(cpu, actual, input, narrow, windowRows: 4);
+        Assert.Equal(expected.AsReadOnlySpan<float>().ToArray(), actual.AsReadOnlySpan<float>().ToArray());
+    }
+
     [Fact]
     public void PublicCpuDecoderMapsTheLocalReleaseLayoutAndReleasesTheFile()
     {
@@ -144,7 +161,7 @@ public sealed class GlmLoopTextDecoderTests
               "pre_tokenizer": {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
               "decoder": {"type":"ByteLevel"},
               "added_tokens": [{"content":"<end>","id":10,"special":true}],
-              "model":{"type":"BPE","vocab":{"0":0,"1":1,"2":2,"3":3,"4":4,"5":5,"6":6,"7":7,"8":8,"9":9},"merges":[]}
+              "model":{"type":"BPE","vocab":{"0":0,"1":1,"2":2,"3":3,"4":4,"5":5,"6":6,"7":7,"8":8,"9":9},"merges":["8 8"]}
             }
             """);
         File.WriteAllText(Path.Combine(path, "tokenizer_config.json"), """{"eos_token":"<end>"}""");
