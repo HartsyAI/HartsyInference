@@ -16,11 +16,21 @@ internal sealed class GlmLoopCheckpoint : IModelWeightSource, IDisposable
     private readonly Dictionary<string, Tensor> _scales = new(StringComparer.Ordinal);
 
     public GlmLoopCheckpoint(string directory)
+        : this(OpenShards(directory))
+    {
+    }
+
+    private static ShardedSafeTensorSet OpenShards(string directory)
     {
         ShardSetOptions options = new() { AdviseRandom = true };
-        _shards = File.Exists(Path.Combine(directory, "model.safetensors.index.json"))
+        return File.Exists(Path.Combine(directory, "model.safetensors.index.json"))
             ? ShardedSafeTensorSet.OpenIndex(directory, options)
             : ShardedSafeTensorSet.OpenFiles([Path.Combine(directory, "model.safetensors")], options);
+    }
+
+    internal GlmLoopCheckpoint(ShardedSafeTensorSet shards)
+    {
+        _shards = shards;
         try
         {
             Dictionary<string, TensorLocation> text = _shards.Inventory.Where(pair => IsText(pair.Key))

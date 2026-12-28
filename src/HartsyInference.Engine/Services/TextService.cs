@@ -22,6 +22,7 @@ using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.LLM.DeepSeekV41;
 using HartsyInference.LLM.Ernie5;
+using HartsyInference.LLM.GlmLoop;
 using HartsyInference.LLM.Maxwell;
 using HartsyInference.LLM.Looped;
 using HartsyInference.LLM.Generation;
@@ -1485,8 +1486,16 @@ public sealed partial class TextService : ITextService, IDisposable
             backend.Dispose();
             throw;
         }
+        BindHostReference(slot, path, backend, gateOrdinals, plan);
+    }
+
+    private void BindHostReference(TextDeviceSlot slot, string path, IBackend backend, IReadOnlyList<int> gateOrdinals, ResidencyPlan? plan)
+    {
         slot.Backend = backend;
-        slot.Pipeline = new TextGenerationPipeline(slot.HostReference.Generation, slot.HostReference.Tokenizer, slot.HostReference.Template);
+        slot.Pipeline = new TextGenerationPipeline(slot.HostReference!.Generation, slot.HostReference.Tokenizer, slot.HostReference.Template)
+        {
+            Admission = slot.HostReference is GlmLoopTextModel ? GlmLoopHostPlanner.Refusal : null,
+        };
         slot.Scheduler = CreateScheduler(slot, slot.HostReference.Generation, slot.HostReference.Tokenizer, slot.HostReference.Template, pool: null,
             gateOrdinals: gateOrdinals);
         slot.CacheWeightCastsApplied = null;
@@ -2056,6 +2065,11 @@ public sealed partial class TextService : ITextService, IDisposable
                 }
                 UnloadSlot(slot, reclaim: true);
                 LoadMossVl(slot, deviceKey, path, request);
+                return;
+            }
+            if (hfCheckpoint.ModelType == GlmLoopTextModel.ModelType)
+            {
+                LoadGlmLoop(slot, deviceKey, hfCheckpoint, path, request);
                 return;
             }
             LoadHfDirectory(slot, deviceKey, hfCheckpoint, path);

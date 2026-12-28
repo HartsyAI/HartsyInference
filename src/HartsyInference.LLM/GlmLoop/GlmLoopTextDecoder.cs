@@ -20,13 +20,13 @@ public sealed class GlmLoopTextDecoder : IDisposable
     private readonly int _capacity;
     private readonly List<IDisposable> _owned = [];
     private readonly GlmLoopLayer[] _layers;
-    private readonly DsaAttentionState[] _states;
+    private DsaAttentionState[]? _states;
     private readonly Tensor[] _gateWeights, _gateBiases;
     private readonly Tensor _embedding, _unitGain, _norm, _head;
     private bool _disposed;
 
     /// <summary>Number of tokens committed to all visits.</summary>
-    public int Length { get; private set; }
+    public int Length => _states?[0].Length ?? 0;
 
     /// <summary>Open a local GLM-5.4 Hugging Face directory on CPU, with storage for up to
     /// <paramref name="capacity"/> tokens. Text weights may be floating point or row-major MXFP8.
@@ -69,7 +69,6 @@ public sealed class GlmLoopTextDecoder : IDisposable
         LoopLayerPlan plan = config.Schedule.Plan;
         DsaAttentionSettings attention = config.Attention;
         _layers = new GlmLoopLayer[plan.PhysicalLayers];
-        _states = new DsaAttentionState[plan.Slots];
         _gateWeights = new Tensor[plan.Count];
         _gateBiases = new Tensor[plan.Count];
         int hidden = attention.Dim;
@@ -97,13 +96,6 @@ public sealed class GlmLoopTextDecoder : IDisposable
                 cancel.ThrowIfCancellationRequested();
                 _layers[i] = Own(new GlmLoopLayer(backend, config, i, source, rope));
             }
-            for (int i = 0; i < _states.Length; i++)
-            {
-                cancel.ThrowIfCancellationRequested();
-                int owner = config.Schedule.Anchor(i);
-                int keyWidth = i == plan.FirstSlot(owner) ? attention.Indexer!.HeadDim : 0;
-                _states[i] = Own(new DsaAttentionState(capacity, attention, keyWidth));
-            }
         }
         catch
         {
@@ -116,9 +108,39 @@ public sealed class GlmLoopTextDecoder : IDisposable
     public Tensor Forward(ReadOnlySpan<int> ids, CancellationToken cancel = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        cancel.ThrowIfCancellationRequested();
         if (ids.IsEmpty || ids.Length > _capacity - Length)
             throw new ArgumentException("Supply a nonempty GLM loop chunk that fits the remaining context.", nameof(ids));
-        cancel.ThrowIfCancellationRequested();
+        return Append(ids, _states ??= CreateStates(_capacity), project: true, cancel);
+    }
+
+    internal DsaAttentionState[] CreateStates(int capacity)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (capacity < 1 || capacity > _capacity) throw new ArgumentOutOfRangeException(nameof(capacity));
+        LoopLayerPlan plan = _config.Schedule.Plan;
+        DsaAttentionState[] states = new DsaAttentionState[plan.Slots];
+        try
+        {
+            for (int i = 0; i < states.Length; i++)
+            {
+                int owner = _config.Schedule.Anchor(i);
+                int keyWidth = i == plan.FirstSlot(owner) ? _config.Attention.Indexer!.HeadDim : 0;
+                states[i] = new DsaAttentionState(capacity, _config.Attention, keyWidth);
+            }
+            return states;
+        }
+        catch
+        {
+            foreach (DsaAttentionState? state in states) state?.Dispose();
+            throw;
+        }
+    }
+
+    internal Tensor Append(ReadOnlySpan<int> ids, DsaAttentionState[] states, bool project, CancellationToken cancel)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        int start = states[0].Length;
         int hidden = _config.Attention.Dim;
         using Tensor stream = new(new TensorShape(ids.Length, hidden), DType.F32);
         if (!_backend.TryGatherRowsResident(stream, _embedding, ids))
@@ -131,7 +153,7 @@ public sealed class GlmLoopTextDecoder : IDisposable
         DsaKeySelection?[] selections = new DsaKeySelection?[plan.PhysicalLayers];
         using Tensor cycleInput = new(stream.Shape, DType.F32);
         using Tensor norm = new(stream.Shape, DType.F32);
-        Tensor logits = new(new TensorShape(ids.Length, _config.Vocabulary), DType.F32);
+        Tensor result = new(new TensorShape(ids.Length, project ? _config.Vocabulary : hidden), DType.F32);
         try
         {
             int cycle = 0;
@@ -140,7 +162,7 @@ public sealed class GlmLoopTextDecoder : IDisposable
                 cancel.ThrowIfCancellationRequested();
                 if (plan.StartsVisit(slot)) _backend.CopyTo(cycleInput, stream);
                 int layer = plan.Order[slot];
-                _layers[layer].Forward(stream, slot, Length, _states, selections);
+                _layers[layer].Forward(stream, slot, start, states, selections);
                 if (layer == plan.End - 1)
                 {
                     GlmLoopDamping.Apply(_backend, stream, cycleInput, stream, _unitGain, _gateWeights[cycle], _gateBiases[cycle]);
@@ -149,25 +171,28 @@ public sealed class GlmLoopTextDecoder : IDisposable
             }
             cancel.ThrowIfCancellationRequested();
             _backend.RmsNorm(norm, stream, _norm, _config.Attention.NormEps);
-            ProjectionOps.ProjectHead(_backend, logits, norm, _head, hidden, ids.Length, lowVram: false);
-            Length += ids.Length;
-            return logits;
+            if (project) Project(result, norm, ids.Length);
+            else _backend.CopyTo(result, norm);
+            return result;
         }
         catch
         {
             // Appending only overwrites slots at or beyond Length. Restore all write cursors together.
-            foreach (DsaAttentionState state in _states) state.Length = Length;
-            logits.Dispose();
+            foreach (DsaAttentionState state in states) state.Length = start;
+            result.Dispose();
             throw;
         }
     }
+
+    internal void Project(Tensor logits, Tensor hidden, int rows) =>
+        ProjectionOps.ProjectHead(_backend, logits, hidden, _head, _config.Attention.Dim, rows, lowVram: false);
 
     /// <summary>Reuse the allocated caches for a new sequence.</summary>
     public void Reset()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        foreach (DsaAttentionState state in _states) state.Reset();
-        Length = 0;
+        if (_states is not null)
+            foreach (DsaAttentionState state in _states) state.Reset();
     }
 
     private T Own<T>(T value) where T : IDisposable
@@ -181,6 +206,8 @@ public sealed class GlmLoopTextDecoder : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        if (_states is not null)
+            foreach (DsaAttentionState state in _states) state.Dispose();
         foreach (IDisposable item in _owned) item.Dispose();
         _owned.Clear();
     }

@@ -31,6 +31,10 @@ public sealed class EngineOptions
     /// Can also be changed later via <c>InferenceEngine.SetPlacement</c>.</summary>
     public PlacementConfig? Placement { get; set; }
 
+    /// <summary>Opt in to the GLM-5.4 CPU text reference with this host memory budget in bytes, including headroom.
+    /// Null disables the route. This is a load admission estimate. It does not cap mapped file pages.</summary>
+    public long? Glm54StreamingBudgetBytes { get; set; }
+
     /// <summary>Tokens per KV page for each loaded chat (dense/MoE transformer) model's <c>PagedKvPool</c>.</summary>
     public int KvPageSize { get; set; } = 16;
 

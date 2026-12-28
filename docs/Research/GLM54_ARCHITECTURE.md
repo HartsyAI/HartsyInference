@@ -1,7 +1,39 @@
 # GLM-5.4 recurrent text layers
 
 The CPU reference reads local safetensors and runs token IDs through embedding, the recurrent decoder and the
-language head. Testing covers small, synthetic checkpoints. The published 754B model has not been run.
+language head. CPU tests cover tiny complete models and one trained decoder layer from the original first shard.
+Generation with all 754B parameters remains unverified.
+
+## Using the Text service
+
+For a complete local copy of the original Z.AI release, enable CPU loading explicitly. The example assumes
+`directory` contains the unmodified `config.json`, `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`,
+safetensors index and all 282 shards. Retain the release license with the files.
+
+```csharp
+using HartsyInference.Engine;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Requests;
+
+using InferenceEngine engine = new("cpu", new EngineOptions { Glm54StreamingBudgetBytes = 16L << 30 });
+ModelSpec model = new() { Requested = directory, LocalPath = directory, Modality = Modality.Text };
+TextRequest request = new()
+{
+    Device = "cpu",
+    Messages = [new TextMessage { Role = TextRole.User, Content = "What is 2 + 3?" }],
+    Temperature = 0,
+    MaxTokens = 64,
+};
+TextResult result = await engine.Text.GenerateAsync(model, request);
+```
+
+The engine checks its estimated working set plus 4 GiB of headroom against both the supplied budget and free
+RAM before replacing the previous model. It verifies the release metadata and total shard size. The budget is
+an admission check. It cannot cap the operating system's cached file pages or guarantee adequate throughput.
+The route uses the local byte-level BPE tokenizer, Jinja chat template and shared generation pipeline. The CPU
+reference accepts 512 tokens total across prompt and generation, using at most 32 tokens per forward chunk.
+It handles one generation at a time and rejects tools, images, video and multi-device placement.
+The lower-level `GlmLoopTextModel.Load` also accepts compatible small checkpoints.
 
 ## Calling the CPU decoder
 
@@ -32,16 +64,16 @@ pages and the indexers and all cache visits allocate sequence state. Memory depe
 working set. The layer caches also retain the per-head folded key/value projection in F32. At the published shape
 those matrices alone occupy about 4.3 GiB. The decoder drops each layer's unfolded source after construction,
 avoiding a second retained copy. This is a host reference with no GPU dispatch or latency guarantee.
-There is no public chat route, tokenizer, sampling, vision, speculative decoding or catalog entry in this change.
+Vision, speculative decoding, automatic downloads and a catalog entry remain out of scope.
 
 ## Sources and scope
 
 - [Z.AI release](https://huggingface.co/zai-org/GLM-5.4/tree/e123c583d8cea643b7fec941d9b4b925a4ca4c2b)
   and [config](https://huggingface.co/zai-org/GLM-5.4/blob/e123c583d8cea643b7fec941d9b4b925a4ca4c2b/config.json).
-  The API lists 282 safetensors files totalling 780,238,652,828 bytes. Only the public metadata and tensor index
-  were inspected. The 78 text layers, embedding, head, final norm and gates account for 58,798 keys plus
+  The release has 282 safetensors files totalling 780,238,652,828 bytes.
+  The 78 text layers, embedding, head, final norm and gates account for 58,798 keys plus
   58,266 scale keys. Headers from shards 1, 75 and 79 show BF16 embedding and head, E4M3 projections and
-  rectangular U8 scale grids. No tensor payload was read. The [custom licence](https://huggingface.co/zai-org/GLM-5.4/blob/e123c583d8cea643b7fec941d9b4b925a4ca4c2b/LICENSE)
+  rectangular U8 scale grids. Only shard 1 was used for inference. The [custom licence](https://huggingface.co/zai-org/GLM-5.4/blob/e123c583d8cea643b7fec941d9b4b925a4ca4c2b/LICENSE)
   has a notice requirement and special commercial terms for model-as-a-service providers above a revenue threshold.
 - [Transformers proposed implementation](https://github.com/huggingface/transformers/blob/c9a275744daae829fea9af9917d3342a50f50fb3/src/transformers/models/glm_loop/modeling_glm_loop.py)
   in [PR 52355](https://github.com/huggingface/transformers/pull/52355), Apache 2.0. The numerical tests use direct
@@ -65,6 +97,16 @@ coefficient per token. Scale the change from input to candidate and add it to th
 `loop_region_gate_1_0.{weight,bias}` and `loop_region_gate_1_1.{weight,bias}` at the checkpoint root.
 
 ## Evidence and open work
+
+`GlmLoopRealLayerTests` needs `HARTSY_GLM54_DIRECTORY` pointing to the release config, tokenizer files,
+chat template and `model-00001-of-00282.safetensors`. Its SHA-256 was
+`40d178acf4ca7da4f2d360701af9412ed574cbbeb2d50c89928eeaccf84ee889`.
+The question in the example above encoded to the same 20 IDs as Python Jinja2 and Hugging Face tokenizers.
+A local F32 PyTorch 2.6 reference expanded each key and value and applied ordinary causal attention, since all
+20 keys fit in the 2,048 index positions. The 20 × 6,144 residuals after layer 0 had maximum absolute error
+1.20e-7 and mean absolute error 1.80e-9. The committed test checks the token IDs, a sample of the first and
+last rows and the overall norm. This exercises real embedding lookup, dense attention and the feed-forward
+path. It does not establish real-weight parity for sparse selection, later layers or generated answers.
 
 `GlmLoopTests` checks the schedule and compares F32 outputs with PyTorch for a three-row damping example and
 identity-projection attention under chunk sizes 1, 2 and 3. The absolute tolerance is 0.000002. The attention

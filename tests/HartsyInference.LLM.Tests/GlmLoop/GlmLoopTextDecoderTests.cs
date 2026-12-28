@@ -1,7 +1,9 @@
 using System.Text.Json;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.GlmLoop;
+using HartsyInference.LLM.Sampling;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
@@ -13,7 +15,7 @@ public sealed class GlmLoopTextDecoderTests
 {
     private const string Config = """
         {
-          "model_type": "glm_loop",
+          "model_type": "glm_loop", "eos_token_id": [10],
           "text_config": {
             "model_type": "glm_loop_text", "num_hidden_layers": 4, "loop_prelude_layers": 1,
             "loop_layers": 2, "loop_cycles": 2, "loop_coda_layers": 1, "loop_swa_window": 2,
@@ -126,12 +128,55 @@ public sealed class GlmLoopTextDecoderTests
             using GlmLoopTextDecoder mapped = GlmLoopTextDecoder.Open(path, 4);
             using Tensor logits = mapped.Forward([2, 1, 9, 5]);
             Check(logits, 0, 4);
+            CheckGeneration(path, cpu);
         }
         finally
         {
             foreach (Tensor tensor in weights.Values) tensor.Dispose();
             Directory.Delete(path, recursive: true);
         }
+    }
+
+    private static void CheckGeneration(string path, CpuBackend cpu)
+    {
+        File.WriteAllText(Path.Combine(path, "tokenizer.json"), """
+            {
+              "pre_tokenizer": {"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":true},
+              "decoder": {"type":"ByteLevel"},
+              "added_tokens": [{"content":"<end>","id":10,"special":true}],
+              "model":{"type":"BPE","vocab":{"0":0,"1":1,"2":2,"3":3,"4":4,"5":5,"6":6,"7":7,"8":8,"9":9},"merges":[]}
+            }
+            """);
+        File.WriteAllText(Path.Combine(path, "tokenizer_config.json"), """{"eos_token":"<end>"}""");
+        File.WriteAllText(Path.Combine(path, "chat_template.jinja"), "{{ messages[0].content }}");
+        using GlmLoopTextModel model = GlmLoopTextModel.Load(cpu, path, 64);
+        int[] ids = model.Template.Encode(model.Tokenizer, [new("user", "2195")], addGenerationPrompt: true);
+        Assert.Equal(new[] { 2, 1, 9, 5 }, ids);
+        TextGenerationPipeline pipeline = new(model, model.Tokenizer, model.Template);
+        GenerationResult generated = pipeline.Generate(new GenerationRequest
+        {
+            Prompt = "2195",
+            MaxTokens = 1,
+            Sampling = SamplingOptions.GreedyPreset,
+        });
+        Assert.Equal("1", generated.Text);
+        Assert.Equal(4, generated.PromptTokens);
+        using ISequenceState state = model.CreateSequenceState(new SequenceStateOptions(4));
+        using ISequenceState other = model.CreateSequenceState(new SequenceStateOptions(64));
+        using Tensor hidden = model.Prefill(new PrefillChunk(ids, 0), state);
+        using Tensor result = model.ProjectLogits(hidden, 4);
+        using Tensor flat = result.IntoShape(new TensorShape(4, 11));
+        Check(flat, 0, 4);
+
+        // Crossing the internal prefill boundary does not disturb a second sequence's rollback and next token.
+        int[] repeated = Enumerable.Repeat(ids, 9).SelectMany(static row => row).ToArray();
+        using Tensor last = model.Prefill(new PrefillChunk(repeated, 0, LastRowOnly: true), other);
+        Assert.Equal(repeated.Length, other.Length);
+        state.Truncate(3);
+        using Tensor next = model.DecodeBatch([5], [state]);
+        using Tensor final = model.ProjectLogits(next, 1);
+        using Tensor row = final.IntoShape(new TensorShape(1, 11));
+        Check(row, 3, 1);
     }
 
     [Theory]
