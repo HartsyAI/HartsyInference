@@ -105,9 +105,47 @@ The BF16 vocabulary head is projected in chunks of 2,048 rows. Keep the checkpoi
 
 The three-layer fixture exercises a dense KDA layer, routed KDA layer, routed MLA layer, BF16 embeddings and
 vocabulary projection across the chunk boundary, comparing prefill with incremental decoding. We have not run
-the complete 72-layer release or measured its token throughput. This reference has no tokenizer or prompt
-formatter, image/video inputs, padded batches, GPU support, chat API or Swarm integration. Use the release
-tokenizer and chat format separately. Million-token context and long-run numerical stability are unverified.
+the complete 72-layer release or measured its token throughput. The direct decoder consumes text IDs.
+Image/video inputs, padded batches, tools, GPU execution and Swarm integration are unsupported.
+Million-token context and long-run numerical stability are unverified.
+
+## Opting in through the engine
+
+The local text service also accepts a full release directory. The path is disabled by default. An explicit host
+budget enables it for that engine instance. The engine checks the lesser of that budget and available physical
+RAM against a 9.57 GiB working estimate including 4 GiB of headroom. This is a load check, not a hard limit
+on filesystem cache or process memory. The example below sets a 12 GiB budget. This route limits the prompt
+plus generation to 2,048 tokens.
+
+```csharp
+using HartsyInference.Engine;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Requests;
+
+string root = args[0];
+using InferenceEngine engine = new("cpu", new EngineOptions { Ling33FlashStreamingBudgetBytes = 12L << 30 });
+ModelSpec model = new() { Requested = root, Modality = Modality.Text, LocalPath = root };
+TextRequest request = new()
+{
+    Device = "cpu",
+    Messages = [new TextMessage { Role = TextRole.User, Content = "Hello" }],
+    EnableThinking = false,
+    Temperature = 0,
+    MaxTokens = 8,
+};
+TextResult response = await engine.Text.GenerateAsync(model, request);
+Console.WriteLine(response.Text);
+```
+
+Use the unmodified `config.json`, `model.safetensors.index.json`, `tokenizer.json` and `chat_template.jinja`
+from the pinned release. The service checks their SHA-256 digests and checks all 53 shard names and aggregate
+file length (566,681,940,319 bytes). It does not hash every byte of the weights. The model, tokenizer and template
+must open before the old model is evicted. Nothing is downloaded by this route.
+
+The official tokenizer and template matched Python's token IDs for the user message “Hello” with thinking
+enabled and disabled. The test also checks NFC and Chinese. The generation adapter is tested on a tiny
+hybrid checkpoint. No release-scale generated response or throughput measurement is available. Loading a
+single response can read tens of gigabytes for each generated token. Use this CPU path for validation.
 
 ## Reproducing sparse tests
 

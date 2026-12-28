@@ -1,7 +1,10 @@
 using System.Text.Json;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.ChatTemplates;
+using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Ling33Flash;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
@@ -46,6 +49,17 @@ public sealed class TextDecoderTests
             int[] prompt = [7, 4, 1, 12, 8, 10, 13, 2];
             float[] expected = decoder.Forward(prompt);
             Assert.Equal(2051, expected.Length);
+
+            using IHostReferenceTextModel model = new Ling33FlashTextModel(backend, HfQuantCheckpoint.OpenFiles([file]),
+                config.RootElement, new CharTokenizer(), new RawCompletionTemplate(), maxTokens: 8);
+            using ISequenceState state = model.Generation.CreateSequenceState(new SequenceStateOptions { MaxSequenceTokens = 8 });
+            using Tensor prefill = model.Generation.Prefill(new PrefillChunk(prompt.AsMemory(0, 7), 0), state);
+            using Tensor projected = model.Generation.ProjectLogits(prefill, 7);
+            Assert.Equal(7 * 2051, projected.ElementCount);
+            using Tensor last = model.Generation.DecodeBatch([prompt[^1]], [state]);
+            using Tensor logits = model.Generation.ProjectLogits(last, 1);
+            for (int i = 0; i < expected.Length; i++)
+                Assert.InRange(MathF.Abs(expected[i] - logits.AsReadOnlySpan<float>()[i]), 0, 1e-5f);
             Assert.True(expected.Max() > expected.Min());
             Assert.Throws<ArgumentException>(() => decoder.Forward([0]));
             decoder.Reset();

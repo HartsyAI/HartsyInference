@@ -64,6 +64,22 @@ public sealed class Ling33FlashTextDecoder : IDisposable
     /// A failed layer or cancellation discards partially advanced caches to prevent mixing different histories.</summary>
     public float[] Forward(ReadOnlySpan<int> tokens, CancellationToken cancellationToken = default)
     {
+        float[] hidden = new float[_hidden];
+        ForwardHidden(tokens, hidden, cancellationToken, lastOnly: true);
+        try
+        {
+            return Project(hidden, cancellationToken);
+        }
+        catch
+        {
+            Reset();
+            throw;
+        }
+    }
+
+    /// <summary>Writes all normalized hidden rows for the shared text generation pipeline.</summary>
+    internal void ForwardHidden(ReadOnlySpan<int> tokens, Span<float> hidden, CancellationToken cancellationToken, bool lastOnly = false)
+    {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (tokens.IsEmpty || tokens.Length > _capacity - Length)
             throw new ArgumentException("Expected at least one token fitting in the remaining context.", nameof(tokens));
@@ -101,13 +117,12 @@ public sealed class Ling33FlashTextDecoder : IDisposable
                 (input, output) = (output, input);
             }
 
-            using Tensor last = input.SliceRows(tokens.Length - 1, 1);
+            using Tensor selected = input.SliceRows(lastOnly ? tokens.Length - 1 : 0, lastOnly ? 1 : tokens.Length);
             using Tensor norm = _source.DequantizeF32("model.norm.weight");
-            using Tensor final = new(last.Shape, DType.F32);
-            _backend.RmsNorm(final, last, norm, _eps);
-            float[] logits = ProjectVocabulary(final, cancellationToken);
+            using Tensor final = new(selected.Shape, DType.F32);
+            _backend.RmsNorm(final, selected, norm, _eps);
+            final.AsReadOnlySpan<float>().CopyTo(hidden);
             Length += tokens.Length;
-            return logits;
         }
         catch
         {
@@ -148,8 +163,11 @@ public sealed class Ling33FlashTextDecoder : IDisposable
     }
 
     // Expanding the entire BF16 vocabulary head would require another 2.4 GiB.
-    private float[] ProjectVocabulary(Tensor final, CancellationToken cancellationToken)
+    internal float[] Project(ReadOnlySpan<float> hidden, CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (hidden.Length != _hidden) throw new ArgumentException("Expected a single hidden row.", nameof(hidden));
+        using Tensor final = HostMath.Tensor(hidden, 1, _hidden);
         using Tensor head = _source.Borrow("lm_head.weight");
         float[] logits = new float[_vocab];
         const int block = 2048;
