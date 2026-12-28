@@ -1,41 +1,46 @@
+using System.Diagnostics;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Cuda;
 
-/// <summary>NCCL-backed <see cref="ICollectiveComm"/>: one communicator per rank via <c>ncclCommInitAll</c> (single-process, one driving thread), collectives issued inside a NCCL group on each rank backend's compute stream, then stream-synced. Requires one DISTINCT CUDA device per rank — NCCL auto-selects the transport per pair (NVLink → PCIe P2P → SHM), so this works on the no-P2P consumer box too. Construct via <see cref="CollectiveComm.Create"/>, which falls back to <see cref="HostStagedComm"/> when NCCL is unavailable.</summary>
-public sealed unsafe class NcclComm : ICollectiveComm
+/// <summary>One driving thread for a group of distinct CUDA devices. Validate the transport before
+/// publishing the communicator. An error after publication fails the request without replaying work.</summary>
+public sealed class NcclComm : ICollectiveComm
 {
+    private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(120);
     private readonly CudaBackend[] _backends;
     private readonly nint[] _comms;
     private bool _disposed;
 
     internal NcclComm(IReadOnlyList<CudaBackend> backends)
     {
-        if (backends.Count < 2)
+        if (backends.Count < 2 || backends.Select(b => b.Device.Ordinal).Distinct().Count() != backends.Count)
         {
-            throw new ArgumentOutOfRangeException(nameof(backends), backends.Count, "A collective needs at least 2 ranks.");
+            throw new ArgumentException("NCCL needs at least two distinct CUDA devices.", nameof(backends));
         }
         _backends = [.. backends];
-        int n = _backends.Length;
-        int* devs = stackalloc int[n];
-        for (int i = 0; i < n; i++)
+        _comms = new nint[RankCount];
+        CheckStatus(NcclApi.ncclGetUniqueId(out NcclApi.NcclUniqueId id), "GetUniqueId");
+        try
         {
-            devs[i] = _backends[i].Device.Ordinal;
-            for (int j = 0; j < i; j++)
+            Group("initialization", () =>
             {
-                if (devs[j] == devs[i])
+                for (int i = 0; i < RankCount; i++)
                 {
-                    throw new ArgumentException($"NCCL requires one distinct CUDA device per rank — ordinal {devs[i]} appears twice.", nameof(backends));
+                    _backends[i].BindAmbient();
+                    NcclApi.Config config = NcclApi.Config.NonBlocking;
+                    CheckSubmission(NcclApi.ncclCommInitRankConfig(out _comms[i], RankCount, id, i, ref config), "CommInitRankConfig");
                 }
-            }
+            }, OperationTimeout, waitForStreams: false);
+            Probe();
         }
-        nint[] comms = new nint[n];
-        fixed (nint* pComms = comms)
+        catch (Exception failure)
         {
-            NcclApi.Check(NcclApi.ncclCommInitAll(pComms, n, devs), "CommInitAll");
+            Abort(failure);
+            throw;
         }
-        _comms = comms;
     }
 
     /// <inheritdoc/>
@@ -48,146 +53,252 @@ public sealed unsafe class NcclComm : ICollectiveComm
     public void AllReduceSum(IReadOnlyList<Tensor> buffers)
     {
         ThrowIfDisposed();
-        long count = ValidateUniform(buffers, RankCount, nameof(buffers));
-        NcclApi.DataType dtype = MapDtype(buffers[0].DType);
-        nuint bytes = (nuint)(count * buffers[0].DType.SizeInBytes);
-        // Op-shaped like LinearImpl: source = CopyToDevice (transient OR a cache hit — FreeDevice below
-        // skips cached pointers), result = a FRESH buffer registered via CacheActivation, so the tensor
-        // becomes device-authoritative with the normal D2H-on-host-read binding. Reducing IN PLACE into the
-        // source pointer would mutate a possibly-shared cached buffer and leave the host copy silently stale
-        // (CopyToDevice's transient path carries no writeback binding).
-        ulong[] src = new ulong[RankCount];
-        ulong[] dst = new ulong[RankCount];
-        for (int i = 0; i < RankCount; i++)
-        {
-            _backends[i].BindAmbient();
-            src[i] = GpuTransferHelper.CopyToDevice(buffers[i]);
-            dst[i] = GpuTransferHelper.AllocateDevice(bytes);
-        }
-        NcclApi.Check(NcclApi.ncclGroupStart(), "GroupStart");
-        for (int i = 0; i < RankCount; i++)
-        {
-            NcclApi.Check(NcclApi.ncclAllReduce(src[i], dst[i], (nuint)count, dtype, NcclApi.RedOp.Sum, _comms[i], _backends[i].Stream.Handle), "AllReduce");
-        }
-        NcclApi.Check(NcclApi.ncclGroupEnd(), "GroupEnd");
-        for (int i = 0; i < RankCount; i++)
-        {
-            _backends[i].BindAmbient();
-            GpuTransferHelper.FreeDevice(src[i]);
-            GpuTransferHelper.CacheActivation(buffers[i], dst[i], bytes);
-        }
-        SyncAll();
+        CollectiveLayout.ValidateUniform(buffers, RankCount, nameof(buffers));
+        Exchange(buffers, buffers, null, OperationTimeout, reduce: true);
     }
 
     /// <inheritdoc/>
     public void AllGather(IReadOnlyList<Tensor> sendBuffers, IReadOnlyList<Tensor> recvBuffers)
     {
         ThrowIfDisposed();
-        long count = ValidateUniform(sendBuffers, RankCount, nameof(sendBuffers));
-        long recvCount = ValidateUniform(recvBuffers, RankCount, nameof(recvBuffers));
-        if (recvCount != count * RankCount)
-        {
-            throw new ArgumentException($"AllGather recv buffers must hold sendCount×ranks elements ({count}×{RankCount}), got {recvCount}.", nameof(recvBuffers));
-        }
-        NcclApi.DataType dtype = MapDtype(sendBuffers[0].DType);
-        nuint recvBytes = (nuint)(recvCount * recvBuffers[0].DType.SizeInBytes);
-        ulong[] sendPtrs = new ulong[RankCount];
-        ulong[] recvPtrs = new ulong[RankCount];
-        for (int i = 0; i < RankCount; i++)
-        {
-            _backends[i].BindAmbient();
-            sendPtrs[i] = GpuTransferHelper.CopyToDevice(sendBuffers[i]);
-            // Recv is a pure OUTPUT: allocate fresh, never upload its (meaningless) host contents.
-            recvPtrs[i] = GpuTransferHelper.AllocateDevice(recvBytes);
-        }
-        NcclApi.Check(NcclApi.ncclGroupStart(), "GroupStart");
-        for (int i = 0; i < RankCount; i++)
-        {
-            NcclApi.Check(NcclApi.ncclAllGather(sendPtrs[i], recvPtrs[i], (nuint)count, dtype, _comms[i], _backends[i].Stream.Handle), "AllGather");
-        }
-        NcclApi.Check(NcclApi.ncclGroupEnd(), "GroupEnd");
-        for (int i = 0; i < RankCount; i++)
-        {
-            _backends[i].BindAmbient();
-            GpuTransferHelper.FreeDevice(sendPtrs[i]);
-            GpuTransferHelper.CacheActivation(recvBuffers[i], recvPtrs[i], recvBytes);
-        }
-        SyncAll();
+        CollectiveLayout.ValidateGather(sendBuffers, recvBuffers, RankCount);
+        Exchange(sendBuffers, recvBuffers, null, OperationTimeout);
     }
 
     /// <inheritdoc/>
-    /// <remarks>NCCL has no all-to-all call: each ordered pair (i, j) is one grouped send on rank i's communicator and one receive on
-    /// rank j's, skipped when its count is zero. Both sides read the same counts matrix, so the pairs always match.</remarks>
     public void AllToAll(IReadOnlyList<Tensor> sendBuffers, IReadOnlyList<Tensor> recvBuffers, long[,] elementCounts)
     {
-        // TODO(kimi): NCCL AllToAll is not run on GPU. Finish it by running the grouped send and receive pairs on a multi-GPU box and checking the
-        // result against HostStagedComm.
         ThrowIfDisposed();
         AllToAllLayout.Validate(RankCount, sendBuffers, recvBuffers, elementCounts);
-        DType dtype = sendBuffers[0].DType;
-        NcclApi.DataType ncclType = MapDtype(dtype);
-        ulong size = (ulong)dtype.SizeInBytes;
+        Exchange(sendBuffers, recvBuffers, elementCounts, OperationTimeout);
+    }
+
+    private void Probe()
+    {
+        // NCCL can defer transport setup until the first collective. Exercise the same streams,
+        // allocator and readback path as a model before returning this communicator to the caller.
+        Tensor[] values = new Tensor[RankCount];
+        try
+        {
+            for (int i = 0; i < RankCount; i++)
+            {
+                values[i] = new Tensor(new TensorShape(1), DType.F32);
+                values[i].AsSpan<float>()[0] = i + 1;
+            }
+            Exchange(values, values, null, ProbeTimeout, reduce: true);
+            float expected = RankCount * (RankCount + 1) / 2f;
+            for (int i = 0; i < RankCount; i++)
+            {
+                if (values[i].AsReadOnlySpan<float>()[0] != expected)
+                {
+                    throw new TransportException($"NCCL transport probe returned an incorrect reduction on rank {i}.");
+                }
+            }
+        }
+        finally
+        {
+            foreach (Tensor tensor in values) tensor?.Dispose();
+        }
+    }
+
+    private void Exchange(IReadOnlyList<Tensor> send, IReadOnlyList<Tensor> receive, long[,]? counts, TimeSpan timeout, bool reduce = false)
+    {
+        NcclApi.DataType dtype = MapDtype(send[0].DType);
         ulong[] src = new ulong[RankCount];
         ulong[] dst = new ulong[RankCount];
-        for (int i = 0; i < RankCount; i++)
+        nuint[] sizes = new nuint[RankCount];
+        string operation = counts is not null ? "AllToAll" : reduce ? "AllReduce" : "AllGather";
+        try
         {
-            _backends[i].BindAmbient();
-            src[i] = GpuTransferHelper.CopyToDevice(sendBuffers[i]);
-            // Each receive buffer is a fresh output sized to its whole tensor, zeroed past the exchange like the host transport.
-            nuint recvBytes = (nuint)(recvBuffers[i].ElementCount * dtype.SizeInBytes);
-            dst[i] = GpuTransferHelper.AllocateDevice(recvBytes);
-            CudaDriverApi.cuMemsetD8Async(dst[i], 0, recvBytes, _backends[i].Stream.Handle).ThrowOnError();
-        }
-        NcclApi.Check(NcclApi.ncclGroupStart(), "GroupStart");
-        for (int i = 0; i < RankCount; i++)
-        {
-            for (int j = 0; j < RankCount; j++)
+            for (int i = 0; i < RankCount; i++)
             {
-                long count = elementCounts[i, j];
-                if (count == 0)
+                _backends[i].BindAmbient();
+                src[i] = GpuTransferHelper.CopyToDevice(send[i]);
+                sizes[i] = checked((nuint)(receive[i].ElementCount * receive[i].DType.SizeInBytes));
+                dst[i] = GpuTransferHelper.AllocateDevice(sizes[i]);
+                if (counts is not null)
                 {
-                    continue;
+                    CudaDriverApi.cuMemsetD8Async(dst[i], 0, sizes[i], _backends[i].Stream.Handle).ThrowOnError();
                 }
-                ulong sendPtr = src[i] + (ulong)AllToAllLayout.SendOffset(elementCounts, i, j) * size;
-                ulong recvPtr = dst[j] + (ulong)AllToAllLayout.RecvOffset(elementCounts, i, j) * size;
-                NcclApi.Check(NcclApi.ncclSend(sendPtr, (nuint)count, ncclType, j, _comms[i], _backends[i].Stream.Handle), "Send");
-                NcclApi.Check(NcclApi.ncclRecv(recvPtr, (nuint)count, ncclType, i, _comms[j], _backends[j].Stream.Handle), "Recv");
             }
-        }
-        NcclApi.Check(NcclApi.ncclGroupEnd(), "GroupEnd");
-        for (int i = 0; i < RankCount; i++)
-        {
-            _backends[i].BindAmbient();
-            GpuTransferHelper.FreeDevice(src[i]);
-            GpuTransferHelper.CacheActivation(recvBuffers[i], dst[i], (nuint)(recvBuffers[i].ElementCount * dtype.SizeInBytes));
-        }
-        SyncAll();
-    }
-
-    private void SyncAll()
-    {
-        foreach (CudaBackend backend in _backends)
-        {
-            backend.Sync();
-        }
-    }
-
-    private static long ValidateUniform(IReadOnlyList<Tensor> tensors, int ranks, string name)
-    {
-        if (tensors.Count != ranks)
-        {
-            throw new ArgumentException($"Expected one tensor per rank ({ranks}), got {tensors.Count}.", name);
-        }
-        long count = tensors[0].ElementCount;
-        DType dtype = tensors[0].DType;
-        foreach (Tensor t in tensors)
-        {
-            if (t.ElementCount != count || t.DType != dtype)
+            Group(operation, () =>
             {
-                throw new ArgumentException($"All ranks' tensors must share element count and dtype (expected {count}×{dtype}, got {t.ElementCount}×{t.DType}).", name);
+                for (int i = 0; i < RankCount; i++)
+                {
+                    _backends[i].BindAmbient();
+                    if (counts is not null)
+                    {
+                        EnqueuePairs(i, counts, src[i], dst[i], dtype, (ulong)send[i].DType.SizeInBytes);
+                        continue;
+                    }
+                    nuint count = (nuint)send[i].ElementCount;
+                    nint stream = _backends[i].Stream.Handle;
+                    int status = reduce
+                        ? NcclApi.ncclAllReduce(src[i], dst[i], count, dtype, NcclApi.RedOp.Sum, _comms[i], stream)
+                        : NcclApi.ncclAllGather(src[i], dst[i], count, dtype, _comms[i], stream);
+                    CheckSubmission(status, operation);
+                }
+            }, timeout, waitForStreams: true);
+
+            // A cached input can alias another tensor. Publish fresh outputs only after *all*
+            // ranks finish. Clear transferred pointers so rollback cannot free them twice.
+            for (int i = 0; i < RankCount; i++)
+            {
+                _backends[i].BindAmbient();
+                GpuTransferHelper.FreeDevice(src[i]);
+                src[i] = 0;
+                GpuTransferHelper.CacheActivation(receive[i], dst[i], sizes[i]);
+                dst[i] = 0;
             }
         }
-        return count;
+        catch (Exception failure)
+        {
+            // Visit the remaining ranks even after a device fault. An incomplete cleanup
+            // prevents the factory from reusing the backends for a fallback.
+            ReleaseRanks(RankCount, failure, i =>
+            {
+                if (dst[i] == 0 && src[i] == 0) return;
+                _backends[i].BindAmbient();
+                try
+                {
+                    GpuTransferHelper.FreeDevice(dst[i]);
+                }
+                finally
+                {
+                    GpuTransferHelper.FreeDevice(src[i]);
+                }
+            });
+            throw;
+        }
+    }
+
+    private void EnqueuePairs(int i, long[,] counts, ulong src, ulong dst, NcclApi.DataType dtype, ulong size)
+    {
+        nint stream = _backends[i].Stream.Handle;
+        for (int j = 0; j < RankCount; j++)
+        {
+            if (counts[i, j] != 0)
+            {
+                ulong ptr = src + (ulong)AllToAllLayout.SendOffset(counts, i, j) * size;
+                CheckSubmission(NcclApi.ncclSend(ptr, (nuint)counts[i, j], dtype, j, _comms[i], stream), "Send");
+            }
+            if (counts[j, i] != 0)
+            {
+                ulong ptr = dst + (ulong)AllToAllLayout.RecvOffset(counts, j, i) * size;
+                CheckSubmission(NcclApi.ncclRecv(ptr, (nuint)counts[j, i], dtype, j, _comms[i], stream), "Recv");
+            }
+        }
+    }
+
+    private void Group(string operation, Action enqueue, TimeSpan timeout, bool waitForStreams)
+    {
+        try
+        {
+            CheckStatus(NcclApi.ncclGroupStart(), "GroupStart");
+            int status;
+            try
+            {
+                enqueue();
+            }
+            finally
+            {
+                // Group state is thread-local. Always balance a successful start, even on a partial submission.
+                status = NcclApi.ncclGroupEnd();
+            }
+            CheckSubmission(status, "GroupEnd");
+            WaitForGroup(operation, RankCount, timeout, ReadStatus, waitForStreams ? StreamComplete : null);
+        }
+        catch (Exception failure)
+        {
+            Abort(failure);
+            throw;
+        }
+    }
+
+    internal static void WaitForGroup(string operation, int ranks, TimeSpan timeout, Func<int, int> readStatus, Func<int, bool>? streamComplete)
+    {
+        long start = Stopwatch.GetTimestamp();
+        SpinWait wait = new();
+        while (true)
+        {
+            // A nonblocking GroupEnd can return before kernels have been enqueued. No CUDA
+            // stream calls are safe until every communicator reports successful submission.
+            int pending = -1;
+            for (int i = 0; i < ranks; i++)
+            {
+                int status = readStatus(i);
+                if (status == NcclApi.InProgress) pending = i;
+                else CheckStatus(status, operation);
+            }
+            if (pending < 0 && streamComplete is not null)
+            {
+                for (int i = 0; i < ranks; i++)
+                {
+                    if (!streamComplete(i)) pending = i;
+                }
+            }
+            if (pending < 0) return;
+            if (Stopwatch.GetElapsedTime(start) >= timeout)
+            {
+                throw new TimeoutException($"NCCL {operation} timed out after {timeout.TotalSeconds:g} s waiting for rank {pending}.");
+            }
+            wait.SpinOnce();
+        }
+    }
+
+    internal sealed class TransportException(string message) : Exception(message);
+
+    private static void CheckStatus(int status, string operation)
+    {
+        if (status == NcclApi.Success) return;
+        // ncclUnhandledCudaError may indicate a poisoned device. Preserve it as a CUDA
+        // failure instead of treating it as an unavailable transport.
+        if (status == NcclApi.UnhandledCudaError) NcclApi.Check(status, operation);
+        throw new TransportException($"NCCL {operation} failed. {NcclApi.ErrorString(status)}");
+    }
+
+    private static void CheckSubmission(int status, string operation)
+    {
+        if (status != NcclApi.InProgress) CheckStatus(status, operation);
+    }
+
+    private int ReadStatus(int i)
+    {
+        CheckStatus(NcclApi.ncclCommGetAsyncError(_comms[i], out int status), "CommGetAsyncError");
+        return status;
+    }
+
+    private bool StreamComplete(int i)
+    {
+        _backends[i].BindAmbient();
+        return _backends[i].Stream.IsComplete();
+    }
+
+    private void Abort(Exception failure)
+    {
+        if (_disposed) return;
+        _disposed = true;
+        ReleaseRanks(RankCount, failure, i =>
+        {
+            if (_comms[i] != 0) CheckStatus(NcclApi.ncclCommAbort(_comms[i]), "CommAbort");
+        });
+    }
+
+    internal static void ReleaseRanks(int ranks, Exception failure, Action<int> release)
+    {
+        List<Exception>? errors = null;
+        for (int i = ranks - 1; i >= 0; i--)
+        {
+            try
+            {
+                release(i);
+            }
+            catch (Exception error)
+            {
+                (errors ??= [failure]).Add(error);
+            }
+        }
+        if (errors is not null) throw new AggregateException("NCCL cleanup failed.", errors);
     }
 
     private static NcclApi.DataType MapDtype(DType dtype)

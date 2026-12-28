@@ -43,6 +43,14 @@ public static class CollectiveComm
         {
             fallbackReason = "libnccl not resolvable (set paths.ncclDir or place libnccl.so.2 in a probe dir)";
         }
+        if (fallbackReason is null && NcclApi.Version < NcclApi.MinimumVersion)
+        {
+            fallbackReason = "the nonblocking NCCL transport requires NCCL 2.18.3 or newer";
+        }
+        if (fallbackReason is null && Environment.GetEnvironmentVariable("NCCL_COMM_BLOCKING") == "1")
+        {
+            fallbackReason = "NCCL_COMM_BLOCKING=1 disables nonblocking transport checks";
+        }
         if (fallbackReason is null)
         {
             try
@@ -52,14 +60,36 @@ public static class CollectiveComm
                 Logs.Info($"[Collective] transport=nccl version={v / 10000}.{v % 10000 / 100}.{v % 100} ranks={backends.Count}");
                 return comm;
             }
-            catch (Exception ex)
+            catch (Exception ex) when (CanStageAfter(ex))
             {
-                fallbackReason = $"NCCL init failed: {ex.Message}";
+                // Abort has succeeded for every initialized rank. Do not hand the same backend
+                // to a model if a CUDA stream is still busy or reports a driver failure.
+                EnsureReady(ex, cuda.Count, i =>
+                {
+                    cuda[i].BindAmbient();
+                    return cuda[i].Stream.IsComplete();
+                });
+                fallbackReason = $"NCCL setup failed. {ex.Message} Staging through host RAM may reduce throughput.";
             }
         }
         string message = $"[Collective] transport=host-staged ranks={backends.Count} ({fallbackReason})";
         if (cuda.Count == backends.Count) Logs.Warning(message);
         else Logs.Info(message);
         return new HostStagedComm(backends.Count);
+    }
+
+    internal static bool CanStageAfter(Exception failure) =>
+        failure is NcclComm.TransportException or TimeoutException or EntryPointNotFoundException or DllNotFoundException;
+
+    internal static void EnsureReady(Exception failure, int ranks, Func<int, bool> streamComplete)
+    {
+        try
+        {
+            NcclComm.WaitForGroup("stream recovery", ranks, TimeSpan.FromSeconds(3), _ => NcclApi.Success, streamComplete);
+        }
+        catch (Exception error)
+        {
+            throw new AggregateException("Cannot reuse CUDA streams after NCCL setup failed.", failure, error);
+        }
     }
 }
