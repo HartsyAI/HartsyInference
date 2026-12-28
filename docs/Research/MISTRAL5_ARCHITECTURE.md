@@ -75,6 +75,16 @@ the 128-wide FP8 indexer round trip and a contiguous F32 main K/V cache. The off
 C# first inference was 180.38 ms with 151.23/313.79 ms warm median/p95. PyTorch first was 71.15 ms and warm
 38.74/66.00 ms with pre-expanded weights. Process peak was 179.7 MiB.
 
-The model entry points, text decoding, Tekken integration, image tower, FP8 main cache, MoE residual scheduling and the embedded
+Nano slot 5's shortcut MoE also ran with the original selected MXFP4 tensors. The ten selected ids were
+507, 510, 471, 312, 76, 283, 12, 285, 156 and 117. C# matched 3,072 PyTorch output values to 3.338e-6 maximum
+error and 7.56e-7 relative L2. First inference took 362.24 ms and the 20 warm repeats took 196.18/271.64 ms
+median/p95. PyTorch cached its decompressed matrices and took 24.53 ms first and 19.82/23.78 ms warm.
+Process peak was 247.0 MiB. The CPU reference uses F32 expert activations.
+
+The low-level CPU decoder accepts token IDs and combines the trained-layout block components, final
+wide readout and tiled vocabulary projection. A synthetic two-block fixture returned all 36 expected
+PyTorch logits within 1.073e-6, with identical batched and incremental output. The full release was not loaded.
+
+The engine text-service entry point, Tekken integration, image tower, FP8 main cache and the embedded
 MTP drafter remain open. The trained Flash GDP mixer still needs parity on Flash weights. Neither release is
 advertised as runnable.

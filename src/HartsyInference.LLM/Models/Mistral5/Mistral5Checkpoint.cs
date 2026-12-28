@@ -35,6 +35,48 @@ public sealed class Mistral5Checkpoint : IDisposable
         return new(config, weights);
     }
 
+    /// <summary>Estimates memory for widened non-expert weights, mapped vocabulary matrices, caches and peak decoder scratch.</summary>
+    public long EstimateHostBytes(int capacity, int maxChunk)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(capacity, Config.ContextLength);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxChunk);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(maxChunk, capacity);
+        checked
+        {
+            long weights = 0;
+            foreach ((string name, TensorLocation location) in _weights.Inventory)
+            {
+                if (name.StartsWith("layers.", StringComparison.Ordinal) && !name.Contains(".experts.", StringComparison.Ordinal))
+                    weights += location.Shape.ElementCount * sizeof(float);
+                else if (name is "tok_embeddings.weight" or "mm_embeddings.tok_embeddings.weight" or "output.weight")
+                    weights += location.ByteLength;
+            }
+
+            long cache = 0;
+            foreach (Mistral5Block block in Config.Blocks)
+            {
+                if (block.UsesDeltaProduct)
+                {
+                    long recurrence = (long)Config.DeltaValueHeads * Config.DeltaValueHeadSize * Config.DeltaQueryHeadSize;
+                    long history = (Config.DeltaConvolutionSize - 1L)
+                        * ((long)Config.DeltaQueryHeads * Config.DeltaQueryHeadSize * (1 + Config.DeltaUpdates)
+                            + (long)Config.DeltaValueHeads * Config.DeltaValueHeadSize * Config.DeltaUpdates);
+                    cache += recurrence + history;
+                }
+                else
+                {
+                    cache += capacity * (2L * Config.KvHeads * Config.AttentionHeadSize + Config.IndexHeadSize);
+                }
+            }
+
+            long scratch = (long)Config.HiddenSize * Math.Max(Config.DenseIntermediateSize, 4096)
+                + (long)maxChunk * (Config.VocabularySize + Config.DenseIntermediateSize + 12L * Config.HiddenSize)
+                + capacity * (2L * Config.KvHeads * Config.AttentionHeadSize + Config.IndexHeadSize + 1);
+            return weights + (cache + scratch) * sizeof(float);
+        }
+    }
+
     /// <summary>Checks the local inventory without reading tensor data.</summary>
     internal bool Contains(string name) => _weights.Inventory.ContainsKey(name);
 

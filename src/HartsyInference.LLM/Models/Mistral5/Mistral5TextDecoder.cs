@@ -1,0 +1,149 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Host;
+using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Transformer;
+
+namespace HartsyInference.LLM.Models.Mistral5;
+
+/// <summary>Local CPU text decoder for one Mistral 5 sequence, from token IDs to logits.</summary>
+public sealed class Mistral5TextDecoder : IDisposable
+{
+    private readonly IBackend _backend;
+    private readonly Mistral5Config _config;
+    private readonly List<IDisposable> _owned = [];
+    private readonly Mistral5DecoderBlock[] _blocks;
+    private readonly Mistral5WideResidual _readout;
+    private readonly Tensor _embedding, _head, _norm;
+    private readonly int _capacity, _maxChunk;
+    private bool _disposed, _needsReset;
+
+    /// <summary>Number of tokens successfully appended since the last reset.</summary>
+    public int Length { get; private set; }
+
+    /// <summary>Loads the decoder on its caller-owned CPU backend and borrows the open local checkpoint.</summary>
+    public Mistral5TextDecoder(IBackend backend, Mistral5Checkpoint checkpoint, int capacity, int maxChunk, long hostBudgetBytes,
+        CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(hostBudgetBytes);
+        if (backend.Device != DeviceKind.Cpu)
+            throw new NotSupportedException("The Mistral 5 reference decoder currently requires a CPU backend.");
+        long estimated = checkpoint.EstimateHostBytes(capacity, maxChunk);
+        if (estimated > hostBudgetBytes)
+            throw new InvalidOperationException($"The Mistral 5 CPU decoder needs an estimated {estimated} bytes for this context and chunk.");
+
+        _backend = backend;
+        _config = checkpoint.Config;
+        _capacity = capacity;
+        _maxChunk = maxChunk;
+        _blocks = new Mistral5DecoderBlock[_config.Blocks.Count];
+        cancel.ThrowIfCancellationRequested();
+        try
+        {
+            string embedding = checkpoint.Contains("tok_embeddings.weight") ? "tok_embeddings.weight" : "mm_embeddings.tok_embeddings.weight";
+            TensorShape matrix = new(_config.VocabularySize, _config.HiddenSize);
+            _embedding = Read(checkpoint, embedding, matrix);
+            _head = Read(checkpoint, "output.weight", matrix);
+            using Tensor gamma = Read(checkpoint, "norm.weight", new TensorShape(_config.HiddenSize));
+            _norm = Own(gamma.CastTo(DType.F32));
+            _readout = Mistral5WideResidual.LoadReadout(checkpoint, "wide_residual_readout.read_logit");
+            for (int i = 0; i < _blocks.Length; i++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                _blocks[i] = Own(new Mistral5DecoderBlock(backend, checkpoint, i, capacity));
+            }
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Appends a chunk and returns caller-owned logits [tokens, vocabulary]. Reset after an interrupted append.</summary>
+    public Tensor Forward(ReadOnlySpan<int> tokens, CancellationToken cancel = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        cancel.ThrowIfCancellationRequested();
+        if (_needsReset)
+            throw new InvalidOperationException("Reset the Mistral 5 sequence after a failed append.");
+        if (tokens.IsEmpty || tokens.Length > _maxChunk || tokens.Length > _capacity - Length)
+            throw new ArgumentException("Token chunk exceeds the planned chunk size or remaining context.", nameof(tokens));
+        foreach (int token in tokens)
+            if ((uint)token >= (uint)_config.VocabularySize)
+                throw new ArgumentOutOfRangeException(nameof(tokens), "The token is outside the Mistral 5 vocabulary.");
+
+        int dim = _config.HiddenSize;
+        TensorShape rows = new(tokens.Length, dim);
+        using Tensor embed = new(rows, DType.F32);
+        using Tensor indices = IndexTensor.Rows(tokens);
+        RowIndexReference.Gather(embed, _embedding, indices);
+        using Tensor streams = new(new TensorShape(_config.ResidualStreams, tokens.Length, dim), DType.F32);
+        using Tensor flat = streams.Reshape(new TensorShape((long)_config.ResidualStreams * tokens.Length, dim));
+        for (int i = 0; i < _config.ResidualStreams; i++)
+        {
+            using Tensor stream = flat.SliceRows((long)i * tokens.Length, tokens.Length);
+            _backend.CopyTo(stream, embed);
+        }
+
+        Tensor logits = new(new TensorShape(tokens.Length, _config.VocabularySize), DType.F32);
+        try
+        {
+            _needsReset = true;
+            foreach (Mistral5DecoderBlock block in _blocks)
+            {
+                cancel.ThrowIfCancellationRequested();
+                block.Forward(streams);
+            }
+
+            using Tensor scratch = new(rows, DType.F32);
+            _readout.Read(_backend, embed, streams, scratch);
+            _backend.RmsNorm(embed, embed, _norm, _config.NormEpsilon);
+            ProjectionOps.ProjectHostHead(_backend, logits, embed, _head, windowRows: 4096, cancel);
+            cancel.ThrowIfCancellationRequested();
+            Length += tokens.Length;
+            _needsReset = false;
+            return logits;
+        }
+        catch
+        {
+            logits.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Clears the sequence state for a new request.</summary>
+    public void Reset()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        foreach (Mistral5DecoderBlock block in _blocks)
+            block.Reset();
+        Length = 0;
+        _needsReset = false;
+    }
+
+    private Tensor Read(Mistral5Checkpoint checkpoint, string name, TensorShape shape)
+    {
+        Tensor mapped = checkpoint.GetTensor(name);
+        if (mapped.Shape == shape && (mapped.DType == DType.BF16 || mapped.DType == DType.F32))
+            return Own(mapped);
+        mapped.Dispose();
+        throw new InvalidDataException($"Mistral 5 tensor '{name}' must be BF16 or F32 {shape}.");
+    }
+
+    private T Own<T>(T value) where T : IDisposable
+    {
+        _owned.Add(value);
+        return value;
+    }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        foreach (IDisposable value in _owned)
+            value.Dispose();
+    }
+}

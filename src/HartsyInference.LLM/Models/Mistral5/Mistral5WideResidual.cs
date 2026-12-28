@@ -34,6 +34,16 @@ public sealed class Mistral5WideResidual
         return new(read, write, retain);
     }
 
+    /// <summary>Loads a residual readout, including shortcut and final reads without a writer.</summary>
+    public static Mistral5WideResidual LoadReadout(Mistral5Checkpoint checkpoint, string key)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        float[] read = LoadCoefficients(checkpoint, key, checkpoint.Config.ResidualStreams);
+        for (int i = 0; i < read.Length; i++)
+            read[i] = Sigmoid(read[i]);
+        return new(read, [], []);
+    }
+
     /// <summary>Reduces streams [stream, tokens, hidden] into [tokens, hidden] using the learned read factors.</summary>
     public void Read(IBackend backend, Tensor output, Tensor streams, Tensor scratch)
     {
@@ -53,6 +63,8 @@ public sealed class Mistral5WideResidual
     /// <summary>Applies one retained residual and per-stream write factor to each stream in place.</summary>
     public void Write(IBackend backend, Tensor streams, Tensor update, Tensor scratch)
     {
+        if (_write.Length == 0)
+            throw new InvalidOperationException("The selected Mistral 5 readout has no residual writer.");
         Validate(backend, update, streams, scratch);
         long tokens = update.Shape[0];
         using Tensor flat = streams.Reshape(new TensorShape(_write.Length * tokens, update.Shape[1]));
