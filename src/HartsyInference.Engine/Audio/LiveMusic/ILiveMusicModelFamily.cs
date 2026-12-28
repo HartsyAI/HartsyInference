@@ -16,6 +16,9 @@ internal interface ILiveMusicModelFamily
     /// <summary>Bytes of the weights the backend will hold, for the switch check; zero when unknown.</summary>
     long EstimateWeightBytes(string folder);
 
+    /// <summary>Private allocations and device preload bytes from local headers. Null means unprofiled.</summary>
+    AudioLoadProfile? ReadProfile(string folder) => null;
+
     /// <summary>Loads the model in <paramref name="folder"/>; its weights stay on <paramref name="backend"/> until it is disposed.</summary>
-    ILiveMusicRunner Load(string folder, IBackend backend);
+    ILiveMusicRunner Load(string folder, IBackend backend, AudioHostWindow window);
 }

@@ -330,7 +330,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         }
         if (request.Voice is not null && spec.Modality != Modality.Speech)
             throw new ArgumentException("Voice is only available for speech previews.");
-        if (spec.Modality is Modality.LiveMusic or Modality.VoiceConvert or Modality.Signal or Modality.Decision
+        if (spec.Modality is Modality.VoiceConvert or Modality.Signal or Modality.Decision
             or Modality.World or Modality.Restore)
         {
             return new MemoryFit
@@ -339,13 +339,15 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 Reason = PrimaryModelAdmission.MissingProfile(spec.Modality),
             };
         }
-        if (spec.Modality == Modality.Fx)
+        if (spec.Modality is Modality.Fx or Modality.LiveMusic)
         {
             if (request.Batch != 1 || request.Width != 1 || request.Height != 1 || request.Frames.HasValue
                 || request.Duration.HasValue || request.CfgScale.HasValue || request.Diarization || request.Text is not null
                 || request.VideoSwapModel is not null || request.GridResolution != 0 || request.Vram is not null)
-                throw new ArgumentException("Audio effect previews accept a single local checkpoint and memory policy.");
-            return _engine.FxInternal.PreviewMemory(spec, request.Memory, PreviewTier(null));
+                throw new ArgumentException("Audio effect and live music previews accept a single local checkpoint and memory policy.");
+            return spec.Modality == Modality.Fx
+                ? _engine.FxInternal.PreviewMemory(spec, request.Memory, PreviewTier(null))
+                : _engine.LiveMusicInternal.PreviewMemory(spec, request.Memory, PreviewTier(null));
         }
         if (spec.Modality == Modality.Speech)
         {

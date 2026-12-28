@@ -1,3 +1,6 @@
+using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.SafeTensors;
+
 namespace HartsyInference.Audio.Models.MagentaRt;
 
 /// <summary>The tensor names and shapes of a Magenta RT depthformer checkpoint (<c>params/depthformer/…</c> of upstream's
@@ -57,6 +60,32 @@ public static class MagentaDepthformerCheckpoint
             AddFeedForward(shapes, DepthLayer(i) + "ffn/", config.Depth);
         }
         return shapes;
+    }
+
+    /// <summary>Projections are transposed or flattened into private tensors at their stored width.
+    /// Vectors and host tables borrow F32 or widen to it. Only the three host tables skip preload.</summary>
+    internal static (long PrivateBytes, long PreloadBytes) WeightBytes(MagentaDepthformerConfig config,
+        IReadOnlyDictionary<string, SafeTensorDescriptor> tensors)
+    {
+        long owned = 0, preload = 0;
+        foreach ((string name, long[] shape) in ExpectedShapes(config))
+        {
+            if (!tensors.TryGetValue(name, out SafeTensorDescriptor? entry) || entry.Shape != new TensorShape(shape)
+                || entry.ByteLength != Tensor.ComputeByteSize(entry.Shape, entry.DType))
+                throw new InvalidDataException($"Missing or incomplete Magenta depthformer tensor '{name}'.");
+            RequireSupported(name, entry.DType);
+            bool kernel = name.EndsWith("/kernel", StringComparison.Ordinal);
+            long bytes = kernel ? entry.ByteLength : checked(entry.Shape.ElementCount * sizeof(float));
+            if (kernel || entry.DType != DType.F32) owned = checked(owned + bytes);
+            if (name is not (StyleTable or RegularTable or DecoderTable)) preload = checked(preload + bytes);
+        }
+        return (owned, preload);
+    }
+
+    internal static void RequireSupported(string name, DType type)
+    {
+        if (type != DType.F32 && type != DType.BF16 && type != DType.F16)
+            throw new NotSupportedException($"'{name}' is {type}. The depthformer reads F32, BF16 or F16 tensors.");
     }
 
     private static void AddAttention(Dictionary<string, long[]> shapes, string prefix, MagentaStackSpec spec, bool sinks)

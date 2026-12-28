@@ -1,7 +1,10 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Audio.LiveMusic;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Services;
@@ -24,17 +27,77 @@ public sealed class LiveMusicService : ILiveMusicService
     }
 
     /// <inheritdoc/>
-    public async Task<ILiveMusicSession> OpenAsync(ModelSpec spec, LiveMusicRequest request, CancellationToken cancel = default)
+    public void Validate(ModelSpec spec, LiveMusicRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        _ = Resolve(spec, request.Memory);
+    }
+
+    private (ILiveMusicModelFamily Family, MemoryPolicy Memory) Resolve(ModelSpec spec, MemoryPolicy? requested)
     {
         ArgumentNullException.ThrowIfNull(spec);
-        ArgumentNullException.ThrowIfNull(request);
         ILiveMusicModelFamily family = _families.FirstOrDefault(f => f.Handles(spec))
             ?? throw new NotSupportedException($"'{spec.Requested}' is not a live music model.");
+        MemoryPolicy memory = _engine.ResolvePrimaryMemory(requested);
+        AudioPlacement.Validate(_engine, memory, supportsLayerSharding: false);
+        if (memory.Retention == "unload")
+            throw new NotSupportedException("A live music session pins its runner. Use automatic retention or keep.");
+        return (family, memory);
+    }
+
+    // The decoder opens its causal histories on the executing backend. Device state is outside the host minimum.
+    private AudioHostWindow Window(bool gpu) => new(_engine.HostMemoryProbe,
+        profile => profile.SessionHost(gpu), supportsGpu: true);
+
+    internal MemoryFit PreviewMemory(ModelSpec spec, MemoryPolicy? requested, VramTier tier)
+    {
+        MemoryFit Unknown(string reason) => new() { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Reason = reason };
+        try
+        {
+            (ILiveMusicModelFamily family, MemoryPolicy memory) = Resolve(spec, requested);
+            string folder = family.ResolveFolder(spec);
+            bool gpu = _engine.PrimaryIsGpu;
+            string device = gpu ? BackendFactory.CanonicalDeviceKey(_engine.PlacementSelector) : "cpu";
+            using AudioHostWindow window = Window(gpu);
+            AudioRuntime runtime = _engine.AudioRuntime;
+            AudioJob job = new(runtime.LiveMusic, folder)
+            {
+                Memory = memory, ReadProfile = () => family.ReadProfile(folder), HostWindow = window,
+            };
+            if (runtime.PreviewWeights(job, out AudioLoadProfile? profile, out long reclaimable) is not { } state)
+                return Unknown("Audio is busy. Preview again after the current request finishes.");
+            if (profile is null)
+                return Unknown(PrimaryModelAdmission.MissingProfile(Modality.LiveMusic));
+
+            string source = state.Cached ? "Cached" : "Cold";
+            string reason = $"{source} LiveMusic on {device} needs at least {MemoryReservation.Size(profile.RequiredHostBytes(state.Cached))} "
+                + "additional private RAM at open. Text style processing, attention cache growth and waveform buffers are outside this minimum.";
+            if (gpu) reason += $" Preload candidates total {MemoryReservation.Size(profile.DeviceWeightBytes)}. The GPU peak is unknown.";
+            return AudioHostPreview.Assess("live-music", profile, state.Cached, reclaimable, _engine.HostMemoryProbe(), tier,
+                reason, device: device);
+        }
+        catch (NotSupportedException error)
+        {
+            return Unknown(error.Message);
+        }
+        catch (Exception error) when (error is HartsyInferenceException or InvalidDataException or IOException or UnauthorizedAccessException)
+        {
+            return Unknown("LiveMusic needs a readable local checkpoint and decoder with matching tensor tables.");
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task<ILiveMusicSession> OpenAsync(ModelSpec spec, LiveMusicRequest request, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        cancel.ThrowIfCancellationRequested();
+        (ILiveMusicModelFamily family, MemoryPolicy memory) = Resolve(spec, request.Memory);
         string folder = family.ResolveFolder(spec);
         AudioRuntime runtime = _engine.AudioRuntime;
         IBackend backend = _engine.Backend;
+        AudioHostWindow window = Window(backend.Device.IsGpu);
         return await runtime.OpenLeaseAsync(backend, runtime.LiveMusic, folder,
-            ct => Task.Run(() => family.Load(folder, backend), ct),
+            ct => Task.Run(() => window.BeforePublish(family.Load(folder, backend, window)), ct),
             runner =>
             {
                 ILiveMusicSession inner = runner.Open(backend, request);
@@ -48,6 +111,7 @@ public sealed class LiveMusicService : ILiveMusicService
                     throw;
                 }
             },
-            cancel, estimateWeightBytes: () => family.EstimateWeightBytes(folder)).ConfigureAwait(false);
+            cancel, estimateWeightBytes: () => family.EstimateWeightBytes(folder), memory: memory,
+            readProfile: () => family.ReadProfile(folder), hostWindow: window).ConfigureAwait(false);
     }
 }

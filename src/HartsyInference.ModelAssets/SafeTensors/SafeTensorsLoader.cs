@@ -18,6 +18,9 @@ public sealed class SafeTensorsLoader : IDisposable
     /// <summary>String entries of the header's <c>__metadata__</c> object, or null when the file has none. Values that are themselves JSON (e.g. LTX's <c>config</c>) are returned verbatim for the caller to parse.</summary>
     public IReadOnlyDictionary<string, string>? Metadata { get; private set; }
 
+    /// <summary>Length of the mapping the descriptors came from, even when its original path has been replaced.</summary>
+    internal long MappedBytes => _handle?.ByteLength ?? 0;
+
     /// <summary>File path of the loaded safetensors file.</summary>
     public string FilePath { get; private set; } = string.Empty;
 

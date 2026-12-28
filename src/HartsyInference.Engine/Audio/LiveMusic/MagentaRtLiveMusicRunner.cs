@@ -3,6 +3,8 @@ using HartsyInference.Audio.Models.MagentaRt;
 using HartsyInference.Audio.Models.MusicCoca;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Logging;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 
@@ -25,6 +27,8 @@ internal sealed class MagentaRtLiveMusicRunner : ILiveMusicRunner
     private readonly object _styleLock = new();
     private CpuBackend? _textBackend;
     private MusicCocaTextModel? _text;
+    private IBackend? _backend;
+    private Tensor[]? _weights;
     private bool _disposed;
 
     /// <summary>Takes ownership of <paramref name="model"/> and <paramref name="decoder"/>. Without <paramref name="musicCocaDirectory"/>
@@ -38,6 +42,17 @@ internal sealed class MagentaRtLiveMusicRunner : ILiveMusicRunner
         _musicCocaDirectory = musicCocaDirectory;
         baseline ??= new MagentaRtSessionOptions();
         _baseline = baseline with { StyleLevels = Math.Min(baseline.StyleLevels, model.Config.StyleLevels) };
+    }
+
+    /// <summary>A backend can retain a prefix even when the upload fails. Register the full set
+    /// before the first upload so rollback also works beside another pinned audio runner.</summary>
+    internal void Preload(IBackend backend)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_backend is not null) throw new InvalidOperationException("Magenta weights have already been preloaded.");
+        _weights = [.. _model.EnumerateWeights(), .. _decoder.EnumerateWeights()];
+        _backend = backend;
+        backend.PreloadWeights(_weights);
     }
 
     /// <inheritdoc/>
@@ -90,6 +105,13 @@ internal sealed class MagentaRtLiveMusicRunner : ILiveMusicRunner
                 return;
             }
             _disposed = true;
+            if (_backend is not null && _weights is not null)
+            {
+                try { _backend.FreeWeights(_weights); }
+                catch (Exception error) { Logs.Warning($"[LiveMusic] Weight cleanup failed ({error.GetType().Name})."); }
+                _backend = null;
+                _weights = null;
+            }
             _text?.Dispose();
             _textBackend?.Dispose();
             _decoder.Dispose();

@@ -78,13 +78,21 @@ public sealed class MagentaDepthformer : IDisposable
 
     /// <summary>Opens upstream's checkpoint (<c>mrt3_base.safetensors</c>, F32) or an ahead-of-time cast of it (BF16 or F16
     /// projections), memory-mapped; the model keeps the file open while it lives.</summary>
-    public static MagentaDepthformer Open(string path, MagentaDepthformerConfig? config = null)
+    public static MagentaDepthformer Open(string path, MagentaDepthformerConfig? config = null) =>
+        Open(path, config ?? MagentaDepthformerConfig.Base, null);
+
+    /// <summary>Validate the open mapping before copying kernels. A service can recheck both this model
+    /// and its decoder against live budgets without reopening either file.</summary>
+    internal static MagentaDepthformer Open(string path, MagentaDepthformerConfig config,
+        Action<long, long, long>? admit)
     {
         SafeTensorsLoader file = new();
         try
         {
             file.Load(path);
-            return new MagentaDepthformer(config ?? MagentaDepthformerConfig.Base, file.GetTensor, file);
+            (long owned, long preload) = Ckpt.WeightBytes(config, file.Descriptors);
+            admit?.Invoke(file.MappedBytes, owned, preload);
+            return new MagentaDepthformer(config, file.GetTensor, file);
         }
         catch
         {

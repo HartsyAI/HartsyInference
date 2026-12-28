@@ -342,6 +342,8 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <inheritdoc/>
     public ILiveMusicService LiveMusic => _liveMusic.Value;
 
+    internal LiveMusicService LiveMusicInternal => _liveMusic.Value;
+
     /// <inheritdoc/>
     public void SetBackend(string selector)
     {

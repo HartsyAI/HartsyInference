@@ -3,14 +3,18 @@ using HartsyInference.Audio.Models.MagentaRt;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Audio.LiveMusic;
 
 /// <summary>Magenta RealTime 3 on <see cref="Services.LiveMusicService"/>: a folder in the layout of <c>google/magenta-realtime-3</c>, read
 /// from <c>checkpoints/mrt3_base.safetensors</c>, <c>resources/spectrostream/decoder.safetensors</c> and, for text styles,
 /// <c>resources/musiccoca</c>.</summary>
-internal sealed class MagentaRtLiveMusicFamily : ILiveMusicModelFamily
+internal sealed class MagentaRtLiveMusicFamily(MagentaDepthformerConfig trunkConfig, SpectroStreamConfig decoderConfig,
+    MagentaRtSessionOptions? sessionDefaults = null) : ILiveMusicModelFamily
 {
+    public MagentaRtLiveMusicFamily() : this(MagentaDepthformerConfig.Base, SpectroStreamConfig.MagentaRt3) { }
+
     private const string Checkpoint = "checkpoints/mrt3_base.safetensors";
     private const string Decoder = "resources/spectrostream/decoder.safetensors";
     private const string MusicCoca = "resources/musiccoca";
@@ -47,21 +51,54 @@ internal sealed class MagentaRtLiveMusicFamily : ILiveMusicModelFamily
         new FileInfo(Path.Combine(folder, Checkpoint)).Length + new FileInfo(Path.Combine(folder, Decoder)).Length;
 
     /// <inheritdoc/>
-    public ILiveMusicRunner Load(string folder, IBackend backend)
+    public AudioLoadProfile ReadProfile(string folder)
+    {
+        SafeTensorHeader trunk = SafeTensorHeaderReader.Read(Path.Combine(folder, Checkpoint));
+        SafeTensorHeader codec = SafeTensorHeaderReader.Read(Path.Combine(folder, Decoder));
+        (long owned, long preload) = MagentaDepthformerCheckpoint.WeightBytes(trunkConfig, trunk.Tensors);
+        return Inventory(trunk.FileLength, owned, preload, codec.FileLength, codec.Tensors);
+    }
+
+    private AudioLoadProfile Inventory(long trunkLength, long owned, long preload,
+        long codecLength, IReadOnlyDictionary<string, SafeTensorDescriptor> codec)
+    {
+        (long decoder, long uploads) = SpectroStreamDecoder.WeightBytes(decoderConfig, codec, out long peak);
+        return new AudioLoadProfile(checked(trunkLength + codecLength), checked(owned + decoder), checked(preload + uploads), 0)
+        {
+            LoadScratchBytes = checked(peak - decoder),
+            ForwardWorkspaceBytes = MagentaDepthformerSession.GateBytes(trunkConfig),
+            BackendHistoryBytes = SpectroStreamDecoder.HistoryBytes(decoderConfig),
+        };
+    }
+
+    /// <inheritdoc/>
+    public ILiveMusicRunner Load(string folder, IBackend backend, AudioHostWindow window)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        MagentaDepthformer model = MagentaDepthformer.Open(Path.Combine(folder, Checkpoint));
+        MagentaDepthformer? model = null;
         SpectroStreamDecoder? decoder = null;
+        MagentaRtLiveMusicRunner? runner = null;
         try
         {
-            decoder = SpectroStreamDecoder.Load(SpectroStreamConfig.MagentaRt3, Path.Combine(folder, Decoder));
-            backend.PreloadWeights([.. model.EnumerateWeights(), .. decoder.EnumerateWeights()]);
-            return new MagentaRtLiveMusicRunner(model, decoder, Path.Combine(folder, MusicCoca));
+            using (SafeTensorsLoader codec = new())
+            {
+                codec.Load(Path.Combine(folder, Decoder));
+                model = MagentaDepthformer.Open(Path.Combine(folder, Checkpoint), trunkConfig,
+                    (length, owned, preload) => window.BeforeLoad(Inventory(length, owned, preload, codec.MappedBytes, codec.Descriptors)));
+                decoder = SpectroStreamDecoder.Load(decoderConfig, codec);
+            }
+            runner = new MagentaRtLiveMusicRunner(model, decoder, Path.Combine(folder, MusicCoca), sessionDefaults);
+            runner.Preload(backend);
+            return runner;
         }
         catch
         {
-            decoder?.Dispose();
-            model.Dispose();
+            if (runner is not null) runner.Dispose();
+            else
+            {
+                decoder?.Dispose();
+                model?.Dispose();
+            }
             throw;
         }
     }

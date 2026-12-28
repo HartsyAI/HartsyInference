@@ -59,6 +59,10 @@ public sealed class MagentaDepthformerSession : IDisposable
         Weighting.Dispose();
     }
 
+    /// <summary>All backends build the distance weights in a full F32 table on the host at stream open.</summary>
+    internal static long GateBytes(MagentaDepthformerConfig config) =>
+        checked((long)config.Temporal.Heads * (config.TemporalPast + 1) * (config.TemporalPast + 1) * sizeof(float));
+
     private DistanceWeightedValues BuildWeighting(float alpha)
     {
         float rate = _config.DistanceDropRate;

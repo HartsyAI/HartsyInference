@@ -1,0 +1,212 @@
+using System.Reflection;
+using HartsyInference.Audio.Models.Codecs.SpectroStream;
+using HartsyInference.Audio.Models.MagentaRt;
+using HartsyInference.Audio.Tests.SpectroStream;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Host;
+using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Engine;
+using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Audio.LiveMusic;
+using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+using HartsyInference.ModelAssets.SafeTensors;
+using Xunit;
+
+namespace HartsyInference.Audio.Tests.MagentaRt;
+
+[Collection(nameof(SpectroStreamCounters))]
+public sealed class LiveMusicMemoryTests
+{
+    [Theory]
+    [InlineData(false, 8930746368L, 8933182296L)]
+    [InlineData(true, 4760693592L, 4467809112L)]
+    public void BaseHeaderPricesKernelsAndHostTablesAtTheirExecutedWidth(bool half, long owned, long preload)
+    {
+        MagentaDepthformerConfig config = MagentaDepthformerConfig.Base;
+        Dictionary<string, SafeTensorDescriptor> tensors = [];
+        foreach ((string key, long[] dimensions) in MagentaDepthformerCheckpoint.ExpectedShapes(config))
+        {
+            TensorShape shape = new(dimensions);
+            DType dtype = half ? DType.BF16 : DType.F32;
+            tensors.Add(key, new SafeTensorDescriptor
+            {
+                Name = key, Shape = shape, DType = dtype, DataOffset = 0, ByteLength = Tensor.ComputeByteSize(shape, dtype),
+            });
+        }
+        Assert.Equal((owned, preload), MagentaDepthformerCheckpoint.WeightBytes(config, tensors));
+        string table = MagentaDepthformerCheckpoint.StyleTable;
+        tensors.Remove(table);
+        Assert.Throws<InvalidDataException>(() => MagentaDepthformerCheckpoint.WeightBytes(config, tensors));
+    }
+
+    [Fact]
+    public void TinyDepthformerHeaderMatchesRetainedNativeBytesAndPreload()
+    {
+        using MagentaTinyDepthformer fixture = new();
+        SafeTensorHeader header = SafeTensorHeaderReader.Read(fixture.WeightsPath);
+        (long owned, long preload) = MagentaDepthformerCheckpoint.WeightBytes(fixture.Config, header.Tensors);
+        long before = NativeBuffer.LiveBytes;
+        using (MagentaDepthformer model = MagentaDepthformer.Open(fixture.WeightsPath, fixture.Config))
+        {
+            Assert.Equal(before + owned, NativeBuffer.LiveBytes);
+            Assert.Equal(preload, model.EnumerateWeights().Sum(t => Tensor.ComputeByteSize(t.Shape, t.DType)));
+            using MagentaDepthformerSession session = model.CreateSession();
+            Assert.Equal(before + owned + MagentaDepthformerSession.GateBytes(fixture.Config), NativeBuffer.LiveBytes);
+        }
+        Assert.Equal(before, NativeBuffer.LiveBytes);
+    }
+
+    private static MagentaRtLiveMusicFamily Install(MagentaTinyDepthformer fixture, string folder)
+    {
+        string trunk = Directory.CreateDirectory(Path.Combine(folder, "checkpoints")).FullName;
+        string decoder = Directory.CreateDirectory(Path.Combine(folder, "resources", "spectrostream")).FullName;
+        File.Copy(fixture.WeightsPath, Path.Combine(trunk, "mrt3_base.safetensors"));
+        File.Copy(SpectroStreamFixtures.TinyWeights, Path.Combine(decoder, "decoder.safetensors"));
+        return new MagentaRtLiveMusicFamily(fixture.Config, SpectroStreamFixtures.Tiny with { RvqTruncation = 4 },
+            MagentaTinySessionRun.Options(0));
+    }
+
+    [Fact]
+    public async Task RealLoaderReacquiresEachStreamsHistoryAndRefusesOneByteShortBeforeAllocating()
+    {
+        using MagentaTinyDepthformer fixture = new();
+        string folder = Directory.CreateTempSubdirectory("magenta-admission-").FullName;
+        try
+        {
+            SpectroStreamConfig config = SpectroStreamFixtures.Tiny with { RvqTruncation = 4 };
+            MagentaRtLiveMusicFamily family = Install(fixture, folder);
+            ModelSpec spec = new() { Modality = Modality.LiveMusic, Requested = "magenta-rt3", LocalPath = folder };
+            using InferenceEngine engine = new("cpu");
+            LiveMusicService service = new(engine, family);
+            AudioLoadProfile inventory = family.ReadProfile(folder);
+            AudioLoadProfile weights = inventory.SessionHost(gpu: false);
+            long gates = MagentaDepthformerSession.GateBytes(fixture.Config);
+            long history = SpectroStreamDecoder.HistoryBytes(config) + gates;
+            Assert.Equal(gates, inventory.SessionHost(gpu: true).RequiredHostBytes(true));
+            Assert.True(history > 0);
+            long required = weights.RequiredHostBytes(false);
+            Assert.Equal(checked(weights.MaterializedBytes + Math.Max(history, weights.LoadScratchBytes)), required);
+            long room = required - 1;
+            engine.HostMemoryProbe = () => new(2 * required, room, 2 * required);
+            MemoryFit Preview() => service.PreviewMemory(spec, null, VramTier.Auto);
+            (long Host, long Commit) pending = MemoryReservation.PendingHost();
+            MemoryFit denied = Preview();
+            Assert.Equal(MemoryFitVerdict.Infeasible, denied.Verdict);
+            Assert.Equal(required, denied.Audio!.RequiredHostBytes);
+            Assert.Equal(new FileInfo(fixture.WeightsPath).Length + new FileInfo(SpectroStreamFixtures.TinyWeights).Length, denied.Audio.ColdMappedBytes);
+            await Assert.ThrowsAsync<OutOfHostMemoryException>(() => service.OpenAsync(spec, new()));
+            Assert.Equal(pending, MemoryReservation.PendingHost());
+            Assert.False(Preview().Audio!.Cached);
+
+            room = required;
+            Assert.Equal(MemoryFitVerdict.Unknown, Preview().Verdict);
+            using ILiveMusicSession first = await service.OpenAsync(spec, new());
+            Assert.Equal(pending, MemoryReservation.PendingHost());
+            room = history - 1;
+            MemoryFit warm = Preview();
+            Assert.True(warm.Audio!.Cached);
+            Assert.Equal(history, warm.Audio.RequiredHostBytes);
+            Assert.Equal(MemoryFitVerdict.Infeasible, warm.Verdict);
+            await Assert.ThrowsAsync<OutOfHostMemoryException>(() => service.OpenAsync(spec, new()));
+            Assert.Equal(pending, MemoryReservation.PendingHost());
+            room = history;
+            using ILiveMusicSession second = await service.OpenAsync(spec, new());
+            Assert.Equal(first.FrameSamples, second.FrameSamples);
+            Assert.Equal(pending, MemoryReservation.PendingHost());
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    public class PartialUpload : DispatchProxy
+    {
+        public HashSet<Tensor> Resident { get; } = [];
+        public bool Fail { get; set; }
+        public int Releases { get; private set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            IEnumerable<Tensor> weights = (IEnumerable<Tensor>)args![0]!;
+            switch (targetMethod?.Name)
+            {
+                case nameof(IBackend.PreloadWeights):
+                    foreach (Tensor weight in weights)
+                    {
+                        Resident.Add(weight);
+                        if (Fail) throw new OutOfMemoryException();
+                    }
+                    break;
+                case nameof(IBackend.FreeWeights):
+                    Releases++;
+                    Resident.ExceptWith(weights);
+                    break;
+                default: throw new NotSupportedException(targetMethod?.Name);
+            }
+            return null;
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FailedUploadOrCancelledPublicationReleasesOnlyThisRunner(bool duringUpload)
+    {
+        using MagentaTinyDepthformer fixture = new();
+        string folder = Directory.CreateTempSubdirectory("magenta-upload-").FullName;
+        try
+        {
+            MagentaRtLiveMusicFamily family = Install(fixture, folder);
+            IBackend backend = DispatchProxy.Create<IBackend, PartialUpload>();
+            PartialUpload proxy = (PartialUpload)backend;
+            proxy.Fail = duringUpload;
+            using Tensor pinned = new(new TensorShape(1), DType.F32);
+            proxy.Resident.Add(pinned);
+            using CancellationTokenSource source = new();
+            long before = NativeBuffer.LiveBytes;
+            using AudioHostWindow window = new(() => new(1L << 30, 1L << 30, 1L << 30), p => p.SessionHost(true), supportsGpu: true);
+            window.Begin(family.ReadProfile(folder), false, null, source.Token);
+            if (duringUpload)
+                Assert.Throws<OutOfMemoryException>(() => family.Load(folder, backend, window));
+            else
+            {
+                ILiveMusicRunner loaded = family.Load(folder, backend, window);
+                Assert.True(proxy.Resident.Count > 1);
+                source.Cancel();
+                Assert.Throws<OperationCanceledException>(() => window.BeforePublish(loaded));
+            }
+            Assert.Equal(1, proxy.Releases);
+            Assert.Same(pinned, Assert.Single(proxy.Resident));
+            Assert.Equal(before, NativeBuffer.LiveBytes);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("unload")]
+    [InlineData("prefetch")]
+    [InlineData("split")]
+    [InlineData("cap")]
+    public async Task UnsupportedLeasePolicyFailsBeforePathResolution(string selection)
+    {
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = "magenta-rt3", Modality = Modality.LiveMusic };
+        MemoryPolicy policy = selection switch
+        {
+            "unload" => new() { Retention = "unload" },
+            "prefetch" => new() { Prefetch = "on" },
+            "split" => new() { Mode = "split" },
+            _ => new() { RamLimit = "1GiB" },
+        };
+        LiveMusicRequest request = new() { Memory = policy };
+        NotSupportedException refused = Assert.Throws<NotSupportedException>(() => engine.LiveMusic.Validate(spec, request));
+        NotSupportedException opened = await Assert.ThrowsAsync<NotSupportedException>(() => engine.LiveMusic.OpenAsync(spec, request));
+        MemoryFit preview = await engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Memory = policy });
+        Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+        Assert.Equal(refused.Message, preview.Reason);
+        Assert.Equal(refused.Message, opened.Message);
+    }
+}
