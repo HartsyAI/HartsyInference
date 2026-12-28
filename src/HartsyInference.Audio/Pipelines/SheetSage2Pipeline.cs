@@ -147,7 +147,7 @@ public sealed class SheetSage2Pipeline : IDisposable
         stitched.Sort(static (a, b) => a.Seconds != b.Seconds
             ? a.Seconds.CompareTo(b.Seconds) : a.GlobalSubbeat.CompareTo(b.GlobalSubbeat));
 
-        List<TimedScoreEvent> timed = _stitcher.ToTimedEvents(stitched);
+        List<TimedScoreEvent> timed = _stitcher.ToTimedEvents(stitched, audioMono);
         Logs.Verbose($"[Audio][SheetSage2] {duration:0.0}s in {plan.Count} window(s) -> {timed.Count} events.");
         return new ScoreTranscription(
             AbcSerializer.EventsToAbc(timed, duration, melodyOnly: false),

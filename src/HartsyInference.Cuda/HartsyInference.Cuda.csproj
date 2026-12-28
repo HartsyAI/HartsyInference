@@ -4,7 +4,7 @@
     <PackageId>HartsyInference.Cuda</PackageId>
     <Description>CUDA GPU inference backend for HartsyInference with PTX kernels and cuBLAS integration.</Description>
     <!-- Source builds restore only the PTX payload. This is independent of the engine version. -->
-    <CudaKernelVersion>2.0.0-alpha.547</CudaKernelVersion>
+    <CudaKernelVersion>2.0.0-alpha.551</CudaKernelVersion>
     <PtxRoot Condition="'$(HartsyPtxStage)' == ''">$(NuGetPackageRoot)/hartsyinference.cuda/$(CudaKernelVersion)/ptx</PtxRoot>
     <PtxRoot Condition="'$(HartsyPtxStage)' != ''">$(HartsyPtxStage)/Ptx</PtxRoot>
     <RootNamespace>HartsyInference.Cuda</RootNamespace>

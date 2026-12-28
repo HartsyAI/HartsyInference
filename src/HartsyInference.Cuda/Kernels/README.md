@@ -1,9 +1,8 @@
 # CUDA kernels
 
-Each kernel has one source. Edit CUDA C++ and its headers here. The [handwritten PTX allowlist](../../../tools/ptx/ptx.py)
-identifies assembly sources in [Ptx](../Ptx), including the hand-tuned MMA kernel. When replacing a handwritten kernel,
-remove its PTX and allowlist entry in the same change after validating parity. Keep generated PTX and the compiled
-NVRTC helper out of Git.
+CUDA C++ translation units and their headers are the only kernel sources. Keep generated PTX and the compiled
+NVRTC helper out of Git. The tensor domain uses NVCC for one forward-compatible module per source, targeting
+sm_75 except for the sm_80 warp MMA kernel.
 
 ## NuGet applications
 
@@ -56,7 +55,7 @@ Each domain's `build.sh --list-release` lists the release plan. Most entries use
 NVCC for the entries tuned with it. The compilers can produce different instructions at the same ISA version.
 For one-off experiments use `build.sh --no-install`. Build the full stage to run against changed kernels.
 
-Target `sm_80` minimum (forward-JIT-compatible). Every `KERNELS` entry not in `SM80_ONLY` also ships a `<kernel>.sm75.ptx`
+The usual baseline is `sm_80` (forward-JIT-compatible). Every `KERNELS` entry not in `SM80_ONLY` also ships a `<kernel>.sm75.ptx`
 floor build, which a Turing card loads; `./build.sh --floor-only` builds only those floor variants and leaves the baselines
 untouched. A kernel with arch-conditional device code is listed in its
 domain's `ARCH_VARIANTS`; `./build.sh --arch sm_120a` (or a plain `--arch sm_89`) then also emits `<kernel>.sm120.ptx`

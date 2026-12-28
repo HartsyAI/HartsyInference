@@ -4,10 +4,11 @@ using HartsyInference.Audio.Preprocessing;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.PyTorch;
+using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Audio.Pipelines;
 
-/// <summary>Local-only inference for the original DeFormer S and M release checkpoints (CC BY-NC 4.0).</summary>
+/// <summary>Twelve-stem inference for the DeFormer S and M release checkpoints (CC BY-NC 4.0).</summary>
 public sealed class DeFormerPipeline : IDisposable
 {
     /// <summary>Required input and output rate in Hz.</summary>
@@ -23,21 +24,41 @@ public sealed class DeFormerPipeline : IDisposable
     private readonly IDisposable _owner;
     private bool _disposed;
 
-    /// <summary>Check the original file before passing its tensors to native kernels. Never downloads a checkpoint.</summary>
+    /// <summary>Check the file before passing its tensors to native kernels. Never downloads a checkpoint.</summary>
     public DeFormerPipeline(string path, string variant)
     {
-        (long bytes, string sha) = variant switch
+        using FileStream file = File.OpenRead(path);
+        // Match the exact release or its tensor-only export. Never select a parser by filename.
+        (string sha, bool exported) = (variant, file.Length) switch
         {
-            "deformer_s" => (184163829, "b29e871046261030f0d8a589d7d5f6db57b5779897cd9c0c4ede0c9f18dd2718"),
-            "deformer_m" => (610106807, "71e7349625f591af13ecfb2a6dee3411f80609be7066bb278826ef0952d6f7ae"),
+            ("deformer_s", 184081160) => ("5f714a325c6203063590fa7da1ca8a4fbf872c2c594c7abdf2fd4d68d9068855", true),
+            ("deformer_s", 184163829) => ("b29e871046261030f0d8a589d7d5f6db57b5779897cd9c0c4ede0c9f18dd2718", false),
+            ("deformer_m", 609997256) => ("90bcc58bb99b35badee981a64f4ead06ebdcf261f164adbf1733e3557a777be3", true),
+            ("deformer_m", 610106807) => ("71e7349625f591af13ecfb2a6dee3411f80609be7066bb278826ef0952d6f7ae", false),
+            ("deformer_s" or "deformer_m", _) => throw new InvalidDataException($"Unexpected {variant} checkpoint size."),
             _ => throw new ArgumentException("Choose deformer_s or deformer_m.", nameof(variant))
         };
-        using FileStream file = File.OpenRead(path);
-        if (file.Length != bytes || !Convert.ToHexString(SHA256.HashData(file)).Equals(sha, StringComparison.OrdinalIgnoreCase))
+        if (!Convert.ToHexString(SHA256.HashData(file)).Equals(sha, StringComparison.OrdinalIgnoreCase))
         {
-            throw new InvalidDataException($"Expected the original facebook/DeFormer {variant}.pt checkpoint.");
+            throw new InvalidDataException($"Unexpected {variant} checkpoint SHA-256.");
         }
-        (_weights, _owner) = PytorchEnvelopeReader.Read(path, "model", "", DType.F32);
+        if (!exported)
+        {
+            (_weights, _owner) = PytorchEnvelopeReader.Read(path, "model", "", DType.F32);
+            return;
+        }
+        SafeTensorsLoader loader = new();
+        try
+        {
+            loader.Load(path);
+            _weights = loader.GetAllTensors();
+            _owner = loader;
+        }
+        catch
+        {
+            loader.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Separate stereo float samples in source order, using four-second windows and a floored periodic Hann blend.</summary>

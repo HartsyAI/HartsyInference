@@ -25,7 +25,7 @@ public sealed class FxSeparateCommand : Command<FxSeparateCommand.Settings>
 
         /// <summary>Path to the local separator checkpoint.</summary>
         [CommandOption("--model-path")]
-        [Description("Path to a local checkpoint. DeFormer requires the original deformer_s.pt or deformer_m.pt.")]
+        [Description("Path to a local checkpoint. DeFormer accepts the S or M safetensors export or original .pt file.")]
         public string? ModelPath { get; init; }
 
         /// <summary>Compute backend selector. Honoured by DeFormer, kim-vocal-2 (MDX-Net) and the voice isolator; Demucs always runs on the CPU.</summary>
