@@ -25,7 +25,7 @@ public sealed class KnobProfileOldRoutesTests
         "numerics.graphDecode", "numerics.groupedLinear", "numerics.h3ChainCarryLatents", "numerics.hiftDeterministic",
         "numerics.hiftStreamMargin", "numerics.highPrecisionGemm", "numerics.int8AttnV2", "numerics.int8AttnV2F16Pv",
         "numerics.int8AttnV2MinTokens", "numerics.int8AttnV2Rotate", "numerics.int8AttnV2VTile", "numerics.int8FusedMma",
-        "numerics.int8MmaSwizzle", "numerics.int8MmaWideGate", "numerics.krea2FullPrecision", "numerics.lensBf16", "numerics.lmNormFast",
+        "numerics.int8MmaSwizzle", "numerics.int8MmaWideGate", "numerics.jitWorldBf16", "numerics.krea2FullPrecision", "numerics.lensBf16", "numerics.lmNormFast",
         "numerics.lmNormWide", "numerics.longcatAttentionF16", "numerics.longcatBf16Residual", "numerics.longcatDitBf16",
         "numerics.longcatFp8Ffn", "numerics.longcatInt8WeightOnly", "numerics.longcatRefine", "numerics.ltx2Ancestral",
         "numerics.ltx2DiffusionVae", "numerics.ltx2Gatefuse", "numerics.ltx2Ropef16", "numerics.ltx2SageTokenmajor", "numerics.ltx2Shift",

@@ -23,6 +23,7 @@ git preserves removed history.
 | Qwen4-35B-A3B pod run plan: features covered, pod spec, pinned downloads, stages of `scripts/qwen4_pod_run.sh`, fixed gates | [Checklists/QWEN4_POD_RUNBOOK.md](Checklists/QWEN4_POD_RUNBOOK.md) |
 | FastFrames rented-GPU runbook: hardware per run, weights and hashes, the pod script, what to return | [Checklists/FASTFRAMES_GPU_RUNBOOK.md](Checklists/FASTFRAMES_GPU_RUNBOOK.md) |
 | CoWTracker2 point tracking, research terms, output conventions and outstanding validation | [Research/COWTRACKER2_ARCHITECTURE.md](Research/COWTRACKER2_ARCHITECTURE.md) |
+| GLM-5.4 middle-layer recurrence, index sharing, two-cache attention and evidence | [Research/GLM54_ARCHITECTURE.md](Research/GLM54_ARCHITECTURE.md) |
 | CoLa3D geometry decoder and prompt inputs: key groups, shape VAE relation, unverified prompt conventions | [Research/COLA3D_GEOMETRY_DECODER.md](Research/COLA3D_GEOMETRY_DECODER.md) |
 | World live viewer (`--view`): pacing, control schemes, adding one for a new world model | [Research/WORLD_LIVE_VIEWER.md](Research/WORLD_LIVE_VIEWER.md) |
 | Qwen-VL image resize: PIL bicubic as the Hugging Face processor, measured on the Qwen3.5 tower, per caller | [Research/QWEN_VL_IMAGE_RESAMPLE.md](Research/QWEN_VL_IMAGE_RESAMPLE.md) |
@@ -57,6 +58,7 @@ git preserves removed history.
 | Ideogram 4.6 dev (editing and text-to-image): deltas from Ideogram 4, reference tokens, snapback, checkpoint layouts, licence, memory and phase plan | [Research/IDEOGRAM_4_6_ARCHITECTURE.md](Research/IDEOGRAM_4_6_ARCHITECTURE.md) |
 | Idol, Idol-turbo and Budget3D (image to Gaussian splats, token budget): pins, files and hashes, pipeline constants, licences, settled reference questions | [Research/IDOL_BUDGET3D_ARCHITECTURE.md](Research/IDOL_BUDGET3D_ARCHITECTURE.md) |
 | SAM 3D Objects (image + mask to Gaussian splats with pose; the mesh decoder is not ported): licence text, stage map, constants, checkpoint layouts of the ungated mirror, MoGe, device memory at 8 GiB, CPU parity against upstream, colour-path trace | [Research/SAM3D_OBJECTS_ARCHITECTURE.md](Research/SAM3D_OBJECTS_ARCHITECTURE.md) |
+| Ling-3.3-flash dense decoder and first-layer reference | [Research/LING_33_FLASH_ARCHITECTURE.md](Research/LING_33_FLASH_ARCHITECTURE.md) |
 | Hy4 Flash (Tencent, 220B MoE with Engram, iHC and indexed attention): pins, licence terms, architecture constants, weight sizes, key map, open questions | [Research/HY4_FLASH_ARCHITECTURE.md](Research/HY4_FLASH_ARCHITECTURE.md) |
 | Sage S2.1 Flash (`glm5_next`: KDA + NoPE compressed-pool DSA layers under mHC, 288-expert clamped-SwiGLU MoE, MTP, vision, SciPerception projectors): pins, licence, key layout traps, FP8 quantized set | [Research/SAGE_S21_FLASH_ARCHITECTURE.md](Research/SAGE_S21_FLASH_ARCHITECTURE.md) |
 | Universal Brain (Meta FAIR EEG encoder, research use, CC-BY-NC-4.0): pins, what runs, scope and refusals, evidence | [Research/UNIVERSAL_BRAIN_ARCHITECTURE.md](Research/UNIVERSAL_BRAIN_ARCHITECTURE.md) |
