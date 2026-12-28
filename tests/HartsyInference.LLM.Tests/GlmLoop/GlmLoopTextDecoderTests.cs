@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.GlmLoop;
 using HartsyInference.LLM.Transformer;
+using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.GlmLoop;
@@ -88,15 +89,164 @@ public sealed class GlmLoopTextDecoderTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NarrowRouterIsReleasedWhenItsOwnedF32CopyIsCreated(bool bf16)
+    {
+        using JsonDocument json = JsonDocument.Parse(Config);
+        TinyWeights weights = new() { RouterType = bf16 ? DType.BF16 : DType.F16 };
+        using GlmLoopTextDecoder model = new(new CpuBackend(), new GlmLoopTextConfig(json.RootElement), weights, 4);
+        Assert.Equal(3, weights.Routers.Count);
+        foreach (Tensor router in weights.Routers)
+            Assert.Throws<ObjectDisposedException>(() => { _ = router.AsReadOnlySpan<ushort>().Length; });
+        using Tensor logits = model.Forward([2]);
+        Assert.Equal(new TensorShape(1, 11), logits.Shape);
+        Assert.All(logits.AsReadOnlySpan<float>().ToArray(), x => Assert.True(float.IsFinite(x)));
+    }
+
+    [Fact]
+    public void PublicCpuDecoderMapsTheLocalReleaseLayoutAndReleasesTheFile()
+    {
+        using JsonDocument json = JsonDocument.Parse(Config);
+        TinyWeights source = new();
+        using CpuBackend cpu = new();
+        using (GlmLoopTextDecoder seed = new(cpu, new GlmLoopTextConfig(json.RootElement), source, 4))
+            Assert.Equal(0, seed.Length);
+        string path = Directory.CreateTempSubdirectory("glm-loop-").FullName;
+        Dictionary<string, Tensor> weights = source.Names.ToDictionary(key => key, source.Read, StringComparer.Ordinal);
+        try
+        {
+            File.WriteAllText(Path.Combine(path, "config.json"), Config);
+            SafeTensorsWriter.Save(Path.Combine(path, "model.safetensors"), weights);
+            using GlmLoopTextDecoder mapped = GlmLoopTextDecoder.Open(path, 4);
+            using Tensor logits = mapped.Forward([2, 1, 9, 5]);
+            Check(logits, 0, 4);
+        }
+        finally
+        {
+            foreach (Tensor tensor in weights.Values) tensor.Dispose();
+            Directory.Delete(path, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MappedMxfp8UsesOneScalePer32InputsPerRow(bool useRawBytes)
+    {
+        string path = Directory.CreateTempSubdirectory("glm-loop-mx-").FullName;
+        const string projection = "model.language_model.layers.1.mlp.experts.0.up_proj.weight";
+        const string folded = "model.language_model.layers.0.self_attn.kv_b_proj.weight";
+        using Tensor values = new(new TensorShape(2, 64), DType.F8E4M3);
+        using Tensor scales = new(new TensorShape(2, 2), useRawBytes ? DType.U8 : DType.F8E8M0);
+        values.AsSpan<byte>().Fill(0x38); // E4M3 one
+        ReadOnlySpan<byte> grid = [127, 128, 126, 129];
+        grid.CopyTo(scales.AsSpan<byte>());
+        try
+        {
+            SafeTensorsWriter.Save(Path.Combine(path, "model.safetensors"), new Dictionary<string, Tensor>
+            {
+                [projection] = values, [projection + "_scale_inv"] = scales, [folded] = values, [folded + "_scale_inv"] = scales,
+            });
+            using GlmLoopCheckpoint source = new(path);
+            using Tensor weight = source.Read(projection);
+            Assert.Equal(DType.F8E4M3, weight.DType);
+            Assert.Null(weight.QuantInfo!.Fp8BlockScaleInv);
+            using Tensor input = new(new TensorShape(1, 64), DType.F32);
+            using Tensor result = new(new TensorShape(1, 2), DType.F32);
+            using CpuBackend cpu = new();
+            input.AsSpan<float>().Fill(1);
+            cpu.Linear(result, input, weight, null);
+            Assert.Equal([96f, 144f], result.AsReadOnlySpan<float>().ToArray());
+            using Tensor dense = source.Read(folded);
+            Assert.Equal(DType.F32, dense.DType);
+            cpu.Linear(result, input, dense, null);
+            Assert.Equal([96f, 144f], result.AsReadOnlySpan<float>().ToArray());
+        }
+        finally
+        {
+            Directory.Delete(path, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void RoutedAndSharedMxfp8DownProjectionsMatchTheSameWeightsInF32()
+    {
+        // Widen only the expert intermediates to one 32-value scale group. Keep the first eight gate/up
+        // rows and zero the added rows so both model variants evaluate exactly the same SwiGLU.
+        string config = Config.Replace("\"moe_intermediate_size\": 8", "\"moe_intermediate_size\": 32", StringComparison.Ordinal);
+        using JsonDocument seedConfig = JsonDocument.Parse(Config);
+        TinyWeights source = new();
+        using CpuBackend cpu = new();
+        using (GlmLoopTextDecoder seed = new(cpu, new GlmLoopTextConfig(seedConfig.RootElement), source, 4))
+            Assert.Equal(0, seed.Length);
+        string path = Directory.CreateTempSubdirectory("glm-loop-routed-").FullName;
+        Dictionary<string, Tensor> plain = new(StringComparer.Ordinal);
+        Dictionary<string, Tensor> packed = new(StringComparer.Ordinal);
+        try
+        {
+            foreach (string name in source.Names)
+            {
+                if (!name.Contains(".experts.", StringComparison.Ordinal) && !name.Contains(".shared_experts.", StringComparison.Ordinal))
+                {
+                    plain[name] = packed[name] = source.Read(name);
+                    continue;
+                }
+                if (!name.EndsWith(".down_proj.weight", StringComparison.Ordinal))
+                {
+                    Tensor wide = new(new TensorShape(32, 8), DType.F32);
+                    plain[name] = packed[name] = wide;
+                    wide.AsSpan<float>().Clear();
+                    using Tensor original = source.Read(name);
+                    original.AsReadOnlySpan<float>().CopyTo(wide.AsSpan<float>());
+                    continue;
+                }
+                Tensor dense = plain[name] = new Tensor(new TensorShape(8, 32), DType.F32);
+                Tensor codes = packed[name] = new Tensor(dense.Shape, DType.F8E4M3);
+                Tensor scales = packed[name + "_scale_inv"] = new Tensor(new TensorShape(8, 1), DType.F8E8M0);
+                for (int r = 0; r < 8; r++)
+                {
+                    bool positive = r % 2 == 0;
+                    scales.AsSpan<byte>()[r] = (byte)(123 + r % 3);
+                    codes.AsSpan<byte>().Slice(r * 32, 32).Fill(positive ? (byte)0x38 : (byte)0xb8);
+                    dense.AsSpan<float>().Slice(r * 32, 32).Fill(MathF.ScaleB(positive ? 1 : -1, r % 3 - 4));
+                }
+            }
+
+            File.WriteAllText(Path.Combine(path, "config.json"), config);
+            float[] Run(Dictionary<string, Tensor> weights)
+            {
+                SafeTensorsWriter.Save(Path.Combine(path, "model.safetensors"), weights);
+                using GlmLoopTextDecoder model = GlmLoopTextDecoder.Open(path, 4);
+                using Tensor logits = model.Forward([2, 1, 9, 5]);
+                return logits.AsReadOnlySpan<float>().ToArray();
+            }
+            float[] expected = Run(plain), actual = Run(packed);
+            Assert.Equal(expected, actual);
+            Assert.All(actual, score => Assert.True(float.IsFinite(score)));
+        }
+        finally
+        {
+            foreach (Tensor tensor in plain.Values.Concat(packed.Values).Distinct()) tensor.Dispose();
+            Directory.Delete(path, recursive: true);
+        }
+    }
+
     private sealed class TinyWeights : IModelWeightSource
     {
-        public IEnumerable<string> Names => throw new NotSupportedException();
+        public DType RouterType { get; init; } = DType.F32;
+        public List<Tensor> Routers { get; } = [];
+
+        private readonly HashSet<string> _names = [];
+        public IEnumerable<string> Names => _names;
 
         public Tensor Read(string name)
         {
             if (name.Contains(".indexer.", StringComparison.Ordinal)
                 && !name.Contains(".layers.0.", StringComparison.Ordinal) && !name.Contains(".layers.1.", StringComparison.Ordinal))
                 throw new KeyNotFoundException(name);
+            _names.Add(name);
             Tensor tensor = new(Shape(name), DType.F32);
             int seed = 0;
             foreach (char c in name) seed = (seed * 31 + c) % 65521;
@@ -106,6 +256,15 @@ public sealed class GlmLoopTextDecoderTests
             {
                 seed = (seed * 25173 + 13849) % 65536;
                 data[i] = (seed - 32768) / 131072f + shift;
+            }
+            if (name.EndsWith(".mlp.gate.weight", StringComparison.Ordinal) && RouterType != DType.F32)
+            {
+                using (tensor)
+                {
+                    Tensor narrow = tensor.CastTo(RouterType);
+                    Routers.Add(narrow);
+                    return narrow;
+                }
             }
             return tensor;
         }

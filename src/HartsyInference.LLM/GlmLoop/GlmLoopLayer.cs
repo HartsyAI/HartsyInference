@@ -25,7 +25,9 @@ internal sealed class GlmLoopLayer : IDisposable
         string prefix = $"{block}.self_attn.";
         Tensor Read(string name, params long[] shape)
         {
-            Tensor value = shape.Length == 1 ? WeightReads.ReadF32(source, name) : source.Read(name);
+            // MoeFeedForward converts its router to F32 internally. Own the widened copy here along with the norms.
+            bool widen = shape.Length == 1 || name.EndsWith(".mlp.gate.weight", StringComparison.Ordinal);
+            Tensor value = widen ? WeightReads.ReadF32(source, name) : source.Read(name);
             _owned.Add(value);
             if (shape.Length != 0 && value.Shape != new TensorShape(shape))
                 throw new InvalidDataException($"GLM loop tensor {name} has shape {value.Shape}, expected [{string.Join(", ", shape)}].");

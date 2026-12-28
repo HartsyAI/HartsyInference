@@ -1,7 +1,37 @@
 # GLM-5.4 recurrent text layers
 
-The internal text reference runs token IDs through embedding, the recurrent decoder and the final language head.
-It takes a caller-supplied weight source. There is no released checkpoint loader, catalog row or generation claim.
+The CPU reference reads local safetensors and runs token IDs through embedding, the recurrent decoder and the
+language head. Testing covers small, synthetic checkpoints. The published 754B model has not been run.
+
+## Calling the CPU decoder
+
+Supply a local Hugging Face directory containing `config.json` and either `model.safetensors` or
+`model.safetensors.index.json` with all its shards. The call does not download anything.
+
+```csharp
+using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.GlmLoop;
+
+using GlmLoopTextDecoder decoder = GlmLoopTextDecoder.Open(directory, capacity: 128);
+using Tensor prefill = decoder.Forward(promptTokenIds);
+using Tensor next = decoder.Forward([chosenTokenId]);
+decoder.Reset();
+```
+
+Here `promptTokenIds` is a nonempty array of integers from the model's tokenizer. Each call returns owned F32 logits
+of shape [input length, vocabulary size]. Choose the next token from the last row before the next call. Consume a
+single sequence at a time. Capacity covers prompt and generated tokens together. Use short chunks to limit
+attention scores and logit buffers. Disposing the decoder releases its caches, weights and mappings.
+
+## Memory and limitations
+
+The loader pairs each E4M3 projection with its row-major `weight_scale_inv` grid of one E8M0 byte per 32 inputs.
+The opt-in CPU path widens only a selected projection's scale grid. For the matrix product the existing CPU
+block-linear operation also expands that weight to a temporary F32 matrix. The operating system can retain mapped
+pages and the indexers and all cache visits allocate sequence state. Memory depends on the chosen capacity and
+working set. The layer caches also retain the per-head folded key/value projection in F32. At the published shape
+those matrices alone occupy about 4.3 GiB. This is a host reference with no GPU dispatch or latency guarantee.
+There is no public chat route, tokenizer, sampling, vision, speculative decoding or catalog entry in this change.
 
 ## Sources and scope
 
@@ -51,8 +81,7 @@ products. Two of three experts and at most two index positions contribute to eac
 are 2, 1, 9 and 5. All 44 logits match within 0.00001 for chunk lengths 1, 3 and 4 and after resetting the cache.
 The highest-scoring IDs are 2, 0, 7 and 1. These synthetic IDs have no natural-language interpretation.
 
-A deployment path still needs bounded loading for the release's MXFP8 E4M3 weights and `weight_scale_inv`
-UE8M0 scales per 32 columns, tokenizer and text dispatch. The existing square-block F32 scale reader is unsuitable
-for this format. The vision encoder under `model.visual` and the separate MTP head require their own validation.
-Test against an authorised checkpoint before publishing model support or estimating throughput. The current DSA
-reference uses host buffers between backend operations.
+`GlmLoopTextDecoderTests` also writes and reopens temporary safetensors on CPU. Routed and shared expert
+down-projections in row-major MXFP8 give the same logits as their F32 equivalents. Independent two-row matrices
+with different per-block and per-row scales check the normal projection path and the folded key/value path for
+both F8_E8M0 and U8 scale storage. The tests do not establish compatibility or performance on the full release.

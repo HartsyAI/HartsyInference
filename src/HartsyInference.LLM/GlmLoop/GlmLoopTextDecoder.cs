@@ -1,4 +1,6 @@
+using System.Text.Json;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.DeepSeekV41;
@@ -8,9 +10,10 @@ using HartsyInference.LLM.Transformer.Dsa;
 
 namespace HartsyInference.LLM.GlmLoop;
 
-/// <summary>GLM loop text-only reference decoder for one sequence. Borrows the backend and weight source.
-/// The source supplies linear-ready matrices with any quantization companions already attached.</summary>
-internal sealed class GlmLoopTextDecoder : IDisposable
+/// <summary>GLM-5.4 text-only CPU reference for one sequence. Each instance owns its mappings and caches.
+/// Use one caller at a time. This low-level decoder takes token IDs and returns logits, without a chat template,
+/// tokenizer, sampling, vision or speculative decoding.</summary>
+public sealed class GlmLoopTextDecoder : IDisposable
 {
     private readonly IBackend _backend;
     private readonly GlmLoopTextConfig _config;
@@ -25,7 +28,35 @@ internal sealed class GlmLoopTextDecoder : IDisposable
     /// <summary>Number of tokens committed to all visits.</summary>
     public int Length { get; private set; }
 
-    public GlmLoopTextDecoder(IBackend backend, GlmLoopTextConfig config, IModelWeightSource source, int capacity,
+    /// <summary>Open a local GLM-5.4 Hugging Face directory on CPU, with storage for up to
+    /// <paramref name="capacity"/> tokens. Text weights may be floating point or row-major MXFP8.
+    /// Start with a short context. Every visit has its own cache and the model file set is large.</summary>
+    public static GlmLoopTextDecoder Open(string directory, int capacity, CancellationToken cancel = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(directory);
+        cancel.ThrowIfCancellationRequested();
+        using FileStream stream = File.OpenRead(Path.Combine(directory, "config.json"));
+        using JsonDocument json = JsonDocument.Parse(stream);
+        GlmLoopTextConfig config = new(json.RootElement);
+        if (capacity < 1 || capacity > config.MaxPositions) throw new ArgumentOutOfRangeException(nameof(capacity));
+        GlmLoopCheckpoint source = new(directory);
+        CpuBackend cpu = new();
+        try
+        {
+            GlmLoopTextDecoder model = new(cpu, config, source, capacity, cancel);
+            model.Own(source);
+            model.Own(cpu);
+            return model;
+        }
+        catch
+        {
+            cpu.Dispose();
+            source.Dispose();
+            throw;
+        }
+    }
+
+    internal GlmLoopTextDecoder(IBackend backend, GlmLoopTextConfig config, IModelWeightSource source, int capacity,
         CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(backend);
@@ -145,6 +176,7 @@ internal sealed class GlmLoopTextDecoder : IDisposable
         return value;
     }
 
+    /// <inheritdoc />
     public void Dispose()
     {
         if (_disposed) return;
