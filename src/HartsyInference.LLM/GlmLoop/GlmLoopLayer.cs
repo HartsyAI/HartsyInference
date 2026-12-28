@@ -39,6 +39,8 @@ internal sealed class GlmLoopLayer : IDisposable
             _inputNorm = Read($"{block}.input_layernorm.weight", a.Dim);
             _postNorm = Read($"{block}.post_attention_layernorm.weight", a.Dim);
             bool ownsIndex = config.Schedule.Anchor(config.Schedule.Plan.FirstSlot(layer)) == layer;
+            // The attention constructor folds this projection into independent per-head matrices.
+            using Tensor kvB = source.Read(prefix + "kv_b_proj.weight");
             DsaAttentionWeights weights = new()
             {
                 QA = Read(prefix + "q_a_proj.weight"),
@@ -46,7 +48,7 @@ internal sealed class GlmLoopLayer : IDisposable
                 QB = Read(prefix + "q_b_proj.weight"),
                 KvA = Read(prefix + "kv_a_proj_with_mqa.weight"),
                 KvANorm = Read(prefix + "kv_a_layernorm.weight", a.KvLoraRank),
-                KvB = Read(prefix + "kv_b_proj.weight"),
+                KvB = kvB,
                 WoB = Read(prefix + "o_proj.weight"),
                 Indexer = ownsIndex ? new DsaIndexerWeights
                 {

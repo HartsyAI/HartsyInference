@@ -50,7 +50,11 @@ public sealed class GlmLoopTextDecoderTests
     {
         using JsonDocument json = JsonDocument.Parse(Config);
         GlmLoopTextConfig config = new(json.RootElement);
-        using GlmLoopTextDecoder model = new(new CpuBackend(), config, new TinyWeights(), 4);
+        TinyWeights weights = new();
+        using GlmLoopTextDecoder model = new(new CpuBackend(), config, weights, 4);
+        Assert.Equal(4, weights.FoldedSources.Count);
+        foreach (Tensor source in weights.FoldedSources)
+            Assert.Throws<ObjectDisposedException>(() => { _ = source.AsReadOnlySpan<float>().Length; });
         int[] ids = [2, 1, 9, 5];
         for (int start = 0; start < ids.Length; start += chunk)
         {
@@ -237,6 +241,7 @@ public sealed class GlmLoopTextDecoderTests
     {
         public DType RouterType { get; init; } = DType.F32;
         public List<Tensor> Routers { get; } = [];
+        public List<Tensor> FoldedSources { get; } = [];
 
         private readonly HashSet<string> _names = [];
         public IEnumerable<string> Names => _names;
@@ -248,6 +253,7 @@ public sealed class GlmLoopTextDecoderTests
                 throw new KeyNotFoundException(name);
             _names.Add(name);
             Tensor tensor = new(Shape(name), DType.F32);
+            if (name.EndsWith(".kv_b_proj.weight", StringComparison.Ordinal)) FoldedSources.Add(tensor);
             int seed = 0;
             foreach (char c in name) seed = (seed * 31 + c) % 65521;
             float shift = name.EndsWith("norm.weight", StringComparison.Ordinal) ? 1f : 0f;

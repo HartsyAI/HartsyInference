@@ -30,7 +30,8 @@ The opt-in CPU path widens only a selected projection's scale grid. For the matr
 block-linear operation also expands that weight to a temporary F32 matrix. The operating system can retain mapped
 pages and the indexers and all cache visits allocate sequence state. Memory depends on the chosen capacity and
 working set. The layer caches also retain the per-head folded key/value projection in F32. At the published shape
-those matrices alone occupy about 4.3 GiB. This is a host reference with no GPU dispatch or latency guarantee.
+those matrices alone occupy about 4.3 GiB. The decoder drops each layer's unfolded source after construction,
+avoiding a second retained copy. This is a host reference with no GPU dispatch or latency guarantee.
 There is no public chat route, tokenizer, sampling, vision, speculative decoding or catalog entry in this change.
 
 ## Sources and scope
@@ -38,7 +39,9 @@ There is no public chat route, tokenizer, sampling, vision, speculative decoding
 - [Z.AI release](https://huggingface.co/zai-org/GLM-5.4/tree/e123c583d8cea643b7fec941d9b4b925a4ca4c2b)
   and [config](https://huggingface.co/zai-org/GLM-5.4/blob/e123c583d8cea643b7fec941d9b4b925a4ca4c2b/config.json).
   The API lists 282 safetensors files totalling 780,238,652,828 bytes. Only the public metadata and tensor index
-  were inspected. The [custom licence](https://huggingface.co/zai-org/GLM-5.4/blob/e123c583d8cea643b7fec941d9b4b925a4ca4c2b/LICENSE)
+  were inspected. The 78 text layers, embedding, head, final norm and gates account for 58,798 keys plus
+  58,266 scale keys. Headers from shards 1, 75 and 79 show BF16 embedding and head, E4M3 projections and
+  rectangular U8 scale grids. No tensor payload was read. The [custom licence](https://huggingface.co/zai-org/GLM-5.4/blob/e123c583d8cea643b7fec941d9b4b925a4ca4c2b/LICENSE)
   has a notice requirement and special commercial terms for model-as-a-service providers above a revenue threshold.
 - [Transformers proposed implementation](https://github.com/huggingface/transformers/blob/c9a275744daae829fea9af9917d3342a50f50fb3/src/transformers/models/glm_loop/modeling_glm_loop.py)
   in [PR 52355](https://github.com/huggingface/transformers/pull/52355), Apache 2.0. The numerical tests use direct
@@ -80,6 +83,13 @@ values and ordinary matrix operations. A common orthonormal rotation cancels out
 products. Two of three experts and at most two index positions contribute to each row. The four test inputs
 are 2, 1, 9 and 5. All 44 logits match within 0.00001 for chunk lengths 1, 3 and 4 and after resetting the cache.
 The highest-scoring IDs are 2, 0, 7 and 1. These synthetic IDs have no natural-language interpretation.
+
+A separate local check trained the same tiny shape from its deterministic initial weights using PyTorch CPU.
+Adam ran 120 steps at learning rate 0.025 on a single sequence, predicting the next digit for inputs 0 through 9
+with 0 after 9. The exported F32 safetensors contained 4,075 parameters. Starting from 0, the public CPU decoder
+made ten one-token calls with greedy feedback and produced `1 2 3 4 5 6 7 8 9 0`. PyTorch recomputed the full prefix
+each time. Its choices matched and the maximum absolute difference across 110 logits was 0.00000322. This checks
+cache reuse with independently trained toy weights. It does not measure the released model's quality or speed.
 
 `GlmLoopTextDecoderTests` also writes and reopens temporary safetensors on CPU. Routed and shared expert
 down-projections in row-major MXFP8 give the same logits as their F32 equivalents. Independent two-row matrices
