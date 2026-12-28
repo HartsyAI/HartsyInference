@@ -1,0 +1,87 @@
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Moe;
+using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Models.Mistral5;
+using Xunit;
+
+namespace HartsyInference.LLM.Tests.Mistral5;
+
+public sealed class Mistral5ConfigTests
+{
+    private const string Params = """
+        {
+          "dim": 32, "hidden_dim": 64, "vocab_size": 256,
+          "max_position_embeddings": 512, "n_layers": 5,
+          "n_heads": 4, "n_kv_heads": 1, "head_dim": 8, "norm_eps": 0.00001,
+          "layer_naming_convention": "megatron", "nope": "nope",
+          "ffn_type": "squared_relu", "squared_relu_tanh_clamp_scale": 16,
+          "hybrid_layer_pattern": "M-*EM",
+          "dsa": {"n_heads": 2, "head_dim": 8, "topk": 32, "sharing": "off,off,full,off,off"},
+          "gdp": {
+            "n_qk_heads": 2, "n_v_heads": 2, "qk_head_dim": 8, "v_head_dim": 4,
+            "conv_kernel_size": 4, "num_householder": 3, "output_gate": "mamba2",
+            "decay": {"activation": "softplus", "lower_bound": DECAY}
+          },
+          "moe": {
+            "num_experts": 16, "num_experts_per_tok": 3, "expert_hidden_dim": 64, "expert_latent_dim": 32,
+            "routed_scale": 3.16, "renorm_strategy": "NORMALIZED_SIGMOID", "experts_fake_quant": "mxfp4",
+            "router_bias_space": "BIAS"
+          },
+          "residual": {"wide_residual": {"num_residuals": 3, "retention": {"max_forget": 0.1}}}
+        }
+        """;
+
+    [Theory]
+    [InlineData("score", "null", SelectionBiasSpace.Score, null)]
+    [InlineData("logit", "-20", SelectionBiasSpace.Logit, -20f)]
+    public void RetainsVariantBiasAndSeparatesCheckpointSlots(string bias, string decay,
+        SelectionBiasSpace expectedBias, float? expectedFloor)
+    {
+        Mistral5Config config = Parse(bias, decay);
+        Assert.Equal(expectedBias, config.RouterBiasSpace);
+        Assert.Equal(expectedFloor, config.DeltaDecayFloor);
+        Assert.Equal(3, config.Blocks.Count);
+        Assert.Equal(new Mistral5Block(0, 1, true, false, false), config.Blocks[0]);
+        Assert.Equal(new Mistral5Block(2, 3, false, true, true), config.Blocks[1]);
+        Assert.Equal(new Mistral5Block(4, null, true, false, false), config.Blocks[2]);
+        Assert.Equal(1, config.Blocks[0].FeedForwardWeightSlot);
+        Assert.Equal(2, config.Blocks[1].FeedForwardWeightSlot);
+        Assert.Null(config.Blocks[2].FeedForwardWeightSlot);
+    }
+
+    [Fact]
+    public void RejectsAnOrphanFeedForwardSlot()
+    {
+        string json = Params.Replace("BIAS", "score", StringComparison.Ordinal).Replace("DECAY", "null", StringComparison.Ordinal)
+            .Replace("M-*EM", "--*EM", StringComparison.Ordinal);
+        Assert.Throws<InvalidDataException>(() => Mistral5Config.Parse(json));
+    }
+
+    [Theory]
+    [InlineData("score", 2, 1)]
+    [InlineData("logit", 0, 1)]
+    public void LearnedBiasMovesSelectionOnly(string biasSpace, int first, int second)
+    {
+        Mistral5Config config = Parse(biasSpace, "null") with { Experts = 3, ExpertsPerToken = 2 };
+        using CpuBackend backend = new();
+        using Tensor logits = new(new TensorShape(1, 3), DType.F32);
+        using Tensor bias = new(new TensorShape(3), DType.F32);
+        using Tensor indices = new(new TensorShape(1, 2), DType.I32);
+        using Tensor weights = new(new TensorShape(1, 2), DType.F32);
+        ReadOnlySpan<float> raw = [2f, 1.5f, 0f];
+        ReadOnlySpan<float> correction = [-0.4f, 0f, 0.4f];
+        raw.CopyTo(logits.AsSpan<float>());
+        correction.CopyTo(bias.AsSpan<float>());
+
+        Mistral5Router.Route(backend, config, indices, weights, logits, bias);
+
+        Assert.Equal(new[] { first, second }, indices.AsReadOnlySpan<int>().ToArray());
+        float firstRaw = 1f / (1f + MathF.Exp(-raw[first]));
+        float secondRaw = 1f / (1f + MathF.Exp(-raw[second]));
+        Assert.Equal(config.RouterScale * firstRaw / (firstRaw + secondRaw), weights.AsReadOnlySpan<float>()[0], 6);
+        Assert.Equal(config.RouterScale * secondRaw / (firstRaw + secondRaw), weights.AsReadOnlySpan<float>()[1], 6);
+    }
+
+    private static Mistral5Config Parse(string bias, string decay)
+        => Mistral5Config.Parse(Params.Replace("BIAS", bias, StringComparison.Ordinal).Replace("DECAY", decay, StringComparison.Ordinal));
+}

@@ -14,6 +14,7 @@ using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.GlmLoop;
 using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.LLM.Ling33Flash;
+using HartsyInference.LLM.Models.Mistral5;
 using HartsyInference.LLM.Multimodal;
 using HartsyInference.ModelAssets.Tokenizers;
 using HartsyInference.LLM.Ssm;
@@ -117,6 +118,11 @@ public sealed partial class TextService
     /// <summary>The slot lock and device gate are held. The load reservation has ended and weights already affect live free readings.</summary>
     private MemoryReservation? ReserveTextRun(TextDeviceSlot slot, ModelSpec spec, TextRequest request, CancellationToken cancel)
     {
+        if (slot.HostReference is Mistral5TextModel mistral)
+        {
+            MemoryPolicy limits = request.Memory ?? MemoryPolicy.Resolve(_engine.MemoryPolicy, null);
+            return ReserveMistral5Host(mistral.ScratchBytes, limits, cancel);
+        }
         if (slot.HostReference is GlmLoopTextModel glm)
         {
             long budget = GlmLoopHostPlanner.RequireBudget(_engine.Options.Glm54StreamingBudgetBytes);

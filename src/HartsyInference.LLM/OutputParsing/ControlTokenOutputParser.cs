@@ -15,7 +15,8 @@ public sealed partial class ControlTokenOutputParser : IOutputParser
     private static readonly JsonSerializerOptions CompactJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     private readonly IncrementalDetokenizer _detok;
-    private readonly int _reasoningOpen, _reasoningClose, _toolOpen, _toolClose;
+    private readonly int _reasoningOpen, _reasoningClose;
+    private readonly int? _toolOpen, _toolClose;
     private readonly HashSet<int> _stops;
     private readonly ToolCallBodyReader _readToolCall;
     private readonly Func<string, string?> _readOpenCallName;
@@ -50,12 +51,14 @@ public sealed partial class ControlTokenOutputParser : IOutputParser
         ArgumentNullException.ThrowIfNull(markers);
         _readToolCall = readToolCall ?? ReadJsonBody;
         _readOpenCallName = readOpenCallName ?? ReadJsonName;
-        _toolOpenLiteral = markers.ToolCallOpen;
+        if ((markers.ToolCallOpen is null) != (markers.ToolCallClose is null))
+            throw new ArgumentException("A tool call format needs both its opening and closing markers.", nameof(markers));
+        _toolOpenLiteral = markers.ToolCallOpen ?? "";
         _detok = new IncrementalDetokenizer(tokenizer, includeSpecial: false);
         _reasoningOpen = Id(tokenizer, markers.ReasoningOpen);
         _reasoningClose = Id(tokenizer, markers.ReasoningClose);
-        _toolOpen = Id(tokenizer, markers.ToolCallOpen);
-        _toolClose = Id(tokenizer, markers.ToolCallClose);
+        _toolOpen = markers.ToolCallOpen is { } open ? Id(tokenizer, open) : null;
+        _toolClose = markers.ToolCallClose is { } close ? Id(tokenizer, close) : null;
         _stops = [.. markers.Stops.Select(stop => Id(tokenizer, stop))];
         _section = state.Section == OutputParserSection.Reasoning ? OutputParserSection.Reasoning : OutputParserSection.Content;
     }
@@ -65,8 +68,14 @@ public sealed partial class ControlTokenOutputParser : IOutputParser
 
     /// <summary>True when <paramref name="tokenizer"/> carries every control token <paramref name="markers"/> names.</summary>
     public static bool Handles(ControlTokenMarkers? markers, ILlmTokenizer tokenizer) =>
-        markers is not null && new[] { markers.ReasoningOpen, markers.ReasoningClose, markers.ToolCallOpen, markers.ToolCallClose }.Concat(markers.Stops)
-            .All(literal => tokenizer.SpecialId(literal) is not null);
+        markers is not null && tokenizer.SpecialId(markers.ReasoningOpen) is not null && tokenizer.SpecialId(markers.ReasoningClose) is not null
+            && markers.Stops.All(stop => tokenizer.SpecialId(stop) is not null)
+            && ((markers.ToolCallOpen, markers.ToolCallClose) switch
+            {
+                (null, null) => true,
+                (string open, string close) => tokenizer.SpecialId(open) is not null && tokenizer.SpecialId(close) is not null,
+                _ => false,
+            });
 
     /// <inheritdoc />
     public ParsedAssistant Result =>

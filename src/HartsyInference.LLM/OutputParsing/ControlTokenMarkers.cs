@@ -14,11 +14,11 @@ public sealed record ControlTokenMarkers
     /// <summary>Literal that closes a reasoning block.</summary>
     public required string ReasoningClose { get; init; }
 
-    /// <summary>Literal that opens a tool call.</summary>
-    public required string ToolCallOpen { get; init; }
+    /// <summary>Literal that opens a tool call, or null in a reasoning-only format.</summary>
+    public string? ToolCallOpen { get; init; }
 
-    /// <summary>Literal that closes a tool call.</summary>
-    public required string ToolCallClose { get; init; }
+    /// <summary>Literal that closes a tool call, or null in a reasoning-only format.</summary>
+    public string? ToolCallClose { get; init; }
 
     /// <summary>Literals that end the reply.</summary>
     public required IReadOnlyList<string> Stops { get; init; }

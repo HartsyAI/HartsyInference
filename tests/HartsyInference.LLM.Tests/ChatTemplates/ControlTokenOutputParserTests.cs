@@ -90,6 +90,26 @@ public sealed class ControlTokenOutputParserTests
     }
 
     [Fact]
+    public void ReasoningOnlyMarkersKeepReasoningSeparateWithoutAToolFormat()
+    {
+        SentencePieceBpeTokenizer tokenizer = Tokenizer();
+        ControlTokenMarkers markers = Markers() with { ToolCallOpen = null, ToolCallClose = null };
+        Assert.True(ControlTokenOutputParser.Handles(markers, tokenizer));
+
+        ControlTokenOutputParser parser = new(tokenizer, markers, OutputParserState.Content);
+        List<ParsedEvent> events = [];
+        int[] ids = [Id(tokenizer, "<ctrl1>"), .. Text(tokenizer, "check"),
+            Id(tokenizer, "<ctrl2>"), .. Text(tokenizer, "answer"), Id(tokenizer, "<ctrl100>")];
+        foreach (int id in ids)
+            parser.Push(id, events.Add);
+
+        Assert.Equal("check", parser.Result.Reasoning);
+        Assert.Equal("answer", parser.Result.Content);
+        Assert.Empty(parser.Result.ToolCalls);
+        Assert.Equal(ParsedEventKind.Stop, events[^1].Kind);
+    }
+
+    [Fact]
     public void ANonThinkingTurn_StartsInContent_AndEosAlsoStops()
     {
         SentencePieceBpeTokenizer t = Tokenizer();

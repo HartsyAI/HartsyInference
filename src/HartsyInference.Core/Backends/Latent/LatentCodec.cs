@@ -89,11 +89,7 @@ public static class LatentCodec
         switch (encoding)
         {
             case LatentEncoding.Fp8E4M3Ue8m0x32 or LatentEncoding.Fp8E4M3Ue8m0x128:
-                scaleByte = Ue8m0Byte(MathF.Max(amax, 1e-4f), Fp8MaxInv);
-                scale = DecodeUe8m0(scaleByte);
-                for (int i = 0; i < group.Length; i++)
-                    codes[i] = EncodeE4M3(Math.Clamp(group[i] / scale, -Fp8Max, Fp8Max));
-                return scale;
+                return EncodeScaledFp8(group, codes, MathF.Max(amax, 1e-4f), out scaleByte);
             case LatentEncoding.Fp4E2M1E4M3x16:
                 scaleByte = EncodeE4M3(MathF.Max(amax, 6f * 0.001953125f) / Fp4Max);
                 scale = DecodeE4M3(scaleByte);
@@ -106,6 +102,24 @@ public static class LatentCodec
                 throw new ArgumentOutOfRangeException(nameof(encoding), encoding, "Only quantized encodings have groups.");
         }
         for (int i = 0; i < group.Length; i++) codes[i] = (byte)EncodeE2M1(Math.Clamp(group[i] / scale, -Fp4Max, Fp4Max));
+        return scale;
+    }
+
+    /// <summary>Quantizes one E4M3 group using a model-specific absolute maximum floor.</summary>
+    public static float QuantizeFp8Group(ReadOnlySpan<float> group, Span<byte> codes, float amaxFloor, out byte scaleByte)
+    {
+        float amax = amaxFloor;
+        for (int i = 0; i < group.Length; i++)
+            amax = MathF.Max(amax, MathF.Abs(group[i]));
+        return EncodeScaledFp8(group, codes, amax, out scaleByte);
+    }
+
+    private static float EncodeScaledFp8(ReadOnlySpan<float> group, Span<byte> codes, float amax, out byte scaleByte)
+    {
+        scaleByte = Ue8m0Byte(amax, Fp8MaxInv);
+        float scale = DecodeUe8m0(scaleByte);
+        for (int i = 0; i < group.Length; i++)
+            codes[i] = EncodeE4M3(Math.Clamp(group[i] / scale, -Fp8Max, Fp8Max));
         return scale;
     }
 
