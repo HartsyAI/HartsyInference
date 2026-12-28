@@ -2,7 +2,10 @@ using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Audio.LiveMusic;
 using HartsyInference.Engine.Planning.Memory;
 using Xunit;
 
@@ -261,6 +264,73 @@ public sealed class AudioAdmissionTests
         gpu.Free = 40;
         await Assert.ThrowsAsync<OutOfVramException>(() =>
             runtime.RunAsync(device, job, _ => Task.FromResult(1), CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(false, 0L, 1L, 16L)]
+    [InlineData(false, 79L, 0L, 80L)]
+    [InlineData(false, 80L, 0L, 80L)]
+    [InlineData(false, 60L, 28L, 48L)]
+    [InlineData(true, 15L, 0L, 16L)]
+    [InlineData(true, 16L, 0L, 16L)]
+    public void LiveMusicForecastAndExecutionUseTheSameUploadAndMandatoryHistories(bool cached, long free, long headroom, long expected)
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, AudioDevice>();
+        AudioDevice device = (AudioDevice)backend;
+        device.Free = free;
+        AudioLoadProfile profile = new(64, 48, 64, 0) { BackendHistoryBytes = 16 };
+        MemoryFit host = AudioHostPreview.Assess("live-music", profile, cached, 0, new(1024, 1024, 1024), VramTier.Auto,
+            "Minimum", device: backend.DeviceKey);
+        MemoryFit plan = LiveMusicDeviceWindow.Preview(host, profile, free, headroom);
+        Assert.Equal(expected, plan.Audio!.RequiredDeviceBytes);
+        Assert.True(plan.Audio.DevicePeakUnknown);
+        LiveMusicDeviceWindow window = new(backend, default);
+        if (expected > free)
+        {
+            Assert.Equal(MemoryFitVerdict.Infeasible, plan.Verdict);
+            OutOfVramException error = Assert.Throws<OutOfVramException>(() => window.Reserve(profile, cached, headroom));
+            Assert.Equal(plan.Reason, error.Message);
+            return;
+        }
+        Assert.Equal(MemoryFitVerdict.Unknown, plan.Verdict);
+        using (MemoryReservation lease = window.Reserve(profile, cached, headroom))
+        {
+            Assert.Equal(free - expected, MemoryReservation.Available(backend.DeviceKey, free));
+            if (!cached)
+            {
+                using Tensor a = new(new TensorShape(8), DType.F32);
+                using Tensor b = new(new TensorShape(8), DType.F32);
+                Tensor[] upload = [.. window.Preload([a, b])];
+                Assert.Equal(expected - 16, upload.Sum(t => t.ElementCount * sizeof(float)));
+            }
+            device.Free = 16;
+            window.BeforeOpen();
+            Assert.Equal(0L, MemoryReservation.Available(backend.DeviceKey, 16));
+            device.Free = 15;
+            Assert.Throws<OutOfVramException>(window.BeforeOpen);
+        }
+        Assert.Equal(free, MemoryReservation.Available(backend.DeviceKey, free));
+    }
+
+    [Fact]
+    public void LiveMusicRechecksCompetingClaimsBeforePreloadAndDistinguishesUnknownFromZero()
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, AudioDevice>();
+        AudioDevice device = (AudioDevice)backend;
+        AudioLoadProfile profile = new(64, 48, 64, 0) { BackendHistoryBytes = 16 };
+        using MemoryReservation other = MemoryReservation.Acquire([new MemoryClaim(backend.DeviceKey, 20, 100)]);
+        LiveMusicDeviceWindow window = new(backend, default);
+        device.Free = device.Total = 0;
+        using (MemoryReservation lease = window.Reserve(profile, false, 0))
+        {
+            device.Total = 100;
+            device.Free = 99;
+            Assert.Throws<OutOfVramException>(() => window.Preload([]));
+            device.Free = 100;
+            Assert.Empty(window.Preload([]));
+        }
+        device.Free = 0;
+        Assert.Throws<OutOfVramException>(() => window.Reserve(profile, true, 0));
     }
 
     private sealed class ProbeLease(AudioRuntime runtime, IAudioRunnerCache cache) : AudioRunnerLease(runtime, cache, "runner");

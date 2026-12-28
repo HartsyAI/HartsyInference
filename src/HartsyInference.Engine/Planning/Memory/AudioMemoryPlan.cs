@@ -19,7 +19,7 @@ public sealed record AudioMemoryPlan(string Device, bool Cached, long ColdMapped
     long DecodeCacheBytes, long RequiredHostBytes, long? AvailableHostBytes, long? AvailableCommitBytes,
     long DeviceWeightBytes, long? HeldDeviceBytes, long RequiredDeviceBytes, long? AvailableDeviceBytes, long ReservedDeviceBytes)
 {
-    /// <summary>Only host requirements are known for this GPU runner. Device byte fields are unavailable.</summary>
+    /// <summary>The full device peak is unknown. A positive device requirement describes the opening phase only.</summary>
     public bool DevicePeakUnknown { get; init; }
 
     /// <summary>Potential private weight release on a CPU switch. This is excluded from the live free readings.</summary>

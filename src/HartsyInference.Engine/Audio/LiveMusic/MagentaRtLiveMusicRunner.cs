@@ -46,13 +46,13 @@ internal sealed class MagentaRtLiveMusicRunner : ILiveMusicRunner
 
     /// <summary>A backend can retain a prefix even when the upload fails. Register the full set
     /// before the first upload so rollback also works beside another pinned audio runner.</summary>
-    internal void Preload(IBackend backend)
+    internal void Preload(IBackend backend, LiveMusicDeviceWindow? device)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_backend is not null) throw new InvalidOperationException("Magenta weights have already been preloaded.");
         _weights = [.. _model.EnumerateWeights(), .. _decoder.EnumerateWeights()];
         _backend = backend;
-        backend.PreloadWeights(_weights);
+        backend.PreloadWeights(device?.Preload(_weights) ?? _weights);
     }
 
     /// <inheritdoc/>

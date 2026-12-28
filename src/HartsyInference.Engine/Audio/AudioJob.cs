@@ -23,6 +23,9 @@ internal readonly record struct AudioJob(IAudioRunnerCache Cache, string Key, Fu
     /// <summary>CUDA Whisper batch admission shared with the decoder for this call only.</summary>
     internal WhisperDeviceWindow? DecodeWindow { get; init; }
 
+    /// <summary>GPU admission shared by preload and session creation on a live music runner.</summary>
+    internal LiveMusic.LiveMusicDeviceWindow? SessionDevice { get; init; }
+
     /// <summary>The prefixed identity used for same-model detection and log lines, e.g. <c>tts:hexgrad/Kokoro-82M</c>. Category prefixes may themselves contain colons (<c>fx:demucs</c>), so nothing splits this string back apart.</summary>
     public string ModelKey => $"{Cache.Category}:{Key}";
 }

@@ -72,7 +72,7 @@ internal sealed class MagentaRtLiveMusicFamily(MagentaDepthformerConfig trunkCon
     }
 
     /// <inheritdoc/>
-    public ILiveMusicRunner Load(string folder, IBackend backend, AudioHostWindow window)
+    public ILiveMusicRunner Load(string folder, IBackend backend, AudioHostWindow window, LiveMusicDeviceWindow? device = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         MagentaDepthformer? model = null;
@@ -84,11 +84,17 @@ internal sealed class MagentaRtLiveMusicFamily(MagentaDepthformerConfig trunkCon
             {
                 codec.Load(Path.Combine(folder, Decoder));
                 model = MagentaDepthformer.Open(Path.Combine(folder, Checkpoint), trunkConfig,
-                    (length, owned, preload) => window.BeforeLoad(Inventory(length, owned, preload, codec.MappedBytes, codec.Descriptors)));
+                    (length, owned, preload) =>
+                    {
+                        AudioLoadProfile actual = Inventory(length, owned, preload, codec.MappedBytes, codec.Descriptors);
+                        if (window.Weights is { } expected && actual != expected)
+                            throw new InvalidDataException("The live music tensor inventory changed during admission. Retry with stable model files.");
+                        window.BeforeLoad(actual);
+                    });
                 decoder = SpectroStreamDecoder.Load(decoderConfig, codec);
             }
             runner = new MagentaRtLiveMusicRunner(model, decoder, Path.Combine(folder, MusicCoca), sessionDefaults);
-            runner.Preload(backend);
+            runner.Preload(backend, device);
             return runner;
         }
         catch

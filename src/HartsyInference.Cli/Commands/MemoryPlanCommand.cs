@@ -251,7 +251,10 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         if (audio.VoiceBytes > 0) yield return $"The selected voice needs {Size(audio.VoiceBytes)} of additional RAM.";
         if (audio.SpeechFrames is int frames) yield return $"The speech schedule allows up to {frames} frames.";
         if (audio.DecodeCacheBytes > 0) yield return $"One decode window uses {Size(audio.DecodeCacheBytes)}.";
-        if (audio.DevicePeakUnknown)
+        if (audio.DevicePeakUnknown && audio.RequiredDeviceBytes > 0)
+            yield return $"Opening on {audio.Device} targets {Size(audio.RequiredDeviceBytes)} of {Size(audio.AvailableDeviceBytes)} available. "
+                + "The full device peak is unknown.";
+        else if (audio.DevicePeakUnknown)
             yield return $"Device weights and workspace on {audio.Device} are unknown.";
         else if (audio.Device != "cpu")
             yield return $"Device target needs {Size(audio.RequiredDeviceBytes)} including {Size(audio.ReservedDeviceBytes)} reserve. "

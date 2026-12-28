@@ -41,7 +41,7 @@ public sealed class MagentaRtLiveMusicTests : IDisposable
 
         public long EstimateWeightBytes(string folder) => 0;
 
-        public ILiveMusicRunner Load(string folder, IBackend backend, AudioHostWindow window)
+        public ILiveMusicRunner Load(string folder, IBackend backend, AudioHostWindow window, LiveMusicDeviceWindow? device = null)
         {
             Loads++;
             MagentaDepthformer model = run.Tiny.Model(widen: false);

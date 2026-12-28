@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Cuda;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Audio.LiveMusic;
 using HartsyInference.Engine.Dispatch;
@@ -73,8 +74,14 @@ public sealed class LiveMusicService : ILiveMusicService
             string reason = $"{source} LiveMusic on {device} needs at least {MemoryReservation.Size(profile.RequiredHostBytes(state.Cached))} "
                 + "additional private RAM at open. Text style processing, attention cache growth and waveform buffers are outside this minimum.";
             if (gpu) reason += $" Preload candidates total {MemoryReservation.Size(profile.DeviceWeightBytes)}. The GPU peak is unknown.";
-            return AudioHostPreview.Assess("live-music", profile, state.Cached, reclaimable, _engine.HostMemoryProbe(), tier,
+            MemoryFit host = AudioHostPreview.Assess("live-music", profile, state.Cached, reclaimable, _engine.HostMemoryProbe(), tier,
                 reason, device: device);
+            if (!gpu || host.Verdict == MemoryFitVerdict.Infeasible) return host;
+            bool cuda = BackendFactory.Kind(device) == "cuda";
+            long? available = null;
+            if (cuda && CudaTopology.ProbeDevice(BackendFactory.ParseOrdinal(device)) is { TotalMemoryBytes: > 0 } adapter)
+                available = Math.Clamp(Math.Min(adapter.FreeMemoryBytes, adapter.PhysicalFreeBytes ?? long.MaxValue), 0, adapter.TotalMemoryBytes);
+            return LiveMusicDeviceWindow.Preview(host, profile, available, LiveMusicDeviceWindow.StreamingHeadroom(cuda, memory));
         }
         catch (NotSupportedException error)
         {
@@ -96,8 +103,9 @@ public sealed class LiveMusicService : ILiveMusicService
         AudioRuntime runtime = _engine.AudioRuntime;
         IBackend backend = _engine.Backend;
         AudioHostWindow window = Window(backend.Device.IsGpu);
+        LiveMusicDeviceWindow? device = backend.Device.IsGpu ? new(backend, cancel) : null;
         return await runtime.OpenLeaseAsync(backend, runtime.LiveMusic, folder,
-            ct => Task.Run(() => window.BeforePublish(family.Load(folder, backend, window)), ct),
+            ct => Task.Run(() => window.BeforePublish(family.Load(folder, backend, window, device)), ct),
             runner =>
             {
                 ILiveMusicSession inner = runner.Open(backend, request);
@@ -112,6 +120,6 @@ public sealed class LiveMusicService : ILiveMusicService
                 }
             },
             cancel, estimateWeightBytes: () => family.EstimateWeightBytes(folder), memory: memory,
-            readProfile: () => family.ReadProfile(folder), hostWindow: window).ConfigureAwait(false);
+            readProfile: () => family.ReadProfile(folder), hostWindow: window, sessionDevice: device).ConfigureAwait(false);
     }
 }

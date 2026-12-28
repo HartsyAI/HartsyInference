@@ -307,7 +307,8 @@ internal sealed partial class AudioRuntime
     internal Task<TLease> OpenLeaseAsync<TRunner, TLease>(IBackend backend, AudioRunnerCache<TRunner> cache, string key,
         Func<CancellationToken, Task<TRunner>> load, Func<TRunner, TLease> create, CancellationToken cancel,
         IReadOnlyList<IBackend>? stageBackends = null, Func<long>? estimateWeightBytes = null,
-        MemoryPolicy? memory = null, Func<AudioLoadProfile?>? readProfile = null, AudioHostWindow? hostWindow = null)
+        MemoryPolicy? memory = null, Func<AudioLoadProfile?>? readProfile = null, AudioHostWindow? hostWindow = null,
+        LiveMusicDeviceWindow? sessionDevice = null)
         where TRunner : class, IDisposable
         where TLease : AudioRunnerLease
     {
@@ -318,7 +319,10 @@ internal sealed partial class AudioRuntime
         cancel.ThrowIfCancellationRequested();
         // Calls through a long-lived lease run outside RunAsync. They cannot recheck live budgets or
         // synchronously evict on final unpin while the caller may already own a device gate.
-        AudioJob job = new(cache, key, estimateWeightBytes) { Memory = memory, ReadProfile = readProfile, HostWindow = hostWindow };
+        AudioJob job = new(cache, key, estimateWeightBytes)
+        {
+            Memory = memory, ReadProfile = readProfile, HostWindow = hostWindow, SessionDevice = sessionDevice,
+        };
         MemoryPolicy? effective = ResolveJob(job).Memory;
         if (effective?.Retention == "unload")
             throw new NotSupportedException("A pinned audio lease cannot unload after each call. Use a single audio request or automatic retention.");
@@ -330,6 +334,7 @@ internal sealed partial class AudioRuntime
             ct.ThrowIfCancellationRequested();
             TRunner runner = await cache.GetOrLoadAsync(key, load, ct).ConfigureAwait(false);
             loaded();
+            sessionDevice?.BeforeOpen();
             TLease lease = create(runner);
             Register(lease, epoch);
             return lease;
@@ -721,6 +726,8 @@ internal sealed partial class AudioRuntime
         // Keep the original switch and streaming behavior for automatic, unrestricted execution.
         EvictOthersUnderMemoryPressure(backend, job, cached && !capped ? 0 : required - reserve);
         if (!cached) deviceForecast = forecast;
+        if (job.SessionDevice is { } session && profile is not null)
+            return session.Reserve(profile, cached, LiveMusicDeviceWindow.StreamingHeadroom(backend.Device.IsCuda, job.Memory!));
         if (stages is { Count: > 0 } || (cached && !capped && profile is null) || required == 0) return Reserve();
         (long free, long total) = SafeVramInfo(backend);
         if (total <= 0 && capped) throw new NotSupportedException("The audio device stopped reporting free VRAM.");

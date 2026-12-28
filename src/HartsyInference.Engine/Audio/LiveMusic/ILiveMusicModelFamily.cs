@@ -20,5 +20,5 @@ internal interface ILiveMusicModelFamily
     AudioLoadProfile? ReadProfile(string folder) => null;
 
     /// <summary>Loads the model in <paramref name="folder"/>; its weights stay on <paramref name="backend"/> until it is disposed.</summary>
-    ILiveMusicRunner Load(string folder, IBackend backend, AudioHostWindow window);
+    ILiveMusicRunner Load(string folder, IBackend backend, AudioHostWindow window, LiveMusicDeviceWindow? device = null);
 }
