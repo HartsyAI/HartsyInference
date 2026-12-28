@@ -166,6 +166,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             string selector = service.NormalizeDeviceKey(text.Device);
             TextDeviceSlot? current = service.SlotFor(selector);
             VramTier tier = PreviewTier(request.Vram, current is not null && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath) ? current.Backend : null);
+            if (current?.CollectiveReuseRefusal(spec.LocalPath) is string refusal)
+                return Task.FromResult(new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Reason = refusal });
             if (HfTextDirectoryLoader.ValidateDirectoryPolicy(directory, limits, selector, text.Placement,
                 service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree))
             {
@@ -747,6 +749,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         string device = service.NormalizeDeviceKey(input.Device);
         TextDeviceSlot? slot = service.SlotFor(device);
         VramTier tier = PreviewTier(estimate.Vram, slot is not null && TextDeviceSlot.SameModelPath(slot.LoadedPath, path) ? slot.Backend : null);
+        if (slot?.CollectiveReuseRefusal(path) is string peerRefusal)
+            return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Reason = peerRefusal };
         string[] shards = service.ResolveShardDevices(device);
         string[] keys = shards.Length > 1 ? shards.Select(BackendFactory.CanonicalDeviceKey).ToArray() : [device];
         string arch = TextService.PeekArchitecture(path);

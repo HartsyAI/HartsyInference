@@ -2152,6 +2152,8 @@ public sealed partial class TextService : ITextService, IDisposable
             throw new ArgumentException("The requested placement uses multiple devices while multi-GPU is disabled.");
         if (spec.LocalPath is string location)
         {
+            if (slot.CollectiveReuseRefusal(location) is string refusal)
+                throw new NotSupportedException(refusal);
             bool warm = KeepsLoadedModel(slot, location, hfDirectory: Directory.Exists(location));
             if (IsGgufCheckpoint(location))
                 GgufRouteAdmission.ValidateCurrent(location, PeekArchitecture(location), deviceKey, ResolveShardDevices(deviceKey),
@@ -2470,7 +2472,7 @@ public sealed partial class TextService : ITextService, IDisposable
             && !SsmLanguageModel.IsSsmArchitecture(architecture0))
         {
             EnsureRamHeadroomFor(path, dequantizesEverything: true);
-            LoadTensorParallel(slot, path, request, shardDevices);
+            LoadTensorParallel(slot, path, request, shardDevices, CreateBackendFor, CollectiveComm.Create, cancel);
             return;
         }
         if (shardDevices.Length >= 2 && qwen4 && !genericSplit)
@@ -3105,52 +3107,71 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>Tensor-parallel load (<c>TensorParallelDegree</c> ≥ 2): every rank device gets a weight SHARD (column/row-split per layer, embed/head on rank 0) and the forward all-reduces at the two per-layer seams. Latency-oriented sibling of <see cref="LoadSharded"/> (which pools VRAM by layer range) — the two are mutually exclusive by validation. Vision sidecars are not supported under TP v1 (logged, not loaded).</summary>
-    private void LoadTensorParallel(TextDeviceSlot slot, string path, TextRequest request, string[] rankDevices)
+    internal static void LoadTensorParallel(TextDeviceSlot slot, string path, TextRequest request, string[] rankDevices,
+        Func<string, IBackend> open, Func<IReadOnlyList<IBackend>, ICollectiveComm> connect, CancellationToken cancel)
     {
-        // Same stale-backend cleanup as LoadSharded: fresh rank backends are built below, so anything the
-        // slot kept alive (single-device backend OR a previous shard/TP load's stages) would leak its context.
-        if (slot.ExtraStageBackends is not null)
+        cancel.ThrowIfCancellationRequested();
+        DisposeStageBackends(slot);
+        List<IBackend> backends = new(rankDevices.Length);
+        ICollectiveComm? comm = null;
+        TensorParallelTransformer? tp = null;
+        GgufLanguageModel.TpCheckpoint checkpoint = GgufLanguageModel.LoadForTensorParallel(path, !string.IsNullOrEmpty(request.LowVramQuant));
+        try
         {
-            foreach (IBackend stage in slot.ExtraStageBackends)
+            foreach (string device in rankDevices)
             {
-                try { stage.Dispose(); }
-                catch (Exception ex) { Logs.Debug($"[TextService] Disposing pre-TP stage backend failed: {ex.Message}"); }
+                cancel.ThrowIfCancellationRequested();
+                backends.Add(open(device));
             }
-            slot.ExtraStageBackends = null;
+            cancel.ThrowIfCancellationRequested();
+            ApplyCacheWeightCastsOverride(slot, request, backends);
+            comm = connect(backends);
+            tp = new(checkpoint.Config, new TpPlacement(backends, comm));
+            cancel.ThrowIfCancellationRequested();
+            tp.LoadWeights(checkpoint.Weights, "model");
+            for (int rank = 0; rank < backends.Count; rank++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                backends[rank].PreloadWeights(tp.EnumerateRankWeights(rank));
+            }
+            cancel.ThrowIfCancellationRequested();
+            List<IBackend> extras = [.. backends.Skip(1)];
+            TextGenerationPipeline pipeline = new(tp, checkpoint.Tokenizer, backends[0], checkpoint.Template);
+            if (FindMmproj(path) is not null)
+            {
+                Logs.Warning($"[TextService] '{Path.GetFileName(path)}' ships a vision sidecar — NOT loaded: "
+                    + "vision is unsupported under tensor parallelism v1 (text-only).");
+            }
+            Logs.Info($"[TensorParallel] active degree={rankDevices.Length} devices=[{string.Join(", ", rankDevices)}] "
+                + $"comm={comm.Transport} for '{Path.GetFileName(path)}' (column/row-split per layer, 2 all-reduces/layer).");
+            cancel.ThrowIfCancellationRequested();
+
+            // Publish only after every allocation and fallible callback, with the caller holding the slot lock.
+            slot.TpCheckpoint = checkpoint;
+            slot.TpTransformer = tp;
+            slot.TpComm = comm;
+            slot.Backend = backends[0];
+            slot.ExtraStageBackends = extras;
+            slot.Pipeline = pipeline;
+            slot.PreloadRedundantWeightSplitsApplied = null;
+            slot.LoadedPath = path;
         }
-        if (slot.Backend is not null)
+        catch
         {
-            try { slot.Backend.Dispose(); }
-            catch (Exception ex) { Logs.Debug($"[TextService] Disposing pre-TP backend failed: {ex.Message}"); }
-            slot.Backend = null;
+            slot.CacheWeightCastsApplied = null;
+            // Keep every host upload source alive until its rank has drained and released the device cache.
+            Release(comm);
+            foreach (IBackend backend in backends) DisposeFailedStage(backend);
+            Release(tp);
+            Release(checkpoint);
+            throw;
         }
-        bool lowVram = !string.IsNullOrEmpty(request.LowVramQuant);
-        GgufLanguageModel.TpCheckpoint checkpoint = GgufLanguageModel.LoadForTensorParallel(path, lowVram);
-        List<IBackend> backends = [.. rankDevices.Select(CreateBackendFor)];
-        ApplyCacheWeightCastsOverride(slot, request, backends);
-        // Tensor-parallel weights come from TensorParallelTransformer.EnumerateRankWeights, a wholly different
-        // method with no redundant-split concept — TextRequest.PreloadRedundantWeightSplits doesn't apply here.
-        slot.PreloadRedundantWeightSplitsApplied = null;
-        ICollectiveComm comm = CollectiveComm.Create(backends);
-        TensorParallelTransformer tp = new(checkpoint.Config, new TpPlacement(backends, comm));
-        tp.LoadWeights(checkpoint.Weights, "model");
-        for (int rank = 0; rank < backends.Count; rank++)
+
+        static void Release(IDisposable? part)
         {
-            backends[rank].PreloadWeights(tp.EnumerateRankWeights(rank));
+            try { part?.Dispose(); }
+            catch (Exception error) { Logs.Debug($"[TextService] Disposing an incomplete TP load failed: {error.Message}"); }
         }
-        slot.TpCheckpoint = checkpoint;
-        slot.TpTransformer = tp;
-        slot.TpComm = comm;
-        slot.Backend = backends[0];
-        slot.ExtraStageBackends = [.. backends.Skip(1)];
-        slot.Pipeline = new TextGenerationPipeline(tp, checkpoint.Tokenizer, backends[0], checkpoint.Template);
-        slot.LoadedPath = path;
-        if (FindMmproj(path) is not null)
-        {
-            Logs.Warning($"[TextService] '{Path.GetFileName(path)}' ships a vision sidecar — NOT loaded: vision is unsupported under tensor parallelism v1 (text-only).");
-        }
-        Logs.Info($"[TensorParallel] active degree={rankDevices.Length} devices=[{string.Join(", ", rankDevices)}] "
-            + $"comm={comm.Transport} for '{Path.GetFileName(path)}' (column/row-split per layer, 2 all-reduces/layer).");
     }
 
     /// <summary>Pairs the loaded text model with a sidecar mmproj GGUF (if present) and loads the matching vision encoder: cross-attention <see cref="MllamaVisionEncoder"/> for Llama-3.2-Vision, else a splice encoder (Qwen2.5-VL vs SigLIP). A bad mmproj degrades to text-only rather than failing the load.</summary>

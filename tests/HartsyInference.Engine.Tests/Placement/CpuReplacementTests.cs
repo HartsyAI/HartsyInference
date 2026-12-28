@@ -459,12 +459,13 @@ public sealed class CpuReplacementTests
     private static float Read(Tensor tensor) => tensor.AsReadOnlySpan<float>()[0];
 
     /// <summary>One real CPU GGUF load, including tokenizer, optional output and both layer fusions.</summary>
-    private sealed class Fixture : IDisposable
+    internal sealed class Fixture : IDisposable
     {
         public string Path { get; }
         public TextDeviceSlot Slot { get; } = new();
 
-        public Fixture(bool separateHead, bool allFloat, string extension = ".gguf", bool granite = false, bool tools = false)
+        public Fixture(bool separateHead, bool allFloat, string extension = ".gguf", bool granite = false, bool tools = false,
+            bool checkpointOnly = false)
         {
             Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"hartsy-{Guid.NewGuid():N}{extension}");
             Slot.Lock.Wait();
@@ -523,6 +524,7 @@ public sealed class CpuReplacementTests
                     }
                     writer.Flush();
                 }
+                if (checkpointOnly) return;
                 using GgufLoader probe = new();
                 probe.Load(Path);
                 Slot.PlannedPlacement = new TextPlacement(TextPlacementMode.Cpu, true, ["cpu"], 0, 0, 0, "")

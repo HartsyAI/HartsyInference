@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.Generation;
@@ -115,6 +116,13 @@ internal sealed class TextDeviceSlot
     {
         if (request.Memory?.Retention == "keep") KeepUntilUnload = true;
     }
+
+    /// <summary>A communicator selected before a runtime policy change can still enable peer access.
+    /// Only guard reuse of that model. A replacement chooses a new transport when it loads.</summary>
+    internal string? CollectiveReuseRefusal(string path) =>
+        TpComm?.Transport == "nccl" && EngineKnobs.P2pDisable.Value && SameModelPath(LoadedPath, path)
+            ? "The loaded model uses NCCL. vram.p2pDisable=true requires host staging. Unload this model and retry to create a host-staged communicator."
+            : null;
 
     /// <summary>Compare checkpoint paths consistently before preview, reuse, lease waits and replacement.
     /// Keep case and link spelling significant. A different path can select different adjacent sidecars.</summary>
