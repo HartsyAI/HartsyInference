@@ -762,6 +762,21 @@ Two model-free AuraFlow tests exercised release after success and a missing laye
 
 In the mixed F16, BF16 and F32 fixture, both the conventional filename and a renamed container produced the same CPU plan. The real generator loader owned one F32 copy of each half tensor, borrowed F32 inputs and created a separate F32 patch matrix. The owned tensor totals matched the projection. The generator mapping was counted separately. A synthetic L header with 40 blocks, width 5,120 and one full-sized attention matrix per block projected 5,111,808,000 bytes for frame K/V at five frames and 53,673,984,000 bytes at 81. The preview and admission checks both rejected a one-byte commit deficit. With sufficient room the full peak stayed unknown. These fixtures do not establish a GPU estimate or a completed L clip.
 
+Before decoder history accounting, the December 27 CPU CLI read the local FastFrames-L `dit.safetensors` and companion headers at 832 × 480. The 1,095 generator tensors required 57,153,966,336 bytes of F32 copies. The forecast tracked 37,380,299,049 mapped bytes across the files separately.
+
+| Frames | Known host allocations through rollout | Free at preview | Shortfall |
+|---:|---:|---:|---:|
+| 5 | 71,975,239,424 bytes | 19.67 GiB | 47.36 GiB |
+| 81 | 120,628,469,504 bytes | 19.59 GiB | 92.76 GiB |
+
+With a 1 GiB RAM limit, both preview and a five-frame generation request reported the same 66.03 GiB deficit. The command stopped at admission with no output frames. The full peak and output parity remain unverified.
+
+#### CPU decoder history
+
+At `fb08f572f`, both formats also reserve the F32 inputs retained by the causal depthwise blocks. One latent uses one input per block. Subsequent latents retain two. For a 1,536-wide decoder with three blocks on a 30 × 52 grid, this adds 28,753,920 bytes on the first step and 57,507,840 bytes from the second step. The forecast uses the decoder header, including on L where the generator is wider.
+
+In the checked-in CPU rollout, a refusal before frame-cache allocation left no decoder claims materialized. A refusal before the second latent retired one input per block. The successful three-latent retry retired the second input on the next step and stopped increasing the charge there. Both resident and staged K/V routes produced the same nine frames as their controls. Host and commit reservations fell by the same amount after each allocation. Synthetic one-byte-short checks include the new history in the CPU minimum.
+
 ### FastFrames-S training archive
 
 Before clip accounting, with the existing `framewise-2step.pt`, local sidecars and scaled FP8 umT5, the CPU preview for 832 × 480 and five frames reported at least 13,296,676,608 bytes through the first prompt plus 7,683,820,289 bytes of mapped files. Preview and a real generation request with a 1 GiB RAM limit both reported an 11.38 GiB shortfall. The worker exited in 566 ms. With no cap and 12.07 GiB of RAM available, the same forecast was short by 321.87 MiB. That measurement stopped at the prompt. The clip estimate below supersedes it for generation.
@@ -784,12 +799,12 @@ The following are CPU projections from the component inventory above. The last g
 
 Wan's text projection flattens all leading dimensions. A sliced prompt shaped `[1, 512, 4096]` has 512 rows, just like `[512, 4096]`. For FastFrames-S, storing those keys and values in F32 across 30 blocks costs 188,743,680 bytes. Reading the batch dimension alone formerly counted 368,640 bytes. When RAM or commit cannot accommodate the optional CPU cache alongside the mandatory rows, FastFrames can recompute the projections each pass. PixVid also uses the actual row count and needs one context without classifier-free guidance, two with guidance.
 
-| Pixel frames | Latents | CPU frame K/V bytes | Output and latent bytes | Cold private minimum |
-|---:|---:|---:|---:|---:|
-| 5 | 2 | 1,150,156,800 | 39,936,000 | 14,327,385,856 |
-| 81 | 21 | 12,076,646,400 | 130,990,080 | 25,344,929,536 |
+| Pixel frames | Latents | CPU frame K/V bytes | Output and latent bytes | Cold minimum before history | With decoder history |
+|---:|---:|---:|---:|---:|---:|
+| 5 | 2 | 1,150,156,800 | 39,936,000 | 14,327,385,856 | 14,384,893,696 |
+| 81 | 21 | 12,076,646,400 | 130,990,080 | 25,344,929,536 | 25,402,437,376 |
 
-At `33721e0a2` the local FastFrames-S archive produced both exact cold minima above in CLI previews. Five frames returned an unknown full peak. For 81 frames, 19.06 GiB of host room was 4.54 GiB short of the known minimum. At a 1 GiB RAM limit the five-frame preview and generation request both reported a 12.34 GiB deficit before any output. These are header and refusal checks.
+CLI previews at `33721e0a2` matched the cold minima before decoder history. The final column adds the new history calculation and awaits a fresh S preview. Five frames returned an unknown full peak. For 81 frames, 19.06 GiB of host room was 4.54 GiB short of the known minimum. At a 1 GiB RAM limit the five-frame preview and generation request both reported a 12.34 GiB deficit before any output. These are header and refusal checks.
 
 The checked-in two-layer fixture ran on CPU with three latents. A sliced eight-token prompt and a flat prompt produced the same nine RGB frames, both with text K/V retained and when the optional reservation was denied. The first write accounted for two 36,864-byte pairs, or four pairs with forced staging. Injected refusals before allocation and before the second latent allowed a clean retry. The completed retry returned identical RGB bytes to the original pipeline in both modes. Separate fake-transfer tests injected partial pin allocation, upload, wait, fence and free failures. Unconfirmed transfers keep both buffers and pin charges until the same backend drains them. These checks did not exercise a CUDA driver failure or run a full S or L clip.
 
