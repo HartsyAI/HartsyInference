@@ -44,6 +44,8 @@ internal sealed class FastFramesHostWindow(Func<HostMemoryReading> probe, long o
         Retire(_cache, bytes);
     }
 
+    public void DecoderMaterialized(long bytes) => Retire(_output, bytes);
+
     internal void Buffered(long bytes) => Retire(_output, bytes);
 
     private static void Retire(MemoryReservation reservation, long bytes)

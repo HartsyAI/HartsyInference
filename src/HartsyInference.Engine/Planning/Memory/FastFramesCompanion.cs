@@ -8,6 +8,8 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// <summary>FastFrames companion loaders retain F32 copies even for F32 inputs. Their file views stay alive.</summary>
 internal readonly record struct FastFramesCompanion(long Mapped, long Retained = 0, long Peak = 0)
 {
+    internal FastFramesPixelDecoderConfig? DecoderConfig { get; init; }
+
     internal static FastFramesCompanion Refiner(SafeTensorHeader header)
     {
         Dictionary<string, TensorShape> shapes = Shapes(header);
@@ -56,7 +58,7 @@ internal readonly record struct FastFramesCompanion(long Mapped, long Retained =
             if (depthwise) copies.BlockScratch = checked(header.Tensors[name].Shape.ElementCount * sizeof(float));
             if (name.EndsWith(".pw2.bias", StringComparison.Ordinal)) copies.BlockScratch = 0;
         }
-        return copies.Finish();
+        return copies.Finish() with { DecoderConfig = config };
     }
 
     private static Dictionary<string, TensorShape> Shapes(SafeTensorHeader header) =>

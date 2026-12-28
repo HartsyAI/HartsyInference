@@ -107,11 +107,13 @@ internal sealed record FastFramesLoadProfile(HostMemoryEstimate Estimate, bool I
             // including on a warm clip where both operations recur without a new weight conversion.
             long cast = cpuText ? encoder?.CpuProjectionBytes ?? 0 : 0;
             HostVideoBudget? clip = frames is int pixels && transformer is not null
-                ? FastFramesClip.Estimate(pixels, cpu, transformer, offload) : null;
+                ? FastFramesClip.Estimate(pixels, cpu, transformer, offload, decoder.DecoderConfig) : null;
             if (clip is not null && clip.RequiredBytes >= cast)
             {
                 Stage("prompt embedding", 0, clip.PromptEmbeddingBytes, clip.PromptEmbeddingBytes);
                 if (clip.FrameCacheBytes is long rows) Stage("CPU frame K/V", 0, rows, rows);
+                if (clip.DecoderHistoryBytes > 0)
+                    Stage("CPU decoder history", 0, clip.DecoderHistoryBytes, clip.DecoderHistoryBytes);
                 Stage("decoded pixels and buffered RGB", 0, clip.OutputPeakBytes, clip.OutputPeakBytes);
             }
             else if (cast > 0)
@@ -185,7 +187,7 @@ internal sealed record FastFramesLoadProfile(HostMemoryEstimate Estimate, bool I
             ? $"CPU frame K/V needs {MemoryReservation.Size(rows)}."
             : "GPU placement determines host K/V at rollout.";
         return $"For {clip.PixelFrames} frames ({clip.LatentFrames} latents), {cache} "
-            + $"Output buffers need {MemoryReservation.Size(clip.OutputPeakBytes)}. "
+            + $"Output buffers and decoder history need {MemoryReservation.Size(clip.OutputPeakBytes + clip.DecoderHistoryBytes)}. "
             + "Prompt conversion ends before rollout. Additional workspace and the full peak are unknown.";
     }
 }

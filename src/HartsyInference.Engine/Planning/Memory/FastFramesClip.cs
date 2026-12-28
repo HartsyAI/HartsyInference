@@ -1,5 +1,6 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
+using HartsyInference.Diffusion.Models.FastFrames;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Video.Pipelines;
 
@@ -15,7 +16,8 @@ internal static class FastFramesClip
         return (frames - 1) / 4 + 1;
     }
 
-    internal static HostVideoBudget Estimate(int frames, bool cpu, FastFramesTransformer transformer, bool offload)
+    internal static HostVideoBudget Estimate(int frames, bool cpu, FastFramesTransformer transformer, bool offload,
+        FastFramesPixelDecoderConfig? decoder = null)
     {
         FastFramesConfig config = FastFramesRecipe.ConfigFor(transformer.Width);
         int tokens = checked((config.LatentHeight / 2) * (config.LatentWidth / 2));
@@ -24,10 +26,11 @@ internal static class FastFramesClip
         int latents = Latents(frames);
         long rows = FrameKvCache.EstimateBytes(transformer.Layers, latents, tokens, transformer.Width, DType.F32);
         long staging = offload ? FrameKvCache.OffloadedDeviceBytes(latents, tokens, transformer.Width, DType.F32) : 0;
-        return Budget(config, frames, checked(rows + staging));
+        long history = decoder is null ? 0 : FastFramesPipeline.DecoderHistoryBytes(decoder, tokens, latents);
+        return Budget(config, frames, checked(rows + staging), history);
     }
 
-    internal static HostVideoBudget Budget(FastFramesConfig config, int frames, long? rows)
+    internal static HostVideoBudget Budget(FastFramesConfig config, int frames, long? rows, long history = 0)
     {
         int latents = Latents(frames);
         const long rgb = 3L * FastFramesRecipe.OutputWidth * FastFramesRecipe.OutputHeight;
@@ -37,6 +40,6 @@ internal static class FastFramesClip
         // converts to RGB8 only after disposing the tensor. All earlier RGB frames remain in the recipe.
         long previous = frames == 1 ? 0 : (frames - 4) * rgb;
         long output = checked((long)config.FrameValues * sizeof(float) + Math.Max(previous + 2 * decoded, frames * rgb + decoded));
-        return new HostVideoBudget(frames, latents, rows, output, prompt);
+        return new HostVideoBudget(frames, latents, rows, output, prompt) { DecoderHistoryBytes = history };
     }
 }

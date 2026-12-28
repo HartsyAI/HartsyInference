@@ -22,6 +22,7 @@ internal interface IFastFramesHostBudget
 {
     void ReserveCache(long bytes);
     void Materialized(long bytes);
+    void DecoderMaterialized(long bytes);
     void Recheck();
     IDisposable? TryReserveText(long bytes);
 }
@@ -176,6 +177,13 @@ public sealed class FastFramesPipeline : IDisposable
 
     /// <summary>CPU and explicitly offloaded clips need host rows before placement. GPU Auto can choose them later.</summary>
     internal long RequiredHostRows(int latentFrames) => HostRows(latentFrames, CacheMode == true);
+
+    /// <summary>Each CPU depthwise block retains its last two channel-first inputs through pixel output.</summary>
+    internal static long DecoderHistoryBytes(FastFramesPixelDecoderConfig config, int tokens, int latentFrames) =>
+        checked((long)config.Dim * (config.LowBlocks + config.HighBlocks) * tokens * sizeof(float) * Math.Min(2, latentFrames));
+
+    internal long RequiredHostHistory(int latentFrames) => _backend.Device.IsCpu
+        ? DecoderHistoryBytes(_decoder.Config, checked(_gridHeight * _gridWidth), latentFrames) : 0;
 
     private long HostRows(int latentFrames, bool offload)
     {
@@ -602,6 +610,11 @@ public sealed class FastFramesPipeline : IDisposable
                 // All blocks have projected this clip's context. Free readings now account for the cache.
                 pendingText?.Dispose();
                 pendingText = null;
+                if (budget is not null)
+                {
+                    long growth = RequiredHostHistory(frame + 1) - RequiredHostHistory(frame);
+                    if (growth > 0) budget.DecoderMaterialized(growth);
+                }
                 yield return output;
 
                 // Disposed while the consumer held the frame: stop before any cache or weight work runs on freed weights. The throw

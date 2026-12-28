@@ -541,12 +541,16 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         long[] pairs = offload ? [layerBytes, layerBytes, layerBytes, layerBytes] : [layerBytes, layerBytes];
         long totalBytes = pairs.Sum();
         Assert.Equal(totalBytes, pipeline.RequiredHostRows(Frames));
+        FastFramesPixelDecoderConfig decoder = model.Decoder.Config;
+        long plane = (long)decoder.Dim * (decoder.LowBlocks + decoder.HighBlocks) * (Height / 2) * (Width / 2) * sizeof(float);
+        Assert.Equal(2 * plane, pipeline.RequiredHostHistory(Frames));
 
         ClipBudget cold = new(refuseAt: 0);
         Assert.Same(cold.Refusal, Assert.Throws<InvalidOperationException>(() =>
             pipeline.GenerateWithBudget(prompt, noise, Frames, cold, null, default).ToList()));
         Assert.Equal(totalBytes, Assert.Single(cold.Reservations));
         Assert.Empty(cold.Materializations);
+        Assert.Empty(cold.DecoderGrowth);
         Assert.Empty(cold.Rechecks);
         Assert.False(model.Transformer.TextCrossAttentionKvOpen);
 
@@ -559,6 +563,7 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
                 delivered++;
         }));
         Assert.Equal(1, delivered);
+        Assert.Equal(plane, Assert.Single(pressure.DecoderGrowth));
         Assert.Equal(new[] { 0L, totalBytes }, pressure.Rechecks);
         Assert.False(model.Transformer.TextCrossAttentionKvOpen);
 
@@ -581,6 +586,7 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         Assert.Equal(totalBytes, Assert.Single(accepted.Reservations));
         Assert.Equal(pairs, accepted.Materializations);
         Assert.Equal(new[] { 0L, totalBytes, totalBytes }, accepted.Rechecks);
+        Assert.Equal(new[] { plane, plane }, accepted.DecoderGrowth);
         Assert.False(model.Transformer.TextCrossAttentionKvOpen);
 
         List<VideoFrame> expected = pipeline.GenerateFrames(prompt, noise, Frames).ToList();
@@ -645,6 +651,10 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
             Reservations.Add(bytes);
             if (refuseAt == 0) throw Refusal;
         }
+
+        internal List<long> DecoderGrowth { get; } = [];
+
+        public void DecoderMaterialized(long bytes) => DecoderGrowth.Add(bytes);
 
         public void Materialized(long bytes)
         {

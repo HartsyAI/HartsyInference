@@ -50,6 +50,8 @@ public sealed class FastFramesLoadProfileTests
         SafeTensorHeader decoder = Header(FastFramesPixelDecoder.ExpectedShapes(new(), prefixed: true), DType.F32);
         FastFramesCompanion pixel = FastFramesCompanion.Decoder(decoder);
         Assert.Equal(decoder.FileLength, pixel.Mapped);
+        Assert.Equal(1536, pixel.DecoderConfig!.Dim);
+        Assert.Equal(3, pixel.DecoderConfig.LowBlocks + pixel.DecoderConfig.HighBlocks);
         Assert.Equal(decoder.FileLength - decoder.DataStart, pixel.Retained);
         Assert.True(pixel.Peak > pixel.Retained);
     }
@@ -116,7 +118,8 @@ public sealed class FastFramesLoadProfileTests
     {
         FastFramesTransformer transformer = new(60, 70) { Layers = 30, Width = 1536 };
         FastFramesLoadProfile profile = FastFramesLoadProfile.FromDescriptors([Descriptor(DType.F32, 10)], true,
-            new(50, 100, 900), new(1000, 200, 220), transformer, new(100, 80, 90, 40, 160L << 20), frames: frames);
+            new(50, 100, 900), new(1000, 200, 220) { DecoderConfig = new() }, transformer,
+            new(100, 80, 90, 40, 160L << 20), frames: frames);
         HostMemoryEstimate plan = profile.Estimate;
         HostVideoBudget clip = Assert.IsType<HostVideoBudget>(plan.Video);
         const long rgb = 832L * 480 * 3;
@@ -125,8 +128,10 @@ public sealed class FastFramesLoadProfileTests
         const long clean = 16L * 60 * 104 * sizeof(float);
         long rows = 2L * 30 * latents * 30 * 52 * 1536 * sizeof(float);
         long output = clean + 2 * decoded + Math.Max(0, frames - 4) * rgb;
-        Assert.Equal(new HostVideoBudget(frames, latents, rows, output, prompt), clip);
-        Assert.Equal(520 + rows + output + prompt, plan.OwnedBytes);
+        long history = 3L * 1536 * 30 * 52 * sizeof(float) * Math.Min(2, latents);
+        Assert.Equal(new HostVideoBudget(frames, latents, rows, output, prompt) { DecoderHistoryBytes = history }, clip);
+        Assert.Equal(520 + rows + output + prompt + history, plan.OwnedBytes);
+        Assert.Equal(clip.RequiredBytes, profile.Preview(new(null, null, null), new(), VramTier.Auto, 0).Host!.Load!.RequiredBytes);
         Assert.Equal(plan.OwnedBytes, plan.FirmBytes);
         Assert.Equal(plan.OwnedBytes + 1150, plan.TotalBytes);
         Assert.Equal(plan.OwnedBytes, RecipeMemoryAdmission.CheckHostLimit(plan, new(), false, true));
@@ -233,22 +238,24 @@ public sealed class FastFramesLoadProfileTests
             reading = new(1200, 700, 700);
             window.Recheck();
             Assert.Throws<OutOfHostMemoryException>(() => MemoryReservation.AcquireHost(reading, 1, default));
+            window.DecoderMaterialized(40);
+            Assert.Equal((660L, 660L), MemoryReservation.PendingHost());
             window.Materialized(500);
             window.Buffered(10);
-            Assert.Equal((190L, 190L), MemoryReservation.PendingHost());
-            reading = new(1200, 0, 190) { AnonymousRoomBytes = 190 };
+            Assert.Equal((150L, 150L), MemoryReservation.PendingHost());
+            reading = new(1200, 0, 150) { AnonymousRoomBytes = 150 };
             window.Recheck();
-            reading = reading with { AvailableCommitBytes = 189 };
+            reading = reading with { AvailableCommitBytes = 149 };
             Assert.Throws<OutOfHostMemoryException>(window.Recheck);
             cancel.Cancel();
             Assert.Throws<OperationCanceledException>(window.Recheck);
         }
         Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
         // Resident GPU. No host K/V to retire, only buffered output.
-        using (FastFramesHostWindow warm = new(() => reading, 189, default))
+        using (FastFramesHostWindow warm = new(() => reading, 149, default))
         {
             warm.Recheck();
-            Assert.Equal((189L, 189L), MemoryReservation.PendingHost());
+            Assert.Equal((149L, 149L), MemoryReservation.PendingHost());
         }
         Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
     }

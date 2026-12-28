@@ -171,11 +171,13 @@ public sealed class FastFramesTransformerTests
         {
             Tensors = descriptors, FileLength = fileLength, Metadata = null, HeaderLength = 4088, DataStart = 4096,
         };
-        FastFramesLoadProfile profile = FastFramesLoadProfile.FromCpuHeader(header, new(600, 100, 120), new(800, 200, 220),
+        FastFramesLoadProfile profile = FastFramesLoadProfile.FromCpuHeader(header, new(600, 100, 120),
+            new(800, 200, 220) { DecoderConfig = new(InputDim: width) },
             new(1000, 300, 320, 40, 60), cpuText: true, frames, offload: false);
         HostMemoryEstimate estimate = profile.Estimate;
         HostVideoBudget video = Assert.IsType<HostVideoBudget>(estimate.Video);
         Assert.Equal(2L * layers * latents * 1560 * width * sizeof(float), video.FrameCacheBytes);
+        Assert.Equal(3L * Math.Min(2, latents) * 1536 * 1560 * sizeof(float), video.DecoderHistoryBytes);
         long peak = copies + width * 64 * sizeof(float) + 100 + 200 + 300 + 40 + video.RequiredBytes;
         Assert.Equal(peak, estimate.OwnedBytes);
         Assert.Equal(fileLength + 2400, estimate.MappedBytes);

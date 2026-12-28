@@ -52,14 +52,15 @@ public sealed class FastFramesRecipePipeline : IVideoRecipePipeline
         ObjectDisposedException.ThrowIf(_disposed, this);
         CheckSettings(settings);
         int latentFrames = FastFramesClip.Latents(settings.Frames);
-        HostVideoBudget clip = FastFramesClip.Budget(_config, settings.Frames, _pipeline.RequiredHostRows(latentFrames));
+        HostVideoBudget clip = FastFramesClip.Budget(_config, settings.Frames, _pipeline.RequiredHostRows(latentFrames),
+            _pipeline.RequiredHostHistory(latentFrames));
         int seed = (int)(settings.Seed & 0x7FFF_FFFF);
         IFastFramesNoise noise = new FastFramesSeededNoise(seed, _config);
 
         Tensor promptEmbeds = EncodePrompt(request.Prompt, clip, cancel);
         try
         {
-            using FastFramesHostWindow window = new(HostMemoryReading.Read, clip.OutputPeakBytes, cancel);
+            using FastFramesHostWindow window = new(HostMemoryReading.Read, checked(clip.OutputPeakBytes + clip.DecoderHistoryBytes), cancel);
             // Progress counts latent frames done out of latentFrames, not denoising steps.
             Action<int, int>? report = progress is null
                 ? null
