@@ -18,6 +18,20 @@ public sealed partial class CudaBackend
     /// <inheritdoc />
     public bool SupportsF16KvCache => _kernels is { HasKvScatterF16: true, HasFa2Causal: true, HasDecodeGqa: true };
 
+    /// <summary>Predicts F16 KV support from installed PTX. Use <see cref="SupportsF16KvCache"/> once the backend has bound its kernels.</summary>
+    internal static bool CanLoadF16KvCache(string kernelDirectory, int sm)
+    {
+        if (!CudaArch.HasMmaK16(sm)) return false;
+        try
+        {
+            return CudaKernels.HasF16KvModules(kernelDirectory, sm);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Allocates the o-projection's Q8_1 sidecar for a single-row decode attention output when the combine kernel can emit it
     /// and the dp4a GEMV would consume it; otherwise returns the empty sidecar and the plain combine runs.</summary>
     private AttnSidecar TryAllocAttnCombineSidecar(int b, int tq, int hq, int d)

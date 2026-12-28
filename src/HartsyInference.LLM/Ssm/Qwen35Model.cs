@@ -251,6 +251,10 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private InvalidOperationException PastTheContext(long tokens) =>
         new($"The conversation is {tokens:N0} tokens, past this model's context of {EffectiveLimit:N0}. Shorten the prompt or the reply limit (max tokens).");
 
+    /// <summary>Choose KV precision from the padded prompt. Reply growth preserves the chosen type.</summary>
+    internal static bool UseF16KvCache(bool supportsF16KvCache, int promptTokens, int builtContext, bool? preference) =>
+        supportsF16KvCache && (preference ?? ((long)promptTokens + 8 > builtContext));
+
     /// <summary>Sizes the KV cache for a generation from a prompt of <paramref name="promptTokens"/> tokens that may go on for <paramref name="replyTokens"/> more (0 when the caller leaves it
     /// to <see cref="EnsureRoom"/> to grow the cache as the reply needs it; a reply budget is counted up to 8 192 tokens, so a request asking for a million does not size the cache for it).
     /// <list type="bullet"><item>A prompt that fits the built capacity keeps the F32 cache it always had, so the output of a request that stays within it is unchanged whatever its reply budget.</item>
@@ -267,9 +271,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         long wanted = (long)promptTokens + Math.Clamp(replyTokens, 0, 8192) + 8;
         long rounded = wanted <= _baseContext ? _baseContext : (wanted + 1023) / 1024 * 1024;
         int capacity = (int)Math.Min(rounded, EffectiveLimit);
-        bool longPrompt = (long)promptTokens + 8 > _baseContext;
-        bool? preference = EngineKnobs.TextKvF16.Value;
-        bool f16 = backend.SupportsF16KvCache && preference != false && (longPrompt || preference == true);
+        bool f16 = UseF16KvCache(backend.SupportsF16KvCache, promptTokens, _baseContext, EngineKnobs.TextKvF16.Value);
         DType dtype = f16 ? DType.F16 : DType.F32;
         if (capacity == _kvCache.MaxSequenceLength && _kvCache.StorageDType == dtype) return;
         ReplaceCache(backend, capacity, dtype, copy: false);
