@@ -1,4 +1,5 @@
 using HartsyInference.LLM.ChatTemplates;
+using HartsyInference.LLM.OutputParsing;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.Models.Mistral5;
@@ -7,6 +8,13 @@ namespace HartsyInference.LLM.Models.Mistral5;
 internal sealed class Mistral5ChatTemplate : IChatTemplate
 {
     public string Name => "mistral5-tekken";
+
+    public ControlTokenMarkers ResponseMarkers { get; } = new()
+    {
+        ReasoningOpen = "[THINK]",
+        ReasoningClose = "[/THINK]",
+        Stops = ["</s>"],
+    };
 
     public int[] Encode(ILlmTokenizer tokenizer, IReadOnlyList<ChatMessage> messages, bool addGenerationPrompt, bool? enableThinking = null) =>
         Encode(tokenizer, messages, addGenerationPrompt, enableThinking, tools: null);
