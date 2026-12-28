@@ -311,3 +311,32 @@ The Windows-built test bundle with Core and CUDA from `2bb807c13` had SHA-256 `0
 * On a single A40, the [CUDA 13 cuDNN 9.21.0.82 runtime](https://pypi.org/project/nvidia-cudnn-cu13/9.21.0.82/) enabled both fast paths. The x86-64 wheel SHA-256 was `f11b5ef83acf79e82c07943c2f2f74830d31943e90050570d6ec9f6a99394cbb`. All 29 tests in those two classes passed, including each of the 26 original failures matched by full case name. Peak sampled card use was 2,105 MiB. No code or assertion changed between runs.
 
 The original 42 skips were 37 Vulkan checks (no compatible driver), three whole-run knob checks (no profile), and the four- and eight-GPU tests on the two-card worker. The four-rank case ran separately as recorded above. These were targeted retries of the failed classes. A complete green category run on one configuration remains unverified.
+
+## December 28 integration suites
+
+Release .NET 10, one project at a time, `Category=GpuIntegration`. The Windows Core run used the sources at `513a4d5b5`. Vision and the Linux projects used `98833146f`. The local RTX 3060 had both CUDA and Vulkan enabled. The Linux RTX A5000 used driver 595.112.13, CUDA 13 and cuDNN 9.21.0.82. Its bundle contained public binaries and committed fixtures only, SHA-256 `cc23a7ab33903ab6a29804286fc3663861d8fa3edbe2570dbfa9ae93e99c3d82`. Model downloads were disabled. The Linux worker had no usable Vulkan ICD or RAID files.
+
+| Suite | Device | Runner passes | Guard returns within passes | Runner skips | Failures | Minimum free MiB |
+|---|---|---:|---:|---:|---:|---:|
+| Core | RTX 3060 | 218 | 0 | 6 | 0 | 7,387 |
+| Vision | RTX 3060 | 14 | 0 | 0 | 0 | 10,282 |
+| Audio | RTX A5000 | 38 | 7 | 29 | 0 | 23,654 |
+| Diffusion | RTX A5000 | 161 | 4 | 91 | 1 | 9,852 |
+
+Samples measure free memory across the card. Short peaks can fall between samples. All eleven Linux guard returns reported Vulkan unavailable. The Core skips include two profile checks run separately with `numerics.tileFromDevice=true` and four multi-rank tests. Earlier workers exercised two and four ranks. Eight ranks remain unverified.
+
+`WanActivationPeakGpuTests.TheForwardsActivationsFitTheirReserve` completed both calls at 33,390 tokens. The measured activation peak was 5,478 MiB against 6,753 MiB reserved for activations. Keeping converted weights added 3,122 MiB, reaching 8,600 MiB. Both synthetic YuE2 swaps passed. The real YuE2 checkpoint was absent from this worker.
+
+`MovieRollVaeGpuTests.Cuda_PipelineDecode_ReadsNothingBackAndPrintsTheMaxErrorAgainstCpu` had zero device readbacks but failed the frame comparison at flat index 92,187. The largest absolute error was 0.002916 against 0.0025. The earlier Windows checks of main and the branch both measured 0.003169. The assertion remains unchanged.
+
+On a separate A40 with driver 595.112.13 and the same bundle, each arm ran in a new process. The unchanged comparison produced zero readbacks on all five runs.
+
+| Profile change | Maximum absolute frame error | Within 0.0025 |
+|---|---:|---|
+| Default | 0.002557 | No |
+| `numerics.noTf32=true` | 0.000006199 | Yes |
+| `numerics.sdpaNoTf32=true` | 0.002557 | No |
+| `numerics.convCudnnF32=false` | 0.000004172 | Yes |
+| `numerics.highPrecisionGemm=true` | 0.000006199 | Yes |
+
+These controls implicate TF32 rounding on the F32 convolution path. The attention-only control left the error unchanged. For the upcoming released decoder comparison, the expected change is bounded. The same seeded latent must keep the same frame count and dimensions with mean frame SSIM of at least 0.999. This allows rounding after convolution and 8-bit pixel conversion. The tiny CPU comparison must still meet its original 0.0025 maximum error.
