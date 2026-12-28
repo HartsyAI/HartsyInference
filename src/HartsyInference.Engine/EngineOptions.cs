@@ -34,6 +34,11 @@ public sealed class EngineOptions
     /// Can also be changed later via <c>InferenceEngine.SetPlacement</c>.</summary>
     public PlacementConfig? Placement { get; set; }
 
+    /// <summary>Opt in to streaming Hy4 Flash text on the CPU, reading a decoder layer at a time from local storage.
+    /// Budget in bytes including 4 GiB of free RAM headroom. Null keeps the resident 1 GiB checkpoint limit.
+    /// Set before loading the engine. The streaming path does not load the vision tower.</summary>
+    public long? Hy4FlashStreamingBudgetBytes { get; set; }
+
     /// <summary>Tokens per KV page for each loaded chat (dense/MoE transformer) model's <c>PagedKvPool</c>.</summary>
     public int KvPageSize { get; set; } = 16;
 

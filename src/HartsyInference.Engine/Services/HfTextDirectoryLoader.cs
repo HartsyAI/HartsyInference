@@ -201,9 +201,13 @@ internal static class HfTextDirectoryLoader
     /// backend; ERNIE-5.5 and Kimi K3.1 run on the backend they are given.</summary>
     /// <exception cref="HartsyInferenceException">The directory's model_type is not supported, it has no usable tokenizer.json, or the checkpoint is invalid.</exception>
     /// <param name="ernie5">ERNIE-5.5 load options in place of <see cref="Ernie5OptionsFor"/>, such as a layer split over several devices.</param>
-    internal static IHostReferenceTextModel LoadHostReference(HfCheckpointInfo info, IBackend backend, Ernie5LoadOptions? ernie5 = null)
+    /// <param name="hy4WorkingSet">Admitted layer-streaming working set in bytes, excluding headroom.</param>
+    internal static IHostReferenceTextModel LoadHostReference(HfCheckpointInfo info, IBackend backend, Ernie5LoadOptions? ernie5 = null,
+        long? hy4WorkingSet = null)
     {
-        RequireSupported(info);
+        RequireSupported(info, hy4WorkingSet is not null);
+        if (IsHy4Flash(info) && hy4WorkingSet is long bytes)
+            return Hy4FlashTextModel.LoadStreamed(backend, info.Root, MaxSequenceTokens, bytes);
         if (string.Equals(info.ModelType, Ernie5Config.ModelType, StringComparison.Ordinal))
             return Ernie5TextModel.Load(backend, info.Root, ernie5 ?? Ernie5OptionsFor(backend.Device));
         return (FindHostReferenceFamily(info) ?? DeepSeekV41Family).Load(info, backend);
@@ -274,12 +278,12 @@ internal static class HfTextDirectoryLoader
 
     /// <summary>Refuses a directory the Text path cannot run for a reason visible without opening a weight (an unsupported model_type, no tokenizer.json), so the caller can do it before it unloads anything.</summary>
     /// <exception cref="HartsyInferenceException">The model_type is not supported or the tokenizer is missing.</exception>
-    internal static void RequireSupported(HfCheckpointInfo info)
+    internal static void RequireSupported(HfCheckpointInfo info, bool streamHy4 = false)
     {
         if (string.Equals(info.ModelType, Ernie5Config.ModelType, StringComparison.Ordinal))
             Ernie5Config.RequireRunnable(info.Root, info.ConfigPath);
         // Refused here, before TextService unloads the model it replaces.
-        FindHostReferenceFamily(info)?.RequireRunnable?.Invoke(info);
+        if (!streamHy4 || !IsHy4Flash(info)) FindHostReferenceFamily(info)?.RequireRunnable?.Invoke(info);
         bool stateful = IsStatefulFamily(info);
         bool miniMax = string.Equals(info.ModelType, MiniMaxM3HfConfigReader.ModelType, StringComparison.Ordinal);
         bool ergo = IsErgo(info);
