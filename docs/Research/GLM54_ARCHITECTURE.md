@@ -1,8 +1,8 @@
 # GLM-5.4 recurrent text layers
 
 The CPU reference reads local safetensors and runs token IDs through embedding, the recurrent decoder and the
-language head. CPU tests cover tiny complete models and one trained decoder layer from the original first shard.
-Generation with all 754B parameters remains unverified.
+language head. A local CPU comparison used the published weights for one token through all 106 layer visits.
+Generation with the full 282-shard checkpoint remains unverified.
 
 ## Using the Text service
 
@@ -75,11 +75,12 @@ Vision, speculative decoding, automatic downloads and a catalog entry remain out
   The release has 282 safetensors files totalling 780,238,652,828 bytes.
   The 78 text layers, embedding, head, final norm and gates account for 58,798 keys plus
   58,266 scale keys. Headers from shards 1, 75 and 79 show BF16 embedding and head, E4M3 projections and
-  rectangular U8 scale grids. Only shard 1 was used for inference. The [custom licence](https://huggingface.co/zai-org/GLM-5.4/blob/e123c583d8cea643b7fec941d9b4b925a4ca4c2b/LICENSE)
+  rectangular U8 scale grids. The local diagnostic used shard 1 and selected tensors from other
+  shards. The [custom licence](https://huggingface.co/zai-org/GLM-5.4/blob/e123c583d8cea643b7fec941d9b4b925a4ca4c2b/LICENSE)
   has a notice requirement and special commercial terms for model-as-a-service providers above a revenue threshold.
 - [Transformers proposed implementation](https://github.com/huggingface/transformers/blob/c9a275744daae829fea9af9917d3342a50f50fb3/src/transformers/models/glm_loop/modeling_glm_loop.py)
   in [PR 52355](https://github.com/huggingface/transformers/pull/52355), Apache 2.0. The numerical tests use direct
-  PyTorch CPU operations on small, independent inputs.
+  PyTorch CPU operations and cover both small models and selected release tensors.
 
 ## Why the existing GLM path differs
 
@@ -110,8 +111,27 @@ A local F32 PyTorch 2.6 reference expanded each key and value and applied ordina
 last rows and the overall norm. This exercises real embedding lookup, dense attention and the feed-forward
 path. A second check runs the original BF16 output head on one diagnostic row, with coordinate i set to
 `(i % 17 - 8) / 32`. All 154,880 values differed from the PyTorch F32 reference by at most 2.99e-7. The test
-covers a window boundary, the final short window and the output norm. These checks do not establish real-weight
-parity for sparse selection, later layers or generated answers.
+covers a window boundary, the final short window and the output norm.
+
+A separate local diagnostic used the single raw input `Hello` (ID 9703, position zero, no template). PyTorch 2.6
+expanded the keys and values in F32. On the second visit to a layer it computed a two-key softmax over the earlier
+and current representations. It fetched the eight routed experts selected at each step, retaining each layer's
+earlier choices for reuse. The 46.92 GB fixture held only original tensors for this path, including 662 distinct
+layer/expert pairs. A diagnostic weight source exposed the missing shapes but rejected any attempt to use an
+unavailable expert. The C# decoder selected experts from its own hidden states. No router IDs were supplied to it.
+
+The two CPU runs chose identical sets of eight experts at all 103 routed visits (824 selections) and returned
+`ID 59 (one backslash)`. Across all 154,880 logits the maximum absolute difference was 8.583e-06 and the mean was
+1.09e-06. The independent offline PyTorch replay reproduced its earlier logits bit for bit. This only tests the
+first generated token. Position zero cannot verify longer-context sparse selection, chat or cache reuse across
+generated tokens. The complete checkpoint loader was not exercised.
+
+On an i7-9700K with the fixture on local RAID, .NET 10 Release took 634.82 s including loading and
+610.12 s in the forward call. PyTorch took 497.45 s offline including loading and 491.58 s in its forward
+calculation after subtracting fixture manifest checks. Both harnesses timed the same 59.75 GB read-ahead
+within the totals (328.40 s for .NET, 297.66 s for PyTorch). These were
+single sequential observations with different thread settings (two logical processors for .NET, one PyTorch
+thread) and uncontrolled file cache state. The release loader does not include the diagnostic read-ahead.
 
 `GlmLoopTests` checks the schedule and compares F32 outputs with PyTorch for a three-row damping example and
 identity-projection attention under chunk sizes 1, 2 and 3. The absolute tolerance is 0.000002. The attention
