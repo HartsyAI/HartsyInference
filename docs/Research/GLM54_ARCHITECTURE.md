@@ -1,7 +1,7 @@
 # GLM-5.4 recurrent text layers
 
-This is a partial implementation. It adds internal scheduling, damping and two-cache attention to the existing DSA
-host reference. There is no end-to-end model loader, catalog row or generation claim.
+The internal text reference runs token IDs through embedding, the recurrent decoder and the final language head.
+It takes a caller-supplied weight source. There is no released checkpoint loader, catalog row or generation claim.
 
 ## Sources and scope
 
@@ -38,8 +38,21 @@ identity-projection attention under chunk sizes 1, 2 and 3. The absolute toleran
 reference concatenates the chosen first-pass key with one or two recent keys and calls
 `scaled_dot_product_attention` with the same matrix for keys and values. This checks the recurrent operations only.
 
-An end-to-end path still needs checkpoint binding for `model.language_model.layers.*`, MXFP8 E4M3 weights and
-`weight_scale_inv` UE8M0 scales per 32 columns, interleaved rotary positions, a full indexer check, the dense and
-MoE feed-forward stages, final normalization, tokenizer and text dispatch. The vision encoder under `model.visual`
-and the separate MTP head require their own validation. Test against an authorised checkpoint before publishing
-model support or estimating throughput. The current DSA reference uses host buffers between backend operations.
+`GlmLoopTextDecoder` reads a linear-ready `IModelWeightSource` using the published checkpoint names. The main
+attention rotates the trailing query coordinates. The indexer rotates the leading ones before Hadamard mixing.
+Both use adjacent pairs. All axes of text RoPE advance together. The dense prefix uses SwiGLU. Later layers
+combine a shared expert with routed experts. Add the bias only to select experts, then normalize their original
+sigmoid scores and multiply by the routing scale. Cache length is committed after projection succeeds.
+
+`GlmLoopTextDecoderTests` exercises a synthetic four-layer F32 model. One prelude layer, two recurrent layers visited
+twice and one coda layer give six cache slots. The reference used PyTorch 2.6 CPU, expanded per-head keys and
+values and ordinary matrix operations. A common orthonormal rotation cancels out of the indexer's query-key dot
+products. Two of three experts and at most two index positions contribute to each row. The four test inputs
+are 2, 1, 9 and 5. All 44 logits match within 0.00001 for chunk lengths 1, 3 and 4 and after resetting the cache.
+The highest-scoring IDs are 2, 0, 7 and 1. These synthetic IDs have no natural-language interpretation.
+
+A deployment path still needs bounded loading for the release's MXFP8 E4M3 weights and `weight_scale_inv`
+UE8M0 scales per 32 columns, tokenizer and text dispatch. The existing square-block F32 scale reader is unsuitable
+for this format. The vision encoder under `model.visual` and the separate MTP head require their own validation.
+Test against an authorised checkpoint before publishing model support or estimating throughput. The current DSA
+reference uses host buffers between backend operations.
