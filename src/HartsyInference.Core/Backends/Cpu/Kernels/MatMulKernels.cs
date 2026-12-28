@@ -199,6 +199,14 @@ public static class MatMulKernels
         int jj = tile % jTiles * TileSize;
         int jEnd = Math.Min(jj + TileSize, N);
 
+        if (Avx2.IsSupported && K % TileSize == 0 && (jEnd - jj) % 4 == 0 && iEnd - ii >= 2)
+        {
+            int pairedEnd = iEnd - ((iEnd - ii) & 1);
+            LinearRowPairs(s, ii, pairedEnd, jj, jEnd);
+            if (pairedEnd == iEnd) return;
+            ii = pairedEnd;
+        }
+
         for (int kk = 0; kk < K; kk += TileSize)
         {
             int kEnd = Math.Min(kk + TileSize, K);
@@ -277,6 +285,74 @@ public static class MatMulKernels
                 }
             }
         }
+    }
+
+    // Share four weight vectors between two input rows. Keep the same 32-term partial sums as LinearTile.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private static unsafe void LinearRowPairs(LinearTiles tile, int firstRow, int endRow, int firstColumn, int endColumn)
+    {
+        const int GroupSize = 8 * TileSize;
+        int width = tile.K;
+        for (int start = 0; start < width;)
+        {
+            int stop = start + Math.Min(width - start, GroupSize);
+            for (int j = firstColumn; j < endColumn; j += 4)
+            {
+                float* w0 = tile.Weight + (long)j * width;
+                float* w1 = w0 + width;
+                float* w2 = w1 + width;
+                float* w3 = w2 + width;
+                for (int i = firstRow; i < endRow; i += 2)
+                {
+                    float* row0 = tile.Input + (long)i * width;
+                    float* row1 = row0 + width;
+                    float* output0 = tile.Output + (long)i * tile.N + j;
+                    float* output1 = output0 + tile.N;
+                    Vector128<float> sum0 = Sse.LoadVector128(output0);
+                    Vector128<float> sum1 = Sse.LoadVector128(output1);
+                    for (int k = start; k < stop; k += TileSize)
+                    {
+                        Vector256<float> a0 = Vector256<float>.Zero, a1 = a0, a2 = a0, a3 = a0;
+                        Vector256<float> b0 = a0, b1 = a0, b2 = a0, b3 = a0;
+                        for (int p = k; p < k + TileSize; p += Vector256<float>.Count)
+                        {
+                            Vector256<float> x = Avx.LoadVector256(row0 + p);
+                            Vector256<float> y = Avx.LoadVector256(row1 + p);
+                            Vector256<float> w = Avx.LoadVector256(w0 + p);
+                            a0 = MultiplyAccumulate(x, w, a0);
+                            b0 = MultiplyAccumulate(y, w, b0);
+                            w = Avx.LoadVector256(w1 + p);
+                            a1 = MultiplyAccumulate(x, w, a1);
+                            b1 = MultiplyAccumulate(y, w, b1);
+                            w = Avx.LoadVector256(w2 + p);
+                            a2 = MultiplyAccumulate(x, w, a2);
+                            b2 = MultiplyAccumulate(y, w, b2);
+                            w = Avx.LoadVector256(w3 + p);
+                            a3 = MultiplyAccumulate(x, w, a3);
+                            b3 = MultiplyAccumulate(y, w, b3);
+                        }
+                        sum0 = Sse.Add(sum0, HorizontalSums(a0, a1, a2, a3));
+                        sum1 = Sse.Add(sum1, HorizontalSums(b0, b1, b2, b3));
+                    }
+                    Sse.Store(output0, sum0);
+                    Sse.Store(output1, sum1);
+                }
+            }
+            start = stop;
+        }
+    }
+
+    // Each lane follows HorizontalSum: low half plus high half, then 0+2 and 1+3, then adjacent pairs.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<float> HorizontalSums(Vector256<float> a, Vector256<float> b, Vector256<float> c, Vector256<float> d)
+    {
+        Vector128<float> x = Sse.Add(a.GetLower(), a.GetUpper());
+        Vector128<float> y = Sse.Add(b.GetLower(), b.GetUpper());
+        Vector128<float> z = Sse.Add(c.GetLower(), c.GetUpper());
+        Vector128<float> w = Sse.Add(d.GetLower(), d.GetUpper());
+        Vector128<float> xy = Sse.Add(Sse.Shuffle(x, y, 0x44), Sse.Shuffle(x, y, 0xEE));
+        Vector128<float> zw = Sse.Add(Sse.Shuffle(z, w, 0x44), Sse.Shuffle(z, w, 0xEE));
+        return Sse.Add(Sse.Shuffle(xy, zw, 0x88), Sse.Shuffle(xy, zw, 0xDD));
     }
 
     /// <summary>What <see cref="LinearTile"/> needs from the call that fans it out.</summary>
