@@ -16,8 +16,16 @@ public static class PytorchEnvelopeReader
         return Select(pickle, path, envelope, wrapperPrefix, out _);
     }
 
+    /// <summary>Inspect a verified ZIP through its original stream. The caller still owns the stream.</summary>
+    internal static IReadOnlyList<PytorchTensorDescriptor> Inspect(FileStream source, string envelope, string wrapperPrefix)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        using PytorchPickleLoader pickle = new();
+        return Select(pickle, source.Name, envelope, wrapperPrefix, out _, source);
+    }
+
     private static IReadOnlyList<PytorchTensorDescriptor> Select(PytorchPickleLoader pickle, string path,
-        string envelope, string wrapperPrefix, out string strip)
+        string envelope, string wrapperPrefix, out string strip, FileStream? source = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentException.ThrowIfNullOrEmpty(envelope);
@@ -26,7 +34,13 @@ public static class PytorchEnvelopeReader
         string head = envelope + ".";
         // Recursive flatten gives every tensor its full dotted name ("generator_ema.model._fsdp_wrapped_module.…"), so the
         // envelope can be chosen by name. The default would descend into whichever dict comes first in the pickle.
-        pickle.OpenLazy(path, recursiveFlatten: true);
+        if (source is null)
+            pickle.OpenLazy(path, recursiveFlatten: true);
+        else
+        {
+            source.Position = 0;
+            pickle.OpenLazy(source, path, recursiveFlatten: true);
+        }
 
         List<PytorchTensorDescriptor> selected = pickle.Descriptors.Values
             .Where(d => d.Name.StartsWith(head, StringComparison.Ordinal))
@@ -60,10 +74,21 @@ public static class PytorchEnvelopeReader
     /// <summary>Reads every tensor under <paramref name="envelope"/> whose name continues with <paramref name="wrapperPrefix"/>,
     /// stripping both, and returns them with an owner that frees them.</summary>
     /// <exception cref="InvalidOperationException">The file has no <paramref name="envelope"/> dict, or a tensor under it lacks the prefix.</exception>
-    public static (Dictionary<string, Tensor> Weights, IDisposable Owner) Read(string path, string envelope, string wrapperPrefix, DType dtype)
+    public static (Dictionary<string, Tensor> Weights, IDisposable Owner) Read(string path, string envelope, string wrapperPrefix, DType dtype) =>
+        Read(path, envelope, wrapperPrefix, dtype, null);
+
+    /// <summary>Materialize owned tensors from the verified source. The caller can close the stream on return.</summary>
+    internal static (Dictionary<string, Tensor> Weights, IDisposable Owner) Read(FileStream source, string envelope, string wrapperPrefix, DType dtype)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        return Read(source.Name, envelope, wrapperPrefix, dtype, source);
+    }
+
+    private static (Dictionary<string, Tensor> Weights, IDisposable Owner) Read(string path, string envelope, string wrapperPrefix,
+        DType dtype, FileStream? source)
     {
         using PytorchPickleLoader pickle = new();
-        IReadOnlyList<PytorchTensorDescriptor> selected = Select(pickle, path, envelope, wrapperPrefix, out string strip);
+        IReadOnlyList<PytorchTensorDescriptor> selected = Select(pickle, path, envelope, wrapperPrefix, out string strip, source);
         Dictionary<string, Tensor> weights = new Dictionary<string, Tensor>(selected.Count, StringComparer.Ordinal);
         List<Tensor> owned = new List<Tensor>(selected.Count);
         try

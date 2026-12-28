@@ -11,6 +11,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="HartsyInference.Audio" />
     <InternalsVisibleTo Include="HartsyInference.Engine" />
     <InternalsVisibleTo Include="HartsyInference.ModelAssets.Tests" />
     <InternalsVisibleTo Include="HartsyInference.LLM.Tests" />

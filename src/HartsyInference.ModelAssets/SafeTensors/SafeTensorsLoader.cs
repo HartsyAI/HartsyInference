@@ -19,16 +19,42 @@ public sealed class SafeTensorsLoader : IDisposable
     public string FilePath { get; private set; } = string.Empty;
 
     /// <summary>Loads a safetensors file, parsing the header and memory-mapping the data region.</summary>
-    public unsafe void Load(string filePath)
+    public void Load(string filePath)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         _handle?.Dispose();
         _handle = MmapHandle.OpenRead(filePath);
+        ReadHeader(_handle, filePath);
+    }
+
+    /// <summary>Map the verified stream without reopening its path. The loader takes ownership of
+    /// the stream and closes it if parsing fails or when the mapping is released.</summary>
+    internal void LoadOwned(FileStream source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        MmapHandle mapping = MmapHandle.OpenReadOwned(source, source.Name);
+        try
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            _handle?.Dispose();
+            _handle = null;
+            ReadHeader(mapping, mapping.FilePath);
+            _handle = mapping;
+        }
+        catch
+        {
+            mapping.Dispose();
+            throw;
+        }
+    }
+
+    private unsafe void ReadHeader(MmapHandle mapping, string filePath)
+    {
         FilePath = filePath;
 
-        byte* basePtr = _handle.BasePointer;
-        long fileLength = _handle.ByteLength;
+        byte* basePtr = mapping.BasePointer;
+        long fileLength = mapping.ByteLength;
 
         if (fileLength < 8)
             throw new HartsyInference.Core.Exceptions.HartsyInferenceException($"Safetensors file too small: {fileLength} bytes.");

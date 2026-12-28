@@ -17,6 +17,39 @@ public sealed class PytorchEnvelopeReaderTests : IDisposable
     public void Dispose() => Directory.Delete(_dir, recursive: true);
 
     [Fact]
+    public void OpenArchiveUsesTheOriginalFileAndProducesIndependentCopies()
+    {
+        string path = Checkpoint(("model", Dict(("weight", TensorValue([7f])))));
+        using FileStream source = new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        source.Position = source.Length;
+        File.Move(path, path + ".verified");
+        File.WriteAllBytes(path, [1, 2, 3]);
+
+        PytorchTensorDescriptor tensor = Assert.Single(PytorchEnvelopeReader.Inspect(source, "model", ""));
+        Assert.Equal("model.weight", tensor.Name);
+        (Dictionary<string, Tensor> weights, IDisposable owner) = PytorchEnvelopeReader.Read(source, "model", "", DType.F32);
+        using (owner)
+        {
+            Assert.True(source.CanRead);
+            source.Dispose();
+            Assert.Equal(7f, weights["weight"].AsReadOnlySpan<float>()[0]);
+        }
+        Assert.Throws<ObjectDisposedException>(() => PytorchEnvelopeReader.Inspect(source, "model", ""));
+        Assert.Throws<ObjectDisposedException>(() => PytorchEnvelopeReader.Read(source, "model", "", DType.F32));
+    }
+
+    [Fact]
+    public void FailedArchiveInspectionAndLoadLeaveTheStreamWithTheCaller()
+    {
+        string path = Checkpoint(("other", Dict(("weight", TensorValue([7f])))));
+        using FileStream source = File.OpenRead(path);
+        Assert.Throws<InvalidOperationException>(() => PytorchEnvelopeReader.Inspect(source, "model", ""));
+        Assert.Throws<InvalidOperationException>(() => PytorchEnvelopeReader.Read(source, "model", "", DType.F32));
+        Assert.True(source.CanRead);
+        Assert.Single(PytorchEnvelopeReader.Inspect(source, "other", ""));
+    }
+
+    [Fact]
     public void ItReadsOnlyTheNamedEnvelopeAndStripsItsPrefix()
     {
         string path = Checkpoint(

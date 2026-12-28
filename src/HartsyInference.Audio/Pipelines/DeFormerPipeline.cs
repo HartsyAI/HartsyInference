@@ -27,9 +27,13 @@ public sealed class DeFormerPipeline : IDisposable
     /// <summary>Check the file before passing its tensors to native kernels. Never downloads a checkpoint.</summary>
     public DeFormerPipeline(string path, string variant)
     {
-        using FileStream file = File.OpenRead(path);
-        // Match the exact release or its tensor-only export. Never select a parser by filename.
-        (string sha, bool exported) = (variant, file.Length) switch
+        using VerifiedCheckpoint checkpoint = new(path, variant);
+        (_weights, _owner) = Load(checkpoint);
+    }
+
+    /// <summary>Share the closed set of known releases with header-only planning. A size match never authorizes loading.</summary>
+    internal static (string Sha, bool Exported) Release(string variant, long bytes) =>
+        (variant, bytes) switch
         {
             ("deformer_s", 184081160) => ("5f714a325c6203063590fa7da1ca8a4fbf872c2c594c7abdf2fd4d68d9068855", true),
             ("deformer_s", 184163829) => ("b29e871046261030f0d8a589d7d5f6db57b5779897cd9c0c4ede0c9f18dd2718", false),
@@ -38,21 +42,53 @@ public sealed class DeFormerPipeline : IDisposable
             ("deformer_s" or "deformer_m", _) => throw new InvalidDataException($"Unexpected {variant} checkpoint size."),
             _ => throw new ArgumentException("Choose deformer_s or deformer_m.", nameof(variant))
         };
-        if (!Convert.ToHexString(SHA256.HashData(file)).Equals(sha, StringComparison.OrdinalIgnoreCase))
+
+    /// <summary>Keep the same open file across hash verification, cold admission and loading, even
+    /// if another file replaces its directory entry. A warm runner needs no new digest.</summary>
+    internal sealed class VerifiedCheckpoint : IDisposable
+    {
+        private FileStream? _file;
+        internal bool Exported { get; }
+        internal FileStream File => _file ?? throw new ObjectDisposedException(nameof(VerifiedCheckpoint));
+
+        internal VerifiedCheckpoint(string path, string variant)
         {
-            throw new InvalidDataException($"Unexpected {variant} checkpoint SHA-256.");
+            FileStream source = System.IO.File.OpenRead(path);
+            try
+            {
+                (string sha, bool exported) = Release(variant, source.Length);
+                if (!Convert.ToHexString(SHA256.HashData(source)).Equals(sha, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"Unexpected {variant} checkpoint SHA-256.");
+                source.Position = 0;
+                _file = source;
+                Exported = exported;
+            }
+            catch
+            {
+                source.Dispose();
+                throw;
+            }
         }
-        if (!exported)
-        {
-            (_weights, _owner) = PytorchEnvelopeReader.Read(path, "model", "", DType.F32);
-            return;
-        }
+
+        // The safetensors mapping needs the handle for its whole lifetime. The archive reader
+        // instead finishes all copies before this checkpoint is disposed.
+        internal FileStream TakeFile() => Interlocked.Exchange(ref _file, null)
+            ?? throw new ObjectDisposedException(nameof(VerifiedCheckpoint));
+
+        public void Dispose() => Interlocked.Exchange(ref _file, null)?.Dispose();
+    }
+
+    internal DeFormerPipeline(VerifiedCheckpoint checkpoint) => (_weights, _owner) = Load(checkpoint);
+
+    private static (IReadOnlyDictionary<string, Tensor>, IDisposable) Load(VerifiedCheckpoint checkpoint)
+    {
+        if (!checkpoint.Exported)
+            return PytorchEnvelopeReader.Read(checkpoint.File, "model", "", DType.F32);
         SafeTensorsLoader loader = new();
         try
         {
-            loader.Load(path);
-            _weights = loader.GetAllTensors();
-            _owner = loader;
+            loader.LoadOwned(checkpoint.TakeFile());
+            return (loader.GetAllTensors(), loader);
         }
         catch
         {
