@@ -60,6 +60,13 @@ i7-9700K, mapping and conversion took 847.18 ms. First mixer inference took 69.4
 29.19/51.96 ms median/p95. PyTorch used the same F32 model math and took 104.83 ms on its first call and
 35.65/46.93 ms median/p95 thereafter. This run evaluated one trained mixer with deterministic input activations.
 
-The model entry points, text decoding, Tekken integration, image tower, DSA, residual scheduling and the embedded
+The first complete Nano GDP/dense block includes both learned wide residual updates and the published MXFP8 dense
+weight conversions. CPU F32 validation on three tokens and three streams matched all 27,648 outputs against
+PyTorch with 1.669e-6 maximum absolute error and 4.796e-7 relative L2. Mapping and conversion took 1.155 s.
+The first inference took 437.38 ms and 20 repeats took 403.91/556.85 ms median/p95, decoding the FP8 matrices on
+each call. PyTorch pre-expanded its FP8 weights and took 281.10 ms first and 67.34/101.18 ms median/p95.
+The 774.9 MiB process peak includes mapping and F32 temporaries. This is a reference with F32 activations.
+
+The model entry points, text decoding, Tekken integration, image tower, DSA, MoE residual scheduling and the embedded
 MTP drafter remain open. The trained Flash GDP mixer still needs parity on Flash weights. Neither release is
 advertised as runnable.

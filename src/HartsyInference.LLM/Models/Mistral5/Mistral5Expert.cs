@@ -23,11 +23,17 @@ public static class Mistral5Expert
             throw new ArgumentOutOfRangeException(nameof(clamp));
 
         PackedMxfp4Linear.Apply(hidden, input, expert.Up.Packed, expert.Up.Recipe);
+        Activate(backend, hidden, clamp);
+        PackedMxfp4Linear.Apply(output, hidden, expert.Down.Packed, expert.Down.Recipe);
+    }
+
+    /// <summary>Applies the shared tanh-clamped squared-ReLU activation in place.</summary>
+    internal static void Activate(IBackend backend, Tensor hidden, float clamp)
+    {
         backend.Scale(hidden, hidden, 1f / clamp);
         backend.Tanh(hidden, hidden);
         backend.Scale(hidden, hidden, clamp);
         backend.Clamp(hidden, hidden, 0f, float.PositiveInfinity);
         backend.Mul(hidden, hidden, hidden);
-        PackedMxfp4Linear.Apply(output, hidden, expert.Down.Packed, expert.Down.Recipe);
     }
 }

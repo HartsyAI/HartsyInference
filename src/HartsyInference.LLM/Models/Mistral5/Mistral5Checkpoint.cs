@@ -35,6 +35,9 @@ public sealed class Mistral5Checkpoint : IDisposable
         return new(config, weights);
     }
 
+    /// <summary>Checks the local inventory without reading tensor data.</summary>
+    internal bool Contains(string name) => _weights.Inventory.ContainsKey(name);
+
     /// <summary>Returns a borrowed local weight. The caller must keep this checkpoint alive.</summary>
     public Tensor GetTensor(string name) => _weights.GetTensor(name);
 
