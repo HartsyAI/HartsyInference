@@ -16,6 +16,7 @@ using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.DeepSeekV41;
+using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.LLM.Maxwell;
 using HartsyInference.ModelAssets.Checkpoints;
 
@@ -125,6 +126,16 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             return Task.FromResult(MeshMemoryProfile.Estimate(id, MeshEstimate(id, request))
                 ?? throw new NotSupportedException($"No device-memory peak is recorded for 3D model '{id}', so there is no estimate."));
         }
+        if (spec.Modality == Modality.Text && _engine.Options.Hy4FlashStreamingBudgetBytes.HasValue
+            && Directory.Exists(spec.LocalPath) && HfCheckpointDirectory.TryProbe(spec.LocalPath) is { } hy4
+            && HfTextDirectoryLoader.IsHy4Flash(hy4))
+        {
+            TextRequest streamed = request.Text ?? new TextRequest { Messages = [] };
+            Hy4FlashHostPlanner.Validate(ResolveTextLimits(_engine.MemoryPolicy, request), streamed);
+            Hy4FlashHostPlanner.CheckPrompt(hy4.Root, streamed, null);
+            return Task.FromResult(Hy4FlashHostPlanner.Estimate(
+                Hy4FlashStreamingProfile.Inspect(hy4.Root, HfTextDirectoryLoader.MaxSequenceTokens)));
+        }
         if (spec.Modality == Modality.Text && TextMemoryProfile.Handles(spec.LocalPath))
         {
             return Task.FromResult(TextMemoryProfile.Estimate(spec.LocalPath!));
@@ -182,11 +193,23 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             VramTier tier = PreviewTier(request.Vram, current is not null && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath) ? current.Backend : null);
             if ((current?.SchedulerRefusal ?? current?.CollectiveReuseRefusal(spec.LocalPath)) is string refusal)
                 return Task.FromResult(new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Reason = refusal });
+            long? hy4Budget = HfTextDirectoryLoader.IsHy4Flash(directory) ? _engine.Options.Hy4FlashStreamingBudgetBytes : null;
             if (HfTextDirectoryLoader.ValidateDirectoryPolicy(directory, limits, selector, text.Placement,
-                service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree))
+                service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree,
+                streamedHy4: hy4Budget.HasValue ? text : null))
             {
                 if (directory.ModelType == DeepSeekV41Config.ModelType)
                     return Task.FromResult(TextFit(spec.LocalPath, tier, limits));
+                if (hy4Budget is long budget)
+                {
+                    HfTextDirectoryLoader.RequireSupported(directory, streamHy4: true);
+                    Hy4FlashTextModel? warm = current is not null && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath)
+                        ? current.HostReference as Hy4FlashTextModel : null;
+                    if (warm is { Streaming: false }) throw new NotSupportedException("Unload Hy4 Flash before changing its streaming mode.");
+                    Hy4FlashHostPlanner.CheckPrompt(directory.Root, text, warm);
+                    return Task.FromResult(Hy4FlashHostPlanner.Assess(directory.Root, budget, limits, warm?.StreamingProfile,
+                        _engine.HostMemoryProbe, cancel).Preview(tier));
+                }
                 return Task.FromResult(new MemoryFit
                 {
                     Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier,

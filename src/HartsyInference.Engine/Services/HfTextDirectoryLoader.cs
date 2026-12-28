@@ -20,6 +20,7 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Engine.Services;
@@ -33,7 +34,8 @@ internal static class HfTextDirectoryLoader
     /// <summary>Check the actual directory executor before a warm return or replacement. Returns true for
     /// the dedicated CPU routes whose admission is handled by <see cref="ValidateHostRoute"/>.</summary>
     internal static bool ValidateDirectoryPolicy(HfCheckpointInfo info, MemoryPolicy limits, string device,
-        string? placement, IReadOnlyList<string> stages, Func<int, string?> cudaRefusal, int tensorParallelDegree = 1)
+        string? placement, IReadOnlyList<string> stages, Func<int, string?> cudaRefusal, int tensorParallelDegree = 1,
+        TextRequest? streamedHy4 = null)
     {
         IReadOnlyList<string> selectors = device.Contains('+') ? device.Split('+') : stages.Count >= 2 ? stages : [device];
         string[] keys = [.. selectors.Select(BackendFactory.CanonicalDeviceKey)];
@@ -43,7 +45,7 @@ internal static class HfTextDirectoryLoader
             throw new ArgumentException("A directory split needs distinct devices and multi-GPU enabled.");
         if (limits.PrimaryDevice is string primary && keys[0] != primary)
             throw new ArgumentException($"The first directory stage must run on {primary}.");
-        if (ValidateHostRoute(info, limits, device, placement)) return true;
+        if (ValidateHostRoute(info, limits, device, placement, streamedHy4)) return true;
         if (info.ModelType == MaxwellConfig.ModelType)
         {
             if (split || tensorParallelDegree > 1)
@@ -100,7 +102,8 @@ internal static class HfTextDirectoryLoader
 
     /// <summary>These directory executors always replace the slot backend with a CPU backend.
     /// Validate that route before evicting or reusing a model, even for a slot named after a GPU.</summary>
-    internal static bool ValidateHostRoute(HfCheckpointInfo info, MemoryPolicy limits, string device, string? placement)
+    internal static bool ValidateHostRoute(HfCheckpointInfo info, MemoryPolicy limits, string device, string? placement,
+        TextRequest? streamedHy4 = null)
     {
         bool deepSeek = info.ModelType == DeepSeekV41Config.ModelType;
         if (!deepSeek && !IsHy4Flash(info) && !IsQwen4(info) && info.ModelType != MiniMaxM3HfConfigReader.ModelType)
@@ -111,6 +114,7 @@ internal static class HfTextDirectoryLoader
             || TextPlacementModes.Parse(placement ?? EngineKnobs.TextPlacement.Value) != TextPlacementMode.Auto)
             throw new NotSupportedException($"The {info.ModelType} directory loader runs only on CPU. The requested placement does not permit that route.");
         if (deepSeek) DeepSeekV41HostPlanner.DemandSupported(limits);
+        else if (IsHy4Flash(info) && streamedHy4 is not null) Hy4FlashHostPlanner.Validate(limits, streamedHy4);
         else if (limits.RamLimitBytes.HasValue || limits.RamReserveBytes.HasValue || limits.ExpertCacheRamBytes.HasValue || !limits.AllowsStorage)
             throw new NotSupportedException($"The {info.ModelType} CPU loader has no profile for enforcing the requested host or storage constraints.");
         return true;

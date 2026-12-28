@@ -11,6 +11,7 @@ using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.LLM.Multimodal;
 using HartsyInference.ModelAssets.Tokenizers;
 using HartsyInference.LLM.Ssm;
@@ -114,6 +115,14 @@ public sealed partial class TextService
     /// <summary>The slot lock and device gate are held. The load reservation has ended and weights already affect live free readings.</summary>
     private MemoryReservation? ReserveTextRun(TextDeviceSlot slot, ModelSpec spec, TextRequest request, CancellationToken cancel)
     {
+        if (slot.HostReference is Hy4FlashTextModel { StreamingProfile: { } profile })
+        {
+            long budget = _engine.Options.Hy4FlashStreamingBudgetBytes
+                ?? throw new NotSupportedException("Unload Hy4 Flash before changing its streaming mode.");
+            MemoryPolicy limits = request.Memory ?? MemoryPolicy.Resolve(_engine.MemoryPolicy, null);
+            return Hy4FlashHostPlanner.Assess(slot.LoadedPath!, budget, limits, profile, _engine.HostMemoryProbe, cancel)
+                .Acquire(_engine.HostMemoryProbe, cancel);
+        }
         if (slot.PlannedPlacement is { } qwen4 && slot.SsmModel is { Model: Qwen4SsmModel model } ssm)
         {
             cancel.ThrowIfCancellationRequested();

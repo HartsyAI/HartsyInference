@@ -25,7 +25,10 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
     public Hy4FlashConfig Config { get; }
 
     /// <summary>Whether the host model reads one layer, one selected expert and one head tile at a time.</summary>
-    internal bool Streaming { get; private set; }
+    internal bool Streaming => StreamingProfile is not null;
+
+    /// <summary>The inventory validated on the opened shard set, reused for later calls.</summary>
+    internal Hy4FlashStreamingProfile? StreamingProfile { get; private set; }
 
     /// <summary>Switches this source to streamed reads after checking its headers against the load budget.</summary>
     internal void EnableStreaming(int maxTokens, long budgetBytes)
@@ -33,7 +36,7 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
         Hy4FlashStreamingProfile profile = Hy4FlashStreamingProfile.Inspect(this, maxTokens);
         if (profile.WorkingSetBytes > budgetBytes)
             throw new InvalidOperationException($"Hy4 Flash needs {profile.WorkingSetBytes} bytes, above the {budgetBytes} byte budget.");
-        Streaming = true;
+        StreamingProfile = profile;
     }
 
     /// <summary>The shard set the tensors are read from.</summary>

@@ -1410,13 +1410,20 @@ public sealed partial class TextService : ITextService, IDisposable
 
     /// <summary>Loads a Hugging Face text directory: a host reference model (DeepSeek-V4.1, ERNIE-5.5, Kimi K3.1), a stateful family, or
     /// MiniMax-M3. DeepSeek-V4.1 keeps its weights on the host, so its slot gets a CPU backend whatever device was asked for.</summary>
-    private void LoadHfDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path, MemoryPolicy limits, CancellationToken cancel)
+    private void LoadHfDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path, MemoryPolicy limits,
+        long? hy4Budget, CancellationToken cancel)
     {
         bool deepSeek = checkpoint.ModelType == DeepSeekV41Config.ModelType;
-        long? hy4Budget = HfTextDirectoryLoader.IsHy4Flash(checkpoint) ? _engine.Options.Hy4FlashStreamingBudgetBytes : null;
         HfTextDirectoryLoader.RequireSupported(checkpoint, hy4Budget.HasValue);
         if (KeepsLoadedModel(slot, path, hfDirectory: true))
         {
+            if (slot.HostReference is Hy4FlashTextModel hy4)
+            {
+                if (hy4.Streaming != hy4Budget.HasValue)
+                    throw new NotSupportedException("Unload Hy4 Flash before changing its streaming mode.");
+                if (hy4Budget is long fresh)
+                    Hy4FlashHostPlanner.Assess(path, fresh, limits, hy4.StreamingProfile, _engine.HostMemoryProbe, cancel).RequireFit();
+            }
             if (deviceKey == "cpu" && slot.HostReference is MaxwellTextModel warmMaxwell)
             {
                 using MemoryReservation check = MaxwellCpuMemory.Reserve(_engine.HostMemoryProbe,
@@ -1435,8 +1442,9 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         // Validate a replacement before unloading. The actual claim below rechecks the live reading.
         ResidencyPlan? deepSeekPlan = deepSeek ? EnsureRamHeadroomForDeepSeekV41(checkpoint.Root, limits) : null;
-        ResidencyPlan? hy4Plan = hy4Budget is long budget
-            ? Hy4FlashHostPlanner.Plan(checkpoint.Root, budget, HostMemoryInfo.LoadRoomBytes()) : null;
+        Hy4FlashHostPlanner.Admission? hy4Admission = hy4Budget is long budget
+            ? Hy4FlashHostPlanner.Assess(checkpoint.Root, budget, limits, null, _engine.HostMemoryProbe, cancel) : null;
+        using MemoryReservation? hy4Claim = hy4Admission?.Acquire(_engine.HostMemoryProbe, cancel);
         // Before the unload, so a refused placement leaves the slot's model in place; only a load that will happen reads the config.
         if (HfTextDirectoryLoader.IsKimiK31(checkpoint))
         {
@@ -1496,6 +1504,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         if (HfTextDirectoryLoader.IsHy4Flash(checkpoint))
         {
+            ResidencyPlan? hy4Plan = hy4Admission?.Plan;
             LoadHostReferenceInto(slot, checkpoint, path, ReplaceWithHostBackend(slot, deviceKey, "Hy4 Flash"), gateOrdinals: [], plan: hy4Plan,
                 hy4WorkingSet: hy4Plan?.WorkingSetBytes);
             string mode = hy4Plan is null ? "resident" : "layer streaming, text only";
@@ -1549,7 +1558,10 @@ public sealed partial class TextService : ITextService, IDisposable
             throw;
         }
         slot.Backend = backend;
-        slot.Pipeline = new TextGenerationPipeline(slot.HostReference.Generation, slot.HostReference.Tokenizer, slot.HostReference.Template);
+        slot.Pipeline = new TextGenerationPipeline(slot.HostReference.Generation, slot.HostReference.Tokenizer, slot.HostReference.Template)
+        {
+            Admission = hy4WorkingSet.HasValue ? Hy4FlashHostPlanner.ContextRefusal : null,
+        };
         slot.Scheduler = CreateScheduler(slot, slot.HostReference.Generation, slot.HostReference.Tokenizer, slot.HostReference.Template, pool: null,
             gateOrdinals: gateOrdinals);
         slot.CacheWeightCastsApplied = null;
@@ -2381,8 +2393,13 @@ public sealed partial class TextService : ITextService, IDisposable
                 $"(looked under '{RepoPaths.ModelsRoot()}').");
         if (ProbeHfDirectory(path) is { } hfCheckpoint)
         {
+            long? hy4Budget = HfTextDirectoryLoader.IsHy4Flash(hfCheckpoint) ? _engine.Options.Hy4FlashStreamingBudgetBytes : null;
             HfTextDirectoryLoader.ValidateDirectoryPolicy(hfCheckpoint, policy, deviceKey, request.Placement,
-                ResolveShardDevices(deviceKey), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree);
+                ResolveShardDevices(deviceKey), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree,
+                streamedHy4: hy4Budget.HasValue ? request : null);
+            if (hy4Budget.HasValue)
+                Hy4FlashHostPlanner.CheckPrompt(hfCheckpoint.Root, request,
+                    KeepsLoadedModel(slot, path, hfDirectory: true) ? slot.HostReference as Hy4FlashTextModel : null);
             if (string.Equals(hfCheckpoint.ModelType, LLM.Models.DeepseekOcr.DeepseekOcrConfig.ModelType, StringComparison.Ordinal) && DeepseekOcrRuntime.Recognizes(path))
             {
                 if (KeepsLoadedModel(slot, path, hfDirectory: true))
@@ -2406,7 +2423,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 LoadMossVl(slot, deviceKey, path, request);
                 return;
             }
-            LoadHfDirectory(slot, deviceKey, hfCheckpoint, path, policy, cancel);
+            LoadHfDirectory(slot, deviceKey, hfCheckpoint, path, policy, hy4Budget, cancel);
             return;
         }
         if (KeepsLoadedModel(slot, path, hfDirectory: false))
