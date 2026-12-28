@@ -38,11 +38,31 @@ internal sealed record WhisperWeightInventory(string Repo, WhisperConfig Config,
 
     /// <summary>Reads an already-resolved batch Whisper repo locally. An incomplete installation has no forecast.</summary>
     internal static bool TryRead(string repo, [NotNullWhen(true)] out WhisperWeightInventory? inventory, out string reason)
+        => TryInspect(() =>
+        {
+            (WhisperConfig config, SafeTensorHeader header) = WhisperPipeline.ReadLocalHeader(repo);
+            return Read(repo, config, header);
+        }, out inventory, out reason);
+
+    /// <summary>Inspects a caller-selected Whisper directory without falling back to a cached release or downloading files.</summary>
+    internal static bool TryReadFolder(string folder, string? modelName, [NotNullWhen(true)] out WhisperWeightInventory? inventory,
+        out string reason)
+        => TryInspect(() =>
+        {
+            (string name, WhisperConfig config, SafeTensorHeader header) = WhisperPipeline.ReadFolderHeader(folder, modelName);
+            if (config.EncoderLayers < 0 || config.DecoderLayers < 0 || config.MaxAudioPositions <= 0 || config.MaxTextPositions <= 0
+                || config.HiddenSize <= 0 || config.NumHeads <= 0 || config.HiddenSize % config.NumHeads != 0
+                || config.IntermediateSize <= 0 || config.NumMelBins <= 0 || config.VocabSize <= 0)
+                throw new InvalidDataException("Invalid Whisper geometry in config.json.");
+            return Read(name, config, header);
+        }, out inventory, out reason);
+
+    private static bool TryInspect(Func<WhisperWeightInventory> inspect, [NotNullWhen(true)] out WhisperWeightInventory? inventory,
+        out string reason)
     {
         try
         {
-            (WhisperConfig config, SafeTensorHeader header) = WhisperPipeline.ReadLocalHeader(repo);
-            inventory = Read(repo, config, header);
+            inventory = inspect();
             reason = string.Empty;
             return true;
         }

@@ -196,11 +196,8 @@ public sealed class TranscribeService : ITranscribeService
     public async Task<ITranscriberLease> OpenTranscriberAsync(ModelSpec spec, CancellationToken cancel = default)
     {
         (SttModelDescriptor descriptor, string repo) = ResolveTarget(spec);
-        IBackend backend = _engine.Backend;
-        AudioRuntime runtime = _engine.AudioRuntime;
-        return await runtime.OpenLeaseAsync(backend, runtime.Stt, repo, token => descriptor.LoadAsync(repo, token),
-            runner => new TranscriberLease(runtime, repo, runner, backend, descriptor.InputSampleRate), cancel,
-            estimateWeightBytes: EstimateWeightBytes(repo)).ConfigureAwait(false);
+        return await OpenRunnerAsync(BatchJob(spec, repo), descriptor.InputSampleRate,
+            token => descriptor.LoadAsync(repo, token), cancel).ConfigureAwait(false);
     }
 
     /// <summary>Opens a lease on the Whisper checkpoint in <paramref name="folder"/>, read from disk only (nothing is fetched, optional
@@ -210,12 +207,30 @@ public sealed class TranscribeService : ITranscribeService
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(folder);
         ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        AudioJob job = new(_engine.AudioRuntime.Stt, key, () => AudioWeightFootprint.Estimate(Path.GetFullPath(folder), "stt"))
+        {
+            ReadProfile = () => WhisperWeightInventory.TryReadFolder(folder, modelName, out WhisperWeightInventory? weights, out _)
+                ? WhisperProfile(weights) : null,
+        };
+        return await OpenRunnerAsync(job, IDuoUserSpeechTranscriber.SampleRate,
+            token => Task.Run(() => SttCatalog.WhisperRunner(WhisperPipeline.LoadFromDirectory(folder, modelName)), token),
+            cancel).ConfigureAwait(false);
+    }
+
+    /// <summary>Publish the full runner inventory even when a lease opens it first. Pinning allocates
+    /// the weights only. A later batch request or lease call must reacquire its own decoder window.</summary>
+    internal async Task<ITranscriberLease> OpenRunnerAsync(AudioJob job, int sampleRate,
+        Func<CancellationToken, Task<ISttRunner>> load, CancellationToken cancel)
+    {
         IBackend backend = _engine.Backend;
         AudioRuntime runtime = _engine.AudioRuntime;
-        return await runtime.OpenLeaseAsync(backend, runtime.Stt, key,
-            token => Task.Run(() => SttCatalog.WhisperRunner(WhisperPipeline.LoadFromDirectory(folder, modelName)), token),
-            runner => new TranscriberLease(runtime, key, runner, backend, IDuoUserSpeechTranscriber.SampleRate), cancel,
-            estimateWeightBytes: () => AudioWeightFootprint.Estimate(Path.GetFullPath(folder), "stt")).ConfigureAwait(false);
+        Func<HostMemoryReading> probe = _engine.HostMemoryProbe;
+        AudioHostWindow? window = job.ReadProfile is null ? null
+            : new AudioHostWindow(probe, static weights => weights with { DecodeCacheBytes = 0 }, supportsGpu: true);
+        return await runtime.OpenLeaseAsync(backend, runtime.Stt, job.Key, load,
+            runner => new TranscriberLease(runtime, job.Key, runner, backend, sampleRate, probe,
+                window?.Weights?.DecodeCacheBytes ?? 0), cancel, estimateWeightBytes: job.EstimateWeightBytes,
+            memory: job.Memory, readProfile: job.ReadProfile, hostWindow: window).ConfigureAwait(false);
     }
 
     /// <summary>Warns that word timestamps were asked for but <paramref name="segments"/> carries none: null when the model
@@ -245,10 +260,12 @@ public sealed class TranscribeService : ITranscribeService
         return ordinary with
         {
             ReadProfile = () => WhisperWeightInventory.TryRead(repo, out WhisperWeightInventory? weights, out _)
-                ? new AudioLoadProfile(weights.MappedBytes, weights.MaterializedBytes, weights.DeviceWeightBytes,
-                    weights.DecodeCacheBytes) : null,
+                ? WhisperProfile(weights) : null,
         };
     }
+
+    private static AudioLoadProfile WhisperProfile(WhisperWeightInventory weights) =>
+        new(weights.MappedBytes, weights.MaterializedBytes, weights.DeviceWeightBytes, weights.DecodeCacheBytes);
 
     /// <summary>The runtime job for <paramref name="repo"/>'s runner.</summary>
     private AudioJob Job(string repo) => new(_engine.AudioRuntime.Stt, repo, EstimateWeightBytes(repo));

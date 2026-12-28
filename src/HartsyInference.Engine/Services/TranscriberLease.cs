@@ -2,6 +2,7 @@ using HartsyInference.Audio.Dsp.Windowing;
 using HartsyInference.Audio.Io;
 using HartsyInference.Core.Backends;
 using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Services;
@@ -15,16 +16,25 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     // Never stale: a backend change revokes the lease before the engine drops this backend.
     private readonly IBackend _backend;
     private readonly int _inputSampleRate;
+    private readonly Func<HostMemoryReading>? _probe;
+    private readonly long _decodeBytes;
 
     /// <summary>Pins <paramref name="key"/> in the engine's STT cache; <paramref name="inputSampleRate"/> is the rate the
     /// runner expects.</summary>
-    internal TranscriberLease(AudioRuntime runtime, string key, ISttRunner runner, IBackend backend, int inputSampleRate)
+    internal TranscriberLease(AudioRuntime runtime, string key, ISttRunner runner, IBackend backend, int inputSampleRate,
+        Func<HostMemoryReading>? probe = null, long decodeBytes = 0)
         : base(runtime, runtime.Stt, key)
     {
         _runner = runner;
         _backend = backend;
         _inputSampleRate = inputSampleRate;
+        _probe = probe;
+        _decodeBytes = decodeBytes;
     }
+
+    /// <summary>Long-form decoding reuses one window at a time. Calls are serialized by BeginCall.</summary>
+    private MemoryReservation? ReserveDecode() =>
+        _decodeBytes > 0 && _probe is not null ? MemoryReservation.AcquireHost(_probe, _decodeBytes, Closing) : null;
 
     /// <inheritdoc/>
     public void PlaceWeights()
@@ -51,6 +61,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         using (BeginCall())
         {
             ThrowIfClosed();
+            using MemoryReservation? decode = ReserveDecode();
             try
             {
                 text = windows.Count > 1
@@ -83,6 +94,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         using (BeginCall())
         {
             ThrowIfClosed();
+            using MemoryReservation? decode = ReserveDecode();
             try
             {
                 segments = windows.Count > 1

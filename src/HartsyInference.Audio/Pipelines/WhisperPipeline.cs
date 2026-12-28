@@ -120,7 +120,8 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
         string repoDir = AudioModelCache.GetRepoDirectory(hfRepoId, "stt");
         IReadOnlyDictionary<string, string> fetched = await AudioModelCache
             .FetchAllAsync(hfRepoId, ModelFiles, category: "stt", ct: ct).ConfigureAwait(false);
-        return Build(hfRepoId, repoDir, fetched, cfg, resolvedCfg);
+        if (cfg is null) resolvedCfg = ApplyCheckpointVocab(resolvedCfg, fetched["config.json"]);
+        return Build(hfRepoId, repoDir, fetched, resolvedCfg);
     }
 
     /// <summary>Loads a Whisper pipeline from a local folder holding <see cref="ModelFiles"/>, without touching the network. The
@@ -128,6 +129,20 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
     /// known release, else it is read from the folder's <c>config.json</c>.</summary>
     /// <exception cref="FileNotFoundException">A required file is missing; the message names the file, not the folder.</exception>
     public static WhisperPipeline LoadFromDirectory(string directory, string? modelName = null)
+    {
+        (string name, IReadOnlyDictionary<string, string> files, WhisperConfig config) = ResolveFolder(directory, modelName);
+        return Build(name, directory, files, config);
+    }
+
+    /// <summary>Inspects the same local files and geometry as <see cref="LoadFromDirectory"/> without opening the tensor payload.</summary>
+    internal static (string ModelName, WhisperConfig Config, SafeTensorHeader Header) ReadFolderHeader(string directory, string? modelName)
+    {
+        (string name, IReadOnlyDictionary<string, string> files, WhisperConfig config) = ResolveFolder(directory, modelName);
+        return (name, config, SafeTensorHeaderReader.Read(files["model.safetensors"]));
+    }
+
+    private static (string Name, IReadOnlyDictionary<string, string> Files, WhisperConfig Config) ResolveFolder(
+        string directory, string? modelName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         Dictionary<string, string> files = new(StringComparer.Ordinal);
@@ -145,15 +160,13 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
         }
         string name = modelName ?? Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)))
             .Replace("--", "/", StringComparison.Ordinal);
-        WhisperConfig preset = KnownConfig(name) ?? ConfigFromJson(files["config.json"]);
-        return Build(name, directory, files, cfg: null, preset);
+        string configPath = files["config.json"];
+        WhisperConfig config = KnownConfig(name) is { } preset ? ApplyCheckpointVocab(preset, configPath) : ConfigFromJson(configPath);
+        return (name, files, config);
     }
 
-    private static WhisperPipeline Build(string modelName, string repoDir, IReadOnlyDictionary<string, string> fetched, WhisperConfig? cfg,
-        WhisperConfig resolvedCfg)
+    private static WhisperPipeline Build(string modelName, string repoDir, IReadOnlyDictionary<string, string> fetched, WhisperConfig resolvedCfg)
     {
-        if (cfg is null) resolvedCfg = ApplyCheckpointVocab(resolvedCfg, fetched["config.json"]);
-
         SafeTensorsLoader loader = new();
         loader.Load(fetched["model.safetensors"]);
         Dictionary<string, Tensor> weights = loader.GetAllTensors();

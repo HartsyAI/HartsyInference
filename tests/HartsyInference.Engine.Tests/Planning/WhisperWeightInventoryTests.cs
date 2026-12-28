@@ -3,6 +3,7 @@ using HartsyInference.Audio.Pipelines;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Tests.Duo;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
@@ -94,6 +95,76 @@ public sealed class WhisperWeightInventoryTests
         Assert.False(WhisperWeightInventory.TryRead(spec, out WhisperWeightInventory? inventory, out string reason));
         Assert.Null(inventory);
         Assert.NotEmpty(reason);
+    }
+
+    [Theory]
+    [InlineData("local--custom", null, "local/custom")]
+    [InlineData("openai--whisper-tiny", "custom", "custom")]
+    public void FolderForecastMatchesCustomLoadWithoutOptionalFiles(string leaf, string? modelName, string expected)
+    {
+        DirectoryInfo root = Directory.CreateTempSubdirectory();
+        try
+        {
+            string folder = DuoSpeechFolders.TinyWhisper(Path.Combine(root.FullName, leaf)) + Path.DirectorySeparatorChar;
+            Assert.True(WhisperWeightInventory.TryReadFolder(folder, modelName, out WhisperWeightInventory? inventory, out string reason), reason);
+            Assert.NotNull(inventory);
+            Assert.Equal(expected, inventory.Repo);
+            Assert.Equal(8, inventory.Config.HiddenSize);
+            Assert.Equal(2, inventory.Config.DecoderLayers);
+            Assert.Equal(51_865, inventory.Config.VocabSize);
+            Assert.Equal(2L * sizeof(float) * 2 * 8 * (1500 + 448), inventory.DecodeCacheBytes);
+            Assert.Equal(new FileInfo(Path.Combine(folder, "model.safetensors")).Length, inventory.MappedBytes);
+            Assert.Equal(0, inventory.MaterializedBytes);
+            Assert.True(inventory.BorrowedBytes > 0);
+            using WhisperPipeline loaded = WhisperPipeline.LoadFromDirectory(folder, modelName);
+            Assert.Equal(inventory.Repo, loaded.ModelName);
+            Assert.Equal(inventory.Config.IsMultilingual, loaded.IsMultilingual);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void KnownFolderOrExplicitPresetWinsOverCustomGeometry()
+    {
+        DirectoryInfo root = Directory.CreateTempSubdirectory();
+        try
+        {
+            string folder = DuoSpeechFolders.TinyWhisper(Path.Combine(root.FullName, "openai--whisper-tiny"));
+            foreach (string? name in new string?[] { null, "distil-whisper/distil-large-v3" })
+            {
+                Assert.False(WhisperWeightInventory.TryReadFolder(folder, name, out WhisperWeightInventory? inventory, out string reason));
+                Assert.Null(inventory);
+                Assert.Contains("Invalid Whisper weight", reason);
+            }
+            File.WriteAllText(Path.Combine(folder, "config.json"), """{"decoder_layers":-1}""");
+            Assert.False(WhisperWeightInventory.TryReadFolder(folder, "custom", out _, out string invalid));
+            Assert.Contains("geometry", invalid);
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void IncompleteOrMalformedFolderStaysLocalAndDoesNotExposeItsPath()
+    {
+        DirectoryInfo root = Directory.CreateTempSubdirectory();
+        try
+        {
+            string folder = DuoSpeechFolders.Whisper(root.FullName);
+            void Reject(string expected)
+            {
+                Assert.False(WhisperWeightInventory.TryReadFolder(folder, null, out WhisperWeightInventory? inventory, out string reason));
+                Assert.Null(inventory);
+                Assert.Contains(expected, reason);
+                Assert.DoesNotContain(folder, reason);
+            }
+            Reject("could not be read");
+            File.WriteAllText(Path.Combine(folder, "config.json"), "{");
+            Reject("could not be read");
+            File.Delete(Path.Combine(folder, "merges.txt"));
+            Reject("merges.txt");
+            Assert.False(File.Exists(Path.Combine(folder, "merges.txt")));
+        }
+        finally { root.Delete(recursive: true); }
     }
 
     private static SafeTensorHeader Header(Dictionary<string, SafeTensorDescriptor> tensors) => new()

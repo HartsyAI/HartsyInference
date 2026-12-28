@@ -85,6 +85,73 @@ public sealed class TranscriptionMemoryTests
     }
 
     [Fact]
+    public async Task LeaseFirstLoadReservesOnlyWeightsAndRetainsDecodeCostsForSubsequentBatches()
+    {
+        using IDisposable offline = DownloadPermission.LocalOnly();
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = ModelResolver.Resolve("whisper:tiny", null, Modality.Transcribe);
+        string repo = TranscribeService.ResolveTarget(spec).Repo;
+        long room = 29;
+        engine.HostMemoryProbe = () => new HostMemoryReading(1000, room, room);
+        AudioRuntime runtime = engine.AudioRuntime;
+        runtime.HostRoomProbe = () => room;
+        AudioJob job = engine.TranscribeInternal.BatchJob(spec, repo) with { ReadProfile = static () => Profile };
+        int loads = 0, calls = 0;
+        void DuringDecode()
+        {
+            Assert.Equal((10L, 10L), MemoryReservation.PendingHost());
+            calls++;
+        }
+        Task<ITranscriberLease> Open() => engine.TranscribeInternal.OpenRunnerAsync(job, 16_000, _ =>
+        {
+            loads++;
+            Assert.Equal((30L, 30L), MemoryReservation.PendingHost());
+            SttRunner runner = new((_, _, _) =>
+            {
+                DuringDecode();
+                return "ok";
+            })
+            {
+                Timed = (_, _, _) =>
+                {
+                    DuringDecode();
+                    return [new SttSegment { Text = "ok", IsWord = true, Start = 0, End = 0.1 }];
+                },
+            };
+            return Task.FromResult<ISttRunner>(runner);
+        }, CancellationToken.None);
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(Open);
+        Assert.Equal(0, loads);
+        room = 30;
+        AudioRequest request = new() { Audio = new AudioClip { Data = AudioClipCodec.EncodeWav(new float[1600], null, 16_000) } };
+        float[] pcm = new float[1600];
+        using (ITranscriberLease lease = await Open())
+        {
+            Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+            room = 9;
+            Assert.Throws<OutOfHostMemoryException>(() => lease.Transcribe(pcm, 16_000, request));
+            Assert.Throws<OutOfHostMemoryException>(() => lease.TranscribeWords(pcm, 16_000, request));
+            Assert.Equal(0, calls);
+            room = 10;
+            Assert.Equal("ok", lease.Transcribe(pcm, 16_000, request));
+            Assert.Equal("ok", Assert.Single(lease.TranscribeWords(pcm, 16_000, request)).Word);
+            Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+        }
+        Assert.True(runtime.PreviewWeights(job, out AudioLoadProfile? resident)!.Value.Cached);
+        Assert.Equal(Profile, resident);
+        room = 9;
+        MemoryFit blocked = await engine.MemoryEstimation.AssessAsync(spec, new(1, 1));
+        Assert.Equal(MemoryFitVerdict.Infeasible, blocked.Verdict);
+        Assert.Equal(10, blocked.Audio!.RequiredHostBytes);
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => engine.Transcribe.RunAsync(spec, request));
+        room = 10;
+        await engine.Transcribe.RunAsync(spec, request);
+        Assert.Equal(1, loads);
+        Assert.Equal(3, calls);
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+    }
+
+    [Fact]
     public async Task WarmServicePreviewAndTranscriptionAgreeOnTheRemainingDecodeBytes()
     {
         using IDisposable offline = DownloadPermission.LocalOnly();
