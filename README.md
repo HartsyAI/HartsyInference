@@ -139,6 +139,8 @@ Image and video recipes provide model-specific defaults. The API exposes them th
 
 The CUDA backend can download cuBLAS and cuDNN redistributables when needed. Configure their locations and automatic downloads in [settings](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md). For multiple devices, see [multi-GPU configuration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/MULTI_GPU.md).
 
+On Linux x86-64, bake driver-compatible libraries into ephemeral GPU images to avoid downloading them on every cold start. The default CUDA 12 and 13 builds can use NVIDIA's SHA-256 pinned wheels from files.pythonhosted.org when tar cannot unpack XZ. .NET extracts the libraries directly without installing Python. For custom tar.xz archives, install tar and xz-utils or configure a preinstalled library directory.
+
 ## Community benchmarks
 
 [![Reviewed community benchmark results](https://raw.githubusercontent.com/HartsyAI/HartsyInference/main/benchmarks/generated/overview.svg)](https://github.com/HartsyAI/HartsyInference/blob/main/benchmarks/README.md)

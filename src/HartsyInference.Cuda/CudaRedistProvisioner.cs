@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using HartsyInference.Core.Logging;
@@ -26,7 +27,10 @@ public sealed record CudaRedistSpec(
     IReadOnlyList<string> LibraryPatterns,
     string Sentinel,
     string ApproxSize,
-    string KnobHint);
+    string KnobHint)
+{
+    internal bool AllowWheelFallback { get; init; }
+}
 
 /// <summary>Downloads, verifies and unpacks NVIDIA redist archives into the per-user engine cache. Shared by
 /// <see cref="CudnnRuntime"/> and <see cref="CublasRuntime"/>; each runtime owns its own probe, guard and trigger points.</summary>
@@ -63,6 +67,17 @@ public static class CudaRedistProvisioner
         {
             Directory.CreateDirectory(libDir);
             Directory.CreateDirectory(work);
+            if (ArchiveName(spec.Url).EndsWith(".tar.xz", StringComparison.OrdinalIgnoreCase) && !CanExtractXz(work))
+            {
+                CudaRedistSpec? wheel = spec.AllowWheelFallback ? LinuxWheel(spec) : null;
+                if (wheel is null)
+                {
+                    Logs.Warning($"[{spec.Label}] Cannot extract .tar.xz. Install tar and xz-utils or supply a compatible library directory. No archive was downloaded.");
+                    return null;
+                }
+                Logs.Info($"[{spec.Label}] tar cannot extract XZ here. Using the matching NVIDIA wheel without Python.");
+                spec = wheel;
+            }
             Logs.Info($"[{spec.Label}] not found for CUDA {spec.CudaMajor}; fetching {spec.Url} " +
                       $"(one-time, {spec.ApproxSize} → {libDir}; set {spec.KnobHint}=false to disable)...");
             string archive = Path.Combine(work, ArchiveName(spec.Url));
@@ -72,7 +87,10 @@ public static class CudaRedistProvisioner
                 Logs.Warning($"[{spec.Label}] fetch rejected: sha256 {sha} does not match the expected {expected}. The archive was deleted.");
                 return null;
             }
-            RunTar($"-xf \"{archive}\" -C \"{work}\"");
+            if (archive.EndsWith(".whl", StringComparison.OrdinalIgnoreCase))
+                ZipFile.ExtractToDirectory(archive, work);
+            else
+                RunTar($"-xf \"{archive}\" -C \"{work}\"");
             int copied = Flatten(work, libDir, spec.LibraryPatterns);
             bool ok = File.Exists(Path.Combine(libDir, spec.Sentinel));
             if (ok) Logs.Info($"[{spec.Label}] fetch complete: {copied} files → {libDir}.");
@@ -258,6 +276,49 @@ public static class CudaRedistProvisioner
             copied++;
         }
         return copied;
+    }
+
+    /// <summary>Exercise the actual tar implementation. Some builds have an internal XZ decoder, others execute xz.</summary>
+    internal static bool CanExtractXz(string work)
+    {
+        string probe = Path.Combine(work, "probe.tar.xz");
+        // An empty tar (two 512-byte zero blocks), compressed with XZ.
+        File.WriteAllBytes(probe, Convert.FromBase64String("/Td6WFoAAATm1rRGAgAhARYAAAB0L+Wj4AP/AAtdAABv/f//o7d/RjIAAAAMJ2kgl2N4wwABJ4AIAAAALnmurbHEZ/sCAAAAAARZWg=="));
+        try
+        {
+            RunTar($"-tf \"{probe}\"");
+            return true;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return false;
+        }
+        finally { File.Delete(probe); }
+    }
+
+    /// <summary>Only substitute the exact public Linux builds. A mirror, local file or different version stays authoritative.</summary>
+    internal static CudaRedistSpec? LinuxWheel(CudaRedistSpec spec)
+    {
+        const string redist = "https://developer.download.nvidia.com/compute/";
+        const string packages = "https://files.pythonhosted.org/packages/";
+        CudaRedistSpec Wheel(string path, string sha, long bytes) =>
+            spec with { Url = packages + path, ExpectedSha256 = sha, ExpectedBytes = bytes, ApproxSize = $"{bytes / 1_000_000} MB" };
+        return (spec.Component, spec.CudaMajor, spec.Url) switch
+        {
+            ("cudnn", 12, redist + "cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-9.21.0.82_cuda12-archive.tar.xz") =>
+                Wheel("5c/cf/47778414dd633ba93395f9d34c87283916c3163f57000c2aeef1f869c649/nvidia_cudnn_cu12-9.21.0.82-py3-none-manylinux_2_27_x86_64.whl",
+                    "286af0a8ee51e3e5eb0e858b0b93a85a5ae6a686f22a0c83c8d7d4dc9151402f", 704_763_924),
+            ("cudnn", 13, redist + "cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-9.21.0.82_cuda13-archive.tar.xz") =>
+                Wheel("03/19/eb4b8a55e76f3474b0c2c10b9609cb1e65811a94d3e695e8e73c2fe7e72f/nvidia_cudnn_cu13-9.21.0.82-py3-none-manylinux_2_27_x86_64.whl",
+                    "f11b5ef83acf79e82c07943c2f2f74830d31943e90050570d6ec9f6a99394cbb", 506_653_629),
+            ("cublas", 12, redist + "cuda/redist/libcublas/linux-x86_64/libcublas-linux-x86_64-12.9.2.10-archive.tar.xz") =>
+                Wheel("cb/c0/0a517bfe63ccd3b92eb254d264e28fca3c7cab75d07daea315250fb1bf73/nvidia_cublas_cu12-12.9.2.10-py3-none-manylinux_2_27_x86_64.whl",
+                    "e4f53a8ca8c5d6e8c492d0d0a3d565ecb59a751b19cfdaa4f6da0ab2104c1702", 581_240_110),
+            ("cublas", 13, redist + "cuda/redist/libcublas/linux-x86_64/libcublas-linux-x86_64-13.10.0.20-archive.tar.xz") =>
+                Wheel("b4/12/16628161ed8c109c8c73b38167df50cbc630a8a6e6548e2534d461526c3c/nvidia_cublas-13.10.0.20-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl",
+                    "dcc6d63884c53d07e267ce7e6feac17b2538cebaafec5db865736c3e28e4dc84", 444_289_903),
+            _ => null
+        };
     }
 
     private static void RunTar(string args)
