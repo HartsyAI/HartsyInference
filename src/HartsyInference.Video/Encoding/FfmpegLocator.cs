@@ -24,6 +24,27 @@ public static class FfmpegLocator
         return tool;
     }
 
+    /// <summary>Only search fully qualified PATH entries, never the process working directory implicitly.</summary>
+    internal static IEnumerable<string> SearchPath(string tool, string? path)
+    {
+        foreach (string entry in (path ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string directory = entry.Trim().Trim('"');
+            if (!Path.IsPathFullyQualified(directory)) continue;
+            string candidate = Resolve(tool, directory);
+            if (candidate != tool) yield return Path.GetFullPath(candidate);
+        }
+    }
+
+    /// <summary>Turns a standalone caller's command into an explicit executable before starting a child.</summary>
+    internal static string Absolute(string command)
+    {
+        if (Path.IsPathFullyQualified(command) || Path.GetFileName(command) != command)
+            return Path.GetFullPath(command);
+        return SearchPath(command, Environment.GetEnvironmentVariable("PATH")).FirstOrDefault()
+            ?? throw new InvalidOperationException($"Cannot find {command}. {InstallHint}");
+    }
+
     /// <summary>The install hint appended to a launch failure: names the setting that points the engine at a folder.</summary>
     internal const string InstallHint = "Install ffmpeg (for example apt install ffmpeg, or winget install ffmpeg) and put it on PATH, "
         + "or set paths.ffmpegDir to the folder that holds ffmpeg and ffprobe.";

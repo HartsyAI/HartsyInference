@@ -60,7 +60,7 @@ internal static class VideoRangeEditor
         try
         {
             await File.WriteAllBytesAsync(source, videos[0].Video.Data, cancel).ConfigureAwait(false);
-            FfmpegProcessDecoder codec = new();
+            FfmpegProcessDecoder codec = await FfmpegRuntime.DecoderAsync(cancel).ConfigureAwait(false);
             FfmpegProcessDecoder.EditSource info = await codec.ProbeEditSourceAsync(source, cancel).ConfigureAwait(false);
             if (range.EndSeconds > info.DurationSeconds + 0.000001)
                 throw new ArgumentException("The edit ends after the source video.", nameof(range));

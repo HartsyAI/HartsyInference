@@ -6,7 +6,6 @@ using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
-using HartsyInference.Video.Encoding;
 using HartsyInference.Video.Pipelines;
 
 namespace HartsyInference.Engine.Recipes.Video;
@@ -83,8 +82,8 @@ public sealed partial class WanVideoRecipePipeline
     /// <summary>Samples a source video at <paramref name="fps"/> and resizes the frames it keeps, as a clip in [-1, 1].</summary>
     internal static Tensor DecodeSource(VideoClip video, int fps, int maxLongEdge, int maxFrames, CancellationToken cancel)
     {
-        (List<byte[]> frames, int sourceWidth, int sourceHeight) = FfmpegProcessDecoder
-            .DecodeSelectedAsync(video.Data, video.Format, (count, sourceFps) => BerniniRequestRules.SampleFrames(count, sourceFps, fps, maxFrames), cancel)
+        (List<byte[]> frames, int sourceWidth, int sourceHeight) = FfmpegRuntime.Decoder(cancel)
+            .SelectFramesAsync(video.Data, video.Format, (count, sourceFps) => BerniniRequestRules.SampleFrames(count, sourceFps, fps, maxFrames), cancel)
             .GetAwaiter().GetResult();
         (int width, int height) = BerniniRequestRules.FitSize(sourceWidth, sourceHeight, maxLongEdge);
         for (int i = 0; i < frames.Count; i++) frames[i] = Resize(frames[i], sourceWidth, sourceHeight, width, height);

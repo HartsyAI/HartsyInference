@@ -2654,7 +2654,7 @@ public sealed unsafe class MiniMaxH3RecipePipeline : IVideoRecipePipeline
     private static FfmpegProcessDecoder.Result DecodeClip(VideoClip clip, int? maxFrames, int? scaleWidth,
         int? scaleHeight, CancellationToken cancel, string? emptyMessage = null, string? paramName = null)
     {
-        FfmpegProcessDecoder decoder = new FfmpegProcessDecoder();
+        FfmpegProcessDecoder decoder = FfmpegRuntime.Decoder(cancel);
         FfmpegProcessDecoder.Result decoded = decoder.DecodeAsync(clip.Data, clip.Format,
             maxFrames, scaleWidth, scaleHeight, cancel).GetAwaiter().GetResult();
         if (emptyMessage is not null && decoded.Frames.Count == 0)

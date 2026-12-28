@@ -1672,7 +1672,8 @@ public static class GenerationDispatch
         }
         else
         {
-            HartsyInference.Video.Encoding.FfmpegProcessDecoder decoder = new();
+            HartsyInference.Video.Encoding.FfmpegProcessDecoder decoder =
+                await Engine.FfmpegRuntime.DecoderAsync(cancel).ConfigureAwait(false);
             HartsyInference.Video.Encoding.FfmpegProcessDecoder.Result decoded =
                 await decoder.DecodeFileAsync(inputPath, cancel).ConfigureAwait(false);
             sourceFps = decoded.Fps;

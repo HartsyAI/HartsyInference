@@ -1,5 +1,3 @@
-using HartsyInference.Video.Encoding;
-
 namespace HartsyInference.Engine.Tests.Services;
 
 /// <summary>Local tool discovery without changing the process environment.</summary>

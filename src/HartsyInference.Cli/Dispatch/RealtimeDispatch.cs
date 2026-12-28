@@ -150,7 +150,8 @@ internal static class RealtimeDispatch
         {
             // Every planned frame is kept: a live replay has no clip budget, only the session's own vision cap.
             VideoFrameSamplingOptions sampling = new(Fps: fps, MaxFrames: int.MaxValue, VideoMaxPixels: long.MaxValue);
-            using FfmpegFrameSource source = new(video, sampling, paced: true);
+            using FfmpegFrameSource source = new(video, sampling, paced: true,
+                decoder: await Engine.FfmpegRuntime.DecoderAsync(cancel).ConfigureAwait(false));
             await foreach (TimedRgbFrame frame in source.ReadAsync(cancel).ConfigureAwait(false))
                 yield return frame;
             yield break;

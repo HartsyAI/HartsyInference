@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Globalization;
 using HartsyInference.Core.Logging;
 
 namespace HartsyInference.Video.Encoding;
@@ -19,47 +19,22 @@ public sealed class FfmpegProcessEncoder : IVideoEncoder
             throw new InvalidOperationException("No frames to encode.");
         VideoFrame first = e.Current;
 
-        string args = $"-y -f rawvideo -pixel_format rgb24 -video_size {first.Width}x{first.Height} " +
-                      $"-framerate {fps} -i - -c:v libx264 -pix_fmt yuv420p \"{outputPath}\"";
-        ProcessStartInfo psi = new()
+        List<string> args = ["-v", "error", "-y", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size",
+            $"{first.Width}x{first.Height}", "-framerate", fps.ToString(CultureInfo.InvariantCulture), "-i", "-",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", outputPath];
+        using FfmpegProcess child = new(_ffmpegPath, args, cancellationToken, input: true);
+        Stream stdin = child.Input;
+        do
         {
-            FileName = _ffmpegPath,
-            Arguments = args,
-            RedirectStandardInput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
-
-        Process proc;
-        try
-        {
-            proc = Process.Start(psi) ?? throw new InvalidOperationException("Process.Start returned null.");
+            VideoFrame frame = e.Current;
+            if (frame.Width != first.Width || frame.Height != first.Height ||
+                frame.Rgb.Length != checked(first.Width * first.Height * 3))
+                throw new InvalidDataException("Expected equal-size RGB24 frames.");
+            await stdin.WriteAsync(frame.Rgb, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception ex)
-        {
-            throw new InvalidOperationException(
-                $"Failed to launch ffmpeg ('{_ffmpegPath}'). {FfmpegLocator.InstallHint} Or use BmpSequenceEncoder. {ex.Message}", ex);
-        }
-
-        try
-        {
-            Stream stdin = proc.StandardInput.BaseStream;
-            await stdin.WriteAsync(first.Rgb, cancellationToken);
-            while (await e.MoveNextAsync())
-                await stdin.WriteAsync(e.Current.Rgb, cancellationToken);
-            stdin.Close();
-
-            string stderr = await proc.StandardError.ReadToEndAsync(cancellationToken);
-            await proc.WaitForExitAsync(cancellationToken);
-            if (proc.ExitCode != 0)
-                throw new InvalidOperationException($"ffmpeg exited {proc.ExitCode}: {stderr}");
-            Logs.Info($"Encoded video → {outputPath}");
-        }
-        finally
-        {
-            if (!proc.HasExited) { try { proc.Kill(); } catch (Exception ex) { Logs.Error("Failed to kill ffmpeg", ex); } }
-            proc.Dispose();
-        }
+        while (await e.MoveNextAsync().ConfigureAwait(false));
+        stdin.Close();
+        await child.CompleteAsync().ConfigureAwait(false);
+        Logs.Info($"Encoded video → {outputPath}");
     }
 }

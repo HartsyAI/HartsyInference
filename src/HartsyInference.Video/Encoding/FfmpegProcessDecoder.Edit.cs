@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Globalization;
 
 namespace HartsyInference.Video.Encoding;
@@ -14,7 +13,7 @@ public sealed partial class FfmpegProcessDecoder
     /// <summary>Probes a local source suitable for lossless assembly. Rejects formats that would change untouched frames.</summary>
     public async Task<EditSource> ProbeEditSourceAsync(string source, CancellationToken cancel)
     {
-        string output = await RunEditToolAsync(_ffprobePath, ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", SourceFormats, "-select_streams", "v:0",
+        string output = await FfmpegProcess.RunAsync(_ffprobePath, ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", SourceFormats, "-select_streams", "v:0",
             "-show_entries", "stream=width,height,pix_fmt,start_time,duration:stream_side_data=rotation:format=duration", "-of", "default=nw=1", source], cancel).ConfigureAwait(false);
         Dictionary<string, string> values = new();
         foreach (string line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -40,13 +39,13 @@ public sealed partial class FfmpegProcessDecoder
     /// <summary>Checks the first audio stream against the installed MP4 muxer before an expensive edit.</summary>
     public async Task ValidateEditAudioAsync(string source, string scratchPath, CancellationToken cancel)
     {
-        string audio = await RunEditToolAsync(_ffprobePath, ["-v", "error", "-protocol_whitelist", "file",
+        string audio = await FfmpegProcess.RunAsync(_ffprobePath, ["-v", "error", "-protocol_whitelist", "file",
             "-format_whitelist", SourceFormats, "-select_streams", "a:0", "-show_entries", "stream=index",
             "-of", "csv=p=0", source], cancel).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(audio)) return;
         try
         {
-            await RunEditToolAsync(_ffmpegPath, ["-nostdin", "-v", "error", "-protocol_whitelist", "file",
+            await FfmpegProcess.RunAsync(_ffmpegPath, ["-nostdin", "-v", "error", "-protocol_whitelist", "file",
                 "-format_whitelist", SourceFormats, "-i", source, "-map", "0:a:0", "-c:a", "copy",
                 "-frames:a", "1", "-f", "mp4", scratchPath], cancel).ConfigureAwait(false);
         }
@@ -59,7 +58,7 @@ public sealed partial class FfmpegProcessDecoder
     /// <summary>Extracts the requested interval as a constant-rate input for a reference-conditioned model.</summary>
     public Task ExtractEditAsync(string source, string target, double start, double end, int fps, CancellationToken cancel) =>
         // A variable-rate gap can otherwise produce a header-only MKV with a successful exit code.
-        RunEditToolAsync(_ffmpegPath, ["-nostdin", "-v", "error", "-abort_on", "empty_output", "-noautorotate",
+        FfmpegProcess.RunAsync(_ffmpegPath, ["-nostdin", "-v", "error", "-abort_on", "empty_output", "-noautorotate",
             "-protocol_whitelist", "file", "-format_whitelist", SourceFormats, "-i", source, "-map", "0:v:0", "-an",
             "-vf", FormattableString.Invariant($"trim=start={start:F6}:end={end:F6},setpts=PTS-STARTPTS,fps={fps}"),
             "-c:v", "ffv1", target], cancel);
@@ -76,24 +75,6 @@ public sealed partial class FfmpegProcessDecoder
             "-c:v", "libx264", "-preset", "veryfast", "-qp", "0", "-pix_fmt", "yuv420p"];
         if (preserveAudio) args.AddRange(["-map", "0:a:0?", "-c:a", "copy"]);
         args.Add(target);
-        return RunEditToolAsync(_ffmpegPath, args, cancel);
-    }
-
-    private static async Task<string> RunEditToolAsync(string binary, IEnumerable<string> args, CancellationToken cancel)
-    {
-        cancel.ThrowIfCancellationRequested();
-        using Process process = Start(NewStartInfo(binary, args), binary);
-        using CancellationTokenRegistration stop = cancel.Register(() =>
-        {
-            try { process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-        });
-        Task<string> error = process.StandardError.ReadToEndAsync();
-        Task<string> output = process.StandardOutput.ReadToEndAsync();
-        await process.WaitForExitAsync().ConfigureAwait(false);
-        cancel.ThrowIfCancellationRequested();
-        string detail = await error.ConfigureAwait(false);
-        if (process.ExitCode != 0) throw new InvalidDataException($"Video edit failed: {detail.Trim()}");
-        return await output.ConfigureAwait(false);
+        return FfmpegProcess.RunAsync(_ffmpegPath, args, cancel);
     }
 }

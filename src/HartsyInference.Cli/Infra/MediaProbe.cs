@@ -1,5 +1,5 @@
-using System.Diagnostics;
-using System.Globalization;
+using HartsyInference.Engine;
+using HartsyInference.Video.Encoding;
 
 namespace HartsyInference.Cli.Infra;
 
@@ -11,21 +11,7 @@ public static class MediaProbe
     {
         if (!File.Exists(path))
             throw new FileNotFoundException($"Input not found: {path}");
-        ProcessStartInfo psi = new()
-        {
-            FileName = "ffprobe",
-            Arguments = $"-v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 \"{path}\"",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        using Process proc = Process.Start(psi)
-            ?? throw new InvalidOperationException("ffprobe failed to start. Install ffmpeg to use --scale.");
-        string output = proc.StandardOutput.ReadToEnd().Trim();
-        proc.WaitForExit();
-        string[] parts = output.Split(',');
-        if (proc.ExitCode != 0 || parts.Length < 2)
-            throw new InvalidOperationException($"ffprobe could not read dimensions of '{path}'.");
-        return (int.Parse(parts[0], CultureInfo.InvariantCulture), int.Parse(parts[1], CultureInfo.InvariantCulture));
+        FfmpegRuntime.Tools tools = FfmpegRuntime.ResolveAsync(FfmpegRuntime.Operation.Probe).GetAwaiter().GetResult();
+        return new FfmpegProcessDecoder(ffprobePath: tools.Ffprobe!.Path).DimensionsAsync(path).GetAwaiter().GetResult();
     }
 }

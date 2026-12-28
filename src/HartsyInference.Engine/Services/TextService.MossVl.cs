@@ -76,7 +76,8 @@ public sealed partial class TextService
     /// <summary>Decodes <paramref name="clip"/> with ffmpeg and keeps the frames the model's sampling plan picks.</summary>
     private static IReadOnlyList<TimedImage> SampleVideo(VideoClip clip, VideoFrameSamplingOptions sampling, CancellationToken cancel)
     {
-        using Video.Encoding.FfmpegFrameSource source = Video.Encoding.FfmpegFrameSource.FromBytes(clip.Data, clip.Format, sampling);
+        using Video.Encoding.FfmpegFrameSource source = Video.Encoding.FfmpegFrameSource.FromBytes(
+            clip.Data, clip.Format, sampling, decoder: FfmpegRuntime.Decoder(cancel));
         List<TimedImage> frames = [];
         foreach (TimedRgbFrame frame in source.ReadAsync(cancel).ToBlockingEnumerable(cancel))
         {

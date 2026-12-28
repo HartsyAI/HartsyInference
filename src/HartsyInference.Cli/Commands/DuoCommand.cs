@@ -118,7 +118,7 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         public int MaxChunks { get; init; } = 64;
 
         [CommandOption("--ffmpeg")]
-        [Description("The ffmpeg executable the MP4 is muxed with (default: ffmpeg on PATH). Checked before anything loads.")]
+        [Description("The ffmpeg executable the MP4 is muxed with (default: paths.ffmpegDir, then PATH). Checked before anything loads.")]
         public string Ffmpeg { get; init; } = "ffmpeg";
 
         [CommandOption("-o|--output")]
@@ -142,13 +142,13 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         {
             return Fail(ex.Message);
         }
-        if (Refusal(settings, script) is { } why)
+        if (Refusal(settings, script, out string binary) is { } why)
         {
             return Fail(why);
         }
         try
         {
-            return Run(settings, script);
+            return Run(settings, script, binary);
         }
         catch (OperationCanceledException)
         {
@@ -163,7 +163,7 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
 
     /// <summary>Opens the conversation and records it. Returns 0 when the MP4 was written, 1 when only the frames and the soundtrack were (the mux
     /// failed), 130 when cancelled (what ran before is written).</summary>
-    private static int Run(Settings settings, DuoConversationScript script)
+    private static int Run(Settings settings, DuoConversationScript script, string binary)
     {
         string description = settings.Description ?? script.Description!;
         ImageData portrait = ImageDataCodec.DecodeUpright(File.ReadAllBytes(settings.Portrait ?? script.PortraitPath!));
@@ -201,7 +201,7 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
                 $"chunk {chunk.Index}: {(chunk.Speak ? "speak" : "wait ")} {chunk.Timings.EndToEndMilliseconds,8:F0} ms "
                 + $"({chunk.Timings.RealTimeFactor:F1}x) intent {chunk.Timings.IntentMilliseconds:F0} "
                 + $"denoise {chunk.Timings.DenoiseMilliseconds:F0} decode {chunk.Timings.DecodeMilliseconds:F0} | {chunk.Text}")));
-        }, settings.Ffmpeg, cancel.Token);
+        }, binary, cancel.Token);
         string summary = string.Create(CultureInfo.InvariantCulture,
             $"{record.Chunks} chunks, {record.Frames} frames {record.Width}x{record.Height}; real-time factor mean {record.MeanRealTimeFactor:F1}x, "
             + $"worst {record.WorstRealTimeFactor:F1}x; total {watch.Elapsed.TotalSeconds:F1} s");
@@ -219,8 +219,11 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
 
     /// <summary>Why the command cannot run, checked before anything loads: the release folder, the assistant, a recogniser for spoken turns, the
     /// Intent options and ffmpeg.</summary>
-    internal static string? Refusal(Settings settings, DuoConversationScript script)
+    internal static string? Refusal(Settings settings, DuoConversationScript script) => Refusal(settings, script, out _);
+
+    private static string? Refusal(Settings settings, DuoConversationScript script, out string binary)
     {
+        binary = "";
         if (string.IsNullOrWhiteSpace(settings.ModelPath) || !Directory.Exists(settings.ModelPath))
         {
             return "--model-path must name the release folder; nothing is downloaded.";
@@ -281,9 +284,17 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
         {
             return "--max-chunks must be at least 1.";
         }
-        return FfmpegRuns(settings.Ffmpeg)
-            ? null
-            : $"ffmpeg ('{settings.Ffmpeg}') does not run; the conversation is muxed with it. Install it or pass --ffmpeg.";
+        try
+        {
+            binary = Engine.FfmpegRuntime.ResolveAsync(Engine.FfmpegRuntime.Operation.Encode,
+                ffmpeg: settings.Ffmpeg == "ffmpeg" ? null : settings.Ffmpeg, encoder: "libx264")
+                .GetAwaiter().GetResult().Ffmpeg!.Path;
+        }
+        catch (Exception error) when (error is FileNotFoundException or InvalidOperationException or ArgumentException)
+        {
+            return $"ffmpeg ('{settings.Ffmpeg}') does not run. Pass --ffmpeg or set paths.ffmpegDir. {error.Message}";
+        }
+        return null;
     }
 
     /// <summary>Why the backend, <c>--gpu</c> or <c>--intent-devices</c> cannot be used, or null. Syntax only, so it is checked before anything loads
@@ -369,28 +380,6 @@ public sealed class DuoCommand : Command<DuoCommand.Settings>
             counts.Add(n);
         }
         return counts;
-    }
-
-    private static bool FfmpegRuns(string ffmpeg)
-    {
-        try
-        {
-            using Process? process = Process.Start(new ProcessStartInfo(ffmpeg, "-version")
-            {
-                RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true,
-            });
-            if (process is null)
-            {
-                return false;
-            }
-            process.StandardOutput.ReadToEnd();
-            process.WaitForExit();
-            return process.ExitCode == 0;
-        }
-        catch (System.ComponentModel.Win32Exception)
-        {
-            return false;
-        }
     }
 
     private static int Fail(string message)

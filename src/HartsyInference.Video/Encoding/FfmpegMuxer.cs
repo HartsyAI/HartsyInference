@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Globalization;
 using HartsyInference.Core.Logging;
 
 namespace HartsyInference.Video.Encoding;
@@ -13,33 +13,17 @@ public static class FfmpegMuxer
     /// truth, so a missing container is a degraded result, never a failed generation.</summary>
     public static bool TryMux(string frameDir, int fps, string? audioWavPath, string outputPath, string ffmpegPath = "ffmpeg")
     {
-        string args = $"-y -framerate {fps} -i \"{Path.Combine(frameDir, "frame_%04d.png")}\"";
+        List<string> args = ["-nostdin", "-v", "error", "-y", "-framerate", fps.ToString(CultureInfo.InvariantCulture),
+            "-i", Path.Combine(frameDir, "frame_%04d.png")];
         bool hasAudio = !string.IsNullOrEmpty(audioWavPath) && File.Exists(audioWavPath);
-        if (hasAudio)
-            args += $" -i \"{audioWavPath}\"";
-        args += " -c:v libx264 -pix_fmt yuv420p -crf 18";
-        if (hasAudio)
-            args += " -c:a aac -b:a 192k -shortest";
-        args += $" \"{outputPath}\"";
-
-        ProcessStartInfo psi = new()
-        {
-            FileName = ffmpegPath,
-            Arguments = args,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
+        if (hasAudio) args.AddRange(["-i", audioWavPath!]);
+        args.AddRange(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"]);
+        if (hasAudio) args.AddRange(["-c:a", "aac", "-b:a", "192k", "-af", "apad", "-shortest"]);
+        args.Add(outputPath);
         try
         {
-            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Process.Start returned null.");
-            string stderr = proc.StandardError.ReadToEnd();
-            proc.WaitForExit();
-            if (proc.ExitCode != 0)
-            {
-                Logs.Warning($"ffmpeg exited {proc.ExitCode} muxing {outputPath}; PNG frames were written. {stderr}");
-                return false;
-            }
+            string binary = ffmpegPath == "ffmpeg" ? FfmpegLocator.Resolve("ffmpeg") : ffmpegPath;
+            FfmpegProcess.RunAsync(binary, args, default).GetAwaiter().GetResult();
             Logs.Info($"Muxed {outputPath}{(hasAudio ? " (with audio)" : "")}");
             return true;
         }

@@ -369,7 +369,7 @@ public sealed class WanAnimate2RecipePipeline : IVideoRecipePipeline
         FfmpegProcessDecoder.Result decoded;
         try
         {
-            decoded = new FfmpegProcessDecoder()
+            decoded = FfmpegRuntime.Decoder(cancel)
                 .DecodeAsync(request.DrivingVideo.Data, request.DrivingVideo.Format, maxSource, width, height, cancel, letterbox: true)
                 .GetAwaiter().GetResult();
         }
