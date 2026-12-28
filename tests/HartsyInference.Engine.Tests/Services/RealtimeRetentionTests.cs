@@ -12,6 +12,22 @@ public sealed class RealtimeRetentionTests
         public ValueTask DisposeAsync() => new(stopped);
     }
 
+    [Fact]
+    public void LiveRequestHonorsPlacementAndRejectsOverridesBeforeLoading()
+    {
+        using InferenceEngine engine = new("cpu", new EngineOptions { Memory = new MemoryPolicy { Retention = "unload" } });
+        TextService service = (TextService)engine.Text;
+        RealtimeVlmRequest session = new() { Device = "cpu", Placement = "split", CacheWeightCasts = false };
+        TextRequest load = service.ResolveAuto(null, session.LoadRequest(), preview: false);
+        Assert.Equal("split", load.Placement);
+        Assert.True(load.AlwaysFreeMemory);
+        Assert.False(load.CacheWeightCasts);
+        RealtimeVlmRequest conflict = session with { Memory = new MemoryPolicy { Retention = "keep" } };
+        Assert.Throws<ArgumentException>(() => service.ResolveAuto(null, conflict.LoadRequest(), preview: false));
+        RealtimeVlmRequest legacy = session with { AlwaysFreeMemory = false };
+        Assert.Throws<ArgumentException>(() => service.ResolveAuto(null, legacy.LoadRequest(), preview: false));
+    }
+
     [Theory]
     [InlineData("unload", null)]
     [InlineData("keep", "live")]

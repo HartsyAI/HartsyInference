@@ -21,10 +21,7 @@ public sealed partial class TextService
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(request);
         cancel.ThrowIfCancellationRequested();
-        TextRequest load = ResolveAuto(spec.LocalPath, new TextRequest
-        {
-            Messages = [], Device = request.Device, LowVramQuant = request.LowVramQuant, WeightPrecision = request.WeightPrecision,
-        }, preview: false);
+        TextRequest load = ResolveAuto(spec.LocalPath, request.LoadRequest(), preview: false);
         string deviceKey = NormalizeDeviceKey(load.Device);
         TextDeviceSlot slot = _slots.GetOrAdd(deviceKey, static _ => new TextDeviceSlot());
         await slot.Lock.WaitAsync(cancel).ConfigureAwait(false);

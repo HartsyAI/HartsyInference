@@ -12,6 +12,22 @@ namespace HartsyInference.Cli.Tests;
 /// <summary>Exercise the actual CLI bindings without invoking model resolution or opening a backend.</summary>
 public sealed class TextSamplingCliTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LiveSessionsForwardPlacementAndRetention(bool unload)
+    {
+        ParamState parameters = new(Modality.Text) { Memory = new MemoryPolicy { RamLimit = "8GiB" } };
+        parameters.Put("placement", "split");
+        parameters.Put("always-free-memory", unload ? "true" : "false");
+        parameters.Put("cache-weight-casts", "false");
+        RealtimeVlmRequest live = RealtimeDispatch.BuildRequest("watch", parameters);
+        Assert.Equal("split", live.Placement);
+        Assert.Equal(unload ? (bool?)true : null, live.AlwaysFreeMemory);
+        Assert.False(live.CacheWeightCasts);
+        Assert.Same(parameters.Memory, live.Memory);
+    }
+
     [Fact]
     public void TranscriptionPreviewAndExecutionShareDeviceLimits()
     {

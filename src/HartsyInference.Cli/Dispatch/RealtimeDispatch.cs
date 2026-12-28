@@ -13,16 +13,16 @@ namespace HartsyInference.Cli.Dispatch;
 /// takes further prompts from stdin (one per line), and prints the model's reply as it streams.</summary>
 internal static class RealtimeDispatch
 {
-    /// <summary>Runs one live session until its frames are spent and the model has been silent for <c>idle-exit</c> seconds, or
-    /// <paramref name="cancel"/> fires (Ctrl+C). Closing stdin only stops further prompts; it does not end the run. A frame source
-    /// that fails ends the run with its error.</summary>
-    public static async Task<GeneratedArtifact> RunAsync(IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters,
-        bool quiet, CancellationToken cancel)
+    internal static RealtimeVlmRequest BuildRequest(string prompt, ParamState parameters)
     {
         float? temperature = parameters.GetFloatOrNull("temperature") is float t && t > 0 ? t : null;
-        RealtimeVlmRequest request = new()
+        return new RealtimeVlmRequest()
         {
             Device = parameters.GetStringOrNull("device"),
+            Placement = parameters.GetStringOrNull("placement"),
+            AlwaysFreeMemory = parameters.GetBool("always-free-memory", false) ? true : null,
+            CacheWeightCasts = parameters.GetBoolOrNull("cache-weight-casts"),
+            Memory = parameters.Memory,
             SystemPrompt = parameters.GetStringOrNull("system"),
             InitialPrompt = prompt,
             MaxTokensPerSecond = parameters.GetDoubleOrNull("tokens-per-second"),
@@ -32,6 +32,15 @@ internal static class RealtimeDispatch
             LowVramQuant = parameters.GetBool("low-vram-quant", false) ? "on" : null,
             WeightPrecision = parameters.GetStringOrNull("precision"),
         };
+    }
+
+    /// <summary>Runs one live session until its frames are spent and the model has been silent for <c>idle-exit</c> seconds, or
+    /// <paramref name="cancel"/> fires (Ctrl+C). Closing stdin only stops further prompts; it does not end the run. A frame source
+    /// that fails ends the run with its error.</summary>
+    public static async Task<GeneratedArtifact> RunAsync(IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters,
+        bool quiet, CancellationToken cancel)
+    {
+        RealtimeVlmRequest request = BuildRequest(prompt, parameters);
         TimeSpan idleExit = TimeSpan.FromSeconds(parameters.GetDoubleOrNull("idle-exit") ?? 3.0);
         bool showSilence = parameters.GetBool("show-silence", false);
 
