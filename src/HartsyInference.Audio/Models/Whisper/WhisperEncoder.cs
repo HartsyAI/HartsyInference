@@ -72,13 +72,8 @@ public sealed unsafe class WhisperEncoder : IDisposable
     /// <summary>Loads weights from a HuggingFace safetensors dictionary; the default prefix matches the standard HF transformers Whisper save layout (<c>model.encoder.*</c>) — pass a different prefix if your conversion script strips or remaps it.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix = "model.encoder")
     {
-        // Conv weights ship as 3-D [out, in, k] in HF safetensors. Reshape to 4-D
-        // for our Conv2D op without copying — Reshape returns a view onto the same
-        // memory.
-        Tensor conv1Raw = WhisperOps.EnsureF32(weights[$"{prefix}.conv1.weight"]);
-        Tensor conv2Raw = WhisperOps.EnsureF32(weights[$"{prefix}.conv2.weight"]);
-        _conv1Weight = conv1Raw.Reshape(new TensorShape(_cfg.HiddenSize, _cfg.NumMelBins, 1, 3));
-        _conv2Weight = conv2Raw.Reshape(new TensorShape(_cfg.HiddenSize, _cfg.HiddenSize, 1, 3));
+        _conv1Weight = ConvWeight(weights[$"{prefix}.conv1.weight"], _cfg.NumMelBins);
+        _conv2Weight = ConvWeight(weights[$"{prefix}.conv2.weight"], _cfg.HiddenSize);
         _conv1Bias = WhisperOps.EnsureF32(weights[$"{prefix}.conv1.bias"]);
         _conv2Bias = WhisperOps.EnsureF32(weights[$"{prefix}.conv2.bias"]);
 
@@ -96,6 +91,23 @@ public sealed unsafe class WhisperEncoder : IDisposable
         device.Add(_finalLnBias);
         _deviceWeights = [.. device];
         _weightsLoaded = true;
+    }
+
+    /// <summary>Keep the F32 source borrowed. Hand a new cast's storage to the 4-D weight so its owner can release it.</summary>
+    private Tensor ConvWeight(Tensor source, int channels)
+    {
+        TensorShape shape = new(_cfg.HiddenSize, channels, 1, 3);
+        if (source.DType == DType.F32) return source.Reshape(shape);
+        Tensor cast = WhisperOps.EnsureF32(source);
+        try
+        {
+            return cast.IntoShape(shape);
+        }
+        catch
+        {
+            cast.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Forward pass: <c>mel [B, n_mels, n_frames]</c> → <c>features [B, n_frames/2, d_model]</c>; <paramref name="mel"/> typically has <c>n_frames = 3000</c> (Whisper's 30-second chunk) but the encoder runs on any frame count for ablations / unit tests.</summary>

@@ -1,10 +1,12 @@
 using System.Reflection;
+using System.Text.Json;
 using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Audio.Pipelines;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Tests.Shared;
 using Xunit;
 
@@ -177,6 +179,92 @@ public sealed class WhisperDecodeMemoryTests : IDisposable
             if (++_appends == 2) throw new OutOfMemoryException("injected self value failure");
             ((Tensor)args![0]!).AsSpan<float>().Clear();
             return null;
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FilePipelineReleasesConvertedAndMappedWeightsImmediately(bool half)
+    {
+        DirectoryInfo folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            long casts = WriteCheckpoint(folder.FullName, half);
+            long fileSize = new FileInfo(Path.Combine(folder.FullName, "model.safetensors")).Length;
+            long before = Baseline(), mapped = MmapHandle.LiveMappedBytes;
+            for (int pass = 0; pass < 2; pass++)
+            {
+                using WhisperPipeline pipeline = WhisperPipeline.LoadFromDirectory(folder.FullName);
+                Assert.Equal(before + casts, NativeBuffer.LiveBytes);
+                Assert.Equal(mapped + fileSize, MmapHandle.LiveMappedBytes);
+                Assert.Single(pipeline.EnumerateWeights(), t => t.Shape == new TensorShape(51_865, Width));
+                pipeline.Dispose();
+                Assert.Equal(before, NativeBuffer.LiveBytes);
+                Assert.Equal(mapped, MmapHandle.LiveMappedBytes);
+            }
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void MissingLateWeightAndInvalidTokenizerReleaseCastsAndMapping()
+    {
+        DirectoryInfo folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            WriteCheckpoint(folder.FullName, half: true, incomplete: true);
+            long before = Baseline(), mapped = MmapHandle.LiveMappedBytes;
+            Assert.Throws<KeyNotFoundException>(() => WhisperPipeline.LoadFromDirectory(folder.FullName));
+            Assert.Equal(before, NativeBuffer.LiveBytes);
+            Assert.Equal(mapped, MmapHandle.LiveMappedBytes);
+
+            WriteCheckpoint(folder.FullName, half: true);
+            File.WriteAllText(Path.Combine(folder.FullName, "added_tokens.json"), "{");
+            Assert.ThrowsAny<JsonException>(() => WhisperPipeline.LoadFromDirectory(folder.FullName));
+            Assert.Equal(before, NativeBuffer.LiveBytes);
+            Assert.Equal(mapped, MmapHandle.LiveMappedBytes);
+        }
+        finally { folder.Delete(recursive: true); }
+    }
+
+    private long WriteCheckpoint(string folder, bool half, bool incomplete = false)
+    {
+        const int vocab = 51_865;
+        File.WriteAllText(Path.Combine(folder, "config.json"), JsonSerializer.Serialize(new
+        {
+            vocab_size = vocab, d_model = Width, encoder_layers = 1, decoder_layers = Layers, encoder_attention_heads = 2,
+            encoder_ffn_dim = 16, max_source_positions = Rows, max_target_positions = Positions, num_mel_bins = 80,
+        }));
+        File.WriteAllText(Path.Combine(folder, "vocab.json"), """{"a":0,"<|endoftext|>":50257}""");
+        File.WriteAllText(Path.Combine(folder, "merges.txt"), "#version: 0.2\n");
+        Dictionary<string, Tensor> tensors = [];
+        DType dtype = half ? DType.F16 : DType.F32;
+        try
+        {
+            foreach ((string name, Tensor source) in _weights)
+            {
+                if (incomplete && name == "model.decoder.layers.1.fc2.bias") continue;
+                TensorShape shape = name == "model.decoder.embed_tokens.weight" ? new TensorShape(vocab, Width) : source.Shape;
+                tensors[name] = new Tensor(shape, dtype);
+                if (name.StartsWith("model.decoder.layer_norm.", StringComparison.Ordinal)
+                    || name.StartsWith("model.decoder.layers.0.", StringComparison.Ordinal)
+                        && !name.Contains(".encoder_attn", StringComparison.Ordinal))
+                {
+                    tensors[name.Replace("model.decoder.", "model.encoder.", StringComparison.Ordinal)] = new Tensor(shape, dtype);
+                }
+            }
+            tensors["model.encoder.conv1.weight"] = new Tensor(new TensorShape(Width, 80, 3), dtype);
+            tensors["model.encoder.conv2.weight"] = new Tensor(new TensorShape(Width, Width, 3), dtype);
+            tensors["model.encoder.conv1.bias"] = new Tensor(new TensorShape(Width), dtype);
+            tensors["model.encoder.conv2.bias"] = new Tensor(new TensorShape(Width), DType.F32);
+            tensors["model.encoder.embed_positions.weight"] = new Tensor(new TensorShape(Rows, Width), dtype);
+            SafeTensorsWriter.Save(Path.Combine(folder, "model.safetensors"), tensors);
+            return tensors.Values.Where(t => t.DType != DType.F32).Sum(t => t.ElementCount * sizeof(float));
+        }
+        finally
+        {
+            foreach (Tensor t in tensors.Values) t.Dispose();
         }
     }
 

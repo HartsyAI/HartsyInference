@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using HartsyInference.Audio.Cache;
@@ -168,26 +169,36 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
     private static WhisperPipeline Build(string modelName, string repoDir, IReadOnlyDictionary<string, string> fetched, WhisperConfig resolvedCfg)
     {
         SafeTensorsLoader loader = new();
-        loader.Load(fetched["model.safetensors"]);
-        Dictionary<string, Tensor> weights = loader.GetAllTensors();
-
-        WhisperEncoder encoder = new(resolvedCfg);
-        WhisperDecoder decoder = new(resolvedCfg);
-        encoder.LoadWeights(weights);
-        decoder.LoadWeights(weights);
-
-        WhisperTokenizer tokenizer = new(repoDir);
-        RequireSameLayout(resolvedCfg, tokenizer, repoDir);
-        if (!fetched.TryGetValue("generation_config.json", out string? generationConfig))
+        WhisperEncoder? encoder = null;
+        WhisperDecoder? decoder = null;
+        WhisperTokenizer? tokenizer = null;
+        try
         {
-            Logs.Warning($"[Whisper] '{modelName}' has no generation_config.json: word times use the default alignment heads and no decode "
-                + "suppression applies, which costs word-timing quality.");
+            loader.Load(fetched["model.safetensors"]);
+            Dictionary<string, Tensor> weights = loader.GetAllTensors();
+            encoder = new WhisperEncoder(resolvedCfg);
+            decoder = new WhisperDecoder(resolvedCfg);
+            encoder.LoadWeights(weights);
+            decoder.LoadWeights(weights);
+
+            tokenizer = new WhisperTokenizer(repoDir);
+            RequireSameLayout(resolvedCfg, tokenizer, repoDir);
+            if (!fetched.TryGetValue("generation_config.json", out string? generationConfig))
+            {
+                Logs.Warning($"[Whisper] '{modelName}' has no generation_config.json: word times use the default alignment heads and no decode "
+                    + "suppression applies, which costs word-timing quality.");
+            }
+            WhisperDecodeSuppression suppression = generationConfig is not null
+                ? WhisperDecodeSuppression.Load(generationConfig)
+                : WhisperDecodeSuppression.None;
+            IReadOnlyList<WhisperAlignmentHead> alignmentHeads = WhisperAlignmentHeads.Resolve(generationConfig, resolvedCfg);
+            return new WhisperPipeline(modelName, resolvedCfg, encoder, decoder, tokenizer, loader, suppression, alignmentHeads);
         }
-        WhisperDecodeSuppression suppression = generationConfig is not null
-            ? WhisperDecodeSuppression.Load(generationConfig)
-            : WhisperDecodeSuppression.None;
-        IReadOnlyList<WhisperAlignmentHead> alignmentHeads = WhisperAlignmentHeads.Resolve(generationConfig, resolvedCfg);
-        return new WhisperPipeline(modelName, resolvedCfg, encoder, decoder, tokenizer, loader, suppression, alignmentHeads);
+        catch
+        {
+            Release(encoder, decoder, tokenizer, loader, failedLoad: true);
+            throw;
+        }
     }
 
     /// <summary>Every weight the encoder and decoder place on a device, for a caller that places them before the first decode.</summary>
@@ -602,11 +613,32 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            Release(_encoder, _decoder, _tokenizer, _loader, failedLoad: false);
+    }
+
+    // Only the file pipeline owns both modules' weights. Direct encoder and decoder users can supply shared tensors.
+    private static void Release(WhisperEncoder? encoder, WhisperDecoder? decoder, WhisperTokenizer? tokenizer,
+        SafeTensorsLoader loader, bool failedLoad)
+    {
+        Exception? first = null;
+        void Drop(IDisposable? owner)
         {
-            _encoder.Dispose();
-            _decoder.Dispose();
-            _tokenizer.Dispose();
-            _loader.Dispose();
+            try { owner?.Dispose(); }
+            catch (Exception error) { first ??= error; }
         }
+
+        Drop(encoder);
+        Drop(decoder);
+        Drop(tokenizer);
+        try
+        {
+            if (encoder is not null)
+                foreach (Tensor weight in encoder.EnumerateWeights()) Drop(weight);
+            if (decoder is not null)
+                foreach (Tensor weight in decoder.EnumerateWeights()) Drop(weight);
+        }
+        catch (Exception error) { first ??= error; }
+        finally { Drop(loader); }
+        if (!failedLoad && first is not null) ExceptionDispatchInfo.Capture(first).Throw();
     }
 }
