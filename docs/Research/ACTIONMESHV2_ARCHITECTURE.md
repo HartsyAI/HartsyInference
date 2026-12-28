@@ -54,3 +54,13 @@ or [Hartsy backend](https://github.com/HartsyAI/SwarmUI-HartsyInference-Backend/
 The independent [AnimateMeshGlue node](https://github.com/UnlimitedEditing/ComfyUI-AnimateMeshGlue/tree/30e5bfc55eb4583e0d0dddbe80cc083a806f016c)
 covers the supplied-mesh case. The [community GGUF](https://huggingface.co/gguf-org/action-mesh-v2-gguf)
 and MLX conversions have no parity evidence here.
+
+## Local C# prototype provenance
+
+The ActionMeshV2 model-specific C# components implement the documented tensor layouts and trained checkpoint interface
+with HartsyInference backend operations. The local replay harness was developed against the publisher's Python reference
+at faa3d3c. The pinned [upstream software terms](ACTIONMESHV2_FAIR_LICENSE.txt) and the checkpoint terms both restrict
+the research materials, their outputs, and distribution of derivatives to the FAIR noncommercial research terms.
+Treat the model-specific implementation and fixtures as research material pending a separate distribution decision.
+Keep the draft out of the general MIT NuGet packages, hosted inference and model distribution. The local fixture is
+an upstream-generated trajectory from the supplied kangaroo example and is never checked into this repository.
