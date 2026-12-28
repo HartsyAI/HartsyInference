@@ -48,7 +48,7 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
         string dir = Path.Combine(_root, "hy4");
         Directory.CreateDirectory(dir);
         File.Copy(Hy4Dir("data/config.json"), Path.Combine(dir, "config.json"));
-        File.Copy(Hy4Dir("data/weights.safetensors"), Path.Combine(dir, "weights.safetensors"));
+        File.Copy(Hy4Dir("data/weights.safetensors"), Path.Combine(dir, "model.safetensors"));
         File.Copy(Hy4Dir("chat_template.jinja"), Path.Combine(dir, "chat_template.jinja"));
         string template = File.ReadAllText(Hy4Dir("chat_template.jinja"));
         List<string> literals = [.. System.Text.RegularExpressions.Regex.Matches(template, @"'(<[^']*\{\}[^']*>)'")
@@ -494,6 +494,27 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
         await GreedyDecode(Synthetic(), [1], synthetic: true);
     }
 
+    [Fact]
+    public async Task IncompleteConsolidatedPayload_IsRefusedBeforeEviction()
+    {
+        string dir = Synthetic();
+        using (FileStream file = File.Open(Path.Combine(dir, "model.safetensors"), FileMode.Append)) file.WriteByte(0);
+        await RefusalKeepsTheLoadedModel(dir, "payload");
+        await RefusalKeepsTheLoadedModel(dir, "payload", new EngineOptions { Hy4FlashStreamingBudgetBytes = 8L << 30 }, device: "cpu");
+    }
+
+    [RealWeightsFact("HARTSY_HY41_INT4_SINGLE")]
+    [Trait("Category", "Integration")]
+    public async Task ReleasedSingleInt4_StreamsShortCompletion()
+    {
+        string file = Path.GetFullPath(Environment.GetEnvironmentVariable("HARTSY_HY41_INT4_SINGLE")!);
+        string dir = Path.GetDirectoryName(file)!;
+        Assert.Equal(file, Assert.Single(Directory.GetFiles(dir, "*.safetensors")));
+        Assert.False(File.Exists(Path.Combine(dir, HfCheckpointDirectory.IndexFileName)));
+        Assert.True(Hy4FlashConfig.Load(Path.Combine(dir, "config.json")).IsMixedInt4);
+        await GreedyDecode(dir, [802, 5466, 19405]);
+    }
+
     [RealWeightsFact("HARTSY_HY41_INT4_INDEX")]
     [Trait("Category", "Integration")]
     public async Task ReleasedInt4_StreamsTwoGreedyTokensFromBos()
@@ -553,11 +574,16 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
         Directory.CreateDirectory(dir);
         File.Copy(Hy4Dir("data/config.json"), Path.Combine(dir, "config.json"));
         File.WriteAllText(Path.Combine(dir, "tokenizer.json"), "{}");
-        byte[] header = [2, 0, 0, 0, 0, 0, 0, 0, (byte)'{', (byte)'}'];
+        const int floats = (1 << 28) + (1 << 18);
+        byte[] header = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            weights = new { dtype = "F32", shape = new[] { floats }, data_offsets = new[] { 0, floats * sizeof(float) } },
+        });
         using (FileStream stream = File.Create(Path.Combine(dir, "weights.safetensors")))
         {
+            stream.Write(BitConverter.GetBytes((long)header.Length));
             stream.Write(header);
-            stream.SetLength(Hy4FlashTextModel.MaxHostWeightBytes + (1L << 20));
+            stream.SetLength(stream.Position + floats * sizeof(float));
         }
         return dir;
     }

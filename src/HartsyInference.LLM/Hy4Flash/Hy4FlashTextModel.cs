@@ -8,7 +8,7 @@ using HartsyInference.ModelAssets.Tokenizers;
 namespace HartsyInference.LLM.Hy4Flash;
 
 /// <summary>Everything the Text path needs to run a Hy4 Flash directory: the generation model, the tokenizer from the checkpoint's <c>tokenizer.json</c>, and the
-/// chat template from its <c>chat_template.jinja</c> (a file without one gets a completion template).</summary>
+/// chat template from <c>chat_template.jinja</c> or <c>tokenizer_config.json</c>. Without either template the model runs completions.</summary>
 /// <remarks>The default resident model enforces <see cref="MaxHostWeightBytes"/>. <see cref="LoadStreamed"/> is the opt-in
 /// text-only route with per-layer streaming. Owns the generation model and the checkpoint it reads.</remarks>
 public sealed class Hy4FlashTextModel : IHostReferenceTextModel
@@ -102,14 +102,16 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
     private static (ILlmTokenizer Tokenizer, IChatTemplate Template) ReadPromptAssets(string directory, Hy4FlashConfig config)
     {
         string tokenizerPath = Path.Combine(directory, "tokenizer.json"), chatPath = Path.Combine(directory, "chat_template.jinja");
-        (string? bosLiteral, string? eosLiteral) = HfChatAssets.SpecialTokenLiterals(directory);
+        bool standalone = File.Exists(chatPath);
+        (string? bosLiteral, string? eosLiteral, string? embedded) = HfChatAssets.ReadTokenizerConfig(directory, readTemplate: !standalone);
         List<int> stopIds = HfStopIds.Read(directory, config.EosTokenId);
         ILlmTokenizer tokenizer;
         IChatTemplate template;
         try
         {
             tokenizer = HfChatAssets.LoadTokenizer(directory, stopIds, bosLiteral, eosLiteral);
-            template = File.Exists(chatPath) ? new Hy4FlashChatTemplate(File.ReadAllText(chatPath)) : HfChatAssets.LoadCompletionTemplate(directory);
+            string? source = standalone ? File.ReadAllText(chatPath) : embedded;
+            template = source is null ? HfChatAssets.LoadCompletionTemplate(directory) : new Hy4FlashChatTemplate(source);
         }
         catch (Exception ex) when (ex is InvalidOperationException or NotSupportedException or JsonException or FormatException or IOException)
         {
