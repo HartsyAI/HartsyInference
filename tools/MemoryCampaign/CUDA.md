@@ -352,6 +352,12 @@ A fresh NVIDIA L4 worker on Linux with driver 595.112.13 ran the same bundle wit
 
 With CUDA disabled on the Windows RTX 3060, the same revision and filter ran in 37.28 seconds. Of 253 cases, 63 passed and 190 were skipped with no failures. Another 23 of the passes returned early because CUDA was unavailable, leaving 40 executed checks. Free memory reached a minimum of 8,660 MiB over 73 samples. Cases shared by both platforms count in each run.
 
+### LLM integration on the RTX 3060
+
+The Windows Release build with the LLM sources at `a44d76166` ran the full CUDA and Vulkan category offline on driver 610.88. The 257 PTX and 215 SPIR-V files matched the earlier `f0f702850` reference byte for byte. Of 745 cases, 707 passed with no internal skip messages, 38 were skipped and none failed. Over 554 seconds and 1,067 samples, free VRAM started at 10,593 MiB and reached 5,120 MiB. Free physical RAM reached 13,870 MiB. The samples cover the machine, including other processes.
+
+Of the skips, 29 required absent or unconfigured checkpoints or reference data, six required more GPUs, one required an exclusive device with a driver that refuses allocations past capacity, and two required an explicit run profile. A separate run with `numerics.tileFromDevice=true` passed all four profile checks including the two skipped above. It used the later `3733e4af9` base with the CPU context changes. The main GPU suite predates the streamed CPU final-token optimization. No full eight-rank run is claimed.
+
 ## MovieRoll released decoder comparison
 
 A fresh `f0f702850` build alternated with `b35a130bc`. Both used the same 257 PTX files on a Windows RTX 3060, driver 610.88, CUDA 13 and cuDNN 9.21.0.82. This is the released HunyuanVideo 1.5 VAE decoder, 5,042,560,980 bytes on disk, run directly by `MovieRollDecodeLatentsTests`. It bypasses the video recipe and its denoiser. A preliminary main attempt at a 17 × 30 grid was stopped when free VRAM fell to 635 MiB. No output or comparison is claimed at that size.
