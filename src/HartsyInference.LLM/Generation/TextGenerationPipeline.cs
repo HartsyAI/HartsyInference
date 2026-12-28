@@ -122,7 +122,12 @@ public sealed class TextGenerationPipeline
         // grown by copy when the retained buffer is too small — and only the diverging tail below is prefilled.
         // A deployment that bounds its context (Ergo) refuses an over-long request here, by name, before any cache is allocated or a token prefilled.
         if (Admission?.Invoke(promptIds.Length, maxNew) is { } admissionRefusal) throw new HartsyInferenceException(admissionRefusal);
+        // Streamed host replay commits at most one row per input and output token, even if the caller retains the cache.
+        // Shed the spare row only at an exact fit. A larger request still goes through the model's capacity check.
         int maxSeq = promptIds.Length + maxNew + 1;
+        if (_model is HostReplayGenerationModel { Capabilities.CanSkipFinalForward: true } replay
+            && (long)promptIds.Length + maxNew == replay.MaxTokens)
+            maxSeq = replay.MaxTokens;
         (ISequenceState cache, int reusedLen) = AcquireCache(reuse, promptIds, maxSeq, request.PrefixCacheCapacityHint, request.Loops ?? 0);
         bool committed = false;
         // True only once cache.Length is guaranteed >= promptIds.Length (the first prefill below has returned).
@@ -217,6 +222,8 @@ public sealed class TextGenerationPipeline
                     generated.Add(next);
                     onToken?.Invoke(next);
                     if (request.IsHalted) { stopped = true; break; }
+                    // The current score and callback are complete. Only a retained cache needs this final token committed.
+                    if (step + 1 == maxNew && reuse is null && _model.Capabilities.CanSkipFinalForward) break;
 
                     using Tensor hidden = _model.Prefill(new PrefillChunk(new[] { next }, cache.Length), cache);
                     using Tensor logits = _model.ProjectLogits(hidden, 1);

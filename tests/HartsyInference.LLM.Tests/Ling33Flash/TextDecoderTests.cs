@@ -52,6 +52,7 @@ public sealed class TextDecoderTests
 
             using IHostReferenceTextModel model = new Ling33FlashTextModel(backend, HfQuantCheckpoint.OpenFiles([file]),
                 config.RootElement, new CharTokenizer(), new RawCompletionTemplate(), maxTokens: 8);
+            StreamedDecodeChecks.CheckUnretainedAndRetainedGeneration(model);
             using ISequenceState state = model.Generation.CreateSequenceState(new SequenceStateOptions { MaxSequenceTokens = 8 });
             using Tensor prefill = model.Generation.Prefill(new PrefillChunk(prompt.AsMemory(0, 7), 0), state);
             using Tensor projected = model.Generation.ProjectLogits(prefill, 7);

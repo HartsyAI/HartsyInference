@@ -36,6 +36,7 @@ public sealed class Ling33FlashTextModel : HostReplayGenerationModel, IHostRefer
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
         ArgumentNullException.ThrowIfNull(template);
+        Capabilities = Capabilities with { CanSkipFinalForward = true };
         Tokenizer = tokenizer;
         Template = template;
         _hidden = text.Int("hidden_size");
