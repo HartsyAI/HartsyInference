@@ -1,3 +1,4 @@
+using System.Text.Json;
 using HartsyInference.Cli.Commands;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Engine;
@@ -11,6 +12,18 @@ namespace HartsyInference.Cli.Tests;
 [Collection("DownloadPermission")]
 public sealed class MeshMemoryCliTests
 {
+    [Fact]
+    public void MeshPreviewPreservesAnExhaustedDeviceBudgetInJson()
+    {
+        MemoryFit exhausted = new()
+        {
+            Verdict = MemoryFitVerdict.Infeasible, DeviceCapacityBytes = 0, EffectiveTier = default, Reason = "No room",
+        };
+        JsonElement json = JsonSerializer.SerializeToElement(exhausted, MemoryJsonContext.Default.MemoryFit);
+        Assert.Equal(0, json.GetProperty("deviceCapacityBytes").GetInt64());
+        Assert.Equal(0, json.GetProperty("capacityBytes").GetInt64());
+    }
+
     [Fact]
     public void MeshParsesHostBudgetsAlongsideTheDeviceBudgetUsedInPreview()
     {

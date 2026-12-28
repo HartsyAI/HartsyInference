@@ -27,6 +27,10 @@ public sealed record MemoryFit
     /// Zero when unknown.</summary>
     public long CapacityBytes { get; init; }
 
+    /// <summary>Budget used for the primary GPU alone, where reported. Zero means the budget is exhausted.
+    /// Null means no separate capacity was established. For a split, inspect the other stage budgets too.</summary>
+    public long? DeviceCapacityBytes { get; init; }
+
     /// <summary>The tier after the request's overrides were applied to the backend's policy.</summary>
     public required VramTier EffectiveTier { get; init; }
 

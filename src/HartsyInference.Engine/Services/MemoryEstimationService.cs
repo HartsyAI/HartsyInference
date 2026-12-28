@@ -274,6 +274,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         long? pooled = sharding ? PooledShardBytes(placement, primarySelector, nWay, CudaTopology.ProbeDevice) : 0;
         MemoryFit onDevice = MemoryFitJudge.Judge(estimate, policy, canStream, primary,
             checked(primary + (pooled ?? 0)), RecipeDevicePlan.OnPrimary(placement, capabilities, primarySelector));
+        if (backend.Device.IsGpu && room.HasValue)
+            onDevice = onDevice with { DeviceCapacityBytes = primary };
         if (pooled is null || backend.Device.IsGpu && room is null)
             onDevice = onDevice with
             {
@@ -634,7 +636,12 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     internal static MemoryFit PartFit(MemoryFit host, MemoryFit device, bool deviceBound)
     {
         if (host.Verdict == MemoryFitVerdict.Infeasible)
-            return host with { Estimate = device.Estimate, CapacityBytes = device.CapacityBytes };
+            return host with
+            {
+                Estimate = device.Estimate,
+                CapacityBytes = device.CapacityBytes,
+                DeviceCapacityBytes = device.DeviceCapacityBytes,
+            };
         return device with
         {
             Host = host.Host,
@@ -835,6 +842,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             : plan.Mode == TextPlacementMode.Offload || plan.StorageBacked || plan.CpuExperts ? MemoryFitVerdict.Streamed
             : MemoryFitVerdict.Resident,
         CapacityBytes = plan.AvailableBytes,
+        DeviceCapacityBytes = !plan.TelemetryMissing && plan.Mode != TextPlacementMode.Cpu
+            && plan.DeviceBudgets is [var primary, ..] ? primary.AvailableBytes : null,
         Placement = plan,
         EffectiveTier = tier,
         Reason = plan.Reason,

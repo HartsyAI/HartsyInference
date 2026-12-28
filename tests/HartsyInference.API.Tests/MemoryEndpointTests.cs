@@ -72,8 +72,9 @@ public sealed class MemoryEndpointTests
             Placement = new(TextPlacementMode.Gpu, true, ["cuda:1"], 0, 100, 220, "fits") { AutoCandidates = [rejected] },
             Verdict = MemoryFitVerdict.Resident, EffectiveTier = default, Reason = "fits",
         };
-        JsonElement row = JsonSerializer.SerializeToElement(fit, MemoryJsonContext.Default.MemoryFit)
-            .GetProperty("placement").GetProperty("autoCandidates")[0];
+        JsonElement response = JsonSerializer.SerializeToElement(fit, MemoryJsonContext.Default.MemoryFit);
+        Assert.Equal(JsonValueKind.Null, response.GetProperty("deviceCapacityBytes").ValueKind);
+        JsonElement row = response.GetProperty("placement").GetProperty("autoCandidates")[0];
         Assert.Equal(20, row.GetProperty("deviceBudgets")[0].GetProperty("reserveBytes").GetInt64());
         Assert.Equal(3, row.GetProperty("stages")[1].GetProperty("startLayer").GetInt32());
         Assert.Equal(0, row.GetProperty("hostAvailableBytes").GetInt64());

@@ -65,16 +65,47 @@ public sealed class SpecializedAdmissionTests
     }
 
     [Fact]
+    public void PrimaryGpuCapacityNeverUsesTheSumOfSplitStages()
+    {
+        TextPlacement split = new(TextPlacementMode.Split, false, ["cuda:3", "cuda:1"], 0, 11 * GiB, 12 * GiB, "Primary does not fit")
+        {
+            DeviceBudgets =
+            [
+                new TextDeviceBudget("cuda:3", 3 * GiB, 2 * GiB, 0),
+                new TextDeviceBudget("cuda:1", 8 * GiB, 10 * GiB, 0),
+            ],
+        };
+        MemoryFit fit = MemoryEstimationService.FitFromPlacement(split, VramTier.Auto);
+        Assert.Equal(12 * GiB, fit.CapacityBytes);
+        Assert.Equal(2 * GiB, fit.DeviceCapacityBytes);
+        Assert.Null(MemoryEstimationService.FitFromPlacement(split with { TelemetryMissing = true }, VramTier.Auto).DeviceCapacityBytes);
+        Assert.Null(MemoryEstimationService.FitFromPlacement(split with { DeviceBudgets = null }, VramTier.Auto).DeviceCapacityBytes);
+    }
+
+    [Fact]
     public void MeshBudgetCannotBorrowFromTheDesktopOrIgnoreExhaustedRoom()
     {
         MemoryEstimate estimate = MeshMemoryProfile.Estimate("pixal3d", new MeshRequest { GridResolution = 1536 })!;
         MemoryFit Fit(MemoryPolicy limits, long? room) => MeshMemoryProfile.BoundedFit(estimate, 16 * GiB, VramTier.Auto, limits, room);
         Assert.Equal(MemoryFitVerdict.Resident, Fit(new(), 14 * GiB).Verdict);
-        Assert.Equal(MemoryFitVerdict.Infeasible, Fit(new(), 0).Verdict);
-        Assert.Equal(MemoryFitVerdict.Unknown, Fit(new(), null).Verdict);
+        MemoryFit exhausted = Fit(new(), 0);
+        Assert.Equal(MemoryFitVerdict.Infeasible, exhausted.Verdict);
+        Assert.Equal(0, exhausted.DeviceCapacityBytes);
+        MemoryFit unknown = Fit(new(), null);
+        Assert.Equal(MemoryFitVerdict.Unknown, unknown.Verdict);
+        Assert.Null(unknown.DeviceCapacityBytes);
+        // A simultaneous host refusal must preserve the distinction, including the device estimate.
+        MemoryFit refused = new() { Verdict = MemoryFitVerdict.Infeasible, Reason = "Host", EffectiveTier = VramTier.Auto };
+        Assert.Equal(0, MemoryEstimationService.PartFit(refused, exhausted, true).DeviceCapacityBytes);
+        Assert.Null(MemoryEstimationService.PartFit(refused, unknown, true).DeviceCapacityBytes);
         MemoryFit capped = Fit(new() { VramLimit = "1" }, 14 * GiB);
         Assert.Equal(MemoryFitVerdict.Infeasible, capped.Verdict);
         Assert.Equal(1, capped.CapacityBytes);
+        Assert.Equal(1, capped.DeviceCapacityBytes);
+        MemoryFit limitOnly = Fit(new() { VramLimit = "1" }, null);
+        Assert.Equal(MemoryFitVerdict.Infeasible, limitOnly.Verdict);
+        Assert.Equal(1, limitOnly.CapacityBytes);
+        Assert.Null(limitOnly.DeviceCapacityBytes);
         Assert.Equal(MemoryFitVerdict.Infeasible, Fit(new() { VramReserve = "15GiB" }, 14 * GiB).Verdict);
         Assert.Throws<NotSupportedException>(() => MeshMemoryProfile.ValidatePolicy(new() { RamLimit = "2GiB" }));
     }

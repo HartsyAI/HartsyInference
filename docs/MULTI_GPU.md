@@ -18,6 +18,8 @@ For image and video, `--parallel auto` keeps the engine's primary CUDA card firs
 
 ## Memory planning in the CLI and API
 
+The JSON forecast reports `deviceCapacityBytes` when the engine knows the primary GPU's budget. Zero means the budget is exhausted. A null value means the forecast has no separate primary budget. A mesh forecast without a manual limit or reserve uses the recorded whole-card comparison. For a split, check each stage separately. The older `capacityBytes` can include pooled memory or a configured ceiling even when a free reading is unavailable.
+
 See the [engine support matrix](../tools/MemoryCampaign/AUTO_PLACEMENT.md) and [per-model evidence](../tools/MemoryCampaign/COVERAGE.csv).
 
 Start with `hartsy memory status` (alias `memory devices`) to see host readings and CUDA ordinals. Use `--json` for bytes. CUDA enumeration can differ from the order shown in nvidia-smi. The inventory omits Vulkan adapters. Missing host readings are null.

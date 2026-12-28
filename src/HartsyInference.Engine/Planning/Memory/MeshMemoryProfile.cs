@@ -75,6 +75,7 @@ internal static class MeshMemoryProfile
             return new MemoryFit
             {
                 Verdict = MemoryFitVerdict.Infeasible, EffectiveTier = tier, Estimate = estimate, CapacityBytes = capacity,
+                DeviceCapacityBytes = room.HasValue || capacity == 0 ? capacity : null,
                 Reason = $"The recorded 3D peak needs {ByteFormat.GbF1(estimate.PeakResidentBytes)}. The usable GPU budget is {ByteFormat.GbF1(capacity)}. Increase it by {ByteFormat.GbF1(estimate.PeakResidentBytes - capacity)}.",
             };
         if (!room.HasValue)
@@ -110,6 +111,7 @@ internal static class MeshMemoryProfile
             Verdict = fits ? MemoryFitVerdict.Resident : MemoryFitVerdict.Infeasible,
             Estimate = estimate,
             CapacityBytes = totalBytes,
+            DeviceCapacityBytes = totalBytes,
             EffectiveTier = tier,
             Reason = constrained && fits
                 ? $"The recorded peak of {ByteFormat.GbF1(peak)} fits the {ByteFormat.GbF1(totalBytes)} GPU budget including the desktop baseline.{paging}"
