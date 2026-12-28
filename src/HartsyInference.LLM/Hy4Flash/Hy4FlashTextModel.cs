@@ -19,12 +19,12 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
 
     private readonly Hy4FlashCheckpoint _checkpoint;
 
-    private Hy4FlashTextModel(Hy4FlashGenerationModel generation, Hy4FlashModel model, Hy4FlashVisionTower vision, ILlmTokenizer tokenizer,
+    private Hy4FlashTextModel(Hy4FlashGenerationModel generation, Hy4FlashModel model, Hy4FlashVisionTower? vision, ILlmTokenizer tokenizer,
         IChatTemplate template, Hy4FlashCheckpoint checkpoint)
     {
         Generation = generation;
         Model = model;
-        Vision = vision;
+        _vision = vision;
         Tokenizer = tokenizer;
         Template = template;
         _checkpoint = checkpoint;
@@ -37,7 +37,12 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
     public Hy4FlashModel Model { get; }
 
     /// <summary>The vision tower the checkpoint's image weights built; the image route encodes each image through it.</summary>
-    public Hy4FlashVisionTower Vision { get; }
+    public Hy4FlashVisionTower Vision => _vision ?? throw new NotSupportedException("Hy4 Flash layer streaming supports text input only.");
+
+    private readonly Hy4FlashVisionTower? _vision;
+
+    /// <summary>True for the opt-in text-only route that discards each decoder layer after use.</summary>
+    public bool Streaming => _checkpoint.Streaming;
 
     /// <inheritdoc />
     public ILlmTokenizer Tokenizer { get; }
@@ -76,11 +81,19 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
         Load(backend, directory, maxSequenceTokens, MaxHostWeightBytes);
 
     /// <summary>As <see cref="Load(IBackend, string, int)"/> with an explicit limit on the weight bytes the host reference accepts.</summary>
-    internal static Hy4FlashTextModel Load(IBackend backend, string directory, int maxSequenceTokens, long maxWeightBytes)
+    internal static Hy4FlashTextModel Load(IBackend backend, string directory, int maxSequenceTokens, long maxWeightBytes) =>
+        LoadCore(backend, directory, maxSequenceTokens, maxWeightBytes, null);
+
+    /// <summary>Loads text-only weights with a bounded layer working set. The budget excludes the engine's RAM reserve.</summary>
+    public static Hy4FlashTextModel LoadStreamed(IBackend backend, string directory, int maxSequenceTokens, long workingSetBytes) =>
+        LoadCore(backend, directory, maxSequenceTokens, MaxHostWeightBytes, workingSetBytes);
+
+    private static Hy4FlashTextModel LoadCore(IBackend backend, string directory, int maxSequenceTokens, long maxWeightBytes, long? streamingBudget)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentException.ThrowIfNullOrEmpty(directory);
-        RequireLoadable(directory, maxWeightBytes);
+        if (streamingBudget is null) RequireLoadable(directory, maxWeightBytes);
+        else if (backend.Device.IsGpu) throw new NotSupportedException("Hy4 Flash layer streaming requires a CPU backend.");
         Hy4FlashConfig config = Hy4FlashConfig.Load(Path.Combine(directory, "config.json"));
         string tokenizerPath = Path.Combine(directory, "tokenizer.json"), chatPath = Path.Combine(directory, "chat_template.jinja");
         (string? bosLiteral, string? eosLiteral) = HfChatAssets.SpecialTokenLiterals(directory);
@@ -111,8 +124,9 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
         Hy4FlashVisionTower? vision = null;
         try
         {
-            model = new Hy4FlashModel(backend, config, checkpoint, maxSequenceTokens);
-            vision = new Hy4FlashVisionTower(backend, config.Vision, checkpoint);
+            if (streamingBudget is long budget) checkpoint.EnableStreaming(maxSequenceTokens, budget);
+            model = new Hy4FlashModel(backend, checkpoint.Config, checkpoint, maxSequenceTokens);
+            if (!checkpoint.Streaming) vision = new Hy4FlashVisionTower(backend, checkpoint.Config.Vision, checkpoint);
             Hy4FlashGenerationModel generation = new(model, backend, maxSequenceTokens);
             // the generation model owns the model from its constructor on, so it is not released here
             Hy4FlashModel owned = model;
@@ -132,7 +146,7 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
     /// <inheritdoc />
     public void Dispose()
     {
-        Vision.Dispose();
+        _vision?.Dispose();
         Generation.Dispose();
         _checkpoint.Dispose();
     }

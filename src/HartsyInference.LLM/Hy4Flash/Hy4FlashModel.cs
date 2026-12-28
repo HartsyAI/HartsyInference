@@ -19,7 +19,8 @@ public sealed class Hy4FlashModel : IDisposable
     private readonly Hy4FlashEngramLayer?[] _engram;
     private readonly Hy4FlashHyperConnection _head;
     private readonly Tensor _finalNorm;
-    private readonly Tensor _lmHead;
+    private readonly Tensor? _lmHead;
+    private readonly Hy4FlashCheckpoint? _stream;
     private readonly Hy4FlashBoundRope _indexedRope;
     private readonly Hy4FlashBoundRope _slidingRope;
     private readonly object _gate = new();
@@ -44,13 +45,14 @@ public sealed class Hy4FlashModel : IDisposable
         {
             _embedding = new Hy4FlashEngramRows(Own(source.Read("model.embed_tokens.weight")));
             _finalNorm = F32(source, "model.norm.weight");
-            _lmHead = Own(source.Read("lm_head.weight"));
+            if (source is Hy4FlashCheckpoint { Streaming: true } checkpoint) _stream = checkpoint;
+            else _lmHead = Own(source.Read("lm_head.weight"));
             using Tensor scale = source.Read("model.hc_head.hc_head_scale"), bias = source.Read("model.hc_head.hc_head_base");
             _head = new Hy4FlashHyperConnection(backend, config.HcMult, config.HiddenSize, (float)config.HcEps, (float)config.HcMagnitude, (float)config.RmsNormEps,
                 F32(source, "model.hc_head.hc_head_fn"), bias.AsReadOnlySpan<float>().ToArray(), scale.AsReadOnlySpan<float>().ToArray(), head: true);
             for (int i = 0; i < _layers.Length; i++)
             {
-                _layers[i] = new Hy4FlashLayer(backend, config, i, source, config.LayerKinds[i] == Hy4FlashLayerKind.Indexed ? _indexedRope : _slidingRope);
+                if (_stream is null) _layers[i] = BuildLayer(i, source);
                 if (config.HasEngram(i)) _engram[i] = BuildEngram(i, source, engramNormEps);
             }
         }
@@ -60,6 +62,9 @@ public sealed class Hy4FlashModel : IDisposable
             throw;
         }
     }
+
+    /// <summary>Whether decoder layers are materialized on demand.</summary>
+    internal bool Streaming => _stream is not null;
 
     /// <summary>The model config.</summary>
     public Hy4FlashConfig Config => _cfg;
@@ -74,6 +79,7 @@ public sealed class Hy4FlashModel : IDisposable
         set
         {
             _trace = value;
+            if (_stream is not null) return;
             for (int i = 0; i < _layers.Length; i++)
             {
                 int layer = i;
@@ -84,8 +90,12 @@ public sealed class Hy4FlashModel : IDisposable
 
     private Action<string, float[]>? _trace;
 
+    private Hy4FlashLayer BuildLayer(int index, IModelWeightSource source) =>
+        new(_backend, _cfg, index, source, _cfg.LayerKinds[index] == Hy4FlashLayerKind.Indexed ? _indexedRope : _slidingRope);
+
     /// <summary>A fresh sequence state.</summary>
-    public Hy4FlashSequenceState CreateState() => new([.. _layers.Select(l => l.CreateState(MaxPositions))],
+    public Hy4FlashSequenceState CreateState() => new(
+        [.. Enumerable.Range(0, _layers.Length).Select(i => Hy4FlashLayer.CreateState(_cfg, i, MaxPositions))],
         new Hy4FlashMropeRows(_cfg.QkRopeHeadDim / 2, MaxPositions, _cfg.IndexedRopeTheta, _cfg.MropeSection),
         new Hy4FlashMropeRows(_cfg.QkRopeHeadDim / 2, MaxPositions, _cfg.SlidingRopeTheta, _cfg.MropeSection)) { Owner = this };
 
@@ -137,7 +147,13 @@ public sealed class Hy4FlashModel : IDisposable
                 _trace?.Invoke($"engram_{l}_out", residual);
                 for (int i = 0; i < stream.Length; i++) stream[i] += residual[i];
             }
-            _layers[l].Forward(stream, tokens, start, state.Layers[l]);
+            using Hy4FlashLayer? active = _stream is null ? null : BuildLayer(l, _stream);
+            if (active is not null && _trace is { } trace)
+            {
+                int index = l;
+                active.Trace = (name, data) => trace($"layer_{index}_{name}", data);
+            }
+            (active ?? _layers[l]).Forward(stream, tokens, start, state.Layers[l]);
             _trace?.Invoke($"layer_{l}_out", stream.ToArray());
         }
         state.Ids.AddRange(tokenIds.ToArray());
@@ -158,7 +174,8 @@ public sealed class Hy4FlashModel : IDisposable
     public float[] Logits(ReadOnlySpan<float> hidden, int rows)
     {
         if (rows < 1 || hidden.Length != (long)rows * _cfg.HiddenSize) throw new ArgumentException($"hidden must hold {rows} rows of {_cfg.HiddenSize} values.", nameof(hidden));
-        float[] logits = HostOps.Project(_backend, hidden, rows, _cfg.HiddenSize, _lmHead, _cfg.VocabSize);
+        float[] logits = _stream is null ? HostOps.Project(_backend, hidden, rows, _cfg.HiddenSize, _lmHead!, _cfg.VocabSize)
+            : _stream.ProjectHead(_backend, hidden, rows);
         _trace?.Invoke("logits", logits.ToArray());
         return logits;
     }

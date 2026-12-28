@@ -33,7 +33,15 @@ public sealed class Hy4FlashGenerationModel : HostReplayGenerationModel
     {
         Hy4FlashSequenceState caches = _model.CreateState();
         return new HostReplaySequenceState(capacity, _model.Config.HiddenSize,
-            (ids, hidden) => _model.ForwardHidden(ids, caches, allRows: true).AsSpan().CopyTo(hidden),
+            (ids, hidden) =>
+            {
+                int chunk = _model.Streaming ? Hy4FlashStreamingProfile.PrefillRows : Math.Max(1, ids.Length);
+                for (int start = 0; start < ids.Length; start += chunk)
+                {
+                    int count = Math.Min(chunk, ids.Length - start);
+                    _model.ForwardHidden(ids.Slice(start, count), caches, allRows: true).AsSpan().CopyTo(hidden[(start * _model.Config.HiddenSize)..]);
+                }
+            },
             caches.Reset, caches.Dispose);
     }
 

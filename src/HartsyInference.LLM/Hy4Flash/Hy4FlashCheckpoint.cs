@@ -1,4 +1,5 @@
 using System.Text.Json;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.BlockScale;
@@ -22,6 +23,18 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
 
     /// <summary>The config read from the directory's <c>config.json</c>.</summary>
     public Hy4FlashConfig Config { get; }
+
+    /// <summary>Whether the host model reads one layer, one selected expert and one head tile at a time.</summary>
+    internal bool Streaming { get; private set; }
+
+    /// <summary>Switches this source to streamed reads after checking its headers against the load budget.</summary>
+    internal void EnableStreaming(int maxTokens, long budgetBytes)
+    {
+        Hy4FlashStreamingProfile profile = Hy4FlashStreamingProfile.Inspect(this, maxTokens);
+        if (profile.WorkingSetBytes > budgetBytes)
+            throw new InvalidOperationException($"The Hy4 Flash working set needs {profile.WorkingSetBytes} bytes, above the {budgetBytes} byte budget.");
+        Streaming = true;
+    }
 
     /// <summary>The shard set the tensors are read from.</summary>
     internal ShardedSafeTensorSet Set => _set;
@@ -166,10 +179,31 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
         }
     }
 
+    /// <summary>Projects through contiguous F32 or BF16 head rows, never widening the entire vocabulary at once.</summary>
+    internal float[] ProjectHead(IBackend backend, ReadOnlySpan<float> hidden, int rows)
+    {
+        int width = Config.HiddenSize, vocab = Config.VocabSize;
+        float[] output = new float[checked(rows * vocab)];
+        const string key = "lm_head.weight";
+        TensorLocation head = _set.Inventory[key];
+        for (int start = 0; start < vocab; start += Hy4FlashStreamingProfile.HeadRows)
+        {
+            int count = Math.Min(Hy4FlashStreamingProfile.HeadRows, vocab - start);
+            long offset = head.DType.ComputeByteCount((long)start * width);
+            using Tensor raw = _set.ReadCopy(key, offset, new TensorShape(count, width));
+            using Tensor? widened = raw.DType == DType.F32 ? null : ProjectionOps.EnsureF32(raw);
+            float[] part = HostOps.Project(backend, hidden, rows, width, widened ?? raw, count);
+            for (int row = 0; row < rows; row++) part.AsSpan(row * count, count).CopyTo(output.AsSpan(row * vocab + start));
+        }
+        return output;
+    }
+
     /// <inheritdoc />
     public Tensor Read(string name)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        if (Streaming && (name == "lm_head.weight" || Hy4FlashWeightMap.Classify(name) == Hy4FlashWeightClass.RoutedExperts))
+            throw new InvalidOperationException($"Cannot read the full '{name}' in streaming mode.");
         if (Hy4FlashWeightMap.Classify(name) == Hy4FlashWeightClass.RoutedExperts) return ReadStack(name, null);
         if (!_set.Inventory.TryGetValue(name, out TensorLocation? location))
             throw new KeyNotFoundException($"The Hy4 Flash checkpoint has no tensor '{name}'.");
