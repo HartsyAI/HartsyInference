@@ -463,6 +463,21 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
     }
 
     /// <inheritdoc/>
+    public override bool IsWeightResident(Tensor weight)
+    {
+        // A residency query must not submit pending dispatches through OnOpEnd.
+        _xfer.EnterExclusive();
+        try
+        {
+            return !_disposed && _xfer.IsWeightCached(weight);
+        }
+        finally
+        {
+            _xfer.ExitExclusive();
+        }
+    }
+
+    /// <inheritdoc/>
     /// <remarks>Keep the same free and total heap reading as GetVramInfo. Slab slack across heaps is not a
     /// stream-ordered pool and must never be added back to that reading.</remarks>
     public DeviceMemoryUsage GetDeviceMemoryUsage()

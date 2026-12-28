@@ -64,6 +64,35 @@ public sealed class VulkanCastOwnershipTests
         }
     }
 
+    [VulkanDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void ResidencyTracksOnlyExplicitWeightsWithoutUploadingMisses()
+    {
+        using IBackend backend = GpuDevices.OpenVulkan();
+        backend.CacheWeightCasts = false;
+        using Tensor source = new(new TensorShape(128), DType.F32);
+        using Tensor output = new(source.Shape, source.DType);
+        source.AsSpan<float>().Fill(1.5f);
+        long empty = backend.GetDeviceMemoryUsage().WeightBytes;
+        Assert.False(backend.IsWeightResident(source));
+        Assert.Equal(empty, backend.GetDeviceMemoryUsage().WeightBytes);
+        backend.PreloadWeights([source]);
+        try
+        {
+            Assert.True(backend.IsWeightResident(source));
+            backend.Add(output, source, source);
+            Assert.False(backend.IsWeightResident(output));
+            Assert.True(backend.IsWeightResident(source));
+            Assert.Equal(3f, output.AsReadOnlySpan<float>()[0]);
+        }
+        finally
+        {
+            backend.FreeWeights([source]);
+        }
+        Assert.False(backend.IsWeightResident(source));
+        Assert.Equal(empty, backend.GetDeviceMemoryUsage().WeightBytes);
+    }
+
     [VulkanF16DeviceFact]
     [Trait("Category", "GpuIntegration")]
     public void ReadingAPrivateCastOfAPreloadedWeightLeavesTheSourceReusable()

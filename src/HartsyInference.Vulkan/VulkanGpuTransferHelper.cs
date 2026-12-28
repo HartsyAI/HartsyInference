@@ -446,6 +446,9 @@ public sealed class VulkanGpuTransferHelper : GpuResidencyCache<VulkanBuffer>
             + $"\n  transient (in-flight, uncached) buffers: {_transientBuffers.Count}";
     }
 
+    /// <summary>Query only the weight table under the cache lock. A cached activation is still subject to bulk release.</summary>
+    internal bool IsWeightCached(Tensor weight) => Weights.ContainsKey(weight);
+
     /// <summary>Resident weight buffers under the cache lock. Disabling new conversions leaves earlier casts resident.</summary>
     internal DeviceMemoryUsage WeightUsage(long free, long total)
         => WeightUsage(free, total, Weights, WeightCasts, _viewGroups);
