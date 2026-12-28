@@ -26,7 +26,7 @@ For FastFrames-S training checkpoints, run `memory plan --modality video -m fast
 
 For FastFrames-L on CPU, use `memory plan --modality video -m fastframes-l --model-path dit.safetensors --backend cpu --width 832 --height 480 --frames 5 --json`. Keep the refiner and decoder beside the generator. The estimate separates the generator mapping from the F32 copies of F16 and BF16 weights. It includes the frame cache and known companion costs. A GPU run of this safetensors model uses a different loader budget.
 
-Use `memory plan --verbose` to see the CUDA primaries checked by text Auto, including warm choices. In JSON these appear under `placement.autoCandidates`. The search can stop at a resident fit. The final plan uses fresh readings under the slot lock. Loaded model statistics expose the original probes as `auto_candidates` and the retry reason as `upload_retry_reason` if a recoverable upload failed before generation.
+Use `memory plan --verbose` to see the CUDA primaries checked by text Auto, including warm choices and a CPU fallback if evaluated. In JSON these appear under `placement.autoCandidates`. Look at each candidate's `deviceBudgets` and `stages` for the memory checks and layer ranges. The candidate also reports host and commit readings when available, the effective context and whether it was assumed. Unsupported required prefetch returns `Unknown` with the rejection reason when a plan was evaluated. The search can stop at a resident fit. The final plan uses fresh readings under the slot lock. Loaded model statistics expose the original probes as `auto_candidates` and the retry reason as `upload_retry_reason` if a recoverable upload failed before generation.
 
 Omit the controls to let the engine choose. A list of two GPUs permits selection from that pair. With GGUF text on CUDA, you can require GPU residency or expert offload and still let the engine choose one of several allowed CUDA devices. Leave the primary unspecified and keep fallback enabled. The execution mode stays fixed, including when multi-GPU execution is off. Pinning a device, configuring shards or choosing a split disables this search. To require a layer split on a supported text model, add `--split-mode layer`. To keep a GPU free for another process, exclude it. A reserve leaves headroom at planning time and cannot guarantee exclusive access.
 
@@ -65,7 +65,7 @@ For CUDA GGUF text, `--cache-weight-casts auto` keeps converted projections only
 | `--expert-cache-vram`, `--expert-cache-ram` | `expertCacheVram`, `expertCacheRam` | Limit GPU and host copies of routed experts on supported MoE paths. |
 | `--prefetch off` | `prefetch` | Skip speculative GGUF expert uploads and block lookahead on supported image and video streaming paths. |
 
-For text, `--prefetch off` skips expert seeding and speculative uploads after each layer. It leaves live cache hits and required uploads for device execution available. `--prefetch on` requires a CUDA GGUF route with an expert cache and CPU execution on misses. When prefetch is required, Auto considers eligible hybrid expert caches even if all weights fit on one GPU. Forcing GPU-only execution or forbidding CPU misses remains incompatible with this setting. A warm request can change this setting without discarding cached experts. Disabling storage offload still requires physical RAM for the mapped hybrid experts on reuse. The OS can reclaim file pages between calls.
+For text, `--prefetch off` skips expert seeding and speculative uploads after each layer. It leaves live cache hits and required uploads for device execution available. `--prefetch on` requires a CUDA GGUF route with an expert cache and CPU execution on misses. When prefetch is required, Auto considers eligible hybrid expert caches even if all weights fit on one GPU. On Qwen4 a cache must be able to hold a complete expert from its own layers. A split cannot pool unused space across cards. The engine rounds automatic cache sizes to the amount the loader will attach. A fixed cache request keeps its size. Forcing GPU-only execution or forbidding CPU misses remains incompatible with this setting. A warm request can change this setting without discarding cached experts. Disabling storage offload still requires physical RAM for the mapped hybrid experts on reuse. The OS can reclaim file pages between calls.
 
 Use `auto`, `on` or `off` for permissions. `on` permits a route when the loader supports it. Sizes are strings in bytes, KiB, MiB or GiB, for example `"512MiB"`. Image and video generation accept the common flags through `--retention` in the table and `--prefetch`. Use existing component or block placement flags for those models. Explicit multi-GPU image and video recipes cannot enforce per-device VRAM caps or reserves. Automatic parallelism stays on one GPU when such a budget is supplied. A text-only shard list cannot satisfy a forced image or video split. A component split needs a recipe that runs the selected role on another GPU. Ming Image, FastFrames and PixVid can move the text encoder only. FLUX.3 keeps both roles on the primary. Explicitly choosing the primary for a role still permits single-device VRAM limits. Use explicit ordinals for secondary Vulkan devices when restricting the allowed list. A pooled DiT estimate checks the primary activation budget but still requires a fit check for each stage.
 
@@ -98,7 +98,7 @@ Use `--vision-mode matting` for a matte. The HTTP preview accepts `visionMode` s
 
 For standalone SAM 3, use `hartsy vision image.png -m sam3 --model-path sam3.pt --mode segment --prompt "red square" --confidence 0.5 --retention unload`. Unpinned Auto uses the CPU executor when CPU fallback is permitted. A forced GPU returns an unsupported-route error. Preview with `hartsy memory plan --modality vision -m sam3 --model-path sam3.pt --width 80 --height 64 --confidence 0.5 --json`, using the original image dimensions. Send the same `threshold` in the HTTP preview as in the vision request. Its default is 0.25. Changing the threshold requires a new runner. For a supported local checkpoint the preview counts owned source tensors, known backbone casts, rotary tables and preprocessing buffers. The full forward pass and returned masks still have an unknown peak.
 
-Standalone DINOv2 embeds one image at 518 × 518 on CPU. Use `dinov2` with a Small, Base, Large, Large with four registers or Giant HF checkpoint. The F32 torch.hub Large layout with four registers is also supported. The CPU profile reads each consumed tensor and checks F32 conversions, the largest live attention or feed-forward buffers and the OS commit budget. A raw path to a supported standalone encoder selects image embedding, even in a folder named `dino`. A backbone inside a 3D checkpoint needs its own pipeline.
+Standalone DINOv2 embeds one image at 518 × 518 on CPU. Use `dinov2` with a Small, Base, Large, Large with four registers or Giant HF checkpoint. The F32 torch.hub Large layout with four registers is also supported. The CPU profile reads each consumed tensor and checks F32 conversions, the largest live attention or feed-forward buffers and the OS commit budget. For fully converted weights, the engine closes the source mapping before checking forward memory. A borrowed FP32 tensor keeps the mapping open. A raw path to a supported standalone encoder selects image embedding, even in a folder named `dino`. A backbone inside a 3D checkpoint needs its own pipeline.
 
 ```shell
 hartsy memory plan --modality vision -m dinov2 --model-path model.safetensors --width 1024 --height 512 --backend cpu --ram-reserve 64MiB --json
@@ -182,6 +182,24 @@ If the initial Kyutai request is short of RAM or commit, Auto checks whether rel
 
 Known allocations above a Kyutai RAM limit return `Infeasible`. A smaller minimum still gives `Unknown` because codec output, streaming queues and other workspaces are incompletely measured. Execution checks RAM and commit again before conversion, speaker allocation, generation and decoding. A stream checks each Mimi chunk against the current history and releases the scratch reservation before waiting for the client. Speech cannot enforce a hard host limit across the full run. GPU memory guarantees on GPU paths, forced prefetch and disabled storage are also unsupported.
 
+### Stem separation
+
+For a local DeFormer S release, run the following command with the actual checkpoint path. Use `deformer_m` for M.
+
+```sh
+hartsy memory plan --modality fx -m deformer:deformer_s --model-path ./deformer_s.safetensors --backend cpu --json
+```
+
+The equivalent request body for `POST /v1/native/memory/plan` uses a model path on the server.
+
+```json
+{"modality":"fx","model":"deformer:deformer_s","modelPath":"./deformer_s.safetensors"}
+```
+
+The preview reads the tensor inventory. A cold load verifies the release hash and uses that same open file for admission and loading. The engine maps the FP32 safetensors export and copies the original PyTorch release into private memory. The `audio` result separates these costs from `forwardWorkspaceBytes`, the known host buffers for a four-second window. Actual separation includes the decoded clip length in its checks and rechecks the WAV output phase when the caller requests encoded stems.
+
+A shortfall in the known minimum gives `Infeasible`. Otherwise the verdict is `Unknown` because the preview has no recording length and lacks a complete workspace measurement. When `devicePeakUnknown` is true, the GPU byte fields are unavailable. A hard VRAM limit or reserve on this GPU path is unsupported.
+
 ### Batch transcription
 
 ```shell
@@ -192,6 +210,8 @@ hartsy transcribe clip.wav -m whisper:tiny --devices cuda:1 --primary-device cud
 Use a catalog selector and local files. For the native API, send `modality` = `transcribe`, `model` and `memory` to
 `/v1/native/memory/plan`. The transcription request accepts `request.memory`. Per-call limits can tighten the server policy.
 A preview with `diarization: true` also checks for a speaker profile. The selected audio device must already be the server's primary.
+
+When a Whisper lease opens a local runner first, the engine keeps the weight and decoder inventory for later batch requests. Opening the lease reserves host weight conversions. Each call through the lease reserves the decoder cache again, including word timing. On CPU the claim shrinks as the cross-attention and self-attention caches allocate. Each further window or alignment pass must reserve its own room. A local directory uses the same preset or custom configuration as the loader. For a hard GPU limit, use the batch API.
 
 For Whisper and DistilWhisper, the `audio` result separates file mappings, F32 conversions and one window's decoder
 cache. A warm runner can still need a weight upload and a fresh cache. A verified shortfall gives `Infeasible`.

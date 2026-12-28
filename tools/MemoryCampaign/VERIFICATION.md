@@ -67,6 +67,25 @@ CPU SenseNova Loop tests use three physical layers visited twice. Each attention
 
 The CPU AudioGen Medium fixture uses one second of audio and guidance 1. Its 53 decoder rows require 31,260,672 bytes for K and V across 48 layers. The largest F16 decoder projection needs a 37,748,736-byte F32 copy. This is a lower bound. The fixture also changes headers between admission and load and verifies release after failure. Legacy PyTorch metadata is parsed from the mapping. The small-table test allocates less than 2 MiB of managed data with a 12 MiB file. These tests do not establish successful full-size AudioGen inference.
 
+### Whisper leases and batch reuse
+
+A model-free lease test supplies 30 bytes of host conversion and 10 bytes of decode storage. The cold open refused 29 bytes and succeeded at 30. Plain and timed lease calls refused 9 and succeeded at 10. After unpinning, the batch preview and execution still required 10 bytes and used the existing runner. No host or commit claim remained after each call. The follow-up CPU decoder fixture has two layers, eight channels, nine encoder rows and twelve text positions. Each of the plain and alignment passes claimed 2,688 bytes. Native allocation increased by 1,152 bytes during cross-attention setup. The remaining 1,536 bytes appeared on the first append, when the self-attention claim retired. A second token did not grow the caches. Both passes released all cache storage. Injected cancellation, failed projection and failed append tests returned to the native baseline. A competing admission could use the full test budget between passes, and the next pass had to reacquire its allocation.
+
+Separate local folder fixtures compared the selected name and geometry with the loader for a miniature custom checkpoint. These checks do not establish an end-to-end peak for a production Whisper model.
+
+### DeFormer host admission
+
+With the Windows .NET 10 CLI at `9c27a40bc` and `8f3b9cb8d`, two unsigned synthetic safetensors headers with the expected tensor count, embedding width and file length reached the CPU preview. These were sparse files with no real payload. Both returned `Unknown` (exit 3). A malformed original-format file also returned `Unknown`, with no inventory and no local path in the reason.
+
+| Variant | Synthetic mapped bytes | Minimum CPU forward bytes in CLI | Minimum host forward bytes with a simulated GPU |
+|---|---:|---:|---:|
+| S | 184,081,160 | 1,347,670,272 | 1,314,885,888 |
+| M | 609,997,256 | 1,959,526,656 | 1,828,823,040 |
+
+`DeFormerMemoryTests` checks the larger of bottleneck projection, upsampling and known host attention allocations. CPU attention includes the first 8,004 paired rows, both skips and the twelve slot maps. For decoded input, the host projection adds 100 bytes per stereo frame for blending. The separate encoding check counts the twelve FP32 stereo stems, their PCM16 WAVs and the last writer's interleaving buffers. For 50 million frames, encoding sets the larger minimum. The local array API skips encoding.
+
+Model-free tests check one-byte RAM or commit deficits, a changed file, reuse with a different clip length and reservation release. Archive and mapped-file tests change the directory entry after opening the source. The loader consumes the same file that was inspected. Planar WAV tests compare the returned bytes to the streaming writer and measure managed allocation on the encoding thread. These checks do not verify a real checkpoint digest, output quality, device allocation or end-to-end peak memory.
+
 ## CPU execution
 
 With two logical processors exposed to .NET, each run started a new CLI process. SHA-256 digests of the listed
@@ -876,6 +895,8 @@ The December 27 inventory contained three local F32 encoders. The CPU CLI at `06
 | SAM 3D Large with registers | 344 | 1,374 | 1,217,486,848 | 69,321,136 | 1,286,807,984 | 203.20 MiB |
 
 The pretraining mask is unused. The hub file has four registers and 24 fused QKV weights of shape `[3072, 1024]`. Three row views borrow each source. The Giant file has 40 SwiGLU input weights of shape `[8192, 1536]`. During splitting, the projection and both halves coexist with the residuals and normalization output. Each workspace includes a 4 MiB allowance. The Small, Base and mixed-precision cases use synthetic headers. None of these CPU estimates verifies a GPU budget.
+
+The CPU service fixture at `9c27a40bc` sampled mapped and native bytes before conversion and again at the forward check. For entirely converted encoders the second reading had zero new mapped bytes and exactly the forecast owned copies. A mixed fixture retained the full mapping alongside the copies. Cancelling at that check returned both counters to their original values with no cache entry. These are loader observations on small fixtures, separate from the local F32 header checks.
 
 The automated service tests check failure before conversion, cancellation after conversion and cancellation while queued for a GPU. They reopen failed mappings exclusively on Windows. The allocation tests inject failures during projection, attention, output, activation and intermediate feature collection. Run `Dinov2MemoryIntegrationTests` with `HARTSY_DINOV2_EMBED` pointing to an installed file for an independent cold and warm CPU comparison.
 
