@@ -930,6 +930,19 @@ The automated service tests check failure before conversion, cancellation after 
 
 At `c644df548` the offline vision and reservation filters passed 172 cases. Six skipped, including the real symbolic-link change on this Windows host. The injected link resolver detected a target switch with identical size and write time, then a size change behind an unchanged link. The SAM 3 loader released its runner without forwarding when the file changed during construction. The stamp uses resolved path, size and last write time. It cannot detect an edit preserving all three. A separate test retired RAM or commit claims during a DINO probe. After one retry a one-byte shortfall was still detected. Repeated overlap was deducted before judging outstanding reservations.
 
+## DINOv2 CUDA output comparison
+
+A standalone embedding probe used Omni Large F32 on an RTX 3060 (12 GiB, driver 610.88, cuDNN 9.21). We alternated the pinned main build `6af4ecc2d` and branch build `8f3b9cb8d` twice. Each process made a cold and a warm call and released its backend. Cold means the first call in that process. We did not flush the OS cache. The four processes used the same checkpoint and probe, with matching hashes for all 257 PTX files.
+
+| Build and round | Available RAM / commit (MiB) | Available GPU (MiB) | Peak working set (MiB) | Private after warm (MiB) | Sampled GPU free drop (MiB) | Cold / warm (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| Main 1 | 19,469.5 / 37,179.2 | 10,304 | 648.7 | 2,198.1 | 1,208 | 11,507 / 1,108 |
+| Branch 1 | 16,915.6 / 35,410.0 | 10,399 | 649.4 | 2,198.8 | 1,117 | 2,423 / 1,301 |
+| Main 2 | 16,789.0 / 35,223.2 | 10,390 | 648.8 | 2,199.8 | 1,345 | 1,996 / 798 |
+| Branch 2 | 17,311.4 / 35,625.9 | 10,302 | 651.8 | 2,200.2 | 1,364 | 2,091 / 942 |
+
+All eight vectors had 1,024 finite F32 values and squared norm within 0.0001 of one. Each had SHA-256 `e0757e07598c47f96b0ff4d1f49cec10e59f8117ca9e89acb255a23ecaff14c3`. Process reads were 2,365.4 to 2,365.5 MiB per pair. They include cached reads. No call retried. Both branch warm calls were slower than their paired baseline. The first cold call varied by several seconds and two rounds cannot establish a throughput trend. Device-wide free memory sampled with nvidia-smi includes other allocations and can miss short peaks. These observations establish output parity for this probe only. The GPU admission forecast remains unverified.
+
 ## DINOv3 CPU admission
 
 At `cbee04d46` the F32 ViT-L/16 profile forecast 1,169.65 MiB, including 1,212,514,304 bytes of borrowed tensor data and 13,955,584 bytes for forward execution and allocation overhead. The two-call test used a 2 GiB server limit. A 1 MiB request failed both before loading and after a successful call with the preview's diagnostic. Warm refusal preserved the cached encoder. The next call produced exactly the same 1,024 floats and unloaded it. The process working set went from 393,166,848 bytes before the first forward to a cold high-water mark of 1,580,347,392 bytes, a 1,132.18 MiB increase. The process peaked at 1,588,232,192 bytes overall and ended the unload at 366,399,488 bytes. This includes runtime allocations and page reclamation. Warm admission allows for every borrowed page to fault back in because the mapping alone does not prove residency.
