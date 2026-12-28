@@ -2211,8 +2211,7 @@ public sealed partial class TextService : ITextService, IDisposable
         if (request.Memory is null && server is null) return request;
         MemoryPolicy policy = MemoryPolicy.Resolve(server, request.Memory);
         string device = request.Device ?? policy.PrimaryDevice
-            ?? (primary != "cpu" && policy.Devices is { } permitted && !permitted.Contains(BackendFactory.CanonicalDeviceKey(primary))
-                ? permitted[0] : primary);
+            ?? (policy.Devices is null ? primary : BackendFactory.CanonicalDeviceKey(MemoryDevices.Primary(primary, policy)));
         string[] devices = device.Split('+').Select(BackendFactory.CanonicalDeviceKey).ToArray();
         foreach (string key in devices) MemoryDevices.RequireAllowed(key, policy);
         if (devices.Length > 1 && (!policy.AllowsMultiGpu || policy.Mode == "gpu"))

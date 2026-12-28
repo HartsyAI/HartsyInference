@@ -134,6 +134,53 @@ public sealed class ForcedTextDeviceSearchTests : IDisposable
     }
 
     [Theory]
+    [InlineData("cuda:0", "cuda:2")]
+    [InlineData("cuda:2", "cuda:0")]
+    [InlineData("vulkan:0", "vulkan:2")]
+    [InlineData("cuda", "vulkan:2")]
+    [InlineData("vulkan", "cuda:2")]
+    public void AllowlistCannotMoveAnImplicitRequestOutsideTheConfiguredSelector(string selector, string permitted)
+    {
+        using InferenceEngine engine = new(selector);
+        TextService service = (TextService)engine.Text;
+        TextRequest input = new() { Messages = [], Memory = new() { Devices = [permitted] } };
+        foreach (bool preview in new[] { true, false })
+        {
+            foreach (string? device in new string?[] { null, " Auto " })
+            {
+                ArgumentException error = Assert.Throws<ArgumentException>(() =>
+                    service.ResolveAuto(_path, input with { Device = device }, preview, Unexpected));
+                Assert.Contains(selector, error.Message);
+            }
+            TextRequest explicitRoute = service.ResolveAuto(_path, input with { Device = permitted }, preview, Unexpected);
+            Assert.Equal(permitted, explicitRoute.Device);
+        }
+    }
+
+    [Theory]
+    [InlineData("cuda", "vulkan:4", "cuda:2", "cuda:2")]
+    [InlineData("vulkan", "cuda:2", "vulkan:4", "vulkan:4")]
+    [InlineData("cuda:0", "cuda:2", "cuda:0", "cuda:0")]
+    [InlineData("vulkan:0", "vulkan:2", "vulkan:0", "vulkan:0")]
+    [InlineData("auto", "vulkan:4", "cuda:2", "vulkan:4")]
+    public void ImplicitDeviceUsesTheSameAllowedBackendAsEngineConstruction(
+        string selector, string first, string second, string expected)
+    {
+        MemoryPolicy limits = new() { Devices = [first, second] };
+        using InferenceEngine engine = new(selector);
+        using InferenceEngine configured = new(selector, new EngineOptions { Memory = limits });
+        TextRequest input = new() { Messages = [], Placement = "gpu" };
+        foreach (bool preview in new[] { true, false })
+        {
+            TextRequest request = ((TextService)engine.Text).ResolveAuto(_path, input with { Memory = limits }, preview, Unexpected);
+            TextRequest startup = ((TextService)configured.Text).ResolveAuto(_path, input, preview, Unexpected);
+            Assert.Equal(expected, request.Device);
+            Assert.Equal(startup.Device, request.Device);
+            Assert.Empty(request.AutoCandidates);
+        }
+    }
+
+    [Theory]
     [InlineData(1)]
     [InlineData(2)]
     public void ConfiguredStagesNeverBecomeOptionalPrimaries(int degree)

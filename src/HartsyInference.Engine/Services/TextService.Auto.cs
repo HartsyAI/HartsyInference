@@ -21,8 +21,10 @@ public sealed partial class TextService
         string? requested = input.Device;
         if (string.Equals(requested?.Trim(), "auto", StringComparison.OrdinalIgnoreCase))
             input = input with { Device = null };
-        // An explicit text route does not need the engine's ranked Vulkan backend to choose a default.
-        string primary = input.Device ?? input.Memory?.PrimaryDevice ?? _engine.MemoryPolicy?.PrimaryDevice ?? PrimaryDeviceKey();
+        // A device list needs the original selector to distinguish a pinned ordinal from a default.
+        bool restricted = input.Memory?.Devices is not null || _engine.MemoryPolicy?.Devices is not null;
+        string primary = input.Device ?? input.Memory?.PrimaryDevice ?? _engine.MemoryPolicy?.PrimaryDevice
+            ?? (restricted ? _engine.RequestedBackend : PrimaryDeviceKey());
         // Resolve a ranked Vulkan selection before comparing it with the GPU allowlist.
         TextRequest source = input.Device is { } selector && !BackendFactory.HasExplicitOrdinal(selector)
             && BackendFactory.CanonicalDeviceKey(selector) == "vulkan:0"

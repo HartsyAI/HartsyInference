@@ -25,7 +25,8 @@ public sealed class TextSchedulerAdmissionTests
     {
         MemoryPolicy policy = new() { Devices = ["cuda:1"] };
         Assert.Equal("cpu", TextService.ResolveMemory(Ordinary, policy, "cpu").Device);
-        Assert.Equal("cuda:1", TextService.ResolveMemory(Ordinary, policy, "cuda:0").Device);
+        Assert.Equal("cuda:1", TextService.ResolveMemory(Ordinary, policy, "cuda").Device);
+        Assert.Throws<ArgumentException>(() => TextService.ResolveMemory(Ordinary, policy, "cuda:0"));
         Assert.Throws<ArgumentException>(() => TextService.ResolveMemory(Ordinary, policy with { CpuCompute = "off" }, "cpu"));
     }
 
