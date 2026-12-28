@@ -14,6 +14,9 @@ namespace HartsyInference.Diffusion.Models.Denoisers;
 /// 5.0 for 720p). VACE checkpoints (merged base + control branch) are detected via <c>vace_patch_embedding</c>.</para></summary>
 public static class WanConfigDetector
 {
+    /// <summary>All released Wan variants use the same attention head width.</summary>
+    internal const int AttentionHeadDim = 128;
+
     /// <summary>Builds a <see cref="WanVideoConfig"/> from converted transformer weights
     /// (the <c>WanVideoCheckpointConverter.Convert</c> output). Throws if the dict is not a Wan DiT.</summary>
     /// <param name="isAnimate2">Wan-Animate-2, which is indistinguishable from Wan2.1 I2V-14B by weights alone —
@@ -46,8 +49,7 @@ public static class WanConfigDetector
             throw new ArgumentException("Not a Wan DiT: no blocks.{i}.ffn.net.0.proj.weight found.", nameof(w));
         int ffnDim = (int)w["blocks.0.ffn.net.0.proj.weight"].Shape[0];
 
-        const int headDim = 128;   // Wan is fixed at 128 across every variant
-        int numHeads = inner / headDim;
+        int numHeads = inner / AttentionHeadDim;
 
         // I2V CLIP image conditioning: the image_embedder MLP + per-block image KV projections.
         bool i2vClip = w.ContainsKey("condition_embedder.image_embedder.norm1.weight")
@@ -133,7 +135,7 @@ public static class WanConfigDetector
             CfgRescale = cfgRescale,
             PatchSize = patchSize,
             NumHeads = numHeads,
-            HeadDim = headDim,
+            HeadDim = AttentionHeadDim,
             InChannels = inChannels,
             OutChannels = outChannels,
             FfnDim = ffnDim,

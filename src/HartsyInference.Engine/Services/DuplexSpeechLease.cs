@@ -32,7 +32,7 @@ internal sealed class DuplexSpeechLease : AudioRunnerLease, IDuplexSpeechSession
     public DuplexFrame Start()
     {
         ThrowIfClosed();
-        lock (CallLock)
+        using (BeginCall())
         {
             ThrowIfClosed();
             using IDisposable gate = DeviceGate.Acquire(_backend, Closing);
@@ -44,7 +44,7 @@ internal sealed class DuplexSpeechLease : AudioRunnerLease, IDuplexSpeechSession
     public DuplexFrame Step(ReadOnlySpan<float> userFrame)
     {
         ThrowIfClosed();
-        lock (CallLock)
+        using (BeginCall())
         {
             ThrowIfClosed();
             using IDisposable gate = DeviceGate.Acquire(_backend, Closing);

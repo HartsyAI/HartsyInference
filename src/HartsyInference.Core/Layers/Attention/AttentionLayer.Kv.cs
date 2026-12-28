@@ -137,12 +137,14 @@ public sealed partial class AttentionLayer
             throw new ArgumentException("Key and value are both given or both null.", nameof(k));
         int t = (int)q.Shape[1];
         Tensor? qMh = null, kMh = null, vMh = null;
+        bool queryReleased = false;
         // The operands are consumed on every path: here until the permutes are done, then by AttendOverKvHeadMajor.
         try
         {
             qMh = new Tensor(new TensorShape(1, _config.Heads, t, _config.HeadDim), _config.ComputeDType ?? q.DType);
             backend.Permute0213(qMh, q, t, _config.Heads, _config.HeadDim);
             q.Dispose();
+            queryReleased = true;
             if (k is not null)
             {
                 kMh = new Tensor(new TensorShape(1, _config.KvHeads, t, _config.HeadDim), _config.ComputeDType ?? k.DType);
@@ -155,7 +157,7 @@ public sealed partial class AttentionLayer
         }
         catch
         {
-            q.Dispose();
+            if (!queryReleased) q.Dispose();
             k?.Dispose();
             v?.Dispose();
             qMh?.Dispose();

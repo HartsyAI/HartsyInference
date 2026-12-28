@@ -4,6 +4,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Tests.PlacementChecks;
@@ -48,7 +49,7 @@ public sealed class AudioRuntimeRetryTests
     [InlineData(true)]
     public async Task AFinalFailureWithAnotherModelLoadedUnloadsItAndRunsAgain(bool wrapped)
     {
-        AudioRuntime runtime = new();
+        AudioRuntime runtime = new() { HostRoomProbe = static () => long.MaxValue };
         using CpuBackend backend = new();
         IdleRunner other = await Load(runtime, "other");
         int runs = 0;
@@ -172,7 +173,7 @@ public sealed class AudioRuntimeRetryTests
     [Fact]
     public async Task AStreamThatFailsWithTheFinalFailureIsOpenedAgainOnceAnotherModelIsUnloaded()
     {
-        AudioRuntime runtime = new();
+        AudioRuntime runtime = new() { HostRoomProbe = static () => long.MaxValue };
         using CpuBackend backend = new();
         IdleRunner other = await Load(runtime, "other");
         int opened = 0;
@@ -204,6 +205,86 @@ public sealed class AudioRuntimeRetryTests
         });
 
         Assert.Equal(2, opened);
+    }
+
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData(0L, true)]
+    public async Task AudioSwitchEvictsOnlyIdleUnpinnedModelsUnderReportedPressure(long? room, bool evicts)
+    {
+        AudioRuntime runtime = new() { HostRoomProbe = () => room };
+        using CpuBackend backend = new();
+        IdleRunner idle = await Load(runtime, "idle");
+        IdleRunner guarded = await Load(runtime, "guarded");
+        using IDisposable pin = runtime.Music.Pin("guarded");
+        await runtime.RunAsync(backend, new AudioJob(runtime.Mdx, _key), _ => Task.FromResult(1), CancellationToken.None);
+        Assert.Equal(evicts, idle.Disposed);
+        Assert.False(guarded.Disposed);
+    }
+
+    [Theory]
+    [InlineData(true, false, 0)]
+    [InlineData(false, true, 0)]
+    [InlineData(false, false, 1)]
+    public async Task AudioEvictionSweepsOnlyWhenNoOtherPipelineOwnsWeights(bool imageResident, bool pinned, int sweeps)
+    {
+        AudioRuntime runtime = new() { HostRoomProbe = static () => 0L, OtherPipelinesResident = () => imageResident };
+        using IBackend backend = DispatchProxy.Create<IBackend, SweepBackend>();
+        IdleRunner former = await Load(runtime, "former");
+        IdleRunner survivor = await Load(runtime, "survivor");
+        using IDisposable? pin = pinned ? runtime.Music.Pin("survivor") : null;
+        await runtime.RunAsync(backend, new AudioJob(runtime.Mdx, _key), _ => Task.FromResult(1), CancellationToken.None);
+        Assert.True(former.Disposed);
+        Assert.Equal(!pinned, survivor.Disposed);
+        Assert.Equal(sweeps, ((SweepBackend)backend).Sweeps);
+    }
+
+    [Fact]
+    public async Task ImageFailureDoesNotSweepResidentAudioWeights()
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, SweepBackend>();
+        using InferenceEngine engine = new(backend, "cpu");
+        IdleRunner audio = await Load(engine.AudioRuntime, "resident");
+        Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw new OutOfVramException(1, 0)));
+        Assert.False(audio.Disposed);
+        Assert.Equal(0, ((SweepBackend)backend).Sweeps);
+    }
+
+    [Fact]
+    public void SecondaryAdmissionRefusalPreservesPrimaryButDriverFailuresStillSweep()
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, SweepBackend>();
+        using InferenceEngine engine = new(backend, "cpu");
+        string key = "secondary-" + Guid.NewGuid().ToString("N");
+        using MemoryReservation pending = MemoryReservation.Acquire([new MemoryClaim(key, 1, 4096)]);
+        OutOfVramException refusal = Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup(() =>
+            MemoryReservation.Acquire([new MemoryClaim(key, 4096, 4096)])));
+        Assert.Equal(4096, refusal.RequestedBytes);
+        Assert.Equal(4095, refusal.AvailableBytes);
+        Assert.True(refusal.RetryCannotHelp);
+        Assert.Equal(4095, MemoryReservation.Available(key, 4096));
+        Assert.Throws<AggregateException>(() => engine.GenerateWithVramCleanup<int>(() =>
+            throw new AggregateException(refusal, new InvalidOperationException())));
+        Assert.Equal(0, ((SweepBackend)backend).Sweeps);
+
+        OutOfVramException driver = new(4096, 0) { RetryCannotHelp = true };
+        Assert.Throws<AggregateException>(() => engine.GenerateWithVramCleanup<int>(() =>
+            throw new AggregateException(refusal, driver)));
+        Assert.Equal(1, ((SweepBackend)backend).Sweeps);
+    }
+
+    /// <summary>Counts device-wide releases without opening a GPU context.</summary>
+    public class SweepBackend : DispatchProxy
+    {
+        internal int Sweeps { get; private set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == "get_Device") return DeviceKind.Cpu;
+            if (targetMethod?.Name == "GetVramInfo") return (0L, 0L);
+            if (targetMethod?.Name == "FreeAllDeviceMemory") Sweeps++;
+            return null;
+        }
     }
 
     private static async Task<IdleRunner> Load(AudioRuntime runtime, string key)

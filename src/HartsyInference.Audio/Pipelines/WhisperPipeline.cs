@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Text.Json;
 using HartsyInference.Audio.Cache;
@@ -89,6 +90,20 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
         new("model.safetensors"),
     ];
 
+    /// <summary>Reads the installed preset and tensor header without fetching files, syncing links or loading tensors.</summary>
+    public static (WhisperConfig Config, SafeTensorHeader Header) ReadLocalHeader(string hfRepoId)
+    {
+        WhisperConfig preset = InferConfig(hfRepoId);
+        string directory = AudioModelCache.RepoDirectoryPath(hfRepoId, "stt");
+        foreach (AudioModelFile file in ModelFiles)
+        {
+            if (file.Required && AudioModelCache.FindLocalFile(directory, file.Name, []) is null)
+                throw new FileNotFoundException($"Whisper requires a local {file.Name}.", file.Name);
+        }
+        WhisperConfig config = ApplyCheckpointVocab(preset, Path.Combine(directory, "config.json"));
+        return (config, SafeTensorHeaderReader.Read(Path.Combine(directory, "model.safetensors")));
+    }
+
     /// <summary>Loads a Whisper pipeline from a HuggingFace repo, downloading <see cref="ModelFiles"/> into the
     /// shared cache on first use.</summary>
     /// <param name="hfRepoId">Repo id, e.g. <c>"openai/whisper-tiny"</c>.</param>
@@ -106,7 +121,8 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
         string repoDir = AudioModelCache.GetRepoDirectory(hfRepoId, "stt");
         IReadOnlyDictionary<string, string> fetched = await AudioModelCache
             .FetchAllAsync(hfRepoId, ModelFiles, category: "stt", ct: ct).ConfigureAwait(false);
-        return Build(hfRepoId, repoDir, fetched, cfg, resolvedCfg);
+        if (cfg is null) resolvedCfg = ApplyCheckpointVocab(resolvedCfg, fetched["config.json"]);
+        return Build(hfRepoId, repoDir, fetched, resolvedCfg);
     }
 
     /// <summary>Loads a Whisper pipeline from a local folder holding <see cref="ModelFiles"/>, without touching the network. The
@@ -114,6 +130,20 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
     /// known release, else it is read from the folder's <c>config.json</c>.</summary>
     /// <exception cref="FileNotFoundException">A required file is missing; the message names the file, not the folder.</exception>
     public static WhisperPipeline LoadFromDirectory(string directory, string? modelName = null)
+    {
+        (string name, IReadOnlyDictionary<string, string> files, WhisperConfig config) = ResolveFolder(directory, modelName);
+        return Build(name, directory, files, config);
+    }
+
+    /// <summary>Inspects the same local files and geometry as <see cref="LoadFromDirectory"/> without opening the tensor payload.</summary>
+    internal static (string ModelName, WhisperConfig Config, SafeTensorHeader Header) ReadFolderHeader(string directory, string? modelName)
+    {
+        (string name, IReadOnlyDictionary<string, string> files, WhisperConfig config) = ResolveFolder(directory, modelName);
+        return (name, config, SafeTensorHeaderReader.Read(files["model.safetensors"]));
+    }
+
+    private static (string Name, IReadOnlyDictionary<string, string> Files, WhisperConfig Config) ResolveFolder(
+        string directory, string? modelName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         Dictionary<string, string> files = new(StringComparer.Ordinal);
@@ -131,36 +161,44 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
         }
         string name = modelName ?? Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)))
             .Replace("--", "/", StringComparison.Ordinal);
-        WhisperConfig preset = KnownConfig(name) ?? ConfigFromJson(files["config.json"]);
-        return Build(name, directory, files, cfg: null, preset);
+        string configPath = files["config.json"];
+        WhisperConfig config = KnownConfig(name) is { } preset ? ApplyCheckpointVocab(preset, configPath) : ConfigFromJson(configPath);
+        return (name, files, config);
     }
 
-    private static WhisperPipeline Build(string modelName, string repoDir, IReadOnlyDictionary<string, string> fetched, WhisperConfig? cfg,
-        WhisperConfig resolvedCfg)
+    private static WhisperPipeline Build(string modelName, string repoDir, IReadOnlyDictionary<string, string> fetched, WhisperConfig resolvedCfg)
     {
-        if (cfg is null) resolvedCfg = ApplyCheckpointVocab(resolvedCfg, fetched["config.json"]);
-
         SafeTensorsLoader loader = new();
-        loader.Load(fetched["model.safetensors"]);
-        Dictionary<string, Tensor> weights = loader.GetAllTensors();
-
-        WhisperEncoder encoder = new(resolvedCfg);
-        WhisperDecoder decoder = new(resolvedCfg);
-        encoder.LoadWeights(weights);
-        decoder.LoadWeights(weights);
-
-        WhisperTokenizer tokenizer = new(repoDir);
-        RequireSameLayout(resolvedCfg, tokenizer, repoDir);
-        if (!fetched.TryGetValue("generation_config.json", out string? generationConfig))
+        WhisperEncoder? encoder = null;
+        WhisperDecoder? decoder = null;
+        WhisperTokenizer? tokenizer = null;
+        try
         {
-            Logs.Warning($"[Whisper] '{modelName}' has no generation_config.json: word times use the default alignment heads and no decode "
-                + "suppression applies, which costs word-timing quality.");
+            loader.Load(fetched["model.safetensors"]);
+            Dictionary<string, Tensor> weights = loader.GetAllTensors();
+            encoder = new WhisperEncoder(resolvedCfg);
+            decoder = new WhisperDecoder(resolvedCfg);
+            encoder.LoadWeights(weights);
+            decoder.LoadWeights(weights);
+
+            tokenizer = new WhisperTokenizer(repoDir);
+            RequireSameLayout(resolvedCfg, tokenizer, repoDir);
+            if (!fetched.TryGetValue("generation_config.json", out string? generationConfig))
+            {
+                Logs.Warning($"[Whisper] '{modelName}' has no generation_config.json: word times use the default alignment heads and no decode "
+                    + "suppression applies, which costs word-timing quality.");
+            }
+            WhisperDecodeSuppression suppression = generationConfig is not null
+                ? WhisperDecodeSuppression.Load(generationConfig)
+                : WhisperDecodeSuppression.None;
+            IReadOnlyList<WhisperAlignmentHead> alignmentHeads = WhisperAlignmentHeads.Resolve(generationConfig, resolvedCfg);
+            return new WhisperPipeline(modelName, resolvedCfg, encoder, decoder, tokenizer, loader, suppression, alignmentHeads);
         }
-        WhisperDecodeSuppression suppression = generationConfig is not null
-            ? WhisperDecodeSuppression.Load(generationConfig)
-            : WhisperDecodeSuppression.None;
-        IReadOnlyList<WhisperAlignmentHead> alignmentHeads = WhisperAlignmentHeads.Resolve(generationConfig, resolvedCfg);
-        return new WhisperPipeline(modelName, resolvedCfg, encoder, decoder, tokenizer, loader, suppression, alignmentHeads);
+        catch
+        {
+            Release(encoder, decoder, tokenizer, loader, failedLoad: true);
+            throw;
+        }
     }
 
     /// <summary>Every weight the encoder and decoder place on a device, for a caller that places them before the first decode.</summary>
@@ -239,7 +277,7 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
             string? known = WhisperWordSplitter.NormalizeKnownText(knownText);
             if (known is null)
             {
-                using WhisperDecoder.DecodeState state = _decoder.StartDecode(backend, encoded);
+                using WhisperDecoder.DecodeState state = _decoder.StartDecodeWithBudget(backend, encoded, opts.PendingDecodeBytes);
                 state.Timer = timer;
                 text = GreedyDecode(backend, state, opts, timer);
             }
@@ -273,7 +311,7 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
 
         int frames = Math.Clamp((int)(audioSeconds * WhisperWordTimings.FramesPerSecond), 1, _cfg.MaxAudioPositions);
         WhisperAttentionProbe probe = new(_alignmentHeads, frames);
-        using WhisperDecoder.DecodeState state = _decoder.StartDecode(backend, encoded);
+        using WhisperDecoder.DecodeState state = _decoder.StartDecodeWithBudget(backend, encoded, opts.PendingDecodeBytes);
         _decoder.DecodeStep(backend, sequence, state, probe).Dispose();
         IReadOnlyList<WhisperWordTokens> words = WhisperWordSplitter.Split(ids => _tokenizer.Decode(ids.Span), text.ToArray(), opts.Language);
         return WhisperWordTimings.Compute(probe, prompt.Length, words);
@@ -349,7 +387,7 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
 
         try
         {
-            using WhisperDecoder.DecodeState state = _decoder.StartDecode(backend, encoded);
+            using WhisperDecoder.DecodeState state = _decoder.StartDecodeWithBudget(backend, encoded, options.PendingDecodeBytes);
             timer?.Mark("crossKv");
             state.Timer = timer;
             List<int> tokens = GreedyDecode(backend, state, options, timer);
@@ -575,11 +613,32 @@ public sealed class WhisperPipeline : IAudioPipeline, IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
+            Release(_encoder, _decoder, _tokenizer, _loader, failedLoad: false);
+    }
+
+    // Only the file pipeline owns both modules' weights. Direct encoder and decoder users can supply shared tensors.
+    private static void Release(WhisperEncoder? encoder, WhisperDecoder? decoder, WhisperTokenizer? tokenizer,
+        SafeTensorsLoader loader, bool failedLoad)
+    {
+        Exception? first = null;
+        void Drop(IDisposable? owner)
         {
-            _encoder.Dispose();
-            _decoder.Dispose();
-            _tokenizer.Dispose();
-            _loader.Dispose();
+            try { owner?.Dispose(); }
+            catch (Exception error) { first ??= error; }
         }
+
+        Drop(encoder);
+        Drop(decoder);
+        Drop(tokenizer);
+        try
+        {
+            if (encoder is not null)
+                foreach (Tensor weight in encoder.EnumerateWeights()) Drop(weight);
+            if (decoder is not null)
+                foreach (Tensor weight in decoder.EnumerateWeights()) Drop(weight);
+        }
+        catch (Exception error) { first ??= error; }
+        finally { Drop(loader); }
+        if (!failedLoad && first is not null) ExceptionDispatchInfo.Capture(first).Throw();
     }
 }

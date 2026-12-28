@@ -1,3 +1,4 @@
+using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
@@ -7,6 +8,7 @@ using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Sampling;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Tests.Parity;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 using Xunit;
 
@@ -14,7 +16,7 @@ namespace HartsyInference.LLM.Tests.Ssm;
 
 /// <summary>A Qwen3.5-family model built with a context of N tokens takes a longer generation after <see cref="Qwen35Model.ReserveContext"/> (the GGUF load builds 8 192, which
 /// refused a 12 700-token prompt with a KV overflow), keeps the cache it was built with for any request whose prompt fits, grows it as a reply needs, and gives the same hidden
-/// states a model built long would (CPU: F32 against F32, bit for bit). The F16 choice needs a CUDA device and is asserted in the GPU test below.</summary>
+/// states a model built long would (CPU: F32 against F32, bit for bit). CUDA tests cover actual F16 arithmetic.</summary>
 public sealed class Qwen35ContextReservationTests
 {
     private const int Streams = 2;
@@ -38,6 +40,60 @@ public sealed class Qwen35ContextReservationTests
         model.EmbedLookup(embeds, Ids(tokens));
         using Tensor hidden = model.ForwardEmbedsHidden(backend, embeds, tokens);
         return hidden.AsReadOnlySpan<float>().ToArray();
+    }
+
+    [Theory]
+    [InlineData(true, 8184, null, false)]
+    [InlineData(true, 8185, null, true)]
+    [InlineData(true, 8185, false, false)]
+    [InlineData(true, 1, true, true)]
+    [InlineData(false, 8185, null, false)]
+    [InlineData(false, 8185, true, false)]
+    [InlineData(true, int.MaxValue, null, true)]
+    public void PrecisionRequiresBackendSupportAndIncludesPromptPadding(bool supported, int prompt, bool? preference, bool expected)
+    {
+        Assert.Equal(expected, Qwen35Model.UseF16KvCache(supported, prompt, 8192, preference));
+    }
+
+    [Fact]
+    public void ANewReservationCanChangePrecisionAtTheSameCapacityButGrowthPreservesIt()
+    {
+        using IBackend backend = DispatchProxy.Create<IBackend, ReservationBackend>();
+        using Qwen35Model model = Tiny(Built);
+        using (KnobProfile.Create("kv-f16").With(EngineKnobs.TextKvF16, true).Push())
+        {
+            model.ReserveContext(Built - 8, 0, backend);
+            Assert.Equal(Built, model.ContextCapacity);
+            Assert.Equal(DType.F16, model.KvStorageDType);
+            FixedKvCache cache = model.ContextCache;
+            model.ResetState();
+            model.ReserveContext(1, 0, backend);
+            Assert.Same(cache, model.ContextCache);
+        }
+        using (KnobProfile.Create("kv-f32").With(EngineKnobs.TextKvF16, false).Push())
+        {
+            using FixedKvCache grown = model.ContextCache.CopyWithCapacity(1024);
+            Assert.Equal(DType.F16, grown.StorageDType);
+            model.ResetState();
+            model.ReserveContext(Built - 8, 0, backend);
+            Assert.Equal(Built, model.ContextCapacity);
+            Assert.Equal(DType.F32, model.KvStorageDType);
+            model.ReserveContext(Built - 7, 0, backend);
+            Assert.Equal(1024, model.ContextCapacity);
+            Assert.Equal(DType.F32, model.KvStorageDType);
+        }
+    }
+
+    /// <summary>Supports half precision without executing attention or opening a device.</summary>
+    public class ReservationBackend : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
+        {
+            "get_SupportsF16KvCache" => true,
+            "FreeMemoryBytes" => long.MaxValue,
+            "TrimMemoryPool" or "Dispose" => null,
+            _ => throw new NotSupportedException(targetMethod?.Name),
+        };
     }
 
     [Fact]

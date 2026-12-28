@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Kimi;
 using HartsyInference.LLM.Transformer;
@@ -142,6 +143,74 @@ public sealed class KimiK31ShardedLoadTests : IDisposable
             {
                 foreach (Tensor t in weights.Owned) t.Dispose();
             }
+        }
+    }
+
+    [Theory]
+    [InlineData("k_proj.weight", true, 1, typeof(KeyNotFoundException))]
+    [InlineData("v_proj.weight", true, 2, typeof(KeyNotFoundException))]
+    [InlineData("v_proj.weight", false, 3, typeof(InvalidDataException))]
+    [InlineData("q_conv1d.weight", false, 4, typeof(HartsyInferenceException))]
+    public void FailedKdaRead_ReleasesEveryReturnedSlice(string fault, bool missing, int slices, Type error)
+    {
+        KimiSyntheticCheckpoint.WriteSharded(_dir, Config, shardFiles: 2, packedExperts: true, bf16Dense: true);
+        KimiK31Config parsed = ParsedConfig();
+        using KimiK31CheckpointWeights store = KimiK31CheckpointWeights.Open(_dir);
+        FaultingSource source = new(store, fault, missing);
+
+        Assert.Throws(error, () => KimiK31WeightLoader.Load(parsed, source, new KimiK31Shard(1, 2), KeepStoredDType));
+
+        Assert.Equal(slices, source.Returned.Count);
+        Assert.All(source.Returned, tensor => Assert.Throws<ObjectDisposedException>(() => tensor.AsReadOnlySpan<byte>().Length));
+        // The source keeps its mappings. A fresh read of the original projection is still valid.
+        using Tensor retry = store.Read("language_model.model.layers.0.self_attn.q_proj.weight");
+        Assert.True(retry.AsReadOnlySpan<byte>().Length > 0);
+    }
+
+    [Fact]
+    public void FailedDenseConversion_ReleasesTheFusedProjectionAndPreservesTheFailure()
+    {
+        KimiSyntheticCheckpoint.WriteSharded(_dir, Config, shardFiles: 2, packedExperts: true, bf16Dense: true);
+        KimiK31Config parsed = ParsedConfig();
+        using KimiK31CheckpointWeights store = KimiK31CheckpointWeights.Open(_dir);
+        Tensor? projection = null;
+        InvalidOperationException failure = new("Rejected the fused projection.");
+        Tensor Convert(Tensor tensor, string name)
+        {
+            if (!name.EndsWith(".qkv_proj.weight", StringComparison.Ordinal)) return tensor;
+            projection = tensor;
+            throw failure;
+        }
+
+        Assert.Same(failure, Assert.Throws<InvalidOperationException>(() =>
+            KimiK31WeightLoader.Load(parsed, store, new KimiK31Shard(0, 2), Convert)));
+        Assert.NotNull(projection);
+        Assert.Throws<ObjectDisposedException>(() => projection.AsReadOnlySpan<byte>().Length);
+    }
+
+    // Model an absent projection or a malformed U8 weight while retaining each returned tensor for a disposal check.
+    private sealed class FaultingSource(IKimiK31RankWeightSource inner, string suffix, bool missing) : IKimiK31RankWeightSource
+    {
+        public List<Tensor> Returned { get; } = [];
+
+        public bool Has(string name) => inner.Has(name);
+
+        public Tensor Read(string name) => inner.Read(name);
+
+        public Tensor ReadSlice(string name, int dim, long start, long count)
+        {
+            bool corrupt = name.EndsWith("." + suffix, StringComparison.Ordinal);
+            if (corrupt && missing) throw new KeyNotFoundException(name);
+            Tensor slice = inner.ReadSlice(name, dim, start, count);
+            if (corrupt)
+            {
+                TensorShape shape = slice.Shape;
+                slice.Dispose();
+                slice = new Tensor(shape, DType.U8);
+                slice.AsSpan<byte>().Clear();
+            }
+            Returned.Add(slice);
+            return slice;
         }
     }
 

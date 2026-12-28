@@ -11,6 +11,8 @@ internal readonly record struct AudioModelSelector(string Id, string Variant, st
         ArgumentNullException.ThrowIfNull(spec);
         string token = (spec.Catalog?.Id ?? spec.Requested ?? string.Empty).Trim();
         ModelSelector selector = ModelSelector.Parse(token);
-        return new AudioModelSelector(selector.Id, selector.Variant ?? token, spec.LocalPath);
+        // ModelResolver splits a catalog variant into its own field. Direct audio callers can
+        // instead supply the complete selector without a catalog entry.
+        return new AudioModelSelector(selector.Id, spec.Variant ?? selector.Variant ?? token, spec.LocalPath);
     }
 }

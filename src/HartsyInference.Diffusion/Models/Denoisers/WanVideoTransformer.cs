@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Layers.Attention;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Diffusion.Models.Denoisers.UNetBlocks;
@@ -102,26 +103,44 @@ public sealed unsafe partial class WanVideoTransformer : IDisposable, IStreamabl
         }
     }
 
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w) => LoadBackbone(w, loadOutput: OutputHead is null);
+
+    /// <summary>Load shared projections and blocks for a renderer with a separate interval head.</summary>
+    internal void LoadBackbone(IReadOnlyDictionary<string, Tensor> w) => LoadBackbone(w, loadOutput: false);
+
+    private void LoadBackbone(IReadOnlyDictionary<string, Tensor> w, bool loadOutput)
     {
-        if (OutputHead is null)
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        // Reshape2d creates an owned matrix even for a borrowed F32 patch. Keep the same conversion
+        // order so the half-precision patch scratch is gone before any norms are widened.
+        Tensor pw = w["patch_embedding.weight"];
+        if (pw.ElementCount != (long)_config.InnerDim * _patchVec)
+            throw new ArgumentException("Patch projection does not match the configured patch size.", nameof(w));
+        Tensor patch = WanDitOps.Reshape2d(pw, _config.InnerDim, _patchVec);
+        try
+        {
+            LoadProjections(w, loadOutput);
+        }
+        catch
+        {
+            patch.Dispose();
+            throw;
+        }
+        Tensor? previous = _patchW2d;
+        _patchW2d = patch;
+        previous?.Dispose();
+    }
+
+    private void LoadProjections(IReadOnlyDictionary<string, Tensor> w, bool loadOutput)
+    {
+        w.TryGetValue("patch_embedding.bias", out _patchB);
+        if (loadOutput)
         {
             if (!w.ContainsKey("proj_out.weight") && w.ContainsKey(ConvPixelHeadWeights.BottleneckKey))
                 throw new NotSupportedException("This checkpoint predicts pixels through a convolutional head; build the transformer with a ConvPixelHead as its OutputHead.");
             _projOutW = w["proj_out.weight"]; w.TryGetValue("proj_out.bias", out _projOutB);
             _finalScaleShift = TensorCasts.LoadF32(w, "scale_shift_table");
         }
-        LoadBackbone(w);
-    }
-
-    /// <summary>Load shared projections and blocks for a renderer with a separate interval head.</summary>
-    internal void LoadBackbone(IReadOnlyDictionary<string, Tensor> w)
-    {
-        Tensor pw = w["patch_embedding.weight"];
-        if (pw.ElementCount != (long)_config.InnerDim * _patchVec)
-            throw new ArgumentException("Patch projection does not match the configured patch size.", nameof(w));
-        _patchW2d = WanDitOps.Reshape2d(pw, _config.InnerDim, _patchVec);
-        w.TryGetValue("patch_embedding.bias", out _patchB);
         _timeEmb1W = w["condition_embedder.time_embedder.linear_1.weight"]; w.TryGetValue("condition_embedder.time_embedder.linear_1.bias", out _timeEmb1B);
         _timeEmb2W = w["condition_embedder.time_embedder.linear_2.weight"]; w.TryGetValue("condition_embedder.time_embedder.linear_2.bias", out _timeEmb2B);
         _timeProjW = w["condition_embedder.time_proj.weight"]; w.TryGetValue("condition_embedder.time_proj.bias", out _timeProjB);
@@ -650,11 +669,17 @@ public sealed unsafe partial class WanVideoTransformer : IDisposable, IStreamabl
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
+            // The projected contexts belong to this transformer. Their encoder and image keys belong to the caller.
+            IDisposable?[] owned = [_patchW2d, _cosC, _sinC, .. _ctxCache.Values.Select(static entry => entry.Ctx),
+                .. _blocks.Select(static block => block.TakeBroadcastRow())];
+            _cosC = _sinC = null;
+            _ctxCache.Clear();
             _patchW2d = _patchB = _projOutW = _projOutB = _finalScaleShift = null;
             _timeEmb1W = _timeEmb1B = _timeEmb2W = _timeEmb2B = _timeProjW = _timeProjB = null;
             _textW1 = _textB1 = _textW2 = _textB2 = null;
             _imgEmbedder.Clear();
-            ClearContextRope();
+            try { ClearContextRope(); }
+            finally { new CompositeDisposable(owned).Dispose(); }
         }
         GC.SuppressFinalize(this);
     }

@@ -40,7 +40,8 @@ internal static class MusicCatalog
         ManagesOwnWeights = true,
         CacheKey = selector => ResolveMusicGenRepo(selector.Variant),
         ResolveFiles = (selector, cancel) => ResolveMusicGenFilesAsync(ResolveMusicGenRepo(selector.Variant), audioGen: false, cancel),
-        LoadAsync = (_, selector, cancel) => LoadMusicGenFamilyAsync(ResolveMusicGenRepo(selector.Variant), audioGen: false, cancel),
+        LoadAsync = (context, selector, cancel) => LoadMusicGenFamilyAsync(ResolveMusicGenRepo(selector.Variant), audioGen: false, cancel,
+            context.Backend.Device.IsCpu ? context.BeforeMusicLoad : null),
         Stages = _ => [(MusicStageNames.Tokens, 1)],
     };
 
@@ -48,9 +49,10 @@ internal static class MusicCatalog
     internal static MusicModelDescriptor AudioGen { get; } = new MusicModelDescriptor
     {
         ManagesOwnWeights = true,
-        CacheKey = _ => "facebook/audiogen-medium",
-        ResolveFiles = (_, cancel) => ResolveMusicGenFilesAsync("facebook/audiogen-medium", audioGen: true, cancel),
-        LoadAsync = (_, _, cancel) => LoadMusicGenFamilyAsync("facebook/audiogen-medium", audioGen: true, cancel),
+        CacheKey = _ => AudioGenInventory.Medium,
+        ResolveFiles = (_, cancel) => ResolveMusicGenFilesAsync(AudioGenInventory.Medium, audioGen: true, cancel),
+        LoadAsync = (context, _, cancel) => LoadMusicGenFamilyAsync(AudioGenInventory.Medium, audioGen: true, cancel,
+            context.Backend.Device.IsCpu ? context.BeforeMusicLoad : null),
         Stages = _ => [(MusicStageNames.Tokens, 1)],
     };
 
@@ -62,7 +64,7 @@ internal static class MusicCatalog
         bool audioCraft = audioGen || repo.Contains("large", StringComparison.OrdinalIgnoreCase);
         if (audioCraft)
         {
-            string t5Repo = audioGen ? "google-t5/t5-large" : "google-t5/t5-base";
+            string t5Repo = audioGen ? AudioGenInventory.TextRepo : "google-t5/t5-base";
             return
             [
                 new AudioModelFile("pytorch_model.bin", Repo: t5Repo),
@@ -136,18 +138,28 @@ internal static class MusicCatalog
         {
             return "facebook/musicgen-large";
         }
-        return id.Contains("medium", StringComparison.OrdinalIgnoreCase) ? "facebook/musicgen-medium" : "facebook/musicgen-small";
+        return id.Contains("medium", StringComparison.OrdinalIgnoreCase) ? "facebook/musicgen-medium" : MusicGenHostProfile.Small;
     }
 
+    /// <summary>The model's effective generation length after applying the trained window.</summary>
+    internal static float Seconds(MusicRequest request, bool audioGen) =>
+        (float)Math.Clamp(request.Duration.Filled(), 1d, MusicRecipeRegistry.MaxDurationSeconds(audioGen ? "audiogen" : "musicgen"));
+
+    /// <summary>Nonpositive guidance selects the model default, as does an omitted value.</summary>
+    internal static float? Guidance(MusicRequest request) => request.CfgScale is > 0 ? (float)request.CfgScale.Filled() : null;
+
     /// <summary>Loads a MusicGen-family checkpoint (decoder + EnCodec + T5 conditioner).</summary>
-    private static async Task<IMusicRunner> LoadMusicGenFamilyAsync(string repo, bool audioGen, CancellationToken cancel)
+    private static async Task<IMusicRunner> LoadMusicGenFamilyAsync(string repo, bool audioGen, CancellationToken cancel,
+        Action<MusicHostProfile>? beforeLoad = null)
     {
+        using LoadScope scope = new();
+        MusicGenHostProfile? inventory = null;
         Dictionary<string, Tensor> decoderWeights;
         Dictionary<string, Tensor> codecWeights;
         Dictionary<string, Tensor> textWeights;
         IDisposable decoderLoader;
-        IDisposable codecLoader;
-        IDisposable textLoader;
+        IDisposable? codecLoader = null;
+        IDisposable? textLoader = null;
         // AudioGen — and MusicGen large, whose combined HF file is sharded — load from the AudioCraft single-file
         // pickles instead: decoder = state_dict.bin, EnCodec = compression_state_dict.bin, T5 = a standalone repo.
         bool audioCraft = audioGen || repo.Contains("large", StringComparison.OrdinalIgnoreCase);
@@ -156,25 +168,55 @@ internal static class MusicCatalog
             string decoderPath = await AudioModelCache.GetAsync(repo, "state_dict.bin", category: "music", ct: cancel).ConfigureAwait(false);
             string codecPath = await AudioModelCache.GetAsync(repo, "compression_state_dict.bin", category: "music", ct: cancel).ConfigureAwait(false);
             // AudioGen conditions on t5-LARGE (enc_to_dec_proj input = 1024); MusicGen-large uses t5-base.
-            string t5Repo = audioGen ? "google-t5/t5-large" : "google-t5/t5-base";
+            string t5Repo = audioGen ? AudioGenInventory.TextRepo : "google-t5/t5-base";
             string t5Path = await AudioModelCache.GetAsync(t5Repo, "pytorch_model.bin", category: "music", ct: cancel).ConfigureAwait(false);
-            (decoderWeights, decoderLoader) = MusicGenCheckpointConverter.LoadDecoderAny(decoderPath, castToF32: true);
-            (codecWeights, codecLoader) = MusicGenCheckpointConverter.LoadEnCodecAny(codecPath, castToF32: true);
-            (textWeights, textLoader) = MusicGenCheckpointConverter.LoadTextEncoderAny(t5Path, castToF32: true);
+            cancel.ThrowIfCancellationRequested();
+            AudioGenInventory.Snapshot? snapshot = beforeLoad is not null && audioGen
+                ? AudioGenInventory.Capture(decoderPath, codecPath, t5Path) : null;
+            if (snapshot is not null)
+            {
+                inventory = snapshot.Profile;
+                beforeLoad!(inventory);
+                LoadScope owner = scope.Add(new LoadScope());
+                decoderLoader = owner;
+                decoderWeights = AudioGenInventory.PrepareDecoder(snapshot.Decoder.Open(owner, cancel), owner);
+                codecWeights = AudioGenInventory.PrepareTower(snapshot.Codec.Open(owner, cancel), owner, text: false);
+                textWeights = AudioGenInventory.PrepareTower(snapshot.Text.Open(owner, cancel), owner, text: true);
+            }
+            else
+            {
+                (decoderWeights, decoderLoader) = MusicGenCheckpointConverter.LoadDecoderAny(decoderPath, castToF32: true);
+                scope.Add(decoderLoader);
+                (codecWeights, codecLoader) = MusicGenCheckpointConverter.LoadEnCodecAny(codecPath, castToF32: true);
+                scope.Add(codecLoader);
+                (textWeights, textLoader) = MusicGenCheckpointConverter.LoadTextEncoderAny(t5Path, castToF32: true);
+                scope.Add(textLoader);
+            }
         }
         else
         {
             // MusicGen small/medium ship one combined file: small = model.safetensors, medium = pytorch_model.bin.
             string path = await ResolveMusicGenCombinedAsync(repo, cancel).ConfigureAwait(false);
-            (decoderWeights, decoderLoader) = MusicGenCheckpointConverter.LoadDecoderAny(path, castToF32: true);
-            (codecWeights, codecLoader) = MusicGenCheckpointConverter.LoadEnCodecAny(path, castToF32: true);
-            (textWeights, textLoader) = MusicGenCheckpointConverter.LoadTextEncoderAny(path, castToF32: true);
+            // Each new runner opens the current file once. An older runner may still own a replaced checkpoint.
+            (Dictionary<string, Tensor> raw, IDisposable handle) = MusicGenCheckpointConverter.ReadRaw(path);
+            decoderLoader = scope.Add(handle);
+            cancel.ThrowIfCancellationRequested();
+            if (beforeLoad is not null && repo == MusicGenHostProfile.Small && path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase))
+            {
+                inventory = MusicGenHostProfile.Read(raw, static t => (t.DType, t.Shape));
+                if (inventory is not null) beforeLoad(inventory);
+            }
+            decoderWeights = MusicGenCheckpointConverter.MapDecoderWeights(raw, castToF32: true);
+            codecWeights = MusicGenCheckpointConverter.MapEnCodecWeights(raw, castToF32: true);
+            textWeights = MusicGenCheckpointConverter.MapTextEncoderWeights(raw, castToF32: true);
         }
 
         MusicGenConfig config = audioGen ? MusicGenConfig.AudioGen : InferMusicGenSize(decoderWeights, repo);
-        MusicGenDecoder decoder = new MusicGenDecoder(config);
+        MusicGenDecoder decoder = scope.Add(new MusicGenDecoder(config));
         decoder.LoadWeights(decoderWeights, prefix: "model.decoder");
         EnCodec codec = new EnCodec(audioGen ? EnCodecConfig.EnCodec16kHz : EnCodecConfig.EnCodec32kHz);
+        LoadScope? fusions = inventory is null ? null : scope.Add(new LoadScope());
+        inventory?.PrepareCodec(codecWeights, fusions!);
         codec.LoadWeights(codecWeights);
         // AudioGen conditions on t5-large (dim 1024); MusicGen on t5-base.
         T5TextEncoderConfig textConfig = audioGen
@@ -190,9 +232,10 @@ internal static class MusicCatalog
                 UseReluActivation = true,
             }
             : T5TextEncoderConfig.T5Base;
-        T5TextEncoder textEncoder = new T5TextEncoder(textConfig);
+        T5TextEncoder textEncoder = scope.Add(new T5TextEncoder(textConfig));
         textEncoder.LoadWeights(textWeights);
-        T5Tokenizer tokenizer = new T5Tokenizer(maxLength: T5MaxTokens);
+        T5Tokenizer tokenizer = scope.Add(new T5Tokenizer(maxLength: T5MaxTokens));
+        cancel.ThrowIfCancellationRequested();
 
         MusicGenPipeline pipeline = new MusicGenPipeline(config, decoder, codec);
         Logs.Info($"[Audio][MusicGen] Loaded {repo} ({config.CodecSampleRate} Hz).");
@@ -209,16 +252,15 @@ internal static class MusicCatalog
                 tokens[i] = rawIds[i];
             }
             tokens[rawIds.Count] = T5Tokenizer.EosTokenId;
-            Tensor textStates = textEncoder.Encode(backend, [tokens], [T5Tokenizer.CreateAttentionMask(tokens)]);
-            backend.Sync();
-            backend.FreeWeights(textEncoder.EnumerateWeights());
+            Tensor textStates = EncodeMusicGenText(backend, textEncoder.EnumerateWeights(),
+                () => textEncoder.Encode(backend, [tokens], [T5Tokenizer.CreateAttentionMask(tokens)]));
             try
             {
                 // MusicGen/AudioGen are trained on windows of at most 30 s. Sampling knobs ride the request
                 // (null = the model's own defaults: cfg_coef 3.0, temperature 1.0, top-k 250, top-p off).
-                float[] samples = pipeline.Synthesize(backend, textStates,
-                    seconds: (float)Math.Clamp(request.Duration.Filled(), 1d, MusicRecipeRegistry.MaxDurationSeconds(audioGen ? "audiogen" : "musicgen")), seed: request.Seed ?? 0,
-                    guidance: request.CfgScale is > 0 ? (float)request.CfgScale.Filled() : null,
+                float[] samples = pipeline.Synthesize(backend, textStates, ct,
+                    seconds: Seconds(request, audioGen), seed: request.Seed ?? 0,
+                    guidance: Guidance(request),
                     temperature: request.Temperature is > 0 ? (float)request.Temperature.Value : null,
                     topK: request.TopK is > 0 ? request.TopK.Value : null,
                     topP: request.TopP is > 0 ? (float)request.TopP.Value : null,
@@ -231,7 +273,43 @@ internal static class MusicCatalog
             }
         }
 
-        return new MusicRunner(config.CodecSampleRate, Synth, textEncoder, tokenizer, decoderLoader, codecLoader, textLoader);
+        MusicRunner runner = new(config.CodecSampleRate, Synth, pipeline, textEncoder, tokenizer, fusions, decoderLoader, codecLoader, textLoader)
+        {
+            HostProfile = inventory,
+        };
+        scope.Commit();
+        return runner;
+    }
+
+    /// <summary>T5 can promote weights partway through encoding. Release those device copies on every exit,
+    /// transferring the states to the decoder only when both synchronization and release succeeded.</summary>
+    internal static Tensor EncodeMusicGenText(IBackend backend, IEnumerable<Tensor> weights, Func<Tensor> encode)
+    {
+        Tensor? states = null;
+        bool ready = false;
+        try
+        {
+            states = encode();
+            backend.Sync();
+            ready = true;
+            return states;
+        }
+        finally
+        {
+            MusicGenCleanup cleanup = new();
+            bool released = false;
+            try
+            {
+                backend.FreeWeights(weights);
+                released = true;
+            }
+            catch (Exception error)
+            {
+                cleanup.Record(error);
+            }
+            if (!ready || !released) cleanup.Dispose(states);
+            cleanup.Finish(ready);
+        }
     }
 
     /// <summary>The MusicGen combined checkpoint: small ships model.safetensors; medium ships pytorch_model.bin.</summary>

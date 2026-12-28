@@ -20,22 +20,29 @@ public static class GgufDequantizer
             throw new ArgumentException($"Target dtype must be F32, F16 or BF16, got {targetDtype}.", nameof(targetDtype));
 
         IGgufCodec codec = GgufCodecRegistry.Get(source.DType);
-        Tensor result = new Tensor(source.Shape, targetDtype);
-        long elementCount = source.Shape.ElementCount;
-
-        if (targetDtype == DType.F32)
+        Tensor result = new(source.Shape, targetDtype);
+        try
         {
-            codec.DequantizeToF32((byte*)source.DataPointer, (float*)result.DataPointer, elementCount);
+            long elementCount = source.Shape.ElementCount;
+            if (targetDtype == DType.F32)
+            {
+                codec.DequantizeToF32((byte*)source.DataPointer, (float*)result.DataPointer, elementCount);
+            }
+            else if (targetDtype == DType.F16)
+            {
+                codec.DequantizeToF16((byte*)source.DataPointer, (Half*)result.DataPointer, elementCount);
+            }
+            else
+            {
+                DequantizeToBf16(codec, source, result);
+            }
+            return result;
         }
-        else if (targetDtype == DType.F16)
+        catch
         {
-            codec.DequantizeToF16((byte*)source.DataPointer, (Half*)result.DataPointer, elementCount);
+            result.Dispose();
+            throw;
         }
-        else
-        {
-            DequantizeToBf16(codec, source, result);
-        }
-        return result;
     }
 
     /// <summary>Decodes whole blocks through a small F32 buffer, in parallel, so a large weight needs no F32 copy of itself.</summary>

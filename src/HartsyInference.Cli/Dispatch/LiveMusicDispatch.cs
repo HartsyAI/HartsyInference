@@ -53,6 +53,17 @@ internal static class LiveMusicDispatch
             ? [.. joined.Split(ScheduleSeparator, StringSplitOptions.RemoveEmptyEntries).Select(ParseChange).OrderBy(c => c.Seconds)]
             : [];
 
+    /// <summary>Use the same opening settings before model acquisition and when starting the stream.</summary>
+    internal static LiveMusicRequest Request(string prompt, ParamState parameters) => new()
+    {
+        Memory = parameters.Memory,
+        Prompt = string.IsNullOrWhiteSpace(prompt) ? null : prompt,
+        Seed = parameters.GetInt("seed", 0),
+        Temperature = parameters.GetFloatOrNull("temperature"),
+        TopK = parameters.GetIntOrNull("top-k"),
+        StyleGuidance = parameters.GetFloatOrNull("style-guidance"),
+    };
+
     /// <summary>Opens a stream with <paramref name="prompt"/> as its first style, renders <c>seconds</c> of it one frame at a time with
     /// the schedule applied at frame boundaries, and returns the WAV with the time per frame.</summary>
     public static async Task<GeneratedArtifact> RenderAsync(IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters,
@@ -61,14 +72,7 @@ internal static class LiveMusicDispatch
         double seconds = parameters.GetDoubleOrNull("seconds") ?? DefaultSeconds;
         CheckSeconds(seconds);
         IReadOnlyList<StyleChange> schedule = Schedule(parameters);
-        LiveMusicRequest request = new()
-        {
-            Prompt = string.IsNullOrWhiteSpace(prompt) ? null : prompt,
-            Seed = parameters.GetInt("seed", 0),
-            Temperature = parameters.GetFloatOrNull("temperature"),
-            TopK = parameters.GetIntOrNull("top-k"),
-            StyleGuidance = parameters.GetFloatOrNull("style-guidance"),
-        };
+        LiveMusicRequest request = Request(prompt, parameters);
         Stopwatch open = Stopwatch.StartNew();
         using ILiveMusicSession session = await engine.LiveMusic.OpenAsync(spec, request, cancel).ConfigureAwait(false);
         double openSeconds = open.Elapsed.TotalSeconds;

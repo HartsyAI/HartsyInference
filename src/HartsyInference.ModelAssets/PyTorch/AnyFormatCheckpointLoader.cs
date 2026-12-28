@@ -29,15 +29,24 @@ public sealed class AnyFormatCheckpointLoader : IDisposable
         }
         using SafeTensorsLoader loader = new();
         loader.Load(filePath);
-        Dictionary<string, Tensor> owned = new(StringComparer.Ordinal);
-        foreach ((string name, Tensor view) in loader.GetAllTensors())
+        Dictionary<string, Tensor> owned = new(loader.Descriptors.Count, StringComparer.Ordinal);
+        try
         {
-            Tensor copy = new(view.Shape, view.DType);
-            long bytes = Tensor.ComputeByteSize(view.Shape, view.DType);
-            Buffer.MemoryCopy(view.DataPointer, copy.DataPointer, bytes, bytes);
-            owned[name] = copy;
+            foreach ((string name, Tensor view) in loader.GetAllTensors())
+            {
+                Tensor copy = new(view.Shape, view.DType);
+                // DataPointer allocates the native buffer lazily, so register the copy first.
+                owned.Add(name, copy);
+                long bytes = Tensor.ComputeByteSize(view.Shape, view.DType);
+                Buffer.MemoryCopy(view.DataPointer, copy.DataPointer, bytes, bytes);
+            }
+            _owned = owned;
         }
-        _owned = owned;
+        catch
+        {
+            foreach (Tensor copy in owned.Values) copy.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Every tensor in the file, keyed as <see cref="PytorchPickleLoader.GetAllTensors"/> keys them.</summary>

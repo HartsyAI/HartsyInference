@@ -13,6 +13,9 @@ public sealed record MemoryEstimate
     /// <summary>The phases the generation runs, each with its own weights and working memory.</summary>
     public required IReadOnlyList<MemoryPhase> Phases { get; init; }
 
+    /// <summary>A pinned denoiser survives the handoff to other phases on its device.</summary>
+    public bool RetainDenoiser { get; init; }
+
     /// <summary>Where the activation numbers came from.</summary>
     public required MemoryEstimateAccuracy Accuracy { get; init; }
 
@@ -38,6 +41,8 @@ public sealed record MemoryEstimate
     private long Fold(bool unloadBetweenPhases, Func<MemoryComponent, bool> onDevice, bool streamed)
     {
         ArgumentNullException.ThrowIfNull(onDevice);
+        long retained = unloadBetweenPhases && RetainDenoiser && onDevice(MemoryComponent.Denoiser)
+            ? Phases.Where(static phase => phase.Component == MemoryComponent.Denoiser).Sum(static phase => phase.WeightBytes) : 0;
         long peak = 0;
         long weights = 0;
         long activations = 0;
@@ -48,7 +53,7 @@ public sealed record MemoryEstimate
                 continue;
             }
             long phaseBytes = streamed ? phase.FloorBytes : phase.ResidentBytes;
-            peak = Math.Max(peak, phaseBytes);
+            peak = Math.Max(peak, phase.Component == MemoryComponent.Denoiser ? phaseBytes : checked(phaseBytes + retained));
             weights += phaseBytes - phase.ActivationBytes;
             activations = Math.Max(activations, phase.ActivationBytes);
         }

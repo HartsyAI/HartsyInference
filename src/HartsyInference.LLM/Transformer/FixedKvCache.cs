@@ -73,14 +73,22 @@ public sealed class FixedKvCache : IKvCache, IDisposable
         _k = new Tensor?[numLayers];
         _v = new Tensor?[numLayers];
         _layerBackend = new IBackend?[numLayers];
-        for (int i = 0; i < numLayers; i++)
+        try
         {
-            int hd = headDimPerLayer[i];
-            if (hd <= 0) throw new ArgumentOutOfRangeException(nameof(headDimPerLayer), $"layer {i} head dim must be positive.");
-            _capacity[i] = maxSequenceLength;
-            TensorShape shape = new(1, numKvHeads, maxSequenceLength, hd);
-            _k[i] = new Tensor(shape, dtype);
-            _v[i] = new Tensor(shape, dtype);
+            for (int i = 0; i < numLayers; i++)
+            {
+                int hd = headDimPerLayer[i];
+                if (hd <= 0) throw new ArgumentOutOfRangeException(nameof(headDimPerLayer), $"layer {i} head dim must be positive.");
+                _capacity[i] = maxSequenceLength;
+                TensorShape shape = new(1, numKvHeads, maxSequenceLength, hd);
+                _k[i] = new Tensor(shape, dtype);
+                _v[i] = new Tensor(shape, dtype);
+            }
+        }
+        catch
+        {
+            Dispose();
+            throw;
         }
     }
 

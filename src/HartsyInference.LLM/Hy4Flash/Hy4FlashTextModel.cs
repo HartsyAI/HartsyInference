@@ -44,6 +44,8 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
     /// <summary>True for the opt-in text-only route that discards each decoder layer after use.</summary>
     public bool Streaming => _checkpoint.Streaming;
 
+    internal Hy4FlashStreamingProfile? StreamingProfile => _checkpoint.StreamingProfile;
+
     /// <inheritdoc />
     public ILlmTokenizer Tokenizer { get; }
 
@@ -88,12 +90,9 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
     public static Hy4FlashTextModel LoadStreamed(IBackend backend, string directory, int maxSequenceTokens, long workingSetBytes) =>
         LoadCore(backend, directory, maxSequenceTokens, MaxHostWeightBytes, workingSetBytes);
 
-    private static Hy4FlashTextModel LoadCore(IBackend backend, string directory, int maxSequenceTokens, long maxWeightBytes, long? streamingBudget)
+    /// <summary>Read the same tokenizer and template for pre-eviction context checks without opening a weight shard.</summary>
+    internal static (ILlmTokenizer Tokenizer, IChatTemplate Template) ReadPromptAssets(string directory)
     {
-        ArgumentNullException.ThrowIfNull(backend);
-        ArgumentException.ThrowIfNullOrEmpty(directory);
-        if (streamingBudget is null) RequireLoadable(directory, maxWeightBytes);
-        else if (backend.Device.IsGpu) throw new NotSupportedException("Hy4 Flash layer streaming requires a CPU backend.");
         Hy4FlashConfig config = Hy4FlashConfig.Load(Path.Combine(directory, "config.json"));
         string tokenizerPath = Path.Combine(directory, "tokenizer.json"), chatPath = Path.Combine(directory, "chat_template.jinja");
         (string? bosLiteral, string? eosLiteral) = HfChatAssets.SpecialTokenLiterals(directory);
@@ -118,7 +117,16 @@ public sealed class Hy4FlashTextModel : IHostReferenceTextModel
         CheckImageId(tokenizer, Hy4FlashChatTemplate.ImagePadLiteral, config.ImageTokenId);
         CheckImageId(tokenizer, Hy4FlashChatTemplate.ImageStartLiteral, config.ImageStartTokenId);
         CheckImageId(tokenizer, Hy4FlashChatTemplate.ImageEndLiteral, config.ImageEndTokenId);
+        return (tokenizer, template);
+    }
 
+    private static Hy4FlashTextModel LoadCore(IBackend backend, string directory, int maxSequenceTokens, long maxWeightBytes, long? streamingBudget)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentException.ThrowIfNullOrEmpty(directory);
+        if (streamingBudget is null) RequireLoadable(directory, maxWeightBytes);
+        else if (backend.Device.IsGpu) throw new NotSupportedException("Hy4 Flash layer streaming requires a CPU backend.");
+        (ILlmTokenizer tokenizer, IChatTemplate template) = ReadPromptAssets(directory);
         Hy4FlashCheckpoint checkpoint = Hy4FlashCheckpoint.Open(directory);
         Hy4FlashModel? model = null;
         Hy4FlashVisionTower? vision = null;

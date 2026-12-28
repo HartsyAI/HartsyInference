@@ -53,8 +53,16 @@ internal sealed class StreamingCausalConv2d : IDisposable
         if (HistoryFrames == 0)
             return null;
         Tensor history = new(new TensorShape((long)HistoryFrames * lanes, InChannels, 1, width), DType.F32);
-        backend.Fill(history, 0f);
-        return history;
+        try
+        {
+            backend.Fill(history, 0f);
+            return history;
+        }
+        catch
+        {
+            history.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Convolves <paramref name="input"/> and advances <paramref name="history"/> past it. The caller owns the

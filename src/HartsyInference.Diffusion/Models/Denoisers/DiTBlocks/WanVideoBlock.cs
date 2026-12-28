@@ -648,6 +648,10 @@ public sealed unsafe class WanVideoBlock : IStreamingBlock
     // Built once on first use; fill-before-publish + CAS because two
     // branch/rank threads (CFG-parallel, context-parallel) share the block and race the first touch.
     private Tensor? _ones;
+
+    /// <summary>Hands the cached broadcast row to the owning transformer's teardown.</summary>
+    internal Tensor? TakeBroadcastRow() => Interlocked.Exchange(ref _ones, null);
+
     private Tensor Ones()
     {
         if (_ones is null)

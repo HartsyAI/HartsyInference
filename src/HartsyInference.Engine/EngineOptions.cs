@@ -7,6 +7,26 @@ namespace HartsyInference.Engine;
 /// server maps its own options onto this; the CLI constructs it directly.</summary>
 public sealed class EngineOptions
 {
+    /// <summary>Create host options with a snapshot of the memory policy. A positive text streaming budget
+    /// opts in to supported CPU directory loaders. The budget includes headroom and cannot relax the policy.
+    /// Omit it to preserve the individual loaders' defaults.</summary>
+    public static EngineOptions ForMemory(Planning.Memory.MemoryPolicy? memory, string? textStreamingBudget)
+    {
+        long? bytes = Planning.Memory.MemoryPolicy.ParseSize(textStreamingBudget);
+        if (textStreamingBudget is not null && bytes is not > 0)
+            throw new ArgumentException("Text streaming needs a positive host budget in bytes, KiB, MiB or GiB.", nameof(textStreamingBudget));
+        return new EngineOptions
+        {
+            Memory = memory?.Snapshot(),
+            Hy4FlashStreamingBudgetBytes = bytes,
+            Ling33FlashStreamingBudgetBytes = bytes,
+            Glm54StreamingBudgetBytes = bytes,
+        };
+    }
+
+    /// <summary>Server-wide limits for placement and admission.</summary>
+    public Planning.Memory.MemoryPolicy? Memory { get; set; }
+
     /// <summary>Explicit host working-memory budget in bytes for the local Ling-3.3-flash text reference, including
     /// 4 GiB headroom. Null disables this high-I/O CPU path. The model must already be present on disk.</summary>
     public long? Ling33FlashStreamingBudgetBytes { get; set; }

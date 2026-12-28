@@ -78,13 +78,21 @@ public sealed class MagentaDepthformer : IDisposable
 
     /// <summary>Opens upstream's checkpoint (<c>mrt3_base.safetensors</c>, F32) or an ahead-of-time cast of it (BF16 or F16
     /// projections), memory-mapped; the model keeps the file open while it lives.</summary>
-    public static MagentaDepthformer Open(string path, MagentaDepthformerConfig? config = null)
+    public static MagentaDepthformer Open(string path, MagentaDepthformerConfig? config = null) =>
+        Open(path, config ?? MagentaDepthformerConfig.Base, null);
+
+    /// <summary>Validate the open mapping before copying kernels. A service can recheck both this model
+    /// and its decoder against live budgets without reopening either file.</summary>
+    internal static MagentaDepthformer Open(string path, MagentaDepthformerConfig config,
+        Action<long, long, long>? admit)
     {
         SafeTensorsLoader file = new();
         try
         {
             file.Load(path);
-            return new MagentaDepthformer(config ?? MagentaDepthformerConfig.Base, file.GetTensor, file);
+            (long owned, long preload) = Ckpt.WeightBytes(config, file.Descriptors);
+            admit?.Invoke(file.MappedBytes, owned, preload);
+            return new MagentaDepthformer(config, file.GetTensor, file);
         }
         catch
         {
@@ -124,18 +132,18 @@ public sealed class MagentaDepthformer : IDisposable
         using Tensor temporal = TemporalStep(backend, session, input, encoded);
         int[] frame = new int[Config.Codebooks];
         BeginDepth(session);
-        Tensor depthInput = temporal;
         for (int q = 0; q < Config.Codebooks; q++)
         {
+            // The first step borrows temporal. Every later step owns the preceding code's
+            // embedding, including when sampling is cancelled or rejects the next code.
+            using Tensor? previous = q == 0 ? null : EmbedId(frame[q - 1]);
             int code;
-            using (Tensor hidden = DepthStep(backend, session, depthInput))
+            using (Tensor hidden = DepthStep(backend, session, previous ?? temporal))
             using (Tensor logits = Logits(backend, hidden, q))
                 code = pick(q, logits);
             if ((uint)code >= (uint)Config.CodebookSize)
                 throw new InvalidOperationException($"Codebook {q} was given code {code}; it has {Config.CodebookSize}.");
             frame[q] = Config.CodebookStart(q) + code;
-            if (!ReferenceEquals(depthInput, temporal)) depthInput.Dispose();
-            if (q + 1 < Config.Codebooks) depthInput = EmbedId(frame[q]);
         }
         session.PreviousFrame = frame;
         return frame;
@@ -170,23 +178,27 @@ public sealed class MagentaDepthformer : IDisposable
         for (int i = 0; i < width; i++) regularMean[i] *= inverse;
 
         Tensor x = new(new TensorShape(1, width), DType.F32);
-        backend.Linear(x, style, _styleProjection, null);
-        backend.Add(x, x, regular);
-        backend.Scale(x, x, 0.5f);
-        RotaryStep encoderStep = new(c.Encoder, session.Encoder.Steps, c.RopeWavelength);
-        using (encoderStep)
+        try
         {
-            for (int layer = 0; layer < c.Encoder.Layers; layer++)
+            backend.Linear(x, style, _styleProjection, null);
+            backend.Add(x, x, regular);
+            backend.Scale(x, x, 0.5f);
+            RotaryStep encoderStep = new(c.Encoder, session.Encoder.Steps, c.RopeWavelength);
+            using (encoderStep)
             {
-                x = Replace(x, _encoderAttention[layer].SelfStep(backend, x, session.Encoder, layer, encoderStep.Cos, encoderStep.Sin));
-                x = Replace(x, _encoderFeedForward[layer].Forward(backend, x));
+                for (int layer = 0; layer < c.Encoder.Layers; layer++)
+                {
+                    x = Replace(x, _encoderAttention[layer].SelfStep(backend, x, session.Encoder, layer, encoderStep.Cos, encoderStep.Sin));
+                    x = Replace(x, _encoderFeedForward[layer].Forward(backend, x));
+                }
             }
+            session.Encoder.Advance();
+            return FinalNorm(backend, x, _encoderNormScale, _encoderNormBias);
         }
-        session.Encoder.Advance();
-        Tensor encoded = new(x.Shape, DType.F32);
-        backend.LayerNorm(encoded, x, _encoderNormScale, _encoderNormBias, c.NormEpsilon);
-        x.Dispose();
-        return encoded;
+        finally
+        {
+            x.Dispose();
+        }
     }
 
     /// <summary>The temporal decoder's input for <paramref name="frame"/> (absolute ids): the mean of the frame's embeddings,
@@ -197,16 +209,24 @@ public sealed class MagentaDepthformer : IDisposable
         int width = Config.Temporal.Width;
         float scale = (float)Math.Sqrt(width);
         Tensor input = new(new TensorShape(1, width), DType.F32);
-        Span<float> mean = input.AsSpan<float>();
-        ReadOnlySpan<float> table = _decoderTable.AsReadOnlySpan<float>();
-        foreach (int id in frame)
+        try
         {
-            ReadOnlySpan<float> row = Row(table, id, width);
-            for (int i = 0; i < width; i++) mean[i] += row[i] * scale;
+            Span<float> mean = input.AsSpan<float>();
+            ReadOnlySpan<float> table = _decoderTable.AsReadOnlySpan<float>();
+            foreach (int id in frame)
+            {
+                ReadOnlySpan<float> row = Row(table, id, width);
+                for (int i = 0; i < width; i++) mean[i] += row[i] * scale;
+            }
+            float inverse = 1f / frame.Length;
+            for (int i = 0; i < width; i++) mean[i] *= inverse;
+            return input;
         }
-        float inverse = 1f / frame.Length;
-        for (int i = 0; i < width; i++) mean[i] *= inverse;
-        return input;
+        catch
+        {
+            input.Dispose();
+            throw;
+        }
     }
 
     /// <summary>One temporal decoder step on <paramref name="input"/> with this frame's <paramref name="encoded"/> encoder
@@ -219,17 +239,25 @@ public sealed class MagentaDepthformer : IDisposable
         Tensor x = input;
         using RotaryStep self = new(c.Temporal, session.Temporal.Steps, c.RopeWavelength);
         using RotaryStep cross = new(c.Temporal, session.Cross.Steps, c.RopeWavelength);
-        for (int layer = 0; layer < c.Temporal.Layers; layer++)
+        try
         {
-            Tensor attended = _temporalSelf[layer].SelfStep(backend, x, session.Temporal, layer, self.Cos, self.Sin, session.Weighting);
-            x = ReferenceEquals(x, input) ? attended : Replace(x, attended);
-            _temporalCross[layer].AppendSource(backend, encoded, session.Cross, layer, cross.Cos, cross.Sin);
-            x = Replace(x, _temporalCross[layer].CrossStep(backend, x, session.Cross, layer, self.Cos, self.Sin));
-            x = Replace(x, _temporalFeedForward[layer].Forward(backend, x));
+            for (int layer = 0; layer < c.Temporal.Layers; layer++)
+            {
+                Tensor attended = _temporalSelf[layer].SelfStep(backend, x, session.Temporal, layer, self.Cos, self.Sin, session.Weighting);
+                x = ReferenceEquals(x, input) ? attended : Replace(x, attended);
+                _temporalCross[layer].AppendSource(backend, encoded, session.Cross, layer, cross.Cos, cross.Sin);
+                x = Replace(x, _temporalCross[layer].CrossStep(backend, x, session.Cross, layer, self.Cos, self.Sin));
+                x = Replace(x, _temporalFeedForward[layer].Forward(backend, x));
+            }
+            session.Temporal.Advance();
+            session.Cross.Advance();
+            return x;
         }
-        session.Temporal.Advance();
-        session.Cross.Advance();
-        return x;
+        catch
+        {
+            if (!ReferenceEquals(x, input)) x.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Starts a frame's depth sequence at position 0.</summary>
@@ -249,20 +277,24 @@ public sealed class MagentaDepthformer : IDisposable
         if (session.Depth.Steps >= c.Codebooks)
             throw new InvalidOperationException($"A frame has {c.Codebooks} depth steps; call BeginDepth for the next frame.");
         Tensor x = new(new TensorShape(1, c.Depth.Width), DType.F32);
-        backend.Linear(x, input, _depthAdapter, null);
-        using (RotaryStep step = new(c.Depth, session.Depth.Steps, c.RopeWavelength))
+        try
         {
-            for (int layer = 0; layer < c.Depth.Layers; layer++)
+            backend.Linear(x, input, _depthAdapter, null);
+            using (RotaryStep step = new(c.Depth, session.Depth.Steps, c.RopeWavelength))
             {
-                x = Replace(x, _depthAttention[layer].SelfStep(backend, x, session.Depth, layer, step.Cos, step.Sin));
-                x = Replace(x, _depthFeedForward[layer].Forward(backend, x));
+                for (int layer = 0; layer < c.Depth.Layers; layer++)
+                {
+                    x = Replace(x, _depthAttention[layer].SelfStep(backend, x, session.Depth, layer, step.Cos, step.Sin));
+                    x = Replace(x, _depthFeedForward[layer].Forward(backend, x));
+                }
             }
+            session.Depth.Advance();
+            return FinalNorm(backend, x, _depthNormScale, _depthNormBias);
         }
-        session.Depth.Advance();
-        Tensor hidden = new(x.Shape, DType.F32);
-        backend.LayerNorm(hidden, x, _depthNormScale, _depthNormBias, c.NormEpsilon);
-        x.Dispose();
-        return hidden;
+        finally
+        {
+            x.Dispose();
+        }
     }
 
     /// <summary>Capped logits of a depth hidden state: codebook <paramref name="codebook"/>'s own
@@ -272,23 +304,28 @@ public sealed class MagentaDepthformer : IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         MagentaDepthformerConfig c = Config;
-        Tensor logits;
         if (codebook is int q)
         {
             ArgumentOutOfRangeException.ThrowIfNegative(q);
             ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(q, c.Codebooks);
-            logits = new Tensor(new TensorShape(1, c.CodebookSize), DType.F32);
-            backend.LinearWeightRows(logits, hidden, _logitsWeight, _logitsBias, c.CodebookStart(q), c.CodebookSize);
         }
-        else
+        Tensor logits = new(new TensorShape(1, codebook.HasValue ? c.CodebookSize : c.OutputVocab), DType.F32);
+        try
         {
-            logits = new Tensor(new TensorShape(1, c.OutputVocab), DType.F32);
-            backend.Linear(logits, hidden, _logitsWeight, _logitsBias);
+            if (codebook is int index)
+                backend.LinearWeightRows(logits, hidden, _logitsWeight, _logitsBias, c.CodebookStart(index), c.CodebookSize);
+            else
+                backend.Linear(logits, hidden, _logitsWeight, _logitsBias);
+            backend.Scale(logits, logits, 1f / c.LogitCap);
+            backend.Tanh(logits, logits);
+            backend.Scale(logits, logits, c.LogitCap);
+            return logits;
         }
-        backend.Scale(logits, logits, 1f / c.LogitCap);
-        backend.Tanh(logits, logits);
-        backend.Scale(logits, logits, c.LogitCap);
-        return logits;
+        catch
+        {
+            logits.Dispose();
+            throw;
+        }
     }
 
     /// <summary>The depth input for output id <paramref name="id"/>: its embedding scaled by √(temporal width), <c>[1, width]</c>.</summary>
@@ -298,10 +335,18 @@ public sealed class MagentaDepthformer : IDisposable
         int width = Config.Temporal.Width;
         float scale = (float)Math.Sqrt(width);
         Tensor embedded = new(new TensorShape(1, width), DType.F32);
-        Span<float> destination = embedded.AsSpan<float>();
-        ReadOnlySpan<float> row = Row(_decoderTable.AsReadOnlySpan<float>(), id, width);
-        for (int i = 0; i < width; i++) destination[i] = row[i] * scale;
-        return embedded;
+        try
+        {
+            Span<float> destination = embedded.AsSpan<float>();
+            ReadOnlySpan<float> row = Row(_decoderTable.AsReadOnlySpan<float>(), id, width);
+            for (int i = 0; i < width; i++) destination[i] = row[i] * scale;
+            return embedded;
+        }
+        catch
+        {
+            embedded.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Frees the converted weights and closes the checkpoint.</summary>
@@ -324,6 +369,21 @@ public sealed class MagentaDepthformer : IDisposable
     {
         ReadOnlySpan<float> values = table.Slice(row * destination.Length, destination.Length);
         for (int i = 0; i < destination.Length; i++) destination[i] += values[i];
+    }
+
+    private Tensor FinalNorm(IBackend backend, Tensor input, Tensor scale, Tensor bias)
+    {
+        Tensor output = new(input.Shape, DType.F32);
+        try
+        {
+            backend.LayerNorm(output, input, scale, bias, Config.NormEpsilon);
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 
     private static Tensor Replace(Tensor previous, Tensor next)

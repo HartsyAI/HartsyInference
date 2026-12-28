@@ -12,6 +12,7 @@ internal abstract class AudioRunnerLease : IDisposable
     private readonly AudioRuntime _runtime;
     private readonly IDisposable _pin;
     private readonly CancellationTokenSource _closing = new();
+    private readonly object _callLock = new();
     private string? _closedReason;
     private int _pinReleased;
 
@@ -28,8 +29,12 @@ internal abstract class AudioRunnerLease : IDisposable
     /// <summary>The prefixed model key, e.g. <c>tts:hexgrad/Kokoro-82M</c>, for messages.</summary>
     internal string ModelKey { get; }
 
-    /// <summary>Held around every runner call.</summary>
-    protected object CallLock { get; } = new();
+    /// <summary>Holds the call lock until runner access ends, including when the call fails.</summary>
+    protected CallScope BeginCall()
+    {
+        Monitor.Enter(_callLock);
+        return new CallScope(this);
+    }
 
     /// <summary>Cancelled when the lease closes, so a call of several runner steps stops between them
     /// instead of running on against a released runner.</summary>
@@ -40,22 +45,10 @@ internal abstract class AudioRunnerLease : IDisposable
     internal bool Revoke(TimeSpan wait)
     {
         Signal(RevokedReason);
-        bool held = Monitor.TryEnter(CallLock, wait);
-        try
-        {
-            Close(RevokedReason, held);
-        }
-        finally
-        {
-            if (held)
-            {
-                Monitor.Exit(CallLock);
-            }
-        }
-        return held;
+        return TryClose(wait);
     }
 
-    /// <summary>Throws once the lease is disposed or revoked; authoritative only under <see cref="CallLock"/>.</summary>
+    /// <summary>Throws once the lease is disposed or revoked. Check inside the call scope.</summary>
     protected void ThrowIfClosed()
     {
         string? reason = Volatile.Read(ref _closedReason);
@@ -75,30 +68,37 @@ internal abstract class AudioRunnerLease : IDisposable
         }
     }
 
-    /// <summary>Runs once, under <see cref="CallLock"/>, when the lease closes by Dispose or revocation and before its pin is released:
-    /// the place for a lease to close what it owns beyond the pin. Not run when a revocation gave up waiting for a call still in flight.</summary>
+    /// <summary>Runs once under the call lock after the final call and before releasing the pin.</summary>
     protected virtual void OnClosed()
     {
     }
 
-    /// <summary>Signals the close, runs <see cref="OnClosed"/> when the call lock is held, and releases the pin once, so a revocation
-    /// racing a Dispose does not release it twice.</summary>
-    private void Close(string reason, bool holdsLock)
+    private bool TryClose(TimeSpan wait)
     {
-        Signal(reason);
-        if (Interlocked.Exchange(ref _pinReleased, 1) == 0)
+        // A caller inside a runner callback can re-enter the monitor but is still using its weights.
+        if (Monitor.IsEntered(_callLock) || !Monitor.TryEnter(_callLock, wait))
         {
-            try
+            return false;
+        }
+        try
+        {
+            if (Interlocked.Exchange(ref _pinReleased, 1) == 0)
             {
-                if (holdsLock)
+                try
                 {
                     OnClosed();
                 }
+                finally
+                {
+                    _pin.Dispose();
+                    _runtime.Unregister(this);
+                }
             }
-            finally
-            {
-                _pin.Dispose();
-            }
+            return true;
+        }
+        finally
+        {
+            Monitor.Exit(_callLock);
         }
     }
 
@@ -107,10 +107,20 @@ internal abstract class AudioRunnerLease : IDisposable
     {
         string reason = $"The lease on '{ModelKey}' was disposed.";
         Signal(reason);
-        lock (CallLock)
+        TryClose(Timeout.InfiniteTimeSpan);
+    }
+
+    /// <summary>Completes a timed-out revocation at the first safe point, without a waiting worker.</summary>
+    protected readonly struct CallScope(AudioRunnerLease owner) : IDisposable
+    {
+        public void Dispose()
         {
-            Close(reason, holdsLock: true);
+            Monitor.Exit(owner._callLock);
+            // Check after exit so a zero-timeout revocation cannot miss the end of this call.
+            if (Volatile.Read(ref owner._closedReason) is not null)
+            {
+                owner.TryClose(TimeSpan.Zero);
+            }
         }
-        _runtime.Unregister(this);
     }
 }

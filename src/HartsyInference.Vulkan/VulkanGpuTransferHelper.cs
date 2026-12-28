@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
@@ -443,6 +444,37 @@ public sealed class VulkanGpuTransferHelper : GpuResidencyCache<VulkanBuffer>
         return base.DiagnosticsSummary()
             + $"\n  step-graph-retained: {retainedCount} buffers, {ByteFormat.MbF1(retainedBytes)} (capturing={CapturingStepGraph})"
             + $"\n  transient (in-flight, uncached) buffers: {_transientBuffers.Count}";
+    }
+
+    /// <summary>Query only the weight table under the cache lock. A cached activation is still subject to bulk release.</summary>
+    internal bool IsWeightCached(Tensor weight) => Weights.ContainsKey(weight);
+
+    /// <summary>Resident weight buffers under the cache lock. Disabling new conversions leaves earlier casts resident.</summary>
+    internal DeviceMemoryUsage WeightUsage(long free, long total)
+        => WeightUsage(free, total, Weights, WeightCasts, _viewGroups);
+
+    /// <summary>Count a grouped span once until its last member leaves, including any gaps between members.
+    /// As with GetStats, byte counts describe buffer sizes, excluding allocator overhead.</summary>
+    internal static DeviceMemoryUsage WeightUsage(long free, long total, Dictionary<Tensor, VulkanBuffer> weights,
+        Dictionary<Tensor, Dictionary<DType, (VulkanBuffer Buffer, long Bytes)>> casts,
+        Dictionary<VulkanBuffer, (VulkanAliasedGroup Group, int Index)> groups)
+    {
+        long weightBytes = 0;
+        HashSet<VulkanAliasedGroup>? counted = null;
+        foreach (VulkanBuffer buffer in weights.Values)
+        {
+            if (!groups.TryGetValue(buffer, out (VulkanAliasedGroup Group, int Index) view))
+                weightBytes += (long)buffer.Size;
+            else if ((counted ??= []).Add(view.Group))
+                weightBytes += (long)view.Group.Span.Size;
+        }
+        long castBytes = 0;
+        foreach (Dictionary<DType, (VulkanBuffer Buffer, long Bytes)> copies in casts.Values)
+        {
+            foreach ((VulkanBuffer _, long bytes) in copies.Values)
+                castBytes += bytes;
+        }
+        return new DeviceMemoryUsage(free, total, -1, -1, weightBytes + castBytes, -1) { WeightCastBytes = castBytes };
     }
 
     /// <summary>Cached bytes, hits and misses, for the backend's own stats line.</summary>

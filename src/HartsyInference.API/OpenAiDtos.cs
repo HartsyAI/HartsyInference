@@ -6,6 +6,9 @@ namespace HartsyInference.API;
 /// <summary>OpenAI-compatible request/response DTOs. Field names use snake_case via attributes to match the OpenAI Images / error wire format so the official client SDKs interoperate.</summary>
 public sealed class ImageGenerationRequest
 {
+    /// <summary>Optional engine controls for this request.</summary>
+    [JsonPropertyName("hartsy")] public HartsyRequestOptions? Hartsy { get; set; }
+
     /// <summary>Text prompt.</summary>
     [JsonPropertyName("prompt")] public string Prompt { get; set; } = "";
 
@@ -135,6 +138,9 @@ public sealed class ChatToolCallFunctionDto
 /// <summary>OpenAI chat-completions request. Sampling fields beyond temperature/top_p/max_tokens are HartsyInference extensions (top_k, min_p, repetition_penalty, seed), matching what <c>SamplingOptions</c> supports.</summary>
 public sealed class ChatCompletionRequest
 {
+    /// <summary>Optional engine controls for this request.</summary>
+    [JsonPropertyName("hartsy")] public HartsyRequestOptions? Hartsy { get; set; }
+
     [JsonPropertyName("model")] public string? Model { get; set; }
     [JsonPropertyName("messages")] public List<ChatMessageDto> Messages { get; set; } = [];
     [JsonPropertyName("stream")] public bool Stream { get; set; }
@@ -345,6 +351,7 @@ public sealed class ChatCompletionDelta
 /// <summary>OpenAI text-to-speech request. <c>voice</c> is passed straight through as the engine's built-in voice name (e.g. a Kokoro voice pack) rather than mapped from OpenAI's fixed voice enum (alloy/echo/fable/onyx/nova/shimmer) — those names don't correspond to anything this engine ships, so pass a real voice name from the target model's own catalog instead. <c>response_format</c> only accepts <c>"wav"</c> (the default, also used when omitted): <c>AudioResult.Data</c> is always a pre-encoded WAV container — there's no mp3/opus/aac encoder to produce anything else, so an unsupported format is rejected with a clear 400 rather than silently returning WAV bytes mislabeled as something else.</summary>
 public sealed class SpeechGenerationRequest
 {
+    [JsonPropertyName("hartsy")] public HartsyRequestOptions? Hartsy { get; set; }
     [JsonPropertyName("model")] public string? Model { get; set; }
     [JsonPropertyName("input")] public string Input { get; set; } = "";
     [JsonPropertyName("voice")] public string? Voice { get; set; }
@@ -355,6 +362,7 @@ public sealed class SpeechGenerationRequest
 /// <summary>OpenAI embeddings request. <c>input</c> is kept as a raw <see cref="JsonElement"/> since OpenAI accepts either a single string or an array of strings — parsed in <c>CompatEndpoints</c> rather than a custom converter, since it's one call site. <c>encoding_format</c> only supports <c>"float"</c> (the default); OpenAI's <c>"base64"</c> option isn't implemented, so it's rejected rather than silently returning float arrays under a base64-shaped request. A <c>dimensions</c> request that doesn't match the model's real output width is rejected too — no truncation, since Matryoshka-style truncate-and-renormalize correctness hasn't been verified for the embedding models this engine actually ships.</summary>
 public sealed class EmbeddingsRequest
 {
+    [JsonPropertyName("hartsy")] public HartsyRequestOptions? Hartsy { get; set; }
     [JsonPropertyName("model")] public string? Model { get; set; }
     [JsonPropertyName("input")] public JsonElement Input { get; set; }
     [JsonPropertyName("encoding_format")] public string EncodingFormat { get; set; } = "float";

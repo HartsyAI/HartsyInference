@@ -291,7 +291,11 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
     }
 
     /// <inheritdoc/>
-    public int Prefetch(ReadOnlySpan<ExpertKey> keys)
+    public int Prefetch(ReadOnlySpan<ExpertKey> keys) => Prefetch(keys, CancellationToken.None);
+
+    /// <summary>During initial seeding a single layer can contain hundreds of mapped experts.
+    /// Check cancellation between complete uploads so disposal can drain every started copy.</summary>
+    internal int Prefetch(ReadOnlySpan<ExpertKey> keys, CancellationToken cancel)
     {
         List<ExpertKey> unique = Distinct(keys);
         lock (_gate)
@@ -303,6 +307,7 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
             int started = 0;
             foreach (ExpertKey key in unique)
             {
+                cancel.ThrowIfCancellationRequested();
                 if (_entries.ContainsKey(key)) continue;
                 ExpertWeights weights = Resolve(key);
                 if (!MakeRoom(weights.Bytes, requested, protectedLayers, mustSucceed: false)) break;

@@ -8,6 +8,9 @@ namespace HartsyInference.Core.Backends;
 public readonly record struct DeviceMemoryUsage(long FreeBytes, long TotalBytes, long PoolReservedBytes, long PoolUsedBytes,
     long WeightBytes, long ActivationBytes)
 {
+    /// <summary>Part of WeightBytes held in converted weight copies. Negative when unavailable.</summary>
+    public long WeightCastBytes { get; init; } = -1;
+
     /// <summary>Bytes the stream-ordered pool holds but has not handed out: room an allocation takes without the driver. Zero when the
     /// backend does not report the pool.</summary>
     public long PoolIdleBytes => PoolReservedBytes < 0 || PoolUsedBytes < 0 ? 0 : Math.Max(0, PoolReservedBytes - PoolUsedBytes);
@@ -23,6 +26,7 @@ public readonly record struct DeviceMemoryUsage(long FreeBytes, long TotalBytes,
         string text = $"free {ByteFormat.Mb(FreeBytes)} of {ByteFormat.Mb(TotalBytes)}";
         if (PoolReservedBytes >= 0) text += $", pool reserved {ByteFormat.Mb(PoolReservedBytes)} (used {ByteFormat.Mb(PoolUsedBytes)})";
         if (WeightBytes >= 0) text += $", weights {ByteFormat.Mb(WeightBytes)}";
+        if (WeightCastBytes > 0) text += $" (including {ByteFormat.Mb(WeightCastBytes)} casts)";
         if (ActivationBytes >= 0) text += $", activations {ByteFormat.Mb(ActivationBytes)}";
         return text;
     }

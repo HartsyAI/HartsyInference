@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Diffusion.Streaming;
 
@@ -16,6 +17,8 @@ public sealed class CausalStreamCache : IStreamingState
     private int _tailIndex;
     private int _flagIndex;
     private int _disposed;
+    private int DecodePasses { get; init; }
+    private bool _decoding;
 
     /// <summary>Creates an empty cache for activations whose frames run along <paramref name="frameAxis"/>.</summary>
     public CausalStreamCache(IBackend backend, int frameAxis)
@@ -26,6 +29,14 @@ public sealed class CausalStreamCache : IStreamingState
         _frameAxis = frameAxis;
     }
 
+    /// <summary>A single decode with a known number of passes, one visit per operator and no retries.
+    /// It may replace each tail immediately. A failed pass discards the entire decode.</summary>
+    internal static CausalStreamCache ForDecode(IBackend backend, int frameAxis, int passes)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(passes, 1);
+        return new CausalStreamCache(backend, frameAxis) { DecodePasses = passes };
+    }
+
     /// <summary>Passes committed since the stream started or was last reset.</summary>
     public int CommittedPasses { get; private set; }
 
@@ -33,6 +44,12 @@ public sealed class CausalStreamCache : IStreamingState
     public void BeginPass()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (DecodePasses > 0)
+        {
+            if (_decoding || CommittedPasses >= DecodePasses)
+                throw new InvalidOperationException("Cannot repeat or extend a one-shot decode.");
+            _decoding = true;
+        }
         _tailIndex = 0;
         _flagIndex = 0;
     }
@@ -44,6 +61,7 @@ public sealed class CausalStreamCache : IStreamingState
     public FrameTailCache NextTail(int tailFrames)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (DecodePasses > 0 && !_decoding) throw new InvalidOperationException("Begin a decode pass before reading its tails.");
         int index = _tailIndex++;
         if (index == _tails.Count)
             _tails.Add(new FrameTailCache(_backend, tailFrames, _frameAxis));
@@ -52,6 +70,19 @@ public sealed class CausalStreamCache : IStreamingState
             throw new InvalidOperationException($"Causal operator {index} kept {tail.TailFrames} frames before and asks for "
                 + $"{tailFrames} now; the pass visits its operators in a different order.");
         return tail;
+    }
+
+    /// <summary>Only a one-shot decoder can retire the previous tail at its last read.
+    /// Ordinary streams keep both versions until commit so that discard can roll back.</summary>
+    internal void AdvanceTail(FrameTailCache tail, Tensor input)
+    {
+        if (_decoding && CommittedPasses == DecodePasses - 1)
+        {
+            tail.Reset();
+            return;
+        }
+        tail.Stage(input);
+        if (_decoding) tail.Commit();
     }
 
     /// <summary>Whether the next flagged operator in traversal order runs for the first time in this stream. The use is staged,
@@ -71,17 +102,24 @@ public sealed class CausalStreamCache : IStreamingState
     /// <inheritdoc />
     public void Commit()
     {
+        if (DecodePasses > 0 && !_decoding) throw new InvalidOperationException("No decode pass to commit.");
         foreach (FrameTailCache tail in _tails)
             tail.Commit();
         foreach (int index in _stagedUses)
             _used[index] = true;
         _stagedUses.Clear();
+        _decoding = false;
         CommittedPasses++;
     }
 
     /// <inheritdoc />
     public void Discard()
     {
+        if (DecodePasses > 0)
+        {
+            Dispose();
+            return;
+        }
         foreach (FrameTailCache tail in _tails)
             tail.Discard();
         _stagedUses.Clear();
@@ -95,6 +133,7 @@ public sealed class CausalStreamCache : IStreamingState
         _tails.Clear();
         _used.Clear();
         _stagedUses.Clear();
+        _decoding = false;
         CommittedPasses = 0;
     }
 

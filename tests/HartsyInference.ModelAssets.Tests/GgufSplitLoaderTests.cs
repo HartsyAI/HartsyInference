@@ -33,6 +33,35 @@ public sealed class GgufSplitLoaderTests : IDisposable
     }
 
     [Fact]
+    public void PlanningProbeChecksEachShardAndNeverKeepsAFileHandle()
+    {
+        string first = WritePart(_root, 1, 2, "one.weight", 1f, 2);
+        string second = WritePart(_root, 2, 2, "two.weight", 2f, 2);
+        DateTime stamp = File.GetLastWriteTimeUtc(second);
+        using (GgufLoader original = new())
+        {
+            original.Load(first, reuseHeaders: true);
+            original.Descriptors["two.weight"].Part = 99;
+            original.Metadata.Add("general.architecture", "mutated");
+        }
+        using (GgufLoader repeated = new())
+        {
+            repeated.Load(first, reuseHeaders: true);
+            Assert.Equal(1, repeated.Descriptors["two.weight"].Part);
+            Assert.Equal("test", repeated.Metadata.GetString("general.architecture"));
+        }
+
+        File.Delete(second);
+        WritePart(_root, 2, 2, "new.weight", 3f, 2);
+        File.SetLastWriteTimeUtc(second, stamp);
+        using GgufLoader changed = new();
+        changed.Load(first, reuseHeaders: true);
+        Assert.False(changed.Descriptors.ContainsKey("two.weight"));
+        using Tensor newWeight = changed.GetTensor("new.weight");
+        Assert.Equal(3f, newWeight.AsReadOnlySpan<float>()[0]);
+    }
+
+    [Fact]
     public void Load_MissingSplitPart_ThrowsAnActionableError()
     {
         string directory = Path.Combine(_root, "missing");

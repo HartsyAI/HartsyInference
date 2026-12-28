@@ -13,6 +13,12 @@ public sealed record Qwen4Config
     /// <summary>The PLE head count for an n-gram order and heads per order: <c>(ngram_size - 1) * heads_per_ngram</c>.</summary>
     public static int PleHeadsOf(int ngramSize, int headsPerNgram) => (ngramSize - 1) * headsPerNgram;
 
+    /// <summary>Rows in the physical attention cache. The indexer pools whole groups, including
+    /// a final partial page. This padding does not extend the logical context.</summary>
+    public static int AttentionCacheRows(int rows, int compressRatio) => checked((int)WholePages(rows, compressRatio));
+
+    private static long WholePages(long rows, int ratio) => checked((rows + ratio - 1) / ratio * ratio);
+
     /// <summary>Device bytes one token adds to a full-attention layer's cache (<c>Qwen4AttentionCache</c>): an F32 key row and an F32
     /// value row, each <paramref name="kvHeads"/> × <paramref name="headDim"/>.</summary>
     public static long AttentionCacheBytesPerToken(long kvHeads, long headDim) => 2 * kvHeads * headDim * sizeof(float);
@@ -30,9 +36,14 @@ public sealed record Qwen4Config
     /// <summary><see cref="AttentionLayerReserveBytes(long, int, int, int, int, int)"/> with the device indexer's keys of the whole context,
     /// <paramref name="indexerHeadDim"/> wide (the waiting rows and the keys are both held at the moment the indexer goes live).</summary>
     public static long AttentionLayerReserveBytes(long contextTokens, int kvHeads, int headDim, int hidden, int indexerBudget, int compressRatio,
-        int indexerHeadDim) =>
-        contextTokens * AttentionCacheBytesPerToken(kvHeads, headDim) + PendingReserveBytes(contextTokens, hidden, indexerBudget, compressRatio)
-        + IndexerReserveBytes(contextTokens, indexerHeadDim, compressRatio);
+        int indexerHeadDim)
+    {
+        long rows = WholePages(contextTokens, compressRatio);
+        // Pending hidden rows use the logical reserve. Only K/V and indexer keys occupy whole pages.
+        return checked(rows * AttentionCacheBytesPerToken(kvHeads, headDim)
+            + PendingReserveBytes(contextTokens, hidden, indexerBudget, compressRatio)
+            + IndexerReserveBytes(rows, indexerHeadDim, compressRatio));
+    }
 
     /// <summary>Bytes one Gated DeltaNet layer's carried state holds: its F32 conv history (<c>kernel - 1</c> rows of the conv width) and its
     /// recurrent state (value heads x value dim x key dim).</summary>

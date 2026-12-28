@@ -1,21 +1,45 @@
-using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Hy4Flash;
+using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Engine.Planning.Memory;
 
 /// <summary>Plans a streamed Hy4 text load against both the engine's opt-in limit and current free host memory.</summary>
 internal static class Hy4FlashHostPlanner
 {
-    private const long Reserve = 4L << 30;
+    internal static StreamedTextContext Context { get; } = new("Hy4 Flash", Hy4FlashConfig.ModelType, HfTextDirectoryLoader.MaxSequenceTokens);
 
-    /// <summary>Checks the full inventory and refuses insufficient working memory before a slot is evicted.</summary>
+    internal static void CheckPrompt(string directory, TextRequest request, Hy4FlashTextModel? loaded)
+    {
+        if (request.RawTokenIds is not null || request.IsLoadOnly) return;
+        (ILlmTokenizer tokenizer, IChatTemplate template) = loaded is null
+            ? Hy4FlashTextModel.ReadPromptAssets(directory) : (loaded.Tokenizer, loaded.Template);
+        Context.CheckPrompt(request, tokenizer, template);
+    }
+
+    internal static MemoryEstimate Estimate(Hy4FlashStreamingProfile profile) => Memory(profile).Estimate();
+
     internal static ResidencyPlan Plan(string directory, long budget, long? availableBytes)
     {
-        if (budget <= 0) throw new ArgumentOutOfRangeException(nameof(budget), "The Hy4 Flash host budget must be positive.");
-        Hy4FlashStreamingProfile profile = Hy4FlashStreamingProfile.Inspect(directory, HfTextDirectoryLoader.MaxSequenceTokens);
+        HostMemoryReading machine = new(null, availableBytes, null);
+        return Memory(Hy4FlashStreamingProfile.Inspect(directory, HfTextDirectoryLoader.MaxSequenceTokens)).Evaluate(budget,
+            new MemoryPolicy(), machine, machine, cached: false).RequireFit();
+    }
+
+    internal static StreamedTextMemory.Admission Assess(string directory, long budget, MemoryPolicy limits, Hy4FlashStreamingProfile? loaded,
+        Func<HostMemoryReading> probe, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        Hy4FlashStreamingProfile profile = loaded ?? Hy4FlashStreamingProfile.Inspect(directory, HfTextDirectoryLoader.MaxSequenceTokens);
+        return Memory(profile).Assess(budget, limits, probe, cancel, loaded is not null);
+    }
+
+    private static StreamedTextMemory Memory(Hy4FlashStreamingProfile profile)
+    {
         ResidencyDemand demand = new()
         {
             DenseBytes = profile.DenseBytes,
@@ -29,22 +53,8 @@ internal static class Hy4FlashHostPlanner
                 [ResidencyAccount.KvCache] = profile.SequenceBytes,
                 [ResidencyAccount.Activations] = profile.ActivationBytes,
             },
-            HeadroomBytes = Reserve,
+            HeadroomBytes = 4L << 30,
         };
-        ResidencyPlan plan = ResidencyPlanner.Plan(demand, Math.Min(budget, availableBytes ?? budget));
-        if (plan.Verdict == MemoryFitVerdict.Infeasible)
-            throw new HartsyInferenceException($"Insufficient host memory for streamed Hy4 Flash. {plan.Reason}");
-        // The decoder layers and output head use storage reads even when the operating system could cache all pages.
-        plan = plan with
-        {
-            Components =
-            [
-                new ComponentResidency(ResidencyComponent.DenseWeights, ResidencyMode.Streamed, ResidencyPlanner.StorageDevice, profile.DenseBytes),
-                new ComponentResidency(ResidencyComponent.RoutedExperts, ResidencyMode.CpuExecute, ResidencyPlanner.HostDevice, profile.ExpertBytes),
-                new ComponentResidency(ResidencyComponent.Engram, ResidencyMode.Streamed, ResidencyPlanner.StorageDevice, profile.EngramBytes),
-            ],
-        };
-        ResidencyPlanner.RequireAdmitted(plan);
-        return plan;
+        return new StreamedTextMemory("Hy4 Flash", Hy4FlashConfig.ModelType, demand, profile.MappedBytes, profile.RetainedBytes);
     }
 }

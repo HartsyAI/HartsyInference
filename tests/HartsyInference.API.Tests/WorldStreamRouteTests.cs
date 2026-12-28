@@ -110,9 +110,22 @@ public sealed class WorldStreamRouteTests : IAsyncLifetime
         await Task.Delay(1500);   // the client reads nothing meanwhile
 
         Assert.True(session.Pulled < 100, $"The session was pulled {session.Pulled} frames ahead of a client that read none.");
-        string body = await response.Content.ReadAsStringAsync();
+        // Drain one SSE line at a time. Buffering all 300 PNGs in the client can exhaust
+        // the test heap even when the producer correctly waits for each write.
+        using CancellationTokenSource deadline = new(_http.Timeout);
+        using Stream stream = await response.Content.ReadAsStreamAsync(deadline.Token);
+        using StreamReader reader = new(stream);
+        int received = 0;
+        while (await reader.ReadLineAsync(deadline.Token) is { } line)
+        {
+            if (line.StartsWith("event:", StringComparison.Ordinal))
+            {
+                Assert.Equal("event: frame", line);
+                received++;
+            }
+        }
         Assert.Equal(300, session.Pulled);
-        Assert.Contains("event: frame", body);
+        Assert.Equal(session.FrameCount, received);
     }
 
     [Theory]

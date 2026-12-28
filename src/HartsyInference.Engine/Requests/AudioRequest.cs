@@ -1,11 +1,15 @@
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Engine.Planning.Memory;
 
 namespace HartsyInference.Engine.Requests;
 
 /// <summary>Native speech-to-text request: the audio to transcribe plus decode options. The timestamp/diarization toggles request the richer <see cref="TranscriptResult"/> outputs when the model supports them.</summary>
 public sealed record AudioRequest
 {
+    /// <summary>Remaining host or device allocation for the active decoder pass. Set only by the service or lease.</summary>
+    internal Action<long>? PendingDecodeBytes { get; init; }
+
     /// <summary>The audio to transcribe.</summary>
     public required AudioClip Audio { get; init; }
 
@@ -25,6 +29,10 @@ public sealed record AudioRequest
 
     /// <summary>Request speaker diarization (who-spoke-when) in the result.</summary>
     public bool Diarization { get; init; }
+
+    /// <summary>Optional memory and retention policy for this transcription. The request may narrow
+    /// engine limits and permissions. The engine's primary device remains fixed.</summary>
+    public MemoryPolicy? Memory { get; init; }
 
     /// <summary>Per-request VRAM lever overrides; null follows the backend's policy.</summary>
     public VramOverrides? Vram { get; init; }

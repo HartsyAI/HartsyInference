@@ -17,6 +17,39 @@ public sealed class PytorchEnvelopeReaderTests : IDisposable
     public void Dispose() => Directory.Delete(_dir, recursive: true);
 
     [Fact]
+    public void OpenArchiveUsesTheOriginalFileAndProducesIndependentCopies()
+    {
+        string path = Checkpoint(("model", Dict(("weight", TensorValue([7f])))));
+        using FileStream source = new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        source.Position = source.Length;
+        File.Move(path, path + ".verified");
+        File.WriteAllBytes(path, [1, 2, 3]);
+
+        PytorchTensorDescriptor tensor = Assert.Single(PytorchEnvelopeReader.Inspect(source, "model", ""));
+        Assert.Equal("model.weight", tensor.Name);
+        (Dictionary<string, Tensor> weights, IDisposable owner) = PytorchEnvelopeReader.Read(source, "model", "", DType.F32);
+        using (owner)
+        {
+            Assert.True(source.CanRead);
+            source.Dispose();
+            Assert.Equal(7f, weights["weight"].AsReadOnlySpan<float>()[0]);
+        }
+        Assert.Throws<ObjectDisposedException>(() => PytorchEnvelopeReader.Inspect(source, "model", ""));
+        Assert.Throws<ObjectDisposedException>(() => PytorchEnvelopeReader.Read(source, "model", "", DType.F32));
+    }
+
+    [Fact]
+    public void FailedArchiveInspectionAndLoadLeaveTheStreamWithTheCaller()
+    {
+        string path = Checkpoint(("other", Dict(("weight", TensorValue([7f])))));
+        using FileStream source = File.OpenRead(path);
+        Assert.Throws<InvalidOperationException>(() => PytorchEnvelopeReader.Inspect(source, "model", ""));
+        Assert.Throws<InvalidOperationException>(() => PytorchEnvelopeReader.Read(source, "model", "", DType.F32));
+        Assert.True(source.CanRead);
+        Assert.Single(PytorchEnvelopeReader.Inspect(source, "other", ""));
+    }
+
+    [Fact]
     public void ItReadsOnlyTheNamedEnvelopeAndStripsItsPrefix()
     {
         string path = Checkpoint(
@@ -38,6 +71,48 @@ public sealed class PytorchEnvelopeReaderTests : IDisposable
     }
 
     [Fact]
+    public void InspectionKeepsFullNamesInTheSameStorageOrderAsTheLoad()
+    {
+        Action<PickleBuilder> first = TensorValue([10f, 20f]);
+        Action<PickleBuilder> second = TensorValue([30f]);
+        string path = Checkpoint(
+            ("generator", Dict(("other.weight", TensorValue([1f])))),
+            ("generator_ema", Dict((Wrapper + "b", second), (Wrapper + "w", first))));
+
+        IReadOnlyList<PytorchTensorDescriptor> descriptors = PytorchEnvelopeReader.Inspect(path, "generator_ema", Wrapper);
+        string prefix = "generator_ema." + Wrapper;
+        Assert.Equal(new[] { prefix + "w", prefix + "b" }, descriptors.Select(d => d.Name));
+        Assert.Equal(new[] { "0", "1" }, descriptors.Select(d => d.StorageKey));
+        Assert.Equal(new TensorShape(2), descriptors[0].Shape);
+        Assert.All(descriptors, d =>
+        {
+            Assert.Equal(DType.F32, d.DType);
+            Assert.False(d.RequiresReorder);
+        });
+        (Dictionary<string, Tensor> weights, IDisposable owner) = PytorchEnvelopeReader.Read(path, "generator_ema", Wrapper, DType.F16);
+        using (owner)
+        {
+            Assert.Equal(descriptors.Select(d => d.Name[prefix.Length..]), weights.Keys);
+            Assert.All(weights.Values, t => Assert.Equal(DType.F16, t.DType));
+        }
+    }
+
+    [Fact]
+    public void InspectionNeedsNoStoragePayloadAndReleasesTheArchive()
+    {
+        string path = Checkpoint(("generator_ema", Dict((Wrapper + "w", TensorValue([5f])))));
+        using (ZipArchive zip = ZipFile.Open(path, ZipArchiveMode.Update))
+            zip.GetEntry("archive/data/0")!.Delete();
+
+        PytorchTensorDescriptor descriptor = Assert.Single(PytorchEnvelopeReader.Inspect(path, "generator_ema", Wrapper));
+        Assert.Equal("0", descriptor.StorageKey);
+        using (FileStream exclusive = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            Assert.True(exclusive.Length > 0);
+        Assert.Contains("Missing storage", Assert.Throws<InvalidOperationException>(() =>
+            PytorchEnvelopeReader.Read(path, "generator_ema", Wrapper, DType.F32)).Message);
+    }
+
+    [Fact]
     public void ItRefusesAFileWithoutTheEnvelopeAndNamesWhatItHas()
     {
         string path = Checkpoint(("generator", Dict(("w", TensorValue([1f])))));
@@ -46,6 +121,8 @@ public sealed class PytorchEnvelopeReaderTests : IDisposable
             PytorchEnvelopeReader.Read(path, "generator_ema", Wrapper, DType.F32));
         Assert.Contains("generator_ema", error.Message);
         Assert.Contains("generator", error.Message);
+        Assert.Equal(error.Message, Assert.Throws<InvalidOperationException>(() =>
+            PytorchEnvelopeReader.Inspect(path, "generator_ema", Wrapper)).Message);
     }
 
     [Fact]
@@ -53,8 +130,10 @@ public sealed class PytorchEnvelopeReaderTests : IDisposable
     {
         string path = Checkpoint(("generator_ema", Dict(("bare.weight", TensorValue([1f])))));
 
-        Assert.Throws<InvalidOperationException>(() =>
+        InvalidOperationException error = Assert.Throws<InvalidOperationException>(() =>
             PytorchEnvelopeReader.Read(path, "generator_ema", Wrapper, DType.F32));
+        Assert.Equal(error.Message, Assert.Throws<InvalidOperationException>(() =>
+            PytorchEnvelopeReader.Inspect(path, "generator_ema", Wrapper)).Message);
     }
 
     [Fact]

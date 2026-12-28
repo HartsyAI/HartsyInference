@@ -462,6 +462,38 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         return (Math.Max(0, total - (long)_allocator.ReservedBytes(heapIndex)), total);
     }
 
+    /// <inheritdoc/>
+    public override bool IsWeightResident(Tensor weight)
+    {
+        // A residency query must not submit pending dispatches through OnOpEnd.
+        _xfer.EnterExclusive();
+        try
+        {
+            return !_disposed && _xfer.IsWeightCached(weight);
+        }
+        finally
+        {
+            _xfer.ExitExclusive();
+        }
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>Keep the same free and total heap reading as GetVramInfo. Slab slack across heaps is not a
+    /// stream-ordered pool and must never be added back to that reading.</remarks>
+    public DeviceMemoryUsage GetDeviceMemoryUsage()
+    {
+        _xfer.EnterExclusive();
+        try
+        {
+            (long free, long total) = GetVramInfo();
+            return _disposed ? new DeviceMemoryUsage(free, total, -1, -1, -1, -1) : _xfer.WeightUsage(free, total);
+        }
+        finally
+        {
+            _xfer.ExitExclusive();
+        }
+    }
+
     /// <summary>The device-local heap with the most memory, and its size.</summary>
     /// <remarks>The fallback has to describe the same heap the driver path picks. That one picks by what is left,
     /// which needs a live query; largest is the best guess without one.</remarks>
@@ -753,10 +785,16 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         using OpScope _op = EnterOp();
         long count = quant.ElementCount;
         Tensor output = new(new TensorShape(count), DType.F32);
-        VulkanBuffer srcBuf = GetBuffer(quant);
-        (VulkanBuffer resultBuf, VulkanBuffer? owned) = CastIfNeeded(quant, srcBuf, DType.F32);
-        CacheOutput(output, owned ?? resultBuf);
-        return output;
+        try
+        {
+            CastOutput(output, quant);
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Whether caching a weight cast of <paramref name="bytes"/> still leaves a fifth of the device-local heap
@@ -799,114 +837,100 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         Dispatch(dqKernel, dqBufs, dqPc, GroupCount(dispatchCount, LocalX1D));
     }
 
-    /// <summary>Casts <paramref name="srcBuf"/> to <paramref name="want"/> if needed; caller must free the returned ownedTemp.</summary>
-    /// <param name="saturate">Clamp an F32 value to the F16 range instead of overflowing to infinity (attention operands; BF16
-    /// attention computes in F32). Saturated casts never enter or come from the weight-cast cache, whose copies are not
-    /// saturated.</param>
-    private (VulkanBuffer buf, VulkanBuffer? owned) CastIfNeeded(Tensor src, VulkanBuffer srcBuf, DType want, bool saturate = false)
+    /// <summary>Path through a second shader and whether the destination may belong to the weight cache.</summary>
+    internal static (DType? Via, bool Cache) CastRoute(DType from, DType to, bool output, bool saturate)
+    {
+        DType? via = null;
+        if ((from == DType.F16 && to == DType.BF16) || (from == DType.BF16 && to == DType.F16))
+            via = DType.F32;
+        else if ((from.IsQuantized || from == DType.F8E4M3) && to == DType.F32)
+            via = DType.F16;
+        return (via, !output && !saturate);
+    }
+
+    /// <summary>Cast an operand. A non-null owned buffer must be released by the caller.</summary>
+    private (VulkanBuffer buf, VulkanBuffer? owned) CastIfNeeded(Tensor src, VulkanBuffer srcBuf, DType want,
+        bool saturate = false, bool output = false)
     {
         if (src.DType == want) return (srcBuf, null);
         saturate &= want == DType.F16 && src.DType == DType.F32;
-
-        // Preloaded weights are cast once and reused — skip the per-call cast dispatch + temp alloc.
-        if (!saturate && _xfer.TryGetWeightCast(src, want, out VulkanBuffer? cachedCast)) return (cachedCast!, null);
-        long elements = src.ElementCount;
-        // With CacheQuantizedWeightCasts off (the text path), a quantized weight's widened copy is per call: decode reads
-        // the packed blocks through the GEMV, so the copy would only serve prefill at two to four times the weight's VRAM.
-        bool cacheThis = !saturate && _xfer.ShouldCacheCast(src) && (CacheQuantizedWeightCasts || !src.DType.IsQuantized)
-            && CastFitsCache(elements * want.SizeInBytes);
-
-        ulong outBytes = (ulong)(elements * want.SizeInBytes);
-        VulkanBuffer dst = _xfer.AllocateDevice(outBytes);
-
-        if (src.DType == DType.F8E4M3 && want == DType.F16)
+        (DType? via, bool cache) = CastRoute(src.DType, want, output, saturate);
+        if (cache && _xfer.TryGetWeightCast(src, want, out VulkanBuffer? cachedCast)) return (cachedCast!, null);
+        long bytes = checked(src.ElementCount * want.SizeInBytes);
+        bool cacheThis = cache && _xfer.ShouldCacheCast(src) && (CacheQuantizedWeightCasts || !src.DType.IsQuantized)
+            && CastFitsCache(bytes);
+        VulkanBuffer dst = _xfer.AllocateDevice((ulong)bytes);
+        try
         {
-            VulkanKernel k = GetKernel("cast_f8e4m3_f16", storageBufferCount: 2, _default1DSpec);
-            Span<byte> pc = stackalloc byte[8];
-            BinaryWriteUInt(pc, 0, (uint)elements);
-            BinaryWriteFloat(pc, 4, src.Fp8ScaleFactor);
-            Span<ulong> bufs = stackalloc ulong[] { srcBuf.Handle, dst.Handle };
-            Dispatch(k, bufs, pc, GroupCount(elements, LocalX1D));
+            if (via is DType intermediate)
+            {
+                (VulkanBuffer mid, VulkanBuffer? owned) = CastIfNeeded(src, srcBuf, intermediate);
+                try
+                {
+                    DispatchCast(intermediate, mid, want, dst, src.ElementCount, saturate: false, scale: 1f);
+                }
+                finally
+                {
+                    if (owned is not null) _xfer.FreeDevice(owned);
+                }
+            }
+            else
+            {
+                DispatchCast(src.DType, srcBuf, want, dst, src.ElementCount, saturate, src.Fp8ScaleFactor);
+            }
             return FinishCast(src, want, dst, cacheThis);
         }
-
-        // GGUF quantized -> F16 dequant. Wired the same way as every other weight-dtype cast here
-        // (lazy, on first use, cached via _weightCastCache when the source is a preloaded weight) —
-        // there is no separate "model loading" step, matching CudaBackend.CastOnGpu's identical
-        // quantized-source handling in its own CastIfNeeded-equivalent.
-        if (src.DType.IsQuantized && want == DType.F16)
+        catch
         {
-            DispatchDequantF16(src.DType, srcBuf, dst, elements);
-            return FinishCast(src, want, dst, cacheThis);
+            _xfer.FreeDevice(dst);
+            throw;
         }
-        if (src.DType.IsQuantized && want == DType.F32)
+    }
+
+    private void DispatchCast(DType from, VulkanBuffer src, DType want, VulkanBuffer dst, long elements, bool saturate, float scale)
+    {
+        if (from.IsQuantized && want == DType.F16)
         {
-            // quant -> F16 -> F32 (the dequant kernels' native output is F16, matching CUDA's CastOnGpu).
-            (VulkanBuffer midQ, VulkanBuffer? midQOwned) = CastIfNeeded(src, srcBuf, DType.F16);
-            VulkanKernel castKernel = GetKernel("cast_f16_f32", storageBufferCount: 2, _default1DSpec);
-            Span<byte> castPc = stackalloc byte[4]; BinaryWriteUInt(castPc, 0, (uint)elements);
-            Span<ulong> castBufs = stackalloc ulong[] { midQ.Handle, dst.Handle };
-            Dispatch(castKernel, castBufs, castPc, GroupCount(elements, LocalX1D));
-            if (midQOwned is not null) _xfer.FreeDevice(midQOwned);
-            return FinishCast(src, want, dst, cacheThis);
+            DispatchDequantF16(from, src, dst, elements);
+            return;
         }
 
         string shader;
-        if (src.DType == DType.F16 && want == DType.BF16)
-        {
-            // F16 -> BF16 = F16 -> F32 -> BF16. Same two-stage shape as BF16 -> F16 below and for the same
-            // reason: the two formats share neither exponent range nor mantissa width, so there is no shortcut a
-            // dedicated shader would exploit. CUDA chains it the same way.
-            (VulkanBuffer mid, _) = CastIfNeeded(src, srcBuf, DType.F32);
-            VulkanKernel kk = GetKernel("cast_f32_bf16", storageBufferCount: 2, _default1DSpec);
-            Span<byte> pc2 = stackalloc byte[4];
-            BinaryWriteUInt(pc2, 0, (uint)elements);
-            Span<ulong> bufs2 = stackalloc ulong[] { mid.Handle, dst.Handle };
-            Dispatch(kk, bufs2, pc2, GroupCount(elements, LocalX1D));
-            _xfer.FreeDevice(mid);
-            return FinishCast(src, want, dst, cacheThis);
-        }
-        if (src.DType == DType.F32 && want == DType.F16) shader = saturate ? "cast_f32_f16_sat" : "cast_f32_f16";
-        else if (src.DType == DType.F16 && want == DType.F32) shader = "cast_f16_f32";
-        else if (src.DType == DType.BF16 && want == DType.F32) shader = "cast_bf16_f32";
-        else if (src.DType == DType.F32 && want == DType.BF16) shader = "cast_f32_bf16";
-        else if (src.DType == DType.BF16 && want == DType.F16)
-        {
-            // BF16 -> F16 = BF16 -> F32 -> F16 (two-stage; no direct kernel, BF16/F16 share no exponent
-            // range shortcut worth a dedicated shader for how rarely this specific pair is hit).
-            (VulkanBuffer mid, _) = CastIfNeeded(src, srcBuf, DType.F32);
-            VulkanKernel kk = GetKernel("cast_f32_f16", storageBufferCount: 2, _default1DSpec);
-            Span<byte> pc2 = stackalloc byte[4]; BinaryWriteUInt(pc2, 0, (uint)elements);
-            Span<ulong> bufs2 = stackalloc ulong[] { mid.Handle, dst.Handle };
-            Dispatch(kk, bufs2, pc2, GroupCount(elements, LocalX1D));
-            _xfer.FreeDevice(mid);
-            return FinishCast(src, want, dst, cacheThis);
-        }
-        else if (src.DType == DType.F8E4M3 && want == DType.F32)
-        {
-            // FP8 -> F32 = FP8 -> F16 -> F32 (two-stage)
-            (VulkanBuffer mid, _) = CastIfNeeded(src, srcBuf, DType.F16);
-            // Now cast mid (F16) to F32
-            VulkanKernel kk = GetKernel("cast_f16_f32", storageBufferCount: 2, _default1DSpec);
-            Span<byte> pc2 = stackalloc byte[4]; BinaryWriteUInt(pc2, 0, (uint)elements);
-            Span<ulong> bufs2 = stackalloc ulong[] { mid.Handle, dst.Handle };
-            Dispatch(kk, bufs2, pc2, GroupCount(elements, LocalX1D));
-            _xfer.FreeDevice(mid);
-            return FinishCast(src, want, dst, cacheThis);
-        }
-        else
-        {
-            dst.Dispose();
-            throw new NotSupportedException($"Vulkan cast {src.DType.Name} -> {want.Name} not implemented.");
-        }
+        if (from == DType.F32 && want == DType.F16) shader = saturate ? "cast_f32_f16_sat" : "cast_f32_f16";
+        else if (from == DType.F16 && want == DType.F32) shader = "cast_f16_f32";
+        else if (from == DType.BF16 && want == DType.F32) shader = "cast_bf16_f32";
+        else if (from == DType.F32 && want == DType.BF16) shader = "cast_f32_bf16";
+        else if (from == DType.F8E4M3 && want == DType.F16) shader = "cast_f8e4m3_f16";
+        else throw new NotSupportedException($"Vulkan cast {from.Name} -> {want.Name} not implemented.");
 
         VulkanKernel kernel = GetKernel(shader, storageBufferCount: 2, _default1DSpec);
-
-        Span<byte> push = stackalloc byte[4];
+        Span<byte> push = stackalloc byte[from == DType.F8E4M3 ? 8 : 4];
         BinaryWriteUInt(push, 0, (uint)elements);
-        Span<ulong> b = stackalloc ulong[] { srcBuf.Handle, dst.Handle };
-        Dispatch(kernel, b, push, GroupCount(elements, LocalX1D));
-        return FinishCast(src, want, dst, cacheThis);
+        if (from == DType.F8E4M3) BinaryWriteFloat(push, 4, scale);
+        Span<ulong> buffers = stackalloc ulong[] { src.Handle, dst.Handle };
+        Dispatch(kernel, buffers, push, GroupCount(elements, LocalX1D));
+    }
+
+    // A host read releases an output activation. It cannot borrow storage from the weight-cast cache.
+    private void CastOutput(Tensor output, Tensor input)
+    {
+        if (output.ElementCount != input.ElementCount)
+            throw new ArgumentException("A cast requires equal input and output element counts.", nameof(output));
+        if (input.DType == output.DType)
+        {
+            CopyTo(output, input);
+            return;
+        }
+        (VulkanBuffer cast, VulkanBuffer? owned) = CastIfNeeded(input, GetBuffer(input), output.DType, output: true);
+        try
+        {
+            CacheOutput(output, cast);
+        }
+        catch
+        {
+            _xfer.FreeDevice(owned);
+            throw;
+        }
     }
 
     /// <summary>Tail of <see cref="CastIfNeeded"/>: promotes <paramref name="dst"/> to the cache, else returns it as an owned temporary.</summary>
@@ -3512,10 +3536,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         using OpScope _op = EnterOp();
         if ((input.DType == DType.F32 || input.DType == DType.F8E4M3) && output.DType == DType.F16)
         {
-            VulkanBuffer src = GetBuffer(input);
-            (VulkanBuffer cast, _) = CastIfNeeded(input, src, DType.F16);
-            // CastIfNeeded returns owned=cast when a conversion happened; just promote to activation cache.
-            CacheOutput(output, cast);
+            CastOutput(output, input);
             return;
         }
         throw new NotSupportedException($"VulkanBackend.CastToF16: {input.DType.Name} -> F16 not implemented.");
@@ -3533,13 +3554,7 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             IBackend.CastToBf16Reference(output, input);
             return;
         }
-        VulkanBuffer src = GetBuffer(input);
-        // F16 input chains through F32, which is what CUDA does — both real callers pass F32 today, but a caller
-        // that did not would otherwise fall to the host round-trip this override exists to remove.
-        // Always a real conversion here — the dtypes differ by the guard above — so the returned buffer is owned
-        // by this call and handing it to the cache transfers that ownership.
-        (VulkanBuffer cast, _) = CastIfNeeded(input, src, DType.BF16);
-        CacheOutput(output, cast);
+        CastOutput(output, input);
     }
 
     public unsafe void CastToF32(Tensor output, Tensor input)

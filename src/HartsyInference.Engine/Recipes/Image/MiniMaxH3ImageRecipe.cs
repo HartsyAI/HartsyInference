@@ -24,6 +24,9 @@ public sealed class MiniMaxH3ImageRecipe : IArchitectureRecipe
     public string Name => FamilyId;
 
     /// <inheritdoc/>
+    public MemoryCapabilities MemorySupports => MemoryCapabilities.ComponentPlacement;
+
+    /// <inheritdoc/>
     public PromptProfile? Prompt { get; } = new()
     {
         Kind = "image", Encoders = ["vlm"], Format = "text", Negative = "none", Supports = ["text-rendering"],

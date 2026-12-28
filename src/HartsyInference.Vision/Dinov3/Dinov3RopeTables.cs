@@ -28,7 +28,19 @@ internal static class Dinov3RopeTables
 
         Tensor cos = new(new TensorShape(batch, tokens, headDim), DType.F32);
         Tensor sin = new(new TensorShape(batch, tokens, headDim), DType.F32);
-        float* cp = (float*)cos.DataPointer, sp = (float*)sin.DataPointer;
+        float* cp;
+        float* sp;
+        try
+        {
+            cp = (float*)cos.DataPointer;
+            sp = (float*)sin.DataPointer;
+        }
+        catch
+        {
+            cos.Dispose();
+            sin.Dispose();
+            throw;
+        }
         for (int t = 0; t < tokens; t++)
         {
             for (int b = 0; b < batch; b++)

@@ -218,6 +218,13 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
         ArgumentNullException.ThrowIfNull(backend);
         using GgufLoader header = new();
         header.Load(path);
+        CheckGguf(header, backend);
+    }
+
+    /// <summary>Uses the admission probe's header so placement and the packed-CPU refusal see the same descriptors.</summary>
+    internal static void CheckGguf(GgufLoader header, IBackend backend)
+    {
+        string path = header.FilePath;
         string? architecture = header.Metadata.GetString("general.architecture");
         if (!string.Equals(architecture, Qwen4GgufArchitecture.Clef2, StringComparison.Ordinal) || !ClefGgufHead.IsPresent(header.Metadata))
         {

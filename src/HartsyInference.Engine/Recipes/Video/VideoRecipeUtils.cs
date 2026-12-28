@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using HartsyInference.Audio.Io;
 using HartsyInference.Core.Backends;
 using HartsyInference.Diffusion.Prompting;
@@ -51,11 +52,13 @@ internal static class VideoRecipeUtils
 
     /// <summary>Image-to-video geometry: fits the init image's aspect into the model's standard pixel budget ("Image Aspect, Model Res" — the SwarmUI default), or takes the image's own size when the request asks for "Image". Everything snaps to <paramref name="multiple"/>.</summary>
     internal static (int Width, int Height) ResolveI2VResolution(VideoRequest request, VideoEffectiveSettings settings,
+        int imageWidth, int imageHeight, int multiple) =>
+        ResolveI2VResolution(request.VideoResolution, settings.Width, settings.Height, imageWidth, imageHeight, multiple);
+
+    /// <summary>Shared by the executor and the checkpoint forecast, without constructing a dummy image.</summary>
+    internal static (int Width, int Height) ResolveI2VResolution(string? mode, int requestedWidth, int requestedHeight,
         int imageWidth, int imageHeight, int multiple)
     {
-        string mode = request.VideoResolution ?? "Image Aspect, Model Res";
-        int requestedWidth = settings.Width;
-        int requestedHeight = settings.Height;
         if (string.Equals(mode, "Image", StringComparison.OrdinalIgnoreCase))
         {
             return (SnapToMultiple(imageWidth, multiple), SnapToMultiple(imageHeight, multiple));
@@ -305,9 +308,10 @@ internal static class VideoRecipeUtils
         EncodeUmT5PromptBatch(backend, umt5, textDim, tokenLength, zeroPaddedRows: false, tokenSets);
 
     /// <summary>The shared batched umT5 encode. Throws if a token set is not <paramref name="tokenLength"/> long: the slice that
-    /// follows is an unchecked copy, so a shorter or longer set would read the wrong rows.</summary>
+    /// follows is an unchecked copy, so a shorter or longer set would read the wrong rows. With <paramref name="preload"/>,
+    /// upload and release run on the same text backend even when a partial upload fails.</summary>
     internal static Tensor[] EncodeUmT5PromptBatch(IBackend backend, T5TextEncoder umt5, int textDim, int tokenLength, bool zeroPaddedRows,
-        int[][] tokenSets)
+        int[][] tokenSets, bool preload = false)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(umt5);
@@ -324,19 +328,15 @@ internal static class VideoRecipeUtils
             masks[i] = T5Tokenizer.CreateAttentionMask(tokenSets[i]);
         }
         Tensor[] embeds = new Tensor[tokenSets.Length];
+        Tensor? batch = null;
+        ExceptionDispatchInfo? failure = null;
         try
         {
-            Tensor batch = umt5.Encode(backend, tokenSets, masks);
-            try
+            if (preload) backend.PreloadWeights(umt5.EnumerateWeights());
+            batch = umt5.Encode(backend, tokenSets, masks);
+            for (int i = 0; i < tokenSets.Length; i++)
             {
-                for (int i = 0; i < tokenSets.Length; i++)
-                {
-                    embeds[i] = CfgHelper.SliceBatchElement(batch, i, tokenLength, textDim);
-                }
-            }
-            finally
-            {
-                batch.Dispose();
+                embeds[i] = CfgHelper.SliceBatchElement(batch, i, tokenLength, textDim);
             }
             if (zeroPaddedRows)
             {
@@ -347,17 +347,28 @@ internal static class VideoRecipeUtils
                 }
             }
         }
-        catch
+        catch (Exception error)
         {
-            foreach (Tensor embed in embeds)
-            {
-                embed?.Dispose();
-            }
-            throw;
+            failure = ExceptionDispatchInfo.Capture(error);
         }
-        backend.Sync();
-        backend.FreeWeights(umt5.EnumerateWeights());
+        // This may be a secondary GPU. The engine's primary-device cleanup cannot release these weights.
+        // Attempt every release and preserve the first failure, including a synchronization or free error.
+        if (batch is not null) Cleanup(batch.Dispose);
+        Cleanup(backend.Sync);
+        Cleanup(() => backend.FreeWeights(umt5.EnumerateWeights()));
+        if (failure is { } original)
+        {
+            foreach (Tensor? embed in embeds)
+                if (embed is not null) Cleanup(embed.Dispose);
+            original.Throw();
+        }
         return embeds;
+
+        void Cleanup(Action release)
+        {
+            try { release(); }
+            catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
+        }
     }
 
     /// <summary>Two-context form of <see cref="EncodeWanPromptBatch"/> — the plain positive/negative CFG pair.</summary>
@@ -451,10 +462,12 @@ internal static class VideoRecipeUtils
     {
         ArgumentNullException.ThrowIfNull(loaders);
         SafeTensorsLoader umt5Loader = new SafeTensorsLoader();
-        umt5Loader.Load(umt5Path);
         loaders.Add(umt5Loader);
+        umt5Loader.Load(umt5Path);
         Dictionary<string, Tensor> umt5Weights = CheckpointConvertUtils.ApplyFp8ScaledDequant(umt5Loader.GetAllTensors());
         T5TextEncoder umt5 = new T5TextEncoder(T5TextEncoderConfig.Umt5Xxl);
+        // Register before widening the embedding and norms so a partial load also releases its private storage.
+        loaders.Add(umt5);
         umt5.LoadWeights(umt5Weights);
         // Wan, FastFrames and LongCat tokenize with the Hugging Face tokenizer.json of umT5 (no byte fallback).
         return (umt5, T5Tokenizer.CreateUmt5(WanVideoRecipe.TokenLength, SentencePieceIdOptions.HuggingFaceFast));

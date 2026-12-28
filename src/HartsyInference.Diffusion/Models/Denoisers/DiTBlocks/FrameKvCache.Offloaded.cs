@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Layers.Attention;
@@ -14,6 +15,8 @@ namespace HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 // their buffer) and are awaited before the layer that reads them.
 public sealed partial class FrameKvCache
 {
+    private const int RetryDisposal = 2;
+    private static readonly ConcurrentDictionary<FrameKvCache, byte> PendingDisposal = new();
     private readonly IHostRowTransfer? _transfer;
     private readonly HostLayer[]? _host;
     private readonly StagingRows[]? _staging;
@@ -21,6 +24,17 @@ public sealed partial class FrameKvCache
     private long _pinnedBudget;
     private long _processPinCap = -1;
     private StagingRows? _lastStaged;
+    private HostTransferToken _teardownFence;
+    private bool _drained;
+    private List<HostBlock>? _failedRollbacks;
+
+    /// <summary>Keep failed transfers rooted until disposal can be retried on the backend that owns them.</summary>
+    internal static void DrainPending(IBackend backend)
+    {
+        if (PendingDisposal.IsEmpty) return;
+        foreach (FrameKvCache cache in PendingDisposal.Keys)
+            if (ReferenceEquals(cache._backend, backend)) cache.Dispose();
+    }
 
     /// <summary>Host bytes of an offloaded cache that are page-locked; zero for a resident cache.</summary>
     public long PinnedBytes => _pinnedBytes;
@@ -188,12 +202,11 @@ public sealed partial class FrameKvCache
         }
         if (other.ValidRows >= need)
             return;
-        HostTransferToken keys = _transfer!.Upload(host.Keys.Row(other.ValidRows), other.Keys!, other.ValidRows, need - other.ValidRows, ahead: true);
-        HostTransferToken values = _transfer.Upload(host.Values.Row(other.ValidRows), other.Values!, other.ValidRows, need - other.ValidRows, ahead: true);
-        // Ahead copies land in the order they were queued: the values' token covers the keys' and any earlier one for this buffer.
-        _transfer.Release(keys);
-        _transfer.Release(other.Pending);
-        other.Pending = values;
+        // Keep the keys' token reachable by Dispose if submitting the values fails.
+        IHostRowTransfer transfer = _transfer!;
+        long rows = need - other.ValidRows;
+        other.Track(transfer, transfer.Upload(host.Keys.Row(other.ValidRows), other.Keys!, other.ValidRows, rows, ahead: true));
+        other.Track(transfer, transfer.Upload(host.Values.Row(other.ValidRows), other.Values!, other.ValidRows, rows, ahead: true));
         other.ValidRows = need;
     }
 
@@ -266,10 +279,12 @@ public sealed partial class FrameKvCache
     {
         foreach (StagingRows slot in _staging!)
         {
-            if (slot.Keys is not null)
-                continue;
-            slot.Keys = NewRowBuffer(_backend, (long)MaxFrames * _tokens, _width, _storage!.Value);
-            slot.Values = NewRowBuffer(_backend, (long)MaxFrames * _tokens, _width, _storage.Value);
+            if (slot.Values is not null) continue;
+            slot.Keys ??= NewRowBuffer(_backend, (long)MaxFrames * _tokens, _width, _storage!.Value);
+            slot.Values = NewRowBuffer(_backend, (long)MaxFrames * _tokens, _width, _storage!.Value);
+            // Explicit offload can also run on CPU. Both staging buffers then consume physical RAM.
+            if (HostRowsMaterialized is { } ready && _backend.Device.IsCpu)
+                ready(EstimateBytes(1, MaxFrames, _tokens, _width, _storage!.Value));
         }
     }
 
@@ -277,15 +292,40 @@ public sealed partial class FrameKvCache
     /// every write), then the rows, each page-locked while the budget allows.</summary>
     private void EnsureHost(HostLayer host, DType storage, DType written)
     {
-        if (written != storage && host.LastKeys is null)
+        bool newLast = written != storage && host.LastKeys is null;
+        if (newLast)
+            (host.LastKeys, host.LastValues) = AllocatePair(_tokens, written);
+        if (host.Keys is null)
         {
-            host.LastKeys = Allocate(_tokens, written);
-            host.LastValues = Allocate(_tokens, written);
+            (host.Keys, host.Values) = AllocatePair((long)MaxFrames * _tokens, storage);
+            HostRowsMaterialized?.Invoke(checked(2 * (host.Keys.Bytes + (host.LastKeys?.Bytes ?? 0))));
         }
-        if (host.Keys is not null)
-            return;
-        host.Keys = Allocate((long)MaxFrames * _tokens, storage);
-        host.Values = Allocate((long)MaxFrames * _tokens, storage);
+        else if (newLast)
+        {
+            HostRowsMaterialized?.Invoke(checked(2 * host.LastKeys!.Bytes));
+        }
+    }
+
+    private (HostBlock Keys, HostBlock Values) AllocatePair(long rows, DType dtype)
+    {
+        HostBlock keys = Allocate(rows, dtype);
+        try
+        {
+            return (keys, Allocate(rows, dtype));
+        }
+        catch (Exception failure)
+        {
+            try
+            {
+                _pinnedBytes -= keys.Free();
+            }
+            catch (Exception release)
+            {
+                (_failedRollbacks ??= []).Add(keys);
+                throw new AggregateException("Frame row allocation and rollback failed.", failure, release);
+            }
+            throw;
+        }
     }
 
     private HostBlock Allocate(long rows, DType dtype)
@@ -294,22 +334,60 @@ public sealed partial class FrameKvCache
         long bytes = checked(rows * rowBytes);
         // Page-locked within this cache's budget and the process-wide cap (PinnedHostMemory), so concurrent clips cannot together lock what one
         // reading of free memory allowed each; a refused reservation or allocation falls back to ordinary memory.
-        if (_pinnedBytes + bytes <= PinnedBudgetBytes && PinnedHostMemory.TryReserve(bytes, ProcessPinCap()))
+        if (bytes <= PinnedBudgetBytes - _pinnedBytes && PinnedHostMemory.TryReserve(bytes, ProcessPinCap()))
         {
-            if (_transfer!.TryAllocatePinned(bytes) is var pinned and not 0)
+            HostBlock? block = null;
+            try
             {
-                _pinnedBytes += bytes;
-                return new HostBlock(_transfer, pinned, null, bytes, rowBytes, dtype);
+                block = HostBlock.TryPin(_transfer!, bytes, rowBytes, dtype);
+                if (block is not null)
+                {
+                    _pinnedBytes += bytes;
+                    return block;
+                }
             }
-            PinnedHostMemory.Release(bytes);
+            finally
+            {
+                if (block is null) PinnedHostMemory.Release(bytes);
+            }
         }
         return HostBlock.Pageable(bytes, rowBytes, dtype);
     }
 
-    /// <summary>Waits for this cache's own copies (its ahead uploads, and a fence after everything it queued in compute order), then frees the
-    /// device buffers and the host memory. Every block is released even when one release throws; the failures are thrown together after.</summary>
+    private void DrainTransfers()
+    {
+        IHostRowTransfer transfer = _transfer!;
+        foreach (StagingRows slot in _staging!)
+        {
+            if (slot.Pending.IsNone) continue;
+            transfer.WaitOnHost(slot.Pending);
+            slot.Pending = HostTransferToken.None;
+        }
+        if (_teardownFence.IsNone) _teardownFence = transfer.Fence();
+        transfer.WaitOnHost(_teardownFence);
+        _teardownFence = HostTransferToken.None;
+        _drained = true;
+    }
+
+    /// <summary>Neither side of a transfer can be freed until both streams have confirmed completion.</summary>
     private void DisposeOffloaded()
     {
+        if (!_drained)
+        {
+            try
+            {
+                DrainTransfers();
+            }
+            catch (Exception first)
+            {
+                // An iterator's finally can be its only chance to drain this cache.
+                try { DrainTransfers(); }
+                catch (Exception retry)
+                {
+                    throw new AggregateException("Frame cache transfers could not drain. Release remains pending.", first, retry);
+                }
+            }
+        }
         List<Exception>? failures = null;
         void Attempt(Action release)
         {
@@ -322,30 +400,17 @@ public sealed partial class FrameKvCache
                 (failures ??= []).Add(error);
             }
         }
-        IHostRowTransfer transfer = _transfer!;
         foreach (StagingRows slot in _staging!)
         {
-            HostTransferToken pending = slot.Pending;
-            slot.Pending = HostTransferToken.None;
-            Attempt(() => transfer.WaitOnHost(pending));
+            if (slot.Keys is { } keys) Attempt(() => { FreeRowBuffer(_backend, keys); slot.Keys = null; });
+            if (slot.Values is { } values) Attempt(() => { FreeRowBuffer(_backend, values); slot.Values = null; });
+            slot.Layer = -1;
         }
-        // Without the wait, a copy still in flight could write or read memory freed below; then the frees are not safe, so stop here.
-        bool drained = failures is null;
-        if (drained)
-            Attempt(() => transfer.WaitOnHost(transfer.Fence()));
-        drained = failures is null;
-        foreach (StagingRows slot in _staging)
-        {
-            if (slot.Keys is { } keys) Attempt(() => FreeRowBuffer(_backend, keys));
-            if (slot.Values is { } values) Attempt(() => FreeRowBuffer(_backend, values));
-            (slot.Keys, slot.Values, slot.Layer) = (null, null, -1);
-        }
-        if (drained)
-        {
-            foreach (HostLayer host in _host!)
-                host.Release(transfer, Attempt);
-            _pinnedBytes = 0;
-        }
+        void ReleaseBlock(HostBlock block) => _pinnedBytes -= block.Free();
+        foreach (HostLayer host in _host!)
+            host.Release(_transfer!, Attempt, ReleaseBlock);
+        if (_failedRollbacks is not null)
+            foreach (HostBlock block in _failedRollbacks) Attempt(() => ReleaseBlock(block));
         if (failures is not null)
             throw new AggregateException("The offloaded frame cache did not release cleanly.", failures);
     }
@@ -363,6 +428,15 @@ public sealed partial class FrameKvCache
         public long ValidRows { get; set; }
 
         public HostTransferToken Pending { get; set; }
+
+        public void Track(IHostRowTransfer transfer, HostTransferToken token)
+        {
+            // A later ahead token covers prior copies. A synchronous fallback supplies no such token.
+            if (token.IsNone) return;
+            HostTransferToken previous = Pending;
+            Pending = token;
+            transfer.Release(previous);
+        }
     }
 
     /// <summary>One offloaded layer's host side: its rows, its last pair as written, the point its copies to the host reach, and the copies
@@ -394,16 +468,16 @@ public sealed partial class FrameKvCache
         /// <summary>Replaces the point the layer's copies to the host reach.</summary>
         public void SetReady(IHostRowTransfer transfer, HostTransferToken token)
         {
-            transfer.Release(_ready);
+            HostTransferToken previous = _ready;
             _ready = token;
+            transfer.Release(previous);
         }
 
         /// <summary>Blocks until the layer's copies to the host have landed.</summary>
         public void WaitReady(IHostRowTransfer transfer)
         {
-            HostTransferToken ready = _ready;
+            transfer.WaitOnHost(_ready);
             _ready = HostTransferToken.None;
-            transfer.WaitOnHost(ready);
         }
 
         public void DropReads()
@@ -420,16 +494,17 @@ public sealed partial class FrameKvCache
         }
 
         /// <summary>Releases everything the layer holds, each through <paramref name="attempt"/>, so one failure does not keep the rest.</summary>
-        public void Release(IHostRowTransfer transfer, Action<Action> attempt)
+        public void Release(IHostRowTransfer transfer, Action<Action> attempt, Action<HostBlock> release)
         {
-            HostTransferToken ready = _ready;
-            _ready = HostTransferToken.None;
-            attempt(() => transfer.Release(ready));
+            attempt(() =>
+            {
+                transfer.Release(_ready);
+                _ready = HostTransferToken.None;
+            });
             attempt(DropReads);
             foreach (HostBlock? block in (HostBlock?[])[Keys, Values, LastKeys, LastValues])
                 if (block is not null)
-                    attempt(block.Free);
-            (Keys, Values, LastKeys, LastValues) = (null, null, null, null);
+                    attempt(() => release(block));
             Array.Clear(Written);
         }
     }
@@ -441,6 +516,16 @@ public sealed partial class FrameKvCache
         private nint _pointer = pointer;
 
         public bool Pinned => pinnedBy is not null;
+
+        public long Bytes => bytes;
+
+        /// <summary>Create the owner before acquiring native memory so allocation failure cannot strand the pin.</summary>
+        public static HostBlock? TryPin(IHostRowTransfer transfer, long bytes, long rowBytes, DType dtype)
+        {
+            HostBlock block = new(transfer, 0, null, bytes, rowBytes, dtype);
+            block._pointer = transfer.TryAllocatePinned(bytes);
+            return block._pointer == 0 ? null : block;
+        }
 
         /// <summary>Rows in ordinary (pageable) host memory.</summary>
         public static HostBlock Pageable(long bytes, long rowBytes, DType dtype)
@@ -463,24 +548,20 @@ public sealed partial class FrameKvCache
             return copy;
         }
 
-        public void Free()
+        /// <summary>Returns bytes unpinned. The owner serializes retries and retains a failed native free.</summary>
+        public long Free()
         {
-            nint pointer = Interlocked.Exchange(ref _pointer, 0);
-            if (pointer == 0)
-                return;
+            if (_pointer == 0) return 0;
             if (pinnedBy is null)
             {
                 buffer!.Dispose();
-                return;
+                _pointer = 0;
+                return 0;
             }
-            try
-            {
-                pinnedBy.FreePinned(pointer);
-            }
-            finally
-            {
-                PinnedHostMemory.Release(bytes);
-            }
+            pinnedBy.FreePinned(_pointer);
+            _pointer = 0;
+            PinnedHostMemory.Release(bytes);
+            return bytes;
         }
     }
 }

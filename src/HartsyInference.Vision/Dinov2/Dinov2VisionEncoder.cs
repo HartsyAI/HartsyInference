@@ -9,12 +9,15 @@ namespace HartsyInference.Vision.Dinov2;
 /// standard pre-norm ViT (cf. <c>SiglipVisionEncoder</c>) with two DINOv2-specific additions: a prepended
 /// CLS token (+ optional registers) and per-block <b>LayerScale</b> (a learned per-channel γ scaling each
 /// sub-layer output before the residual add). All matmuls route through <see cref="IBackend"/>.
-/// <para>Position-embedding interpolation (for non-native image sizes) and the giant variant's SwiGLU FFN
-/// are not implemented yet — <b>validation-gated</b>; the base/large GELU-MLP variants are the target.</para></summary>
-public sealed unsafe class Dinov2VisionEncoder
+/// <para>F32 tensors are borrowed. Dispose the encoder before closing the checkpoint to release widened
+/// copies and any interpolated grid.</para></summary>
+public sealed unsafe class Dinov2VisionEncoder : IDinoVisionEncoder
 {
+    internal const string Family = "DINOv2";
     private readonly Dinov2Preset _preset;
     private readonly Dinov2Layer[] _layers;
+    private readonly List<Tensor> _owned = [];
+    private bool _loaded, _disposed;
 
     private Tensor? _patchW, _patchB;   // projection.weight [hidden,3,p,p], bias [hidden]
     private Tensor? _clsToken;          // [1,1,hidden]
@@ -39,18 +42,49 @@ public sealed unsafe class Dinov2VisionEncoder
             _layers[i] = new Dinov2Layer(preset.HiddenSize, preset.NumHeads, preset.IntermediateSize, preset.LayerNormEps);
     }
 
+    /// <summary>Release previous device weights first. An unsuccessful load leaves the encoder empty.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix = "")
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(weights);
+        ReleaseWeights();
         string p = prefix.Length == 0 ? "" : prefix + ".";
-        _patchW = F32(weights[$"{p}embeddings.patch_embeddings.projection.weight"]);
-        _patchB = F32(weights[$"{p}embeddings.patch_embeddings.projection.bias"]);
-        _clsToken = F32(weights[$"{p}embeddings.cls_token"]);
-        _posEmb = F32(weights[$"{p}embeddings.position_embeddings"]);
-        if (_preset.NumRegisterTokens > 0 && weights.TryGetValue($"{p}embeddings.register_tokens", out Tensor? reg))
-            _registerTokens = F32(reg);
-        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(weights, $"{p}encoder.layer.{i}");
-        _finalLnW = F32(weights[$"{p}layernorm.weight"]);
-        _finalLnB = F32(weights[$"{p}layernorm.bias"]);
+        Tensor Take(string key) => CheckpointTensors.RequireF32(weights, Family, p + key, _owned);
+        try
+        {
+            _patchW = Take("embeddings.patch_embeddings.projection.weight");
+            _patchB = Take("embeddings.patch_embeddings.projection.bias");
+            _clsToken = Take("embeddings.cls_token");
+            _posEmb = Take("embeddings.position_embeddings");
+            if (_preset.NumRegisterTokens > 0) _registerTokens = Take("embeddings.register_tokens");
+            for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(weights, $"{p}encoder.layer.{i}");
+            _finalLnW = Take("layernorm.weight");
+            _finalLnB = Take("layernorm.bias");
+            _loaded = true;
+        }
+        catch
+        {
+            ReleaseWeights();
+            throw;
+        }
+    }
+
+    /// <summary>Releases the encoder's private copies. Borrowed tensors stay with their owner.</summary>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        ReleaseWeights();
+    }
+
+    private void ReleaseWeights()
+    {
+        _loaded = false;
+        ReleasePositionCache();
+        _patchW = _patchB = _clsToken = _registerTokens = _posEmb = _finalLnW = _finalLnB = null;
+        foreach (Dinov2Layer layer in _layers) layer.ReleaseWeights();
+        foreach (Tensor copy in _owned) copy.Dispose();
+        _owned.Clear();
     }
 
     public IEnumerable<Tensor> EnumerateWeights()
@@ -59,6 +93,8 @@ public sealed unsafe class Dinov2VisionEncoder
         foreach (Tensor? t in head) if (t is not null) yield return t;
         foreach (Dinov2Layer l in _layers) foreach (Tensor t in l.EnumerateWeights()) yield return t;
     }
+
+    Tensor IDinoVisionEncoder.Encode(IBackend backend, Tensor pixels) => Encode(backend, pixels);
 
     /// <summary>Encodes preprocessed pixels <c>[B,3,imageSize,imageSize]</c> into the token sequence
     /// <c>[B, seqLen, hidden]</c> (CLS + registers + patches). With <paramref name="applyFinalNorm"/> true
@@ -70,31 +106,25 @@ public sealed unsafe class Dinov2VisionEncoder
             || pixelValues.Shape[2] != _preset.ImageSize || pixelValues.Shape[3] != _preset.ImageSize)
             throw new ArgumentException($"pixelValues must be [B,3,{_preset.ImageSize},{_preset.ImageSize}]; got {pixelValues.Shape}.", nameof(pixelValues));
 
-        int batch = (int)pixelValues.Shape[0];
-        int hidden = _preset.HiddenSize, grid = _preset.PatchGrid, numPatches = _preset.NumPatches;
-
-        // 1. Patch embed conv → [B,hidden,grid,grid] → [B,numPatches,hidden].
-        Tensor patch = new(new TensorShape(batch, hidden, grid, grid), DType.F32);
-        backend.Conv2D(patch, pixelValues, _patchW!, _patchB!, _preset.PatchSize, _preset.PatchSize, 0, 0);
-        Tensor flat = patch.Reshape(new TensorShape(batch, hidden, numPatches));
-        Tensor patches = new(new TensorShape(batch, numPatches, hidden), DType.F32);
-        backend.Transpose2D(patches, flat, hidden, numPatches);
-        patch.Dispose();
-
-        // 2. Build [CLS, patches], add position embeddings, then insert registers → [CLS, regs, patches].
-        Tensor seq = BuildSequence(batch, hidden, numPatches, patches, _posEmb!);
-        patches.Dispose();
-
-        // 3. Transformer layers.
-        Tensor h = seq;
-        for (int i = 0; i < _layers.Length; i++) { Tensor n = _layers[i].Forward(backend, h); h.Dispose(); h = n; }
-
-        // 4. Final layer norm (skipped for the x_prenorm tap).
-        if (!applyFinalNorm) return h;
-        Tensor outp = new(h.Shape, DType.F32);
-        backend.LayerNorm(outp, h, _finalLnW!, _finalLnB!, _preset.FinalNormEpsilon);
-        h.Dispose();
-        return outp;
+        Tensor h = Embed(backend, pixelValues, interpolate: false);
+        try
+        {
+            foreach (Dinov2Layer layer in _layers)
+            {
+                Tensor next = layer.Forward(backend, h);
+                h.Dispose();
+                h = next;
+            }
+            if (!applyFinalNorm) return h;
+            Tensor result = FinalNorm(backend, h);
+            h.Dispose();
+            return result;
+        }
+        catch
+        {
+            h.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Encodes pixels <c>[B,3,H,W]</c> (any multiple of <c>PatchSize</c>, square or not) and returns
@@ -109,8 +139,6 @@ public sealed unsafe class Dinov2VisionEncoder
             || pixelValues.Shape[2] % _preset.PatchSize != 0 || pixelValues.Shape[3] % _preset.PatchSize != 0)
             throw new ArgumentException($"pixelValues must be [B,3,H,W] with H,W multiples of {_preset.PatchSize}; got {pixelValues.Shape}.", nameof(pixelValues));
 
-        Tensor seq = Embed(backend, pixelValues);
-
         int maxIndex = 0;
         foreach (int li in layerIndices)
         {
@@ -120,46 +148,48 @@ public sealed unsafe class Dinov2VisionEncoder
         }
 
         Tensor[] taps = new Tensor[layerIndices.Length];
-        int[] indices = layerIndices.ToArray();
-        Tensor h = seq;
-        for (int i = 0; i <= maxIndex; i++)
+        Tensor h = Embed(backend, pixelValues);
+        try
         {
-            Tensor n = _layers[i].Forward(backend, h);
-            h.Dispose();
-            h = n;
-            for (int t = 0; t < indices.Length; t++)
+            for (int i = 0; i <= maxIndex; i++)
             {
-                if (indices[t] != i) continue;
-                Tensor normed = new(h.Shape, DType.F32);
-                backend.LayerNorm(normed, h, _finalLnW!, _finalLnB!, _preset.FinalNormEpsilon);
-                taps[t] = normed;
+                Tensor next = _layers[i].Forward(backend, h);
+                h.Dispose();
+                h = next;
+                for (int t = 0; t < layerIndices.Length; t++)
+                    if (layerIndices[t] == i) taps[t] = FinalNorm(backend, h);
             }
+            return taps;
         }
-        h.Dispose();
-        return taps;
+        catch
+        {
+            foreach (Tensor? tap in taps) tap?.Dispose();
+            throw;
+        }
+        finally { h.Dispose(); }
     }
 
     /// <summary>The token sequence <c>[B, 1+regs+gridH·gridW, hidden]</c> that goes into the first block: patch projection, then CLS, registers and the
     /// position embedding (interpolated for a non-native grid). Pixels are <c>[B,3,H,W]</c> with H and W multiples of the patch size. The caller owns it.</summary>
-    internal Tensor Embed(IBackend backend, Tensor pixelValues)
+    internal Tensor Embed(IBackend backend, Tensor pixelValues, bool interpolate = true)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!_loaded) throw new InvalidOperationException("Load DINOv2 weights before encoding.");
         int batch = (int)pixelValues.Shape[0];
         int hidden = _preset.HiddenSize;
         int gridH = (int)pixelValues.Shape[2] / _preset.PatchSize;
         int gridW = (int)pixelValues.Shape[3] / _preset.PatchSize;
         int numPatches = gridH * gridW;
 
-        Tensor patch = new(new TensorShape(batch, hidden, gridH, gridW), DType.F32);
-        backend.Conv2D(patch, pixelValues, _patchW!, _patchB!, _preset.PatchSize, _preset.PatchSize, 0, 0);
-        Tensor flat = patch.Reshape(new TensorShape(batch, hidden, numPatches));
-        Tensor patches = new(new TensorShape(batch, numPatches, hidden), DType.F32);
-        backend.Transpose2D(patches, flat, hidden, numPatches);
-        patch.Dispose();
-
-        Tensor posEmb = GetPosEmbed(gridH, gridW);
-        Tensor seq = BuildSequence(batch, hidden, numPatches, patches, posEmb);
-        patches.Dispose();
-        return seq;
+        using Tensor patches = new(new TensorShape(batch, numPatches, hidden), DType.F32);
+        using (Tensor patch = new(new TensorShape(batch, hidden, gridH, gridW), DType.F32))
+        {
+            backend.Conv2D(patch, pixelValues, _patchW!, _patchB!, _preset.PatchSize, _preset.PatchSize, 0, 0);
+            using Tensor flat = patch.Reshape(new TensorShape(batch, hidden, numPatches));
+            backend.Transpose2D(patches, flat, hidden, numPatches);
+        }
+        Tensor posEmb = interpolate ? GetPosEmbed(gridH, gridW) : _posEmb!;
+        return BuildSequence(batch, hidden, numPatches, patches, posEmb);
     }
 
     /// <summary>The block count.</summary>
@@ -172,8 +202,27 @@ public sealed unsafe class Dinov2VisionEncoder
     internal Tensor FinalNorm(IBackend backend, Tensor x)
     {
         Tensor normed = new(x.Shape, DType.F32);
-        backend.LayerNorm(normed, x, _finalLnW!, _finalLnB!, _preset.FinalNormEpsilon);
-        return normed;
+        try
+        {
+            backend.LayerNorm(normed, x, _finalLnW!, _finalLnB!, _preset.FinalNormEpsilon);
+            return normed;
+        }
+        catch
+        {
+            normed.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Grid in patches of the retained interpolation, if any. A native-size call leaves this cache intact.</summary>
+    internal (int Width, int Height)? CachedPositionGrid =>
+        _posEmbInterp is null ? null : (_posEmbInterpGridW, _posEmbInterpGridH);
+
+    /// <summary>Release only the interpolated grid. The native grid belongs to the checkpoint.</summary>
+    internal void ReleasePositionCache()
+    {
+        _posEmbInterp?.Dispose();
+        _posEmbInterp = null;
     }
 
     /// <summary>Native position embeddings when the grid matches the checkpoint, else the dinov2 bicubic
@@ -247,12 +296,12 @@ public sealed unsafe class Dinov2VisionEncoder
     {
         int regs = _preset.NumRegisterTokens;
         int seqLen = 1 + regs + numPatches;
-        Tensor seq = new(new TensorShape(batch, seqLen, hidden), DType.F32);
-        float* dp = (float*)seq.DataPointer;
         float* cls = (float*)_clsToken!.DataPointer;     // [1,1,hidden]
         float* pos = (float*)posEmb.DataPointer;         // [1, 1+numPatches, hidden]
         float* pat = (float*)patches.DataPointer;        // [B, numPatches, hidden]
         float* reg = _registerTokens is null ? null : (float*)_registerTokens.DataPointer;
+        Tensor seq = new(new TensorShape(batch, seqLen, hidden), DType.F32);
+        float* dp = (float*)seq.DataPointer;
 
         for (int b = 0; b < batch; b++)
         {
@@ -284,6 +333,7 @@ internal sealed unsafe class Dinov2Layer
     private readonly int _hidden, _numHeads, _headDim, _inter;
     private readonly float _eps;
     private bool _swiglu;
+    private readonly List<Tensor> _owned = [];
     private Tensor? _n1W, _n1B, _qW, _qB, _kW, _kB, _vW, _vB, _oW, _oB, _ls1;
     private Tensor? _n2W, _n2B, _fc1W, _fc1B, _fc2W, _fc2B, _ls2;
     private Tensor? _swiInW, _swiInB, _swiOutW, _swiOutB;  // SwiGLU FFN (giant variant)
@@ -298,35 +348,61 @@ internal sealed unsafe class Dinov2Layer
         _hidden = hidden; _numHeads = numHeads; _headDim = hidden / numHeads; _inter = inter; _eps = eps;
     }
 
+    internal void ReleaseWeights()
+    {
+        _attn = null;
+        _swiglu = false;
+        _n1W = _n1B = _qW = _qB = _kW = _kB = _vW = _vB = _oW = _oB = _ls1 = null;
+        _n2W = _n2B = _fc1W = _fc1B = _fc2W = _fc2B = _ls2 = null;
+        _swiInW = _swiInB = _swiOutW = _swiOutB = null;
+        _qNormW = _qNormB = _kNormW = _kNormB = null;
+        foreach (Tensor copy in _owned) copy.Dispose();
+        _owned.Clear();
+    }
+
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix)
     {
-        _n1W = Dinov2VisionEncoder.F32(w[$"{prefix}.norm1.weight"]); _n1B = Dinov2VisionEncoder.F32(w[$"{prefix}.norm1.bias"]);
-        _qW = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.attention.query.weight"]); _qB = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.attention.query.bias"]);
-        _kW = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.attention.key.weight"]); _kB = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.attention.key.bias"]);
-        _vW = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.attention.value.weight"]); _vB = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.attention.value.bias"]);
-        _oW = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.output.dense.weight"]); _oB = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.output.dense.bias"]);
-        // LayerScale is DINOv2-specific; plain DINO/DINOv1 (e.g. the TripoSR tokenizer) omits it → identity.
-        _ls1 = w.TryGetValue($"{prefix}.layer_scale1.lambda1", out Tensor? ls1) ? Dinov2VisionEncoder.F32(ls1) : null;
-        _n2W = Dinov2VisionEncoder.F32(w[$"{prefix}.norm2.weight"]); _n2B = Dinov2VisionEncoder.F32(w[$"{prefix}.norm2.bias"]);
-        // Giant uses a SwiGLU FFN (mlp.weights_in/out); base/large use the gelu fc1/fc2 MLP.
-        if (w.TryGetValue($"{prefix}.mlp.weights_in.weight", out Tensor? swiIn))
+        ReleaseWeights();
+        try { Bind(w, prefix); }
+        catch
         {
-            _swiglu = true;
-            _swiInW = Dinov2VisionEncoder.F32(swiIn); _swiInB = Dinov2VisionEncoder.F32(w[$"{prefix}.mlp.weights_in.bias"]);
-            _swiOutW = Dinov2VisionEncoder.F32(w[$"{prefix}.mlp.weights_out.weight"]); _swiOutB = Dinov2VisionEncoder.F32(w[$"{prefix}.mlp.weights_out.bias"]);
+            ReleaseWeights();
+            throw;
+        }
+    }
+
+    private void Bind(IReadOnlyDictionary<string, Tensor> w, string prefix)
+    {
+        Tensor Take(string key) => CheckpointTensors.RequireF32(w, Dinov2VisionEncoder.Family, $"{prefix}.{key}", _owned);
+        Tensor? Optional(string key) => CheckpointTensors.OptionalF32(w, Dinov2VisionEncoder.Family, $"{prefix}.{key}", _owned);
+        _n1W = Take("norm1.weight"); _n1B = Take("norm1.bias");
+        _qW = Take("attention.attention.query.weight"); _qB = Take("attention.attention.query.bias");
+        _kW = Take("attention.attention.key.weight"); _kB = Take("attention.attention.key.bias");
+        _vW = Take("attention.attention.value.weight"); _vB = Take("attention.attention.value.bias");
+        _oW = Take("attention.output.dense.weight"); _oB = Take("attention.output.dense.bias");
+        // Plain DINO/DINOv1 (e.g. the TripoSR tokenizer) omits LayerScale.
+        _ls1 = Optional("layer_scale1.lambda1");
+        _n2W = Take("norm2.weight"); _n2B = Take("norm2.bias");
+        _swiInW = Optional("mlp.weights_in.weight");
+        _swiglu = _swiInW is not null;
+        if (_swiglu)
+        {
+            _swiInB = Take("mlp.weights_in.bias");
+            _swiOutW = Take("mlp.weights_out.weight"); _swiOutB = Take("mlp.weights_out.bias");
         }
         else
         {
-            _fc1W = Dinov2VisionEncoder.F32(w[$"{prefix}.mlp.fc1.weight"]); _fc1B = Dinov2VisionEncoder.F32(w[$"{prefix}.mlp.fc1.bias"]);
-            _fc2W = Dinov2VisionEncoder.F32(w[$"{prefix}.mlp.fc2.weight"]); _fc2B = Dinov2VisionEncoder.F32(w[$"{prefix}.mlp.fc2.bias"]);
+            _fc1W = Take("mlp.fc1.weight"); _fc1B = Take("mlp.fc1.bias");
+            _fc2W = Take("mlp.fc2.weight"); _fc2B = Take("mlp.fc2.bias");
         }
-        _ls2 = w.TryGetValue($"{prefix}.layer_scale2.lambda1", out Tensor? ls2) ? Dinov2VisionEncoder.F32(ls2) : null;
-        // Depth Anything 3 norms each head's Q and K with a LayerNorm(headDim) in its alternating-attention blocks; the other blocks and every other DINOv2 have none.
-        bool qkNorm = w.ContainsKey($"{prefix}.attention.q_norm.weight");
+        _ls2 = Optional("layer_scale2.lambda1");
+        // Depth Anything 3 norms each head's Q and K in the alternating-attention blocks.
+        _qNormW = Optional("attention.q_norm.weight");
+        bool qkNorm = _qNormW is not null;
         if (qkNorm)
         {
-            _qNormW = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.q_norm.weight"]); _qNormB = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.q_norm.bias"]);
-            _kNormW = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.k_norm.weight"]); _kNormB = Dinov2VisionEncoder.F32(w[$"{prefix}.attention.k_norm.bias"]);
+            _qNormB = Take("attention.q_norm.bias");
+            _kNormW = Take("attention.k_norm.weight"); _kNormB = Take("attention.k_norm.bias");
         }
         _attn = new AttentionLayer(
             new AttentionLayerConfig
@@ -363,50 +439,87 @@ internal sealed unsafe class Dinov2Layer
             context = new AttentionCallContext { QueryRotation = rotation, KeyRotation = rotation };
         }
 
-        Tensor n1 = new(shape, DType.F32); backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
-        Tensor attn = LayerScale(backend, _attn!.Forward(backend, n1, n1, context), _ls1); n1.Dispose();
-        Tensor r1 = new(shape, DType.F32); backend.Add(r1, x, attn); attn.Dispose();
+        using Tensor r1 = new(shape, DType.F32);
+        using (Tensor n1 = new(shape, DType.F32))
+        {
+            backend.LayerNorm(n1, x, _n1W!, _n1B!, _eps);
+            using Tensor attn = _attn!.Forward(backend, n1, n1, context);
+            AddResidual(backend, r1, x, attn, _ls1);
+        }
 
-        Tensor n2 = new(shape, DType.F32); backend.LayerNorm(n2, r1, _n2W!, _n2B!, _eps);
-        Tensor mlp = LayerScale(backend, Mlp(backend, n2, batch, seq), _ls2); n2.Dispose();
-        Tensor r2 = new(shape, DType.F32); backend.Add(r2, r1, mlp); r1.Dispose(); mlp.Dispose();
-        return r2;
+        using Tensor n2 = new(shape, DType.F32);
+        backend.LayerNorm(n2, r1, _n2W!, _n2B!, _eps);
+        using Tensor mlp = Mlp(backend, n2, batch, seq);
+        Tensor r2 = new(shape, DType.F32);
+        try
+        {
+            AddResidual(backend, r2, r1, mlp, _ls2);
+            return r2;
+        }
+        catch
+        {
+            r2.Dispose();
+            throw;
+        }
     }
 
-    // GPU-resident LayerScale: t[b,s,c] *= gamma[c]. Was a host DataPointer loop that drained the compute stream
-    // every block (2×/block × NumLayers → the DINOv2-giant conditioner's dominant cost). AffineBroadcastLastDim
-    // (scale-only, shift=null) takes a [D] gamma and applies it to every (b,s) row on-device, for any batch.
-    private static Tensor LayerScale(IBackend backend, Tensor t, Tensor? gamma)
+    // Keep LayerScale on-device and release its temporary even if the residual add fails.
+    private static void AddResidual(IBackend backend, Tensor output, Tensor residual, Tensor branch, Tensor? gamma)
     {
-        if (gamma is null) return t; // no LayerScale (plain DINO) → identity
-        Tensor o = new(t.Shape, DType.F32);
-        backend.AffineBroadcastLastDim(o, t, gamma, null);
-        t.Dispose();
-        return o;
+        if (gamma is null)
+        {
+            backend.Add(output, residual, branch);
+            return;
+        }
+        using Tensor scaled = new(branch.Shape, DType.F32);
+        backend.AffineBroadcastLastDim(scaled, branch, gamma, null);
+        backend.Add(output, residual, scaled);
     }
 
     private Tensor Mlp(IBackend backend, Tensor input, int batch, int seq)
     {
-        if (_swiglu)
+        Tensor output = new(new TensorShape(batch, seq, _hidden), DType.F32);
+        try
         {
-            // weights_in -> [.,2H], split (x1,x2); silu(x1)*x2; weights_out.
-            // GPU-resident SwiGLU: proj[.,2H] → split (x1,x2) → silu(x1)·x2 → weights_out. The old host silu-gate
-            // loop read proj.DataPointer, draining the compute stream every block (the sync-h2d-stream-drain disease).
-            int twoH = (int)_swiInW!.Shape[0], h2 = twoH / 2;
-            TensorShape half = new(batch, seq, h2);
-            Tensor proj = new(new TensorShape(batch, seq, twoH), DType.F32); backend.Linear(proj, input, _swiInW!, _swiInB!);
-            Tensor x1 = new(half, DType.F32); backend.SliceLastDim(x1, proj, 0);
-            Tensor x2 = new(half, DType.F32); backend.SliceLastDim(x2, proj, h2); proj.Dispose();
-            Tensor sil = new(half, DType.F32); backend.Silu(sil, x1); x1.Dispose();
-            Tensor gated = new(half, DType.F32); backend.Mul(gated, sil, x2); sil.Dispose(); x2.Dispose();
-            Tensor outp = new(new TensorShape(batch, seq, _hidden), DType.F32); backend.Linear(outp, gated, _swiOutW!, _swiOutB!); gated.Dispose();
-            return outp;
+            if (_swiglu)
+            {
+                int twoH = (int)_swiInW!.Shape[0], h2 = twoH / 2;
+                TensorShape half = new(batch, seq, h2);
+                using Tensor gated = new(half, DType.F32);
+                using (Tensor x2 = new(half, DType.F32))
+                using (Tensor sil = new(half, DType.F32))
+                {
+                    using (Tensor x1 = new(half, DType.F32))
+                    {
+                        using (Tensor proj = new(new TensorShape(batch, seq, twoH), DType.F32))
+                        {
+                            backend.Linear(proj, input, _swiInW, _swiInB);
+                            backend.SliceLastDim(x1, proj, 0);
+                            backend.SliceLastDim(x2, proj, h2);
+                        }
+                        backend.Silu(sil, x1);
+                    }
+                    backend.Mul(gated, sil, x2);
+                }
+                backend.Linear(output, gated, _swiOutW!, _swiOutB);
+            }
+            else
+            {
+                // DINOv2 uses exact-erf GELU. The tanh approximation compounds over the blocks.
+                using Tensor act = new(new TensorShape(batch, seq, _inter), DType.F32);
+                using (Tensor f1 = new(act.Shape, DType.F32))
+                {
+                    backend.Linear(f1, input, _fc1W!, _fc1B);
+                    backend.GeluErf(act, f1);
+                }
+                backend.Linear(output, act, _fc2W!, _fc2B);
+            }
+            return output;
         }
-        // Exact-erf GELU: dinov2's Mlp uses nn.GELU() default. The tanh approximation compounds to ~5e-3
-        // relative feature error over 24 blocks — too coarse for Depth-Anything parity.
-        Tensor f1 = new(new TensorShape(batch, seq, _inter), DType.F32); backend.Linear(f1, input, _fc1W!, _fc1B!);
-        Tensor act = new(f1.Shape, DType.F32); backend.GeluErf(act, f1); f1.Dispose();
-        Tensor f2 = new(new TensorShape(batch, seq, _hidden), DType.F32); backend.Linear(f2, act, _fc2W!, _fc2B!); act.Dispose();
-        return f2;
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 }

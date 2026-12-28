@@ -47,6 +47,10 @@ internal static class VideoProfileResolver
         return await ResolveH3Async(spec, request, recipe, cancel).ConfigureAwait(false);
     }
 
+    private static string DefaultProfile(string familyId) => $"{familyId}-default";
+
+    internal static string GenericCacheIdentity(string familyId) => $"profile:{DefaultProfile(familyId)};";
+
     private static VideoPlan ResolveGeneric(ModelSpec spec, VideoRequest request, VideoRecipeDeclaration recipe)
     {
         string familyId = recipe.FamilyId;
@@ -71,7 +75,7 @@ internal static class VideoProfileResolver
         }
         VideoModelProfile profile = new VideoModelProfile
         {
-            Id = $"{familyId}-default",
+            Id = DefaultProfile(familyId),
             DisplayName = $"{familyId} default",
             FamilyId = familyId,
             Task = VideoTaskFamily.Unknown,
@@ -100,7 +104,7 @@ internal static class VideoProfileResolver
             Recipe = recipe.Identity,
             Provenance = ParameterProvenance.ForVideo(request, settings, ParameterSource.RecipeDefault),
             Issues = issues,
-            CacheIdentity = $"profile:{profile.Id};",
+            CacheIdentity = GenericCacheIdentity(familyId),
             ComponentPaths = spec.LocalPath is null
                 ? new Dictionary<string, string>(StringComparer.Ordinal)
                 : new Dictionary<string, string>(StringComparer.Ordinal) { ["checkpoint"] = spec.LocalPath },
@@ -3144,6 +3148,41 @@ internal static class VideoProfileResolver
 
     private static VideoPlanIssue Warning(string code, string message, string? field = null) =>
         new VideoPlanIssue { Code = code, Severity = VideoPlanIssueSeverity.Warning, Message = message, Field = field };
+
+    /// <summary>MovieRoll owns both sidecars even when the recipe has no user-specified component overrides.</summary>
+    internal readonly record struct MovieRollSidecars(string? Vae, string? Text)
+    {
+        /// <summary>Stamp only the files on disk. Construction may fetch missing ones later.</summary>
+        internal static MovieRollSidecars Capture()
+        {
+            IReadOnlyDictionary<string, VideoArtifactFileStamp> files = VideoArtifactFileBinding.Capture(
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["vae"] = ModelDownloader.TargetPath(SideModels.MovieRollVae),
+                    ["text"] = ModelDownloader.TargetPath(SideModels.Qwen25Vl7BHunyuan),
+                });
+            string? Stamp(string role)
+            {
+                if (!files.TryGetValue(role, out VideoArtifactFileStamp file)) return null;
+                string id = FormattableString.Invariant($"{file.CanonicalPath}|{file.Length}|{file.LastWriteUtcTicks}");
+                return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id)));
+            }
+            return new(Stamp("vae"), Stamp("text"));
+        }
+
+        /// <summary>Both stamps are part of the pipeline key. A partial key must never be published.</summary>
+        internal string Suffix => $"|movieroll:{Vae}:{Text}";
+
+        /// <summary>Allow missing files to appear, but never re-label already inspected weights.</summary>
+        internal MovieRollSidecars Refresh(bool requireBoth)
+        {
+            MovieRollSidecars current = Capture();
+            if ((Vae is not null && current.Vae != Vae) || (Text is not null && current.Text != Text)
+                || (requireBoth && (current.Vae is null || current.Text is null)))
+                throw new InvalidOperationException("The MovieRoll VAE or text encoder changed during admission. Re-plan before generation.");
+            return current;
+        }
+    }
 
     private sealed record HeaderSnapshot(IReadOnlyDictionary<string, SafeTensorDescriptor> Descriptors,
         IReadOnlyDictionary<string, string> Metadata, IReadOnlySet<string> DecodedWeights);

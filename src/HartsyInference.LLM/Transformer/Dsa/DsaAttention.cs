@@ -292,11 +292,12 @@ public sealed class DsaAttention : IDisposable
         // folding in the checkpoint dtype or dropping the source copy once both matrices are built.
         int h = s.Heads, nope = s.QkNopeDim, vd = s.VDim, kvr = s.KvLoraRank, per = nope + vd;
         Tensor f32 = ProjectionOps.EnsureF32(kvB);
+        Tensor? keyAbsorb = null, valueExpand = null;
         try
         {
             ReadOnlySpan<float> w = f32.AsReadOnlySpan<float>();
-            Tensor keyAbsorb = new(new TensorShape(h, nope, kvr), DType.F32);
-            Tensor valueExpand = new(new TensorShape(h, kvr, vd), DType.F32);
+            keyAbsorb = new Tensor(new TensorShape(h, nope, kvr), DType.F32);
+            valueExpand = new Tensor(new TensorShape(h, kvr, vd), DType.F32);
             Span<float> k = keyAbsorb.AsSpan<float>(), v = valueExpand.AsSpan<float>();
             for (int head = 0; head < h; head++)
             {
@@ -308,6 +309,12 @@ public sealed class DsaAttention : IDisposable
                 }
             }
             return (keyAbsorb, valueExpand);
+        }
+        catch
+        {
+            valueExpand?.Dispose();
+            keyAbsorb?.Dispose();
+            throw;
         }
         finally
         {

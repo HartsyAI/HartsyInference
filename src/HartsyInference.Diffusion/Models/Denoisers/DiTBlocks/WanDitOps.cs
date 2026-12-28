@@ -135,14 +135,22 @@ public static unsafe class WanDitOps
         return (tembG, projG);
     }
 
+    /// <summary>Rows projected and cached for all leading dimensions, including <c>[1, L, hidden]</c> from a sliced CFG batch.</summary>
+    internal static int TextRows(Tensor encoder)
+    {
+        TensorShape shape = encoder.Shape;
+        if (shape.Rank == 0 || shape[shape.Rank - 1] <= 0)
+            throw new ArgumentException("A text projection requires a positive feature width.", nameof(encoder));
+        int rows = 1;
+        for (int axis = 0; axis < shape.Rank - 1; axis++)
+            rows = checked(rows * (int)shape[axis]);
+        return rows;
+    }
+
     /// <summary>PixArtAlphaTextProjection: <c>linear_2(gelu_tanh(linear_1(x)))</c>, text features <c>[L, textDim] → [L, dim]</c>.</summary>
     public static Tensor TextEmbed(IBackend backend, Tensor encoder, int dim, Tensor w1, Tensor? b1, Tensor w2, Tensor? b2)
     {
-        // Row count = product of all leading dims (handles both rank-2 [L, hidden] and rank-3 [1, L, hidden] —
-        // CfgHelper.SliceBatchElement yields the latter). Using Shape[0] alone read L=1 for the rank-3 case, which
-        // undersized the output buffer while the GEMM still produced L rows → buffer overflow → NaN text context.
-        int lastDim = (int)encoder.Shape[encoder.Shape.Rank - 1];
-        int l = (int)(encoder.Shape.ElementCount / lastDim);
+        int l = TextRows(encoder);
         Tensor h1 = new Tensor(new TensorShape(l, dim), DType.F32); backend.Linear(h1, encoder, w1, b1);
         Tensor act = new Tensor(h1.Shape, DType.F32); backend.Gelu(act, h1); h1.Dispose();
         Tensor outT = new Tensor(new TensorShape(l, dim), DType.F32); backend.Linear(outT, act, w2, b2); act.Dispose();

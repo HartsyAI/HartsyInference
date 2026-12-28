@@ -29,7 +29,7 @@ public sealed class GlmLoopTextModel : HostReplayGenerationModel, IHostReference
     IGenerationModel IHostReferenceTextModel.Generation => this;
 
     private GlmLoopTextModel(IBackend backend, GlmLoopTextConfig config, GlmLoopCheckpoint source, ILlmTokenizer tokenizer,
-        IChatTemplate template, int capacity)
+        IChatTemplate template, int capacity, CancellationToken cancel)
         : base("GLM-5.4", config.Vocabulary, config.Attention.Dim, config.Schedule.Plan.Slots, backend, capacity,
             "GLM-5.4", "GLM-5.4 accepts text token IDs only.", batchDecode: false)
     {
@@ -38,27 +38,50 @@ public sealed class GlmLoopTextModel : HostReplayGenerationModel, IHostReference
         Template = template;
         _source = source;
         _config = config;
-        _decoder = new GlmLoopTextDecoder(backend, config, source, capacity);
+        _decoder = new GlmLoopTextDecoder(backend, config, source, capacity, cancel);
     }
 
     /// <summary>Open a local text model on the caller's CPU backend. No assets are downloaded.</summary>
-    public static GlmLoopTextModel Load(IBackend backend, string directory, int capacity)
+    public static GlmLoopTextModel Load(IBackend backend, string directory, int capacity) =>
+        Load(backend, directory, capacity, null, null, CancellationToken.None);
+
+    /// <summary>Reads the prompt assets before mapping weights so admission can use the actual prompt length.</summary>
+    internal static (ILlmTokenizer Tokenizer, IChatTemplate Template) ReadPromptAssets(string directory)
+    {
+        using JsonDocument json = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(directory, "config.json")));
+        GlmLoopTextConfig config = new(json.RootElement);
+        return ReadPromptAssets(directory, json.RootElement, config.Vocabulary);
+    }
+
+    private static (ILlmTokenizer Tokenizer, IChatTemplate Template) ReadPromptAssets(string directory, JsonElement json, int vocabulary)
+    {
+        HfConfigFields root = new(json, "config", "GLM loop");
+        int[] stops = root.Ints("eos_token_id");
+        if (stops.Length == 0 || stops.Any(id => (uint)id >= (uint)vocabulary))
+            throw new InvalidDataException("GLM-5.4 needs end token IDs in its vocabulary.");
+        (string? bos, string? eos) = HfChatAssets.SpecialTokenLiterals(directory);
+        return HfChatAssets.Load(directory, stops, bos, eos, hfWhitespace: true);
+    }
+
+    /// <summary>Reuses the tokenizer and template used for admission when supplied.</summary>
+    internal static GlmLoopTextModel Load(IBackend backend, string directory, int capacity, ILlmTokenizer? tokenizer,
+        IChatTemplate? template, CancellationToken cancel)
     {
         ArgumentNullException.ThrowIfNull(backend);
+        cancel.ThrowIfCancellationRequested();
         if (backend.Device != DeviceKind.Cpu) throw new NotSupportedException("GLM-5.4 currently requires a CPU backend.");
         using JsonDocument json = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(directory, "config.json")));
         GlmLoopTextConfig config = new(json.RootElement);
         if (capacity < 1 || capacity > config.MaxPositions) throw new ArgumentOutOfRangeException(nameof(capacity));
-        HfConfigFields root = new(json.RootElement, "config", "GLM loop");
-        int[] stops = root.Ints("eos_token_id");
-        if (stops.Length == 0 || stops.Any(id => (uint)id >= (uint)config.Vocabulary))
-            throw new InvalidDataException("GLM-5.4 needs end token IDs in its vocabulary.");
-        (string? bos, string? eos) = HfChatAssets.SpecialTokenLiterals(directory);
-        (ILlmTokenizer tokenizer, IChatTemplate template) = HfChatAssets.Load(directory, stops, bos, eos, hfWhitespace: true);
+        if (tokenizer is null && template is null)
+            (tokenizer, template) = ReadPromptAssets(directory, json.RootElement, config.Vocabulary);
+        ArgumentNullException.ThrowIfNull(tokenizer);
+        ArgumentNullException.ThrowIfNull(template);
+        cancel.ThrowIfCancellationRequested();
         GlmLoopCheckpoint source = new(directory);
         try
         {
-            return new GlmLoopTextModel(backend, config, source, tokenizer, template, capacity);
+            return new GlmLoopTextModel(backend, config, source, tokenizer, template, capacity, cancel);
         }
         catch
         {
@@ -66,6 +89,10 @@ public sealed class GlmLoopTextModel : HostReplayGenerationModel, IHostReference
             throw;
         }
     }
+
+    /// <summary>F32 absorption and expansion matrices retained once per physical layer across all visits.</summary>
+    internal long FoldedBytes => checked(_config.Schedule.Plan.PhysicalLayers * (long)_config.Attention.Heads
+        * (_config.Attention.QkNopeDim + _config.Attention.VDim) * _config.Attention.KvLoraRank * sizeof(float));
 
     /// <inheritdoc />
     public override long EstimateSequenceBytes(int contextTokens)
@@ -81,14 +108,14 @@ public sealed class GlmLoopTextModel : HostReplayGenerationModel, IHostReference
         DsaAttentionState[] states = _decoder.CreateStates(capacity);
         return new HostReplaySequenceState(capacity, Info.HiddenSize, Forward, Reset, Release);
 
-        void Forward(ReadOnlySpan<int> ids, Span<float> hidden)
+        void Forward(ReadOnlySpan<int> ids, Span<float> hidden, CancellationToken cancel)
         {
             // Limit the simultaneous attention, expert and residual rows for a long prefill.
             const int chunk = 32;
             for (int start = 0; start < ids.Length; start += chunk)
             {
                 ReadOnlySpan<int> part = ids.Slice(start, Math.Min(chunk, ids.Length - start));
-                using Tensor result = _decoder.Append(part, states, project: false, CancellationToken.None);
+                using Tensor result = _decoder.Append(part, states, project: false, cancel);
                 result.AsReadOnlySpan<float>().CopyTo(hidden.Slice(start * Info.HiddenSize));
             }
         }
@@ -104,12 +131,17 @@ public sealed class GlmLoopTextModel : HostReplayGenerationModel, IHostReference
         }
     }
 
+    internal override bool InterruptibleDecode => true;
+
     /// <inheritdoc />
-    protected override void ProjectRows(ReadOnlySpan<float> hidden, int rows, Span<float> logits)
+    protected override void ProjectRows(ReadOnlySpan<float> hidden, int rows, Span<float> logits) =>
+        ProjectRows(hidden, rows, logits, CancellationToken.None);
+
+    private protected override void ProjectRows(ReadOnlySpan<float> hidden, int rows, Span<float> logits, CancellationToken cancel)
     {
         using Tensor input = HostMath.Tensor(hidden, rows, Info.HiddenSize);
         using Tensor output = new(new TensorShape(rows, Info.VocabSize), DType.F32);
-        _decoder.Project(output, input);
+        _decoder.Project(output, input, cancel);
         output.AsReadOnlySpan<float>().CopyTo(logits);
     }
 

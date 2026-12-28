@@ -11,7 +11,9 @@ using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Catalog;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
 
@@ -42,6 +44,8 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
     {
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(request);
+        // Planning may probe sparse attention or checkpoint-specific backend capabilities.
+        if (request.Memory is not null || _engine.MemoryPolicy is not null) _engine.ResolvePrimaryMemory(request.Memory);
         VideoRequestExecutionBinding binding = VideoRequestExecutionBinding.Create(spec, request);
         ModelSpec plannedSpec = binding.Model;
         VideoRequest plannedRequest = binding.Request;
@@ -422,6 +426,15 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
         executionPlan.ThrowIfInvalid();
         VideoRequest effectiveRequest = NormalizePromptTags(executionPlan.EffectiveSettings.Apply(executionRequest),
             InferenceEngine.VideoPromptWeightingFor(executionPlan.Model));
+        if (effectiveRequest.Memory is not null || _engine.MemoryPolicy is not null)
+        {
+            // A caller may execute a previously prepared plan on a different engine.
+            _engine.ResolvePrimaryMemory(effectiveRequest.Memory);
+            effectiveRequest = effectiveRequest with
+            {
+                Vram = RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, effectiveRequest.Memory, effectiveRequest.Vram),
+            };
+        }
         if (effectiveRequest.SeparateDrivingVocals)
         {
             effectiveRequest = await SeparateDrivingVocalsAsync(effectiveRequest, cancel).ConfigureAwait(false);
@@ -440,7 +453,12 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
                     executionPlan.Model, effectiveRequest, executionPlan, cancel);
                 using IDisposable videoLease = leased.Lease;
                 IVideoRecipePipeline pipeline = leased.Pipeline;
-                VideoGenerationResult result = pipeline.Generate(effectiveRequest, executionPlan.EffectiveSettings, progress, cancel);
+                VideoRequest run = GenerationRequest(pipeline, effectiveRequest);
+                VideoGenerationResult result = _engine.GenerateWithReservation(
+                    reservation => pipeline is MovieRollRecipePipeline movie
+                        ? movie.Generate(run, executionPlan.EffectiveSettings, progress, cancel, reservation)
+                        : pipeline.Generate(run, executionPlan.EffectiveSettings, progress, cancel),
+                    executionPlan.Model, GenerationWork(executionPlan.EffectiveSettings, effectiveRequest, leased), cancel);
                 // An explicit request fps always wins; else a pipeline-pinned rate (e.g. a decoded driving clip's,
                 // so motion speed matches the driving video); else the family default the resolver applied.
                 int? fps = executionRequest.Fps ?? result.Fps ?? effectiveRequest.Fps;
@@ -487,24 +505,59 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
         executionPlan.ThrowIfInvalid();
         VideoRequest resolved = NormalizePromptTags(executionPlan.EffectiveSettings.Apply(executionRequest),
             InferenceEngine.VideoPromptWeightingFor(executionPlan.Model));
+        if (resolved.Memory is not null || _engine.MemoryPolicy is not null)
+        {
+            _engine.ResolvePrimaryMemory(resolved.Memory);
+            resolved = resolved with
+            {
+                Vram = RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, resolved.Memory, resolved.Vram),
+            };
+        }
         VideoArtifactFileBinding.RequireUnchanged(executionPlan);
+        using IDisposable vramScope = VramPolicyScope.Push(
+            resolved.Vram is null ? null : VramPolicyRegistry.Resolve(_engine.Backend, resolved.Vram));
+        using IDisposable settingsScope = KnobProfileScope.Push(resolved.Settings?.Resolve());
         LeasedVideoRecipe leased = _engine.GetOrConstructVideoRecipeLeased(executionPlan.Model, resolved, executionPlan, cancel);
         // The stream takes the lease: its producer releases it when it finishes, so eviction waits for the whole stream.
         IDisposable videoLease = leased.Lease;
         IVideoRecipePipeline pipeline = leased.Pipeline;
-        if (!pipeline.SupportsStreaming)
+        VideoRequest run;
+        MemoryEstimateRequest work;
+        try
+        {
+            if (!pipeline.SupportsStreaming)
+                throw new NotSupportedException(
+                    $"Video model family '{InferenceEngine.FamilyIdFor(executionPlan.Model)}' does not support streaming generation.");
+            run = GenerationRequest(pipeline, resolved);
+            work = GenerationWork(executionPlan.EffectiveSettings, resolved, leased);
+        }
+        catch
         {
             videoLease.Dispose();
-            throw new NotSupportedException(
-                $"Video model family '{InferenceEngine.FamilyIdFor(executionPlan.Model)}' does not support streaming generation.");
+            throw;
         }
         // Frames come from a background producer that owns the lease; see VideoFrameStream.
-        await foreach (VideoFrame frame in VideoFrameStream.Produce(pipeline, resolved, executionPlan.EffectiveSettings, progress, videoLease, cancel)
-            .ConfigureAwait(false))
+        await foreach (VideoFrame frame in VideoFrameStream.Produce(pipeline, run, executionPlan.EffectiveSettings, progress,
+            videoLease, ct => _engine.EnterRecipeGeneration(executionPlan.Model, work, ct), cancel).ConfigureAwait(false))
         {
             yield return frame;
         }
     }
+
+    /// <summary>The admission gate and the executing phase handoff must see the same server limits.</summary>
+    private VideoRequest GenerationRequest(IVideoRecipePipeline pipeline, VideoRequest request) =>
+        pipeline is PixVidRecipePipeline or WanVideoRecipePipeline or MovieRollRecipePipeline && (request.Memory is not null || _engine.MemoryPolicy is not null)
+            ? request with { Memory = RecipeMemoryAdmission.GenerationMemory(_engine.MemoryPolicy, request.Memory) }
+            : request;
+
+    private static MemoryEstimateRequest GenerationWork(VideoEffectiveSettings settings, VideoRequest request, LeasedVideoRecipe leased) =>
+        new(settings.Width, settings.Height, settings.Frames, Vram: request.Vram)
+        {
+            Memory = request.Memory,
+            EffectivePlacement = leased.EffectivePlacement,
+            WanExperts = leased.WanExperts,
+            VideoInput = leased.Pipeline is WanVideoRecipePipeline { InContext: false } ? VideoInputGeometry.From(request) : null,
+        };
 
     /// <summary>Builds an exact H3 execution summary. Generic video families still perform family-specific
     /// geometry/schedule normalization inside their pipelines; reporting their pre-pipeline plan as "actual" would

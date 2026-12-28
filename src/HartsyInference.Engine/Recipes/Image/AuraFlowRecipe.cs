@@ -1,17 +1,17 @@
 using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
-using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Pipelines;
+using HartsyInference.Engine.Features;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
-using HartsyInference.ModelAssets.Tokenizers;
-using HartsyInference.Engine.Features;
-using HartsyInference.Core.Runtime;
 using HartsyInference.ModelAssets.Metadata;
+using HartsyInference.ModelAssets.Tokenizers;
+
 namespace HartsyInference.Engine.Recipes.Image;
 
 /// <summary>AuraFlow v0.2 / v0.3 recipe (fal/AuraFlow, MMDiT + single-DiT hybrid). The single-file checkpoint bundles the transformer, the Pile-T5-XL text encoder, and the SDXL-family VAE under one safetensors; nothing is resolved as a side model. Lifted from the SwarmUI backend's <c>AuraFlowLoader</c>; constructs the components and drives generation through <see cref="AuraFlowRecipePipeline"/>.</summary>
@@ -50,14 +50,21 @@ public sealed class AuraFlowRecipe : IArchitectureRecipe
     /// <inheritdoc/>
     public IRecipePipeline Construct(RecipeContext context)
     {
-        IDisposable? checkpoint = null;
+        List<IDisposable> owned = [];
+        MergedLoraStack? loraStack = null;
+        T5Tokenizer? tokenizer = null;
+        AuraFlowPipeline? pipeline = null;
         try
         {
             // One container for either format: an AuraFlow GGUF is a repack of this same bundled file and keeps
             // its key names, so nothing below needs to know which one arrived.
             CheckpointSource source = CheckpointSource.Open(context.CheckpointPath);
-            checkpoint = source;
+            owned.Add(source);
             AuraFlowCheckpointConverter.ConvertedWeights converted = AuraFlowCheckpointConverter.Convert(source.Weights);
+            // The native modulation table is reordered, while a diffusers table is borrowed unchanged.
+            if (converted.Transformer.TryGetValue("norm_out.linear.weight", out Tensor? reordered)
+                && !source.Weights.Values.Contains(reordered, ReferenceEqualityComparer.Instance))
+                owned.Add(reordered);
             Logs.Info($"[AuraFlowRecipe] Converted: {converted.Transformer.Count} transformer / {converted.T5.Count} T5 / {converted.Vae.Count} VAE keys.");
             if (converted.Transformer.Count == 0 || converted.T5.Count == 0 || converted.Vae.Count == 0)
             {
@@ -67,26 +74,19 @@ public sealed class AuraFlowRecipe : IArchitectureRecipe
             // the first GEMM. Tracked immediately so a failure further down frees the widened copies.
             QuantizedWeightPolicy.PreparedWeights prepared =
                 QuantizedWeightPolicy.PrepareForBackends(converted.Transformer, context.TransformerBackends);
-            checkpoint = new CompositeDisposable(source, prepared);
+            owned.Add(prepared);
 
             AuraFlowConfig config = AuraFlowConfig.V03;
             Logs.Info($"[AuraFlowRecipe] Building transformer ({config.NumDoubleBlocks} double + {config.NumSingleBlocks} single, V03 preset).");
-            AuraFlowTransformer transformer = new AuraFlowTransformer(config);
             // Merge any requested LoRAs BEFORE LoadWeights — device caches are identity-keyed, so merging
             // after would leave layers serving the pre-merge tensors (the Sd3Recipe ordering rule).
-            MergedLoraStack? loraStack = RecipeLoraMerge.Apply(
+            loraStack = RecipeLoraMerge.Apply(
                 context,
                 new LoraMergeTargets { Transformer = converted.Transformer },
                 "AuraFlowRecipe");
-            transformer.LoadWeights(converted.Transformer);
-
-            T5TextEncoder t5 = new T5TextEncoder(T5TextEncoderConfig.PileT5Xl);
-            t5.LoadWeights(converted.T5);
-
-            // AuraFlow reuses the SDXL VAE — same F16-overflow problem. BF16 on Ampere+ (F32-equivalent range),
-            // F32 otherwise. Never F16, which overflows the SDXL VAE resnets. (Inlined VaePrecisionHelper policy.)
             DType vaeDtype = VaePrecisionHelper.PreferredVaeDtype(context.Backend);
-            Dictionary<string, Tensor> vaeWeights = VaePrecisionHelper.CastVaeWeights(converted.Vae, vaeDtype);
+            (AuraFlowTransformer transformer, T5TextEncoder t5, Dictionary<string, Tensor> vaeWeights) =
+                LoadComponents(config, converted, vaeDtype, owned);
             VaeDecoder vae = new VaeDecoder(VaeConfig.AuraFlow);
             vae.LoadWeights(vaeWeights);
             VaeEncoder? vaeEncoder = LoaderVaeUtils.TryBuildEncoder(VaeConfig.AuraFlow, vaeWeights, "AuraFlowRecipe");
@@ -97,17 +97,40 @@ public sealed class AuraFlowRecipe : IArchitectureRecipe
             string spiecePath = ModelDownloader.EnsureSideModelAsync(SideModels.PileT5XlSpiece, onProgress: null, context.Cancel).GetAwaiter().GetResult();
             // Pile-T5 puts </s> at 2 and pads with <s> at 1 (fal/AuraFlow-v0.3 tokenizer_config.json; ComfyUI
             // aura_t5.py `special_tokens={"end": 2, "pad": 1}`), not T5's 1 and 0.
-            T5Tokenizer tokenizer = new T5Tokenizer(spiecePath, maxLength: 256, endId: 2, paddingId: 1);
+            tokenizer = new T5Tokenizer(spiecePath, maxLength: 256, endId: 2, paddingId: 1);
 
-            AuraFlowPipeline pipeline = new AuraFlowPipeline(context.Backend, t5, transformer, vae, vaeEncoder, config);
+            pipeline = new AuraFlowPipeline(context.Backend, t5, transformer, vae, vaeEncoder, config);
             Logs.Info("[AuraFlowRecipe] AuraFlow ready.");
-            return new AuraFlowRecipePipeline(pipeline, tokenizer, checkpoint, loraStack);
+            return new AuraFlowRecipePipeline(pipeline, tokenizer, new CompositeDisposable([.. Enumerable.Reverse(owned)]), loraStack);
         }
         catch (Exception ex)
         {
             Logs.Error("[AuraFlowRecipe] Construction failed.", ex);
-            checkpoint?.Dispose();
+            new CompositeDisposable([pipeline, tokenizer, .. Enumerable.Reverse(owned), loraStack]).Dispose();
             throw;
         }
+    }
+
+    /// <summary>Registers components and private copies with the recipe before a later load can fail.</summary>
+    internal static (AuraFlowTransformer Transformer, T5TextEncoder Encoder, Dictionary<string, Tensor> Vae) LoadComponents(
+        AuraFlowConfig config, AuraFlowCheckpointConverter.ConvertedWeights converted, DType vaeDtype, List<IDisposable> owned)
+    {
+        owned.EnsureCapacity(checked(owned.Count + converted.Vae.Count + 4));
+        AuraFlowTransformer transformer = new(config);
+        owned.Add(transformer);
+        // The transformer borrows F32 embeddings and otherwise widens them without returning an owner.
+        Dictionary<string, Tensor> weights = converted.Transformer;
+        weights["pos_embed.pos_embed"] = TensorCasts.EnsureF32(weights["pos_embed.pos_embed"], owned);
+        weights["register_tokens"] = TensorCasts.EnsureF32(weights["register_tokens"], owned);
+        transformer.LoadWeights(weights);
+
+        T5TextEncoder encoder = new(T5TextEncoderConfig.PileT5Xl);
+        owned.Add(encoder);
+        encoder.LoadWeights(converted.T5);
+
+        Dictionary<string, Tensor> vae = VaePrecisionHelper.CastVaeWeights(converted.Vae, vaeDtype);
+        foreach ((string key, Tensor tensor) in vae)
+            if (!ReferenceEquals(tensor, converted.Vae[key])) owned.Add(tensor);
+        return (transformer, encoder, vae);
     }
 }

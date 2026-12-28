@@ -20,27 +20,32 @@ public sealed partial class TextService
     {
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(request);
-        string deviceKey = NormalizeDeviceKey(request.Device);
+        cancel.ThrowIfCancellationRequested();
+        TextRequest load = ResolveAuto(spec.LocalPath, request.LoadRequest(), preview: false);
+        string deviceKey = NormalizeDeviceKey(load.Device);
         TextDeviceSlot slot = _slots.GetOrAdd(deviceKey, static _ => new TextDeviceSlot());
         await slot.Lock.WaitAsync(cancel).ConfigureAwait(false);
+        RealtimeVlmSession? session = null;
+        int[]? ordinals = null;
         try
         {
-            TextRequest load = new()
-            {
-                Messages = [], Device = request.Device, LowVramQuant = request.LowVramQuant, WeightPrecision = request.WeightPrecision,
-            };
             await Task.Run(() =>
             {
                 if (slot.HasLeases && ReplacesLoadedModel(slot, spec.LocalPath) && !slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds)))
                     throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadWaitSeconds}s; retry.");
-                using IDisposable gate = DeviceGate.AcquireAllOrdinals(LoadGateOrdinalsFor(slot, deviceKey, spec.LocalPath), cancel);
-                LoadInto(slot, deviceKey, spec, load);
+                using IDisposable gate = DeviceGate.AcquireAllOrdinals(LoadGateOrdinalsFor(slot, deviceKey, spec.LocalPath, load.Memory), cancel);
+                LoadInto(slot, deviceKey, spec, load, cancel);
             }, cancel).ConfigureAwait(false);
             if (slot.MossVl is not { } runtime)
+            {
+                cancel.ThrowIfCancellationRequested();
                 throw new NotSupportedException(
                     $"Live vision sessions are served for MOSS-VL-Realtime; '{spec.Requested}' is not a streaming vision-language model.");
+            }
 
-            int[] ordinals = [.. GateOrdinalsFor(slot, deviceKey)];
+            // Only the runtime this session acquired can be released, including a cancelled start.
+            ordinals = [.. GateOrdinalsFor(slot, deviceKey)];
+            cancel.ThrowIfCancellationRequested();
             RealtimeVlmOptions options = new()
             {
                 FrameQueueSize = request.FrameQueueSize,
@@ -55,29 +60,44 @@ public sealed partial class TextService
                         Seed = request.Seed ?? 0,
                     },
             };
-            RealtimeVlmSession session = runtime.OpenRealtime(options, request.MaxVisionTokens,
+            session = runtime.OpenRealtime(options, request.MaxVisionTokens,
                 c => DeviceGate.AcquireAllOrdinals(ordinals, c));
-            try
-            {
-                session.Start(request.SystemPrompt, request.InitialPrompt);
-            }
-            catch
-            {
-                await session.DisposeAsync().ConfigureAwait(false);
-                throw;
-            }
+            cancel.ThrowIfCancellationRequested();
+            session.Start(request.SystemPrompt, request.InitialPrompt);
+            cancel.ThrowIfCancellationRequested();
+            slot.RecordRetention(load);
             Logs.Info($"[TextService] Opened a live MOSS-VL session on {deviceKey}.");
-            return new LiveVlmSession(session, () => slot.Lock.Release());
+            return new LiveVlmSession(session, this, slot, load, ordinals);
         }
         catch
         {
-            slot.Lock.Release();
+            try { await CloseRealtimeAsync(slot, session, load, ordinals).ConfigureAwait(false); }
+            catch (Exception error) { Logs.Debug($"[TextService] Live session cleanup failed: {error.Message}"); }
             throw;
         }
     }
 
+    /// <summary>Stop the loop before taking its device gates. Null ordinals mean no live runtime was acquired. The slot
+    /// stays locked until the last model access and any requested unload have finished.</summary>
+    internal async ValueTask CloseRealtimeAsync(TextDeviceSlot slot, IAsyncDisposable? session, TextRequest load, int[]? ordinals)
+    {
+        try
+        {
+            if (session is not null) await session.DisposeAsync().ConfigureAwait(false);
+            if (load.AlwaysFreeMemory != true || ordinals is null) return;
+            bool freed;
+            using (DeviceGate.AcquireAllOrdinals(ordinals))
+                freed = ReleaseSlotModel(slot);
+            if (freed) CollectReleased(reclaim: true);
+        }
+        finally
+        {
+            slot.Lock.Release();
+        }
+    }
+
     /// <summary>The Engine face of a <see cref="RealtimeVlmSession"/>; disposing it stops the loop and releases the slot.</summary>
-    private sealed class LiveVlmSession(RealtimeVlmSession inner, Action release) : IRealtimeVlmSession
+    private sealed class LiveVlmSession(RealtimeVlmSession inner, TextService owner, TextDeviceSlot slot, TextRequest load, int[] ordinals) : IRealtimeVlmSession
     {
         private int _disposed;
 
@@ -114,17 +134,8 @@ public sealed partial class TextService
             }
         }
 
-        public async ValueTask DisposeAsync()
-        {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            try
-            {
-                await inner.DisposeAsync().ConfigureAwait(false);
-            }
-            finally
-            {
-                release();
-            }
-        }
+        public ValueTask DisposeAsync() => Interlocked.Exchange(ref _disposed, 1) == 0
+            ? owner.CloseRealtimeAsync(slot, inner, load, ordinals)
+            : ValueTask.CompletedTask;
     }
 }

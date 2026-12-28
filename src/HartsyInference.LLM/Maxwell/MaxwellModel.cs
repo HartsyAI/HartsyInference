@@ -71,6 +71,13 @@ public sealed class MaxwellModel : IDisposable, IExpertOffloadTarget
                 throw new NotSupportedException($"'{MaxwellWeightNames.Embedding}' is FP8; the embedding gather needs BF16 or F32.");
             RequireMatrix(_embedding, config.VocabSize, config.HiddenSize, MaxwellWeightNames.Embedding);
             RequireMatrix(_lmHead, config.VocabSize, config.HiddenSize, MaxwellWeightNames.LmHead);
+            if (backend.Device.IsCpu)
+            {
+                long mapped = Tensor.ComputeByteSize(_lmHead.Shape, _lmHead.DType);
+                if (_lmHead.QuantInfo?.Fp8BlockScaleInv is { } scale)
+                    mapped = checked(mapped + Tensor.ComputeByteSize(scale.Shape, scale.DType));
+                CpuHead = (GenerationProjectionBytes(config.VocabSize, config.HiddenSize, 1, _lmHead.DType, IsPlain(_lmHead)), mapped);
+            }
             if (options.ResidentWeights)
                 for (int i = 0; i < _layers.Length; i++) _layers[i] = new MaxwellLayer(backend, config, i, source, _rope);
         }
@@ -153,6 +160,15 @@ public sealed class MaxwellModel : IDisposable, IExpertOffloadTarget
         }
     }
 
+    /// <summary>When enabled on the CPU the extra dense K/V tensors also occupy host memory.</summary>
+    internal bool CpuDenseAttention => _backend.Device.IsCpu && _options.DeviceDenseAttention;
+
+    /// <summary>Reserves incremental CPU cache growth and concurrent workspace before touching any sequence rows.</summary>
+    internal Func<long, (IDisposable Lease, Action<long> Materialized)>? ReserveCpuForward { get; set; }
+
+    /// <summary>One-row projection and head storage from the actual CPU load, independent of later file changes.</summary>
+    internal (long ProjectionBytes, long HeadBytes) CpuHead { get; }
+
     /// <summary>A new, empty sequence state of at most <see cref="MaxwellLoadOptions.MaxSequenceTokens"/> tokens.</summary>
     public MaxwellSequenceState CreateState(int capacity)
     {
@@ -188,6 +204,9 @@ public sealed class MaxwellModel : IDisposable, IExpertOffloadTarget
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         int tokens = tokenIds.Length, startPos = state.Length;
         RequireAppendable(tokenIds, state, startPos);
+        (IDisposable Lease, Action<long> Materialized)? reservation = _backend.Device.IsCpu
+            ? ReserveCpuForward?.Invoke(state.CpuForwardBytes(Config, tokens)) : null;
+        using IDisposable? lease = reservation?.Lease;
         float[] stream = Embed(tokenIds);
         bool completed = false;
         try
@@ -197,7 +216,9 @@ public sealed class MaxwellModel : IDisposable, IExpertOffloadTarget
                 MaxwellLayer layer = _layers[i] ?? new MaxwellLayer(_backend, Config, i, _source, _rope);
                 try
                 {
+                    long written = reservation.HasValue ? state.CacheWrites(i, tokens, Config.Sparse.DenseCausalLimit) : 0;
                     layer.Forward(stream, tokens, startPos, state);
+                    if (written > 0) reservation?.Materialized(written);
                     afterLayer?.Invoke(i, stream);
                 }
                 finally
@@ -235,11 +256,87 @@ public sealed class MaxwellModel : IDisposable, IExpertOffloadTarget
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         int d = Config.HiddenSize;
-        if (rows < 1 || hidden.Length != rows * d) throw new ArgumentException($"hidden must hold {rows} rows of {d} values.", nameof(hidden));
-        using Tensor hiddenT = HostMath.Tensor(hidden, rows, d);
-        using Tensor logitsT = new(new TensorShape(rows, Config.VocabSize), DType.F32);
-        _backend.Linear(logitsT, hiddenT, _lmHead!, null);
-        return logitsT.AsReadOnlySpan<float>().ToArray();
+        if (rows < 1 || hidden.Length != (long)rows * d) throw new ArgumentException($"hidden must hold {rows} rows of {d} values.", nameof(hidden));
+        return ProjectHead(_backend, _lmHead!, hidden, rows, CpuHeadChunkRows(Config.VocabSize, d));
+    }
+
+    /// <summary>Vocabulary rows per CPU projection. Linear widens each half-precision weight to F32 for the call.</summary>
+    internal static int CpuHeadChunkRows(int vocabSize, int hiddenSize)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(vocabSize);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(hiddenSize);
+        const int castBytes = 64 << 20;
+        int limit = Math.Max(1, castBytes / sizeof(float) / hiddenSize);
+        // With multiple chunks the managed logits coexist with each cast and output. At most half the vocabulary
+        // keeps their combined size below the larger of the old full cast and the old full native output.
+        return vocabSize <= limit ? vocabSize : Math.Min(limit, vocabSize / 2);
+    }
+
+    /// <summary>Lease only new allocations. The caller's hidden rows and sequence state already exist.</summary>
+    internal Func<long, IDisposable>? ReserveCpuProjection { get; set; }
+
+    internal IDisposable? ReserveGenerationProjection(int rows)
+    {
+        if (ReserveCpuProjection is not { } reserve || !_backend.Device.IsCpu) return null;
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        long bytes = GenerationProjectionBytes(Config.VocabSize, Config.HiddenSize, rows, _lmHead!.DType, IsPlain(_lmHead));
+        return reserve(bytes);
+    }
+
+    /// <summary>The generation adapter's F32 destination coexists with each projection temporary.
+    /// With an unprofiled head we can still reserve the destination.</summary>
+    internal static long GenerationProjectionBytes(int vocab, int width, int rows, DType type, bool plain = true)
+    {
+        // A scaled FP8 head goes through CpuBackend.Fp8BlockLinear, which decodes the whole matrix per call.
+        long scratch = plain || type == DType.F8E4M3 ? CpuProjectionBytes(vocab, width, rows, type, CpuHeadChunkRows(vocab, width)) : 0;
+        return checked(scratch + (long)rows * vocab * sizeof(float));
+    }
+
+    /// <summary>Known private buffers for one plain CPU projection. Unchunked Linear releases the weight cast
+    /// before copying native output into the returned array. Chunked Linear fills that array incrementally.</summary>
+    internal static long CpuProjectionBytes(int vocab, int width, int rows, DType type, int chunkRows)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rows);
+        checked
+        {
+            long input = (long)rows * width * sizeof(float);
+            long result = (long)rows * vocab * sizeof(float);
+            if (type == DType.F32) return input + 2 * result;
+            if (type == DType.F8E4M3) chunkRows = vocab;
+            else if (type != DType.BF16 && type != DType.F16) return 0;
+            if (chunkRows >= vocab) return input + result + Math.Max(result, (long)vocab * width * sizeof(float));
+            return input + result + chunkRows * ((long)width + rows) * sizeof(float);
+        }
+    }
+
+    // SliceRows borrows the row bytes only. Packed companions and LoRA deltas belong to the original weight.
+    private static bool IsPlain(Tensor weight) => weight.QuantInfo is null && weight.LowRankAdjunct is null
+        && weight.Fp8ScaleFactor == 1f && weight.Fp8InputScaleFactor == 0f && weight.OutputDamp == 1f
+        && !weight.ForceF32Gemm && !weight.SkipNativeFp8Gemm;
+
+    internal static float[] ProjectHead(IBackend backend, Tensor weight, ReadOnlySpan<float> hidden, int rows, int chunkRows)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(chunkRows);
+        int vocab = checked((int)weight.Shape[0]), width = checked((int)weight.Shape[1]);
+        if (chunkRows >= vocab || !backend.Device.IsCpu || (weight.DType != DType.F16 && weight.DType != DType.BF16)
+            || !IsPlain(weight))
+            return HostOps.Project(backend, hidden, rows, width, weight, vocab);
+
+        using Tensor input = HostMath.Tensor(hidden, rows, width);
+        float[] logits = new float[checked(rows * vocab)];
+        for (int first = 0; first < vocab;)
+        {
+            int count = Math.Min(chunkRows, vocab - first);
+            using Tensor slice = weight.SliceRows(first, count);
+            using Tensor output = new(new TensorShape(rows, count), DType.F32);
+            // Keep the same backend reduction over the entire hidden dimension for every logit.
+            backend.Linear(output, input, slice, null);
+            ReadOnlySpan<float> values = output.AsReadOnlySpan<float>();
+            for (int row = 0; row < rows; row++)
+                values.Slice(row * count, count).CopyTo(logits.AsSpan(row * vocab + first, count));
+            first += count;
+        }
+        return logits;
     }
 
     // Each embedding row repeated hc times: the first layer's broadcast of the single stream.

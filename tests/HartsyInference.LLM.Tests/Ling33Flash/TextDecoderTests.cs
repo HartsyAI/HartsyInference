@@ -1,4 +1,6 @@
+using System.Reflection;
 using System.Text.Json;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.ChatTemplates;
@@ -81,7 +83,83 @@ public sealed class TextDecoderTests
         }
     }
 
-    private static void WriteCheckpoint(string file)
+    [Theory]
+    [InlineData("prefill")]
+    [InlineData("projection")]
+    [InlineData("decode")]
+    [InlineData("replay")]
+    public void StreamedCancellationStopsBeforeTheNextLayerOrHeadTile(string phase)
+    {
+        DirectoryInfo root = Directory.CreateTempSubdirectory();
+        string file = Path.Combine(root.FullName, "model.safetensors");
+        try
+        {
+            // Two dense KDA layers, then a 2048-row head tile and a three-row tail.
+            WriteCheckpoint(file, densePair: true);
+            using JsonDocument config = JsonDocument.Parse(Config
+                .Replace("[1,1,0]", "[1,1]", StringComparison.Ordinal)
+                .Replace("\"num_hidden_layers\":3", "\"num_hidden_layers\":2", StringComparison.Ordinal)
+                .Replace("\"first_k_dense_replace\":1", "\"first_k_dense_replace\":2", StringComparison.Ordinal));
+            using CpuBackend cpu = new();
+            IBackend backend = DispatchProxy.Create<IBackend, ProjectionProbe>();
+            ProjectionProbe probe = (ProjectionProbe)backend;
+            probe.Cpu = cpu;
+            using Ling33FlashTextModel model = new(backend, HfQuantCheckpoint.OpenFiles([file]), config.RootElement,
+                new CharTokenizer(), new RawCompletionTemplate(), maxTokens: 8);
+            TextGenerationPipeline pipeline = new(model, model.Tokenizer, model.Template);
+            using RetainedSequence reuse = new();
+            GenerationRequest request = new() { RawTokenIds = [7, 4], ForcedTokenIds = [1, 3], PrefixCacheMaxBytes = 4096 };
+            if (phase == "replay")
+            {
+                pipeline.Generate(request, reuse);
+                Assert.NotNull(reuse.Cache);
+            }
+
+            using CancellationTokenSource cancel = new();
+            int emitted = 0;
+            List<long> reads = [];
+            probe.OnProjection = rows =>
+            {
+                if (phase == "decode" && emitted == 0) return;
+                if (phase == "projection" ? rows is 2048 or 3 : rows == 24)
+                {
+                    reads.Add(rows);
+                    cancel.Cancel();
+                }
+            };
+            OperationCanceledException error = Assert.Throws<OperationCanceledException>(() =>
+                pipeline.Generate(request, reuse, _ => emitted++, cancel.Token));
+            Assert.Equal(cancel.Token, error.CancellationToken);
+            Assert.Equal(phase == "projection" ? 2048L : 24L, Assert.Single(reads));
+            Assert.Equal(phase == "decode" ? 1 : 0, emitted);
+            Assert.Null(reuse.Cache);
+            Assert.Empty(reuse.TokenIds);
+
+            probe.OnProjection = null;
+            Assert.Equal(new[] { 1, 3 }, pipeline.Generate(request, reuse).TokenIds);
+        }
+        finally
+        {
+            File.Delete(file);
+            root.Delete();
+        }
+    }
+
+    public class ProjectionProbe : DispatchProxy
+    {
+        internal CpuBackend Cpu { get; set; } = null!;
+        internal Action<long>? OnProjection { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            object? result = targetMethod!.Invoke(Cpu, args);
+            if (targetMethod.Name == nameof(IBackend.Linear) && args is [Tensor, Tensor, Tensor weight, null])
+                OnProjection?.Invoke(weight.Shape[0]);
+            return result;
+        }
+    }
+
+    private static void WriteCheckpoint(string file, bool densePair = false)
     {
         Dictionary<string, Tensor> tensors = [];
         Random random = new(33);
@@ -104,12 +182,12 @@ public sealed class TextDecoderTests
             Add("model.word_embeddings.weight", 2051, 8);
             Add("model.norm.weight", 8);
             Add("lm_head.weight", 2051, 8);
-            for (int layer = 0; layer < 3; layer++)
+            for (int layer = 0; layer < (densePair ? 2 : 3); layer++)
             {
                 prefix = $"model.layers.{layer}.";
                 Add("input_layernorm.weight", 8);
                 Add("post_attention_layernorm.weight", 8);
-                if (layer == 0) Mlp("mlp.", 16);
+                if (layer == 0 || densePair) Mlp("mlp.", 16);
                 else
                 {
                     Add("mlp.gate.weight", 4, 8);

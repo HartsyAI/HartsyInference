@@ -10,6 +10,7 @@ using HartsyInference.Cuda;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Tests.PlacementChecks;
@@ -43,6 +44,54 @@ public sealed class Qwen4TextPathTests : IDisposable
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(128)]
+    [InlineData(2048)]
+    public void FixedExpertCache_UsesTheConfiguredBudgetOnEveryAutoPrimary(int cacheMb)
+    {
+        MemoryPolicy policy = new();
+        TextPlacementDemand demand = TextPlacementProbe.ForQwen4Cache(new(2 * Gib, 8 * Gib, 8, 0, 16),
+            TextPlacementMode.Auto, policy, cacheMb);
+        long cache = cacheMb * Mib;
+        long required = demand.DenseBytes + TextPlacementPlanner.ReserveBytes + cache;
+        TextPlacement Plan(long free) => TextPlacementProbe.PlanSnapshot(demand, null,
+            [new("cuda:0", free), new("cuda:1", 24 * Gib)], TextPlacementMode.Auto, policy, 32 * Gib, null, 16);
+
+        TextPlacement rejected = Plan(required - 1);
+        Assert.False(rejected.Feasible);
+        Assert.Equal(required, rejected.RequiredBytes);
+        Assert.Contains("fixed", rejected.Reason);
+        foreach (long available in new[] { required, 24 * Gib })
+        {
+            TextPlacement plan = Plan(available);
+            Assert.True(plan.Feasible, plan.Reason);
+            Assert.Equal(TextPlacementMode.Offload, plan.Mode);
+            Assert.Equal("cuda:0", plan.DeviceKey);
+            Assert.Equal(required, Assert.Single(plan.DeviceBudgets!).RequiredBytes);
+            Assert.Equal(cache, plan.ExpertBudgetBytes);
+            Assert.Equal(Math.Max(1, cache), TextService.Qwen4ExpertCacheBudget(plan.ExpertBudgetBytes, cacheMb));
+        }
+    }
+
+    [Fact]
+    public void FixedExpertCache_RespectsExplicitRoutesAndHostKernels()
+    {
+        TextPlacementDemand demand = new(2 * Gib, 8 * Gib, 8, 0, 16);
+        MemoryPolicy policy = new();
+        Assert.Throws<ArgumentException>(() => TextPlacementProbe.ForQwen4Cache(demand, TextPlacementMode.Gpu, policy, 0));
+        Assert.Throws<ArgumentException>(() => TextPlacementProbe.ForQwen4Cache(demand, TextPlacementMode.Auto,
+            new() { ExpertCacheVram = "1GiB" }, 1025));
+        Assert.Null(TextPlacementProbe.ForQwen4Cache(demand, TextPlacementMode.Split, policy, 0).FixedExpertCache);
+        TextPlacementDemand fixedCache = TextPlacementProbe.ForQwen4Cache(demand with
+        {
+            ExpertsHostRunnable = false, ExpertsHostReason = "no matching CPU kernel",
+        }, TextPlacementMode.Auto, policy, 0);
+        TextPlacement plan = TextPlacementPlanner.Plan(fixedCache, [new("cuda:0", 24 * Gib)], 32 * Gib, TextPlacementMode.Auto);
+        Assert.False(plan.Feasible);
+        Assert.Contains("no matching CPU kernel", plan.Reason);
     }
 
     [Fact]
@@ -759,6 +808,181 @@ public sealed class Qwen4TextPathTests : IDisposable
             long chars = r.Messages.Sum(static m => (long)(m.Content?.Length ?? 0));
             return (int)Math.Clamp(chars / 3 + 64 + Math.Max(0, r.MaxTokens), TextPlacementPlanner.MinContextTokens, 1 << 20);
         }
+    }
+
+    [Fact]
+    public void CappedContext_UsesFullReplyAndPadding_AndWarmReuseNeverExceedsTheAdmittedRows()
+    {
+        Directory.CreateDirectory(_root);
+        string path = Path.Combine(_root, "context.gguf");
+        using (GgufWriter writer = new(path))
+        {
+            writer.SetMetadata("general.architecture", "qwen4exp");
+            writer.SetMetadata("qwen4exp.hyper_connection.count", 2u);
+            writer.SetMetadata("qwen4exp.embedding_length", 1024u);
+            writer.SetMetadata("qwen4exp.context_length", 65_536u);
+            writer.SetMetadata("qwen4exp.block_count", 1u);
+            writer.SetMetadata("qwen4exp.attention.recurrent_layers", new[] { false });
+            writer.SetMetadata("qwen4exp.attention.head_count_kv", 1u);
+            writer.SetMetadata("qwen4exp.attention.key_length", 2u);
+            writer.SetMetadata("qwen4exp.attention.indexer.top_k", 4096u);
+            writer.SetMetadata("qwen4exp.attention.indexer.key_length", 1u);
+            writer.Flush();
+        }
+        using GgufLoader probe = new();
+        probe.Load(path);
+        TextRequest request = new() { Messages = [], RawTokenIds = [1, 2, 3], MaxTokens = 40_000 };
+        KnobStore.Set(EngineKnobs.TextContextTokens, 0);
+        try
+        {
+            int normal = TextService.PlannedContextTokens(request);
+            Assert.True(normal < request.MaxTokens);
+            (int? prompt, int rows) = TextService.Qwen4ContextForAdmission(probe.Metadata, request, normal);
+            Assert.Equal(3, prompt);
+            Assert.Equal(40_011, rows);
+            Assert.Equal(40_012, Qwen4Config.AttentionCacheRows(rows, 4));
+            // Five logical tokens fill two pages. Only K/V and indexer storage round to eight rows.
+            Assert.Equal(8L * 16 + (8 + 2) * 4 + 5 * 1024 * 4,
+                TextService.Qwen4AttentionReserveBytes(probe.Metadata, 5));
+            TextPlacement loaded = new(TextPlacementMode.Split, true, ["cuda:1", "cuda:3"], 0, 8 * Gib, 12 * Gib, "split");
+            TextPlacement warm = TextService.CheckQwen4Context(loaded, prompt, request.MaxTokens, 65_536, rows);
+            Assert.True(warm.Feasible);
+            Assert.Equal(rows, warm.ContextTokens);
+            Assert.Equal(loaded.RequiredBytes, warm.RequiredBytes);
+            TextPlacement larger = TextService.CheckQwen4Context(loaded, prompt, request.MaxTokens + 1, 65_536, rows);
+            Assert.False(larger.Feasible);
+            Assert.Contains("Unload", larger.Reason);
+            Assert.Equal(request.MaxTokens + 1, larger.MaxNewTokens);
+
+            // The model window can absorb the padding at the boundary, never the requested reply.
+            Assert.True(TextService.CheckQwen4Context(loaded, 1, 65_535, 65_536, 65_536).Feasible);
+            Assert.False(TextService.CheckQwen4Context(loaded, 1, 65_536, 65_536, 65_536).Feasible);
+            Assert.Throws<ArgumentException>(() =>
+                TextService.Qwen4ContextForAdmission(probe.Metadata, request with { MaxTokens = 65_536 }, normal));
+            KnobStore.Set(EngineKnobs.TextContextTokens, 8192);
+            Assert.Throws<ArgumentException>(() => TextService.Qwen4ContextForAdmission(probe.Metadata, request, 8192));
+        }
+        finally
+        {
+            KnobStore.Clear(EngineKnobs.TextContextTokens);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void UncappedDemandIncludesPhysicalPagesAndMatchesTheStageCostsBeforeWarmReuse(bool recurrent)
+    {
+        Directory.CreateDirectory(_root);
+        string path = Path.Combine(_root, "physical-cache.gguf");
+        using (GgufWriter writer = new(path))
+        {
+            writer.SetMetadata("general.architecture", "qwen4exp");
+            writer.SetMetadata("qwen4exp.block_count", recurrent ? 2u : 1u);
+            writer.SetMetadata("qwen4exp.attention.recurrent_layers", recurrent ? new[] { false, true } : new[] { false });
+            writer.SetMetadata("qwen4exp.embedding_length", 32u);
+            writer.SetMetadata("qwen4exp.attention.head_count", 2u);
+            writer.SetMetadata("qwen4exp.attention.head_count_kv", 1u);
+            writer.SetMetadata("qwen4exp.attention.key_length", 2u);
+            writer.SetMetadata("qwen4exp.attention.indexer.top_k", 8u);
+            writer.SetMetadata("qwen4exp.attention.indexer.key_length", 3u);
+            using Tensor weight = new(new TensorShape(2, 32), DType.F32);
+            writer.AddTensor("blk.0.attn_k.weight", weight);
+            if (recurrent)
+            {
+                writer.SetMetadata("qwen4exp.ssm.conv_kernel", 4u);
+                writer.SetMetadata("qwen4exp.ssm.group_count", 1u);
+                writer.SetMetadata("qwen4exp.ssm.state_size", 2u);
+                writer.SetMetadata("qwen4exp.ssm.time_step_rank", 2u);
+                writer.SetMetadata("qwen4exp.ssm.inner_size", 8u);
+                writer.AddTensor("blk.1.ssm_in.weight", weight);
+            }
+            writer.Flush();
+        }
+
+        // Older headers omit compress_ratios. Five logical tokens need two four-token pages.
+        const int Context = 5;
+        long attention = 8 * 2 * 2 * 4 + (8 + 2) * 3 * 4 + Context * 32 * 4;
+        long marks = recurrent ? Qwen4Model.DeviceStateCopies * Qwen4Config.DeltaNetStateBytes(4, 1, 2, 2, 4) : 0;
+        TextPlacementDemand demand = TextPlacementDemandReader.FromGguf(path, Context, false, false);
+        Assert.Equal(attention + marks, demand.KvBytes);
+        using GgufLoader probe = new();
+        probe.Load(path);
+        Assert.Equal(attention, TextService.Qwen4AttentionReserveBytes(probe.Metadata, Context));
+        Assert.Equal(marks, TextService.Qwen4StateMarkBytes(probe.Metadata));
+        Assert.Equal(demand.KvBytes, TextService.Qwen4KvSplit(probe.Descriptors.Values, demand.LayerCount, attention, marks).Sum());
+    }
+
+    [Fact]
+    public void CappedContext_ToolsAloneRenderTheSamePromptOnColdAndWarmRequests()
+    {
+        using IDisposable knobs = KnobProfile.Create("qwen4-tools").With(EngineKnobs.TextContextTokens, 0).Push();
+        Directory.CreateDirectory(_root);
+        string path = Path.Combine(_root, "tools-only.gguf");
+        const int Window = 65_536;
+        using (GgufWriter writer = new(path))
+        {
+            writer.SetMetadata("general.architecture", "qwen4exp");
+            writer.SetMetadata("qwen4exp.hyper_connection.count", 2u);
+            writer.SetMetadata("qwen4exp.embedding_length", 1024u);
+            writer.SetMetadata("qwen4exp.context_length", (uint)Window);
+            string[] tokens = new string[257];
+            for (int i = 0; i < 256; i++) tokens[i] = ByteLevelCodec.EncodeBytes([(byte)i]);
+            tokens[256] = "hi";
+            writer.SetMetadata("tokenizer.ggml.model", "gpt2");
+            writer.SetMetadata("tokenizer.ggml.tokens", tokens);
+            writer.SetMetadata("tokenizer.ggml.merges", new[] { "h i" });
+            writer.Flush();
+        }
+        using GgufLoader probe = new();
+        probe.Load(path);
+        TextRequest request = new()
+        {
+            Messages = [], EnableThinking = false, Memory = new() { VramLimit = "8GiB" },
+            Tools = [new ToolDefinition { Name = "lookup", Description = new string('x', 9000) }],
+        };
+        ILlmTokenizer tokenizer = GgufLanguageModel.BuildTokenizer(probe.Metadata);
+        LLM.ChatTemplates.ChatTemplateEncoderAdapter template = new(new Qwen4ConversationEncoder());
+        GenerationRequest generation = TextService.BuildRequest(request, false, tokenizer, false, "qwen4exp");
+        int rendered = PromptBuilder.BuildPromptIds(generation, tokenizer, template).Length;
+        int configured = TextService.PlannedContextTokens(request);
+        Assert.True(rendered > configured);
+        (int? prompt, int rows) = TextService.Qwen4ContextForAdmission(probe.Metadata, request, configured);
+        Assert.Equal(rendered, prompt);
+        Assert.Equal(rendered + request.MaxTokens + 8, rows);
+
+        TextPlacement loaded = new(TextPlacementMode.Gpu, true, ["cuda:0"], 0, Gib, 8 * Gib, "resident");
+        TextPlacement Check(TextRequest work, int reserved, bool preview) =>
+            TextService.Qwen4ReuseContextForAdmission(loaded, work, tokenizer, template, Window, reserved, preview, out _);
+        TextPlacement denied = Check(request, configured, true);
+        Assert.False(denied.Feasible);
+        Assert.Equal(denied, Check(request, configured, false));
+        TextPlacement fits = Check(request, rows, true);
+        Assert.True(fits.Feasible);
+        Assert.Equal(rendered, fits.PromptTokens);
+        Assert.Equal(fits, Check(request, rows, false));
+
+        TextRequest empty = request with { Tools = [] };
+        Assert.Null(TextService.Qwen4ContextForAdmission(probe.Metadata, empty, configured).Prompt);
+        Assert.Same(loaded, Check(empty, configured, true));
+
+        // Even with no turns, a generation request renders a template with an assistant prefix.
+        TextRequest replyOnly = empty with { MaxTokens = 9000, Memory = new() { VramReserve = "2GiB" } };
+        Assert.True(replyOnly.Memory.ConstrainsVram);
+        Assert.False(new MemoryPolicy { VramReserve = "0" }.ConstrainsVram);
+        (int? prefix, int reservedRows) = TextService.Qwen4ContextForAdmission(probe.Metadata, replyOnly, configured);
+        Assert.True(prefix > 0);
+        Assert.Equal(prefix + replyOnly.MaxTokens + 8, reservedRows);
+        Assert.Equal(prefix, Check(replyOnly, reservedRows, true).PromptTokens);
+        Assert.Equal(Check(replyOnly, reservedRows, true), Check(replyOnly, reservedRows, false));
+    }
+
+    [Fact]
+    public void CappedContext_RejectsUnprofiledImageTowerBeforeTokenization()
+    {
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() =>
+            TextService.Qwen4ContextForAdmission(new GgufMetadata(), ImageRequest("cuda:0"), 8192));
+        Assert.Contains("image tower", error.Message);
     }
 
     /// <summary>A <c>max_tokens</c> below 1 is refused by name rather than read as a default (<see cref="ReplyBudget"/> cuts one past the

@@ -1,5 +1,6 @@
 using System.Runtime.CompilerServices;
 using System.Threading.Channels;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Requests;
 
@@ -63,7 +64,11 @@ internal static class TextStreamPump
         }
         catch (Exception ex)
         {
-            Logs.Error($"Text stream failed: {ex.Message}", ex);
+            // Clients receive the typed failure below. A planning refusal needs no second stack trace on the console.
+            if (ex is OutOfHostMemoryException or OutOfVramException { RetryCannotHelp: true })
+                Logs.Verbose($"Text stream refused: {ex.Message}");
+            else
+                Logs.Error($"Text stream failed: {ex.Message}", ex);
             writer.TryWrite(new TextChunk { Kind = TextChunkKind.StopReason, Stop = StopReason.Error, Text = ex.Message, Fault = ex });
         }
         finally

@@ -28,30 +28,28 @@ public static class Hunyuan3DCheckpointConverter
 
         foreach ((string key, Tensor t) in all)
         {
-            if (TryRoute(key, t, VaePrefixes, vae)) continue;
-            if (TryRoute(key, t, DinoPrefixes, dino)) continue;
-            // Default → DiT (strip a DiT prefix if present, else keep as-is).
-            dit[StripFirst(key, DitPrefixes)] = t;
+            (string component, string name) = Route(key);
+            Dictionary<string, Tensor> target = component switch { "vae" => vae, "dino" => dino, _ => dit };
+            target[name] = t;
         }
 
         return new ConvertedWeights { Dit = dit, ShapeVae = vae, Dinov2 = dino };
     }
 
-    private static bool TryRoute(string key, Tensor t, string[] prefixes, Dictionary<string, Tensor> dst)
+    /// <summary>Returns the component (<c>vae</c>, <c>dino</c> or <c>dit</c>) and its local tensor name,
+    /// so header-only callers can follow the same prefix precedence as <see cref="Convert"/>.</summary>
+    internal static (string Component, string Name) Route(string key)
     {
-        foreach (string p in prefixes)
-            if (key.StartsWith(p, StringComparison.Ordinal))
-            {
-                dst[key[p.Length..]] = t;
-                return true;
-            }
-        return false;
+        ArgumentNullException.ThrowIfNull(key);
+        if (StripFirst(key, VaePrefixes) is { } vae) return ("vae", vae);
+        if (StripFirst(key, DinoPrefixes) is { } dino) return ("dino", dino);
+        return ("dit", StripFirst(key, DitPrefixes) ?? key);
     }
 
-    private static string StripFirst(string key, string[] prefixes)
+    private static string? StripFirst(string key, string[] prefixes)
     {
         foreach (string p in prefixes)
             if (key.StartsWith(p, StringComparison.Ordinal)) return key[p.Length..];
-        return key;
+        return null;
     }
 }

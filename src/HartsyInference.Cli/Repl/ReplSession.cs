@@ -319,14 +319,14 @@ public sealed class ReplSession : IDisposable
         {
             ModelSpec requested = ModelResolver.Resolve(_model, null, _modality);
             // Before the fetch: a request the model cannot run must not cost a download.
-            GenerationDispatch.Validate(_engine, requested, prompt, _params);
-            using AcquiredModel acquired = ModelAcquisition.EnsurePresent(requested);
+            GenerationDispatch.Validate(_engine, requested, prompt, _params, out SpeechRequest? speech);
+            using AcquiredModel acquired = ModelAcquisition.EnsureForGeneration(requested, _params);
             ModelSpec spec = acquired.Spec;
             if (_modality == Modality.Text)
                 AnsiConsole.Write(new Rule($"[{CliTheme.Accent}]response[/]").LeftJustified().RuleStyle("grey"));
 
             GeneratedArtifact artifact = GenerationDispatch
-                .RunAsync(_engine, spec, prompt, _params, _outputDir, quiet: false, CancellationToken.None)
+                .RunAsync(_engine, spec, prompt, _params, _outputDir, quiet: false, speech, CancellationToken.None)
                 .GetAwaiter().GetResult();
             ResultPresenter.Present(artifact, quiet: false);
 

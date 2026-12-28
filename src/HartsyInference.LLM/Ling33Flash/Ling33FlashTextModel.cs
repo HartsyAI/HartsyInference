@@ -67,15 +67,20 @@ public sealed class Ling33FlashTextModel : HostReplayGenerationModel, IHostRefer
     {
         Ling33FlashTextDecoder decoder = new(OutputBackend, _checkpoint, _config, capacity);
         return new HostReplaySequenceState(capacity, _hidden,
-            (ids, hidden) => decoder.ForwardHidden(ids, hidden, CancellationToken.None), decoder.Reset, decoder.Dispose);
+            (ids, hidden, cancel) => decoder.ForwardHidden(ids, hidden, cancel), decoder.Reset, decoder.Dispose);
     }
 
+    internal override bool InterruptibleDecode => true;
+
     /// <inheritdoc/>
-    protected override void ProjectRows(ReadOnlySpan<float> hidden, int rows, Span<float> logits)
+    protected override void ProjectRows(ReadOnlySpan<float> hidden, int rows, Span<float> logits) =>
+        ProjectRows(hidden, rows, logits, CancellationToken.None);
+
+    private protected override void ProjectRows(ReadOnlySpan<float> hidden, int rows, Span<float> logits, CancellationToken cancel)
     {
         int vocab = logits.Length / rows;
         for (int i = 0; i < rows; i++)
-            _projection.Project(hidden.Slice(i * _hidden, _hidden), CancellationToken.None).AsSpan().CopyTo(logits.Slice(i * vocab, vocab));
+            _projection.Project(hidden.Slice(i * _hidden, _hidden), cancel).AsSpan().CopyTo(logits.Slice(i * vocab, vocab));
     }
 
     /// <inheritdoc/>

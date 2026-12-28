@@ -30,15 +30,9 @@ public static class SeedVr2Preprocess
             if (frames[i].Length != expected)
                 throw new ArgumentException($"Frame {i} is {frames[i].Length} bytes, expected {expected}.");
 
-        // AreaResize: scale = sqrt(max_area / (h*w)), Python round() = banker's. downsample_only=False —
-        // small inputs are UPSCALED ("model only trained for high res").
-        double scale = Math.Sqrt(targetArea / (height * (double)width));
-        int resizedH = (int)Math.Round(height * scale, MidpointRounding.ToEven);
-        int resizedW = (int)Math.Round(width * scale, MidpointRounding.ToEven);
-
-        // DivisibleCrop(16): center crop, top/left offset uses Python round() (banker's on the .5 halves).
-        int cropH = resizedH - resizedH % 16;
-        int cropW = resizedW - resizedW % 16;
+        (int resizedH, int resizedW, int cropH, int cropW) = Geometry(width, height, targetArea);
+        if (cropH == 0 || cropW == 0)
+            throw new ArgumentException("The SeedVR2 target is too small to retain a 16 by 16 crop at this aspect ratio.");
         int top = (int)Math.Round((resizedH - cropH) / 2.0, MidpointRounding.ToEven);
         int left = (int)Math.Round((resizedW - cropW) / 2.0, MidpointRounding.ToEven);
 
@@ -96,6 +90,20 @@ public static class SeedVr2Preprocess
         return new Result(output, paddedT, cropH, cropW, t);
     }
 
+    internal readonly record struct FrameSize(int ResizedH, int ResizedW, int CropH, int CropW);
+
+    /// <summary>Use the reference area resize and divisible crop for both admission and execution.</summary>
+    internal static FrameSize Geometry(int width, int height, long targetArea)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(targetArea);
+        double scale = Math.Sqrt(targetArea / (height * (double)width));
+        int resizedH = checked((int)Math.Round(height * scale, MidpointRounding.ToEven));
+        int resizedW = checked((int)Math.Round(width * scale, MidpointRounding.ToEven));
+        return new FrameSize(resizedH, resizedW, resizedH - resizedH % 16, resizedW - resizedW % 16);
+    }
+
     /// <summary>Causal-VAE frame contract: 1 for stills, otherwise the next count with (T−1) % 4 == 0.</summary>
     public static int PaddedFrameCount(int t)
     {
@@ -105,6 +113,6 @@ public static class SeedVr2Preprocess
             return 1;
         if (t <= 4)
             return 5;
-        return (t - 1) % 4 == 0 ? t : t + 4 - (t - 1) % 4;
+        return (t - 1) % 4 == 0 ? t : checked(t + (4 - (t - 1) % 4));
     }
 }

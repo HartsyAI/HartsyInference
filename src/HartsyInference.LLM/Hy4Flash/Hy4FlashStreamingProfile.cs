@@ -22,6 +22,13 @@ public sealed record Hy4FlashStreamingProfile
     /// <summary>Resident global tensors and Engram projections plus the largest live decoder layer.</summary>
     public required long DenseWorkingBytes { get; init; }
 
+    /// <summary>Owned global and Engram copies present before the first forward. Excludes mapped rows,
+    /// quantization companions read only during conversion, and the layer built for each step.</summary>
+    internal long RetainedBytes { get; init; }
+
+    /// <summary>Only token embeddings and Engram tables stay mapped. The head and experts use positional reads.</summary>
+    internal long MappedBytes { get; init; }
+
     /// <summary>Fused gate/up and down for one expert, widened to F32.</summary>
     public required long ExpertWorkingBytes { get; init; }
 
@@ -62,7 +69,7 @@ public sealed record Hy4FlashStreamingProfile
         Hy4FlashWeightMap.Check(config, inventory).RequireComplete();
         IReadOnlyDictionary<Hy4FlashWeightClass, long> totals = Hy4FlashWeightMap.Summarize(inventory);
         long[] layerBytes = new long[config.NumHiddenLayers];
-        long resident = 0, biggestRead = 0;
+        long resident = 0, retained = 0, mapped = 0, biggestRead = 0;
         checked
         {
             foreach (Hy4FlashTensorInfo item in inventory)
@@ -77,6 +84,7 @@ public sealed record Hy4FlashStreamingProfile
                 bool valid = packed || lookup ? item.DType == "I32"
                     : item.DType is "F32" or "BF16" || (!table && item.DType == "F8_E4M3" && !Hy4FlashWeightMap.IsCompanion(config, name));
                 if (!valid) throw new InvalidDataException($"Hy4 Flash cannot stream '{name}' as {item.DType}.");
+                if (table && name != "lm_head.weight") mapped += item.Bytes;
                 if (kind == Hy4FlashWeightClass.RoutedExperts || table) continue;
                 long size = new TensorShape(item.Shape).ElementCount * sizeof(float);
                 biggestRead = Math.Max(size, biggestRead);
@@ -88,7 +96,11 @@ public sealed record Hy4FlashStreamingProfile
                     // DSA keeps the absorbed key and expanded value projections alongside kv_b_proj.
                     if (name.EndsWith(".kv_b_proj.weight", StringComparison.Ordinal)) layerBytes[index] += size;
                 }
-                else resident += size;
+                else
+                {
+                    resident += size;
+                    if (!Hy4FlashWeightMap.IsCompanion(config, name)) retained += size;
+                }
             }
             long h = config.HiddenSize, rows = Math.Min(PrefillRows, maxTokens);
             long headTile = Math.Min(HeadRows, config.VocabSize) * h * sizeof(float);
@@ -103,6 +115,8 @@ public sealed record Hy4FlashStreamingProfile
                 ExpertBytes = totals.GetValueOrDefault(Hy4FlashWeightClass.RoutedExperts),
                 EngramBytes = totals.GetValueOrDefault(Hy4FlashWeightClass.EngramTable),
                 DenseWorkingBytes = resident + layerBytes.Max(),
+                RetainedBytes = retained,
+                MappedBytes = mapped,
                 ExpertWorkingBytes = expert,
                 ConversionBytes = 2 * Math.Max(headTile, Math.Max(biggestRead, expert)),
                 SequenceBytes = cache,

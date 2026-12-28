@@ -53,15 +53,24 @@ public sealed class FastFramesKvRefiner : IDisposable
 
     /// <summary>Reads a refiner's shape from its checkpoint: the adapter width from <c>stem_in.weight</c> (<c>[d_a, dim]</c>), the
     /// layer count from the stacked head weights, <c>dim</c>-dependent head count from <paramref name="heads"/>.</summary>
-    public static FastFramesKvRefinerConfig DetectConfig(IReadOnlyDictionary<string, Tensor> weights, int heads)
+    public static FastFramesKvRefinerConfig DetectConfig(IReadOnlyDictionary<string, Tensor> weights, int heads) =>
+        DetectConfig(weights, heads, key => CheckpointTensors.Require(weights, "FastFrames refiner", key).Shape);
+
+    /// <summary>Detects the same refiner configuration from checkpoint headers without allocating weights.</summary>
+    public static FastFramesKvRefinerConfig DetectConfigFromShapes(IReadOnlyDictionary<string, TensorShape> shapes, int heads) =>
+        DetectConfig(shapes, heads, key => FastFramesOps.RequireShape(shapes, "FastFrames refiner", key));
+
+    private static FastFramesKvRefinerConfig DetectConfig<T>(IReadOnlyDictionary<string, T> weights, int heads,
+        Func<string, TensorShape> require)
     {
-        Tensor stemIn = CheckpointTensors.Require(weights, "FastFrames refiner", "stem_in.weight");
-        Tensor dK = CheckpointTensors.Require(weights, "FastFrames refiner", "heads_grouped.gemms.0.dK_w");
+        ArgumentNullException.ThrowIfNull(weights);
+        TensorShape stemIn = require("stem_in.weight");
+        TensorShape dK = require("heads_grouped.gemms.0.dK_w");
         int stemBlocks = 0;
         while (weights.ContainsKey($"stem_blocks.{stemBlocks}.qkv.weight"))
             stemBlocks++;
-        return new FastFramesKvRefinerConfig(Dim: (int)stemIn.Shape[1], Heads: heads, Layers: (int)dK.Shape[0],
-            AdapterDim: (int)stemIn.Shape[0], StemBlocks: stemBlocks);
+        return new FastFramesKvRefinerConfig(Dim: (int)stemIn[1], Heads: heads, Layers: (int)dK[0],
+            AdapterDim: (int)stemIn[0], StemBlocks: stemBlocks);
     }
 
     /// <summary>Every tensor name this refiner reads and its checkpoint shape, so a checkpoint can be checked against the loader

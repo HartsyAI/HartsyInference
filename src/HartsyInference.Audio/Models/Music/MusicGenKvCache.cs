@@ -1,7 +1,30 @@
+using System.Runtime.ExceptionServices;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Audio.Models.Music;
+
+/// <summary>Attempt every independent release and preserve an earlier decode or allocation error.</summary>
+internal struct MusicGenCleanup
+{
+    private Exception? _first;
+
+    internal void Record(Exception error) => _first ??= error;
+
+    internal void Dispose(IDisposable? value)
+    {
+        try { value?.Dispose(); }
+        catch (Exception error) { Record(error); }
+    }
+
+    internal readonly void Finish(bool completed)
+    {
+        if (_first is null) return;
+        if (completed) ExceptionDispatchInfo.Throw(_first);
+        Logs.Warning($"[MusicGen] Cleanup also failed: {_first.Message}");
+    }
+}
 
 /// <summary>Per-layer key/value cache for incremental <see cref="MusicGenDecoder"/> decoding, fully device-resident so the single-token step never crosses PCIe.</summary>
 /// <remarks>Self-attn K/V are appended in place on the
@@ -24,15 +47,27 @@ public sealed class MusicGenKvCache : IDisposable
         public MusicGenKvLayer(int batch, int numHeads, int capacity, int headDim)
         {
             K = new Tensor(new TensorShape(batch, numHeads, capacity, headDim), DType.F32);
-            V = new Tensor(new TensorShape(batch, numHeads, capacity, headDim), DType.F32);
+            try
+            {
+                V = new Tensor(K.Shape, DType.F32);
+            }
+            catch
+            {
+                MusicGenCleanup cleanup = new();
+                cleanup.Dispose(K);
+                cleanup.Finish(false);
+                throw;
+            }
         }
 
         public void Dispose()
         {
-            K.Dispose();
-            V.Dispose();
-            CrossK?.Dispose();
-            CrossV?.Dispose();
+            MusicGenCleanup cleanup = new();
+            cleanup.Dispose(K);
+            cleanup.Dispose(V);
+            cleanup.Dispose(CrossK);
+            cleanup.Dispose(CrossV);
+            cleanup.Finish(true);
         }
     }
 
@@ -48,7 +83,18 @@ public sealed class MusicGenKvCache : IDisposable
         NumHeads = numHeads;
         HeadDim = headDim;
         Layers = new MusicGenKvLayer[numLayers];
-        for (int i = 0; i < numLayers; i++) Layers[i] = new MusicGenKvLayer(batch, numHeads, capacity, headDim);
+        int loaded = 0;
+        try
+        {
+            for (; loaded < numLayers; loaded++) Layers[loaded] = new MusicGenKvLayer(batch, numHeads, capacity, headDim);
+        }
+        catch
+        {
+            MusicGenCleanup cleanup = new();
+            for (int i = 0; i < loaded; i++) cleanup.Dispose(Layers[i]);
+            cleanup.Finish(false);
+            throw;
+        }
     }
 
     public MusicGenKvLayer[] Layers { get; }
@@ -78,7 +124,14 @@ public sealed class MusicGenKvCache : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        foreach (MusicGenKvLayer l in Layers) l.Dispose();
-        if (DevicePos != 0) { PosBackend?.FreeDevicePos(DevicePos); DevicePos = 0; }
+        MusicGenCleanup cleanup = new();
+        foreach (MusicGenKvLayer layer in Layers) cleanup.Dispose(layer);
+        if (DevicePos != 0)
+        {
+            try { PosBackend?.FreeDevicePos(DevicePos); }
+            catch (Exception error) { cleanup.Record(error); }
+            DevicePos = 0;
+        }
+        cleanup.Finish(true);
     }
 }

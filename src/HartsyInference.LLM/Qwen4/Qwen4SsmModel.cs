@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
@@ -91,6 +92,53 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         _stateContext = _model.ReservedContextTokens;
     }
 
+    /// <summary>Drop a conversation that grew beyond the load's reserve before switching to a request with
+    /// a hard memory budget. A failed in-place growth can leave only some layers enlarged.</summary>
+    public void ReleaseExpandedContext()
+    {
+        if (ExpandedContext) ResetState();
+    }
+
+    private bool ExpandedContext => _stateContext > _model.ReservedContextTokens
+        || _state.Layers.Any(static layer => layer.Attention?.ExpandedBeyondReserve == true);
+
+    /// <summary>The device reserve for the loaded context on layers [<paramref name="startLayer"/>, <paramref name="endLayer"/>)
+    /// and its already allocated, reusable part. Call under the sequence lock for a prompt and reply admitted within the reserve.
+    /// A fresh sequence, a prefix miss or a state that <see cref="ReleaseExpandedContext"/> would drop gets no credit.
+    /// This reads no tensor contents and leaves the conversation unchanged.</summary>
+    public (long RequiredBytes, long AllocatedBytes) ContextStorageBytes(int startLayer, int endLayer, IReadOnlyList<int>? promptIds,
+        string? reuseKey) => ContextStorageBytes(startLayer, endLayer, promptIds, reuseKey, static tensor => !tensor.HostBytesCurrent);
+
+    /// <summary>Device activation bindings are observable without a download. The CPU fixtures can substitute a residency probe.</summary>
+    internal (long RequiredBytes, long AllocatedBytes) ContextStorageBytes(int startLayer, int endLayer, IReadOnlyList<int>? promptIds,
+        string? reuseKey, Func<Tensor, bool> resident)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentOutOfRangeException.ThrowIfNegative(startLayer);
+        ArgumentOutOfRangeException.ThrowIfLessThan(endLayer, startLayer);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(endLayer, _state.Layers.Length);
+        long required = checked(_model.AttentionReserveBytes(startLayer, endLayer) + _model.RecurrentReserveBytes(startLayer, endLayer));
+        if (promptIds is null || reuseKey is null || !CanReuseState(reuseKey) || ExpandedContext) return (required, 0);
+        int kept = ReusablePrefixLength(promptIds);
+        if (kept == 0) return (required, 0);
+
+        long Held(Tensor? t) => t is not null && resident(t) ? Tensor.ComputeByteSize(t.Shape, t.DType) : 0;
+        long allocated = 0;
+        for (int i = startLayer; i < endLayer; i++)
+        {
+            Qwen4LayerState layer = _state.Layers[i];
+            if (layer.Attention is { } attention)
+            {
+                allocated += attention.AllocatedBytesWhere(resident);
+                continue;
+            }
+            allocated += Held(layer.ConvHistory) + Held(layer.Recurrent);
+            foreach (Qwen4Model.StateMark mark in _marks)
+                if (mark.Length <= kept) allocated += Held(mark.Conv[i]) + Held(mark.Recurrent[i]);
+        }
+        return (required, allocated);
+    }
+
     /// <summary>Makes <paramref name="next"/> the carried state and disposes the one it replaces, releasing first the step graphs captured
     /// against that one (<see cref="Qwen4Model.ReleaseStepGraphs(Qwen4DecodeState)"/>): their graph-owned buffers would otherwise hold device
     /// memory until the next step, while the next state is sized against what is free (<see cref="Qwen4Model.PlanSequenceContext"/>).</summary>
@@ -172,7 +220,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         bool whole = false;
         int need = _model.ContextFor(promptIds.Count, replyTokens);
         bool held = _state.Length > 0;
-        bool scoped = held && key == _stateKey && !_imageState && !_state.Faulted;
+        bool scoped = CanReuseState(key);
         string? dropped = !held || scoped ? null
             : key != _stateKey ? "the request is in another conversation scope (tenant, model or prefix key)"
             : _imageState ? "the held conversation began with an image"
@@ -182,7 +230,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         {
             // The conversation outgrew the context its caches were sized for: grow them in place, with the same headroom a new long
             // conversation gets, so the reused rows stay and the following turns fit too; without the room, the exact need; else drop it.
-            if (!HoldsAPrefixOf(promptIds))
+            if (ReusablePrefixLength(promptIds) == 0)
             {
                 dropped = NoPrefix;
             }
@@ -300,19 +348,21 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
     /// kept the state as it was or held none.</summary>
     public string? LastReuseNote { get; private set; }
 
-    /// <summary>Whether <paramref name="promptIds"/> starts with every id the state holds, or with one of its marks, and goes past it: what
-    /// <see cref="ReusePrefix"/> would keep, checked without going back.</summary>
-    private bool HoldsAPrefixOf(IReadOnlyList<int> promptIds)
+    private bool CanReuseState(string key) => _state.Length > 0 && key == _stateKey && !_imageState && !_state.Faulted;
+
+    /// <summary>Longest prefix <see cref="ReusePrefix"/> would keep without growing the state, checked without going back.</summary>
+    private int ReusablePrefixLength(IReadOnlyList<int> promptIds)
     {
         int length = _state.Length;
-        if (length < promptIds.Count && StartsWith(promptIds, _state.Ids, length)) return true;
-        foreach (Qwen4Model.StateMark mark in _marks)
+        if (length < promptIds.Count && StartsWith(promptIds, _state.Ids, length)) return length;
+        for (int i = _marks.Count - 1; i >= 0; i--)
         {
+            Qwen4Model.StateMark mark = _marks[i];
             if (mark.Length < promptIds.Count && mark.Length <= length && StartsWith(promptIds, _state.Ids, mark.Length)
                 && _model.CanRollBack(_state, mark))
-                return true;
+                return mark.Length;
         }
-        return false;
+        return 0;
     }
 
     private static bool StartsWith(IReadOnlyList<int> ids, List<int> prefix, int length)

@@ -13,6 +13,15 @@ internal sealed class StreamingTtsRunner(
     /// <inheritdoc/>
     public int SampleRate => sampleRate;
 
+    /// <summary>Size a Kyutai utterance with the tokenizer retained by this runner.</summary>
+    internal Func<string, int>? KyutaiFrameBudget { get; init; }
+
+    /// <summary>Number of frames in an already transposed Kyutai voice, or null on a miss.</summary>
+    internal Func<string?, int?>? KyutaiCachedVoiceFrames { get; init; }
+
+    /// <summary>All voice copies held by the resident session for absolute RAM limits.</summary>
+    internal Func<long>? KyutaiRetainedVoiceBytes { get; init; }
+
     /// <inheritdoc/>
     public float[] Synthesize(IBackend backend, TtsJob job) => synth(backend, job);
 

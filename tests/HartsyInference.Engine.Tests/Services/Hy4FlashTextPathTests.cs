@@ -2,12 +2,14 @@ using System.Diagnostics;
 using System.Text.Json;
 using HartsyInference.Tests;
 using Xunit.Abstractions;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.Engine;
+using HartsyInference.Engine.Diagnostics;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Planning.Memory;
@@ -18,6 +20,7 @@ namespace HartsyInference.Engine.Tests.Services;
 
 /// <summary>The Hy4 Flash Text path at the loader: a directory is probed as a Hugging Face checkpoint, recognised as a host reference family, and loaded as a
 /// <see cref="Hy4FlashTextModel"/>; the refusals name the file or the size. The directory is a tiny synthetic checkpoint built from the reference dump.</summary>
+[Collection(HostMemoryCountersCollection.Name)]
 public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "hartsy-hy4-text-" + Guid.NewGuid().ToString("N"));
@@ -184,8 +187,52 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
     {
         string dir = Synthetic();
         EngineOptions options = new() { Hy4FlashStreamingBudgetBytes = 1024 };
-        await RefusalKeepsTheLoadedModel(dir, "Insufficient host memory", options);
-        Assert.Throws<HartsyInferenceException>(() => Hy4FlashHostPlanner.Plan(dir, 12L << 30, 1024));
+        await RefusalKeepsTheLoadedModel(dir, "Insufficient host memory", options, device: "cpu");
+        Assert.Throws<OutOfHostMemoryException>(() => Hy4FlashHostPlanner.Plan(dir, 12L << 30, 1024));
+    }
+
+    [Fact]
+    public async Task StreamingRejectsAnExplicitGpuBeforeEvictionOrMemoryChecks()
+    {
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        TextRequest request = Prompt() with { Device = "vulkan:0" };
+        using InferenceEngine engine = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 1024 });
+        engine.HostMemoryProbe = () => throw new InvalidOperationException("Check the requested route first.");
+        TextDeviceSlot slot = ((TextService)engine.Text).EnsureSlot("vulkan:0");
+        slot.Backend = new CpuBackend();
+        slot.LoadedPath = "prior";
+        NotSupportedException estimate = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.EstimateAsync(spec, new(1, 1) { Text = request }));
+        NotSupportedException preview = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request }));
+        NotSupportedException load = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Contains("only on CPU", load.Message);
+        Assert.Equal(preview.Message, estimate.Message);
+        Assert.Equal(preview.Message, load.Message);
+        Assert.Equal("prior", slot.LoadedPath);
+        Assert.IsType<CpuBackend>(slot.Backend);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task StreamedCpuRejectsConfiguredStagesBeforeOpeningWeights(int degree)
+    {
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        TextRequest request = Prompt();
+        PlacementConfig placement = new() { ShardDevices = ["cuda:0", "cuda:1"], TensorParallelDegree = degree };
+        using InferenceEngine engine = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 8L << 30, Placement = placement });
+        engine.HostMemoryProbe = () => throw new InvalidOperationException("Check the requested route first.");
+        NotSupportedException estimate = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.EstimateAsync(spec, new(1, 1) { Text = request }));
+        NotSupportedException preview = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request }));
+        NotSupportedException load = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Contains("split placement", load.Message);
+        Assert.Equal(preview.Message, estimate.Message);
+        Assert.Equal(preview.Message, load.Message);
     }
 
     [Fact]
@@ -201,20 +248,250 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
             MaxTokens = 4,
         };
         using InferenceEngine streamed = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 8L << 30 });
+        streamed.HostMemoryProbe = () => new HostMemoryReading(8L << 30, 8L << 30, 8L << 30);
         using InferenceEngine resident = new("cpu");
         TextResult expected = await resident.Text.GenerateAsync(spec, request);
         TextResult actual = await streamed.Text.GenerateAsync(spec, request);
         TextDeviceSlot slot = ((TextService)streamed.Text).EnsureSlot("cpu");
         Assert.True(Assert.IsType<Hy4FlashTextModel>(slot.HostReference).Streaming);
         Assert.NotNull(slot.ResidencyPlan);
+        Assert.Equal(MemoryFitVerdict.Streamed, slot.ResidencyPlan.Verdict);
+        Assert.Contains("storage", slot.ResidencyPlan.Reason);
+        Assert.Null(slot.Scheduler);
         Assert.Equal(expected.Text, actual.Text);
         Assert.Equal(expected.Reasoning, actual.Reasoning);
+    }
+
+    private sealed class Watch : IInferenceDiagnostics
+    {
+        internal List<(long Host, long Commit)> Active { get; } = [];
+        internal Action? OnReady { get; set; }
+        public void OnBackendReady(long requestId, IBackend backend) => OnReady?.Invoke();
+        public void OnEvent(in InferenceDiagnosticEvent diagnostic)
+        {
+            if (diagnostic.Kind == InferenceDiagnosticKind.PrefillCompleted) Active.Add(MemoryReservation.PendingHost());
+        }
+    }
+
+    private static TextRequest Prompt() => new()
+    {
+        Messages = [new TextMessage { Role = TextRole.User, Content = "Hello" }],
+        Device = "cpu",
+        Temperature = 0,
+        MaxTokens = 2,
+    };
+
+    [Fact]
+    public async Task CancellationAfterLoadHonorsUnloadWithoutReleasingAnUnrelatedSlot()
+    {
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        TextRequest request = Prompt() with { Memory = new MemoryPolicy { Retention = "unload" } };
+        Watch watch = new();
+        using InferenceEngine engine = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 8L << 30, Diagnostics = watch });
+        TextDeviceSlot slot = ((TextService)engine.Text).EnsureSlot("cpu");
+        slot.LoadedPath = "previous-model";
+        slot.KeepUntilUnload = true;
+        HostMemoryReading room = new(8L << 30, 8L << 30, 8L << 30);
+        using CancellationTokenSource before = new();
+        engine.HostMemoryProbe = () =>
+        {
+            before.Cancel();
+            return room;
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.Text.GenerateAsync(spec, request, before.Token));
+        Assert.Equal("previous-model", slot.LoadedPath);
+        Assert.True(slot.KeepUntilUnload);
+        Assert.Equal(1, slot.Lock.CurrentCount);
+
+        using CancellationTokenSource after = new();
+        engine.HostMemoryProbe = () => room;
+        watch.OnReady = after.Cancel;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.Text.GenerateAsync(spec, request, after.Token));
+        Assert.Empty(watch.Active);
+        Assert.Null(slot.LoadedPath);
+        Assert.Null(slot.HostReference);
+        Assert.Null(slot.ResidencyPlan);
+        Assert.False(slot.KeepUntilUnload);
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+        Assert.Equal(1, slot.Lock.CurrentCount);
+    }
+
+    [Fact]
+    public async Task StreamedPreviewAdmitsTheLastPositionButNeverAnExtraOutput()
+    {
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        using InferenceEngine engine = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 8L << 30 });
+        engine.HostMemoryProbe = () => new HostMemoryReading(8L << 30, 8L << 30, 8L << 30);
+        const int window = HfTextDirectoryLoader.MaxSequenceTokens;
+        TextRequest exact = Prompt() with { Messages = [], RawTokenIds = [1], MaxTokens = window - 1 };
+        MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = exact });
+        Assert.Equal(MemoryFitVerdict.Streamed, fit.Verdict);
+        TextRequest extra = exact with { MaxTokens = window };
+        NotSupportedException preview = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = extra }));
+        NotSupportedException load = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, extra));
+        Assert.Equal(preview.Message, load.Message);
+        Assert.Contains("Shorten the request by 1", preview.Message);
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+    }
+
+    [Fact]
+    public async Task StreamedColdAndWarmCallsReserveOnlyMissingCopiesAndRespectTheFullLimit()
+    {
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        Hy4FlashStreamingProfile profile = Hy4FlashStreamingProfile.Inspect(dir, HfTextDirectoryLoader.MaxSequenceTokens);
+        long cold = profile.WorkingSetBytes, warm = cold - profile.RetainedBytes;
+        Assert.InRange(warm, 1, cold - 1);
+        const long reserve = 5L << 30;
+        Watch watch = new();
+        using InferenceEngine engine = new("cpu", new EngineOptions
+        {
+            Hy4FlashStreamingBudgetBytes = 8L << 30, Diagnostics = watch,
+            Memory = new MemoryPolicy { RamReserve = "5GiB" },
+        });
+        TextRequest request = Prompt() with
+        {
+            Memory = new MemoryPolicy { RamLimit = FormattableString.Invariant($"{cold + reserve}"), RamReserve = "1GiB" },
+        };
+        MemoryEstimateRequest work = new(1, 1) { Text = request };
+        long room = cold;
+        engine.HostMemoryProbe = () => new HostMemoryReading(8L << 30, reserve + room, room);
+        MemoryFit initial = await engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Streamed, initial.Verdict);
+        Assert.Equal(cold, initial.Host!.Load!.RequiredBytes);
+        Assert.False(initial.Host.Load.Cached);
+        Assert.Equal(reserve, initial.Host.Load.ReserveBytes);
+        Assert.Equal(cold, (await engine.MemoryEstimation.EstimateAsync(spec, work)).PeakResidentBytes);
+        watch.OnReady = () => room = warm;
+        TextResult first = await engine.Text.GenerateAsync(spec, request);
+        Assert.Equal((warm, warm), Assert.Single(watch.Active));
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+        MemoryFit reused = await engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Streamed, reused.Verdict);
+        Assert.True(reused.Host!.Load!.Cached);
+        Assert.Equal(warm, reused.Host.Load.CommitBytes);
+        Assert.Equal(warm, reused.Host.Load.RequiredBytes);
+        Assert.Equal(cold, reused.Host.Estimate.OwnedBytes);
+        TextResult second = await engine.Text.GenerateAsync(spec, request);
+        Assert.Equal(first.Text, second.Text);
+        Assert.Equal(2, watch.Active.Count);
+        Assert.Equal((warm, warm), watch.Active[1]);
+
+        TextRequest tighter = request with { Memory = new MemoryPolicy { RamLimit = FormattableString.Invariant($"{cold + reserve - 1}") } };
+        MemoryFit capped = await engine.MemoryEstimation.AssessAsync(spec, work with { Text = tighter });
+        Assert.Equal(MemoryFitVerdict.Infeasible, capped.Verdict);
+        Assert.Contains("configured limit", capped.Reason);
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => engine.Text.GenerateAsync(spec, tighter));
+        // The slot passed its warm check, then another process consumed one byte before the execution gate.
+        watch.OnReady = () => room = warm - 1;
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Equal(2, watch.Active.Count);
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+    }
+
+    [Theory]
+    [InlineData("host")]
+    [InlineData("commit")]
+    public async Task CompetingReservationRefusesBeforeReplacement(string resource)
+    {
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        long cold = Hy4FlashStreamingProfile.Inspect(dir, HfTextDirectoryLoader.MaxSequenceTokens).WorkingSetBytes;
+        using InferenceEngine engine = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 8L << 30 });
+        engine.HostMemoryProbe = () => new HostMemoryReading(8L << 30, cold + (4L << 30), cold);
+        TextDeviceSlot slot = ((TextService)engine.Text).EnsureSlot("cpu");
+        slot.LoadedPath = "prior";
+        TextRequest request = Prompt();
+        using (MemoryReservation other = MemoryReservation.Acquire([new MemoryClaim(resource, 1, cold)]))
+        {
+            MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request });
+            Assert.Equal(MemoryFitVerdict.Infeasible, fit.Verdict);
+            Assert.Contains(resource, fit.Reason);
+            Assert.True(fit.Host!.Load!.BlockedByReservation);
+            Assert.Equal(1, resource == "host" ? fit.Host!.Load!.PendingBytes : fit.Host!.Load!.PendingCommitBytes);
+            OutOfHostMemoryException failure = await Assert.ThrowsAsync<OutOfHostMemoryException>(() => engine.Text.GenerateAsync(spec, request));
+            Assert.True(failure.BlockedByReservation);
+            Assert.Equal(resource == "host" ? cold + (4L << 30) : cold, failure.RequiredBytes);
+            Assert.Equal(failure.RequiredBytes - 1, failure.AvailableBytes);
+            Assert.Contains(fit.Reason, failure.Message);
+            List<TextChunk> chunks = [];
+            await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, request)) chunks.Add(chunk);
+            OutOfHostMemoryException streamed = Assert.IsType<OutOfHostMemoryException>(Assert.Single(chunks).Fault);
+            Assert.True(streamed.BlockedByReservation);
+            Assert.Equal(failure.Message, streamed.Message);
+            Assert.Equal("prior", slot.LoadedPath);
+        }
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+        engine.HostMemoryProbe = () => new HostMemoryReading(null, null, cold);
+        Assert.Equal(MemoryFitVerdict.Unknown, (await engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request })).Verdict);
+        await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Equal("prior", slot.LoadedPath);
+    }
+
+    [Theory]
+    [InlineData(true, "oversized", "16384")]
+    [InlineData(true, "rendered", "16384")]
+    [InlineData(true, "prefix", "prefix capacity")]
+    [InlineData(true, "video", "Video input")]
+    [InlineData(true, "image", "text input only")]
+    [InlineData(true, "storage", "storage reads")]
+    [InlineData(false, "limit", "no profile")]
+    public async Task UnsupportedInputOrPolicyLeavesPriorSlotInPlace(bool streaming, string scenario, string reason)
+    {
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        using InferenceEngine engine = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = streaming ? 8L << 30 : null });
+        engine.HostMemoryProbe = () => throw new InvalidOperationException("Should refuse before host admission.");
+        TextDeviceSlot slot = ((TextService)engine.Text).EnsureSlot("cpu");
+        slot.LoadedPath = "prior";
+        TextRequest request = scenario switch
+        {
+            "oversized" => Prompt() with { Messages = [], RawTokenIds = [1], MaxTokens = int.MaxValue, ReturnTokenScores = true },
+            "rendered" => Prompt() with { MaxTokens = HfTextDirectoryLoader.MaxSequenceTokens - 2 },
+            "prefix" => Prompt() with { PrefixCacheCapacityHint = HfTextDirectoryLoader.MaxSequenceTokens + 1 },
+            "video" => Prompt() with
+            {
+                Messages = [new TextMessage
+                {
+                    Role = TextRole.User, Content = "Describe",
+                    VideoFrames = [new TimedImage { Image = new ImageData { Width = 8, Height = 8, Rgb = new byte[192] }, TimestampSeconds = 0 }],
+                }],
+            },
+            "image" => Prompt() with
+            {
+                Messages = [new TextMessage { Role = TextRole.User, Content = "Describe", Images = [new ImageData { Width = 8, Height = 8, Rgb = new byte[192] }] }],
+            },
+            "storage" => Prompt() with { Memory = new MemoryPolicy { StorageOffload = "off" } },
+            _ => Prompt() with { Memory = new MemoryPolicy { RamLimit = "8GiB" } },
+        };
+        NotSupportedException preview = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request }));
+        Assert.Contains(reason, preview.Message);
+        NotSupportedException load = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Equal(preview.Message, load.Message);
+        Assert.Equal("prior", slot.LoadedPath);
+    }
+
+    [Fact]
+    public void StreamedSequenceBoundAllowsTheFinalPositionAndUsesTheForcedOutputCount()
+    {
+        const int limit = HfTextDirectoryLoader.MaxSequenceTokens;
+        TextRequest request = Prompt() with
+        {
+            RawTokenIds = [1], Messages = [], PrefixCacheCapacityHint = limit, MaxTokens = limit - 1,
+        };
+        Hy4FlashHostPlanner.Context.Validate(new MemoryPolicy(), request);
+        Assert.Throws<NotSupportedException>(() => Hy4FlashHostPlanner.Context.Validate(new MemoryPolicy(), request with { MaxTokens = limit }));
+        Hy4FlashHostPlanner.Context.Validate(new MemoryPolicy(), request with { ForcedTokenIds = [1, 2], MaxTokens = int.MaxValue });
     }
 
     [Fact]
     public async Task RawTokenStreaming_ReportsFiniteScoresForGreedyDecode()
     {
-        await GreedyDecode(Synthetic(), [1]);
+        await GreedyDecode(Synthetic(), [1], synthetic: true);
     }
 
     [RealWeightsFact("HARTSY_HY41_INT4_INDEX")]
@@ -238,7 +515,7 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
         return Path.GetDirectoryName(Path.GetFullPath(index))!;
     }
 
-    private async Task GreedyDecode(string directory, int[] prompt)
+    private async Task GreedyDecode(string directory, int[] prompt, bool synthetic = false)
     {
         ModelSpec spec = new() { Requested = directory, Modality = Modality.Text, LocalPath = directory };
         TextRequest request = new()
@@ -251,6 +528,7 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
             ReturnTokenScores = true,
         };
         using InferenceEngine engine = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 12L << 30 });
+        if (synthetic) engine.HostMemoryProbe = () => new HostMemoryReading(8L << 30, 8L << 30, 8L << 30);
         Stopwatch timer = Stopwatch.StartNew();
         TextResult result = await engine.Text.GenerateAsync(spec, request);
         timer.Stop();
@@ -285,24 +563,24 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
     }
 
     // The loaded model must survive a refused load: the slot keeps its backend and the path it was loaded from.
-    private async Task RefusalKeepsTheLoadedModel(string dir, string expected, EngineOptions? options = null)
+    private async Task RefusalKeepsTheLoadedModel(string dir, string expected, EngineOptions? options = null, string device = "vulkan:0")
     {
         ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
         TextRequest request = new()
         {
             Messages = [new TextMessage { Role = TextRole.User, Content = "Hello" }],
-            Device = "vulkan:0",
+            Device = device,
             Temperature = 0,
             MaxTokens = 1,
         };
         using InferenceEngine engine = new("cpu", options);
         TextService text = (TextService)engine.Text;
-        TextDeviceSlot slot = text.EnsureSlot("vulkan:0");
+        TextDeviceSlot slot = text.EnsureSlot(device);
         CpuBackend previous = new();
         slot.Backend = previous;
         slot.LoadedPath = "previous-model-directory";
 
-        HartsyInferenceException error = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request));
+        HartsyInferenceException error = await Assert.ThrowsAnyAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request));
 
         Assert.Contains(expected, error.Message, StringComparison.Ordinal);
         Assert.Same(previous, slot.Backend);

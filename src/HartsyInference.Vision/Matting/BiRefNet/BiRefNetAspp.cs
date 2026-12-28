@@ -1,6 +1,5 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Vision.Annotators;
 
 namespace HartsyInference.Vision.Matting.BiRefNet;
 
@@ -24,10 +23,11 @@ internal sealed class BiRefNetAspp
         for (int i = 0; i < _deforms.Length; i++)
             _deforms[i].LoadWeights(w, $"{prefix}.aspp_deforms.{i}", weights);
 
-        (Tensor poolW, Tensor poolB) = ConvBnFold.Fold(w, $"{prefix}.global_avg_pool.1", $"{prefix}.global_avg_pool.2", BatchNormEps);
-        (Tensor projW, Tensor projB) = ConvBnFold.Fold(w, $"{prefix}.conv1", $"{prefix}.bn1", BatchNormEps);
-        _poolW = weights.Own(poolW.IntoShape(new TensorShape(poolW.Shape[0], poolW.Shape[1])));   // the 1×1 conv runs on one position: a linear
-        _poolB = weights.Own(poolB); _projW = weights.Own(projW); _projB = weights.Own(projB);
+        // The 1×1 conv runs on one position as a linear layer.
+        TensorShape pool = w[$"{prefix}.global_avg_pool.1.weight"].Shape;
+        (_poolW, _poolB) = weights.Fold(w, $"{prefix}.global_avg_pool.1", $"{prefix}.global_avg_pool.2", BatchNormEps,
+            new TensorShape(pool[0], pool[1]));
+        (_projW, _projB) = weights.Fold(w, $"{prefix}.conv1", $"{prefix}.bn1", BatchNormEps);
     }
 
     public Tensor Forward(IBackend backend, Tensor x)

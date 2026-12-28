@@ -115,9 +115,13 @@ public sealed class MusicServiceStagesTests : IDisposable
         (ModelSpec spec, FakeRunner runner) = await Resident();
         byte[] bundle = await SavedBundle(spec);
 
-        AudioResult result = await _engine.Music.GenerateAsync(spec, new MusicRequest { Prompt = "", Seed = 4, ResumeFrom = bundle });
+        AudioResult result = await _engine.Music.GenerateAsync(spec, new MusicRequest
+        {
+            Prompt = "", Seed = 4, ResumeFrom = bundle, Memory = new() { Retention = "unload" },
+        });
 
         Assert.Equal("decode", runner.Last!.Resume!.Stage);
+        Assert.Equal("unload", runner.Last.Memory!.Retention);
         Assert.Equal("[verse]\nla", runner.Last.Prompt);
         Assert.Equal("pop", runner.Last.Genre);
         Assert.Equal("decode", result.Meta["resumedFrom"]);

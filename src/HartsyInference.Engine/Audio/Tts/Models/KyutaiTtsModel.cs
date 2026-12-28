@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using System.Threading.Channels;
 using HartsyInference.Audio.Cache;
 using HartsyInference.Audio.Models.Codecs;
 using HartsyInference.Audio.Models.Codecs.Mimi;
@@ -6,6 +7,7 @@ using HartsyInference.Audio.Models.Kyutai;
 using HartsyInference.Audio.Streaming;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -26,8 +28,8 @@ internal static class KyutaiTtsModel
     // Checkpoint-pinned asset names for this repo revision (the DSM release uses hashed filenames). The
     // '1e68beda@240' tag pins the voice-embedding version to the backbone it was trained against.
     private const string BackboneFile = "dsm_tts_1e68beda@240.safetensors";
-    private const string MimiFile = "tokenizer-e351c8d8-checkpoint125.safetensors";
-    private const string SpmFile = "tokenizer_spm_8k_en_fr_audio.model";
+    internal const string MimiFile = "tokenizer-e351c8d8-checkpoint125.safetensors";
+    internal const string SpmFile = "tokenizer_spm_8k_en_fr_audio.model";
     private const string VoiceSuffix = ".1e68beda@240.safetensors";
     // Kyutai's CC0 voice donations can ship with offline installations.
     private const string DefaultVoice = "voice-donations/0a67_enhanced.wav";
@@ -59,64 +61,186 @@ internal static class KyutaiTtsModel
         [
             new AudioModelFile(SpmFile),
             new AudioModelFile(MimiFile),
-            new AudioModelFile(DefaultVoice + VoiceSuffix, Repo: VoicesRepo),
+            new AudioModelFile(VoiceFile(null), Repo: VoicesRepo),
             new AudioModelFile(BackboneFile),
         ]),
-        LoadAsync = async (_, _, cancel) =>
+        LoadAsync = async (context, _, cancel) =>
         {
             string dsmPath = await AudioModelCache.GetAsync(Repo, BackboneFile, category: "tts", ct: cancel).ConfigureAwait(false);
             string mimiPath = await AudioModelCache.GetAsync(Repo, MimiFile, category: "tts", ct: cancel).ConfigureAwait(false);
             string spmPath = await AudioModelCache.GetAsync(Repo, SpmFile, category: "tts", ct: cancel).ConfigureAwait(false);
-            await EnsureVoiceAsync(DefaultVoice, cancel).ConfigureAwait(false);
-
-            Session session = Session.Load(dsmPath, mimiPath, spmPath);
-            Logs.Info("[Audio][Kyutai-TTS] Loaded kyutai/tts-1.6b-en_fr (Helium backbone + Mimi DSM, 24 kHz).");
-            return new StreamingTtsRunner(session.SampleRate, session.Synthesize, session.SynthesizeStream, session);
+            return LoadLocal(dsmPath, mimiPath, spmPath, context.BeforeKyutaiLoad, cancel);
         },
     };
 
-    /// <summary>Ensures a tts-voices speaker embedding is present, mapping the voice name (a repo-relative path) to its versioned safetensors filename.</summary>
-    private static async Task<string> EnsureVoiceAsync(string voiceName, CancellationToken cancel)
+    /// <summary>Read the same two inventories as a cold load without acquiring any assets.</summary>
+    internal static KyutaiTtsHostProfile? ReadInventory()
     {
-        string file = voiceName.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase) ? voiceName : voiceName + VoiceSuffix;
-        return await AudioModelCache.GetAsync(VoicesRepo, file, category: "tts", ct: cancel).ConfigureAwait(false);
+        string directory = AudioModelCache.RepoDirectoryPath(Repo, "tts");
+        string? dsm = AudioModelCache.FindLocalFile(directory, BackboneFile, []);
+        string? mimi = AudioModelCache.FindLocalFile(directory, MimiFile, []);
+        return dsm is null || mimi is null ? null : KyutaiTtsHostProfile.Read(dsm, mimi);
+    }
+
+    /// <summary>Canonical key for the local file, download and transposed voice cache.</summary>
+    internal static string VoiceFile(string? voice)
+    {
+        string name = string.IsNullOrEmpty(voice) || voice.Equals("default", StringComparison.OrdinalIgnoreCase)
+            ? DefaultVoice : voice;
+        if (Path.IsPathRooted(name) || name.Contains(':') || name.Contains('\\') || name.Contains('\0')
+            || name.Split('/').Any(static part => part.TrimEnd() is "" or "." or ".."))
+            throw new ArgumentException("A Kyutai voice must be a relative path within the voice repository.", nameof(voice));
+        return name.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase) ? name : name + VoiceSuffix;
+    }
+
+    /// <summary>The selected local voice, including the versioned suffix used during synthesis.</summary>
+    internal static string? LocalVoicePath(string? voice) =>
+        AudioModelCache.FindLocalFile(AudioModelCache.RepoDirectoryPath(VoicesRepo, "tts"), VoiceFile(voice), []);
+
+    private static Task<string> EnsureVoiceAsync(string file, CancellationToken cancel) =>
+        AudioModelCache.GetAsync(VoicesRepo, file, category: "tts", ct: cancel);
+
+    /// <summary>Compute the cold request's actual frame budget when its tokenizer is available.</summary>
+    internal static int? LocalFrameBudget(string text)
+    {
+        string? path = AudioModelCache.FindLocalFile(AudioModelCache.RepoDirectoryPath(Repo, "tts"), SpmFile, []);
+        if (path is null) return null;
+        using KyutaiSttTokenizer tokenizer = new(path);
+        return Budget(tokenizer, text);
+    }
+
+    private static int Budget(KyutaiSttTokenizer tokenizer, string text)
+    {
+        List<KyutaiTextScheduler.Entry> entries = Entries(tokenizer.Encode, text);
+        return entries.Count == 0 ? 0 : FrameBudget(entries);
+    }
+
+    // moshi script_to_entries with padding_between=1 and the Main speaker token on the first word.
+    internal static List<KyutaiTextScheduler.Entry> Entries(Func<string, IReadOnlyList<int>> encode, string text)
+    {
+        List<KyutaiTextScheduler.Entry> entries = [];
+        if (string.IsNullOrWhiteSpace(text)) return entries;
+        foreach (string word in text.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+        {
+            List<int> ids = [.. encode(word)];
+            if (ids.Count == 0) continue;
+            // Both the main stream and the scheduler's lookahead index fixed-size embedding tables.
+            // The extra row at TextCard is reserved for the generator's initial token.
+            if (ids.Exists(static id => id < 0 || id >= MoshiTtsGenerator.TextCard))
+                throw new InvalidDataException("Kyutai TTS requires the matching 8k SentencePiece tokenizer.");
+            if (entries.Count == 0) ids.Insert(0, KyutaiTextScheduler.Main);
+            entries.Add(new KyutaiTextScheduler.Entry(ids, word, ids.Count));
+        }
+        return entries;
+    }
+
+    /// <summary>Admit the actual open files before constructing private weights. Only a complete runner owns the session.</summary>
+    internal static StreamingTtsRunner LoadLocal(string dsmPath, string mimiPath, string spmPath,
+        Action<KyutaiTtsHostProfile?>? beforeLoad, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        Session session = new();
+        try
+        {
+            session.Load(dsmPath, mimiPath, spmPath, beforeLoad, cancel);
+            cancel.ThrowIfCancellationRequested();
+            Logs.Info("[Audio][Kyutai-TTS] Loaded kyutai/tts-1.6b-en_fr (Helium backbone + Mimi DSM, 24 kHz).");
+            return new StreamingTtsRunner(session.SampleRate, session.Synthesize, session.SynthesizeStream, session)
+            {
+                KyutaiFrameBudget = session.RequestFrames,
+                KyutaiCachedVoiceFrames = session.CachedVoiceFrames,
+                KyutaiRetainedVoiceBytes = session.RetainedVoiceBytes,
+            };
+        }
+        catch
+        {
+            try { session.Dispose(); }
+            catch (Exception error) { Logs.Warning($"[Audio][Kyutai-TTS] Cleanup also failed: {error.Message}"); }
+            throw;
+        }
+    }
+
+    /// <summary>Stop a backpressured producer before awaiting it when a listener disconnects.
+    /// Keep the session and its decoder state alive until the producer has actually stopped.</summary>
+    internal static async IAsyncEnumerable<AudioChunk> StreamChunks(StreamingCodecDecoder<Mimi> decoder,
+        Action<CancellationToken> produce, [EnumeratorCancellation] CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        using CancellationTokenSource stop = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        Task producer = Task.Run(() =>
+        {
+            try
+            {
+                stop.Token.ThrowIfCancellationRequested();
+                produce(stop.Token);
+            }
+            finally { decoder.Complete(); }
+        }, CancellationToken.None);
+        bool drained = false;
+        try
+        {
+            await foreach (AudioChunk chunk in decoder.ReadAllAsync(cancel).ConfigureAwait(false))
+            {
+                cancel.ThrowIfCancellationRequested();
+                yield return chunk;
+            }
+            drained = true;
+        }
+        finally
+        {
+            if (!drained)
+            {
+                stop.Cancel();
+                decoder.Complete();
+            }
+            try { await producer.ConfigureAwait(false); }
+            catch (ChannelClosedException) when (!drained) { }
+            catch (OperationCanceledException error) when (!drained && error.CancellationToken == stop.Token) { }
+        }
     }
 
     /// <summary>A loaded Kyutai TTS model: generator + Mimi codec + SentencePiece tokenizer, plus a cache of transposed voice embeddings. Owns the weight loaders and disposes everything together.</summary>
     private sealed unsafe class Session : IDisposable
     {
-        private readonly MoshiTtsGenerator _generator;
-        private readonly Mimi _codec;
-        private readonly KyutaiSttTokenizer _tokenizer;
-        private readonly IDisposable[] _loaders;
+        private readonly MoshiTtsGenerator _generator = new();
+        private readonly Mimi _codec = new(MimiConfig.Mimi24kHzDsm);
+        private readonly SafeTensorsLoader _dsm = new(), _mimi = new();
+        private KyutaiSttTokenizer? _tokenizer;
         private readonly Dictionary<string, Tensor> _voices = new(StringComparer.Ordinal);
         private readonly object _voiceLock = new();
         private int _disposed;
 
-        private Session(MoshiTtsGenerator generator, Mimi codec, KyutaiSttTokenizer tokenizer, IDisposable[] loaders)
-        {
-            _generator = generator;
-            _codec = codec;
-            _tokenizer = tokenizer;
-            _loaders = loaders;
-        }
-
         public int SampleRate => 24_000;
 
-        public static Session Load(string dsmPath, string mimiPath, string spmPath)
+        public void Load(string dsmPath, string mimiPath, string spmPath, Action<KyutaiTtsHostProfile?>? beforeLoad, CancellationToken cancel)
         {
-            SafeTensorsLoader dsm = new SafeTensorsLoader();
-            dsm.Load(dsmPath);
-            SafeTensorsLoader mimi = new SafeTensorsLoader();
-            mimi.Load(mimiPath);
+            _dsm.Load(dsmPath);
+            _mimi.Load(mimiPath);
+            cancel.ThrowIfCancellationRequested();
+            KyutaiTtsHostProfile? inventory = KyutaiTtsHostProfile.Read(_dsm.Descriptors, _mimi.Descriptors);
+            beforeLoad?.Invoke(inventory);
+            cancel.ThrowIfCancellationRequested();
+            if (inventory is null)
+                KyutaiTtsHostProfile.ValidateUnprofiled(_dsm.Descriptors, _mimi.Descriptors);
+            _tokenizer = new KyutaiSttTokenizer(spmPath);
+            _generator.LoadWeights(_dsm.GetAllTensors());
+            _generator.SetZeroToken(-1);   // moshi ScaledEmbedding zero token → zero contribution
+            cancel.ThrowIfCancellationRequested();
+            _codec.LoadWeights(_mimi.GetAllTensors(), expectedCodebookSize: MoshiTtsGenerator.AudioCard);
+        }
 
-            MoshiTtsGenerator generator = new MoshiTtsGenerator();
-            generator.LoadWeights(dsm.GetAllTensors());
-            generator.SetZeroToken(-1);   // moshi ScaledEmbedding zero token → zero contribution
-            Mimi codec = new Mimi(MimiConfig.Mimi24kHzDsm);
-            codec.LoadWeights(mimi.GetAllTensors());
-            KyutaiSttTokenizer tokenizer = new KyutaiSttTokenizer(spmPath);
-            return new Session(generator, codec, tokenizer, [dsm, mimi]);
+        public int RequestFrames(string text) => Budget(_tokenizer!, text);
+
+        public long RetainedVoiceBytes()
+        {
+            lock (_voiceLock)
+                return _voices.Values.Sum(static tensor => tensor.OwnedHostBytes);
+        }
+
+        public int? CachedVoiceFrames(string? voice)
+        {
+            lock (_voiceLock)
+                return _voices.TryGetValue(VoiceFile(voice), out Tensor? value) ? checked((int)value.Shape[1]) : null;
         }
 
         /// <summary>Everything <see cref="Synthesize"/> and <see cref="SynthesizeStream"/> need before the actual generation loop runs — text tokenization/scheduling and the two conditioning tensors. Factored out so the two entry points can never drift apart on how a job maps to a generation call; the caller owns disposing <see cref="Cross"/>/<see cref="SumCond"/>.</summary>
@@ -125,43 +249,29 @@ internal static class KyutaiTtsModel
 
         private GenerationPrep? Prepare(IBackend backend, TtsJob job)
         {
-            if (string.IsNullOrWhiteSpace(job.Text))
-            {
-                return null;
-            }
-            Tensor voice = GetVoice(string.IsNullOrEmpty(job.Voice) ? DefaultVoice : job.Voice);
-
-            // moshi script_to_entries with padding_between=1: one entry per word, the Main speaker token on the
-            // first word, and forced per-word articulation padding so the model paces words as trained.
-            const int paddingBetween = 1;
-            List<KyutaiTextScheduler.Entry> entries = [];
-            bool first = true;
-            foreach (string word in job.Text.Split(' ', StringSplitOptions.RemoveEmptyEntries))
-            {
-                List<int> ids = [.. _tokenizer.Encode(word)];
-                if (ids.Count == 0)
-                {
-                    continue;
-                }
-                if (first)
-                {
-                    ids.Insert(0, KyutaiTextScheduler.Main);
-                    first = false;
-                }
-                int padding = Math.Max(0, paddingBetween + ids.Count - 1);
-                entries.Add(new KyutaiTextScheduler.Entry(ids, word, padding));
-            }
+            List<KyutaiTextScheduler.Entry> entries = Entries(_tokenizer!.Encode, job.Text);
             if (entries.Count == 0)
             {
                 return null;
             }
 
-            Tensor cross = _generator.Conditioner.ComputeCross(backend, voice);
-            // CFG-distilled model: guidance is a conditioning input and moshi's TTS default is 2.0. A coefficient of
-            // 1.0 means no guidance, so the text is not enforced.
-            Tensor sumCond = _generator.Conditioner.ComputeSum(backend, MoshiConditioner.CfgBin(2.0f));
+            Tensor voice = GetVoice(VoiceFile(job.Voice), job.BeforeKyutaiVoice, job.Cancel);
+            int capacity = FrameBudget(entries);
+            job.Cancel.ThrowIfCancellationRequested();
+            job.BeforeKyutaiGenerate?.Invoke(checked((int)voice.Shape[1]), capacity);
             KyutaiTextScheduler scheduler = new KyutaiTextScheduler(secondStreamAhead: 2, maxPadding: MaxPadding, initialPadding: InitialPadding);
-            return new GenerationPrep(cross, sumCond, entries, FrameBudget(entries), scheduler);
+            Tensor cross = _generator.Conditioner.ComputeCross(backend, voice);
+            try
+            {
+                // CFG-distilled guidance is a conditioning input. The upstream TTS default is 2.0.
+                Tensor sumCond = _generator.Conditioner.ComputeSum(backend, MoshiConditioner.CfgBin(2.0f));
+                return new GenerationPrep(cross, sumCond, entries, capacity, scheduler);
+            }
+            catch
+            {
+                cross.Dispose();
+                throw;
+            }
         }
 
         public float[] Synthesize(IBackend backend, TtsJob job)
@@ -170,11 +280,12 @@ internal static class KyutaiTtsModel
             {
                 return [];
             }
-            using Tensor cross = prep.Cross;
-            using Tensor sumCond = prep.SumCond;
-
-            int[,] codes = _generator.Generate(backend, prep.Scheduler, prep.Entries, cross, sumCond,
-                maxFrames: prep.MaxFrames, audioTemp: 0.6f, seed: job.Seed);
+            int[,] codes;
+            using (prep.Cross)
+            using (prep.SumCond)
+                codes = _generator.GenerateCore(job.Cancel, backend, prep.Scheduler, prep.Entries, prep.Cross, prep.SumCond,
+                    maxFrames: prep.MaxFrames, audioTemp: 0.6f, seed: job.Seed,
+                    onCrossReady: job.KyutaiCrossReady, onSelfReady: job.KyutaiSelfReady);
             int frames = codes.GetLength(1);
             if (frames == 0)
             {
@@ -182,7 +293,9 @@ internal static class KyutaiTtsModel
                 return [];
             }
 
-            Tensor codeTensor = new Tensor(new TensorShape(1, MoshiTtsGenerator.NumCodebooks, frames), DType.I32);
+            job.Cancel.ThrowIfCancellationRequested();
+            job.BeforeKyutaiDecode?.Invoke(frames);
+            using Tensor codeTensor = new(new TensorShape(1, MoshiTtsGenerator.NumCodebooks, frames), DType.I32);
             int* codePtr = (int*)codeTensor.DataPointer;
             for (int k = 0; k < MoshiTtsGenerator.NumCodebooks; k++)
             {
@@ -192,8 +305,7 @@ internal static class KyutaiTtsModel
                 }
             }
             using Tensor audioTensor = _codec.Decode(backend, codeTensor, batch: 1, tFrames: frames);
-            codeTensor.Dispose();
-
+            job.KyutaiDecoded?.Invoke(0);
             int samples = (int)audioTensor.Shape[audioTensor.Shape.Rank - 1];
             float[] audio = new float[samples];
             fixed (float* destination = audio)
@@ -215,57 +327,44 @@ internal static class KyutaiTtsModel
             using Tensor cross = prep.Cross;
             using Tensor sumCond = prep.SumCond;
             using MimiDecoderStreamState decodeState = new();
+            int generatingFrames = prep.MaxFrames;
             using StreamingCodecDecoder<Mimi> decoder = new(_codec, backend,
-                (codec, be, codes, batch, tFrames) => codec.DecodeStreaming(be, codes, batch, tFrames, decodeState), SampleRate);
+                (codec, be, codes, batch, tFrames) =>
+                {
+                    job.BeforeKyutaiChunk?.Invoke(decodeState.Transformer.Length, tFrames);
+                    Tensor pcm = codec.DecodeStreaming(be, codes, batch, tFrames, decodeState);
+                    try
+                    {
+                        job.KyutaiDecoded?.Invoke(generatingFrames);
+                        return pcm;
+                    }
+                    catch
+                    {
+                        pcm.Dispose();
+                        throw;
+                    }
+                }, SampleRate);
 
-            // No catch here on purpose: letting Generate's exception fault the Task and rethrow from
-            // `await producer` below is simpler and safer than a side-channel field written on this thread and
-            // read on the consumer's — and unlike a field, `await producer` still surfaces it even when the
-            // consumer tears the enumeration down early (cancellation, a disconnect) rather than draining to
-            // completion, since that path runs through the `finally` below too, not just the happy path.
-            Task producer = Task.Run(() =>
+            void Produce(CancellationToken stop)
             {
                 List<int[]> pending = new(FramesPerChunk);
-                try
-                {
-                    _generator.Generate(backend, prep.Scheduler, prep.Entries, cross, sumCond,
-                        maxFrames: prep.MaxFrames, audioTemp: 0.6f, seed: job.Seed,
-                        onValidFrame: frame =>
-                        {
-                            pending.Add(frame);
-                            if (pending.Count < FramesPerChunk)
-                            {
-                                return;
-                            }
-                            SubmitPending(decoder, pending, cancel);
-                            pending.Clear();
-                        });
-                    if (pending.Count > 0)
+                _generator.GenerateCore(stop, backend, prep.Scheduler, prep.Entries, cross, sumCond,
+                    maxFrames: prep.MaxFrames, audioTemp: 0.6f, seed: job.Seed,
+                    onValidFrame: frame =>
                     {
-                        SubmitPending(decoder, pending, cancel);
-                    }
-                }
-                finally
-                {
-                    // Always unblocks ReadAllAsync below, whether Generate finished, threw, or was cancelled —
-                    // otherwise a faulted producer would leave the consumer awaiting chunks that never arrive.
-                    decoder.Complete();
-                }
-            }, cancel);
+                        stop.ThrowIfCancellationRequested();
+                        pending.Add(frame);
+                        if (pending.Count < FramesPerChunk) return;
+                        SubmitPending(decoder, pending, stop);
+                        pending.Clear();
+                    }, onCrossReady: job.KyutaiCrossReady, onSelfReady: job.KyutaiSelfReady);
+                generatingFrames = 0;
+                if (pending.Count > 0) SubmitPending(decoder, pending, stop);
+                else job.KyutaiDecoded?.Invoke(0);
+            }
 
-            try
-            {
-                await foreach (AudioChunk chunk in decoder.ReadAllAsync(cancel).ConfigureAwait(false))
-                {
-                    yield return chunk;
-                }
-            }
-            finally
-            {
-                // Runs on normal completion AND on early teardown (consumer cancels / stops enumerating), so a
-                // faulted producer is never silently dropped and generation never outlives this method un-awaited.
-                await producer.ConfigureAwait(false);
-            }
+            await foreach (AudioChunk chunk in StreamChunks(decoder, Produce, cancel).ConfigureAwait(false))
+                yield return chunk;
             Logs.Info($"[Audio][Kyutai-TTS] {prep.Entries.Count} words → streamed.");
         }
 
@@ -273,7 +372,8 @@ internal static class KyutaiTtsModel
         private static void SubmitPending(StreamingCodecDecoder<Mimi> decoder, List<int[]> frames, CancellationToken cancel)
         {
             int n = frames.Count;
-            Tensor codeTensor = new(new TensorShape(1, MoshiTtsGenerator.NumCodebooks, n), DType.I32);
+            cancel.ThrowIfCancellationRequested();
+            using Tensor codeTensor = new(new TensorShape(1, MoshiTtsGenerator.NumCodebooks, n), DType.I32);
             int* codePtr = (int*)codeTensor.DataPointer;
             for (int k = 0; k < MoshiTtsGenerator.NumCodebooks; k++)
             {
@@ -282,18 +382,11 @@ internal static class KyutaiTtsModel
                     codePtr[(long)k * n + f] = frames[f][k];
                 }
             }
-            try
-            {
-                decoder.SubmitChunkAsync(codeTensor, n, cancel).AsTask().GetAwaiter().GetResult();
-            }
-            finally
-            {
-                codeTensor.Dispose();
-            }
+            decoder.SubmitChunkAsync(codeTensor, n, cancel).AsTask().GetAwaiter().GetResult();
         }
 
         /// <summary>Loads (and caches) a voice embedding transposed to the conditioner's [1,T,512] layout; the tts-voices files ship <c>speaker_wavs</c> channels-first.</summary>
-        private Tensor GetVoice(string voiceName)
+        private Tensor GetVoice(string voiceName, Action<int>? beforeVoice, CancellationToken cancel)
         {
             lock (_voiceLock)
             {
@@ -301,24 +394,32 @@ internal static class KyutaiTtsModel
                 {
                     return cached;
                 }
-                string path = EnsureVoiceAsync(voiceName, CancellationToken.None).GetAwaiter().GetResult();
-                using SafeTensorsLoader loader = new SafeTensorsLoader();
+                string path = EnsureVoiceAsync(voiceName, cancel).GetAwaiter().GetResult();
+                using SafeTensorsLoader loader = new();
                 loader.Load(path);
-                Tensor speakerWavs = loader.GetAllTensors()["speaker_wavs"];
-                int speakerDim = (int)speakerWavs.Shape[1];
-                int frames = (int)speakerWavs.Shape[2];
-                Tensor voice = new Tensor(new TensorShape(1, frames, speakerDim), DType.F32);
-                float* destination = (float*)voice.DataPointer;
-                float* source = (float*)speakerWavs.DataPointer;
-                for (int c = 0; c < speakerDim; c++)
+                int frames = KyutaiTtsHostProfile.VoiceFrames(loader.Descriptors);
+                cancel.ThrowIfCancellationRequested();
+                beforeVoice?.Invoke(frames);
+                using Tensor speakerWavs = loader.GetTensor("speaker_wavs");
+                const int speakerDim = MoshiConditioner.SpeakerDim;
+                Tensor voice = new(new TensorShape(1, frames, speakerDim), DType.F32);
+                try
                 {
-                    for (int t = 0; t < frames; t++)
+                    float* destination = (float*)voice.DataPointer;
+                    float* source = (float*)speakerWavs.DataPointer;
+                    for (int c = 0; c < speakerDim; c++)
                     {
-                        destination[(long)t * speakerDim + c] = source[(long)c * frames + t];
+                        for (int t = 0; t < frames; t++)
+                            destination[(long)t * speakerDim + c] = source[(long)c * frames + t];
                     }
+                    _voices.Add(voiceName, voice);
+                    return voice;
                 }
-                _voices[voiceName] = voice;
-                return voice;
+                catch
+                {
+                    voice.Dispose();
+                    throw;
+                }
             }
         }
 
@@ -328,19 +429,14 @@ internal static class KyutaiTtsModel
             {
                 return;
             }
-            _generator.Dispose();
-            _tokenizer.Dispose();
             lock (_voiceLock)
             {
-                foreach (Tensor voice in _voices.Values)
-                {
-                    voice.Dispose();
-                }
+                // This session creates the codec's entire tensor dictionary from its own mapping.
+                // Other Mimi callers retain ownership of any tensors they supplied.
+                CompositeDisposable parts = new([_generator, _tokenizer, .. _voices.Values,
+                    .. _codec.EnumerateWeights(includePartialEncoder: true), _mimi, _dsm]);
                 _voices.Clear();
-            }
-            foreach (IDisposable loader in _loaders)
-            {
-                loader?.Dispose();
+                parts.Dispose();
             }
         }
     }

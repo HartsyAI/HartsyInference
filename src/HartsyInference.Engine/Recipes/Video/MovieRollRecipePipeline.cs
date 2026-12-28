@@ -13,6 +13,7 @@ using HartsyInference.Diffusion.Prompting;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -37,7 +38,11 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
 
     /// <inheritdoc/>
     public VideoGenerationResult Generate(VideoRequest request, VideoEffectiveSettings settings, IProgress<StepPreview>? progress,
-        CancellationToken cancel)
+        CancellationToken cancel) => Generate(request, settings, progress, cancel, null);
+
+    /// <summary>Transfers this run's denoising claim to the decoder. A direct caller has no earlier claim.</summary>
+    internal VideoGenerationResult Generate(VideoRequest request, VideoEffectiveSettings settings, IProgress<StepPreview>? progress,
+        CancellationToken cancel, MemoryReservation? denoising)
     {
         cancel.ThrowIfCancellationRequested();
         string? lora = MovieRollRecipe.LoraRefusal(request.Loras is { Entries.Count: > 0 });
@@ -51,9 +56,13 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
         int latentHeight = height / 16;
         int latentWidth = width / 16;
 
-        MovieRollSamplerOptions options = MovieRollRecipe.SamplerOptions(chunks);
+        MovieRollSamplerOptions options = MovieRollRecipe.SamplerOptions(chunks) with
+        {
+            DecodeLimitBytes = request.Memory?.VramLimitBytes,
+            ReserveDecode = (plan, room) => ReserveDecode(backend.DeviceKey, plan, room, denoising, cancel),
+        };
         // A clip whose decode cannot fit the device is refused here, before the text encode and the sampling, not after minutes of both.
-        pipeline.RequireDecodeFits(latentHeight, latentWidth);
+        pipeline.RequireDecodeFits(latentHeight, latentWidth, options);
 
         // An unset seed draws a fresh one, and the log line records it so the run can be repeated.
         long seed = RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next();
@@ -100,6 +109,19 @@ public sealed class MovieRollRecipePipeline(IBackend backend, MovieRollPipeline 
             text?.Dispose();
             glyphFeatures?.Dispose();
         }
+    }
+
+    /// <summary>Choose a chunk against net device room and keep its peak pending until upload and decode.</summary>
+    internal static MovieRollDecodeLease ReserveDecode(string device, MovieRollDecodePlan plan, long room,
+        MemoryReservation? denoising, CancellationToken cancel)
+    {
+        int chunk = 0;
+        MemoryReservation claim = MemoryReservation.NextDevicePhase(denoising, device, room, available =>
+        {
+            chunk = plan.RequireChunk(available, device);
+            return plan.BytesFor(chunk);
+        }, cancel);
+        return new MovieRollDecodeLease(chunk, claim, uploaded => claim.Materialized(device, Math.Min(plan.Weights, uploaded)));
     }
 
     /// <summary>Writes the run's text features (<c>qwen</c>, and <c>byt5</c> when the prompt has glyph text) to <paramref name="path"/> as safetensors

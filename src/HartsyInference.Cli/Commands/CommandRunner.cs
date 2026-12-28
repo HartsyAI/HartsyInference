@@ -10,6 +10,10 @@ namespace HartsyInference.Cli.Commands;
 /// <remarks>The engine owns backend + model load; this only adds the CLI-side header, result presentation, and persistence.</remarks>
 public static class CommandRunner
 {
+    /// <summary>An omitted ordinal lets the engine choose the primary from the policy, including a nonzero first device.</summary>
+    internal static InferenceEngine CreateEngine(string backend, int? gpu, EngineOptions? options) =>
+        gpu is int ordinal ? new InferenceEngine(backend, ordinal, options) : new InferenceEngine(backend, options);
+
     /// <summary>Runs one generation end to end through the engine facade.</summary>
     public static int Run(
         Modality modality,
@@ -26,14 +30,12 @@ public static class CommandRunner
     {
         using CancellationTokenSource cts = new CancellationTokenSource();
         using IDisposable cancelBinding = BindCancelKey(cts);
-        using InferenceEngine engine = gpuOrdinal.HasValue || engineOptions is not null
-            ? new InferenceEngine(backendSelector, gpuOrdinal ?? 0, engineOptions)
-            : new InferenceEngine(backendSelector);
         try
         {
+            using InferenceEngine engine = CreateEngine(backendSelector, gpuOrdinal, engineOptions);
             // Before the fetch: a request the model cannot run must not cost a download.
-            GenerationDispatch.Validate(engine, spec, prompt, parameters);
-            using AcquiredModel acquired = ModelAcquisition.EnsurePresent(spec);
+            GenerationDispatch.Validate(engine, spec, prompt, parameters, out SpeechRequest? speech);
+            using AcquiredModel acquired = ModelAcquisition.EnsureForGeneration(spec, parameters);
             spec = acquired.Spec;
 
             if (!quiet)
@@ -46,7 +48,7 @@ public static class CommandRunner
                 AnsiConsole.Write(new Rule($"[{CliTheme.Accent}]response[/]").LeftJustified().RuleStyle("grey"));
 
             GeneratedArtifact artifact = GenerationDispatch
-                .RunAsync(engine, spec, prompt, parameters, outputDir, quiet, cts.Token)
+                .RunAsync(engine, spec, prompt, parameters, outputDir, quiet, speech, cts.Token)
                 .GetAwaiter().GetResult();
             ResultPresenter.Present(artifact, quiet);
 

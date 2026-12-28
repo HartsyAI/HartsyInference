@@ -52,7 +52,9 @@ internal sealed unsafe class MimiTransformer
                 _n1B[i] = WhisperOps.EnsureF32(w[$"{p}.norm1.bias"]);
                 _n2W[i] = WhisperOps.EnsureF32(w[$"{p}.norm2.weight"]);
                 _n2B[i] = WhisperOps.EnsureF32(w[$"{p}.norm2.bias"]);
-                Tensor inProj = WhisperOps.EnsureF32(w[$"{p}.self_attn.in_proj_weight"]);  // [3·dim, dim] = [Q;K;V]
+                Tensor inProj = w[$"{p}.self_attn.in_proj_weight"];  // [3·dim, dim] = [Q;K;V]
+                if (inProj.Shape.Rank != 2 || inProj.Shape[0] != 3 * _dim || inProj.Shape[1] != _dim)
+                    throw new InvalidDataException($"Invalid Mimi QKV projection for {p}.");
                 _qW[i] = SliceRows(inProj, 0, _dim);
                 _kW[i] = SliceRows(inProj, _dim, 2 * _dim);
                 _vW[i] = SliceRows(inProj, 2 * _dim, 3 * _dim);
@@ -84,11 +86,8 @@ internal sealed unsafe class MimiTransformer
     /// <summary>Copies rows <c>[r0, r1)</c> of a <c>[R, inDim]</c> row-major weight into a fresh owned <c>[r1-r0, inDim]</c> tensor (splits a fused <c>in_proj_weight</c> into q/k/v); runs once at load.</summary>
     private static Tensor SliceRows(Tensor w, int r0, int r1)
     {
-        int inDim = (int)w.Shape[1];
-        Tensor outT = new(new TensorShape(r1 - r0, inDim), DType.F32);
-        Buffer.MemoryCopy((float*)w.DataPointer + (long)r0 * inDim, (void*)outT.DataPointer,
-            (long)(r1 - r0) * inDim * 4, (long)(r1 - r0) * inDim * 4);
-        return outT;
+        using Tensor rows = w.SliceRows(r0, r1 - r0);
+        return rows.CastTo(DType.F32);
     }
 
     /// <summary>x channels-last <c>[B,T,dim]</c> -> <c>[B,T,dim]</c>.</summary>

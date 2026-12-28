@@ -417,6 +417,7 @@ internal static class SttCatalog
     {
         Language = multilingual && !string.IsNullOrEmpty(request.Language) ? request.Language : null,
         Translate = multilingual && request.Translate,
+        PendingDecodeBytes = request.PendingDecodeBytes,
     };
 
     /// <summary>Whisper / distil-whisper variant → HF repo. Full repo ids pass through; otherwise a size token is matched (with the <c>.en</c> suffix selecting the English-only release: <c>tiny.en</c>, <c>base.en</c>, <c>small.en</c>, <c>medium.en</c>), else a sensible family default.</summary>

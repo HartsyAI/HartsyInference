@@ -7,6 +7,10 @@ namespace HartsyInference.Engine.Services;
 /// <summary>Typed text-to-speech surface, including zero-shot voice cloning from a reference clip.</summary>
 public interface ISpeechService
 {
+    /// <summary>Checks speech inputs and placement before model acquisition without opening a runner.</summary>
+    void Validate(ModelSpec spec, SpeechRequest request) =>
+        throw new NotSupportedException("This speech service does not support preflight validation.");
+
     /// <summary>Synthesizes speech for <paramref name="request"/>.</summary>
     Task<AudioResult> SynthesizeAsync(ModelSpec spec, SpeechRequest request, CancellationToken cancel = default);
 

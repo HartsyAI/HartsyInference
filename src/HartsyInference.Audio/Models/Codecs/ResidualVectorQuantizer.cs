@@ -1,4 +1,3 @@
-using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Audio.Models.Codecs;
@@ -26,8 +25,8 @@ internal sealed unsafe class ResidualVectorQuantizer : IDisposable
     public int Dim { get; }
     public bool L2Normalize { get; }
 
-    private readonly Tensor?[] _codebooks;
-    private bool _ownsCodebooks;
+    private Tensor?[] _codebooks;
+    private List<Tensor> _owned = [];
 
     public ResidualVectorQuantizer(int maxCodebooks, int codebookSize, int dim, bool l2Normalize = false)
     {
@@ -43,19 +42,19 @@ internal sealed unsafe class ResidualVectorQuantizer : IDisposable
 
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix)
     {
-        for (int q = 0; q < MaxCodebooks; q++)
-        {
-            _codebooks[q] = WhisperOps.EnsureF32(w[$"{prefix}.vq.layers.{q}._codebook.embed"]);
-            if ((int)_codebooks[q]!.Shape[0] != CodebookSize || (int)_codebooks[q]!.Shape[1] != Dim)
-                throw new InvalidDataException($"Codebook {q} shape mismatch: expected [{CodebookSize}, {Dim}], got {_codebooks[q]!.Shape}.");
-        }
+        ReplaceCodebooks((q, owned) => CheckpointTensors.RequireF32(w, nameof(ResidualVectorQuantizer),
+            $"{prefix}.vq.layers.{q}._codebook.embed", owned, CodebookSize, Dim));
     }
 
     /// <summary>Loads the first <see cref="MaxCodebooks"/> levels of one stacked table <c>[levels, K, D]</c> (any float
     /// dtype), as Flax and JAX checkpoints store a quantizer, into owned F32 codebooks.</summary>
-    public void LoadStacked(Tensor embedding)
+    public void LoadStacked(Tensor embedding) => LoadStacked(embedding, static level => level.CastTo(DType.F32));
+
+    /// <summary>The copier returns an independent F32 level. Tests can fail a later allocation.</summary>
+    internal void LoadStacked(Tensor embedding, Func<Tensor, Tensor> copyLevel)
     {
         ArgumentNullException.ThrowIfNull(embedding);
+        ArgumentNullException.ThrowIfNull(copyLevel);
         if (embedding.Shape.Rank != 3 || embedding.Shape[0] < MaxCodebooks || embedding.Shape[1] != CodebookSize
             || embedding.Shape[2] != Dim)
         {
@@ -63,12 +62,48 @@ internal sealed unsafe class ResidualVectorQuantizer : IDisposable
                 $"The stacked codebooks are [>= {MaxCodebooks}, {CodebookSize}, {Dim}], not {embedding.Shape}.");
         }
         if (_codebooks[0] is not null) throw new InvalidOperationException("ResidualVectorQuantizer weights are already loaded.");
-        for (int q = 0; q < MaxCodebooks; q++)
+        ReplaceCodebooks((q, owned) =>
         {
             using Tensor rows = embedding.SliceRows(q, 1);
-            _codebooks[q] = rows.CastTo(DType.F32).IntoShape(new TensorShape(CodebookSize, Dim));
+            using Tensor level = rows.Reshape(new TensorShape(CodebookSize, Dim));
+            Tensor copy = copyLevel(level);
+            owned.Add(copy);
+            return copy;
+        });
+    }
+
+    private void ReplaceCodebooks(Func<int, List<Tensor>, Tensor> read)
+    {
+        Tensor?[] next = new Tensor?[MaxCodebooks];
+        List<Tensor> owned = new(MaxCodebooks);
+        bool[] retained = new bool[_owned.Count];
+        try
+        {
+            for (int q = 0; q < MaxCodebooks; q++) next[q] = read(q, owned);
+            // A replacement dictionary can reuse a level or a view of it from EnumerateWeights.
+            for (int i = 0; i < _owned.Count; i++) retained[i] = Retained(_owned[i], next);
         }
-        _ownsCodebooks = true;
+        catch
+        {
+            foreach (Tensor copy in owned) copy.Dispose();
+            throw;
+        }
+        List<Tensor> previous = _owned;
+        _codebooks = next;
+        _owned = owned;
+        for (int i = 0; i < previous.Count; i++)
+        {
+            if (retained[i]) owned.Add(previous[i]);
+            else previous[i].Dispose();
+        }
+
+        static bool Retained(Tensor original, Tensor?[] levels)
+        {
+            foreach (Tensor? level in levels)
+                if (ReferenceEquals(level, original) || level is { OwnsMemory: false } && level.DataPointer == original.DataPointer)
+                    return true;
+            return false;
+        }
     }
 
     /// <summary>Sums the chosen codewords level by level, in level order, for frame-major codes <c>[frames, levels]</c>
@@ -195,18 +230,12 @@ internal sealed unsafe class ResidualVectorQuantizer : IDisposable
         return bestIdx;
     }
 
-    /// <summary>Frees codebooks this instance made (<see cref="LoadStacked"/>); ones borrowed through
-    /// <see cref="LoadWeights"/> stay with their owner.</summary>
+    /// <summary>Frees stacked copies and widened levels. F32 dictionary entries stay with their owner.</summary>
     public void Dispose()
     {
-        if (!_ownsCodebooks)
-            return;
-        _ownsCodebooks = false;
-        for (int q = 0; q < MaxCodebooks; q++)
-        {
-            _codebooks[q]?.Dispose();
-            _codebooks[q] = null;
-        }
+        foreach (Tensor copy in _owned) copy.Dispose();
+        _owned.Clear();
+        Array.Clear(_codebooks);
     }
 
     private static void NormalizeInPlace(Span<float> v)

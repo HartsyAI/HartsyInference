@@ -1,3 +1,4 @@
+using System.Text.Json;
 using HartsyInference.API.Endpoints;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Requests;
@@ -21,10 +22,37 @@ public sealed class NativeMeshRequestTests
 
         MeshRequest request = native.ToMeshRequest();
 
+        Assert.Null(request.Memory);
         Assert.Equal(10, request.Image!.Rgb[0]);
         Assert.Equal([MeshView.Left, MeshView.Back], request.Views!.Select(v => v.View));
         Assert.Equal(30, request.Views![1].Image.Rgb[0]);
         Assert.Equal([255, 255, 0, 255], request.Views![0].Image.Alpha);
+    }
+
+    [Fact]
+    public void JsonMemoryPolicySurvivesBothImageAndViewDecoding()
+    {
+        NativeMeshRequest native = JsonSerializer.Deserialize<NativeMeshRequest>(
+            """
+            {
+              "model": "hunyuan3d-mv",
+              "request": {
+                "memory": { "ramLimit": "16GiB", "ramReserve": "512MiB", "devices": ["cuda:1"], "vramLimit": "8GiB" }
+              }
+            }
+            """, new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        native.ImagePng = Png(10);
+        native.ViewPngs = new Dictionary<string, string> { ["left"] = Png(20) };
+
+        MeshRequest request = native.ToMeshRequest();
+
+        Assert.NotNull(request.Image);
+        Assert.Single(request.Views!);
+        Assert.NotNull(request.Memory);
+        Assert.Equal("16GiB", request.Memory.RamLimit);
+        Assert.Equal("512MiB", request.Memory.RamReserve);
+        Assert.Equal("cuda:1", Assert.Single(request.Memory.Devices!));
+        Assert.Equal("8GiB", request.Memory.VramLimit);
     }
 
     [Theory]

@@ -11,7 +11,7 @@ namespace HartsyInference.Cli.Commands;
 public sealed class MusicCommand : Command<MusicCommand.Settings>
 {
     /// <summary>Options for <c>hartsy music</c>; inherits placement options so multi-GPU layer splits (<c>--lm-shard-gpu</c>) work from the CLI.</summary>
-    public sealed class Settings : PlacementCliSettings
+    public sealed class Settings : MemoryPlacementCliSettings
     {
         /// <summary>The music description.</summary>
         [CommandArgument(0, "[prompt]")]
@@ -248,7 +248,10 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
     /// <summary>The parameters a music command sends to the engine, built from its settings. Internal so a test can check the flag mapping.</summary>
     internal static ParamState BuildParameters(Settings settings)
     {
-        ParamState parameters = new ParamState(Modality.Music) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
+        ParamState parameters = new(Modality.Music)
+        {
+            Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output, Memory = settings.Policy(),
+        };
         PutIfSet(parameters, "duration", settings.Duration);
         PutIfSet(parameters, "seed", settings.Seed);
         parameters.Put("genre", settings.Genre);

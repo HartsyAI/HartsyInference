@@ -55,6 +55,29 @@ public sealed class MaxwellGenerationParityTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void ProjectionLeasesTheBatchDestinationAndScratchExactlyOnce()
+    {
+        using CpuBackend cpu = new();
+        using MaxwellModel model = MaxwellModel.Load(Directory, cpu, new MaxwellLoadOptions { MaxSequenceTokens = 64 });
+        using MaxwellGenerationModel generation = new(model, cpu, 64);
+        const int rows = 3;
+        using Tensor hidden = new(new TensorShape(rows, model.Config.HiddenSize), DType.F32);
+        int calls = 0;
+        using MemoryStream lease = new();
+        model.ReserveCpuProjection = bytes =>
+        {
+            Assert.True(bytes >= (long)rows * model.Config.VocabSize * sizeof(float));
+            ++calls;
+            return lease;
+        };
+        using Tensor output = generation.ProjectLogits(hidden, rows);
+        Assert.Equal(1, calls);
+        Assert.False(lease.CanRead);
+        model.ReserveCpuProjection = _ => throw new OutOfMemoryException("Before destination");
+        Assert.Throws<OutOfMemoryException>(() => generation.ProjectLogits(hidden, rows));
+    }
+
+    [Fact]
     public void SequenceStatesBeyondTheLoadedLimit_AreRefused()
     {
         using MaxwellModel model = MaxwellModel.Load(Directory, new CpuBackend(), new MaxwellLoadOptions { MaxSequenceTokens = 64, ResidentWeights = true });
@@ -63,16 +86,21 @@ public sealed class MaxwellGenerationParityTests(ITestOutputHelper output)
         Assert.Throws<ArgumentOutOfRangeException>(() => generation.CreateSequenceState(new SequenceStateOptions(65)));
     }
 
-    [Fact]
-    public void EstimateSequenceBytes_CountsKeysValuesAndIndexerKeysPerLayer()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EstimateSequenceBytes_CountsKeysValuesAndIndexerKeysPerLayer(bool dense)
     {
-        using MaxwellModel model = MaxwellModel.Load(Directory, new CpuBackend(), new MaxwellLoadOptions { MaxSequenceTokens = 64, ResidentWeights = true });
-        using MaxwellGenerationModel generation = new(model, new CpuBackend(), 64);
+        using CpuBackend cpu = new();
+        using MaxwellModel model = MaxwellModel.Load(Directory, cpu, new MaxwellLoadOptions { MaxSequenceTokens = 64, DeviceDenseAttention = dense });
+        using MaxwellGenerationModel generation = new(model, cpu, 64);
         MaxwellConfig c = model.Config;
 
         long rowFloats = 2L * c.NumKeyValueHeads * c.HeadDim + c.Sparse.IndexerHeadDim;
-        // 20 tokens may double to 40 rows (within the 64-token limit); 100 tokens cannot exceed the 100 rows they need.
-        Assert.Equal(40L * c.NumHiddenLayers * rowFloats * sizeof(float), generation.EstimateSequenceBytes(20));
-        Assert.Equal(100L * c.NumHiddenLayers * rowFloats * sizeof(float), generation.EstimateSequenceBytes(100));
+        long denseFloats = dense ? 2L * c.NumKeyValueHeads * c.HeadDim : 0;
+        // Prefix reuse passes the state capacity. Growth never doubles past it.
+        // The CPU dense tensors grow by concat, not doubling, and never extend beyond position 24.
+        Assert.Equal((20 * rowFloats + 20 * denseFloats) * c.NumHiddenLayers * sizeof(float), generation.EstimateSequenceBytes(20));
+        Assert.Equal((100 * rowFloats + 24 * denseFloats) * c.NumHiddenLayers * sizeof(float), generation.EstimateSequenceBytes(100));
     }
 }

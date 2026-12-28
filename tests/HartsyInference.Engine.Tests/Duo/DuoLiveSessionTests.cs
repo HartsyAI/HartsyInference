@@ -174,6 +174,9 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
         Assert.Equal(("client", 1), (live.Stats().EndReason, fake.Ends));
 
         FakeConversation full = new(chunksPerTurn: 2) { EndAfterTurn = "context_limit" };
+        // The worker may pull once before PushText. An idle poll cannot exhaust a fresh context.
+        Assert.Null(full.Next());
+        Assert.Null(full.EndReason);
         await using DuoLiveSession ending = Live(full, new DuoLiveOptions { ChunkMilliseconds = Tick });
         ending.PushText("hi there");
         List<DuoLiveChunk> all = await Read(ending, 10);
@@ -515,7 +518,7 @@ public sealed class DuoLiveSessionTests(ITestOutputHelper output) : IDisposable
                 }
                 if (_remaining <= 0)
                 {
-                    EndReason ??= EndAfterTurn;
+                    if (_next > 0) EndReason ??= EndAfterTurn;
                     OnIdle?.Invoke();
                     return null;
                 }

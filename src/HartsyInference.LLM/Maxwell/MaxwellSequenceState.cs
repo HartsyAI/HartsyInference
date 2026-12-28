@@ -87,6 +87,67 @@ public sealed class MaxwellSequenceState : IDisposable
         if (UsesDense(startPos, tokens, denseLimit)) DenseLength = startPos + tokens;
     }
 
+    /// <summary>Only new rows beyond the old allocation count as growth. Do not retire unwritten
+    /// capacity from a doubled array, or rows reused after reset. Dense prefixes have no spare rows.</summary>
+    internal long CacheWrites(int layer, int tokens, int denseLimit)
+    {
+        checked
+        {
+            long end = Length + tokens;
+            long kv = end * _kvStride;
+            long written = Math.Max(0, kv - _keys[layer].Length) + Math.Max(0, kv - _values[layer].Length)
+                + Math.Max(0, end * _indexStride - _indexKeys[layer].Length);
+            if (UsesDense(Length, tokens, denseLimit)) written += 2L * tokens * _kvStride;
+            return written * sizeof(float);
+        }
+    }
+
+    /// <summary>Additional CPU bytes for one forward, excluding the caller's hidden destination, weights and FFN scratch.
+    /// The managed caches survive a reset or truncate, so use their allocation lengths rather than the token cursor.</summary>
+    internal long CpuForwardBytes(MaxwellConfig config, int tokens)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(tokens);
+        checked
+        {
+            int length = Length + tokens;
+            bool dense = UsesDense(Length, tokens, config.Sparse.DenseCausalLimit);
+            long hc = config.HcMult, width = config.HiddenSize;
+            // During attention the stream and both layer arrays remain live for the following FFN.
+            // Count one set of post/comb coefficients (native at HcPostMix, managed during attention).
+            long shared = tokens * ((hc + 2) * width + hc + hc * hc);
+            long qkv = tokens * ((long)config.NumAttentionHeads * config.HeadDim + 2L * _kvStride);
+            // Sparse attention still needs index Q after writing the new index K rows.
+            long reserve = qkv + (long)tokens * _indexStride * (dense ? 1 : 1L + config.Sparse.IndexerGroups);
+            long growth = 0, peak = 0;
+            for (int layer = 0; layer < _keys.Length; layer++)
+            {
+                Resize(_keys[layer].Length, _kvStride);
+                Resize(_values[layer].Length, _kvStride);
+                Resize(_indexKeys[layer].Length, _indexStride);
+                peak = Math.Max(peak, growth + reserve);
+                if (!dense) continue;
+
+                // KvCache appends K then V, disposing each previous prefix before the next concat.
+                // During V's copy only one old prefix overlaps the final growth and head-major Q/K/V.
+                growth += 2L * tokens * _kvStride;
+                peak = Math.Max(peak, growth + (long)DenseLength * _kvStride + qkv);
+            }
+
+            // After the last layer's cache append, Expand holds native sub, residual and out together.
+            long expand = tokens * (2 * hc + 1) * width;
+            return (shared + Math.Max(peak, growth + expand)) * sizeof(float);
+
+            void Resize(int current, int stride)
+            {
+                int next = NextLength(current, length, stride, Capacity);
+                if (next == current) return;
+                // Array.Resize allocates a complete replacement before dropping the old array.
+                peak = Math.Max(peak, checked(growth + next + reserve));
+                growth = checked(growth + (next - current));
+            }
+        }
+    }
+
     /// <summary>Makes room for <paramref name="tokens"/> entries in every cache of <paramref name="layer"/> and returns them.</summary>
     internal (float[] Keys, float[] Values, float[] IndexKeys) Reserve(int layer, int tokens)
     {
@@ -111,13 +172,18 @@ public sealed class MaxwellSequenceState : IDisposable
         DenseLength = 0;
     }
 
-    // Doubles, but never past the capacity the state was made for: the caches are sized for the longest sequence at most once.
     private static float[] Grow(float[] cache, int tokens, int stride, int capacity)
     {
-        long needed = (long)tokens * stride;
-        if (cache.Length >= needed) return cache;
-        long next = Math.Max(needed, Math.Min(cache.Length * 2L, (long)capacity * stride));
-        Array.Resize(ref cache, checked((int)next));
+        int next = NextLength(cache.Length, tokens, stride, capacity);
+        if (next != cache.Length) Array.Resize(ref cache, next);
         return cache;
+    }
+
+    // Doubles, but never past the capacity the state was made for: the caches are sized for the longest sequence at most once.
+    private static int NextLength(int current, int tokens, int stride, int capacity)
+    {
+        long needed = (long)tokens * stride;
+        if (current >= needed) return current;
+        return checked((int)Math.Max(needed, Math.Min(current * 2L, (long)capacity * stride)));
     }
 }

@@ -44,45 +44,51 @@ internal static class BarkTtsModel
             string vocabPath = await AudioModelCache.GetAsync(VocabularyRepo(Repo), "vocab.txt", category: "tts", ct: cancel).ConfigureAwait(false);
             (IReadOnlyDictionary<string, Tensor> dict, IDisposable[] loaders) =
                 await AudioCheckpoints.LoadAsync(Repo, "tts", cancel).ConfigureAwait(false);
-            try
-            {
-                BarkConfig config = BarkConfig.Full;
-                BarkCausalStage semantic = new BarkCausalStage(config.Stage, config.SemanticInputVocab, config.SemanticOutputVocab);
-                semantic.LoadWeights(dict, "semantic");
-                BarkCausalStage coarse = new BarkCausalStage(config.Stage, config.CoarseVocab, config.CoarseVocab);
-                coarse.LoadWeights(dict, "coarse_acoustics");
-                BarkFineModel fine = new BarkFineModel(config);
-                fine.LoadWeights(dict, "fine_acoustics");
-
-                Dictionary<string, Tensor> codecRaw = new Dictionary<string, Tensor>(StringComparer.Ordinal);
-                foreach (KeyValuePair<string, Tensor> entry in dict)
-                {
-                    if (entry.Key.StartsWith("codec_model.", StringComparison.Ordinal))
-                    {
-                        codecRaw[entry.Key["codec_model.".Length..]] = entry.Value;
-                    }
-                }
-                EnCodec encodec = new EnCodec(EnCodecConfig.EnCodec24kHz);
-                encodec.LoadWeights(MusicGenCheckpointConverter.ConvertEnCodec(codecRaw));
-
-                BarkPipeline pipeline = new BarkPipeline(config, semantic, coarse, fine, encodec);
-                BertWordPieceTokenizer bert = new BertWordPieceTokenizer(vocabPath, lowerCase: false);
-                Logs.Info("[Audio][Bark] Loaded suno/bark (3-stage GPT + EnCodec 24 kHz).");
-
-                // Keep the checkpoint alive: the F32 stage weights reference its tensors.
-                Session session = new(pipeline, config, bert);
-                return new StreamingTtsRunner(config.SampleRate, session.Synthesize, session.SynthesizeStream, [pipeline, .. loaders]);
-            }
-            catch
-            {
-                foreach (IDisposable loader in loaders)
-                {
-                    loader.Dispose();
-                }
-                throw;
-            }
+            return CreateRunner(vocabPath, dict, loaders);
         },
     };
+
+    /// <summary>Takes ownership of the checkpoint for all three stages and releases it on failure or disposal.</summary>
+    internal static ITtsRunner CreateRunner(string vocabPath, IReadOnlyDictionary<string, Tensor> dict, IDisposable[] loaders)
+    {
+        try
+        {
+            BertWordPieceTokenizer bert = new BertWordPieceTokenizer(vocabPath, lowerCase: false);
+            BarkConfig config = BarkConfig.Full;
+            BarkCausalStage semantic = new BarkCausalStage(config.Stage, config.SemanticInputVocab, config.SemanticOutputVocab);
+            semantic.LoadWeights(dict, "semantic");
+            BarkCausalStage coarse = new BarkCausalStage(config.Stage, config.CoarseVocab, config.CoarseVocab);
+            coarse.LoadWeights(dict, "coarse_acoustics");
+            BarkFineModel fine = new BarkFineModel(config);
+            fine.LoadWeights(dict, "fine_acoustics");
+
+            Dictionary<string, Tensor> codecRaw = new Dictionary<string, Tensor>(StringComparer.Ordinal);
+            foreach (KeyValuePair<string, Tensor> entry in dict)
+            {
+                if (entry.Key.StartsWith("codec_model.", StringComparison.Ordinal))
+                {
+                    codecRaw[entry.Key["codec_model.".Length..]] = entry.Value;
+                }
+            }
+            EnCodec encodec = new EnCodec(EnCodecConfig.EnCodec24kHz);
+            encodec.LoadWeights(MusicGenCheckpointConverter.ConvertEnCodec(codecRaw));
+
+            BarkPipeline pipeline = new BarkPipeline(config, semantic, coarse, fine, encodec);
+            Logs.Info("[Audio][Bark] Loaded suno/bark (3-stage GPT + EnCodec 24 kHz).");
+
+            // Keep the checkpoint alive: the F32 stage weights reference its tensors.
+            Session session = new(pipeline, config, bert);
+            return new StreamingTtsRunner(config.SampleRate, session.Synthesize, session.SynthesizeStream, [pipeline, .. loaders]);
+        }
+        catch
+        {
+            foreach (IDisposable loader in loaders)
+            {
+                loader.Dispose();
+            }
+            throw;
+        }
+    }
 
     private sealed class Session(BarkPipeline pipeline, BarkConfig config, BertWordPieceTokenizer bert)
     {

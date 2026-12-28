@@ -51,10 +51,11 @@ public sealed class RealtimeRouteTests : IAsyncLifetime
     public async Task ASessionTakesFramesAndPromptsAndStreamsItsEvents()
     {
         HttpResponseMessage opened = await _http!.PostAsJsonAsync("/v1/native/realtime/sessions",
-            new { model = "moss-vl-realtime", modelPath = _modelPath, request = new { initialPrompt = "watch", frameQueueSize = 8 } });
+            new { model = "moss-vl-realtime", modelPath = _modelPath, request = new { initialPrompt = "watch", frameQueueSize = 8, memory = new { retention = "unload" } } });
         Assert.Equal(HttpStatusCode.OK, opened.StatusCode);
         string id = (await opened.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sessionId").GetString()!;
         FakeSession session = _text.Sessions.Single();
+        Assert.Equal("unload", session.Request.Memory?.Retention);
         Assert.Equal(("watch", 8), (session.Request.InitialPrompt, session.Request.FrameQueueSize));
 
         string png = Convert.ToBase64String(PngEncoder.Encode(new byte[2 * 2 * 3], 2, 2));

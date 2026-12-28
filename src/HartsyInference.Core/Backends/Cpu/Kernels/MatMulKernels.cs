@@ -6,7 +6,7 @@ namespace HartsyInference.Core.Backends.Cpu.Kernels;
 /// <summary>Provides matrix multiplication CPU compute kernels with SIMD-accelerated inner loops. Supports 2D GEMM and 3D batched matrix multiplication for F32 tensors.</summary>
 public static class MatMulKernels
 {
-    private const int TileSize = 32;
+    internal const int TileSize = 32;
 
     // Held in a field so an inline call allocates no delegate by construction. The C# 11+ compiler also caches a
     // static method-group conversion, but the language permits that rather than requiring it.
@@ -27,7 +27,14 @@ public static class MatMulKernels
         float* pOut = (float*)output.DataPointer;
 
         NativeMemory.Clear(pOut, (nuint)M * (nuint)N * sizeof(float));
+        MultiplyInto(pOut, pA, pB, M, N, K, N);
+    }
 
+    /// <summary>Accumulate into a pre-cleared slice of a row-major output. A convolution
+    /// window has contiguous input columns but a full image between output channels.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    internal static unsafe void MultiplyInto(float* pOut, float* pA, float* pB, int M, int N, int K, long outputStride)
+    {
         // Tiled GEMM, fanned out over (row tile x column tile). Every (i, j) belongs to exactly one such pair,
         // so the split is race-free; the K tiles stay inside a task because they accumulate into the same
         // element. Splitting on both axes rather than on rows alone is what keeps a single-row call — an LLM
@@ -49,7 +56,7 @@ public static class MatMulKernels
                     for (int i = ii; i < iEnd; i++)
                     {
                         float* rowA = pA + (long)i * K;
-                        float* rowOut = pOut + (long)i * N;
+                        float* rowOut = pOut + i * outputStride;
 
                         for (int k = kk; k < kEnd; k++)
                         {

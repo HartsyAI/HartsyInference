@@ -2,9 +2,11 @@ using System.Text.Json;
 using HartsyInference.Cli.Commands;
 using HartsyInference.Cli.Dispatch;
 using HartsyInference.Cli.Infra;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
@@ -131,6 +133,48 @@ public sealed class Da3CliTests : IDisposable
             Assert.Equal(12, camera.GetProperty("worldToCamera").GetArrayLength());
             Assert.Equal(Width * Height, Depth(dir, prefix).Length);
         }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task MemoryPolicyReachesImageAndFolderDispatchBeforeLoading(int views)
+    {
+        const int width = 144, height = 4;
+        string folder = Directory.CreateDirectory(Path.Combine(_folder, "views")).FullName;
+        string input = WriteStripes(Path.Combine("views", "one.png"), width, height, 0);
+        if (views == 2)
+        {
+            WriteStripes(Path.Combine("views", "two.png"), width, height, 37);
+            input = folder;
+        }
+        ModelSpec spec = ModelResolver.Resolve("da3-s", Da3RandomWeights.SmallCheckpoint(), Modality.Vision);
+        using InferenceEngine engine = new("cpu");
+        MemoryPolicy limits = new() { RamLimit = "1MiB", Retention = "unload" };
+        MemoryFit forecast = await engine.MemoryEstimation.AssessAsync(spec,
+            new MemoryEstimateRequest(width, height, Batch: views) { Memory = limits });
+        Assert.Equal(MemoryFitVerdict.Infeasible, forecast.Verdict);
+        Assert.Equal(views, forecast.Host!.Vision!.Views);
+        ParamState parameters = new(Modality.Vision) { Memory = limits };
+        parameters.Put("mode", "depth");
+        HartsyInferenceException refusal = await Assert.ThrowsAnyAsync<HartsyInferenceException>(() =>
+            GenerationDispatch.RunAsync(engine, spec, input, parameters, _folder, quiet: true, CancellationToken.None));
+        Assert.Equal(forecast.Reason, refusal.Message);
+        Assert.Equal(0, engine.VisionInternal.CachedModelCount);
+    }
+
+    [Fact]
+    public async Task MemoryPolicyRefusesUnloadForAnUnsupportedVisionLoader()
+    {
+        string input = WriteStripes("one.png", 144, 4, 0);
+        ModelSpec spec = new() { Requested = "depth-anything", Modality = Modality.Vision };
+        using InferenceEngine engine = new("cpu");
+        ParamState parameters = new(Modality.Vision) { Memory = new VisionCommand.Settings { Retention = "unload" }.Policy() };
+        parameters.Put("mode", "depth");
+        NotSupportedException refusal = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            GenerationDispatch.RunAsync(engine, spec, input, parameters, _folder, quiet: true, CancellationToken.None));
+        Assert.Contains("unload", refusal.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, engine.VisionInternal.CachedModelCount);
     }
 
     // The success path on random SMALL-shaped weights, so it runs on CI: a 144x4 image (504x14 once processed) and a folder of two views come back in their own size.

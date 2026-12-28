@@ -6,6 +6,7 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Diffusion.Prompting;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -76,18 +77,27 @@ public sealed partial class MusicService : IMusicService
         string key = checkpointKey + loadContext.CacheSuffix();
         IReadOnlyDictionary<string, string>? plainNotes = PlainNotes(request);
 
-        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext, FootprintOf(descriptor, request)), ct => FlushOnFailure(throttle, async () =>
+        bool profiled = backend.Device.IsCpu && HasMusicProfile(selector);
+        AudioJob job = Job(key, checkpointKey, loadContext, request, FootprintOf(descriptor, request));
+        return _engine.AudioRuntime.RunWithLoadAsync(backend, job, (ct, _) => FlushOnFailure(throttle, async () =>
         {
             bool resident = _engine.AudioRuntime.Music.IsResident(key);
             StagedProgress staged = new StagedProgress(RunStages(descriptor, request, resident), throttle);
             if (!resident)
                 staged.Report(MusicStageNames.Loading, 0, 1);
-            IMusicRunner runner = await _engine.AudioRuntime.Music
-                .GetOrLoadAsync(key, token => LoadRunner(descriptor, loadContext, selector, token), ct).ConfigureAwait(false);
+            using MusicRun? admission = profiled && !resident ? new MusicRun(_engine, request, ct) : null;
+            MusicLoadContext context = admission is null ? loadContext : loadContext with { BeforeMusicLoad = admission.BeforeLoad };
+            Task<IMusicRunner> Load(CancellationToken token)
+            {
+                Task<IMusicRunner> loading = LoadRunner(descriptor, context, selector, token);
+                return admission is null ? loading : admission.BeforePublishAsync(loading);
+            }
+            IMusicRunner runner = await _engine.AudioRuntime.Music.GetOrLoadAsync(key, Load, ct).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             MusicRequest run = await WithDecoderAsync(descriptor, checkedRequest.DecoderName, request, ct).ConfigureAwait(false);
             return Render(runner, backend, run, staged, ct, key, wavFormat, ignored, scoreWarnings, plainNotes, descriptor.StageSchema);
-        }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
+        }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null,
+            reserveResident: profiled ? ct => ReserveResidentMusic(key, request, ct) : null);
     }
 
     /// <summary>Synthesizes <paramref name="request"/> on the loaded runner and wraps the audio as the result: the one render every music run ends in, with or without the score steps.</summary>
@@ -151,7 +161,7 @@ public sealed partial class MusicService : IMusicService
 
     /// <summary>The one request check behind <see cref="Validate"/>, <see cref="GenerateAsync"/>, <see cref="PlanScoreAsync"/> and <see cref="BudgetAsync"/>: it resolves the
     /// family, its limits and inputs, and the defaults, and opens no backend, loads nothing and logs nothing. <paramref name="scoreWhat"/> is set for a score pass, which a family with no score planning refuses.</summary>
-    private static CheckedRequest Check(ModelSpec spec, MusicRequest request, string? scoreWhat)
+    private CheckedRequest Check(ModelSpec spec, MusicRequest request, string? scoreWhat)
     {
         ArgumentNullException.ThrowIfNull(request);
         // An instrumental song needs no lyrics, and a style is optional too: the steps have words of their own for both.
@@ -178,6 +188,7 @@ public sealed partial class MusicService : IMusicService
         }
         ValidateEditingModes(request);
         IReadOnlyList<string> ignored = MusicRequestValidator.CheckInputs(selector.Id, constraints, request);
+        request = ResolveMemory(selector, request);
         (StageResume? resume, string? decoderName) = CheckStages(spec, selector, constraints, scoreWhat, ref request, ref ignored);
         ScoreSteps steps = resume is null ? MusicScoreSteps.Decide(constraints, request) : ScoreSteps.None;
         if (steps.Instrumental && !steps.Transcribe && !steps.PlansFirst)
@@ -317,7 +328,7 @@ public sealed partial class MusicService : IMusicService
         string key = checkpointKey + loadContext.CacheSuffix();
         ThrottledProgress? throttle = reportsProgress ? new ThrottledProgress(progress ?? new LoggedProgress(LogTag)) : null;
 
-        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), ct => FlushOnFailure(throttle, async () =>
+        return _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext, request), ct => FlushOnFailure(throttle, async () =>
         {
             bool resident = _engine.AudioRuntime.Music.IsResident(key);
             StagedProgress? staged = throttle is null ? null : new StagedProgress(SymbolicStages(resident), throttle);
@@ -341,18 +352,33 @@ public sealed partial class MusicService : IMusicService
         }), cancel, stageBackends: loadContext.ShardStages is { Count: >= 2 } stages ? [.. stages.Select(s => s.Backend)] : null);
     }
 
+    /// <summary>Refuse unsupported constraints before a stage bundle is opened, cover is transcribed
+    /// or secondary backend is constructed. Unrestricted validation does not resolve Auto.</summary>
+    private MusicRequest ResolveMemory(AudioModelSelector selector, MusicRequest request)
+    {
+        if (request.Memory is null && _engine.MemoryPolicy is null) return request;
+        MemoryPolicy memory = _engine.ResolvePrimaryMemory(request.Memory);
+        if (memory.RamLimitBytes is long limit && HasMusicProfile(selector) && !_engine.PrimaryIsGpu)
+            CheckMusicLimit(selector, request, memory, limit);
+        AudioPlacement.Validate(_engine, memory, MusicCatalog.Resolve(selector.Id).SupportsLayerSharding);
+        return request with { Memory = memory };
+    }
+
     /// <summary>The runtime job for <paramref name="key"/>'s runner, its weights sized from what the descriptor's
     /// <paramref name="checkpointKey"/> names before any <c>|</c>: a placed checkpoint file or folder, or a downloaded
     /// repo. A layer-split load spreads its weights over several devices, so the whole checkpoint is no one device's need.</summary>
-    private AudioJob Job(string key, string checkpointKey, MusicLoadContext loadContext, long? footprint = null)
+    private AudioJob Job(string key, string checkpointKey, MusicLoadContext loadContext, MusicRequest request, long? footprint = null)
     {
         if (loadContext.IsSharded)
         {
-            return new AudioJob(_engine.AudioRuntime.Music, key);
+            return new AudioJob(_engine.AudioRuntime.Music, key) { Memory = request.Memory };
         }
         int bar = checkpointKey.IndexOf('|');
         string weights = bar < 0 ? checkpointKey : checkpointKey[..bar];
-        return new AudioJob(_engine.AudioRuntime.Music, key, () => footprint ?? AudioWeightFootprint.Estimate(weights, "music"));
+        return new AudioJob(_engine.AudioRuntime.Music, key, () => footprint ?? AudioWeightFootprint.Estimate(weights, "music"))
+        {
+            Memory = request.Memory,
+        };
     }
 
     /// <summary>Builds the load-time context: single-device Q4_K (byte-identical to pre-placement behavior) unless the engine placement has ≥2 <c>ShardDevices</c>, in which case the big-LM loaders (YuE) get the resolved shard backends and default to un-quantized weights pooled across them.</summary>
@@ -360,6 +386,11 @@ public sealed partial class MusicService : IMusicService
     {
         IReadOnlyList<string> shardDevices = _engine.Placement.ShardDevices;
         bool sharded = supportsLayerSharding && shardDevices.Count >= 2;
+        if (request.Memory is { } memory)
+        {
+            MemoryDevices.ValidateBackend(primary, memory);
+            AudioPlacement.ValidateDevice(memory, primary.Device.IsGpu, sharded);
+        }
         List<(string Selector, IBackend Backend)>? stages = null;
         if (sharded)
         {

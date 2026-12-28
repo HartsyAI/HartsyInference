@@ -13,13 +13,47 @@ internal sealed partial class DeFormerNetwork
 
     private static int Stride(int band) => 1 << (2 * band);
 
-    private Level Encode(float[] input, int level, int channels, int width, int bins, out float[] latent, CancellationToken cancel)
+    private static (int[] Original, int[] Reduced) SplitBands(int bins)
     {
         int low = (int)Math.Ceiling(bins * 0.175);
         int mid = (int)Math.Ceiling(bins * (0.175 + 0.392));
         int[] original = [low, mid - low, bins - mid];
         int[] reduced = new int[3];
         for (int b = 0; b < 3; b++) reduced[b] = (original[b] + Stride(b) - 1) / Stride(b);
+        return (original, reduced);
+    }
+
+    /// <summary>Known host buffers at three distinct high points. The penultimate decoder slot
+    /// still needs the slots and both skips for the final source. GPU paths materialize both
+    /// the joined and transposed arrays on the host, but can keep attention intermediates on device.</summary>
+    internal static long HostWorkspaceBytes(int width, bool cpu)
+    {
+        int first = SplitBands(DeFormerSpectrum.Bins).Reduced.Sum();
+        int second = SplitBands(first).Reduced.Sum();
+        long rows = (long)second * Time;
+        long fine = (long)first * Time * 256;
+        long coarse = rows * width;
+        long skipsAndSlots = fine + (1 + Slots) * coarse;
+        // The original latent is still needed by later rows while projecting the first batch.
+        long expand = coarse + Math.Min(rows, BatchRows) * (1L + Slots) * width;
+        long decoded = (Slots - 2L) * 2 * DeFormerSpectrum.Segment + 2L * Time * Head;
+        long upsample = decoded + 3 * fine; // joined, ToRows transpose and its managed copy
+        long peak = Math.Max(expand, upsample);
+        if (cpu)
+        {
+            // First coarse Fuse holds source, fused, pair and the 13 row equivalents in Attention.
+            long pairs = Math.Min(second, FusionBatch) * 2L * Time;
+            long attention = decoded + 2 * coarse + 14 * pairs * width;
+            peak = Math.Max(peak, attention);
+        }
+        return checked(sizeof(float) * (skipsAndSlots + peak));
+    }
+
+    private static int FusionBatch => Math.Max(1, BatchRows / (2 * Time));
+
+    private Level Encode(float[] input, int level, int channels, int width, int bins, out float[] latent, CancellationToken cancel)
+    {
+        (int[] original, int[] reduced) = SplitBands(bins);
         int total = reduced.Sum();
         using Tensor skip = new(new TensorShape(1, width, total, Time), DType.F32);
         int src = 0;
@@ -108,7 +142,7 @@ internal sealed partial class DeFormerNetwork
 
     private float[] Fuse(float[] source, Level level, int index, int width, Positions positions, CancellationToken cancel)
     {
-        int size = Math.Max(1, BatchRows / (2 * Time));
+        int size = FusionBatch;
         string name = $"fusions.{index}";
         int line = width * Time;
         float[] fused = new float[source.Length];

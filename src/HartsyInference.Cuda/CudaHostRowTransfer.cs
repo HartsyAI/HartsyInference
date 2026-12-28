@@ -12,6 +12,7 @@ internal sealed class CudaHostRowTransfer : IHostRowTransfer
     private readonly CudaContext _context;
     private readonly nint _computeStream;
     private readonly nint _uploadStream;
+    private readonly UploadFence _uploadFence;
     private readonly GpuTransferHelper.State _state;
     private readonly BackendHostRowTransfer _ops;
 
@@ -25,6 +26,7 @@ internal sealed class CudaHostRowTransfer : IHostRowTransfer
         _context = context;
         _computeStream = computeStream;
         _uploadStream = uploadStream;
+        _uploadFence = new UploadFence(uploadStream, Record, static stream => CudaDriverApi.cuStreamSynchronize(stream).ThrowOnError());
         _state = state;
         _ops = new BackendHostRowTransfer(backend);
     }
@@ -41,6 +43,7 @@ internal sealed class CudaHostRowTransfer : IHostRowTransfer
     public void FreePinned(nint host)
     {
         Enter();
+        _uploadFence.DrainIfNeeded();
         CudaDriverApi.cuMemFreeHost(host).ThrowOnError();
     }
 
@@ -81,16 +84,17 @@ internal sealed class CudaHostRowTransfer : IHostRowTransfer
         }
         finally
         {
-            CudaDriverApi.cuEventDestroy(queued);
+            CudaDriverApi.cuEventDestroy(queued).ThrowOnError();
         }
         CudaDriverApi.cuMemcpyHtoDAsync(destination, host, bytes, _uploadStream).ThrowOnError();
-        return new HostTransferToken(Record(_uploadStream));
+        return _uploadFence.AfterCopy();
     }
 
     /// <inheritdoc/>
     public HostTransferToken Fence()
     {
         Enter();
+        _uploadFence.DrainIfNeeded();
         return new HostTransferToken(Record(_computeStream));
     }
 
@@ -100,14 +104,8 @@ internal sealed class CudaHostRowTransfer : IHostRowTransfer
         if (token.IsNone)
             return;
         Enter();
-        try
-        {
-            CudaDriverApi.cuStreamWaitEvent(_computeStream, token.Handle, CudaDriverApi.CU_EVENT_WAIT_DEFAULT).ThrowOnError();
-        }
-        finally
-        {
-            CudaDriverApi.cuEventDestroy(token.Handle);
-        }
+        CudaDriverApi.cuStreamWaitEvent(_computeStream, token.Handle, CudaDriverApi.CU_EVENT_WAIT_DEFAULT).ThrowOnError();
+        CudaDriverApi.cuEventDestroy(token.Handle).ThrowOnError();
     }
 
     /// <inheritdoc/>
@@ -116,14 +114,8 @@ internal sealed class CudaHostRowTransfer : IHostRowTransfer
         if (token.IsNone)
             return;
         Enter();
-        try
-        {
-            CudaDriverApi.cuEventSynchronize(token.Handle).ThrowOnError();
-        }
-        finally
-        {
-            CudaDriverApi.cuEventDestroy(token.Handle);
-        }
+        CudaDriverApi.cuEventSynchronize(token.Handle).ThrowOnError();
+        CudaDriverApi.cuEventDestroy(token.Handle).ThrowOnError();
     }
 
     /// <inheritdoc/>
@@ -146,10 +138,46 @@ internal sealed class CudaHostRowTransfer : IHostRowTransfer
         }
         catch
         {
-            CudaDriverApi.cuEventDestroy(handle);
+            CudaDriverApi.cuEventDestroy(handle).ThrowOnError();
             throw;
         }
         return handle;
+    }
+
+    /// <summary>A queued upload needs either a completion token or a successful drain before its host rows can be freed.</summary>
+    internal sealed class UploadFence(nint stream, Func<nint, nint> record, Action<nint> synchronize)
+    {
+        private int _failed, _drained;
+
+        internal HostTransferToken AfterCopy()
+        {
+            try
+            {
+                return new HostTransferToken(record(stream));
+            }
+            catch (Exception failure)
+            {
+                Interlocked.Increment(ref _failed);
+                try
+                {
+                    DrainIfNeeded();
+                }
+                catch (Exception drain)
+                {
+                    throw new AggregateException("CUDA row upload could neither be fenced nor drained.", failure, drain);
+                }
+                throw;
+            }
+        }
+
+        /// <summary>A failed drain stays pending for the frame cache's teardown fence.</summary>
+        internal void DrainIfNeeded()
+        {
+            int failed = Volatile.Read(ref _failed);
+            if (failed == Volatile.Read(ref _drained)) return;
+            synchronize(stream);
+            Volatile.Write(ref _drained, failed);
+        }
     }
 
     /// <summary>Binds this backend's transfer state and context to the calling thread, as the streaming cache does.</summary>

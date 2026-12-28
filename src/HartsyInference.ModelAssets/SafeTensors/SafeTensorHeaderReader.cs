@@ -27,6 +27,18 @@ public static class SafeTensorHeaderReader
             throw new FileNotFoundException($"Safetensors file not found: {path}", path);
 
         using SafeFileHandle handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return Read(handle, path, maxHeaderBytes, verifyByteLength);
+    }
+
+    /// <summary>Inspect an already opened file without closing it or moving its read position.</summary>
+    internal static SafeTensorHeader Read(FileStream source, long maxHeaderBytes = DefaultMaxHeaderBytes, bool verifyByteLength = true)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        return Read(source.SafeFileHandle, source.Name, maxHeaderBytes, verifyByteLength);
+    }
+
+    private static SafeTensorHeader Read(SafeFileHandle handle, string path, long maxHeaderBytes, bool verifyByteLength)
+    {
         long fileLength = RandomAccess.GetLength(handle);
         if (fileLength < 8)
             throw new HartsyInferenceException($"Safetensors file '{path}' is {fileLength} bytes, too small for a header.");
@@ -122,8 +134,11 @@ public static class SafeTensorHeaderReader
         };
     }
 
-    private static Dictionary<string, string> ReadMetadata(JsonElement element, string path)
+    private static Dictionary<string, string>? ReadMetadata(JsonElement element, string path)
     {
+        // The reference reader treats a null optional map (as in SpectroStream's encoder state) as absent.
+        if (element.ValueKind == JsonValueKind.Null)
+            return null;
         if (element.ValueKind != JsonValueKind.Object)
             throw new HartsyInferenceException($"Safetensors header of '{path}': __metadata__ is not an object.");
         Dictionary<string, string> metadata = [];

@@ -2,33 +2,36 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Runtime;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Services;
 
-/// <summary>The steps the vision-language models that load on one device (MOSS-VL, Unlimited-SVG) share: no stage backends left over, a backend built for
-/// the first listed device, and the slot's scheduler and placement state cleared once the model is in.</summary>
+/// <summary>Backend reuse for one-device loads and the shared MOSS-VL and Unlimited-SVG load steps.</summary>
 public sealed partial class TextService
 {
-    /// <summary>The backend a one-device vision-language load builds on: stage backends of the previous model are disposed, and a composite device key
-    /// ("cuda:0+cuda:1") is cut to its first device with a warning, since these models have no layer split and a composite key passed whole would land on ordinal 0 unannounced.</summary>
-    /// <param name="deviceKey">The slot's device key; replaced by the first device when it named a split.</param>
-    /// <param name="modelName">The model's name for the warning.</param>
-    private IBackend BackendForSingleDeviceLoad(TextDeviceSlot slot, ref string deviceKey, TextRequest request, string modelName)
+    /// <summary>Called after unloading the previous model. A split can leave its last stage in the slot, and
+    /// a host-only directory can leave a CPU backend in a GPU slot. Neither can serve a different device.</summary>
+    internal static void RetireMismatchedBackend(TextDeviceSlot slot, string deviceKey)
     {
-        if (slot.ExtraStageBackends is not null)
+        if (slot.ExtraStageBackends is not null || slot.Backend is { } backend && backend.Device.ToString() != deviceKey)
             DisposeStageBackends(slot);
-        string buildSelector = string.IsNullOrWhiteSpace(request.Device) ? PrimaryDeviceKey() : request.Device.Trim().ToLowerInvariant();
-        string[] shardDevices = ResolveShardDevices(deviceKey);
-        if (shardDevices.Length >= 2)
-        {
-            Logs.Warning($"[TextService] '{deviceKey}' requests a {shardDevices.Length}-way split, but {modelName} loads on one device. "
-                + $"Loading on '{shardDevices[0]}' only; the rest of the device list is ignored.");
-            deviceKey = shardDevices[0];
-            buildSelector = shardDevices[0];
-        }
+    }
 
-        IBackend backend = slot.Backend ??= CreateBackendFor(buildSelector);
+    private IBackend SingleDeviceBackend(TextDeviceSlot slot, string deviceKey)
+    {
+        if (deviceKey.Contains('+')) throw new NotSupportedException("This model requires a single device.");
+        RetireMismatchedBackend(slot, deviceKey);
+        return slot.Backend ??= CreateBackendFor(deviceKey);
+    }
+
+    /// <summary>The selector has been resolved before taking the slot and its device gate.</summary>
+    private IBackend BackendForSingleDeviceLoad(TextDeviceSlot slot, string deviceKey, TextRequest request, string modelName)
+    {
+        if (ResolveShardDevices(deviceKey).Length >= 2)
+            Logs.Warning($"[TextService] {modelName} loads on one device. Using '{deviceKey}' only.");
+        IBackend backend = SingleDeviceBackend(slot, deviceKey);
+        if (request.Memory is { } memory) MemoryDevices.ValidateBackend(backend, memory);
         ApplyCacheWeightCastsOverride(slot, request, [backend]);
         return backend;
     }

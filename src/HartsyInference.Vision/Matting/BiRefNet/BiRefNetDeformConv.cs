@@ -1,7 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Vision.Annotators;
 
 namespace HartsyInference.Vision.Matting.BiRefNet;
 
@@ -23,13 +22,16 @@ internal sealed class BiRefNetDeformConv(int kernel, int pad, long maxPassElemen
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, BiRefNetWeights weights)
     {
         _offsetW = weights.Take(w[$"{prefix}.atrous_conv.offset_conv.weight"]);
-        _offsetB = weights.Own(TapPositions(w[$"{prefix}.atrous_conv.offset_conv.bias"]));
+        Tensor offsets = w[$"{prefix}.atrous_conv.offset_conv.bias"];
+        if (offsets.ElementCount != 2L * kernel * kernel)
+            throw new InvalidDataException($"Invalid BiRefNet offset count for {prefix}.");
+        _offsetB = weights.Transform(offsets, offsets.Shape, TapPositions, widenFirst: true);
         _modulatorW = weights.Take(w[$"{prefix}.atrous_conv.modulator_conv.weight"]);
         _modulatorB = weights.Take(w[$"{prefix}.atrous_conv.modulator_conv.bias"]);
-        (Tensor regular, _contractB) = ConvBnFold.Fold(w, $"{prefix}.atrous_conv.regular_conv", $"{prefix}.bn", BatchNormEps);
         // Channel c · kernel² + tap of the stacked samples is the regular kernel's element (c, tap).
-        _contractW = regular.IntoShape(new TensorShape(regular.Shape[0], regular.Shape[1] * kernel * kernel, 1, 1));
-        weights.Own(_contractW); weights.Own(_contractB);
+        TensorShape regular = w[$"{prefix}.atrous_conv.regular_conv.weight"].Shape;
+        (_contractW, _contractB) = weights.Fold(w, $"{prefix}.atrous_conv.regular_conv", $"{prefix}.bn", BatchNormEps,
+            new TensorShape(regular[0], checked(regular[1] * kernel * kernel), 1, 1));
     }
 
     /// <summary>Runs the layer on <paramref name="x"/> <c>[1,C,H,W]</c>; returns <c>[1,OC,H,W]</c>.</summary>

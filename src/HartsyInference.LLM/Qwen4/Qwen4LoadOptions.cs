@@ -15,10 +15,17 @@ public sealed record Qwen4LoadOptions
     /// weights still upload on first use. The device budget is checked either way.</summary>
     public bool PreloadExperts { get; init; }
 
+    /// <summary>Allow an optional gather table on the first stage when it was included in the placement budget.</summary>
+    public bool AllowDeviceEmbedding { get; init; } = true;
+
     /// <summary>Per-stage flags aligned to the placement's stages: a true stage keeps only its non-expert weights in
     /// the resident budget — its routed experts are governed by the <c>MoeExpertOffload</c> the caller attaches after the
     /// load, which holds what fits on the device and runs the rest on the host. Null means no stage offloads.</summary>
     public IReadOnlyList<bool>? OffloadedStages { get; init; }
+
+    /// <summary>On an offloaded stage, run misses on the CPU even for prefill. Resident experts keep running on the device,
+    /// and only admissions within the expert cache budget can upload weights.</summary>
+    public bool HostExpertMissesOnly { get; init; }
 
     /// <summary>Tokens each new state's attention caches are allocated for up front (<see cref="Qwen4Model.ReservedContextTokens"/>); the
     /// load charges them to each stage's budget and to the expert-cache budget. 0 starts the caches small and grows them by doubling.</summary>

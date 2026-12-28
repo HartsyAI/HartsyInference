@@ -155,10 +155,11 @@ public sealed class GgufModelLoader : IDisposable
         if (targetDtype != DType.F32 && targetDtype != DType.F16)
             throw new ArgumentException("LoadDequantized supports F32 or F16 only.", nameof(targetDtype));
 
+        Dictionary<string, Tensor> output = new(StringComparer.Ordinal);
         LoadedGgufModel raw = Load(path);
         try
         {
-            Dictionary<string, Tensor> output = new(StringComparer.Ordinal);
+            output.EnsureCapacity(raw.Weights.Count);
             int quantized = 0, passthrough = 0;
             foreach (KeyValuePair<string, Tensor> kv in raw.Weights)
             {
@@ -184,6 +185,8 @@ public sealed class GgufModelLoader : IDisposable
         }
         catch
         {
+            // CastTo also copies a matching dtype. Only raw.Weights borrows the mapping.
+            foreach (Tensor tensor in output.Values) tensor.Dispose();
             raw.Dispose();
             throw;
         }

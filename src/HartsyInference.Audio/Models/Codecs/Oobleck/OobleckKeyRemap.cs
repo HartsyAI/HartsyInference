@@ -11,11 +11,15 @@ namespace HartsyInference.Audio.Models.Codecs.Oobleck;
 /// <see cref="OobleckVae.LoadWeights"/>.</remarks>
 public static class OobleckKeyRemap
 {
-    public static Dictionary<string, Tensor> ToFlatSequentialLayout(IReadOnlyDictionary<string, Tensor> named, OobleckConfig cfg)
+    public static Dictionary<string, Tensor> ToFlatSequentialLayout(IReadOnlyDictionary<string, Tensor> named, OobleckConfig cfg) =>
+        ToFlatSequentialLayout<Tensor>(named, cfg);
+
+    /// <summary>Use the same routing for header inventories as for loaded tensors.</summary>
+    internal static Dictionary<string, T> ToFlatSequentialLayout<T>(IReadOnlyDictionary<string, T> named, OobleckConfig cfg)
     {
         int stages = cfg.DownsamplingRatios.Length;
-        Dictionary<string, Tensor> flat = new(named.Count);
-        foreach ((string key, Tensor value) in named)
+        Dictionary<string, T> flat = new(named.Count);
+        foreach ((string key, T value) in named)
             flat[MapKey(key, stages) ?? key] = value;
         return flat;
     }

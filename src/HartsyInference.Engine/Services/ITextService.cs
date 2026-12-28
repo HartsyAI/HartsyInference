@@ -21,6 +21,12 @@ public interface ITextService
     /// <summary>Frees the model resident on <paramref name="device"/> (every device when null), releasing its device and host memory and the slot's backend. Waits for any in-flight generation on the slot rather than racing it. Safe when nothing is loaded; returns whether anything was actually freed.</summary>
     bool Unload(string? device = null);
 
+    /// <summary>Best-effort host pressure relief before a request. Returns the number of idle models released
+    /// while measured free physical RAM is below <paramref name="minimumAvailableBytes"/>. Zero disables the
+    /// check. Preserves the specified checkpoint, explicit keep policies, deployments and scheduler slots.
+    /// Never waits for active work or cancels a queue. A missing reading stops reclamation.</summary>
+    int ReleaseIdleModels(long minimumAvailableBytes, string? preserveModelPath = null, CancellationToken cancel = default) => 0;
+
     /// <summary>Returns cached-but-unused device memory (activation/workspace pool slack retained under
     /// <c>vram.mempoolKeep</c>) to the driver for <paramref name="device"/> (every loaded device when null),
     /// without unloading weights. Best-effort and non-blocking: a slot mid-generation is skipped rather than

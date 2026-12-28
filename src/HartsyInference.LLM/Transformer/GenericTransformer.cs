@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Decode;
 using HartsyInference.Core.Backends.Gating;
+using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Configuration;
@@ -29,6 +30,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     // sliding window in some layer (the per-layer test is the one every call site uses), and an attention logit soft-cap.
     private readonly bool _usesLocalWindow;
     private readonly bool _usesWindowOrSoftcap;
+    private HashSet<Tensor>? _ownedHeadlessCopies;
     private Tensor? _embed;
     private Tensor? _posEmbed;   // GPT-2/StarCoder absolute position table [maxPos, hidden] (host gather); null otherwise
     private Tensor? _embedNorm, _embedNormBias;   // BLOOM word-embedding LayerNorm (applied before the first block)
@@ -76,12 +78,16 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     public TransformerConfig Config => _cfg;
 
     /// <summary>Creates the transformer for the given architecture (weights loaded separately).</summary>
-    public GenericTransformer(TransformerConfig cfg)
+    public GenericTransformer(TransformerConfig cfg) : this(cfg, skipProjectionFusion: false) { }
+
+    /// <summary>The profiled CPU loader can keep the original F32 projections without also
+    /// allocating concatenated copies. A checkpoint's own fused weights remain intact.</summary>
+    internal GenericTransformer(TransformerConfig cfg, bool skipProjectionFusion)
     {
         RefuseCompressedKvLayers(cfg);
         _cfg = cfg;
         _layers = new Layer[cfg.NumLayers];
-        for (int i = 0; i < cfg.NumLayers; i++) _layers[i] = new Layer(cfg);
+        for (int i = 0; i < cfg.NumLayers; i++) _layers[i] = new Layer(cfg, skipProjectionFusion);
         _usesLocalWindow = cfg.SlidingWindow > 0 && Enumerable.Range(0, cfg.NumLayers).Any(i => !cfg.IsGlobalLayer(i));
         _usesWindowOrSoftcap = _usesLocalWindow || cfg.AttnLogitSoftcap > 0f;
     }
@@ -125,8 +131,34 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     /// <see cref="ProjectionOps.Fusable"/>.</summary>
     private static bool Fusable(params Tensor?[] parts) => ProjectionOps.Fusable(parts);
 
-    /// <summary>Concatenates weight (<c>[N,K]</c>) or bias (<c>[N]</c>) tensors along dim 0 (output rows) via a plain byte-level copy — correct for any dtype, including block-quantized formats, since a GGUF/our quant block never spans two output rows. Load-time only, used to fuse separate Q/K/V or gate/up projections into a single larger GEMV dispatch. All parts must share dtype and (for 2D) K.</summary>
-    private static Tensor ConcatRows(params Tensor[] parts) => ProjectionOps.ConcatRows(parts);
+    /// <summary>Record only new storage for GGUF rollback or an owned headless load.
+    /// A mapped input, a row view or a previously converted weight keeps its original owner.</summary>
+    private readonly struct WeightLoad(HashSet<Tensor>? rollback)
+    {
+        internal Tensor Own(Tensor copy)
+        {
+            try
+            {
+                rollback?.Add(copy);
+                return copy;
+            }
+            catch
+            {
+                copy.Dispose();
+                throw;
+            }
+        }
+
+        internal Tensor F32(Tensor source) => Norm(source, addOne: false);
+
+        internal Tensor Norm(Tensor source, bool addOne)
+        {
+            Tensor result = LoadNorm(source, addOne);
+            return ReferenceEquals(result, source) ? result : Own(result);
+        }
+
+        internal Tensor ConcatRows(params Tensor[] parts) => Own(ProjectionOps.ConcatRows(parts));
+    }
 
     /// <summary>Loads an RMSNorm weight to F32, optionally baking Gemma's <c>(1 + weight)</c> offset into a fresh tensor so the runtime norm op is the standard one and no borrowed GGUF mmap/cached weight is mutated in place.</summary>
     private static Tensor LoadNorm(Tensor t, bool addOne) => NormWeights.Load(t, addOne);
@@ -149,8 +181,8 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     }
 
     /// <summary>Loads a LayerNorm bias (F32) under <paramref name="key"/>, or a zeroed length-<paramref name="n"/> vector when the checkpoint ships none (Cohere has no norm bias; StableLM/GPT-2-lineage do).</summary>
-    private static Tensor LoadBiasOrZero(IReadOnlyDictionary<string, Tensor> w, string key, int n)
-        => w.TryGetValue(key, out Tensor? b) ? EnsureF32(b) : ZeroBias(n);
+    private static Tensor LoadBiasOrZero(IReadOnlyDictionary<string, Tensor> w, string key, int n, WeightLoad load = default)
+        => w.TryGetValue(key, out Tensor? b) ? load.F32(b) : load.Own(ZeroBias(n));
 
     /// <summary>A zeroed tensor of the given shape (used to pad MLA's value heads up to the q/k head dim so the shared FlashAttention kernel, which assumes equal k/v dims, can be reused).</summary>
     private static Tensor ZeroTensor(TensorShape shape)
@@ -179,10 +211,14 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
 
     /// <summary>Loads weights from an HF-style key dict; <paramref name="prefix"/> is everything up to (not including) <c>embed_tokens</c> (e.g. <c>"model"</c> for a standalone checkpoint).</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, string? lmHeadKey = null)
+        => LoadWeightsCore(w, prefix, lmHeadKey, rollback: null);
+
+    internal void LoadWeightsCore(IReadOnlyDictionary<string, Tensor> w, string prefix, string? lmHeadKey, HashSet<Tensor>? rollback)
     {
         ThrowIfDisposed();
+        WeightLoad load = new(rollback);
         Tensor embedRaw = w[$"{prefix}.embed_tokens.weight"];
-        _embed = EnsureF32(embedRaw);
+        _embed = load.F32(embedRaw);
         // Keep the raw (quantized OR 16-bit-float) tied embed for the lm_head so the decode projection runs the
         // fused GEMV over the native weight instead of a full-size F32 GEMM. For a large vocab this is the decode
         // bottleneck: Orpheus's 156,940×3072 head was 221 ms/token (~90% of decode) as an F32 GEMM vs ~a few ms
@@ -193,22 +229,22 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             _embedGatherQuant = embedRaw;
         // An untied quantized table is staged from the host row instead of uploaded for the gather (the Qwen2.5 Q5_0 table is 89 MiB).
         _embedRowsStaged = !_cfg.TieWordEmbeddings && embedRaw.DType.IsQuantized;
-        if (_cfg.AbsolutePositionEmbeddings) _posEmbed = EnsureF32(w[$"{prefix}.embed_positions.weight"]);
+        if (_cfg.AbsolutePositionEmbeddings) _posEmbed = load.F32(w[$"{prefix}.embed_positions.weight"]);
         if (_cfg.EmbeddingLayerNorm)
         {
-            _embedNorm = EnsureF32(w[$"{prefix}.embed_norm.weight"]);
-            _embedNormBias = EnsureF32(w[$"{prefix}.embed_norm.bias"]);
+            _embedNorm = load.F32(w[$"{prefix}.embed_norm.weight"]);
+            _embedNormBias = load.F32(w[$"{prefix}.embed_norm.bias"]);
         }
-        _finalNorm = LoadNorm(w[$"{prefix}.norm.weight"], _cfg.RmsNormAddOne);
-        if (_cfg.UseLayerNorm) _finalNormBias = LoadBiasOrZero(w, $"{prefix}.norm.bias", _cfg.HiddenSize);
+        _finalNorm = load.Norm(w[$"{prefix}.norm.weight"], _cfg.RmsNormAddOne);
+        if (_cfg.UseLayerNorm) _finalNormBias = LoadBiasOrZero(w, $"{prefix}.norm.bias", _cfg.HiddenSize, load);
         if (_cfg.PerLayerEmbeddingDim > 0)
         {
             _perLayerTokEmbdRaw = w[$"{prefix}.per_layer_token_embd.weight"];
-            _perLayerTokEmbd = EnsureF32(_perLayerTokEmbdRaw);
+            _perLayerTokEmbd = load.F32(_perLayerTokEmbdRaw);
             _perLayerModelProj = w[$"{prefix}.per_layer_model_proj.weight"];
-            _perLayerProjNorm = LoadNorm(w[$"{prefix}.per_layer_proj_norm.weight"], addOne: false);
+            _perLayerProjNorm = load.Norm(w[$"{prefix}.per_layer_proj_norm.weight"], addOne: false);
         }
-        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(w, $"{prefix}.layers.{i}", i);
+        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(w, $"{prefix}.layers.{i}", i, load);
         // lm_head stays in its loaded dtype (quant kept for the dequant/fused matmul path); the matmul backend
         // handles quantized weights. Only the embed table is forced to F32 (host gather).
         if (!_cfg.TieWordEmbeddings) _lmHead = w[lmHeadKey ?? "lm_head.weight"];
@@ -230,22 +266,36 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
 
     /// <summary>Loads a headless transformer body — decoder layers + final RMSNorm only, no <c>embed_tokens</c>/<c>lm_head</c> — used when an outer model owns the embedding table(s) and output head(s) and drives the body via <see cref="ForwardEmbeds"/> (e.g. Sesame CSM, Kyutai, Qwen3-TTS). Do not call <see cref="Forward"/> or <see cref="ProjectLogits"/> on a headless instance.</summary>
     public void LoadWeightsHeadless(IReadOnlyDictionary<string, Tensor> w, string prefix)
-    {
-        ThrowIfDisposed();
-        _finalNorm = LoadNorm(w[$"{prefix}.norm.weight"], _cfg.RmsNormAddOne);
-        if (_cfg.UseLayerNorm) _finalNormBias = LoadBiasOrZero(w, $"{prefix}.norm.bias", _cfg.HiddenSize);
-        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(w, $"{prefix}.layers.{i}", i);
-    }
+        => LoadHeadlessCore(w, prefix, includeEmbedding: false, default);
 
     /// <summary>Loads <c>embed_tokens</c> + decoder layers + final norm — no <c>lm_head</c>. For a sub-stack whose output is consumed by something other than a vocabulary projection (VibeVoice-Realtime's 20-layer TTS backbone: its last hidden state feeds a diffusion head and a binary EOS classifier, never a <c>lm_head</c>). Same idea as <see cref="LoadWeightsNoFinalNorm"/> one tensor over.</summary>
     public void LoadWeightsNoLmHead(IReadOnlyDictionary<string, Tensor> w, string prefix)
+        => LoadHeadlessCore(w, prefix, includeEmbedding: true, default);
+
+    /// <summary>Builds a headless stack that owns its casts and fusion buffers. The caller retains all input tensors.</summary>
+    internal static GenericTransformer LoadOwnedHeadless(TransformerConfig config, IReadOnlyDictionary<string, Tensor> weights,
+        string prefix, bool includeEmbedding)
+    {
+        GenericTransformer model = new(config) { _ownedHeadlessCopies = new(ReferenceEqualityComparer.Instance) };
+        try
+        {
+            model.LoadHeadlessCore(weights, prefix, includeEmbedding, new WeightLoad(model._ownedHeadlessCopies));
+            return model;
+        }
+        catch
+        {
+            model.Dispose();
+            throw;
+        }
+    }
+
+    private void LoadHeadlessCore(IReadOnlyDictionary<string, Tensor> w, string prefix, bool includeEmbedding, WeightLoad load)
     {
         ThrowIfDisposed();
-        Tensor embedRaw = w[$"{prefix}.embed_tokens.weight"];
-        _embed = EnsureF32(embedRaw);
-        _finalNorm = LoadNorm(w[$"{prefix}.norm.weight"], _cfg.RmsNormAddOne);
-        if (_cfg.UseLayerNorm) _finalNormBias = LoadBiasOrZero(w, $"{prefix}.norm.bias", _cfg.HiddenSize);
-        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(w, $"{prefix}.layers.{i}", i);
+        if (includeEmbedding) _embed = load.F32(w[$"{prefix}.embed_tokens.weight"]);
+        _finalNorm = load.Norm(w[$"{prefix}.norm.weight"], _cfg.RmsNormAddOne);
+        if (_cfg.UseLayerNorm) _finalNormBias = LoadBiasOrZero(w, $"{prefix}.norm.bias", _cfg.HiddenSize, load);
+        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(w, $"{prefix}.layers.{i}", i, load);
     }
 
     /// <summary>Loads <c>embed_tokens</c> + decoder layers only — no final norm, no <c>lm_head</c>. For a sub-stack genuinely trained without a final norm (VibeVoice-Realtime's 4-layer text encoder, whose checkpoint has no <c>norm.weight</c> key at all — its reference implementation runs it through <c>nn.Identity()</c>). Always call <see cref="ForwardEmbeds"/> with <c>applyFinalNorm: false</c> on an instance loaded this way, since <see cref="_finalNorm"/> stays null.</summary>
@@ -1392,6 +1442,12 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         _embed = null; _posEmbed = null; _embedNorm = null; _embedNormBias = null; _finalNorm = null; _lmHead = null; _lmHeadQuant = null; _embedGatherQuant = null;
         _perLayerTokEmbd = null; _perLayerModelProj = null; _perLayerProjNorm = null;
         _graphDecodeEmbedScaled?.Dispose(); _graphDecodeEmbedScaled = null;
+        foreach (Layer layer in _layers) layer.ReleaseMoeCopies();
+        if (_ownedHeadlessCopies is not null)
+        {
+            foreach (Tensor copy in _ownedHeadlessCopies) copy.Dispose();
+            _ownedHeadlessCopies = null;
+        }
         if (_embedRowScratch is not null) { NativeMemory.AlignedFree(_embedRowScratch); _embedRowScratch = null; }
     }
 
@@ -1468,9 +1524,23 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         // per-channel alpha/beta, and the ones the input-scaled post-FFN norm normalizes with.
         private Tensor? _attnGateW, _headNormOnes, _attnAlpha, _attnBeta, _ffnAlpha, _ffnBeta, _postFfnOnes;
 
-        public Layer(TransformerConfig cfg) => _cfg = cfg;
+        private readonly bool _skipProjectionFusion;
+        private List<Tensor>? _ownedMoeCopies;
 
-        public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, int layerIndex)
+        internal void ReleaseMoeCopies()
+        {
+            if (_ownedMoeCopies is null) return;
+            foreach (Tensor tensor in _ownedMoeCopies) tensor.Dispose();
+            _ownedMoeCopies.Clear();
+        }
+
+        public Layer(TransformerConfig cfg, bool skipProjectionFusion)
+        {
+            _cfg = cfg;
+            _skipProjectionFusion = skipProjectionFusion;
+        }
+
+        public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, int layerIndex, WeightLoad load = default)
         {
             // Norms and biases are forced to F32; projection weights keep their loaded dtype (quant or float)
             // so the matmul backend can dequant-on-the-fly (or run a fused quantized GEMV) without an F32 copy.
@@ -1500,13 +1570,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             {
                 // OLMo-2: no input / pre-FFN norm. The attention and FFN outputs are each RMSNorm'd before being
                 // added to the residual (post_attention_norm / post_ffw_norm, mapped to the sandwich-norm slots).
-                _postAttnNorm = LoadNorm(w[$"{prefix}.post_attention_layernorm.weight"], addOne);
-                _postFfnNorm = LoadNorm(w[$"{prefix}.post_feedforward_layernorm.weight"], addOne);
+                _postAttnNorm = load.Norm(w[$"{prefix}.post_attention_layernorm.weight"], addOne);
+                _postFfnNorm = load.Norm(w[$"{prefix}.post_feedforward_layernorm.weight"], addOne);
             }
             else
             {
-            _inNorm = LoadNorm(w[$"{prefix}.input_layernorm.weight"], addOne);
-            if (_cfg.UseLayerNorm) _normBias = LoadBiasOrZero(w, $"{prefix}.input_layernorm.bias", _cfg.HiddenSize);
+            _inNorm = load.Norm(w[$"{prefix}.input_layernorm.weight"], addOne);
+            if (_cfg.UseLayerNorm) _normBias = LoadBiasOrZero(w, $"{prefix}.input_layernorm.bias", _cfg.HiddenSize, load);
             if (_cfg.ParallelResidual)
             {
                 // Cohere: one norm for both sublayers (attn + FFN read the same normed input). GPT-NeoX instead
@@ -1514,24 +1584,24 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 // present so the FFN reads its own norm rather than reusing the attention norm.
                 if (w.ContainsKey($"{prefix}.post_attention_layernorm.weight"))
                 {
-                    _parFfnNorm = LoadNorm(w[$"{prefix}.post_attention_layernorm.weight"], addOne);
-                    if (_cfg.UseLayerNorm) _parFfnNormBias = LoadBiasOrZero(w, $"{prefix}.post_attention_layernorm.bias", _cfg.HiddenSize);
+                    _parFfnNorm = load.Norm(w[$"{prefix}.post_attention_layernorm.weight"], addOne);
+                    if (_cfg.UseLayerNorm) _parFfnNormBias = LoadBiasOrZero(w, $"{prefix}.post_attention_layernorm.bias", _cfg.HiddenSize, load);
                 }
             }
             else if (_cfg.SandwichNorm)
             {
                 // Gemma layout: input → attn → post_attention_layernorm → +res → pre_feedforward_layernorm →
                 // mlp → post_feedforward_layernorm → +res. The pre-MLP norm reuses the _postNorm slot.
-                _postAttnNorm = _cfg.PostAttnNormWeightless ? Ones(_cfg.HiddenSize)
-                    : LoadNorm(w[$"{prefix}.post_attention_layernorm.weight"], addOne);
-                _postNorm = LoadNorm(w[$"{prefix}.pre_feedforward_layernorm.weight"], addOne);
-                _postFfnNorm = LoadNorm(w[$"{prefix}.post_feedforward_layernorm.weight"], addOne);
+                _postAttnNorm = _cfg.PostAttnNormWeightless ? load.Own(Ones(_cfg.HiddenSize))
+                    : load.Norm(w[$"{prefix}.post_attention_layernorm.weight"], addOne);
+                _postNorm = load.Norm(w[$"{prefix}.pre_feedforward_layernorm.weight"], addOne);
+                _postFfnNorm = load.Norm(w[$"{prefix}.post_feedforward_layernorm.weight"], addOne);
             }
             else
             {
                 // Sequential pre-norm: a pre-MLP norm (StableLM/GPT-2-lineage carry a LayerNorm bias here too).
-                _postNorm = LoadNorm(w[$"{prefix}.post_attention_layernorm.weight"], addOne);
-                if (_cfg.UseLayerNorm) _postNormBias = LoadBiasOrZero(w, $"{prefix}.post_attention_layernorm.bias", _cfg.HiddenSize);
+                _postNorm = load.Norm(w[$"{prefix}.post_attention_layernorm.weight"], addOne);
+                if (_cfg.UseLayerNorm) _postNormBias = LoadBiasOrZero(w, $"{prefix}.post_attention_layernorm.bias", _cfg.HiddenSize, load);
             }
             }
             if (_cfg.Mla is not null)
@@ -1541,7 +1611,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 if (_cfg.Mla.QLoraRank > 0)
                 {
                     _qAProj = w[$"{prefix}.self_attn.q_a_proj.weight"];
-                    _qANorm = LoadNorm(w[$"{prefix}.self_attn.q_a_norm.weight"], addOne);
+                    _qANorm = load.Norm(w[$"{prefix}.self_attn.q_a_norm.weight"], addOne);
                     _qBProj = w[$"{prefix}.self_attn.q_b_proj.weight"];
                 }
                 else
@@ -1549,10 +1619,10 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                     _qW = w[$"{prefix}.self_attn.q_proj.weight"];
                 }
                 _kvAProj = w[$"{prefix}.self_attn.kv_a_proj.weight"];
-                _kvANorm = LoadNorm(w[$"{prefix}.self_attn.kv_a_norm.weight"], addOne);
+                _kvANorm = load.Norm(w[$"{prefix}.self_attn.kv_a_norm.weight"], addOne);
                 _kvBProj = w[$"{prefix}.self_attn.kv_b_proj.weight"];
                 _oW = w[$"{prefix}.self_attn.o_proj.weight"];
-                LoadFfn(w, prefix, layerIndex);
+                LoadFfn(w, prefix, layerIndex, load);
                 return;
             }
             // Gemma-4 KV-sharing layers compute no K/V of their own (see KvSharedFromLayer) — those tensors are
@@ -1598,62 +1668,62 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             _oW = w[$"{prefix}.self_attn.o_proj.weight"];
             if (_cfg.AttentionBias)
             {
-                _qB = EnsureF32(w[$"{prefix}.self_attn.q_proj.bias"]);
+                _qB = load.F32(w[$"{prefix}.self_attn.q_proj.bias"]);
                 if (hasOwnKv)
                 {
-                    _kB = EnsureF32(w[$"{prefix}.self_attn.k_proj.bias"]);
-                    _vB = EnsureF32(w[$"{prefix}.self_attn.v_proj.bias"]);
+                    _kB = load.F32(w[$"{prefix}.self_attn.k_proj.bias"]);
+                    _vB = load.F32(w[$"{prefix}.self_attn.v_proj.bias"]);
                 }
                 // GPT-2 / Falcon / BLOOM also bias the output projection (Qwen2 does not — load only if present).
-                if (w.TryGetValue($"{prefix}.self_attn.o_proj.bias", out Tensor? ob)) _oB = EnsureF32(ob);
+                if (w.TryGetValue($"{prefix}.self_attn.o_proj.bias", out Tensor? ob)) _oB = load.F32(ob);
             }
             // Fused Q+K+V dispatch (see _qkvW's doc comment) — only when this layer has its own K/V and all
             // three share a dtype (mixed-quant GGUF schemes occasionally substitute a different quant type per
             // tensor based on shape; K is shared across Q/K/V so this is expected to always hold in practice,
             // but the check keeps an edge case safely falling back to the existing separate-projection path
             // instead of building a nonsensical concatenation).
-            if (fusedCheckpoint)
+            if (fusedCheckpoint || _skipProjectionFusion)
             {
-                // The fused weight is already in place above.
+                // Use the checkpoint as loaded, including any existing fused weight above.
             }
             else if (hasOwnKv && _qW.DType == _kW!.DType && _qW.DType == _vW!.DType && Fusable(_qW, _kW, _vW))
             {
-                _qkvW = ConcatRows(_qW, _kW, _vW);
+                _qkvW = load.ConcatRows(_qW, _kW, _vW);
                 if (_qB is not null && _kB is not null && _vB is not null)
-                    _qkvB = ConcatRows(_qB, _kB, _vB);
+                    _qkvB = load.ConcatRows(_qB, _kB, _vB);
             }
             else if (hasOwnKv && _qW.DType == _kW!.DType && Fusable(_qW, _kW)
                 && EngineKnobs.QkFusion.Value)
             {
                 // Mixed-dtype v (see _qkW's doc comment): fuse what still matches.
-                _qkW = ConcatRows(_qW, _kW);
+                _qkW = load.ConcatRows(_qW, _kW);
                 if (_qB is not null && _kB is not null)
-                    _qkB = ConcatRows(_qB, _kB);
+                    _qkB = load.ConcatRows(_qB, _kB);
             }
             if (_cfg.QkNorm)
             {
-                _qNorm = LoadNorm(w[$"{prefix}.self_attn.q_norm.weight"], _cfg.RmsNormAddOne);
-                _kNorm = LoadNorm(w[$"{prefix}.self_attn.k_norm.weight"], _cfg.RmsNormAddOne);
+                _qNorm = load.Norm(w[$"{prefix}.self_attn.q_norm.weight"], _cfg.RmsNormAddOne);
+                _kNorm = load.Norm(w[$"{prefix}.self_attn.k_norm.weight"], _cfg.RmsNormAddOne);
                 // StableLM's per-head q/k norm is LayerNorm (with an optional bias), not RMSNorm.
                 if (_cfg.UseLayerNorm)
                 {
-                    _qNormBias = LoadBiasOrZero(w, $"{prefix}.self_attn.q_norm.bias", (int)_qNorm.ElementCount);
-                    _kNormBias = LoadBiasOrZero(w, $"{prefix}.self_attn.k_norm.bias", (int)_kNorm.ElementCount);
+                    _qNormBias = LoadBiasOrZero(w, $"{prefix}.self_attn.q_norm.bias", (int)_qNorm.ElementCount, load);
+                    _kNormBias = LoadBiasOrZero(w, $"{prefix}.self_attn.k_norm.bias", (int)_kNorm.ElementCount, load);
                 }
             }
-            if (_cfg.AttnSink) _sink = EnsureF32(w[$"{prefix}.self_attn.sinks.weight"]);
+            if (_cfg.AttnSink) _sink = load.F32(w[$"{prefix}.self_attn.sinks.weight"]);
             if (_cfg.Indexer is not null)
             {
                 _idxQW = w[$"{prefix}.self_attn.indexer.q_proj.weight"];
                 _idxKW = w[$"{prefix}.self_attn.indexer.k_proj.weight"];
-                _idxQNorm = LoadNorm(w[$"{prefix}.self_attn.indexer.q_norm.weight"], _cfg.RmsNormAddOne);
-                _idxKNorm = LoadNorm(w[$"{prefix}.self_attn.indexer.k_norm.weight"], _cfg.RmsNormAddOne);
+                _idxQNorm = load.Norm(w[$"{prefix}.self_attn.indexer.q_norm.weight"], _cfg.RmsNormAddOne);
+                _idxKNorm = load.Norm(w[$"{prefix}.self_attn.indexer.k_norm.weight"], _cfg.RmsNormAddOne);
             }
             // ALiBi slopes are a config constant (geometric per-head schedule), not a checkpoint tensor — materialize
             // a small [Hq] device tensor so the attention kernel can add the per-head distance bias.
             if (_cfg.AlibiMaxBias > 0f && _cfg.AlibiSlopes.Count >= _cfg.NumHeads)
             {
-                _alibiSlopes = new Tensor(new TensorShape(_cfg.NumHeads), DType.F32);
+                _alibiSlopes = load.Own(new Tensor(new TensorShape(_cfg.NumHeads), DType.F32));
                 float* ap = (float*)_alibiSlopes.DataPointer;
                 for (int i = 0; i < _cfg.NumHeads; i++) ap[i] = _cfg.AlibiSlopes[i];
             }
@@ -1661,7 +1731,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             {
                 // Sized to THIS layer's own head dim (local/SWA layers are narrower than global — HeadDimFor).
                 int vNormWidth = _cfg.HeadDimFor(layerIndex);
-                _vNormOnes = new Tensor(new TensorShape(vNormWidth), DType.F32);
+                _vNormOnes = load.Own(new Tensor(new TensorShape(vNormWidth), DType.F32));
                 float* vp = (float*)_vNormOnes.DataPointer;
                 for (int i = 0; i < vNormWidth; i++) vp[i] = 1f;
             }
@@ -1670,24 +1740,24 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
             {
                 _pleInpGate = w[$"{prefix}.per_layer_inp_gate.weight"];
                 _pleProj = w[$"{prefix}.per_layer_proj.weight"];
-                _plePostNorm = LoadNorm(w[$"{prefix}.per_layer_post_norm.weight"], addOne: false);
+                _plePostNorm = load.Norm(w[$"{prefix}.per_layer_post_norm.weight"], addOne: false);
             }
-            LoadGatedResidualBlock(w, prefix, layerIndex);
-            LoadFfn(w, prefix, layerIndex);
+            LoadGatedResidualBlock(w, prefix, layerIndex, load);
+            LoadFfn(w, prefix, layerIndex, load);
         }
 
         /// <summary>Loads the Muse Spark block tensors the config asks for: the attention output gate, the residual gates and the
         /// constant weights of the weightless per-head and input-scaled post-FFN norms.</summary>
-        private void LoadGatedResidualBlock(IReadOnlyDictionary<string, Tensor> w, string prefix, int layerIndex)
+        private void LoadGatedResidualBlock(IReadOnlyDictionary<string, Tensor> w, string prefix, int layerIndex, WeightLoad load)
         {
             if (_cfg.AttnOutputGate) _attnGateW = w[$"{prefix}.self_attn.gate_proj.weight"];
-            if (_cfg.AttnHeadOutputNorm) _headNormOnes = Ones(_cfg.HeadDimFor(layerIndex));
-            if (_cfg.PostFfnNormScalesInput) _postFfnOnes = Ones(_cfg.HiddenSize);
+            if (_cfg.AttnHeadOutputNorm) _headNormOnes = load.Own(Ones(_cfg.HeadDimFor(layerIndex)));
+            if (_cfg.PostFfnNormScalesInput) _postFfnOnes = load.Own(Ones(_cfg.HiddenSize));
             if (!_cfg.ResidualGates) return;
-            _attnAlpha = EnsureF32(w[$"{prefix}.post_attention_residual_gate.alpha"]);
-            _attnBeta = EnsureF32(w[$"{prefix}.post_attention_residual_gate.beta"]);
-            _ffnAlpha = EnsureF32(w[$"{prefix}.post_feedforward_residual_gate.alpha"]);
-            _ffnBeta = EnsureF32(w[$"{prefix}.post_feedforward_residual_gate.beta"]);
+            _attnAlpha = load.F32(w[$"{prefix}.post_attention_residual_gate.alpha"]);
+            _attnBeta = load.F32(w[$"{prefix}.post_attention_residual_gate.beta"]);
+            _ffnAlpha = load.F32(w[$"{prefix}.post_feedforward_residual_gate.alpha"]);
+            _ffnBeta = load.F32(w[$"{prefix}.post_feedforward_residual_gate.beta"]);
         }
 
         /// <summary>Reads a single-element tensor's value to the host (Gemma-4's optional per-layer output scale).</summary>
@@ -1700,24 +1770,35 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         }
 
         /// <summary>Loads the per-layer FFN: the MoE block on MoE layers, the dense gated/non-gated projections otherwise. Gemma-4's <see cref="TransformerConfig.ParallelDenseMoeBranch"/> MoE layers load BOTH — the dense projections back the "shared"/dense branch (reusing the plain <c>ffn_gate</c>/<c>ffn_up</c>/<c>ffn_down</c> tensor names) plus that branch's own post-norm, and the MoE branch's own pre-norm/post-norm/router-input-scale.</summary>
-        private void LoadFfn(IReadOnlyDictionary<string, Tensor> w, string prefix, int layerIndex)
+        private void LoadFfn(IReadOnlyDictionary<string, Tensor> w, string prefix, int layerIndex, WeightLoad load)
         {
             bool moeLayer = _cfg.IsMoeLayer(layerIndex);
             bool dualBranch = moeLayer && _cfg.ParallelDenseMoeBranch;
             if (moeLayer)
             {
                 _moe = new MoeFeedForward(_cfg.Moe!, _cfg.HiddenSize, _cfg.LowVramQuant);
-                _moe.LoadWeights(w, prefix);
+                ReleaseMoeCopies();
+                try
+                {
+                    _moe.LoadWeights(w, prefix, _ownedMoeCopies ??= []);
+                }
+                catch
+                {
+                    ReleaseMoeCopies();
+                    throw;
+                }
             }
             if (dualBranch)
             {
-                _ffnPreNorm2 = LoadNorm(w[$"{prefix}.mlp.ffn_pre_norm_2.weight"], addOne: false);
-                _ffnPostNorm1 = LoadNorm(w[$"{prefix}.mlp.ffn_post_norm_1.weight"], addOne: false);
-                _ffnPostNorm2 = LoadNorm(w[$"{prefix}.mlp.ffn_post_norm_2.weight"], addOne: false);
+                _ffnPreNorm2 = load.Norm(w[$"{prefix}.mlp.ffn_pre_norm_2.weight"], addOne: false);
+                _ffnPostNorm1 = load.Norm(w[$"{prefix}.mlp.ffn_post_norm_1.weight"], addOne: false);
+                _ffnPostNorm2 = load.Norm(w[$"{prefix}.mlp.ffn_post_norm_2.weight"], addOne: false);
                 // Pre-bake the router's 1/sqrt(hidden) scale into its per-channel weight so a single RmsNorm(attnOut,
                 // this) call reproduces llama.cpp's rms_norm(attn_out) -> scale(1/sqrt(h)) -> mul(gate_inp_s) chain.
-                Tensor rawScale = EnsureF32(w[$"{prefix}.mlp.gate_inp_scale.weight"]);
-                _moeGateInpScale = new Tensor(rawScale.Shape, DType.F32);
+                Tensor scale = w[$"{prefix}.mlp.gate_inp_scale.weight"];
+                Tensor rawScale = EnsureF32(scale);
+                using Tensor? widened = ReferenceEquals(rawScale, scale) ? null : rawScale;
+                _moeGateInpScale = load.Own(new Tensor(rawScale.Shape, DType.F32));
                 float invSqrtH = 1f / MathF.Sqrt(_cfg.HiddenSize);
                 unsafe
                 {
@@ -1725,7 +1806,6 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                     float* dst = (float*)_moeGateInpScale.DataPointer;
                     for (long i = 0; i < rawScale.ElementCount; i++) dst[i] = src[i] * invSqrtH;
                 }
-                if (!ReferenceEquals(rawScale, w[$"{prefix}.mlp.gate_inp_scale.weight"])) rawScale.Dispose();
             }
             if (!moeLayer || dualBranch)
             {
@@ -1736,18 +1816,18 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 // FFN biases (GPT-2 / Falcon / BLOOM / MPT). Loaded only when present.
                 if (_cfg.FfnBias)
                 {
-                    if (_cfg.GatedFfn && w.TryGetValue($"{prefix}.mlp.gate_proj.bias", out Tensor? gb)) _gateB = EnsureF32(gb);
-                    if (w.TryGetValue($"{prefix}.mlp.up_proj.bias", out Tensor? ub)) _upB = EnsureF32(ub);
-                    if (w.TryGetValue($"{prefix}.mlp.down_proj.bias", out Tensor? db)) _downB = EnsureF32(db);
+                    if (_cfg.GatedFfn && w.TryGetValue($"{prefix}.mlp.gate_proj.bias", out Tensor? gb)) _gateB = load.F32(gb);
+                    if (w.TryGetValue($"{prefix}.mlp.up_proj.bias", out Tensor? ub)) _upB = load.F32(ub);
+                    if (w.TryGetValue($"{prefix}.mlp.down_proj.bias", out Tensor? db)) _downB = load.F32(db);
                 }
                 // Fused gate+up dispatch — same rationale/technique as _qkvW (see its doc comment). Dense
                 // SwiGLU/GeGLU only (non-gated FFNs have no gate_proj to fuse with); dtype-match guard for the
                 // same mixed-quant-scheme edge case.
-                if (_cfg.GatedFfn && _gateW is not null && _gateW.DType == _upW!.DType && Fusable(_gateW, _upW))
+                if (!_skipProjectionFusion && _cfg.GatedFfn && _gateW is not null && _gateW.DType == _upW!.DType && Fusable(_gateW, _upW))
                 {
-                    _gateUpW = ConcatRows(_gateW, _upW);
+                    _gateUpW = load.ConcatRows(_gateW, _upW);
                     if (_gateB is not null && _upB is not null)
-                        _gateUpB = ConcatRows(_gateB, _upB);
+                        _gateUpB = load.ConcatRows(_gateB, _upB);
                 }
             }
         }
@@ -1805,8 +1885,27 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
                 {
                     Tensor gate = new(ff, DType.F32);
                     ProjectGateUp(backend, gate, up, preMlp, n, _cfg.LowVramQuant);
-                    comb = GatedFfn.SwiGlu(backend, _cfg.Activation, gate, up, _cfg.SwigluLimit, _cfg.SwigluAlpha,
-                        _cfg.ActivationSituBeta, _cfg.ActivationSituLinearBeta);
+                    if (_skipProjectionFusion && backend.Device.IsCpu && _cfg.Activation == ActivationKind.Silu && _cfg.SwigluLimit <= 0f)
+                    {
+                        // Keep the fused CPU GLU's sign-aware sigmoid, including its rounding for negative gates.
+                        // Both projections are private F32 results, so no packed activation copy is needed.
+                        using (gate)
+                        using (up)
+                        {
+                            GluSpec spec = GatedFfn.GluFor(_cfg.Activation, _cfg.ActivationSituBeta, _cfg.ActivationSituLinearBeta);
+                            comb = new(ff, DType.F32);
+                            float* g = (float*)gate.DataPointer;
+                            float* u = (float*)up.DataPointer;
+                            float* dst = (float*)comb.DataPointer;
+                            for (long i = 0; i < comb.ElementCount; i++)
+                                dst[i] = GluReference.Gate(g[i], spec) * GluReference.Value(u[i], spec);
+                        }
+                    }
+                    else
+                    {
+                        comb = GatedFfn.SwiGlu(backend, _cfg.Activation, gate, up, _cfg.SwigluLimit, _cfg.SwigluAlpha,
+                            _cfg.ActivationSituBeta, _cfg.ActivationSituLinearBeta);
+                    }
                 }
             }
             else
@@ -1916,25 +2015,19 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
 
         public IEnumerable<Tensor> EnumerateWeights(bool includeRedundantSplits = true)
         {
-            // REDUNDANT SPLIT ORIGINALS (whose load-time fused copies serve every single-sequence decode
-            // and prefill path) are enumerated LAST, and the device-residency preloader excludes them
-            // outright (includeRedundantSplits: false) — on GLM-4 the duplicated gate/up + q/k splits are
-            // ~2.9 GB that crowded real weights out of residency (43.8 → 27.9 tok/s via per-token graph
-            // memcpy nodes). Their one consumer (the batch scheduler's split-projection path on
-            // mixed-dtype layers) lazily auto-promotes them on first use instead.
+            // Partial Q+K fusion is decode-only. Both multi-token prefill and batched decode need the originals.
             bool qkvFused = _qkvW is not null;
-            bool qkFused = _qkW is not null;
             bool gluFused = _gateUpW is not null;
             Tensor?[] primary = [_inNorm, _postNorm, _postAttnNorm, _postFfnNorm, _normBias, _postNormBias, _parFfnNorm, _parFfnNormBias,
-                qkvFused || qkFused ? null : _qW, _qB, qkvFused || qkFused ? null : _kW, _kB, qkvFused ? null : _vW, _vB, _oW, _oB,
+                qkvFused ? null : _qW, _qB, qkvFused ? null : _kW, _kB, qkvFused ? null : _vW, _vB, _oW, _oB,
                 _qkvW, _qkvB, _qkW, _qkB, _qNorm, _kNorm, _qNormBias, _kNormBias, _sink, _idxQW, _idxKW, _idxQNorm, _idxKNorm, _alibiSlopes, _vNormOnes,
                 _kvAProj, _kvANorm, _kvBProj, _qAProj, _qANorm, _qBProj,
                 gluFused ? null : _gateW, _gateB, gluFused ? null : _upW, _upB, _gateUpW, _gateUpB, _downW, _downB,
                 _pleInpGate, _pleProj, _plePostNorm, _ffnPreNorm2, _ffnPostNorm1, _ffnPostNorm2, _moeGateInpScale,
                 _attnGateW, _headNormOnes, _attnAlpha, _attnBeta, _ffnAlpha, _ffnBeta, _postFfnOnes];
-            bool viewSplits = _qkvSplitsAreViews;
-            Tensor?[] redundant = [qkvFused || qkFused ? (viewSplits ? null : _qW) : null, qkvFused || qkFused ? (viewSplits ? null : _kW) : null,
-                qkvFused ? (viewSplits ? null : _vW) : null, gluFused ? _gateW : null, gluFused ? _upW : null];
+            bool splitQkv = qkvFused && !_qkvSplitsAreViews;
+            Tensor?[] redundant = [splitQkv ? _qW : null, splitQkv ? _kW : null, splitQkv ? _vW : null,
+                gluFused ? _gateW : null, gluFused ? _upW : null];
             foreach (Tensor? t in primary) if (t is not null) yield return t;
             if (_moe is not null) foreach (Tensor t in _moe.EnumerateWeights()) yield return t;
             if (_crossAttn is not null) foreach (Tensor t in _crossAttn.EnumerateWeights()) yield return t;

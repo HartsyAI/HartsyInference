@@ -20,7 +20,7 @@ public sealed partial class TextService
         DType? plainPrecision;
         try { plainPrecision = LLM.Transformer.DenseTextWeightPolicy.ParsePlainPrecision(request.WeightPrecision); }
         catch (ArgumentException ex) { throw new HartsyInferenceException(ex.Message, ex); }
-        IBackend backend = BackendForSingleDeviceLoad(slot, ref deviceKey, request, "MOSS-VL");
+        IBackend backend = BackendForSingleDeviceLoad(slot, deviceKey, request, "MOSS-VL");
         bool cpu = backend is Core.Backends.Cpu.CpuBackend;
         // A GGUF dequantizes everything on the CPU (about 42 GB for this model); on a GPU the packed projections stay packed.
         if (File.Exists(path))
@@ -133,7 +133,7 @@ public sealed partial class TextService
     }
 
     /// <summary>Refuses a request with video for a model that has no video input, rather than answering as if there were none.</summary>
-    private static void RequireNoVideo(TextRequest request)
+    internal static void RequireNoVideo(TextRequest request)
     {
         foreach (TextMessage m in request.Messages)
         {

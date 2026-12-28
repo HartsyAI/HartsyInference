@@ -1,9 +1,14 @@
+using HartsyInference.Engine.Planning.Memory;
+
 namespace HartsyInference.Engine.Requests;
 
-/// <summary>How a live music stream starts. Every field can change later through <see cref="Services.ILiveMusicSession"/>; null takes the
+/// <summary>How a live music stream starts. Style and sampling can change later through <see cref="Services.ILiveMusicSession"/>; null takes the
 /// model's own default.</summary>
 public sealed record LiveMusicRequest
 {
+    /// <summary>Placement and retention constraints for the pinned runner. Fixed for this session.</summary>
+    public MemoryPolicy? Memory { get; init; }
+
     /// <summary>The first style as text, such as "disco funk". Ignored when <see cref="StyleTokens"/> is set; with neither, the stream starts
     /// with the style masked.</summary>
     public string? Prompt { get; init; }

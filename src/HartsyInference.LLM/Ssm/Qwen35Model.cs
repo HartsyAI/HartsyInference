@@ -20,6 +20,13 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
 {
     private readonly GgufModelLoader.LoadedGgufModel? _handle;
     private readonly List<Tensor> _ownedTensors = [];
+
+    /// <summary>Private GGUF conversions released by <see cref="Dispose"/>. The loader retains the
+    /// original allocations even when a projection is split into views. This excludes the borrowed
+    /// checkpoint, separate projector, recurrent state and KV storage. Read under the model slot lock.</summary>
+    internal IReadOnlyList<Tensor> OwnedGgufWeights =>
+        _handle is not null && Volatile.Read(ref _disposed) == 0 ? _ownedTensors : [];
+
     private readonly IReadOnlyDictionary<string, Tensor> _w;
     private bool _headless;   // an untied HuggingFace build whose caller projects the hidden states itself
 
@@ -120,7 +127,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     private readonly bool[] _stateOnDevice;
     // Regular-attention layers' KV cache (unused slots for linear-attn layers are simply never touched).
     // ISsmModel has no "expected max length" input, so this is a practical fixed cap, not a general solution.
-    private const int MaxAttnSeqLen = 8192;
+    internal const int MaxAttnSeqLen = 8192;
     private FixedKvCache _kvCache;
     private readonly int _baseContext;   // the capacity the model was built with: a reservation never goes below it, so a request that fits it runs on the cache it always had
     private readonly AttentionLayer? _attn;   // the attention operator and KV stage of every full-attention layer; null when there are none
@@ -220,6 +227,19 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     /// <summary>The element type of the KV cache now (F32, or F16 after a long prompt on a backend that attends over F16).</summary>
     public DType KvStorageDType => _kvCache.StorageDType;
 
+    /// <summary>Borrowed for memory accounting while the model is idle. A new reservation may replace it.</summary>
+    internal FixedKvCache ContextCache => _kvCache;
+
+    /// <summary>The managed state arrays exist at load. Their tensor mirrors appear on first use and survive a reset.</summary>
+    internal IEnumerable<Tensor> RecurrentMirrors()
+    {
+        for (int i = 0; i < _convHistT.Length; i++)
+        {
+            if (_convHistT[i] is { } history) yield return history;
+            if (_deltaStateT[i] is { } state) yield return state;
+        }
+    }
+
     /// <summary>The context length the GGUF declares (<c>context_length</c>); a reservation never goes past it. <see cref="int.MaxValue"/> when the model has none (a checkpoint loaded from tensors).</summary>
     public int ContextLimit { get; internal set; } = int.MaxValue;
 
@@ -230,6 +250,10 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
 
     private InvalidOperationException PastTheContext(long tokens) =>
         new($"The conversation is {tokens:N0} tokens, past this model's context of {EffectiveLimit:N0}. Shorten the prompt or the reply limit (max tokens).");
+
+    /// <summary>Choose KV precision from the padded prompt. Reply growth preserves the chosen type.</summary>
+    internal static bool UseF16KvCache(bool supportsF16KvCache, int promptTokens, int builtContext, bool? preference) =>
+        supportsF16KvCache && (preference ?? ((long)promptTokens + 8 > builtContext));
 
     /// <summary>Sizes the KV cache for a generation from a prompt of <paramref name="promptTokens"/> tokens that may go on for <paramref name="replyTokens"/> more (0 when the caller leaves it
     /// to <see cref="EnsureRoom"/> to grow the cache as the reply needs it; a reply budget is counted up to 8 192 tokens, so a request asking for a million does not size the cache for it).
@@ -247,9 +271,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         long wanted = (long)promptTokens + Math.Clamp(replyTokens, 0, 8192) + 8;
         long rounded = wanted <= _baseContext ? _baseContext : (wanted + 1023) / 1024 * 1024;
         int capacity = (int)Math.Min(rounded, EffectiveLimit);
-        bool longPrompt = (long)promptTokens + 8 > _baseContext;
-        bool? preference = EngineKnobs.TextKvF16.Value;
-        bool f16 = backend.SupportsF16KvCache && preference != false && (longPrompt || preference == true);
+        bool f16 = UseF16KvCache(backend.SupportsF16KvCache, promptTokens, _baseContext, EngineKnobs.TextKvF16.Value);
         DType dtype = f16 ? DType.F16 : DType.F32;
         if (capacity == _kvCache.MaxSequenceLength && _kvCache.StorageDType == dtype) return;
         ReplaceCache(backend, capacity, dtype, copy: false);
@@ -283,16 +305,18 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         long bytes = (long)attentionLayers * 2 * NumKvHeads * AttnHeadDim * capacity * (dtype == DType.F16 ? 2 : 4);
         if (!copy)
         {
-            // Nothing is in the old cache: free it first, and give its buffers back to the driver, so the free figure below is what the new cache really has.
-            _kvCache.Dispose();
+            // ReserveContext requires an empty cache. Install a usable fallback before releasing the
+            // old buffers: even trimming, probing or constructing the requested cache can fail. These
+            // are lazy descriptors only, so this does not allocate a second host or device cache.
+            FixedKvCache previous = _kvCache;
+            _kvCache = new FixedKvCache(NumLayers, 1, NumKvHeads, AttnHeadDim, _baseContext);
+            previous.Dispose();
             backend.TrimMemoryPool();
-            try { RequireKvFits(capacity, dtype, bytes, backend.FreeMemoryBytes()); }
-            catch
-            {
-                _kvCache = new FixedKvCache(NumLayers, 1, NumKvHeads, AttnHeadDim, _baseContext);   // a model that refused a request stays usable for the next one
-                throw;
-            }
+            RequireKvFits(capacity, dtype, bytes, backend.FreeMemoryBytes());
+            if (capacity == _baseContext && dtype == DType.F32) return;
+            FixedKvCache fallback = _kvCache;
             _kvCache = new FixedKvCache(NumLayers, 1, NumKvHeads, AttnHeadDim, capacity, dtype);
+            fallback.Dispose();
             return;
         }
         // A growth keeps the old cache until the rows are copied, so the new one must fit beside it; a refusal leaves the old cache as it was.
@@ -402,7 +426,25 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     /// <param name="maxSequenceLength">Tokens the full-attention KV caches hold; the default is the fixed 8192 every earlier caller got.</param>
     /// <param name="dequantizeToF32">Expands every quantized weight to F32 at load, for a backend that cannot multiply by quantized weights (the CPU).
     /// The expansion is the whole model in F32, so it is for a backend that can hold that; the engine checks the host RAM first.</param>
-    public static Qwen35Model Load(string ggufPath, int maxSequenceLength = MaxAttnSeqLen, bool dequantizeToF32 = false)
+    public static Qwen35Model Load(string ggufPath, int maxSequenceLength = MaxAttnSeqLen, bool dequantizeToF32 = false) =>
+        Load(ggufPath, maxSequenceLength, dequantizeToF32, null);
+
+    /// <summary>Whether the backend needs this stored projection widened at load.</summary>
+    public static bool ExpandProjection(DType type, bool expandAll, IReadOnlySet<DType>? supported) =>
+        type.IsQuantized && (expandAll || (supported is not null && !supported.Contains(type)));
+
+    /// <summary>Host math reads vectors, convolution kernels and MoE routing projections as single precision.</summary>
+    public static bool NeedsHostFloat(string name, int rank) =>
+        name.Contains("ssm_conv1d", StringComparison.Ordinal)
+        || MoeFeedForward.IsGgufRouter(name)
+        || (rank != 2 && !name.Contains("_exps", StringComparison.Ordinal));
+
+    /// <summary>Whether the embedding gather needs a second, host-side table.</summary>
+    public static bool NeedsEmbeddingCopy(DType type, bool loop) =>
+        type != DType.F32 && type != DType.F16 && type != DType.BF16 && !(type.IsQuantized && loop);
+
+    /// <summary>Loads with the device's exact packed format set.</summary>
+    internal static Qwen35Model Load(string ggufPath, int maxSequenceLength, bool dequantizeToF32, IReadOnlySet<DType>? supported)
     {
         // QUANT-RESIDENT load (2026-07-24): weights stay in their GGUF quantization so every
         // backend.Linear dispatches the fused quant GEMV / dp4a decode paths — the previous
@@ -413,14 +455,15 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         // The F32 copies made by the expansion are owned by the model (disposed with it), and freed here if the load fails.
         List<Tensor> expanded = [];
         List<Tensor> converted = [];
+        Qwen35Model? model = null;
         try
         {
             Dictionary<string, Tensor> w = GgufModelLoader.RelabelRank2ToPyTorchOrder(handle.Weights);
-            if (dequantizeToF32)
+            if (dequantizeToF32 || supported is not null)
             {
                 foreach (string key in w.Keys.ToList())
                 {
-                    if (!w[key].DType.IsQuantized) continue;
+                    if (!ExpandProjection(w[key].DType, dequantizeToF32, supported)) continue;
                     Tensor f32 = GgufDequantizer.Dequantize(w[key], DType.F32);
                     expanded.Add(f32);
                     w[key] = f32;
@@ -436,20 +479,22 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             //    which the conv indexing comments assume — taken from the pre-relabel dict).
             foreach (string key in w.Keys.ToList())
             {
-                if (key.Contains("ssm_conv1d"))
+                if (key.Contains("ssm_conv1d", StringComparison.Ordinal))
                 {
                     Tensor conv = handle.Weights[key];
                     w[key] = conv.DType == DType.F32 ? conv
                         : conv.DType.IsQuantized ? GgufDequantizer.Dequantize(conv, DType.F32)
                         : conv.CastTo(DType.F32);
+                    if (!ReferenceEquals(w[key], conv)) converted.Add(w[key]);
                 }
-                else if (w[key].Shape.Rank != 2 && w[key].DType != DType.F32 && !key.Contains("_exps", StringComparison.Ordinal))
+                else if (NeedsHostFloat(key, w[key].Shape.Rank) && w[key].DType != DType.F32)
                 {
                     // Stacked MoE expert tensors (`ffn_*_exps`, rank-3) are the ONE exception: they stay quantized so
                     // the per-expert Linears keep the dp4a path — dequantizing 256 experts to F32 would be ruinous
                     // (35B → ~140GB). They are split into per-expert quant views below (quant-safe byte-range slices).
                     Tensor t = w[key];
                     w[key] = t.DType.IsQuantized ? GgufDequantizer.Dequantize(t, DType.F32) : t.CastTo(DType.F32);
+                    converted.Add(w[key]);
                 }
             }
             // Embedding gather runs host-side over F32 rows: keep a dedicated F32 copy; the dict
@@ -457,15 +502,13 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             // A SenseNova-Loop model never graph-decodes (its mHC runs on the host), so nothing else needs the whole table in F32 and a gather
             // dequantizes just the rows it reads: 4 GB of host memory the 9B file does not take.
             Tensor embQ = w["token_embd.weight"];
-            bool gatherQuantizedRows = embQ.DType.IsQuantized
-                && string.Equals(handle.Metadata.GetString("general.architecture"), SenseNovaLoopArchitecture, StringComparison.OrdinalIgnoreCase);
-            // An F16 or BF16 table is read row by row as it is, as on the Hugging Face route: no F32 copy (2.8 GiB for a 248 K-token, 3072-wide table).
-            bool gatherStoredRows = embQ.DType == DType.F16 || embQ.DType == DType.BF16;
-            if (!gatherQuantizedRows && !gatherStoredRows)
+            bool loopGather = string.Equals(handle.Metadata.GetString("general.architecture"), SenseNovaLoopArchitecture,
+                StringComparison.OrdinalIgnoreCase);
+            if (embQ.DType == DType.F32) w["__embed_f32"] = embQ;
+            else if (NeedsEmbeddingCopy(embQ.DType, loopGather))
             {
-                Tensor embF32 = embQ.DType == DType.F32 ? embQ
-                    : embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32)
-                    : embQ.CastTo(DType.F32);
+                Tensor embF32 = embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32) : embQ.CastTo(DType.F32);
+                converted.Add(embF32);
                 w["__embed_f32"] = embF32;
             }
             GgufMetadata m = handle.Metadata;
@@ -515,14 +558,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             if (arch == SenseNovaLoopArchitecture)
             {
                 loop = ReadSenseNovaLoop(m, arch, layers);
-                // The file's recurrent_layers is per execution slot (the converter rewrites layer_types through the plan). Without
-                // it, the kind is the physical layer's, as the HF route reads it; a later visit of a layer then runs the same kind.
-                bool[] linear = new bool[loop.Slots];
-                for (int slot = 0; slot < loop.Slots; slot++)
-                {
-                    int physical = loop.Plan[slot];
-                    linear[slot] = recrOverride is { Length: > 0 } ? recrOverride[slot] : (physical + 1) % fullAttnInterval != 0;
-                }
+                bool[] linear = SenseNovaLinearLayers(loop, recrOverride, fullAttnInterval);
                 slotRecr = linear;
                 routers = PrepareSenseNovaWeights(w, handle.Weights, loop, linear, numKHeads, numVHeads, headKvDim, headVDim, convK, converted);
                 ropeScaling = ReadGgufRopeScaling(m, arch);
@@ -568,7 +604,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             }
             outputScales.EnsureAllApplied();
 
-            Qwen35Model model = new Qwen35Model(handle, w, dModel, layers, vocab, eps, fullAttnInterval, slotRecr,
+            model = new Qwen35Model(handle, w, dModel, layers, vocab, eps, fullAttnInterval, slotRecr,
                 numHeads, numKvHeads, attnHeadDim, rotaryDim, ropeTheta,
                 convK, headKvDim, headVDim, numKHeads, numVHeads, moe, maxSequenceLength);
             model._ownedTensors.AddRange(converted);
@@ -581,7 +617,19 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             model.ContextLimit = (int)Math.Min(int.MaxValue / 2, m.GetUInt32($"{arch}.context_length", uint.MaxValue));
             return model;
         }
-        catch { foreach (Tensor t in expanded) t.Dispose(); foreach (Tensor t in converted) t.Dispose(); handle.Dispose(); throw; }
+        catch
+        {
+            // ConfigureLoop may have allocated some routers before failing. Once constructed
+            // the model owns the handle, the conversions and all partially configured routers.
+            if (model is not null) model.Dispose();
+            else
+            {
+                foreach (Tensor t in expanded) t.Dispose();
+                foreach (Tensor t in converted) t.Dispose();
+                handle.Dispose();
+            }
+            throw;
+        }
     }
 
     private Tensor W(string key) => _w[key];
@@ -1320,6 +1368,10 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _kvCache.Dispose();
         foreach (Tensor t in _mhcDeviceTensors) t.Dispose();
+        foreach (Tensor? tensor in _convHistT) tensor?.Dispose();
+        foreach (Tensor? tensor in _deltaStateT) tensor?.Dispose();
+        _graphCos?.Dispose();
+        _graphSin?.Dispose();
         _handle?.Dispose();
         foreach (Tensor t in _ownedTensors) t.Dispose();
     }

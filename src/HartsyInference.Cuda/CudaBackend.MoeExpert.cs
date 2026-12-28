@@ -566,6 +566,10 @@ public sealed unsafe partial class CudaBackend
         (long freeBytes, long totalBytes) = CudaMemory.GetMemInfo();
         long headroom = Math.Max(4L << 30, totalBytes / 3);
         bool cacheStacks = CacheWeightCasts && missing > 0 && freeBytes > 0 && freeBytes - missing * stackBytes - tempBytes >= headroom;
+        // A planner may deliberately leave room for individual slices only. Physical free memory
+        // can greatly exceed the request limit, even though the same experts fit one at a time.
+        long scratch = checked(tempBytes + 9L * experts * sizeof(ulong) + (cacheStacks ? 0 : missing * stackBytes));
+        if (scratch > GroupedExpertScratchLimitBytes) return false;
         if (!cacheStacks && freeBytes > 0 && freeBytes < missing * stackBytes + tempBytes + (2L << 30)) return false;
         bool ownGate = false, ownUp = false, ownDown = false;   // buffers this call must free (not cached)
         try
