@@ -855,21 +855,22 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
 
     private static void CheckGlmPrompt(string directory, TextRequest request, GlmLoopTextModel? loaded)
     {
-        if (loaded is null) GlmLoopHostPlanner.RequireRelease(directory);
+        using VerifiedTextCheckpoint? release = loaded is null ? GlmLoopHostPlanner.RequireRelease(directory) : null;
         if (request.RawTokenIds is not null || request.IsLoadOnly) return;
         (ModelAssets.Tokenizers.ILlmTokenizer tokenizer, LLM.ChatTemplates.IChatTemplate template) = loaded is null
-            ? GlmLoopTextModel.ReadPromptAssets(directory) : (loaded.Tokenizer, loaded.Template);
+            ? GlmLoopTextModel.ReadPromptAssets(directory, release!.Template) : (loaded.Tokenizer, loaded.Template);
         GlmLoopHostPlanner.Context.CheckPrompt(request, tokenizer, template);
     }
 
     private static void CheckLingPrompt(string directory, TextRequest request, Ling33FlashTextModel? loaded)
     {
-        if (loaded is null) Ling33FlashHostPlanner.RequireRelease(directory);
+        using VerifiedTextCheckpoint? release = loaded is null ? Ling33FlashHostPlanner.RequireRelease(directory) : null;
         if (request.RawTokenIds is not null || request.IsLoadOnly) return;
         if (loaded is not null) Ling33FlashHostPlanner.Context.CheckPrompt(request, loaded.Tokenizer, loaded.Template);
         else
         {
-            (ModelAssets.Tokenizers.ILlmTokenizer tokenizer, LLM.ChatTemplates.IChatTemplate template) = TextService.LingPromptAssets(directory);
+            (ModelAssets.Tokenizers.ILlmTokenizer tokenizer, LLM.ChatTemplates.IChatTemplate template) =
+                TextService.LingPromptAssets(directory, release!.Template);
             Ling33FlashHostPlanner.Context.CheckPrompt(request, tokenizer, template);
         }
     }

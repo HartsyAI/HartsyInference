@@ -12,8 +12,8 @@ namespace HartsyInference.Engine.Services;
 
 public sealed partial class TextService
 {
-    internal static (ILlmTokenizer Tokenizer, IChatTemplate Template) LingPromptAssets(string directory) =>
-        HfChatAssets.Load(directory, [156892, 156895], "<|startoftext|>", "<|role_end|>", hfWhitespace: true);
+    internal static (ILlmTokenizer Tokenizer, IChatTemplate Template) LingPromptAssets(string directory, string template) =>
+        HfChatAssets.Load(directory, [156892, 156895], "<|startoftext|>", "<|role_end|>", hfWhitespace: true, template);
 
     private void LoadLing33Flash(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path,
         MemoryPolicy limits, TextRequest request, CancellationToken cancel)
@@ -32,12 +32,12 @@ public sealed partial class TextService
             return;
         }
         using MemoryReservation claim = admission.Acquire(_engine.HostMemoryProbe, cancel);
-        Ling33FlashHostPlanner.RequireRelease(checkpoint.Root);
+        using VerifiedTextCheckpoint release = Ling33FlashHostPlanner.RequireRelease(checkpoint.Root);
 
         // A missing shard, a malformed header or a broken tokenizer must not eject the currently loaded model.
         cancel.ThrowIfCancellationRequested();
         using JsonDocument config = JsonDocument.Parse(File.ReadAllBytes(checkpoint.ConfigPath));
-        (ILlmTokenizer tokenizer, IChatTemplate template) = LingPromptAssets(checkpoint.Root);
+        (ILlmTokenizer tokenizer, IChatTemplate template) = LingPromptAssets(checkpoint.Root, release.Template);
         Ling33FlashHostPlanner.Context.CheckPrompt(request, tokenizer, template);
         cancel.ThrowIfCancellationRequested();
         IBackend backend = CreateBackendFor("cpu");
@@ -45,7 +45,7 @@ public sealed partial class TextService
         Ling33FlashTextModel? model = null;
         try
         {
-            source = HfQuantCheckpoint.Open(checkpoint.Root);
+            source = HfQuantCheckpoint.FromShards(release.TakeWeights());
             model = new Ling33FlashTextModel(backend, source, config.RootElement, tokenizer, template, Ling33FlashHostPlanner.ContextTokens);
             source = null; // The model owns the mapping.
             cancel.ThrowIfCancellationRequested();

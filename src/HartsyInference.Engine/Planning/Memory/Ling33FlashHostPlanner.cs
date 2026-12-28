@@ -1,9 +1,7 @@
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
-using HartsyInference.Core.Runtime;
 using HartsyInference.Engine.Placement;
 using HartsyInference.LLM.Ling33Flash;
-using HartsyInference.ModelAssets.Metadata;
 
 namespace HartsyInference.Engine.Planning.Memory;
 
@@ -60,28 +58,15 @@ internal static class Ling33FlashHostPlanner
         return new StreamedTextMemory(Context.Name, Context.Family, demand, Stored);
     }
 
-    /// <summary>Checks the release metadata and shard inventory before replacing any loaded model.</summary>
-    internal static void RequireRelease(string directory)
-    {
-        // These pins also ensure the host budget above is applied only to the layout it sizes.
-        Require("config.json", "07e5ab0eed549ee4bb9187ab0abb7e16e205b9ceb536d321abd2f97995095d11");
-        Require("tokenizer.json", "e4089d45b9ad65634649f4d15733bd7c50cff78b8e2b42dbc150f2d60bebe050");
-        Require("chat_template.jinja", "5c9fb177a887e8010f294cfd04dfa31978ce7681fde5482e35a9eda6881bb09c");
-        Require("model.safetensors.index.json", "5b10da79a7bea529433bccc164672f62c4e92c66900ded3cbcba74ceb140a7ca");
-        long bytes = 0;
-        for (int shard = 1; shard <= 53; shard++)
-        {
-            string path = Path.Combine(directory, $"model-{shard:D5}-of-00053.safetensors");
-            if (!File.Exists(path)) throw new HartsyInferenceException($"Ling-3.3-flash needs all 53 shards. Missing '{path}'.");
-            bytes = checked(bytes + LinkedFileLength.Of(path));
-        }
-        if (bytes != Stored)
-            throw new HartsyInferenceException($"The Ling-3.3-flash shards total {bytes} bytes. Expected {Stored}.");
+    private static readonly PinnedTextRelease Release = new(
+        "inclusionAI/Ling-3.3-flash dc830a57",
+        Config: "07e5ab0eed549ee4bb9187ab0abb7e16e205b9ceb536d321abd2f97995095d11",
+        Tokenizer: "e4089d45b9ad65634649f4d15733bd7c50cff78b8e2b42dbc150f2d60bebe050",
+        Template: "5c9fb177a887e8010f294cfd04dfa31978ce7681fde5482e35a9eda6881bb09c",
+        Index: "5b10da79a7bea529433bccc164672f62c4e92c66900ded3cbcba74ceb140a7ca",
+        Inventory: "bfecdadd56fba93190ee4bbbbfffe37d368432b8b226e26e4c108ac9a11ddbfe",
+        PayloadBytes: 566_654_500_960, ShardedBytes: Stored, ShardCount: 53);
 
-        void Require(string file, string hash)
-        {
-            if (ArtifactProvenance.HashFile(Path.Combine(directory, file)) != hash)
-                throw new HartsyInferenceException($"Expected the original inclusionAI/Ling-3.3-flash dc830a57 '{file}' (SHA-256 {hash}).");
-        }
-    }
+    /// <summary>Checks the release pins and the exact weight inventory before replacing a loaded model.</summary>
+    internal static VerifiedTextCheckpoint RequireRelease(string directory) => Release.Open(directory);
 }

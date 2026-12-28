@@ -41,10 +41,16 @@ public static class HfChatAssets
     /// <param name="stopIds">Ids that end generation, in addition to the end token.</param>
     /// <param name="hfWhitespace">Renders the template with transformers' <c>trim_blocks</c> and <c>lstrip_blocks</c> (see <see cref="JinjaChatTemplate"/>).</param>
     public static (ILlmTokenizer Tokenizer, IChatTemplate Template) Load(string directory, IReadOnlyList<int> stopIds, string? bosToken, string? eosToken,
-        bool hfWhitespace = false)
+        bool hfWhitespace = false) =>
+        Load(directory, stopIds, bosToken, eosToken, hfWhitespace, null);
+
+    /// <summary>Renders an already verified template when given, preserving the release's whitespace rules.</summary>
+    internal static (ILlmTokenizer Tokenizer, IChatTemplate Template) Load(string directory, IReadOnlyList<int> stopIds, string? bosToken,
+        string? eosToken, bool hfWhitespace, string? template)
     {
         ILlmTokenizer tokenizer = LoadTokenizer(directory, stopIds, bosToken, eosToken);
-        return (tokenizer, new JinjaChatTemplate(File.ReadAllText(Path.Combine(directory, "chat_template.jinja")), hfWhitespace: hfWhitespace));
+        template ??= File.ReadAllText(Path.Combine(directory, "chat_template.jinja"));
+        return (tokenizer, new JinjaChatTemplate(template, hfWhitespace: hfWhitespace));
     }
 
     /// <summary>Loads the directory's tokenizer with <paramref name="bosToken"/> and <paramref name="eosToken"/> as its begin and end ids.</summary>
