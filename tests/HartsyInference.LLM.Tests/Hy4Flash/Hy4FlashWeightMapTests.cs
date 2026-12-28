@@ -6,7 +6,7 @@ using HartsyInference.LLM.Hy4Flash;
 
 namespace HartsyInference.LLM.Tests.Hy4Flash;
 
-/// <summary>Config and key-map checks against the real safetensors header inventories of the three Hy4 Flash checkpoints (headers only, no tensor data).</summary>
+/// <summary>Config and key-map checks against the real safetensors header inventories of the Hy4 and Hy4.1 Flash checkpoints (headers only, no tensor data).</summary>
 public sealed class Hy4FlashWeightMapTests
 {
     private static string Fixture(string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", "Hy4Flash", name);
@@ -31,6 +31,8 @@ public sealed class Hy4FlashWeightMapTests
     [InlineData("instruct")]
     [InlineData("fp8")]
     [InlineData("base")]
+    [InlineData("v41")]
+    [InlineData("v41-int4")]
     public void RealInventory_MapsEveryKeyAndShape(string variant)
     {
         Hy4FlashWeightCoverage coverage = Hy4FlashWeightMap.Check(Config(variant), Tensors(variant));

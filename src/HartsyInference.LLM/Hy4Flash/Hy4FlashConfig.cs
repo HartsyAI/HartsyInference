@@ -29,6 +29,9 @@ public sealed record Hy4FlashConfig
     /// <summary>Whether each layer's FFN is a routed MoE (<c>mlp_layer_types</c>); false is the dense SwiGLU.</summary>
     public required IReadOnlyList<bool> SparseFfn { get; init; }
 
+    /// <summary>Hy4.1 compressed-tensors profile with packed experts and block-scaled attention projections.</summary>
+    public bool IsMixedInt4 => QuantMethod == "compressed-tensors" && QuantFormat == "mixed-precision";
+
     /// <summary>Query heads of an indexed layer (<c>num_attention_heads</c>).</summary>
     public required int NumAttentionHeads { get; init; }
 
@@ -170,7 +173,7 @@ public sealed record Hy4FlashConfig
     /// <summary>End-of-sequence id (<c>text_config.eos_token_id</c>).</summary>
     public int? EosTokenId { get; init; }
 
-    /// <summary>Quantisation method of the text weights (<c>text_config.quantization_config.quant_method</c>), or null for an unquantised checkpoint.</summary>
+    /// <summary>Quantisation method of the weights (text config for Hy4 FP8, top level for Hy4.1 INT4), or null for an unquantised checkpoint.</summary>
     public string? QuantMethod { get; init; }
 
     /// <summary>Quantisation format (<c>fmt</c>).</summary>
@@ -259,6 +262,26 @@ public sealed record Hy4FlashConfig
             quantMethod = q.OptionalString("quant_method");
             quantFormat = q.OptionalString("fmt");
             if (quant.TryGetProperty("weight_block_size", out JsonElement b) && b.ValueKind == JsonValueKind.Array) block = q.Ints("weight_block_size");
+        }
+
+        if (root.TryGetProperty("quantization_config", out JsonElement profile) && profile.ValueKind != JsonValueKind.Null)
+        {
+            HfConfigFields q = top.Object("quantization_config");
+            if (quantMethod is not null || q.OptionalString("quant_method") != "compressed-tensors" || q.OptionalString("format") != "mixed-precision")
+                throw Bad("Expected a single compressed-tensors mixed-precision profile.");
+            quantMethod = "compressed-tensors";
+            quantFormat = "mixed-precision";
+            HfConfigFields groups = q.Object("config_groups");
+            HfConfigFields moe = groups.Object("moe_int4"), linear = groups.Object("linear_fp8");
+            HfConfigFields packed = moe.Object("weights"), fp8 = linear.Object("weights");
+            block = fp8.Ints("block_structure");
+            if (moe.OptionalString("format") != "pack-quantized" || packed.OptionalString("type") != "int" || packed.Int("num_bits") != 4
+                || packed.OptionalString("strategy") != "group" || packed.Int("group_size") != Hy4FlashWeightMap.GroupSize
+                || !packed.Bool("symmetric", false) || packed.Bool("dynamic", true))
+                throw Bad("Expected symmetric INT4 expert weights with static groups of 128.");
+            if (linear.OptionalString("format") != "float-quantized" || fp8.OptionalString("type") != "float" || fp8.Int("num_bits") != 8
+                || fp8.OptionalString("strategy") != "block" || !fp8.Bool("symmetric", false) || fp8.Bool("dynamic", true) || block is not [128, 128])
+                throw Bad("Expected symmetric FP8 attention weights with static 128x128 blocks.");
         }
 
         Hy4FlashConfig config = new()

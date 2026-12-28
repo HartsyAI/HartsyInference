@@ -6,11 +6,9 @@ using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.LLM.Hy4Flash;
 
-/// <summary>A Hy4 Flash checkpoint directory as an <see cref="IModelWeightSource"/>: reads through <see cref="ShardedSafeTensorSet"/>, decodes block-scaled
-/// e4m3 weights (a tensor whose companion <c>&lt;name&gt;_scale_inv</c> holds the 128x128 BF16 or F32 scale grid) to F32, and converts BF16 or F16 to F32.</summary>
-/// <remarks>Routed-expert stacks and the BF16 projections are returned as F32 copies, which is what the host reference computes in. That copies the whole model into host memory,
-/// so it holds for the tiny checkpoints only; the released 220B checkpoint needs the device-resident FP8 path, which is not part of this reference. The embedding table and the Engram
-/// tables are returned as mapped views in their stored dtype, read by row.</remarks>
+/// <summary>Hy4 Flash weight source for dense weights, block-scaled e4m3 and Hy4.1 packed INT4 expert stacks.</summary>
+/// <remarks>The host reference reads entire stacks on tiny checkpoints. <see cref="ReadExpert"/> reads a single matrix and
+/// its scales by byte range. Embeddings and Engram tables remain mapped for row access.</remarks>
 public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
 {
     private readonly ShardedSafeTensorSet _set;
@@ -43,12 +41,119 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
     }
 
     /// <inheritdoc />
-    public IEnumerable<string> Names => _set.Inventory.Keys.Where(static k => !k.EndsWith(Hy4FlashWeightMap.ScaleSuffix, StringComparison.Ordinal));
+    public IEnumerable<string> Names
+    {
+        get
+        {
+            foreach (string key in _set.Inventory.Keys)
+            {
+                if (Hy4FlashWeightMap.IsCompanion(Config, key)) continue;
+                yield return Config.IsMixedInt4 && Hy4FlashWeightMap.Classify(key) == Hy4FlashWeightClass.RoutedExperts
+                    && key.EndsWith(Hy4FlashWeightMap.PackedSuffix, StringComparison.Ordinal)
+                    ? key[..^Hy4FlashWeightMap.PackedSuffix.Length] : key;
+            }
+        }
+    }
+
+    /// <summary>Reads one owned F32 matrix from a routed gate/up or down stack without materializing any other expert.</summary>
+    /// <param name="name">Logical projection name, for example <c>model.layers.1.mlp.experts.gate_up_proj</c>.</param>
+    /// <param name="expert">Zero-based expert within the stored stack.</param>
+    public Tensor ReadExpert(string name, int expert)
+    {
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        ArgumentOutOfRangeException.ThrowIfNegative(expert);
+        if (Hy4FlashWeightMap.Classify(name) != Hy4FlashWeightClass.RoutedExperts)
+            throw new ArgumentException("Expected a routed expert stack.", nameof(name));
+        return ReadStack(name, expert);
+    }
+
+    private Tensor ReadStack(string name, int? expert)
+    {
+        string key = Hy4FlashWeightMap.StoredKey(Config, name);
+        if (!_set.Inventory.TryGetValue(key, out TensorLocation? weight))
+            throw new KeyNotFoundException($"The Hy4 Flash checkpoint has no expert stack '{key}'.");
+        TensorShape shape = weight.Shape;
+        if (shape.Rank != 3 || shape[0] < 1 || shape[1] < 1 || shape[2] < 1)
+            throw new InvalidDataException($"Expected a stack [experts, rows, columns] for '{key}'.");
+        if (expert >= shape[0]) throw new ArgumentOutOfRangeException(nameof(expert));
+        long columns = checked(shape[2] * (Config.IsMixedInt4 ? Hy4FlashWeightMap.ValuesPerWord : 1));
+        TensorShape result = expert.HasValue ? new(shape[1], columns) : new(shape[0], shape[1], columns);
+        if (result.ElementCount > int.MaxValue / sizeof(float))
+            throw new InvalidDataException($"'{key}' exceeds the host matrix limit. Use ReadExpert to read one matrix at a time.");
+        if (Config.IsMixedInt4)
+        {
+            if (weight.DType != DType.I32) throw new InvalidDataException($"Expected I32 packed words for '{key}'.");
+            string scaleKey = Hy4FlashWeightMap.ScaleKey(Config, name);
+            const int group = Hy4FlashWeightMap.GroupSize;
+            TensorShape grid = new(shape[0], shape[1], (columns + group - 1) / group);
+            if (!_set.Inventory.TryGetValue(scaleKey, out TensorLocation? scales) || scales.DType != DType.BF16 || scales.Shape != grid)
+                throw new InvalidDataException($"Expected BF16 scales '{scaleKey}' of shape {grid}.");
+            using Tensor packed = Slice(key, weight, expert);
+            using Tensor scale = Slice(scaleKey, scales, expert);
+            using Tensor factors = ProjectionOps.EnsureF32(scale);
+            return Unpack(packed.AsReadOnlySpan<int>(), factors.AsReadOnlySpan<float>(), result, (int)columns);
+        }
+        if (weight.DType == DType.F8E4M3)
+        {
+            if (!expert.HasValue) return Dequantize(key, weight);
+            string scaleKey = Hy4FlashWeightMap.ScaleKey(name);
+            if (!_set.Inventory.TryGetValue(scaleKey, out TensorLocation? scale) || scale.Shape.Rank != 3 || scale.Shape[0] != shape[0]
+                || (scale.DType != DType.BF16 && scale.DType != DType.F32))
+                throw new InvalidDataException($"Expected scale stack '{scaleKey}' for '{key}'.");
+            using Tensor codes = Slice(key, weight, expert);
+            using Tensor grid = Slice(scaleKey, scale, expert);
+            return Fp8BlockF32Codec.Dequantize(codes, grid);
+        }
+        if (weight.DType == DType.F32) return Slice(key, weight, expert);
+        if (weight.DType != DType.BF16) throw new InvalidDataException($"Unexpected dtype {weight.DType} for '{key}'.");
+        using Tensor dense = Slice(key, weight, expert);
+        return ProjectionOps.EnsureF32(dense);
+    }
+
+    private Tensor Slice(string key, TensorLocation location, int? expert)
+    {
+        TensorShape shape = location.Shape;
+        return expert is int index
+            ? _set.ReadCopy(key, checked(index * (location.ByteLength / shape[0])), new TensorShape(shape[1], shape[2]))
+            : _set.ReadTensor(key);
+    }
+
+    private static Tensor Unpack(ReadOnlySpan<int> packed, ReadOnlySpan<float> scales, TensorShape result, int columns)
+    {
+        const int width = Hy4FlashWeightMap.ValuesPerWord, group = Hy4FlashWeightMap.GroupSize;
+        Tensor tensor = new(result, DType.F32);
+        try
+        {
+            Span<float> output = tensor.AsSpan<float>();
+            int word = 0, scale = 0, next = 0;
+            for (int row = 0; row < output.Length; row += columns)
+            {
+                for (int start = 0; start < columns; start += group)
+                {
+                    float factor = scales[scale++];
+                    int words = Math.Min(group, columns - start) / width;
+                    for (int i = 0; i < words; i++)
+                    {
+                        // compressed-tensors stores offset-binary codes, least significant nibble first.
+                        int bits = packed[word++];
+                        for (int j = 0; j < width; j++, bits >>>= 4) output[next++] = ((bits & 15) - 8) * factor;
+                    }
+                }
+            }
+            return tensor;
+        }
+        catch
+        {
+            tensor.Dispose();
+            throw;
+        }
+    }
 
     /// <inheritdoc />
     public Tensor Read(string name)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        if (Hy4FlashWeightMap.Classify(name) == Hy4FlashWeightClass.RoutedExperts) return ReadStack(name, null);
         if (!_set.Inventory.TryGetValue(name, out TensorLocation? location))
             throw new KeyNotFoundException($"The Hy4 Flash checkpoint has no tensor '{name}'.");
         if (location.DType == DType.F8E4M3) return Dequantize(name, location);
@@ -72,11 +177,16 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
 
     private unsafe Tensor Dequantize(string name, TensorLocation location)
     {
-        string scaleName = Hy4FlashWeightMap.ScaleKey(name);
-        if (!_set.Inventory.ContainsKey(scaleName))
+        string scaleName = Hy4FlashWeightMap.ScaleKey(Config, name);
+        if (!_set.Inventory.TryGetValue(scaleName, out TensorLocation? grid) || (grid.DType != DType.BF16 && grid.DType != DType.F32))
             throw new InvalidDataException($"FP8 tensor '{name}' has no scale grid '{scaleName}'.");
-        float[] scale;
-        using (Tensor scaleTensor = Read(scaleName)) scale = scaleTensor.AsReadOnlySpan<float>().ToArray();
+        using Tensor scaleTensor = _set.ReadTensor(scaleName);
+        if (location.Shape.Rank == 2)
+        {
+            using Tensor matrix = _set.ReadTensor(name);
+            return Fp8BlockF32Codec.Dequantize(matrix, scaleTensor);
+        }
+        using Tensor scale = ProjectionOps.EnsureF32(scaleTensor);
 
         long[] dims = new long[location.Shape.Rank];
         for (int i = 0; i < dims.Length; i++) dims[i] = location.Shape[i];
@@ -85,7 +195,7 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
         Tensor output = new(new TensorShape(dims), DType.F32);
         try
         {
-            DequantizeStack(codes, dims, scale, output.AsSpan<float>());
+            DequantizeStack(codes, dims, scale.AsReadOnlySpan<float>(), output.AsSpan<float>());
         }
         catch
         {

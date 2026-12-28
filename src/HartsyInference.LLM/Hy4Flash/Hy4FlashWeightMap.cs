@@ -18,6 +18,11 @@ public static class Hy4FlashWeightMap
     /// <summary>Prefix of the vision tower and projector.</summary>
     public const string VisionPrefix = "vit.";
 
+    internal const int GroupSize = 128;
+    internal const int ValuesPerWord = 8;
+    internal const string PackedSuffix = "_packed";
+    internal const string MixedScaleSuffix = "_scale";
+
     private const string Fp8Dtype = "F8_E4M3";
     private const int BlockEdge = 128;
     private static readonly string[] F32Only = ["F32"];
@@ -29,6 +34,19 @@ public static class Hy4FlashWeightMap
 
     /// <summary>The scale-grid key of FP8 weight <paramref name="weightKey"/>.</summary>
     public static string ScaleKey(string weightKey) => weightKey + ScaleSuffix;
+
+    /// <summary>Physical key for the projection or stack in the shard index.</summary>
+    internal static string StoredKey(Hy4FlashConfig config, string name) =>
+        config.IsMixedInt4 && Classify(name) == Hy4FlashWeightClass.RoutedExperts ? name + PackedSuffix : name;
+
+    /// <summary>Scale key for a logical model weight.</summary>
+    internal static string ScaleKey(Hy4FlashConfig config, string name) => name + (config.IsMixedInt4 ? MixedScaleSuffix : ScaleSuffix);
+
+    /// <summary>Whether the stored key is a scale rather than a model parameter (including the non-quantized hyper-connection scales).</summary>
+    internal static bool IsCompanion(Hy4FlashConfig config, string key) => config.IsMixedInt4
+        ? key.EndsWith(".weight_scale", StringComparison.Ordinal)
+            || (Classify(key) == Hy4FlashWeightClass.RoutedExperts && key.EndsWith(MixedScaleSuffix, StringComparison.Ordinal))
+        : key.EndsWith(ScaleSuffix, StringComparison.Ordinal);
 
     /// <summary>Every parameter the model reads, scale companions and the drafter excluded.</summary>
     public static IReadOnlyList<Hy4FlashExpectedTensor> Expected(Hy4FlashConfig c, bool includeVision = true)
@@ -65,9 +83,12 @@ public static class Hy4FlashWeightMap
                 drafter++;
                 continue;
             }
-            bool companion = t.Name.EndsWith(ScaleSuffix, StringComparison.Ordinal);
-            string weight = companion ? t.Name[..^ScaleSuffix.Length] : t.Name;
-            if (!expected.TryGetValue(weight, out Hy4FlashExpectedTensor entry))
+            bool companion = IsCompanion(config, t.Name);
+            bool packed = config.IsMixedInt4 && Classify(t.Name) == Hy4FlashWeightClass.RoutedExperts;
+            string weight = t.Name;
+            if (companion) weight = t.Name[..^(config.IsMixedInt4 ? MixedScaleSuffix.Length : ScaleSuffix.Length)];
+            else if (packed && t.Name.EndsWith(PackedSuffix, StringComparison.Ordinal)) weight = t.Name[..^PackedSuffix.Length];
+            if (!expected.TryGetValue(weight, out Hy4FlashExpectedTensor entry) || (!companion && StoredKey(config, weight) != t.Name))
             {
                 unmapped.Add(t.Name);
                 continue;
@@ -75,17 +96,26 @@ public static class Hy4FlashWeightMap
             if (companion)
             {
                 companions++;
-                CheckScale(t, all.TryGetValue(weight, out Hy4FlashTensorInfo w) ? w : null, entry.Shape, scales);
+                if (packed)
+                {
+                    if (!all.ContainsKey(StoredKey(config, weight))) scales.Add($"{t.Name} has no packed weight");
+                    long[] grid = [entry.Shape[0], entry.Shape[1], (entry.Shape[2] + GroupSize - 1) / GroupSize];
+                    if (t.DType != "BF16" || !t.Shape.AsSpan().SequenceEqual(grid))
+                        scales.Add($"{t.Name} requires a BF16 [{string.Join(", ", grid)}] scale grid");
+                }
+                else CheckScale(t, all.TryGetValue(weight, out Hy4FlashTensorInfo w) ? w : null, entry.Shape, scales);
                 continue;
             }
             mapped++;
-            seen.Add(t.Name);
-            if (!t.Shape.AsSpan().SequenceEqual(entry.Shape))
-                shapes.Add($"{t.Name} is [{string.Join(", ", t.Shape)}], expected [{string.Join(", ", entry.Shape)}]");
-            if (entry.Dtypes is { } allowed && !allowed.Contains(t.DType, StringComparer.Ordinal))
+            seen.Add(weight);
+            long[] shape = packed ? [entry.Shape[0], entry.Shape[1], entry.Shape[2] / ValuesPerWord] : entry.Shape;
+            if (!t.Shape.AsSpan().SequenceEqual(shape) || (packed && entry.Shape[2] % ValuesPerWord != 0))
+                shapes.Add($"{t.Name} is [{string.Join(", ", t.Shape)}], expected [{string.Join(", ", shape)}]");
+            IReadOnlyList<string>? allowed = packed ? I32Only : entry.Dtypes;
+            if (allowed is not null && !allowed.Contains(t.DType, StringComparer.Ordinal))
                 dtypes.Add($"{t.Name} is {t.DType}, expected {string.Join(" or ", allowed)}");
-            if (string.Equals(t.DType, Fp8Dtype, StringComparison.Ordinal) && !all.ContainsKey(ScaleKey(t.Name)))
-                scales.Add($"{t.Name} is FP8 with no scale grid");
+            if ((packed || t.DType == Fp8Dtype) && !all.ContainsKey(ScaleKey(config, weight)))
+                scales.Add($"{t.Name} has no scale grid");
         }
         List<string> missing = [.. expected.Keys.Where(k => !seen.Contains(k))];
         return new Hy4FlashWeightCoverage(new CheckpointKeyCoverage("Hy4 Flash", mapped, companions, drafter, unmapped, missing), shapes, scales, dtypes);
