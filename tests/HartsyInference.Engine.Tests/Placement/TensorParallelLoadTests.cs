@@ -1,10 +1,13 @@
 using System.Reflection;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Tests.PlacementChecks;
+using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Transformer;
 
 namespace HartsyInference.Engine.Tests.Placement;
 
@@ -169,6 +172,154 @@ public sealed class TensorParallelLoadTests
         }
         AssertReleased(first, last);
         Assert.Equal(before, MmapHandle.LiveMappedBytes);
+    }
+
+    [Fact]
+    public void EveryFailedPartitionAllocationReleasesWidenedInputsAndRankCopies()
+    {
+        using CpuReplacementTests.Fixture fixture = new(separateHead: false, allFloat: true, checkpointOnly: true);
+        using GgufLanguageModel.TpCheckpoint checkpoint = GgufLanguageModel.LoadForTensorParallel(fixture.Path);
+        using CpuBackend first = new(), last = new();
+        using HostStagedComm comm = new(2);
+        TpPlacement placement = new([first, last], comm);
+        TransformerConfig config = checkpoint.Config with { AttentionBias = true, RmsNormAddOne = true };
+        using Tensor norm = new(new TensorShape(config.HiddenSize), DType.F16);
+        using Tensor query = new(new TensorShape(config.QDim), DType.F16);
+        using Tensor kv = new(new TensorShape(config.KvDim), DType.F16);
+        norm.AsSpan<Half>().Fill((Half)0.5f);
+        query.AsSpan<Half>().Fill((Half)2f);
+        kv.AsSpan<Half>().Fill((Half)3f);
+        const string prefix = "model.layers.0.self_attn.";
+        Dictionary<string, Tensor> weights = new(checkpoint.Weights)
+        {
+            ["model.norm.weight"] = norm,
+            [prefix + "q_proj.bias"] = query,
+            [prefix + "k_proj.bias"] = kv,
+            [prefix + "v_proj.bias"] = kv,
+        };
+        void Load()
+        {
+            using TensorParallelTransformer tp = new(config, placement);
+            tp.LoadWeights(weights, "model");
+            Assert.Equal(1.5f, tp.EnumerateRankWeights(0).First().AsReadOnlySpan<float>()[0]);
+            Assert.Equal(3f, tp.EnumerateRankWeights(1).Last().AsReadOnlySpan<float>()[0]);
+        }
+
+        int events = TraceCopies(Load);
+        Assert.True(events > 0);
+        for (int at = 1; at <= events; at++) TraceCopies(Load, at);
+
+        // A widened bias can also fail validation before the first destination exists.
+        using Tensor odd = new(new TensorShape(3), DType.F16);
+        odd.AsSpan<Half>().Fill((Half)4f);
+        weights[prefix + "q_proj.bias"] = odd;
+        TraceCopies(() => Assert.Throws<ArgumentException>(Load));
+        Assert.Equal((Half)4f, odd.AsReadOnlySpan<Half>()[0]);
+        Assert.Equal((Half)0.5f, norm.AsReadOnlySpan<Half>()[0]);
+        Assert.Equal((Half)2f, query.AsReadOnlySpan<Half>()[0]);
+        Assert.Equal((Half)3f, kv.AsReadOnlySpan<Half>()[0]);
+        Assert.All(checkpoint.Weights.Values, weight => Assert.False(weight.AsReadOnlySpan<float>().IsEmpty));
+    }
+
+    [Fact]
+    public void FailedForwardCopiesAndFinalNormReleaseOutputsWithoutAdvancingCaches()
+    {
+        using CpuReplacementTests.Fixture fixture = new(separateHead: false, allFloat: true, checkpointOnly: true);
+        using GgufLanguageModel.TpCheckpoint checkpoint = GgufLanguageModel.LoadForTensorParallel(fixture.Path);
+        using CpuBackend first = new(), last = new();
+        using HostStagedComm comm = new(2);
+        using TensorParallelTransformer tp = new(checkpoint.Config, new TpPlacement([first, last], comm));
+        tp.LoadWeights(checkpoint.Weights, "model");
+        int Forward(int failAt)
+        {
+            KvCache[] caches = tp.CreateKvCaches();
+            return TraceCopies(() =>
+            {
+                try { tp.ForwardTp([0], 0, caches).Dispose(); }
+                finally
+                {
+                    // Appends can allocate cache pages lazily. Include their release in the trace.
+                    int[] lengths = caches.Select(cache => cache.CurrentLength).ToArray();
+                    foreach (KvCache cache in caches) cache.Dispose();
+                    Assert.All(lengths, length => Assert.Equal(failAt == 0 ? 1 : 0, length));
+                }
+            }, failAt);
+        }
+
+        int total = Forward(0);
+        // Creation and first host write are separate events. Fail at the first clone, the
+        // last residual write and the allocation and first write of the final normalization.
+        Forward(4);
+        Forward(total - 2);
+        Forward(total - 1);
+        Forward(total);
+    }
+
+    [Fact]
+    public void UnsafeSliceGeometryIsRejectedBeforeAnyCopy()
+    {
+        using Tensor scalar = new(new TensorShape(Array.Empty<long>()), DType.F32);
+        using Tensor cube = new(new TensorShape(4, 4, 2), DType.F32);
+        using Tensor matrix = new(new TensorShape(4, 4), DType.F32);
+        using Tensor vector = new(new TensorShape(4), DType.F32);
+        using Tensor overflow = new(new TensorShape(1L << 61, 4), DType.F32);
+        int events = TraceCopies(() =>
+        {
+            Assert.Throws<ArgumentException>(() => TensorParallelTransformer.SliceOutRows(scalar, 0, 2, "q"));
+            Assert.Throws<ArgumentException>(() => TensorParallelTransformer.SliceOutRows(cube, 0, 2, "q"));
+            Assert.Throws<ArgumentException>(() => TensorParallelTransformer.SliceInCols(cube, 0, 2, "o"));
+            Assert.Throws<ArgumentException>(() => TensorParallelTransformer.SliceInCols(vector, 0, 2, "o"));
+            Assert.Throws<ArgumentOutOfRangeException>(() => TensorParallelTransformer.SliceInCols(matrix, -1, 2, "o"));
+            Assert.Throws<ArgumentOutOfRangeException>(() => TensorParallelTransformer.SliceOutRows(matrix, 2, 2, "q"));
+            Assert.Throws<ArgumentOutOfRangeException>(() => TensorParallelTransformer.SliceOutRows(matrix, 0, 0, "q"));
+            Assert.Throws<OverflowException>(() => TensorParallelTransformer.SliceOutRows(overflow, 0, 2, "q"));
+        }, forbidCopies: true);
+        Assert.Equal(0, events);
+    }
+
+    private static int TraceCopies(Action action, int failAt = 0, bool forbidCopies = false)
+    {
+        // Stop before unsafe memory access even if a geometry guard regresses.
+        CopyProbe probe = new(forbidCopies ? 1 : failAt);
+        Assert.Null(Tensor.LifetimeProbe);
+        Tensor.LifetimeProbe = probe;
+        try
+        {
+            if (failAt == 0) action();
+            else Assert.Same(probe.Error, Assert.Throws<OutOfMemoryException>(action));
+        }
+        finally
+        {
+            Tensor.LifetimeProbe = null;
+        }
+        Assert.All(probe.Disposals.Values, count => Assert.Equal(1, count));
+        return probe.Events;
+    }
+
+    private sealed class CopyProbe(int failAt) : TensorLifetimeProbe
+    {
+        private readonly int _thread = Environment.CurrentManagedThreadId;
+        internal Dictionary<Tensor, int> Disposals { get; } = new(ReferenceEqualityComparer.Instance);
+        internal OutOfMemoryException Error { get; } = new("injected rank allocation failure");
+        internal int Events { get; private set; }
+
+        public override void OnCreated(Tensor tensor)
+        {
+            if (Environment.CurrentManagedThreadId != _thread) return;
+            if (++Events == failAt) throw Error;
+            Disposals.Add(tensor, 0);
+        }
+
+        public override void OnMaterializing(Tensor tensor)
+        {
+            if (Environment.CurrentManagedThreadId == _thread && ++Events == failAt) throw Error;
+        }
+
+        public override void OnDisposed(Tensor tensor, bool alreadyDisposed)
+        {
+            if (Environment.CurrentManagedThreadId == _thread && Disposals.TryGetValue(tensor, out int count))
+                Disposals[tensor] = count + 1;
+        }
     }
 
     private static void AssertReleased(Rank first, Rank last)
