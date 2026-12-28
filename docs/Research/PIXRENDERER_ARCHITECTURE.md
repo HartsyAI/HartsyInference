@@ -13,6 +13,12 @@ are pinned separately. The publisher uses Apache 2.0. No weights are packaged.
 | encoders/appearance_encoder | 86 | 11,943,376 | BF16 |
 | streaming/readout | 68 | 26,744,246 | F32 |
 
+Pass the publisher directory or one consolidated safetensors path to the service. A directory holding
+`pixrenderer-bf16.safetensors` also works. When it holds both formats, pass the file path explicitly.
+The consolidated layout prefixes each original tensor name with its component and a dot.
+All three transformer shards use `transformer.`. The other prefixes are `structure_encoder.`,
+`appearance_encoder.` and `readout.`. Preserve the original dtypes. Keep the umT5 text encoder separate.
+
 Use [Wan2.2-TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B/tree/921dbaf3f1674a56f47e83fb80a34bac8a8f203e)
 umT5-XXL with its tokenizer. The renderer pads the resulting text features with zeros to 512 × 4096
 before projecting to 3072 channels. The offline renderer, training checkpoints and high-resolution refiner are separate.

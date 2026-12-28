@@ -25,7 +25,8 @@ public sealed class PixRendererService
     private readonly string _textPath;
     private int _busy;
 
-    /// <summary>Supply the root of the streaming snapshot and Wan's original BF16 umT5 encoder repacked as safetensors.</summary>
+    /// <summary>Supply a packed PixRenderer safetensors file or the original streaming snapshot directory,
+    /// plus Wan's original BF16 umT5 encoder repacked as safetensors.</summary>
     public PixRendererService(IBackend backend, string directory, string textPath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
