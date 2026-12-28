@@ -22,6 +22,9 @@ NUL, then its little-endian 32-bit rank and 64-bit dimensions. The SHA-256 from 
 `5125c3168e7f7ca6e1e09043ba67d823dfbc6210bcdcee1e77a5362157704e5b`. The engine checks the validated header
 ranges cover the entire payload. Verify the actual weight bytes separately before use.
 
+For header-only validation, point `HARTSY_GLM54_INDEX` at the original index or `HARTSY_GLM54_SINGLE` at the
+single file and run the matching `PinnedTextReleaseTests` integration check in the Engine tests.
+
 ```csharp
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;

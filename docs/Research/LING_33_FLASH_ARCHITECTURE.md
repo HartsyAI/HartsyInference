@@ -152,6 +152,9 @@ Both layouts must contain all 211,321 tensors and exactly 566,654,500,960 payloa
 `bfecdadd56fba93190ee4bbbbfffe37d368432b8b226e26e4c108ac9a11ddbfe`. Preserve every tensor, including the
 vision weights and inverse scales. The service checks the complete inventory before mapping any weights.
 
+Point `HARTSY_LING33_INDEX` at the original index or `HARTSY_LING33_SINGLE` at the consolidated file to run
+the corresponding header-only `PinnedTextReleaseTests` integration check in the Engine tests.
+
 The official tokenizer and template matched Python's token IDs for the user message “Hello” with thinking
 enabled and disabled. The test also checks NFC and Chinese. The generation adapter is tested on a tiny
 hybrid checkpoint. No full-release chat response or sustained throughput measurement is available. Loading a

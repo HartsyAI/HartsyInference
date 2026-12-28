@@ -5,6 +5,7 @@ using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Metadata;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests;
 
 namespace HartsyInference.Engine.Tests.Services;
 
@@ -43,6 +44,42 @@ public sealed class PinnedTextReleaseTests : IDisposable
         if (template is not null) metadata.Add("chat_template", template);
         SafeTensorsWriter.Save(file, weights, metadata);
         return file;
+    }
+
+    [RealWeightsFact("HARTSY_GLM54_INDEX")]
+    [Trait("Category", "Integration")]
+    public void OriginalGlm54Release_ValidatesEveryShardWithoutMapping() =>
+        CheckSnapshot("HARTSY_GLM54_INDEX", GlmLoopHostPlanner.RequireRelease, 282, 118_980, 780_221_386_756);
+
+    [RealWeightsFact("HARTSY_LING33_INDEX")]
+    [Trait("Category", "Integration")]
+    public void OriginalLing33Release_ValidatesEveryShardWithoutMapping() =>
+        CheckSnapshot("HARTSY_LING33_INDEX", Ling33FlashHostPlanner.RequireRelease, 53, 211_321, 566_654_500_960);
+
+    [RealWeightsFact("HARTSY_GLM54_SINGLE")]
+    [Trait("Category", "Integration")]
+    public void PackedGlm54Release_ValidatesEveryTensorWithoutMapping() =>
+        CheckSnapshot("HARTSY_GLM54_SINGLE", GlmLoopHostPlanner.RequireRelease, 1, 118_980, 780_221_386_756);
+
+    [RealWeightsFact("HARTSY_LING33_SINGLE")]
+    [Trait("Category", "Integration")]
+    public void PackedLing33Release_ValidatesEveryTensorWithoutMapping() =>
+        CheckSnapshot("HARTSY_LING33_SINGLE", Ling33FlashHostPlanner.RequireRelease, 1, 211_321, 566_654_500_960);
+
+    private static void CheckSnapshot(string variable, Func<string, CancellationToken, VerifiedTextCheckpoint> open,
+        int files, int tensors, long bytes)
+    {
+        string path = Path.GetFullPath(Environment.GetEnvironmentVariable(variable)!);
+        string directory = Path.GetDirectoryName(path)!;
+        if (files != 1) Assert.Equal(HfCheckpointDirectory.IndexFileName, Path.GetFileName(path));
+        using VerifiedTextCheckpoint release = open(directory, CancellationToken.None);
+        using ShardedSafeTensorSet source = release.TakeWeights();
+        if (files == 1) Assert.Equal(path, Assert.Single(source.Shards).Path);
+        Assert.Equal(files, source.Shards.Count);
+        Assert.Equal(tensors, source.Inventory.Count);
+        Assert.Equal(bytes, source.TotalTensorBytes);
+        Assert.Equal(0, source.MappedShardCount);
+        Assert.NotEmpty(release.Template);
     }
 
     [Fact]
