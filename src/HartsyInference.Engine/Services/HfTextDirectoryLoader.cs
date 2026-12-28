@@ -191,12 +191,7 @@ internal static class HfTextDirectoryLoader
         if (string.Equals(info.ModelType, Ernie5Config.ModelType, StringComparison.Ordinal))
             Ernie5Config.RequireRunnable(info.Root, info.ConfigPath);
         // Refused here, before TextService unloads the model it replaces.
-        if (streamHy4 && IsHy4Flash(info))
-        {
-            if (!File.Exists(Path.Combine(info.Root, "tokenizer.json")))
-                throw new HartsyInferenceException($"'{info.Root}' has no tokenizer.json for streamed Hy4 Flash.");
-        }
-        else FindHostReferenceFamily(info)?.RequireRunnable?.Invoke(info);
+        if (!streamHy4 || !IsHy4Flash(info)) FindHostReferenceFamily(info)?.RequireRunnable?.Invoke(info);
         bool stateful = IsStatefulFamily(info);
         bool miniMax = string.Equals(info.ModelType, MiniMaxM3HfConfigReader.ModelType, StringComparison.Ordinal);
         bool ergo = IsErgo(info);

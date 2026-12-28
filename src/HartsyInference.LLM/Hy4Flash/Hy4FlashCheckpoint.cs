@@ -32,7 +32,7 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
     {
         Hy4FlashStreamingProfile profile = Hy4FlashStreamingProfile.Inspect(this, maxTokens);
         if (profile.WorkingSetBytes > budgetBytes)
-            throw new InvalidOperationException($"The Hy4 Flash working set needs {profile.WorkingSetBytes} bytes, above the {budgetBytes} byte budget.");
+            throw new InvalidOperationException($"Hy4 Flash needs {profile.WorkingSetBytes} bytes, above the {budgetBytes} byte budget.");
         Streaming = true;
     }
 
@@ -192,8 +192,12 @@ public sealed class Hy4FlashCheckpoint : IModelWeightSource, IDisposable
             long offset = head.DType.ComputeByteCount((long)start * width);
             using Tensor raw = _set.ReadCopy(key, offset, new TensorShape(count, width));
             using Tensor? widened = raw.DType == DType.F32 ? null : ProjectionOps.EnsureF32(raw);
-            float[] part = HostOps.Project(backend, hidden, rows, width, widened ?? raw, count);
-            for (int row = 0; row < rows; row++) part.AsSpan(row * count, count).CopyTo(output.AsSpan(row * vocab + start));
+            for (int first = 0; first < rows; first += Hy4FlashStreamingProfile.PrefillRows)
+            {
+                int n = Math.Min(rows - first, Hy4FlashStreamingProfile.PrefillRows);
+                float[] part = HostOps.Project(backend, hidden.Slice(first * width, n * width), n, width, widened ?? raw, count);
+                for (int row = 0; row < n; row++) part.AsSpan(row * count, count).CopyTo(output.AsSpan((first + row) * vocab + start));
+            }
         }
         return output;
     }

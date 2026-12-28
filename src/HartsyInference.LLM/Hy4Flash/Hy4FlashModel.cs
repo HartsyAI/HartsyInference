@@ -94,10 +94,18 @@ public sealed class Hy4FlashModel : IDisposable
         new(_backend, _cfg, index, source, _cfg.LayerKinds[index] == Hy4FlashLayerKind.Indexed ? _indexedRope : _slidingRope);
 
     /// <summary>A fresh sequence state.</summary>
-    public Hy4FlashSequenceState CreateState() => new(
-        [.. Enumerable.Range(0, _layers.Length).Select(i => Hy4FlashLayer.CreateState(_cfg, i, MaxPositions))],
-        new Hy4FlashMropeRows(_cfg.QkRopeHeadDim / 2, MaxPositions, _cfg.IndexedRopeTheta, _cfg.MropeSection),
-        new Hy4FlashMropeRows(_cfg.QkRopeHeadDim / 2, MaxPositions, _cfg.SlidingRopeTheta, _cfg.MropeSection)) { Owner = this };
+    public Hy4FlashSequenceState CreateState() => CreateState(MaxPositions);
+
+    /// <summary>Allocates only the requested cache rows, bounded by the loaded model context.</summary>
+    internal Hy4FlashSequenceState CreateState(int capacity)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(capacity, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(capacity, MaxPositions);
+        return new Hy4FlashSequenceState(
+            [.. Enumerable.Range(0, _layers.Length).Select(i => Hy4FlashLayer.CreateState(_cfg, i, capacity))],
+            new Hy4FlashMropeRows(_cfg.QkRopeHeadDim / 2, capacity, _cfg.IndexedRopeTheta, _cfg.MropeSection),
+            new Hy4FlashMropeRows(_cfg.QkRopeHeadDim / 2, capacity, _cfg.SlidingRopeTheta, _cfg.MropeSection)) { Owner = this };
+    }
 
     /// <summary>Runs <paramref name="tokenIds"/> at the positions after the state's cache and returns the logits of the last token, or of every token with <paramref name="allRows"/>.
     /// With <paramref name="images"/> given, each run of image placeholder ids takes its next entry (without it the placeholder id is an ordinary token, as in the reference): its feature rows replace the embeddings and its tokens get the frame positions (time constant,
@@ -120,7 +128,8 @@ public sealed class Hy4FlashModel : IDisposable
         if (!ReferenceEquals(state.Owner, this)) throw new ArgumentException("The state was created by another model; use this model's CreateState.", nameof(state));
         int tokens = tokenIds.Length, h = _cfg.HiddenSize, hc = _cfg.HcMult, start = state.Length;
         if (tokens < 1) throw new ArgumentException("Forward needs at least one token.", nameof(tokenIds));
-        if (start + tokens > MaxPositions) throw new InvalidOperationException($"The state holds {MaxPositions} positions; {start + tokens} were asked for.");
+        int capacity = state.Layers[0].Capacity;
+        if (tokens > capacity - start) throw new InvalidOperationException($"The state holds {capacity} positions; {start + tokens} were asked for.");
 
         // The state's token history is only extended once every layer has run, so a refused or failed call leaves Ids and Length as they were.
         int[] ids = new int[start + tokens];
