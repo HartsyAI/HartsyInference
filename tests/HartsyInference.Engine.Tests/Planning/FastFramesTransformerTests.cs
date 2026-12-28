@@ -4,16 +4,76 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.Engine.Tests.Services;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.PyTorch;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
 
+[Collection(HostMemoryCountersCollection.Name)]
 public sealed class FastFramesTransformerTests
 {
     private const int Width = 1536;
     private const string Prefix = FastFramesRecipe.GeneratorKeyPrefix;
+
+    [Fact]
+    public void WanPatchCopyIsReleasedAfterFailedLoadReplacementAndDisposal()
+    {
+        Dictionary<string, Tensor> staged = Generator(1, true).ToDictionary(
+            t => t.Name[Prefix.Length..], t => new Tensor(t.Shape, DType.F32));
+        try
+        {
+            Dictionary<string, Tensor> weights = WanVideoCheckpointConverter.Convert(staged).Transformer;
+            using WanVideoTransformer transformer = new(WanConfigDetector.Detect(weights));
+            Tensor source = weights["patch_embedding.weight"];
+            source.AsSpan<float>()[0] = 7f;
+            Tensor output = weights["proj_out.weight"];
+            weights.Remove("proj_out.weight");
+            PatchProbe probe = new();
+            Assert.Null(Tensor.LifetimeProbe);
+            Tensor.LifetimeProbe = probe;
+            try
+            {
+                Assert.Throws<KeyNotFoundException>(() => transformer.LoadWeights(weights));
+            }
+            finally
+            {
+                Tensor.LifetimeProbe = null;
+            }
+            Assert.Equal(0, Assert.Single(probe.Copies).OwnedHostBytes);
+            weights.Add("proj_out.weight", output);
+            transformer.LoadWeights(weights);
+            Tensor first = Assert.Single(transformer.EnumerateWeights().Except(weights.Values));
+            Assert.Equal(7f, first.AsReadOnlySpan<float>()[0]);
+            transformer.LoadWeights(weights);
+            Assert.Equal(0, first.OwnedHostBytes);
+            Tensor second = Assert.Single(transformer.EnumerateWeights().Except(weights.Values));
+            Assert.Equal(Width * 64L * sizeof(float), second.OwnedHostBytes);
+            transformer.Dispose();
+            Assert.Equal(0, second.OwnedHostBytes);
+            Assert.Throws<ObjectDisposedException>(() => transformer.LoadWeights(weights));
+            Assert.Equal(7f, source.AsReadOnlySpan<float>()[0]);
+        }
+        finally
+        {
+            foreach (Tensor tensor in staged.Values) tensor.Dispose();
+        }
+    }
+
+    private sealed class PatchProbe : TensorLifetimeProbe
+    {
+        private readonly int _thread = Environment.CurrentManagedThreadId;
+        internal List<Tensor> Copies { get; } = [];
+
+        public override void OnMaterializing(Tensor tensor)
+        {
+            if (Environment.CurrentManagedThreadId == _thread) Copies.Add(tensor);
+        }
+
+        public override void OnCreated(Tensor tensor) { }
+        public override void OnDisposed(Tensor tensor, bool alreadyDisposed) { }
+    }
 
     [Theory]
     [InlineData(true, true)]

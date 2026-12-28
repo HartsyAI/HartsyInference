@@ -104,9 +104,27 @@ public sealed unsafe partial class WanVideoTransformer : IDisposable, IStreamabl
 
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
     {
-        // patch_embedding.weight [inner, in, pt, ph, pw] → [inner, patchVec] (contiguous).
+        ObjectDisposedException.ThrowIf(_disposed != 0, this);
+        // Reshape2d creates an owned matrix even for a borrowed F32 patch. Keep the same conversion
+        // order so the half-precision patch scratch is gone before any norms are widened.
         Tensor pw = w["patch_embedding.weight"];
-        _patchW2d = WanDitOps.Reshape2d(pw, _config.InnerDim, _patchVec);
+        Tensor patch = WanDitOps.Reshape2d(pw, _config.InnerDim, _patchVec);
+        try
+        {
+            LoadProjections(w);
+        }
+        catch
+        {
+            patch.Dispose();
+            throw;
+        }
+        Tensor? previous = _patchW2d;
+        _patchW2d = patch;
+        previous?.Dispose();
+    }
+
+    private void LoadProjections(IReadOnlyDictionary<string, Tensor> w)
+    {
         w.TryGetValue("patch_embedding.bias", out _patchB);
         if (OutputHead is null)
         {
@@ -643,11 +661,13 @@ public sealed unsafe partial class WanVideoTransformer : IDisposable, IStreamabl
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
+            Tensor? patch = _patchW2d;
             _patchW2d = _patchB = _projOutW = _projOutB = _finalScaleShift = null;
             _timeEmb1W = _timeEmb1B = _timeEmb2W = _timeEmb2B = _timeProjW = _timeProjB = null;
             _textW1 = _textB1 = _textW2 = _textB2 = null;
             _imgEmbedder.Clear();
-            ClearContextRope();
+            try { ClearContextRope(); }
+            finally { patch?.Dispose(); }
         }
         GC.SuppressFinalize(this);
     }
