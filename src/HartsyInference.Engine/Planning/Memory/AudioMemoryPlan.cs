@@ -19,8 +19,14 @@ public sealed record AudioMemoryPlan(string Device, bool Cached, long ColdMapped
     long DecodeCacheBytes, long RequiredHostBytes, long? AvailableHostBytes, long? AvailableCommitBytes,
     long DeviceWeightBytes, long? HeldDeviceBytes, long RequiredDeviceBytes, long? AvailableDeviceBytes, long ReservedDeviceBytes)
 {
+    /// <summary>Only host requirements are known for this GPU runner. Device byte fields are unavailable.</summary>
+    public bool DevicePeakUnknown { get; init; }
+
     /// <summary>Potential private weight release on a CPU switch. This is excluded from the live free readings.</summary>
     public long ReclaimableHostBytes { get; init; }
+
+    /// <summary>Known private forward workspace that coexists with the runner weights on each call.</summary>
+    public long ForwardWorkspaceBytes { get; init; }
 
     /// <summary>Additional voice embedding storage for this request, excluding a cached speaker.</summary>
     public long VoiceBytes { get; init; }

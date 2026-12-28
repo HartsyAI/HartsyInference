@@ -89,8 +89,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     {
         cancel.ThrowIfCancellationRequested();
         (spec, request) = ResolveVision(spec, request);
-        if (AudioPreview(spec, request) is { } audio)
-            return Task.FromResult(audio.Estimate ?? throw new NotSupportedException(audio.Reason));
+        if (StandalonePreview(spec, request) is { } standalone)
+            return Task.FromResult(standalone.Estimate ?? throw new NotSupportedException(standalone.Reason));
         if (spec.Modality == Modality.Transcribe)
         {
             if (request.Diarization) throw new NotSupportedException("Diarization adds a CAM++ speaker encoder with no verified peak.");
@@ -143,7 +143,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     {
         cancel.ThrowIfCancellationRequested();
         (spec, request) = ResolveVision(spec, request);
-        if (AudioPreview(spec, request) is { } audio) return Task.FromResult(audio);
+        if (StandalonePreview(spec, request) is { } standalone) return Task.FromResult(standalone);
         if (spec.Modality == Modality.Transcribe) return Task.FromResult(AssessTranscription(spec, request));
         if (spec.Modality is Modality.Vision or Modality.Embedding)
         {
@@ -320,8 +320,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         return Task.FromResult(WithHost(onDevice, host));
     }
 
-    /// <summary>Use the same audio workload for both estimate and admission previews.</summary>
-    private MemoryFit? AudioPreview(ModelSpec spec, MemoryEstimateRequest request)
+    /// <summary>Keep standalone workloads out of the generic diffusion checkpoint classifier.</summary>
+    private MemoryFit? StandalonePreview(ModelSpec spec, MemoryEstimateRequest request)
     {
         if (request.SpeechText is not null)
         {
@@ -330,6 +330,23 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         }
         if (request.Voice is not null && spec.Modality != Modality.Speech)
             throw new ArgumentException("Voice is only available for speech previews.");
+        if (spec.Modality is Modality.LiveMusic or Modality.VoiceConvert or Modality.Signal or Modality.Decision
+            or Modality.World or Modality.Restore)
+        {
+            return new MemoryFit
+            {
+                Verdict = MemoryFitVerdict.Unknown, EffectiveTier = PreviewTier(request.Vram),
+                Reason = PrimaryModelAdmission.MissingProfile(spec.Modality),
+            };
+        }
+        if (spec.Modality == Modality.Fx)
+        {
+            if (request.Batch != 1 || request.Width != 1 || request.Height != 1 || request.Frames.HasValue
+                || request.Duration.HasValue || request.CfgScale.HasValue || request.Diarization || request.Text is not null
+                || request.VideoSwapModel is not null || request.GridResolution != 0 || request.Vram is not null)
+                throw new ArgumentException("Audio effect previews accept a single local checkpoint and memory policy.");
+            return _engine.FxInternal.PreviewMemory(spec, request.Memory, PreviewTier(null));
+        }
         if (spec.Modality == Modality.Speech)
         {
             if (request.Batch != 1 || request.Width != 1 || request.Height != 1 || request.Frames.HasValue
@@ -738,6 +755,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             if (loaded.DeviceKey == device &&
                 TextDeviceSlot.SameModelPath(loaded.ModelPath, path))
             {
+                if (PreviewPrefetchRefusal(loaded.Placement, input, tier) is { } refusal) return refusal;
                 TextService.ValidateReuse(loaded.Placement, input.Memory ?? new MemoryPolicy(), input);
                 return FitFromPlacement(TextPlacementProbe.IncludeCpuRejection(service.PreviewLoaded(loaded, input), input.CpuRejection), tier);
             }
@@ -746,7 +764,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         {
             TextPlacement plan;
             if (keys.Length > 1)
-                plan = TextService.PlanFixedSplit(path, input, keys, device.Contains('+') ? null : _engine.Placement.ShardRatios);
+                plan = TextService.PlanFixedSplit(path, input, keys, device.Contains('+') ? null : _engine.Placement.ShardRatios,
+                    preview: true);
             else if (BackendFactory.Kind(device) == "vulkan")
             {
                 // Vulkan needs live backend telemetry. Only borrow the primary when routing selected it.
@@ -759,7 +778,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 plan = service.PreviewSlot(device, path, input, selected);
             }
             else
-                plan = service.PreviewSlot(device, path, input);
+                plan = service.PreviewSlot(device, path, input, autoCandidate: input.Memory?.Prefetch == "on");
+            if (PreviewPrefetchRefusal(plan, input, tier) is { } refusal) return refusal;
             if (plan.AssumedContext) plan = plan with { AssumedContext = true, Reason = $"Default context. {plan.Reason}" };
             return FitFromPlacement(plan, tier);
         }
@@ -774,12 +794,28 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         }
     }
 
+    /// <summary>Report the current request's probes even when prefetch is unavailable on an otherwise viable
+    /// placement. A warm slot can carry probes from its original load. Never reuse those for a different request.</summary>
+    internal static MemoryFit? PreviewPrefetchRefusal(TextPlacement plan, TextRequest input, VramTier tier)
+    {
+        if (input.Memory?.Prefetch != "on") return null;
+        TextPlacement rejected = ExpertOffloadSetup.CheckPrefetch(plan, input.Memory, autoCandidate: true);
+        if (!rejected.PrefetchRejected) return null;
+        string primary = rejected.Devices[0];
+        TextPlacementCandidate current = TextPlacementCandidate.Capture(primary, rejected);
+        List<TextPlacementCandidate> probes = [.. input.AutoCandidates];
+        int index = probes.FindIndex(candidate => candidate.Primary == primary);
+        if (index < 0) probes.Add(current);
+        else probes[index] = current;
+        return FitFromPlacement(rejected with { AutoCandidates = probes.AsReadOnly() }, tier);
+    }
+
     /// <summary>A placement as a fit: one GPU and a split are both full-speed residency; expert offload works but runs part of the
     /// model on the CPU, so it reads as <see cref="MemoryFitVerdict.Streamed"/>; nothing fitting is
     /// <see cref="MemoryFitVerdict.Infeasible"/>.</summary>
     internal static MemoryFit FitFromPlacement(TextPlacement plan, VramTier tier) => new()
     {
-        Verdict = plan.TelemetryMissing ? MemoryFitVerdict.Unknown
+        Verdict = plan.TelemetryMissing || plan.PrefetchRejected ? MemoryFitVerdict.Unknown
             : !plan.Feasible ? MemoryFitVerdict.Infeasible
             : plan.Mode == TextPlacementMode.Offload || plan.StorageBacked || plan.CpuExperts ? MemoryFitVerdict.Streamed
             : MemoryFitVerdict.Resident,

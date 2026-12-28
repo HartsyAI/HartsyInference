@@ -1,6 +1,5 @@
 using HartsyInference.Audio.Models.Kyutai;
 using HartsyInference.Core.Backends;
-using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Planning.Memory;
 
@@ -92,13 +91,4 @@ public sealed partial class SpeechService
     private KyutaiCall? PlanKyutai(SpeechSelection selection, string? text, string? voice, bool weightsOnly = false) =>
         selection.Descriptor == KyutaiTtsModel.Descriptor && !_engine.PrimaryIsGpu
             ? new KyutaiCall(this, text, voice, () => _engine.AudioRuntime.Tts.Resident(selection.Key), weightsOnly) : null;
-
-    private static void CheckKyutaiLimit(AudioLoadProfile profile, bool cached, long limit)
-    {
-        // A policy limit includes resident weights. Live free room only needs the incremental request.
-        long full = checked((cached ? profile.MaterializedBytes : 0) + profile.RequiredHostBytes(cached));
-        if (full > limit)
-            throw new OutOfHostMemoryException(MemoryReservation.LimitReason("Kyutai speech CPU memory", full, limit, loadOnly: true),
-                full, limit, limit);
-    }
 }

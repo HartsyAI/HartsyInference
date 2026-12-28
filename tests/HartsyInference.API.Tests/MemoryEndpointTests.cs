@@ -20,6 +20,48 @@ namespace HartsyInference.API.Tests;
 /// <summary>Transport checks for per-request memory limits and the preview response.</summary>
 public sealed class MemoryEndpointTests
 {
+    [Fact]
+    public void SeparatorPreviewCarriesTheLocalCheckpointAndCpuWorkingSet()
+    {
+        JsonSerializerOptions options = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
+        MemoryPlanRequest input = JsonSerializer.Deserialize<MemoryPlanRequest>(
+            """{"modality":"fx","model":"deformer:deformer_s","modelPath":"s.pt","memory":{"retention":"unload"}}""", options)!;
+        Assert.Equal(Modality.Fx, input.Modality);
+        Assert.Equal("s.pt", input.ModelPath);
+        Assert.Equal("unload", input.ToEstimate().Memory!.Retention);
+        MemoryFit fit = new()
+        {
+            Verdict = MemoryFitVerdict.Unknown, EffectiveTier = default, Reason = "Only a minimum",
+            Audio = new("cpu", false, 120, 0, 0, 310, 300, null, 0, null, 0, null, 0) { ForwardWorkspaceBytes = 310 },
+        };
+        JsonElement audio = JsonSerializer.SerializeToElement(fit, MemoryJsonContext.Default.MemoryFit).GetProperty("audio");
+        Assert.Equal(120, audio.GetProperty("coldMappedBytes").GetInt64());
+        Assert.Equal(310, audio.GetProperty("forwardWorkspaceBytes").GetInt64());
+    }
+
+    [Fact]
+    public void AutoCandidatesExposeIndividualPeaksAndDoNotSerializeParentPlans()
+    {
+        TextPlacementCandidate rejected = new("cuda:0", "cuda:0+cuda:1", TextPlacementMode.Split, false, false, 210, 320, "No room")
+        {
+            DeviceBudgets = [new("cuda:0", 110, 100, 20), new("cuda:1", 100, 220, 17)],
+            Stages = [new("cuda:0", 0, 3), new("cuda:1", 3, 5)],
+            HostRequiredBytes = 123, HostAvailableBytes = 0, HostPeakPhase = "upload", CommitAvailableBytes = null,
+        };
+        MemoryFit fit = new()
+        {
+            Placement = new(TextPlacementMode.Gpu, true, ["cuda:1"], 0, 100, 220, "fits") { AutoCandidates = [rejected] },
+            Verdict = MemoryFitVerdict.Resident, EffectiveTier = default, Reason = "fits",
+        };
+        JsonElement row = JsonSerializer.SerializeToElement(fit, MemoryJsonContext.Default.MemoryFit)
+            .GetProperty("placement").GetProperty("autoCandidates")[0];
+        Assert.Equal(20, row.GetProperty("deviceBudgets")[0].GetProperty("reserveBytes").GetInt64());
+        Assert.Equal(3, row.GetProperty("stages")[1].GetProperty("startLayer").GetInt32());
+        Assert.Equal(0, row.GetProperty("hostAvailableBytes").GetInt64());
+        Assert.Equal(JsonValueKind.Null, row.GetProperty("commitAvailableBytes").ValueKind);
+        Assert.False(row.TryGetProperty("autoCandidates", out _));
+    }
+
     [Theory]
     [InlineData("matting", VisionMode.Matting)]
     [InlineData("backgroundRemoval", VisionMode.BackgroundRemoval)]

@@ -32,7 +32,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         public string Backend { get; init; } = "auto";
 
         [CommandOption("--modality")]
-        [Description("Text (default), image, video, mesh, vision, embedding, transcribe, speech or music.")]
+        [Description("Text (default), image, video, mesh, vision, embedding, transcribe, speech, music or fx.")]
         public Modality Modality { get; init; } = Modality.Text;
 
         [CommandOption("--voice")]
@@ -127,7 +127,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         /// <summary>Build the same request shape used by generation, preserving unknown context when no prompt is supplied.</summary>
         internal MemoryEstimateRequest Estimate(bool returnsSvg = false)
         {
-            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe or Modality.Music or Modality.Speech))
+            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe or Modality.Music or Modality.Speech or Modality.Fx))
                 throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
             if (Voice is not null && Modality != Modality.Speech)
                 throw new ArgumentException("--voice requires a speech preview.");
@@ -245,10 +245,14 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             yield return $"Weight conversion uses {Size(audio.LoadScratchBytes)} of scratch space before decoding.";
         if (audio.ReclaimableHostBytes > 0)
             yield return $"Idle audio models hold an estimated {Size(audio.ReclaimableHostBytes)} of private RAM, excluded from free memory.";
+        if (audio.ForwardWorkspaceBytes > 0)
+            yield return $"Known forward workspace needs {Size(audio.ForwardWorkspaceBytes)} per call.";
         if (audio.VoiceBytes > 0) yield return $"The selected voice needs {Size(audio.VoiceBytes)} of additional RAM.";
         if (audio.SpeechFrames is int frames) yield return $"The speech schedule allows up to {frames} frames.";
         if (audio.DecodeCacheBytes > 0) yield return $"One decode window uses {Size(audio.DecodeCacheBytes)}.";
-        if (audio.Device != "cpu")
+        if (audio.DevicePeakUnknown)
+            yield return $"Device weights and workspace on {audio.Device} are unknown.";
+        else if (audio.Device != "cpu")
             yield return $"Device target needs {Size(audio.RequiredDeviceBytes)} including {Size(audio.ReservedDeviceBytes)} reserve. "
                 + $"Available device memory is {Size(audio.AvailableDeviceBytes)}.";
     }
@@ -296,7 +300,21 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
     internal static string DescribeCandidate(TextPlacementCandidate candidate)
     {
         string status = candidate.TelemetryMissing ? "unverified" : candidate.Feasible ? "feasible" : "rejected";
-        return $"Auto checked {candidate.Primary} for {candidate.Mode} on {candidate.DeviceKey} ({status}). {candidate.Reason}";
+        string summary = $"Auto checked {candidate.Primary} for {candidate.Mode} on {candidate.DeviceKey} ({status}). {candidate.Reason}";
+        if (candidate.Feasible && !candidate.TelemetryMissing) return summary;
+        if (candidate.DeviceBudgets is { Count: > 1 } stages)
+        {
+            foreach (TextDeviceBudget stage in stages)
+                summary += $" {stage.Device} needs {Size(stage.RequiredBytes)} including {Size(stage.ReserveBytes)} reserve, {Size(stage.AvailableBytes)} available.";
+        }
+        if (candidate.HostRequiredBytes is long host)
+        {
+            string phase = candidate.HostPeakPhase is string name ? $" during {name}" : "";
+            summary += $" The plan needs {Size(host)} of RAM{phase}. Available RAM is {Size(candidate.HostAvailableBytes)}.";
+        }
+        if (candidate.CommitBytes is long commit)
+            summary += $" Commit needs {Size(commit)}. Available commit is {Size(candidate.CommitAvailableBytes)}.";
+        return summary;
     }
 
     /// <summary>Load and generation are separate phases. The requested minimum already includes any cold copies.</summary>

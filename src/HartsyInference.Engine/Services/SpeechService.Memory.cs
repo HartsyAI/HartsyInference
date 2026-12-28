@@ -70,7 +70,7 @@ public sealed partial class SpeechService
             AudioRuntime runtime = _engine.AudioRuntime;
             AudioJob job = new(runtime.Tts, key) { ReadProfile = read, HostWindow = PlanKyutai(selected, text, voice)?.Window };
             if (runtime.PreviewWeights(job, out AudioLoadProfile? profile) is { } state && profile is not null)
-                CheckKyutaiLimit(profile, state.Cached, cap);
+                AudioHostPreview.CheckLimit(profile, state.Cached, cap, "Kyutai speech CPU memory");
             throw new NotSupportedException("The full Kyutai speech CPU peak is unknown. A hard RAM cap cannot be enforced.");
         }
         return selected;
@@ -117,21 +117,7 @@ public sealed partial class SpeechService
         if (profile is null)
             return Unknown("No verified local Piper inventory for the selected voice. Check its ONNX or converted weights and matching configuration.");
 
-        HostMemoryReading machine = _engine.HostMemoryProbe();
-        long? room = machine.LoadRoom(allowStorage: true);
-        long? commit = machine.AvailableCommitBytes;
         long required = profile.RequiredHostBytes(cached);
-        (long pending, long pendingCommit) = MemoryReservation.PendingHost();
-        AudioMemoryPlan plan = new("cpu", cached, profile.MappedBytes, profile.MaterializedBytes, profile.DecodeCacheBytes,
-            required, room.HasValue ? Math.Max(0, room.Value - pending) : null,
-            commit.HasValue ? Math.Max(0, commit.Value - pendingCommit) : null, 0, null, 0, null, 0)
-        {
-            SourceBufferBytes = profile.SourceBufferBytes,
-            LoadScratchBytes = cached ? 0 : profile.LoadScratchBytes,
-            VoiceBytes = profile.VoiceBytes,
-            SpeechFrames = kyutai?.Frames,
-            ReclaimableHostBytes = reclaimable,
-        };
         string source = cached ? "Cached" : "Cold";
         string reason = $"{source} Piper on CPU needs {MemoryReservation.Size(required)} additional private memory for the voice weights. "
             + "Later conversions, phonemization and synthesis workspace are unprofiled.";
@@ -144,34 +130,8 @@ public sealed partial class SpeechService
                 + $"{workload} Codec output, streaming queues and other workspaces have an unknown peak.";
             if (selection.Memory?.RamLimitBytes is not null) reason += " A hard RAM cap cannot be enforced.";
         }
-        if (room is null && required > 0) reason += " Available RAM is unknown.";
-        MemoryFit fit = Unknown(reason) with
-        {
-            Audio = plan,
-            Estimate = new MemoryEstimate
-            {
-                FamilyId = kyutai is null ? "piper" : "kyutaitts",
-                Accuracy = MemoryEstimateAccuracy.HeaderOnly,
-                Phases = [new MemoryPhase(MemoryComponent.Stage, checked(profile.MappedBytes + profile.MaterializedBytes),
-                    required - (cached ? 0 : profile.MaterializedBytes), profile.MaterializedBytes, profile.MappedBytes > 0)],
-            },
-        };
-        List<MemoryClaim> claims = [];
-        profile.AddHostClaims(claims, cached, room, commit);
-        try
-        {
-            if (kyutai is not null && selection.Memory?.RamLimitBytes is long cap)
-                CheckKyutaiLimit(profile, cached, cap);
-            RecipeMemoryAdmission.ValidateClaims(claims, (pending, pendingCommit));
-            return fit;
-        }
-        catch (OutOfHostMemoryException refused)
-        {
-            long deficit = AudioRuntime.HostDeficit(required, room, commit, (pending, pendingCommit));
-            if (selection.Memory?.RamLimitBytes is null && deficit > 0 && reclaimable >= deficit)
-                return fit with { Reason = $"Unloading idle audio models could release up to {MemoryReservation.Size(reclaimable)}. "
-                    + "The engine will recheck RAM and commit before loading. " + reason };
-            return fit with { Verdict = MemoryFitVerdict.Infeasible, Reason = refused.Message };
-        }
+        return AudioHostPreview.Assess(kyutai is null ? "piper" : "kyutaitts", profile, cached, reclaimable,
+            _engine.HostMemoryProbe(), tier, reason, kyutai?.Frames, kyutai is null ? null : selection.Memory?.RamLimitBytes,
+            "Kyutai speech CPU memory");
     }
 }

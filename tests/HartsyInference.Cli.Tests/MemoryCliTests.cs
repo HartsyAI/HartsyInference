@@ -11,6 +11,36 @@ namespace HartsyInference.Cli.Tests;
 /// <summary>CLI policy wiring is independent of the selected model and available devices.</summary>
 public sealed class MemoryCliTests
 {
+    [Fact]
+    public void FxPreviewReadsTheLocalSelectorAndReportsSeparateForwardStorage()
+    {
+        MemoryPlanCommand.Settings preview = new() { Model = "deformer:deformer_s", ModelPath = "s.pt", Modality = Modality.Fx };
+        Assert.Equal((1, 1, 1), (preview.Estimate().Width, preview.Estimate().Height, preview.Estimate().Batch));
+        AudioMemoryPlan plan = new("cpu", false, 150, 0, 0, 200, 650, 900, 0, null, 0, null, 0) { ForwardWorkspaceBytes = 200 };
+        string text = string.Join(' ', MemoryPlanCommand.DescribeAudio(plan));
+        Assert.Contains("150 B mapped and 0 B private", text);
+        Assert.Contains("workspace needs 200 B", text);
+        Assert.DoesNotContain("decode window", text);
+        string gpu = string.Join(' ', MemoryPlanCommand.DescribeAudio(plan with { Device = "cuda:3", DevicePeakUnknown = true }));
+        Assert.Contains("workspace on cuda:3 are unknown", gpu);
+        Assert.DoesNotContain("Device target needs", gpu);
+    }
+
+    [Fact]
+    public void RejectedAutoCandidateRetainsIndividualDeviceAndHostShortfalls()
+    {
+        TextPlacementCandidate rejected = new("cuda:0", "cuda:0+cuda:1", TextPlacementMode.Split, false, false, 210, 320, "Too large.")
+        {
+            DeviceBudgets = [new("cuda:0", 110, 100, 20), new("cuda:1", 100, 220, 17)],
+            HostRequiredBytes = 90, HostPeakPhase = "prefill", HostAvailableBytes = 0, CommitBytes = 70,
+        };
+        string line = MemoryPlanCommand.DescribeCandidate(rejected);
+        Assert.Contains("cuda:0 needs 110 B including 20 B reserve, 100 B available", line);
+        Assert.Contains("cuda:1 needs 100 B", line);
+        Assert.Contains("90 B of RAM during prefill. Available RAM is 0 B", line);
+        Assert.Contains("70 B. Available commit is unknown", line);
+    }
+
     [Theory]
     [InlineData(false, true, "unverified")]
     [InlineData(false, false, "rejected")]
