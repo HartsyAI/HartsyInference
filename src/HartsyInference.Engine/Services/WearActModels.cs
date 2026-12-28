@@ -14,6 +14,7 @@ using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Tokenizers;
 using HartsyInference.Video;
+using VideoFrame = HartsyInference.Engine.Requests.VideoFrame;
 
 namespace HartsyInference.Engine.Services;
 
