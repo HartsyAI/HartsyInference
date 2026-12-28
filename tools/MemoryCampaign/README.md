@@ -206,6 +206,23 @@ dotnet test tests/HartsyInference.Diffusion.Tests -c Release -f net10.0 --filter
 
 The test uses synthetic zero text features and one denoising step. It checks the 128 × 96 pair before and after RGB conversion and prints process and native memory samples. An unset or missing checkpoint skips the test. Record a passing run as a sampler check only. The separate CLI workload still needs the real umT5 encoder.
 
+### Idol splats on CPU
+
+Use an existing, single-frame RGBA cutout PNG up to 512 × 512. Pillow checks the alpha channel before the run, so the input does not trigger an unlisted matting model. Supply a new manifest path for each model. The recipe checks the catalog denoiser, DINOv3 and both VAEs against the local scan. The standalone Turbo variant also requires both phase adapters.
+
+```powershell
+$env:DOTNET_PROCESSOR_COUNT = '2'
+$headers = 'artifacts/memory/scan/headers.jsonl'
+$root = 'E:/Models/HartsyInference'
+$image = 'artifacts/memory/cutout.png'
+$manifest = 'artifacts/memory/idol-turbo.json'
+python -B tools/MemoryCampaign/recipes.py $headers idol-turbo $root $manifest --image $image
+if ($LASTEXITCODE -ne 0) { throw 'Idol preflight failed' }
+dotnet run -c Release -f net10.0 --project tools/MemoryCampaign -- run $cli $manifest artifacts/memory/idol-turbo
+```
+
+Choose `idol`, `idol-turbo`, `budget3d-idol` or `budget3d-idol-turbo`. Each smoke case uses one step and 32,768 splats. The budgeted variants use 6.25% of the latent tokens. Inspect the resulting PLY for finite vertex attributes. A one-step run cannot validate both Turbo phases or full sampling quality. The worker requires 15 GiB free RAM and 19 GiB free commit to start, with an 8 GiB sampled process limit.
+
 ### Hunyuan3D shape and FastFrames-S on CPU
 
 Use the current scanner's `headers.jsonl`, a trusted catalog installation and a new manifest filename per case. Run one case at a time. The recipes pin the primary checkpoint under the supplied root and include companion files in the resume key. Omit `--weights`. From the repository root, set `$cli` to the CLI executable and run the following in a dedicated PowerShell session.

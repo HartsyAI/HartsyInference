@@ -161,6 +161,50 @@ class RecipeTests(unittest.TestCase):
         release = (len(shapes), weights.stat().st_size, hashlib.sha256(config.read_bytes()).hexdigest())
         return [weights, config], release
 
+    def test_idol_variants_pin_only_used_assets_and_valid_flags(self):
+        image = self.write("cutout.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (256).to_bytes(4, "big") * 2)
+        folder = self.root / "3D/idol"
+        for family, primary, options in [
+                ("idol", "idol_fp16", ["--guidance", "0"]),
+                ("idol-turbo", "idol_fp16", []),
+                ("budget3d-idol", "budget3d_idol", ["--guidance", "0", "--budget", "0.0625"]),
+                ("budget3d-idol-turbo", "budget3d_idol_turbo", ["--budget", "0.0625"])]:
+            with self.subTest(family=family), patch.object(recipes, "idol_cutout") as cutout:
+                files = [folder / f"diffusion_models/{primary}.safetensors", folder / "clip_vision/dino_v3_vit_h_bf16.safetensors",
+                         folder / "vae/flux2-vae.safetensors", folder / "vae/idol_decoder_fp16.safetensors"]
+                if family == "idol-turbo":
+                    files.extend(folder / f"loras/idol_turbo_{phase}_comfy.safetensors" for phase in ("slow", "fast"))
+                for path in files:
+                    self.write(path, b"fixture")
+                with patch.object(recipes, "release_weight", side_effect=lambda _, path, count, size: path) as check:
+                    job = recipes.catalog_case(self.scan, family, self.root, image)
+                cutout.assert_called_once_with(image)
+                self.assertEqual([call.args[1] for call in check.call_args_list], files)
+                self.assertEqual(job["Files"], list(map(str, [image, *files])))
+                self.assertEqual(job["Arguments"], ["3d", str(image), "--model-path", str(files[0]), "--steps", "1",
+                                                    *options, "--splats", "32768", "--seed", "42"])
+                self.assertEqual([job[k] for k in ("Root", "Backend", "Model", "Modality", "Extension")],
+                                 [str(self.root), "cpu", family, "Mesh", ".ply"])
+                self.assertEqual(job["HostGuard"], dict(LaunchRamMiB=15360, LaunchCommitMiB=19456, MinimumRamMiB=8192,
+                                                        MinimumCommitMiB=10240, WaitSeconds=0, MaximumProcessMiB=8192))
+
+    def test_idol_requires_real_alpha_to_avoid_an_unlisted_matting_pass(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is optional outside the Idol recipe")
+        image = self.root / "input.png"
+        for mode, color in [("RGB", (255, 0, 0)), ("RGBA", (255, 0, 0, 255)), ("RGBA", (255, 0, 0, 0))]:
+            Image.new(mode, (16, 16), color).save(image)
+            with self.assertRaisesRegex(ValueError, "RGBA|transparent"):
+                recipes.catalog_case(self.scan, "idol", self.root, image)
+        cutout = Image.new("RGBA", (16, 16))
+        cutout.paste((255, 0, 0, 255), (4, 4, 12, 12))
+        cutout.save(image)
+        self.header("3D/idol/diffusion_models/idol_fp16.safetensors", {"wrong": [1]})
+        with self.assertRaisesRegex(ValueError, "Unexpected catalog release"):
+            recipes.catalog_case(self.scan, "idol", self.root, image)
+
     def test_catalog_shapes_retain_mini_command_and_all_inputs(self):
         image = self.write("shapes 256.png", b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (256).to_bytes(4, "big") * 2)
         vae, flash = self.shape_fixture("hunyuan3d-vae-turbo")

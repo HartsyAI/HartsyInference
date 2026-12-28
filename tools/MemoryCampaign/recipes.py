@@ -2,8 +2,9 @@
 
 Run recipes.py HEADERS FAMILY MODELS_ROOT NEW_MANIFEST. Supply --weights to
 override the primary file for image, video or vision. This lets a checkpoint
-live outside the root that supplies its side models. Use --image for vision
-or Hunyuan3D shape. Hunyuan3D and FastFrames-S use catalog paths only.
+live outside the root that supplies its side models. Use --image for vision,
+Hunyuan3D shape or Idol. Idol needs a cutout PNG and Pillow for its alpha check.
+Mesh and FastFrames-S use catalog paths only.
 Speech enumerates installed English voices. Set ESPEAK_DATA_DIR for Kokoro and
 keep it unchanged when running the CLI. An explicit --voice limits the sweep.
 For Haru only, point MODELS_ROOT directly at the existing audio cache and
@@ -188,6 +189,17 @@ FASTFRAMES = {
     "FastFrames/fastframes-s/pixel_decoder.safetensors": (31, 255494944),
     UMT5[0]: (412, 6735906897),
 }
+IDOL_DENOISERS = {
+    "idol": ("idol_fp16.safetensors", 559, 741106994),
+    "idol-turbo": ("idol_fp16.safetensors", 559, 741106994),
+    "budget3d-idol": ("budget3d_idol.safetensors", 641, 1512422068),
+    "budget3d-idol-turbo": ("budget3d_idol_turbo.safetensors", 1089, 1629908908),
+}
+IDOL_SHARED = {
+    "clip_vision/dino_v3_vit_h_bf16.safetensors": (615, 1681247696),
+    "vae/flux2-vae.safetensors": (251, 336211292),
+    "vae/idol_decoder_fp16.safetensors": (388, 576148442),
+}
 
 
 def release_weight(scan, path, count, size):
@@ -239,6 +251,37 @@ def shape_files(scan, folder, release):
     return [weights, config]
 
 
+def idol_cutout(image):
+    # Opaque images would invoke an additional matting model outside the manifest.
+    try:
+        from PIL import Image
+    except ImportError as error:
+        raise ValueError("Use a Python environment with Pillow to verify the Idol cutout") from error
+    with Image.open(image, formats=["PNG"]) as source:
+        require(source.mode == "RGBA" and source.n_frames == 1, "Expected a single RGBA PNG")
+        low, high = source.getchannel("A").getextrema()
+        require(low < 255 and high > 0, "Supply a visible object on a transparent background")
+
+
+def idol_case(scan, family, root, image):
+    idol_cutout(image)
+    folder = root / "3D/idol"
+    name, count, size = IDOL_DENOISERS[family]
+    primary = release_weight(scan, folder / "diffusion_models" / name, count, size)
+    files = [image, primary, *(release_weight(scan, folder / path, *release) for path, release in IDOL_SHARED.items())]
+    # Only standalone Turbo needs external adapters. Budget3D Turbo embeds both experts.
+    if family == "idol-turbo":
+        for phase in ("slow", "fast"):
+            files.append(release_weight(scan, folder / f"loras/idol_turbo_{phase}_comfy.safetensors", 224, 58744176))
+    args = ["3d", str(image), "--model-path", str(primary), "--steps", "1"]
+    if not family.endswith("-turbo"):
+        args.extend(["--guidance", "0"])
+    if family.startswith("budget3d-"):
+        args.extend(["--budget", "0.0625"])
+    args.extend(["--splats", "32768", "--seed", "42"])
+    return case(family, root, "Mesh", files, args, ".ply", 15360, 2700, process_limit=8192)
+
+
 def catalog_case(scan, family, root, image=None):
     if family == "fastframes-s":
         require(image is None, "FastFrames-S is text-only")
@@ -250,6 +293,8 @@ def catalog_case(scan, family, root, image=None):
         return case(family, root, "Video", files, args, ".png", 30720, 3600, process_limit=22528)
 
     image = png_input(image)
+    if family in IDOL_DENOISERS:
+        return idol_case(scan, family, root, image)
     files = shape_files(scan, root / "3D" / family, SHAPE[family])
     tensors(scan, files[0], SHAPE_PROJECTIONS)
     if family == "hunyuan3d-turbo":
@@ -329,7 +374,7 @@ def visual(scan, family, root, weights=None, image=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("headers", type=Path)
-    parser.add_argument("family", choices=["pockettts", "kokoro", "haru", *PROFILES, *SHAPE, "fastframes-s"])
+    parser.add_argument("family", choices=["pockettts", "kokoro", "haru", *PROFILES, *SHAPE, *IDOL_DENOISERS, "fastframes-s"])
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--voice")
@@ -346,7 +391,7 @@ def main():
             require(args.voice is None and args.weights is None and args.image is None,
                     "Haru accepts only --recording and the installed native cache")
             jobs = [haru(scan, root, args.recording)]
-        elif args.family in SHAPE or args.family == "fastframes-s":
+        elif args.family in SHAPE or args.family in IDOL_DENOISERS or args.family == "fastframes-s":
             require(args.weights is None and args.voice is None, "Catalog-only profile: omit --weights and --voice")
             jobs = [catalog_case(scan, args.family, root, args.image)]
         elif args.family in PROFILES:
