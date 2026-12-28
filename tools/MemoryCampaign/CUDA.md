@@ -358,3 +358,20 @@ The paired runs decode the same three F32 latent frames from `TorchCompatibleNoi
 | Branch 2 | 10.868 | 4.9 | 544 | 6,004 | 0.99999609 |
 
 The lowest individual frame SSIM was 0.99999381 using a 7 Ã— 7 uniform window, sample covariance, and a mean across color channels. The maximum difference was one code value. Each arm repeated its own pixels exactly. The branch took 0.7 and 0.2 seconds longer to decode. The corrected F32 convolution path met the predeclared 0.999 floor. On the tiny full pipeline, the RTX 3060 maximum absolute error fell to 0.000008672 with zero readbacks and default settings.
+
+### Streamed decoder tail lifetime on December 28 UTC
+
+The next comparison used the same decoder, seed, latent dimensions, chunk size, driver and matching PTX. Main `f0f702850` alternated with the one-shot decoder change in `bad9d1849` (built from `8200fcfc5` plus the pending edits). Only a private decode can retire a causal tail at its last read. Callers that can roll back still stage tails until commit. The last chunk of a one-shot decode needs no successor state.
+
+| Arm | VSTest s | Decode s | First / minimum free MiB | Samples | Mean SSIM vs main |
+|---|---:|---:|---:|---:|---:|
+| Main 1 | 47.228 | 8.5 | 10,610 / 5,752 | 93 | — |
+| Branch 1 | 12.316 | 5.8 | 10,610 / 6,040 | 26 | 0.99999609 |
+| Main 2 | 11.043 | 4.8 | 10,610 / 5,848 | 23 | — |
+| Branch 2 | 11.485 | 5.3 | 10,610 / 6,040 | 24 | 0.99999609 |
+
+Both branch outputs matched all nine RGB frames of `b35a130bc` byte for byte (SHA-256 `7917e543e1275ffffdb12283bb023194b7d010b52ba4c3e398351615209efbf0`). Each main run reproduced its earlier digest. The maximum difference from main was one code value. The small pipeline test again returned 0.000008672 maximum absolute error and zero readbacks. Disk traffic overlapped the first round. The second branch decode took 0.5 s longer. Neither the timings nor the 288 and 192 MiB differences in sampled free VRAM isolate the effect of retiring tails.
+
+For this chunk the forecast is 3,485,238,284 decoder weight bytes plus 805,306,368 activation bytes, 2,654,208 output bytes and 2,359,296 history bytes. The attention copy phase was smaller. That is 4,096.56 MiB before headroom. The sampled whole-card change from process launch was 4,570 MiB, **473.44 MiB more**. The runs opened CUDA and cuDNN from cold and both showed a plateau at 9,408 MiB free before the steep drop. Device setup and pooling can contribute to that difference. Sampling at about 0.5 s cannot attribute the difference to specific allocations. Live admission uses the initialized backend after sampling has drained. This standalone decode does not measure that transition or a full video generation.
+
+The installed text sidecar had 1,446 tensor descriptors. Its text weights include 196 FP8 matrices. The F32 token table and 57 widened norms together occupy 2,180,806,656 bytes. The text-only upload totals 8,706,353,152 bytes with the stored matrices and biases. The VAE keeps both halves in host F32 (5,042,536,460 bytes). The summed mandatory host copies are 7,223,343,116 bytes even with a resident GPU. The VAE source closes before the Qwen mapping opens. These are header calculations. Glyph encoding, prompt work and complete pipeline peaks remain unmeasured.
