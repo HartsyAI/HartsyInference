@@ -20,6 +20,9 @@ internal sealed record AudioLoadProfile(long MappedBytes, long MaterializedBytes
     /// storage at open on CPU, CUDA and Vulkan, so the host workspace includes it independently.</summary>
     internal long DeviceHistoryReserveBytes { get; init; }
 
+    /// <summary>Persistent F32 keys and values per stream, allocated only when the first frame starts.</summary>
+    internal long FirstFrameCacheBytes { get; init; }
+
     internal long ColdPrivateBytes => checked(SourceBufferBytes + MaterializedBytes);
 
     internal long DevicePeakBytes => checked(DeviceWeightBytes + DecodeCacheBytes + DeviceHistoryReserveBytes);

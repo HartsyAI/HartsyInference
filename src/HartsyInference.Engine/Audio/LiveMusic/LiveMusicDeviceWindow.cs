@@ -8,7 +8,7 @@ using HartsyInference.Engine.Planning.Memory;
 namespace HartsyInference.Engine.Audio.LiveMusic;
 
 /// <summary>The runtime owns the reservation under its generation lock. Each opening owns fresh codec
-/// state. Only the first opening uploads weights. Later attention and style work remains unprofiled.</summary>
+/// state. Only the first opening uploads weights. Frame activation has a separate admission check.</summary>
 internal sealed class LiveMusicDeviceWindow(IBackend backend, CancellationToken cancel)
 {
     private MemoryReservation? _reservation;
@@ -56,7 +56,7 @@ internal sealed class LiveMusicDeviceWindow(IBackend backend, CancellationToken 
         return host with { Audio = plan, Reason = reason };
     }
 
-    private long? Free()
+    internal static long? Free(IBackend backend)
     {
         (long free, long total) = AudioRuntime.SafeVramInfo(backend);
         return total > 0 ? Math.Clamp(free, 0, total) : null;
@@ -64,7 +64,7 @@ internal sealed class LiveMusicDeviceWindow(IBackend backend, CancellationToken 
 
     internal MemoryReservation Reserve(AudioLoadProfile profile, bool cached, long headroom)
     {
-        long? free = Free();
+        long? free = Free(backend);
         long? room = MemoryReservation.Available(backend.DeviceKey, free);
         _upload = UploadBytes(profile, cached, room, headroom);
         if (!cached && _upload < profile.DeviceWeightBytes)
@@ -79,7 +79,7 @@ internal sealed class LiveMusicDeviceWindow(IBackend backend, CancellationToken 
     {
         cancel.ThrowIfCancellationRequested();
         if (_reservation is null) return weights;
-        _reservation.Recheck(backend.DeviceKey, Free());
+        _reservation.Recheck(backend.DeviceKey, Free(backend));
         long remaining = _upload;
         List<Tensor> selected = [];
         foreach (Tensor tensor in weights)
@@ -98,6 +98,6 @@ internal sealed class LiveMusicDeviceWindow(IBackend backend, CancellationToken 
         if (_reservation is null) return;
         _reservation.Materialized(backend.DeviceKey, _upload);
         _upload = 0;
-        _reservation.Recheck(backend.DeviceKey, Free());
+        _reservation.Recheck(backend.DeviceKey, Free(backend));
     }
 }

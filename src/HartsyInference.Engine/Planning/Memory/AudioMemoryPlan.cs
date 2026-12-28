@@ -28,6 +28,12 @@ public sealed record AudioMemoryPlan(string Device, bool Cached, long ColdMapped
     /// <summary>Known private forward workspace that coexists with the runner weights on each call.</summary>
     public long ForwardWorkspaceBytes { get; init; }
 
+    /// <summary>Additional persistent host storage checked at the first live frame, beyond the open stream.</summary>
+    public long FirstFrameHostBytes { get; init; }
+
+    /// <summary>Device state checked at the first live frame, including any history headroom also checked at open.</summary>
+    public long FirstFrameDeviceBytes { get; init; }
+
     /// <summary>Additional voice embedding storage for this request, excluding a cached speaker.</summary>
     public long VoiceBytes { get; init; }
 

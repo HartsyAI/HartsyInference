@@ -27,6 +27,21 @@ public sealed class MemoryCliTests
     }
 
     [Fact]
+    public void LiveMusicSeparatesStreamOpenFromTheFirstFrame()
+    {
+        AudioMemoryPlan plan = new("vulkan:0", true, 150, 0, 0, 100, 650, 900, 0, null, 40, 500, 40)
+        {
+            ForwardWorkspaceBytes = 100, FirstFrameHostBytes = 200, FirstFrameDeviceBytes = 240, DevicePeakUnknown = true,
+        };
+        string text = string.Join(' ', MemoryPlanCommand.DescribeAudio(plan));
+        Assert.Contains("stream retains 100 B", text);
+        Assert.Contains("200 B more RAM", text);
+        Assert.Contains("240 B on vulkan:0", text);
+        Assert.DoesNotContain("per call", text);
+        Assert.Contains("peak is unknown", text);
+    }
+
+    [Fact]
     public void RejectedAutoCandidateRetainsIndividualDeviceAndHostShortfalls()
     {
         TextPlacementCandidate rejected = new("cuda:0", "cuda:0+cuda:1", TextPlacementMode.Split, false, false, 210, 320, "Too large.")

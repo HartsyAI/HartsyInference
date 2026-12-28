@@ -17,6 +17,7 @@ using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests.Shared;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -111,6 +112,7 @@ public sealed class LiveMusicMemoryTests(ITestOutputHelper log)
     public void BaseHeaderPricesKernelsAndHostTablesAtTheirExecutedWidth(bool half, long owned, long preload)
     {
         MagentaDepthformerConfig config = MagentaDepthformerConfig.Base;
+        Assert.Equal(38_191_104L, MagentaDepthformerSession.WindowBytes(config));
         Dictionary<string, SafeTensorDescriptor> tensors = [];
         foreach ((string key, long[] dimensions) in MagentaDepthformerCheckpoint.ExpectedShapes(config))
         {
@@ -152,6 +154,76 @@ public sealed class LiveMusicMemoryTests(ITestOutputHelper log)
         File.Copy(SpectroStreamFixtures.TinyWeights, Path.Combine(decoder, "decoder.safetensors"));
         return new MagentaRtLiveMusicFamily(fixture.Config, SpectroStreamFixtures.Tiny with { RvqTruncation = 4 },
             MagentaTinySessionRun.Options(0));
+    }
+
+    [Fact]
+    public async Task FirstFrameRechecksTheLazyWindowsOncePerStreamBeforeTouchingTheOutput()
+    {
+        using MagentaTinyDepthformer fixture = new();
+        string folder = Directory.CreateTempSubdirectory("magenta-first-frame-").FullName;
+        try
+        {
+            MagentaRtLiveMusicFamily family = Install(fixture, folder);
+            ModelSpec spec = new() { Modality = Modality.LiveMusic, Requested = "magenta-rt3", LocalPath = folder };
+            using InferenceEngine engine = new("cpu");
+            LiveMusicService service = new(engine, family);
+            long room = 1L << 30;
+            int reads = 0;
+            engine.HostMemoryProbe = () =>
+            {
+                reads++;
+                return new(1L << 30, room, 1L << 30);
+            };
+            // F32 keys and values, 2 layers, head dim 8. Three 3-head windows (4,3,5) and one 2-head window (4).
+            const long windows = 2 * sizeof(float) * 2 * 8 * (3 * (4 + 3 + 5) + 2 * 4);
+            AudioMemoryPlan cold = service.PreviewMemory(spec, null, VramTier.Auto).Audio!;
+            Assert.Equal(windows, cold.FirstFrameHostBytes);
+            Assert.Equal(0, cold.FirstFrameDeviceBytes);
+            using ILiveMusicSession first = await service.OpenAsync(spec, new());
+            AudioMemoryPlan warm = service.PreviewMemory(spec, null, VramTier.Auto).Audio!;
+            Assert.True(warm.Cached);
+            Assert.Equal(windows, warm.FirstFrameHostBytes);
+            using ILiveMusicSession second = await service.OpenAsync(spec, new());
+            float[] audio = new float[2 * first.FrameSamples * first.Channels];
+            Array.Fill(audio, -99f);
+            (long, long) pending = MemoryReservation.PendingHost();
+            long before = NativeBuffer.LiveBytes;
+            room = windows - 1;
+            reads = 0;
+            first.Generate(0, []);
+            Assert.Throws<ArgumentException>(() => first.Generate(1, []));
+            Assert.Equal(0, reads);
+            OutOfHostMemoryException denied = Assert.Throws<OutOfHostMemoryException>(() => first.Generate(2, audio));
+            Assert.Contains("first frame", denied.Message);
+            Assert.Equal(windows, denied.RequiredBytes);
+            Assert.Equal(room, denied.AvailableBytes);
+            Assert.Equal(0, first.FramesGenerated);
+            Assert.All(audio, x => Assert.Equal(-99f, x));
+            Assert.Equal(before, NativeBuffer.LiveBytes);
+            Assert.Equal(pending, MemoryReservation.PendingHost());
+
+            room = windows;
+            first.Generate(2, audio);
+            Assert.Equal(2, first.FramesGenerated);
+            log.WriteLine($"Per stream predicted {windows} bytes, retained {NativeBuffer.LiveBytes - before} bytes.");
+            Assert.Equal(before + windows, NativeBuffer.LiveBytes);
+            Assert.Equal(pending, MemoryReservation.PendingHost());
+            room = 0;
+            reads = 0;
+            float[] retry = new float[audio.Length];
+            first.Generate(1, retry);
+            Assert.Equal(0, reads);
+            Assert.Throws<OutOfHostMemoryException>(() => second.Generate(1, retry));
+            Assert.Equal(0, second.FramesGenerated);
+            room = windows;
+            second.Generate(1, retry);
+            room = 0;
+            second.Generate(1, retry.AsSpan(retry.Length / 2));
+            Assert.Equal(audio, retry);
+            Assert.Equal(before + 2 * windows, NativeBuffer.LiveBytes);
+            Assert.Equal(pending, MemoryReservation.PendingHost());
+        }
+        finally { Directory.Delete(folder, recursive: true); }
     }
 
     [Fact]
@@ -226,10 +298,123 @@ public sealed class LiveMusicMemoryTests(ITestOutputHelper log)
             MemoryFit denied = service.PreviewMemory(spec, null, VramTier.Auto);
             Assert.Equal(MemoryFitVerdict.Infeasible, denied.Verdict);
             Assert.Equal(required, denied.Audio!.RequiredHostBytes);
+            Assert.Equal(selector == "cuda:6" ? 0L : weights.FirstFrameCacheBytes, denied.Audio.FirstFrameHostBytes);
+            Assert.Equal(weights.FirstFrameCacheBytes + weights.DeviceHistoryReserveBytes, denied.Audio.FirstFrameDeviceBytes);
             Assert.Equal(MagentaDepthformerSession.GateBytes(fixture.Config) + weights.DeviceHistoryReserveBytes,
                 denied.Audio.ForwardWorkspaceBytes);
         }
         finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public Task CudaServicePreservesTheStreamAcrossTheFirstFrameCheckAndSweep() => CheckDeviceStream("cuda:0");
+
+    [VulkanDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public Task VulkanServicePreservesTheStreamAcrossTheFirstFrameCheckAndSweep() => CheckDeviceStream("vulkan:0");
+
+    private async Task CheckDeviceStream(string device)
+    {
+        using MagentaTinyDepthformer fixture = new();
+        string folder = Directory.CreateTempSubdirectory("magenta-device-frame-").FullName;
+        try
+        {
+            MagentaRtLiveMusicFamily family = Install(fixture, folder);
+            ModelSpec spec = new() { Modality = Modality.LiveMusic, Requested = "magenta-rt3", LocalPath = folder };
+            LiveMusicRequest request = new() { Temperature = 0 };
+            float[] expected;
+            using (InferenceEngine cpu = new("cpu"))
+            {
+                using ILiveMusicSession reference = await new LiveMusicService(cpu, family).OpenAsync(spec, request);
+                expected = new float[4 * reference.FrameSamples * reference.Channels];
+                reference.Generate(4, expected);
+            }
+            using InferenceEngine engine = new(device);
+            LiveMusicService service = new(engine, family);
+            AudioMemoryPlan plan = service.PreviewMemory(spec, null, VramTier.Auto).Audio!;
+            Assert.Equal(device, plan.Device);
+            Assert.True(plan.FirstFrameDeviceBytes > 0);
+            using ILiveMusicSession session = await service.OpenAsync(spec, request);
+            Assert.True(engine.Backend.Device.IsGpu);
+            long room = 0;
+            engine.HostMemoryProbe = () => new(1L << 30, room, room);
+            float[] actual = new float[expected.Length];
+            (long, long) pending = MemoryReservation.PendingHost();
+            if (!engine.Backend.Device.IsCuda)
+            {
+                Assert.Throws<OutOfHostMemoryException>(() => session.Generate(2, actual));
+                Assert.Equal(0, session.FramesGenerated);
+                room = plan.FirstFrameHostBytes;
+            }
+            session.Generate(2, actual);
+            engine.Backend.FreeActivations();
+            room = 0;
+            session.Generate(2, actual.AsSpan(actual.Length / 2));
+            Assert.Equal(4, session.FramesGenerated);
+            Assert.Equal(pending, MemoryReservation.PendingHost());
+            Assert.Equal(1L << 30, MemoryReservation.Available(engine.Backend.DeviceKey, 1L << 30));
+            float error = expected.Zip(actual).Max(pair => MathF.Abs(pair.First - pair.Second));
+            log.WriteLine($"{device} first frame host {plan.FirstFrameHostBytes}, device {plan.FirstFrameDeviceBytes}, max PCM error {error:E2}.");
+            Assert.True(error <= 3f / 32768, $"PCM error {error:E2}");
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public void CudaFirstFrameRechecksDeviceStateWithoutChargingTheWeightsOrHostAgain()
+    {
+        const string device = "cuda:71";
+        AudioLoadProfile profile = new(400, 200, 100, 0) { FirstFrameCacheBytes = 30, DeviceHistoryReserveBytes = 5 };
+        LiveMusicFrameWindow window = LiveMusicFrameWindow.For(profile, gpu: true, cuda: true);
+        int reads = 0;
+        HostMemoryReading NoHost() => throw new InvalidOperationException();
+        OutOfVramException denied = Assert.Throws<OutOfVramException>(() =>
+            window.Reserve(NoHost, device, () => ++reads == 1 ? 35 : 0, default));
+        Assert.Contains("first frame", denied.Message);
+        Assert.Equal(35, denied.RequestedBytes);
+        Assert.Equal(0, denied.AvailableBytes);
+        Assert.Equal(35, MemoryReservation.Available(device, 35));
+        using (window.Reserve(NoHost, device, () => 35, default))
+            Assert.Equal(0, MemoryReservation.Available(device, 35));
+        Assert.Equal(35, MemoryReservation.Available(device, 35));
+    }
+
+    [Fact]
+    public void VulkanFirstFrameKeepsHostCommitAndDeviceReservationsAtomicOnPressureAndCancellation()
+    {
+        const string device = "vulkan:71";
+        AudioLoadProfile profile = new(400, 200, 100, 0) { FirstFrameCacheBytes = 30, DeviceHistoryReserveBytes = 5 };
+        LiveMusicFrameWindow window = LiveMusicFrameWindow.For(profile, gpu: true, cuda: false);
+        (long host, long commit) = MemoryReservation.PendingHost();
+        HostMemoryReading room = new(100, 0, commit + 30) { AnonymousRoomBytes = host + 30 };
+        int reads = 0;
+        HostMemoryReading DropCommit() => ++reads == 1 ? room : room with { AvailableCommitBytes = commit + 29 };
+        OutOfHostMemoryException refused = Assert.Throws<OutOfHostMemoryException>(() =>
+            window.Reserve(DropCommit, device, () => 35, default));
+        Assert.Contains("commit", refused.Message);
+        Assert.Equal(29L, refused.AvailableBytes);
+        Assert.Equal((host, commit), MemoryReservation.PendingHost());
+        Assert.Equal(35, MemoryReservation.Available(device, 35));
+
+        using CancellationTokenSource cancel = new();
+        reads = 0;
+        long? Device()
+        {
+            if (++reads == 2) cancel.Cancel();
+            return 35;
+        }
+        Assert.Throws<OperationCanceledException>(() => window.Reserve(() => room, device, Device, cancel.Token));
+        Assert.Equal((host, commit), MemoryReservation.PendingHost());
+        Assert.Equal(35, MemoryReservation.Available(device, 35));
+        using (window.Reserve(() => room, device, () => 35, default))
+        {
+            Assert.Equal((host + 30, commit + 30), MemoryReservation.PendingHost());
+            Assert.Equal(0, MemoryReservation.Available(device, 35));
+            Assert.Throws<OutOfHostMemoryException>(() => window.Reserve(() => room, device, () => 35, default));
+        }
+        Assert.Equal((host, commit), MemoryReservation.PendingHost());
+        Assert.Equal(35, MemoryReservation.Available(device, 35));
     }
 
     public class PartialUpload : DispatchProxy

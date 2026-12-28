@@ -72,14 +72,20 @@ public sealed class LiveMusicService : ILiveMusicService
             if (profile is null)
                 return Unknown(PrimaryModelAdmission.MissingProfile(Modality.LiveMusic));
 
+            bool cuda = gpu && BackendFactory.Kind(device) == "cuda";
+            LiveMusicFrameWindow frame = LiveMusicFrameWindow.For(profile, gpu, cuda);
             string source = state.Cached ? "Cached" : "Cold";
             string reason = $"{source} LiveMusic on {device} needs at least {MemoryReservation.Size(profile.RequiredHostBytes(state.Cached))} "
-                + "additional private RAM at open. Text style processing, attention cache growth and waveform buffers are outside this minimum.";
+                + "additional private RAM at open.";
+            if (frame.HostBytes > 0) reason += $" The first frame checks another {MemoryReservation.Size(frame.HostBytes)} of private RAM.";
+            if (frame.DeviceBytes > 0) reason += $" The first frame checks {MemoryReservation.Size(frame.DeviceBytes)} on {device}, including the history reserve.";
+            reason += " Text style processing, temporary workspace and waveform buffers are outside this minimum.";
             if (gpu) reason += $" Preload candidates total {MemoryReservation.Size(profile.DeviceWeightBytes)}. The GPU peak is unknown.";
             MemoryFit host = AudioHostPreview.Assess("live-music", profile, state.Cached, reclaimable, _engine.HostMemoryProbe(), tier,
                 reason, device: device);
+            if (host.Audio is { } plan)
+                host = host with { Audio = plan with { FirstFrameHostBytes = frame.HostBytes, FirstFrameDeviceBytes = frame.DeviceBytes } };
             if (!gpu || host.Verdict == MemoryFitVerdict.Infeasible) return host;
-            bool cuda = BackendFactory.Kind(device) == "cuda";
             long? available = null;
             if (cuda && CudaTopology.ProbeDevice(BackendFactory.ParseOrdinal(device)) is { TotalMemoryBytes: > 0 } adapter)
                 available = Math.Clamp(Math.Min(adapter.FreeMemoryBytes, adapter.PhysicalFreeBytes ?? long.MaxValue), 0, adapter.TotalMemoryBytes);
@@ -114,7 +120,8 @@ public sealed class LiveMusicService : ILiveMusicService
                 ILiveMusicSession inner = runner.Open(backend, request);
                 try
                 {
-                    return new LiveMusicLease(runtime, folder, inner, backend);
+                    LiveMusicFrameWindow frame = LiveMusicFrameWindow.For(window.Weights, backend.Device.IsGpu, backend.Device.IsCuda);
+                    return new LiveMusicLease(runtime, folder, inner, backend, frame);
                 }
                 catch
                 {

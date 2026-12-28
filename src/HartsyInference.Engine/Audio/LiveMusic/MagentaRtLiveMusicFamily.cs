@@ -77,6 +77,7 @@ internal sealed class MagentaRtLiveMusicFamily(MagentaDepthformerConfig trunkCon
             LoadScratchBytes = checked(peak - decoder),
             ForwardWorkspaceBytes = checked(MagentaDepthformerSession.GateBytes(trunkConfig) + history),
             DeviceHistoryReserveBytes = history,
+            FirstFrameCacheBytes = MagentaDepthformerSession.WindowBytes(trunkConfig),
         };
     }
 

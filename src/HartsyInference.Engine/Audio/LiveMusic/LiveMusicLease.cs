@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Services;
 
 namespace HartsyInference.Engine.Audio.LiveMusic;
@@ -11,12 +12,17 @@ internal sealed class LiveMusicLease : AudioRunnerLease, ILiveMusicSession
     private readonly ILiveMusicSession _inner;
     // Never stale: a backend change revokes the lease before the engine drops this backend.
     private readonly IBackend _backend;
+    private readonly Func<HostMemoryReading> _probe;
+    private LiveMusicFrameWindow _firstFrame;
 
-    internal LiveMusicLease(AudioRuntime runtime, string key, ILiveMusicSession inner, IBackend backend)
+    internal LiveMusicLease(AudioRuntime runtime, string key, ILiveMusicSession inner, IBackend backend,
+        LiveMusicFrameWindow firstFrame = default)
         : base(runtime, runtime.LiveMusic, key)
     {
         _inner = inner;
         _backend = backend;
+        _probe = runtime.AdmissionProbe ?? HostMemoryReading.Read;
+        _firstFrame = firstFrame;
     }
 
     /// <inheritdoc/>
@@ -60,7 +66,25 @@ internal sealed class LiveMusicLease : AudioRunnerLease, ILiveMusicSession
         {
             ThrowIfClosed();
             using IDisposable gate = DeviceGate.Acquire(_backend, Closing);
-            _inner.Generate(frames, audio);
+            if (_firstFrame == default || frames <= 0 || (long)FrameSamples * Channels > audio.Length / frames)
+            {
+                // Preserve validation and zero-frame behavior without allocating a window.
+                _inner.Generate(frames, audio);
+                return;
+            }
+
+            int samples = FrameSamples * Channels;
+            using (_firstFrame.Reserve(_probe, _backend.DeviceKey, () => LiveMusicDeviceWindow.Free(_backend), Closing))
+            {
+                // Once execution starts the rings are materialized or the stream is faulted. Never replay a partial step.
+                _firstFrame = default;
+                _inner.Generate(1, audio[..samples]);
+            }
+            if (frames > 1)
+            {
+                ThrowIfClosed();
+                _inner.Generate(frames - 1, audio[samples..]);
+            }
         }
     }
 

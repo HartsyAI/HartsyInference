@@ -246,7 +246,16 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             yield return $"Weight conversion uses {Size(audio.LoadScratchBytes)} of scratch space before decoding.";
         if (audio.ReclaimableHostBytes > 0)
             yield return $"Idle audio models hold an estimated {Size(audio.ReclaimableHostBytes)} of private RAM, excluded from free memory.";
-        if (audio.ForwardWorkspaceBytes > 0)
+        if (audio.FirstFrameHostBytes > 0 || audio.FirstFrameDeviceBytes > 0)
+        {
+            yield return $"The open stream retains {Size(audio.ForwardWorkspaceBytes)} of private state.";
+            if (audio.FirstFrameHostBytes > 0)
+                yield return $"First frame state needs {Size(audio.FirstFrameHostBytes)} more RAM.";
+            if (audio.FirstFrameDeviceBytes > 0)
+                yield return $"First frame state needs {Size(audio.FirstFrameDeviceBytes)} on {audio.Device}, "
+                    + "including device history headroom already checked at open.";
+        }
+        else if (audio.ForwardWorkspaceBytes > 0)
             yield return $"Known forward workspace needs {Size(audio.ForwardWorkspaceBytes)} per call.";
         if (audio.VoiceBytes > 0) yield return $"The selected voice needs {Size(audio.VoiceBytes)} of additional RAM.";
         if (audio.SpeechFrames is int frames) yield return $"The speech schedule allows up to {frames} frames.";
