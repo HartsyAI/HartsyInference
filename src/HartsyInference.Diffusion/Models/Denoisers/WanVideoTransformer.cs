@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Layers.Attention;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 using HartsyInference.Diffusion.Models.Denoisers.UNetBlocks;
@@ -661,13 +662,17 @@ public sealed unsafe partial class WanVideoTransformer : IDisposable, IStreamabl
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
-            Tensor? patch = _patchW2d;
+            // The projected contexts belong to this transformer. Their encoder and image keys belong to the caller.
+            IDisposable?[] owned = [_patchW2d, _cosC, _sinC, .. _ctxCache.Values.Select(static entry => entry.Ctx),
+                .. _blocks.Select(static block => block.TakeBroadcastRow())];
+            _cosC = _sinC = null;
+            _ctxCache.Clear();
             _patchW2d = _patchB = _projOutW = _projOutB = _finalScaleShift = null;
             _timeEmb1W = _timeEmb1B = _timeEmb2W = _timeEmb2B = _timeProjW = _timeProjB = null;
             _textW1 = _textB1 = _textW2 = _textB2 = null;
             _imgEmbedder.Clear();
             try { ClearContextRope(); }
-            finally { patch?.Dispose(); }
+            finally { new CompositeDisposable(owned).Dispose(); }
         }
         GC.SuppressFinalize(this);
     }

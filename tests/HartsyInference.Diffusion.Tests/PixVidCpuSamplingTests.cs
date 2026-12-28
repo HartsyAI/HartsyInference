@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
@@ -36,6 +37,7 @@ public sealed class PixVidCpuSamplingTests(ITestOutputHelper output)
 
         using Process process = Process.GetCurrentProcess();
         Stopwatch elapsed = Stopwatch.StartNew();
+        long baseline = NativeBuffer.LiveBytes;
         Sample("before load");
         try
         {
@@ -73,6 +75,7 @@ public sealed class PixVidCpuSamplingTests(ITestOutputHelper output)
             foreach (byte[] frame in rgb)
             {
                 Assert.Equal(Width * Height * 3, frame.Length);
+                output.WriteLine($"RGB SHA-256 {Convert.ToHexString(SHA256.HashData(frame))}");
                 Assert.False(frame.AsSpan(3).SequenceEqual(frame.AsSpan(0, frame.Length - 3)), "Uniform RGB frame.");
             }
             Assert.False(rgb[0].AsSpan().SequenceEqual(rgb[1]), "Both frames are identical.");
@@ -82,6 +85,8 @@ public sealed class PixVidCpuSamplingTests(ITestOutputHelper output)
         {
             Sample("after disposal");
         }
+        // Other tests may leave finalizers pending. Their buffers can disappear during this run.
+        Assert.InRange(NativeBuffer.LiveBytes, 0L, baseline);
 
         void Sample(string phase)
         {
