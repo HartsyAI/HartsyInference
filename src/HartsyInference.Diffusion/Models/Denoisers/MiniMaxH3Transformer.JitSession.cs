@@ -1,4 +1,6 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 
@@ -11,14 +13,20 @@ public sealed unsafe partial class MiniMaxH3Transformer
     {
         private readonly MiniMaxH3Transformer _model;
         private readonly IBackend _backend;
+        private readonly AttentionLayer _tiledAttention;
         private readonly Layer[] _layers;
         private readonly Tensor?[] _times = new Tensor?[JitWorldSampler.Steps];
+        private bool _denseWorkspace;
         private bool _disposed;
 
         internal JitSession(MiniMaxH3Transformer model, IBackend backend)
         {
             _model = model;
             _backend = backend;
+            // Keep the shared transformer, the text refiner and dense calls on their original contract.
+            _tiledAttention = EngineKnobs.JitWorldBf16.Value
+                ? new AttentionLayer(model.SelfAttention.Config with { AllowBf16 = true })
+                : model.SelfAttention;
             _layers = new Layer[model.Config.NumLayers];
             for (int i = 0; i < _layers.Length; i++)
             {
@@ -39,6 +47,16 @@ public sealed unsafe partial class MiniMaxH3Transformer
             {
                 throw new ArgumentException("The recording session requires its original model, backend and DMD schedule.");
             }
+        }
+
+        /// <summary>Release idle dense scores once before the smaller tiled BF16 workspace takes over.</summary>
+        internal void BeginBody(DuoRoute route)
+        {
+            // Preloads need driver-free memory. An idle dense pool can otherwise strand a body matrix
+            // on the host, so each query tile reads it again even when the BF16 working set fits.
+            if (_denseWorkspace && route.Tiled && _tiledAttention.Config.AllowBf16)
+                _backend.TrimMemoryPool();
+            _denseWorkspace = !route.Tiled;
         }
 
         /// <summary>Reuses each tiled block's matrices and releases only this call's uploads, even on cancellation.</summary>
@@ -71,7 +89,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
                     using MappedTensorPrefetch.Batch read = staged.Count > 0 && i + 1 < _layers.Length && _layers[i + 1].Ready
                         ? MappedTensorPrefetch.Begin(_layers[i + 1].Body, 1) : default;
                     _model.ForwardNamedBlock(_backend, ref stream, time, indices, cos, sin, layer.Prefix,
-                        route.ChunkRows, attention, projected: layer.Rows[step]);
+                        route.ChunkRows, attention, projected: layer.Rows[step], tiledAttention: _tiledAttention);
                 }
                 finally
                 {

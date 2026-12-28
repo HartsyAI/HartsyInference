@@ -230,6 +230,7 @@ public sealed unsafe partial class MiniMaxH3Transformer
         {
             if (session is not null)
             {
+                session.BeginBody(route);
                 if (tiles is not null && backend.StreamingCache is not null
                     && JitSession.CanRetainMasks(backend.GetDeviceMemoryUsage(), HostMemoryInfo.AvailableBytes(), _config, seq, route))
                 {
