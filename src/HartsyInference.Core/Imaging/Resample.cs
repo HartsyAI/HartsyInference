@@ -210,11 +210,16 @@ public static class Resample
     public static void LanczosPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH,
         (float Left, float Top, float Right, float Bottom) box)
     {
+        ValidatePilBox(box, srcW, srcH);
+        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, box, 3.0, PilLanczos);
+    }
+
+    private static void ValidatePilBox((float Left, float Top, float Right, float Bottom) box, int srcW, int srcH)
+    {
         if (!(box.Left >= 0 && box.Top >= 0 && box.Right <= srcW && box.Bottom <= srcH && box.Right > box.Left && box.Bottom > box.Top))
         {
             throw new ArgumentOutOfRangeException(nameof(box), box, $"The box must lie inside the {srcW}x{srcH} source and not be empty.");
         }
-        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, box, 3.0, PilLanczos);
     }
 
     /// <summary>PIL's <c>Image.resize(..., BICUBIC)</c> (the <c>a = -0.5</c> cubic, support 2) for interleaved 8-bit pixels, in the same
@@ -226,6 +231,14 @@ public static class Resample
     /// same integer arithmetic as <see cref="LanczosPil8"/>. torchvision's <c>Resize</c> resizes a PIL image this way.</summary>
     public static void BilinearPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH) =>
         ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, (0f, 0f, srcW, srcH), 1.0, TriangleKernel);
+
+    /// <summary>Resamples a fractional source box with PIL's BILINEAR, as used by <c>ImageOps.fit</c>.</summary>
+    public static void BilinearPil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH,
+        (float Left, float Top, float Right, float Bottom) box)
+    {
+        ValidatePilBox(box, srcW, srcH);
+        ResizePil8(src, srcW, srcH, channels, dst, dstW, dstH, box, 1.0, TriangleKernel);
+    }
 
     private static void ResizePil8(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<byte> dst, int dstW, int dstH,
         (float Left, float Top, float Right, float Bottom) box, double supportRadius, Func<double, double> kernel)
