@@ -35,6 +35,49 @@ public sealed class FixedCacheLifetimeTests
     }
 
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void InterruptedDeviceAppendReleasesBothPrefixesAndRestartsAtZero(bool warm, bool failValue)
+    {
+        using CpuBackend backend = new();
+        using KvCache cache = new(2, 1, 2, 8);
+        using Tensor key = new(new TensorShape(1, 2, 1, 8), DType.F32);
+        using Tensor value = new(key.Shape, DType.F32);
+        using Tensor failingInput = new(key.Shape, DType.F32);
+        key.AsSpan<float>().Fill(3);
+        value.AsSpan<float>().Fill(5);
+
+        void Step()
+        {
+            for (int i = 0; i < 2; i++) cache.AppendStep(backend, i, key, value);
+            cache.AdvanceLength(1);
+        }
+
+        if (warm) Step();
+        TraceFailure<OutOfMemoryException>(warm ? 2 : 1, failAt: 0, expected: failValue ? 4 : 3, () =>
+        {
+            cache.AppendStep(backend, 0, key, value);
+            // The CPU concat touches its output before reading the final input. Inject there
+            // to exercise rollback after storage is already live, including a partially grown layer.
+            cache.AppendStep(backend, 1, failValue ? key : failingInput, failValue ? failingInput : value);
+        }, failingInput);
+
+        Assert.Equal(0, cache.CurrentLength);
+        for (int i = 0; i < 2; i++)
+        {
+            Assert.Throws<InvalidOperationException>(() => cache.KeyPrefix(i));
+            Assert.Throws<InvalidOperationException>(() => cache.ValuePrefix(i));
+        }
+        failingInput.AsSpan<float>().Fill(1);
+        Step();
+        Assert.Equal(1, cache.CurrentLength);
+        Assert.Equal(3f, cache.KeyPrefix(1).AsReadOnlySpan<float>()[0]);
+        Assert.Equal(5f, cache.ValuePrefix(1).AsReadOnlySpan<float>()[0]);
+    }
+
+    [Theory]
     [InlineData(32)]   // Creating the fallback itself fails before releasing the old cache.
     [InlineData(1024)] // The requested cache fails after the old cache was released.
     public void FailedEmptyReservationLeavesAUsableCacheAndCanRetry(int failedCapacity)
@@ -88,9 +131,10 @@ public sealed class FixedCacheLifetimeTests
         cache.AdvanceLength(1);
     }
 
-    private static void TraceFailure<T>(int capacity, int failAt, int expected, Action action) where T : Exception
+    private static void TraceFailure<T>(int capacity, int failAt, int expected, Action action,
+        Tensor? failOnRead = null) where T : Exception
     {
-        CacheProbe probe = new(capacity, failAt);
+        CacheProbe probe = new(capacity, failAt, failOnRead);
         Assert.Null(Tensor.LifetimeProbe);
         Tensor.LifetimeProbe = probe;
         try { Assert.Throws<T>(action); }
@@ -100,7 +144,7 @@ public sealed class FixedCacheLifetimeTests
         Assert.All(probe.Created, t => Assert.Throws<ObjectDisposedException>(() => t.AsSpan<float>().Clear()));
     }
 
-    private sealed class CacheProbe(int capacity, int failAt) : TensorLifetimeProbe
+    private sealed class CacheProbe(int capacity, int failAt, Tensor? failOnRead) : TensorLifetimeProbe
     {
         private readonly int _thread = Environment.CurrentManagedThreadId;
         internal List<Tensor> Created { get; } = [];
@@ -116,7 +160,10 @@ public sealed class FixedCacheLifetimeTests
             Created.Add(tensor);
         }
 
-        public override void OnMaterializing(Tensor tensor) { }
+        public override void OnMaterializing(Tensor tensor)
+        {
+            if (ReferenceEquals(tensor, failOnRead)) throw new OutOfMemoryException("Injected KV concat failure");
+        }
 
         public override void OnDisposed(Tensor tensor, bool alreadyDisposed)
         {
