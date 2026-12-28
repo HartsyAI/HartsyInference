@@ -1,11 +1,16 @@
 # WearAct offline block sampling
 
 The [driver](https://github.com/TaobaoTmall-AlgorithmProducts/WearAct/blob/a66095ecdbc322cd8526295cbc9ad4a220c0ad63/inference/pipeline_wan.py#L679-L805)
-edits a source clip using garment images. The engine has an internal
-[block schedule](../../src/HartsyInference.Diffusion/Schedulers/WearActBlock.cs) for F32 host tensors.
-It does not load a WearAct checkpoint or expose garment editing. Keep the
-[original release](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p/tree/d2548274eb0c05e4fd96fc7572f617a56b3de994)
-out of packages. Check the applicable license and permissions before acquiring, converting or distributing any assets.
+edits a source clip using garment images. [WearActService](../../src/HartsyInference.Engine/Services/WearActService.cs)
+accepts a local copy of the original 480p checkpoint, a Wan 2.2 VAE and a Wan umT5-XXL safetensors encoder.
+The [original release](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p/tree/d2548274eb0c05e4fd96fc7572f617a56b3de994)
+is CC BY-NC-ND 4.0. Keep it out of packages and use the original checkpoint for local noncommercial research.
+
+The engine verifies the exact original file hash, plans the target grid, and runs text encoding, VAE encoding,
+denoising and VAE decoding with independent model lifetimes. The VAE reads and widens only the tensors for the
+active half. The existing whole-clip Wan encoder bounds admission by the product of padded source frames and
+pixel area. Use shorter prefixes or smaller dimensions within the 480p grid when that buffer would be too large.
+The output is silent RGB24 at the detected source frame rate.
 
 ## Frame mapping
 
@@ -34,6 +39,6 @@ indices 5, 6, 7, 8, 8, 8, 8, 8 and emits four frames. RGB and latent indices are
 
 ## Remaining checks
 
-Inspect the real garment and source conditioning, cache retention, backbone, precision and VAE behavior
-before exposing a recipe. Verify through motion, occlusions and clip boundaries against approved upstream
-examples. Synthetic velocities and frame indices cannot establish output quality.
+Verify longer motion, occlusions and clip boundaries against approved upstream examples. Performance and visual
+comparisons must identify input size, frame count, reference count and noise source. Synthetic velocities and
+frame indices cannot establish output quality.

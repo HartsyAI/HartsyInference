@@ -29,54 +29,50 @@ internal sealed class WearActModels(IBackend backend, string checkpoint, string 
         Stopwatch clock = Stopwatch.StartNew();
         using Tensor context = EncodePrompt(prompt, cancel);
         LogStage("Prompt", clock);
+        (Tensor source, Tensor garments) = EncodeInputs(plan, images, clip, cancel);
+        using (source)
+        using (garments)
+        {
+            LogStage("Input encode", clock);
+            using Tensor result = Sample(plan, context, source, garments, seed, cancel);
+            LogStage("Denoising", clock);
+            Decode(plan, result, write, cancel);
+            LogStage("Output decode", clock);
+        }
+    }
 
-        List<IDisposable> codecWeights = [];
+    private (Tensor Source, Tensor Garments) EncodeInputs(WearActPlan plan, IReadOnlyList<ImageData> images,
+        Tensor clip, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        List<IDisposable> owners = [];
+        Tensor? garments = null;
+        Tensor? source = null;
         try
         {
-            cancel.ThrowIfCancellationRequested();
-            (IWanVaeDecoder decoder, IWanVaeEncoder encoder) =
-                VideoRecipeUtils.LoadWanVae(vae, isWan21: false, codecWeights);
-            Tensor source;
-            Tensor garments;
+            Wan22VaeEncoder encoder = new();
+            encoder.LoadWeights(LoadCodecWeights("encoder.", "conv1.", owners));
             try
             {
                 garments = EncodeGarments(plan, images, encoder, cancel);
-                try
-                {
-                    cancel.ThrowIfCancellationRequested();
-                    source = encoder.Encode(backend, clip);
-                }
-                catch
-                {
-                    garments.Dispose();
-                    throw;
-                }
+                cancel.ThrowIfCancellationRequested();
+                source = encoder.Encode(backend, clip);
             }
             finally
             {
                 ReleaseGpu(encoder.EnumerateWeights());
             }
-
-            using (source)
-            using (garments)
-            {
-                LogStage("Input encode", clock);
-                using Tensor result = Sample(plan, context, source, garments, seed, cancel);
-                LogStage("Denoising", clock);
-                try
-                {
-                    Decode(plan, (Wan22VaeDecoder)decoder, result, write, cancel);
-                }
-                finally
-                {
-                    ReleaseGpu(decoder.EnumerateWeights());
-                }
-                LogStage("Output decode", clock);
-            }
+            return (source, garments);
+        }
+        catch
+        {
+            garments?.Dispose();
+            source?.Dispose();
+            throw;
         }
         finally
         {
-            new CompositeDisposable(codecWeights.AsEnumerable().Reverse().ToArray()).Dispose();
+            new CompositeDisposable(owners.AsEnumerable().Reverse().ToArray()).Dispose();
         }
     }
 
@@ -169,7 +165,43 @@ internal sealed class WearActModels(IBackend backend, string checkpoint, string 
         }
     }
 
-    private void Decode(WearActPlan plan, Wan22VaeDecoder decoder, Tensor result, Action<VideoFrame> write,
+    private Dictionary<string, Tensor> LoadCodecWeights(string stage, string projection, List<IDisposable> owners)
+    {
+        (Dictionary<string, Tensor> raw, CheckpointSource checkpointSource) = LanceCheckpointConverter.LoadVae(vae);
+        owners.Add(checkpointSource);
+        Dictionary<string, Tensor> selected = new(StringComparer.Ordinal);
+        foreach ((string name, Tensor weight) in raw)
+        {
+            if (name.StartsWith(stage, StringComparison.Ordinal) || name.StartsWith(projection, StringComparison.Ordinal))
+                selected.Add(name, weight);
+        }
+        return TensorCasts.EnsureF32(selected, owners);
+    }
+
+    private void Decode(WearActPlan plan, Tensor result, Action<VideoFrame> write, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        List<IDisposable> owners = [];
+        try
+        {
+            Wan22VaeDecoder decoder = new();
+            decoder.LoadWeights(LoadCodecWeights("decoder.", "conv2.", owners));
+            try
+            {
+                WriteFrames(plan, decoder, result, write, cancel);
+            }
+            finally
+            {
+                ReleaseGpu(decoder.EnumerateWeights());
+            }
+        }
+        finally
+        {
+            new CompositeDisposable(owners.AsEnumerable().Reverse().ToArray()).Dispose();
+        }
+    }
+
+    private void WriteFrames(WearActPlan plan, Wan22VaeDecoder decoder, Tensor result, Action<VideoFrame> write,
         CancellationToken cancel)
     {
         int frame = 0;
