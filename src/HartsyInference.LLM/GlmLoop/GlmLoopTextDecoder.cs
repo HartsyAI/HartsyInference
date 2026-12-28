@@ -86,6 +86,7 @@ public sealed class GlmLoopTextDecoder : IDisposable
             _unitGain.AsSpan<float>().Fill(1);
             for (int i = 0; i < plan.Count; i++)
             {
+                cancel.ThrowIfCancellationRequested();
                 _gateWeights[i] = Own(WeightReads.ReadF32(source, $"loop_region_gate_1_{i}.weight"));
                 _gateBiases[i] = Own(WeightReads.ReadF32(source, $"loop_region_gate_1_{i}.bias"));
                 if (_gateWeights[i].Shape != new TensorShape(1, hidden) || _gateBiases[i].Shape != new TensorShape(1))
@@ -94,8 +95,9 @@ public sealed class GlmLoopTextDecoder : IDisposable
             for (int i = 0; i < _layers.Length; i++)
             {
                 cancel.ThrowIfCancellationRequested();
-                _layers[i] = Own(new GlmLoopLayer(backend, config, i, source, rope));
+                _layers[i] = Own(new GlmLoopLayer(backend, config, i, source, rope, cancel));
             }
+            cancel.ThrowIfCancellationRequested();
         }
         catch
         {
@@ -140,6 +142,7 @@ public sealed class GlmLoopTextDecoder : IDisposable
     internal Tensor Append(ReadOnlySpan<int> ids, DsaAttentionState[] states, bool project, CancellationToken cancel)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        cancel.ThrowIfCancellationRequested();
         int start = states[0].Length;
         int hidden = _config.Attention.Dim;
         using Tensor stream = new(new TensorShape(ids.Length, hidden), DType.F32);
@@ -162,7 +165,7 @@ public sealed class GlmLoopTextDecoder : IDisposable
                 cancel.ThrowIfCancellationRequested();
                 if (plan.StartsVisit(slot)) _backend.CopyTo(cycleInput, stream);
                 int layer = plan.Order[slot];
-                _layers[layer].Forward(stream, slot, start, states, selections);
+                _layers[layer].Forward(stream, slot, start, states, selections, cancel);
                 if (layer == plan.End - 1)
                 {
                     GlmLoopDamping.Apply(_backend, stream, cycleInput, stream, _unitGain, _gateWeights[cycle], _gateBiases[cycle]);
@@ -171,8 +174,9 @@ public sealed class GlmLoopTextDecoder : IDisposable
             }
             cancel.ThrowIfCancellationRequested();
             _backend.RmsNorm(norm, stream, _norm, _config.Attention.NormEps);
-            if (project) Project(result, norm);
+            if (project) Project(result, norm, cancel);
             else _backend.CopyTo(result, norm);
+            cancel.ThrowIfCancellationRequested();
             return result;
         }
         catch
@@ -184,8 +188,8 @@ public sealed class GlmLoopTextDecoder : IDisposable
         }
     }
 
-    internal void Project(Tensor logits, Tensor hidden) =>
-        ProjectionOps.ProjectHostHead(_backend, logits, hidden, _head, windowRows: 4096);
+    internal void Project(Tensor logits, Tensor hidden, CancellationToken cancel) =>
+        ProjectionOps.ProjectHostHead(_backend, logits, hidden, _head, windowRows: 4096, cancel);
 
     /// <summary>Reuse the allocated caches for a new sequence.</summary>
     public void Reset()

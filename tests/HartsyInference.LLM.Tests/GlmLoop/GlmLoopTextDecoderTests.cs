@@ -1,11 +1,15 @@
+using System.Reflection;
 using System.Text.Json;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.GlmLoop;
 using HartsyInference.LLM.Sampling;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.GlmLoop;
@@ -129,7 +133,100 @@ public sealed class GlmLoopTextDecoderTests
     }
 
     [Fact]
+    public void CancellingDuringExpertLoadReleasesThePartialLayerAndItsPredecessors()
+    {
+        using JsonDocument json = JsonDocument.Parse(Config);
+        GlmLoopTextConfig config = new(json.RootElement);
+        using CpuBackend cpu = new();
+        using CancellationTokenSource cancel = new();
+        List<Tensor> opened = [];
+        TinyWeights weights = new()
+        {
+            OnRead = (name, tensor) =>
+            {
+                opened.Add(tensor);
+                if (name.EndsWith(".experts.0.gate_proj.weight", StringComparison.Ordinal)) cancel.Cancel();
+            },
+        };
+        OperationCanceledException error = Assert.Throws<OperationCanceledException>(() =>
+        {
+            using GlmLoopTextDecoder decoder = new(cpu, config, weights, 4, cancel.Token);
+        });
+        Assert.Equal(cancel.Token, error.CancellationToken);
+        Assert.DoesNotContain("model.language_model.layers.1.mlp.experts.1.gate_proj.weight", weights.Names);
+        foreach (Tensor tensor in opened)
+            Assert.Throws<ObjectDisposedException>(() => { _ = tensor.AsReadOnlySpan<float>().Length; });
+        using GlmLoopTextDecoder retry = new(cpu, config, new TinyWeights(), 4);
+        using Tensor logits = retry.Forward([2]);
+        Check(logits, 0, 1);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void CancellationBetweenHeadTilesStopsBeforeTheNextReadAndReleasesScratch(bool bf16)
+    {
+        using CpuBackend cpu = new();
+        using CancellationTokenSource cancel = new();
+        IBackend backend = DispatchProxy.Create<IBackend, HeadProbe>();
+        HeadProbe probe = (HeadProbe)backend;
+        probe.Cancel = cancel;
+        TinyWeights weights = new();
+        using Tensor head = weights.Read("lm_head.weight");
+        using Tensor narrow = head.CastTo(bf16 ? DType.BF16 : DType.F16);
+        using Tensor input = weights.Read("model.language_model.layers.0.mlp.gate_proj.weight");
+        using Tensor result = new(new TensorShape(8, 11), DType.F32);
+        OperationCanceledException error = Assert.Throws<OperationCanceledException>(() =>
+            ProjectionOps.ProjectHostHead(backend, result, input, narrow, 4, cancel.Token));
+        Assert.Equal(cancel.Token, error.CancellationToken);
+        Assert.Equal(1, probe.Reads);
+        Assert.Throws<ObjectDisposedException>(() => { _ = probe.Result.AsReadOnlySpan<float>().Length; });
+        Assert.Throws<ObjectDisposedException>(() => { _ = probe.Slice.AsReadOnlySpan<ushort>().Length; });
+        ProjectionOps.ProjectHostHead(cpu, result, input, narrow, 4, CancellationToken.None);
+        Assert.All(result.AsReadOnlySpan<float>().ToArray(), value => Assert.True(float.IsFinite(value)));
+    }
+
+    [Fact]
     public void PublicCpuDecoderMapsTheLocalReleaseLayoutAndReleasesTheFile()
+    {
+        WithLocalRelease((path, cpu) =>
+        {
+            using GlmLoopTextDecoder mapped = GlmLoopTextDecoder.Open(path, 4);
+            using Tensor logits = mapped.Forward([2, 1, 9, 5]);
+            Check(logits, 0, 4);
+            CheckGeneration(path, cpu);
+        });
+    }
+
+    [Fact]
+    public void CancelAfterEmissionRetainsOnlyCommittedPromptAndAllowsRetry()
+    {
+        WithLocalRelease((path, cpu) =>
+        {
+            (ILlmTokenizer tokenizer, IChatTemplate template) = GlmLoopTextModel.ReadPromptAssets(path);
+            using GlmLoopTextModel model = GlmLoopTextModel.Load(cpu, path, 64, tokenizer, template, CancellationToken.None);
+            Assert.Same(tokenizer, model.Tokenizer);
+            Assert.Same(template, model.Template);
+            Assert.Equal(4L * 2 * (2 + 4) * 4 * sizeof(float), model.FoldedBytes);
+            using RetainedSequence reuse = new();
+            using CancellationTokenSource cancel = new();
+            TextGenerationPipeline pipeline = new(model, tokenizer, template);
+            GenerationRequest request = new() { RawTokenIds = [2, 1, 9, 5], ForcedTokenIds = [1, 3], PrefixCacheMaxBytes = 4096 };
+            List<int> emitted = [];
+            OperationCanceledException error = Assert.Throws<OperationCanceledException>(() =>
+                pipeline.Generate(request, reuse, id => { emitted.Add(id); cancel.Cancel(); }, cancel.Token));
+            Assert.Equal(cancel.Token, error.CancellationToken);
+            Assert.Equal(1, Assert.Single(emitted));
+            Assert.Equal(new[] { 2, 1, 9, 5 }, reuse.TokenIds);
+            Assert.Equal(4, reuse.Cache!.Length);
+
+            GenerationResult retry = pipeline.Generate(request, reuse);
+            Assert.Equal(3, retry.ReusedPromptTokens);
+            Assert.Equal(new[] { 1, 3 }, retry.TokenIds);
+        });
+    }
+
+    private static void WithLocalRelease(Action<string, CpuBackend> run)
     {
         using JsonDocument json = JsonDocument.Parse(Config);
         TinyWeights source = new();
@@ -142,10 +239,8 @@ public sealed class GlmLoopTextDecoderTests
         {
             File.WriteAllText(Path.Combine(path, "config.json"), Config);
             SafeTensorsWriter.Save(Path.Combine(path, "model.safetensors"), weights);
-            using GlmLoopTextDecoder mapped = GlmLoopTextDecoder.Open(path, 4);
-            using Tensor logits = mapped.Forward([2, 1, 9, 5]);
-            Check(logits, 0, 4);
-            CheckGeneration(path, cpu);
+            WritePromptAssets(path);
+            run(path, cpu);
         }
         finally
         {
@@ -154,7 +249,7 @@ public sealed class GlmLoopTextDecoderTests
         }
     }
 
-    private static void CheckGeneration(string path, CpuBackend cpu)
+    private static void WritePromptAssets(string path)
     {
         File.WriteAllText(Path.Combine(path, "tokenizer.json"), """
             {
@@ -166,6 +261,10 @@ public sealed class GlmLoopTextDecoderTests
             """);
         File.WriteAllText(Path.Combine(path, "tokenizer_config.json"), """{"eos_token":"<end>"}""");
         File.WriteAllText(Path.Combine(path, "chat_template.jinja"), "{{ messages[0].content }}");
+    }
+
+    private static void CheckGeneration(string path, CpuBackend cpu)
+    {
         using GlmLoopTextModel model = GlmLoopTextModel.Load(cpu, path, 64);
         int[] ids = model.Template.Encode(model.Tokenizer, [new("user", "2195")], addGenerationPrompt: true);
         Assert.Equal(new[] { 2, 1, 9, 5 }, ids);
@@ -299,8 +398,29 @@ public sealed class GlmLoopTextDecoderTests
         }
     }
 
+    public class HeadProbe : DispatchProxy
+    {
+        internal CancellationTokenSource Cancel { get; set; } = null!;
+        internal Tensor Slice { get; private set; } = null!;
+        internal Tensor Result { get; private set; } = null!;
+        internal int Reads { get; private set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            if (targetMethod?.Name == "get_Device") return DeviceKind.Cpu;
+            if (targetMethod?.Name != nameof(IBackend.Linear) || args is not [Tensor result, Tensor, Tensor weight, null])
+                throw new InvalidOperationException($"Unexpected call {targetMethod?.Name}.");
+            Reads++;
+            Slice = weight;
+            Result = result;
+            Cancel.Cancel();
+            return null;
+        }
+    }
+
     private sealed class TinyWeights : IModelWeightSource
     {
+        public Action<string, Tensor>? OnRead { get; init; }
         public DType RouterType { get; init; } = DType.F32;
         public List<Tensor> Routers { get; } = [];
         public List<Tensor> FoldedSources { get; } = [];
@@ -315,6 +435,7 @@ public sealed class GlmLoopTextDecoderTests
                 throw new KeyNotFoundException(name);
             _names.Add(name);
             Tensor tensor = new(Shape(name), DType.F32);
+            OnRead?.Invoke(name, tensor);
             if (name.EndsWith(".kv_b_proj.weight", StringComparison.Ordinal)) FoldedSources.Add(tensor);
             int seed = 0;
             foreach (char c in name) seed = (seed * 31 + c) % 65521;

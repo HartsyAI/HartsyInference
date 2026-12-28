@@ -16,7 +16,8 @@ internal sealed class GlmLoopLayer : IDisposable
     private readonly MoeFeedForward? _moe;
     private readonly DsaAttention _attention;
 
-    public GlmLoopLayer(IBackend backend, GlmLoopTextConfig config, int layer, IModelWeightSource source, IRopeRowSource rope)
+    public GlmLoopLayer(IBackend backend, GlmLoopTextConfig config, int layer, IModelWeightSource source, IRopeRowSource rope,
+        CancellationToken cancel = default)
     {
         _config = config;
         _backend = backend;
@@ -25,6 +26,7 @@ internal sealed class GlmLoopLayer : IDisposable
         string prefix = $"{block}.self_attn.";
         Tensor Read(string name, params long[] shape)
         {
+            cancel.ThrowIfCancellationRequested();
             // MoeFeedForward converts its router to F32 internally. Own the widened copy here along with the norms.
             bool widen = shape.Length == 1 || name.EndsWith(".mlp.gate.weight", StringComparison.Ordinal);
             Tensor value = widen ? WeightReads.ReadF32(source, name) : source.Read(name);
@@ -88,7 +90,7 @@ internal sealed class GlmLoopLayer : IDisposable
                 }
             }
             _moe = new MoeFeedForward(moe, a.Dim, lowVram: false);
-            _moe.LoadWeights(routed, block);
+            _moe.LoadWeights(routed, block, _owned);
         }
         catch
         {
@@ -98,7 +100,8 @@ internal sealed class GlmLoopLayer : IDisposable
     }
 
     /// <summary>Apply attention and feed-forward residuals to an F32 [tokens, hidden] stream.</summary>
-    public void Forward(Tensor stream, int slot, int startPos, DsaAttentionState[] states, DsaKeySelection?[] selections)
+    public void Forward(Tensor stream, int slot, int startPos, DsaAttentionState[] states, DsaKeySelection?[] selections,
+        CancellationToken cancel = default)
     {
         int tokens = (int)stream.Shape[0];
         int hidden = _config.Attention.Dim;
@@ -107,6 +110,7 @@ internal sealed class GlmLoopLayer : IDisposable
         using Tensor residual = new(stream.Shape, DType.F32);
         _backend.RmsNorm(norm, stream, _inputNorm, _config.Attention.NormEps);
         _config.Schedule.Attend(slot, _attention, norm.AsReadOnlySpan<float>(), tokens, startPos, states, selections, attended.AsSpan<float>());
+        cancel.ThrowIfCancellationRequested();
         _backend.Add(residual, stream, attended);
         _backend.RmsNorm(norm, residual, _postNorm, _config.Attention.NormEps);
         using Tensor input = norm.IntoShape(new TensorShape(1, tokens, hidden));
@@ -115,6 +119,7 @@ internal sealed class GlmLoopLayer : IDisposable
             DenseGluFfn.Apply(_backend, input, _gate!, _up!, _down!, output, _config.Intermediate, ActivationKind.Silu, 0, 0);
         using Tensor flat = output.IntoShape(stream.Shape);
         _backend.Add(stream, residual, flat);
+        cancel.ThrowIfCancellationRequested();
     }
 
     public void Dispose()

@@ -149,8 +149,13 @@ internal static class ProjectionOps
 
     /// <summary>Projects [tokens, hidden] into [tokens, vocabulary] on the host. The CPU linear widens
     /// narrow float weights to F32, so limit the temporary copy to one vocabulary window at a time.</summary>
-    public static void ProjectHostHead(IBackend backend, Tensor logits, Tensor hidden, Tensor head, int windowRows)
+    public static void ProjectHostHead(IBackend backend, Tensor logits, Tensor hidden, Tensor head, int windowRows) =>
+        ProjectHostHead(backend, logits, hidden, head, windowRows, CancellationToken.None);
+
+    /// <summary>Checks for cancellation between host weight windows and before publishing the final projection.</summary>
+    internal static void ProjectHostHead(IBackend backend, Tensor logits, Tensor hidden, Tensor head, int windowRows, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
         ArgumentOutOfRangeException.ThrowIfLessThan(windowRows, 1);
         int rows = checked((int)hidden.Shape[0]);
         int width = checked((int)hidden.Shape[1]);
@@ -159,18 +164,22 @@ internal static class ProjectionOps
             || vocabulary <= windowRows || head.LowRankAdjunct is not null || head.QuantInfo is not null)
         {
             ProjectHead(backend, logits, hidden, head, width, rows, lowVram: false);
+            cancel.ThrowIfCancellationRequested();
             return;
         }
 
         for (int start = 0; start < vocabulary;)
         {
+            cancel.ThrowIfCancellationRequested();
             int count = Math.Min(windowRows, vocabulary - start);
             using Tensor weight = head.SliceRows(start, count);
             using Tensor result = new(new TensorShape(rows, count), DType.F32);
             ProjectHead(backend, result, hidden, weight, width, rows, lowVram: false);
+            cancel.ThrowIfCancellationRequested();
             StridedCopies.ScatterAxis(backend, logits, result, axis: 1, start);
             start += count;
         }
+        cancel.ThrowIfCancellationRequested();
     }
 
     /// <summary>Projects <paramref name="hidden"/> <c>[1, t, hidden]</c> through the lm_head <paramref name="headW"/> into <paramref name="logits"/>: the fused
