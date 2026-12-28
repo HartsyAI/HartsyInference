@@ -236,9 +236,11 @@ public sealed class GgufLanguageModel : IDisposable
         GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(path);
         try
         {
-            (Dictionary<string, Tensor> weights, TransformerConfig config) = PrepareWeights(handle, lowVramQuant, dequantizeToF32: false);
+            // Both depend only on metadata. Reject a broken tokenizer before widening private
+            // tensors that the mapping alone cannot release on a failed load.
             ILlmTokenizer tokenizer = BuildTokenizer(handle.Metadata);
             IChatTemplate template = BuildTemplate(handle.Metadata, tokenizer);
+            (Dictionary<string, Tensor> weights, TransformerConfig config) = PrepareWeights(handle, lowVramQuant, dequantizeToF32: false);
             return new TpCheckpoint(handle, weights, config, tokenizer, template);
         }
         catch
