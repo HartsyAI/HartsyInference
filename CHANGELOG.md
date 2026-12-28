@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.557
+
+- Added Hy4.1 Flash BF16 and INT4 checkpoint support. The host reference reads selected INT4 experts on demand and still limits models to 1 GiB.
+
 ## alpha.556
 
 - JiT-World recordings reuse rotary tables during tiled attention and can keep streamed weights in host RAM with `vram.streamHostCopyMb`.

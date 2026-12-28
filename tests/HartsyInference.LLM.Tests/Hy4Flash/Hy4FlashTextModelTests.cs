@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
@@ -8,6 +10,7 @@ using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.LLM.Transformer;
+using HartsyInference.ModelAssets.SafeTensors;
 using Xunit.Abstractions;
 
 namespace HartsyInference.LLM.Tests.Hy4Flash;
@@ -91,6 +94,112 @@ public sealed class Hy4FlashTextModelTests(ITestOutputHelper output)
     }
 
     private static float[] Npy(string name) => NpyReader.ReadFloat32(Reference(name)).Data;
+
+    // Same dense values for both checkpoints. The packed expert rows use exact multiples of a binary scale,
+    // and the attention projection uses the existing torch-generated FP8 fixture.
+    private static void WriteMixedTwins(string mixed, string twin)
+    {
+        string configPath = Path.Combine(mixed, "config.json");
+        JsonNode config = JsonNode.Parse(File.ReadAllText(configPath))!;
+        string profilePath = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Hy4Flash", "v41-int4.config.json");
+        config["quantization_config"] = JsonNode.Parse(File.ReadAllText(profilePath))!["quantization_config"]!.DeepClone();
+        File.WriteAllText(configPath, config.ToJsonString());
+        using Hy4FlashCheckpoint dense = Hy4FlashCheckpoint.Open(Reference("."));
+        using Hy4FlashCheckpoint fp8 = Hy4FlashCheckpoint.Open(Reference("fp8"));
+        Dictionary<string, Tensor> packed = [], decoded = [];
+        try
+        {
+            foreach (string name in dense.Names)
+            {
+                if (Hy4FlashWeightMap.Classify(name) == Hy4FlashWeightClass.RoutedExperts)
+                {
+                    Tensor values = decoded[name] = dense.Read(name);
+                    TensorShape shape = values.Shape;
+                    int columns = (int)shape[2];
+                    Tensor codes = packed[name + "_packed"] = new Tensor(new TensorShape(shape[0], shape[1], columns / 8), DType.I32);
+                    Tensor factors = packed[name + "_scale"] = new Tensor(new TensorShape(shape[0], shape[1], 1), DType.BF16);
+                    Span<int> words = codes.AsSpan<int>();
+                    Span<float> weights = values.AsSpan<float>();
+                    for (int row = 0; row < factors.ElementCount; row++)
+                    {
+                        float scale = (1 + row % 7) / 1024f;
+                        factors.AsSpan<ushort>()[row] = TensorCasts.F32ToBf16Bits(scale);
+                        for (int col = 0; col < columns; col += 8)
+                        {
+                            int word = 0;
+                            for (int j = 0; j < 8; j++)
+                            {
+                                int idx = row * columns + col + j;
+                                int value = Math.Clamp((int)MathF.Round(weights[idx] / scale), -8, 7);
+                                word |= (value + 8) << (4 * j);
+                                weights[idx] = value * scale;
+                            }
+                            words[(row * columns + col) / 8] = word;
+                        }
+                    }
+                }
+                else if (name == "model.layers.1.self_attn.q_b_proj.weight")
+                {
+                    packed[name] = fp8.Set.ReadTensor(name);
+                    packed[name + "_scale"] = fp8.Set.ReadTensor(name + "_scale_inv");
+                    decoded[name] = fp8.Read(name);
+                }
+                else packed[name] = decoded[name] = dense.Read(name);
+            }
+            SafeTensorsWriter.Save(Path.Combine(mixed, "weights.safetensors"), packed);
+            SafeTensorsWriter.Save(Path.Combine(twin, "weights.safetensors"), decoded);
+        }
+        finally
+        {
+            foreach (Tensor tensor in packed.Values.Union(decoded.Values)) tensor.Dispose();
+        }
+    }
+
+    [Fact]
+    public void StreamedMixedExperts_MatchTheDenseTwinThroughPrefillAndGreedyDecode()
+    {
+        string mixed = SyntheticCheckpoint(), twin = SyntheticCheckpoint();
+        try
+        {
+            WriteMixedTwins(mixed, twin);
+            using Hy4FlashCheckpoint checkpoint = Hy4FlashCheckpoint.Open(mixed);
+            const string key = "model.layers.1.mlp.experts.gate_up_proj";
+            Assert.Contains(key, checkpoint.Names);
+            Assert.DoesNotContain(key + "_scale", checkpoint.Names);
+            Assert.Contains("model.hc_head.hc_head_scale", checkpoint.Names);
+            using Tensor all = checkpoint.Read(key), last = checkpoint.ReadExpert(key, 3);
+            Assert.True(last.AsReadOnlySpan<float>().SequenceEqual(all.AsReadOnlySpan<float>()[(int)(3 * last.ElementCount)..]));
+            Assert.Throws<ArgumentOutOfRangeException>(() => checkpoint.ReadExpert(key, 4));
+            using Hy4FlashTextModel actual = Hy4FlashTextModel.Load(new CpuBackend(), mixed, 64);
+            using Hy4FlashTextModel expected = Hy4FlashTextModel.Load(new CpuBackend(), twin, 64);
+            using ISequenceState a = actual.Generation.CreateSequenceState(new SequenceStateOptions { MaxSequenceTokens = 64 });
+            using ISequenceState b = expected.Generation.CreateSequenceState(new SequenceStateOptions { MaxSequenceTokens = 64 });
+            int[] ids = [56, 240, 38, 240, 135, 255, 160, 87];
+            int token = 0;
+            for (int step = 0; step < 5; step++)
+            {
+                int rows = step == 0 ? ids.Length : 1;
+                Stopwatch timer = Stopwatch.StartNew();
+                using Tensor got = step == 0 ? actual.Generation.Prefill(new PrefillChunk(ids, 0), a) : actual.Generation.DecodeBatch([token], [a]);
+                using Tensor logits = actual.Generation.ProjectLogits(got, rows);
+                timer.Stop();
+                using Tensor want = step == 0
+                    ? expected.Generation.Prefill(new PrefillChunk(ids, 0), b)
+                    : expected.Generation.DecodeBatch([token], [b]);
+                using Tensor reference = expected.Generation.ProjectLogits(want, rows);
+                ReadOnlySpan<float> values = logits.AsReadOnlySpan<float>();
+                Assert.True(values.SequenceEqual(reference.AsReadOnlySpan<float>()));
+                ReadOnlySpan<float> final = values[^256..];
+                token = final.IndexOf(final.ToArray().Max());
+                output.WriteLine($"Mixed checkpoint step {step}, {rows} inputs, next id {token}, {timer.Elapsed.TotalMilliseconds:F2} ms.");
+            }
+        }
+        finally
+        {
+            Directory.Delete(mixed, recursive: true);
+            Directory.Delete(twin, recursive: true);
+        }
+    }
 
     [Fact]
     public void Load_ReadsTheSyntheticCheckpointAndItsSpecialIds()
