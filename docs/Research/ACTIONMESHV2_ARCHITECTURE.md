@@ -19,6 +19,20 @@ The original safetensors files are the reference for numerical tests.
 | `mesh/decoupler` | 2,017,763,544 | `b60ead81f5a0acb18cc0fe50e96d26fafd263fa039eca965bc1fed0f4431d414` |
 | `motion_diffusion_model` | 6,486,814,196 | `7320dc0d22ead951fffacf251db242cb2ab83f44f9e8b94554cd3d95ad7c6d95` |
 
+## Inspect local checkpoints
+
+The standalone, nonpackable `tools/ActionMeshV2` project checks the size and SHA-256 of each selected file before
+opening its tensor map. It never downloads a checkpoint. Keep the original directory structure under the supplied
+root. Two mesh files have identical lengths, so byte length alone cannot detect a swap.
+
+```powershell
+dotnet run --project tools/ActionMeshV2 -c Release -f net10.0 -- inspect E:\Models\HartsyInference\ActionMeshV2 mesh
+```
+
+Use `mesh` or `gaussians` for an encoder and decoder pair, or `motion` for the shared motion model. Verification
+prints the digest and tensor and element counts for each file. A successful inspection establishes checkpoint
+identity only. For offline tests, run `dotnet test tests/HartsyInference.ActionMeshV2.Tests -c Release`.
+
 ## Workflow boundaries
 
 [The release](https://huggingface.co/facebook/ActionMeshV2) follows motion in a video. It separates the identity
