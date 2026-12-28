@@ -93,6 +93,43 @@ public sealed class FfmpegRuntimeTests : IDisposable
     }
 
     [FfmpegFact]
+    public async Task CancelledStreamReleasesOutput()
+    {
+        using CancellationTokenSource stop = new();
+        string path = Path.Combine(_root, "cancel.mp4");
+        FfmpegProcessEncoder encoder = new();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => encoder.EncodeAsync(Frames(), path, 24, stop.Token));
+        using FileStream unlocked = File.Open(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+        async IAsyncEnumerable<Video.VideoFrame> Frames()
+        {
+            yield return new(0, 64, 64, new byte[64 * 64 * 3]);
+            await stop.CancelAsync();
+            yield return new(1, 64, 64, new byte[64 * 64 * 3]);
+        }
+    }
+
+    [Fact]
+    public async Task CancellationBeforeDiscoveryNeverInvokesHost()
+    {
+        using CancellationTokenSource stop = new();
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => FfmpegRuntime.ResolveAsync(
+            hostHint: () => throw new InvalidOperationException(), cancel: stop.Token));
+    }
+
+    [FfmpegFact]
+    public async Task CorruptInputReportsFailureWithoutServerPathsAndUnlocksFile()
+    {
+        string path = Path.Combine(_root, "private.mp4");
+        await File.WriteAllBytesAsync(path, [1, 2, 3]);
+        FfmpegProcessDecoder decoder = new();
+        InvalidDataException error = await Assert.ThrowsAsync<InvalidDataException>(() => decoder.ProbeStreamAsync(path));
+        Assert.DoesNotContain(path, error.Message);
+        using FileStream unlocked = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+    }
+
+    [FfmpegFact]
     public async Task StillImageNeedsOnlyProbeAndNoDuration()
     {
         string probe = await CopyToolAsync("probe", "ffprobe");

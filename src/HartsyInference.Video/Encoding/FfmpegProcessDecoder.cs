@@ -1,5 +1,5 @@
-using System.Text.Json;
 using System.Globalization;
+using System.Text.Json;
 
 namespace HartsyInference.Video.Encoding;
 
@@ -115,7 +115,7 @@ public sealed partial class FfmpegProcessDecoder(string? ffmpegPath = null, stri
         await foreach (ReadOnlyMemory<byte> frame in ReadFramesAsync(args, outWidth, outHeight, cancel).ConfigureAwait(false))
             frames.Add(frame.ToArray());
         if (frames.Count == 0)
-            throw new InvalidOperationException($"ffmpeg produced no frames for '{path}' ({outWidth}x{outHeight}).");
+            throw new InvalidOperationException($"ffmpeg produced no frames ({outWidth}x{outHeight}).");
         return new Result(frames, outWidth, outHeight, info.Fps > 0 ? info.Fps : 25);
     }
 
@@ -180,6 +180,8 @@ public sealed partial class FfmpegProcessDecoder(string? ffmpegPath = null, stri
     private async IAsyncEnumerable<ReadOnlyMemory<byte>> ReadFramesAsync(List<string> args, int width, int height,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancel)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
         byte[] buffer = new byte[checked(width * height * 3)];
         args.AddRange(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
         using FfmpegProcess child = new(_ffmpegPath, args, cancel);

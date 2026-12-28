@@ -95,7 +95,8 @@ public static class FfmpegRuntime
             if (!string.IsNullOrWhiteSpace(directory)) yield return (Path.GetFullPath(directory.Trim()), "paths.ffmpegDir", null);
             foreach (string folder in FfmpegLocator.Directories(path)) yield return (folder, "PATH", null);
             if (video != null && metadata != null) yield break;
-            if (hostHint?.Invoke() is { Length: > 0 } hint && Path.IsPathFullyQualified(hint))
+            cancel.ThrowIfCancellationRequested();
+            if (hostHint?.Invoke() is { Length: > 0 } hint && Path.IsPathFullyQualified(hint) && File.Exists(hint))
                 yield return (Path.GetDirectoryName(hint)!, "host", hint);
             if (!cache || !FfmpegInstaller.Supported || (video != null && metadata != null)) yield break;
             string target = FfmpegInstaller.Target;

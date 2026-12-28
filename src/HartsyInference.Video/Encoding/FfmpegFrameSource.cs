@@ -39,8 +39,17 @@ public sealed class FfmpegFrameSource : IVideoFrameSource, IDisposable
         FfmpegProcessDecoder? decoder = null)
     {
         string temp = Path.Combine(Path.GetTempPath(), $"hartsy-video-{Guid.NewGuid():N}.{FfmpegProcessDecoder.SafeExtension(formatHint)}");
-        File.WriteAllBytes(temp, container);
-        return new FfmpegFrameSource(temp, ownsFile: true, options, paced, decoder);
+        FfmpegFrameSource source = new(temp, ownsFile: true, options, paced, decoder);
+        try
+        {
+            File.WriteAllBytes(temp, container);
+            return source;
+        }
+        catch
+        {
+            source.Dispose();
+            throw;
+        }
     }
 
     /// <summary>The frames the plan picks, in order, with their timestamps.</summary>

@@ -61,7 +61,11 @@ internal sealed class FfmpegProcess : IDisposable
         string error = await _error.WaitAsync(_cancel).ConfigureAwait(false);
         _cancel.ThrowIfCancellationRequested();
         if (_process.ExitCode != 0)
-            throw new InvalidDataException($"{Path.GetFileName(_process.StartInfo.FileName)} exited {_process.ExitCode}: {error.Trim()}");
+        {
+            string summary = $"{Path.GetFileName(_process.StartInfo.FileName)} exited {_process.ExitCode}.";
+            Logs.Debug($"{summary} {error.Trim()}");
+            throw new InvalidDataException($"{summary} Check the input format and installed codecs.");
+        }
     }
 
     private static async Task<string> CaptureAsync(StreamReader reader, int limit, CancellationToken cancel)
@@ -86,11 +90,15 @@ internal sealed class FfmpegProcess : IDisposable
         }
     }
 
+    /// <inheritdoc/>
     public void Dispose()
     {
         _stop.Dispose();
         Stop();
-        _process.WaitForExit(1500);
+        if (!_process.WaitForExit(1500)) Logs.Warning("The media process did not stop within the cleanup timeout.");
+        if (_process.StartInfo.RedirectStandardOutput) _process.StandardOutput.Dispose();
+        if (_process.StartInfo.RedirectStandardInput) _process.StandardInput.BaseStream.Dispose();
+        _process.StandardError.Dispose();
         _process.Dispose();
         if (!_error.IsCompletedSuccessfully)
             _ = _error.ContinueWith(static task => _ = task.Exception, TaskScheduler.Default);
