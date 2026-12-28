@@ -1,5 +1,6 @@
 using System.Buffers;
 using HartsyInference.Core.Backends.Host;
+using HartsyInference.Core.Moe;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Core.Backends.Routing;
@@ -9,7 +10,7 @@ namespace HartsyInference.Core.Backends.Routing;
 /// the same float operation order, and the HF <c>masked_fill(-inf)</c> for dropped groups (the device default of <see cref="MoeRouteArgs.MaskedGroupValue"/>).</remarks>
 public static class MoeReference
 {
-    /// <summary>Checks tensor shapes, dtypes and args for <see cref="Route"/>; shared by every backend.</summary>
+    /// <summary>Checks tensor shapes, dtypes and args for <c>Route</c>; shared by every backend.</summary>
     public static void ValidateRoute(Tensor topkIdx, Tensor topkWeight, Tensor logits, in MoeRouteArgs args,
         Tensor? bias, Tensor? altBias, Tensor? tokenKinds, Tensor? dense = null)
     {
@@ -53,10 +54,17 @@ public static class MoeReference
     /// <summary>Score, biased top-k selection and gathered, renormalised, scaled weights per token.</summary>
     /// <remarks>Selection uses score + bias; the weights are the raw scores at the selected ids. Order inside a token's
     /// top-k is selection score descending, then index ascending. A non-zero token kind picks <paramref name="altBias"/>.</remarks>
-    public static unsafe void Route(Tensor topkIdx, Tensor topkWeight, Tensor logits, in MoeRouteArgs args,
+    public static void Route(Tensor topkIdx, Tensor topkWeight, Tensor logits, in MoeRouteArgs args,
         Tensor? bias, Tensor? altBias, Tensor? tokenKinds, Tensor? dense = null)
+        => Route(topkIdx, topkWeight, logits, args, bias, altBias, tokenKinds, SelectionBiasSpace.Score, dense);
+
+    /// <summary>Host routing with selection-only bias in score or raw logit space.</summary>
+    public static unsafe void Route(Tensor topkIdx, Tensor topkWeight, Tensor logits, in MoeRouteArgs args,
+        Tensor? bias, Tensor? altBias, Tensor? tokenKinds, SelectionBiasSpace biasSpace, Tensor? dense = null)
     {
         ValidateRoute(topkIdx, topkWeight, logits, args, bias, altBias, tokenKinds, dense);
+        if (biasSpace == SelectionBiasSpace.Logit && (args.IsGrouped || args.Scoring != MoeRouteScoring.Sigmoid))
+            throw new NotSupportedException("Logit selection bias requires a flat sigmoid router.");
         int e = args.NumExperts, k = args.TopK;
         long tokens = logits.ElementCount / e;
         float* lp = (float*)logits.DataPointer;
@@ -77,7 +85,15 @@ public static class MoeReference
             {
                 Score(raw, lp + t * e, e, args);
                 float* b = kp != null && kp[t] != 0 ? ap : bp;
-                for (int i = 0; i < e; i++) sel[i] = b == null ? raw[i] : raw[i] + b[i];
+                if (biasSpace == SelectionBiasSpace.Logit)
+                {
+                    float* row = lp + t * e;
+                    for (int i = 0; i < e; i++) sel[i] = row[i] / args.LogitDivisor + (b == null ? 0f : b[i]);
+                }
+                else
+                {
+                    for (int i = 0; i < e; i++) sel[i] = b == null ? raw[i] : raw[i] + b[i];
+                }
                 if (args.IsGrouped) MaskDroppedGroups(sel, e, args);
 
                 Array.Clear(taken, 0, e);

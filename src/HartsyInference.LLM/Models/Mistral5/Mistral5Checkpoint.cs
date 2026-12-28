@@ -1,6 +1,7 @@
 using System.Globalization;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer.Quant;
+using HartsyInference.ModelAssets.BlockScale;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.LLM.Models.Mistral5;
@@ -52,6 +53,16 @@ public sealed class Mistral5Checkpoint : IDisposable
         PackedMxfp4Projection up = Projection(prefix + "w1", Config.ExpertIntermediateSize, Config.ExpertLatentSize);
         PackedMxfp4Projection down = Projection(prefix + "w2", Config.ExpertLatentSize, Config.ExpertIntermediateSize);
         return new(null, up, down);
+    }
+
+    /// <summary>Packs a selected Nano BF16 projection from its native F32 scale companion into caller-owned tensors.</summary>
+    public void PackFp8Projection(string prefix, Tensor packed, Tensor exponents)
+    {
+        if (!Config.UsesFp8Projections)
+            throw new NotSupportedException("This Mistral 5 checkpoint has no MXFP8 projection weights.");
+        using Tensor weight = GetTensor(prefix + ".weight");
+        using Tensor scales = GetTensor(prefix + ".qscale_weight");
+        Fp8BlockE8M0Codec.QuantizeBf16Rows(packed, exponents, weight, scales);
     }
 
     private PackedMxfp4Projection Projection(string key, int rows, int columns)

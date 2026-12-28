@@ -47,5 +47,12 @@ The first C# expert calls took 60.11 and 35.94 ms for Nano and Flash respectivel
 corresponding median/p95 values were 9.72/21.58 and 32.61/34.70 ms. NumPy warm medians were 6.04 and 9.85 ms
 with pre-expanded matrices. These are component timings. The models did not generate text.
 
-The model entry points, text decoding, Tekken integration, image tower, DSA and DeltaProduct execution, wide-residual
+Nano slot 12's indexer query projection packed to the same 1,572,864 E4M3 bytes and 49,152 E8M0 scales
+as PyTorch 2.6 on CPU. The first pack took 211.28 ms. Median/p95 over 100 repeats were 11.12/26.49 ms.
+The per-token host recurrence test checks three updates with decay only on the first and with the read after the
+third. It matches an F64 reference on synthetic inputs. The routing test selects different expert pairs for
+the same logits and scores while preserving the unbiased combination weights.
+
+The model entry points, text decoding, Tekken integration, image tower, DSA, the DeltaProduct projection and
+convolution front end, wide-residual
 updates, and the embedded MTP drafter remain open. Neither release is advertised as runnable.

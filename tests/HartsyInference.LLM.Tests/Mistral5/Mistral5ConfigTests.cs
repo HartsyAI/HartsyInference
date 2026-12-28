@@ -1,4 +1,6 @@
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Moe;
+using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Models.Mistral5;
 using Xunit;
 
@@ -53,6 +55,31 @@ public sealed class Mistral5ConfigTests
         string json = Params.Replace("BIAS", "score", StringComparison.Ordinal).Replace("DECAY", "null", StringComparison.Ordinal)
             .Replace("M-*EM", "--*EM", StringComparison.Ordinal);
         Assert.Throws<InvalidDataException>(() => Mistral5Config.Parse(json));
+    }
+
+    [Theory]
+    [InlineData("score", 2, 1)]
+    [InlineData("logit", 0, 1)]
+    public void LearnedBiasMovesSelectionOnly(string biasSpace, int first, int second)
+    {
+        Mistral5Config config = Parse(biasSpace, "null") with { Experts = 3, ExpertsPerToken = 2 };
+        using CpuBackend backend = new();
+        using Tensor logits = new(new TensorShape(1, 3), DType.F32);
+        using Tensor bias = new(new TensorShape(3), DType.F32);
+        using Tensor indices = new(new TensorShape(1, 2), DType.I32);
+        using Tensor weights = new(new TensorShape(1, 2), DType.F32);
+        ReadOnlySpan<float> raw = [2f, 1.5f, 0f];
+        ReadOnlySpan<float> correction = [-0.4f, 0f, 0.4f];
+        raw.CopyTo(logits.AsSpan<float>());
+        correction.CopyTo(bias.AsSpan<float>());
+
+        Mistral5Router.Route(backend, config, indices, weights, logits, bias);
+
+        Assert.Equal(new[] { first, second }, indices.AsReadOnlySpan<int>().ToArray());
+        float firstRaw = 1f / (1f + MathF.Exp(-raw[first]));
+        float secondRaw = 1f / (1f + MathF.Exp(-raw[second]));
+        Assert.Equal(config.RouterScale * firstRaw / (firstRaw + secondRaw), weights.AsReadOnlySpan<float>()[0], 6);
+        Assert.Equal(config.RouterScale * secondRaw / (firstRaw + secondRaw), weights.AsReadOnlySpan<float>()[1], 6);
     }
 
     private static Mistral5Config Parse(string bias, string decay)
