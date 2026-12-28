@@ -1381,6 +1381,20 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         }
     }
 
+    /// <summary>Applies the model's input RMSNorm to external embedding rows before the decoder consumes them.</summary>
+    internal void NormalizeEmbeddingRows(Tensor embeddings)
+    {
+        ThrowIfDisposed();
+        if (!_cfg.EmbeddingRmsNorm) return;
+        int width = _cfg.HiddenSize;
+        if (embeddings.DType != DType.F32 || embeddings.Shape[embeddings.Shape.Rank - 1] != width)
+            throw new ArgumentException("External embeddings must end in the model's F32 hidden width.", nameof(embeddings));
+        float* features = (float*)embeddings.DataPointer;
+        long rows = embeddings.ElementCount / width;
+        for (long row = 0; row < rows; row++)
+            RmsNormRowInPlace(new Span<float>(features + row * width, width), _cfg.RmsNormEps);
+    }
+
     /// <summary>Weightless RMSNorm of one host row in place, accumulated in double so the row's scale matches the F32 reference to rounding.</summary>
     private static void RmsNormRowInPlace(Span<float> row, float eps)
     {

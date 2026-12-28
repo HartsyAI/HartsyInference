@@ -1384,10 +1384,19 @@ public sealed partial class TextService : ITextService, IDisposable
             // LLaVA-NeXT's unpad merge step needs the ORIGINAL image aspect ratio, which the shared fixed-square
             // VlmImagePreprocessor would destroy — it gets the raw native-resolution tensor instead and does its
             // own resize/pad/tile internally (see LlavaNextEncoder.Encode).
-            using Tensor px = vision is LlavaNextEncoder
-                ? LlavaNextImagePreprocessor.RawToNativeTensor(image.Rgb, image.Width, image.Height)
-                : VlmImagePreprocessor.Preprocess(image.Rgb, image.Width, image.Height, vision.ImageSize, vision.ImageMean, vision.ImageStd);
+            using Tensor px = vision switch
+            {
+                MuseGlimmerVisionEncoder muse => muse.PreprocessImage(image.Rgb, image.Width, image.Height),
+                LlavaNextEncoder => LlavaNextImagePreprocessor.RawToNativeTensor(image.Rgb, image.Width, image.Height),
+                _ => VlmImagePreprocessor.Preprocess(image.Rgb, image.Width, image.Height, vision.ImageSize, vision.ImageMean, vision.ImageStd),
+            };
             gen = new MultimodalGenerator(slot.Model!, vision, slot.Backend!, slot.Placement).Generate(px, question, maxTokens, sampling);
+            if (vision is MuseGlimmerVisionEncoder)
+            {
+                if (gen.Reasoning is { Length: > 0 } reasoning)
+                    sink?.Invoke(new TextChunk { Kind = TextChunkKind.Reasoning, Text = reasoning });
+                if (gen.Text.Length > 0) sink?.Invoke(new TextChunk { Kind = TextChunkKind.Chunk, Text = gen.Text });
+            }
         }
         return VisionOutcome(gen, reasoningOpen, sink);
     }
@@ -3269,6 +3278,8 @@ public sealed partial class TextService : ITextService, IDisposable
             bool isMllama = slot.Model?.Architecture == "mllama" || (slot.Model?.Config.CrossAttnLayers.Count ?? 0) > 0;
             if (isMllama)
                 slot.MllamaVision = MllamaVisionEncoder.Load(mmproj);
+            else if (slot.Model?.Architecture == "muse-glimmer")
+                slot.SpliceVision = MuseGlimmerVisionEncoder.Load(mmproj);
             else if (IsQwen3Vl(mmproj))   // must precede IsQwen25Vl (which greedily matches any "qwen" projector).
                 slot.SpliceVision = Qwen3VlEncoder.Load(mmproj);
             else if (ssmBackbone)

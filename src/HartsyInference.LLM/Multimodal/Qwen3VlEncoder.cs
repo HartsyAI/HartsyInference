@@ -326,61 +326,20 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
 
     private Tensor Block(IBackend backend, Tensor x, int i, Tensor cosT, Tensor sinT, int np, Tensor mask)
     {
-        int hidden = Hidden, heads = NumHeads, hd = HeadDim;
-        string p = $"v.blk.{i}";
-        TensorShape flat3 = new(1, np, hidden);
-
-        Tensor ln1 = new(flat3, DType.F32);
-        backend.LayerNorm(ln1, x.Reshape(flat3), W($"{p}.ln1.weight"), W($"{p}.ln1.bias"), Eps);
-
-        Tensor q = new(new TensorShape(1, np, heads, hd), DType.F32);
-        Tensor k = new(new TensorShape(1, np, heads, hd), DType.F32);
-        Tensor v = new(new TensorShape(1, np, heads, hd), DType.F32);
-        backend.Linear(q, ln1, W($"{p}.attn_q.weight"), Has($"{p}.attn_q.bias") ? W($"{p}.attn_q.bias") : null);
-        backend.Linear(k, ln1, W($"{p}.attn_k.weight"), Has($"{p}.attn_k.bias") ? W($"{p}.attn_k.bias") : null);
-        backend.Linear(v, ln1, W($"{p}.attn_v.weight"), Has($"{p}.attn_v.bias") ? W($"{p}.attn_v.bias") : null);
-        ln1.Dispose();
-        backend.Rotary(RotaryCall.TokenMajor(q, cosT, sinT, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf));
-        backend.Rotary(RotaryCall.TokenMajor(k, cosT, sinT, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf));
-
-        Tensor qM = new(new TensorShape(1, heads, np, hd), DType.F32);
-        Tensor kM = new(new TensorShape(1, heads, np, hd), DType.F32);
-        Tensor vM = new(new TensorShape(1, heads, np, hd), DType.F32);
-        backend.Permute0213(qM, q, np, heads, hd);
-        backend.Permute0213(kM, k, np, heads, hd);
-        backend.Permute0213(vM, v, np, heads, hd);
-        q.Dispose(); k.Dispose(); v.Dispose();
-
-        Tensor attn = new(new TensorShape(1, heads, np, hd), DType.F32);
-        backend.ScaledDotProductAttention(attn, qM, kM, vM, mask, 1f / MathF.Sqrt(hd));
-        qM.Dispose(); kM.Dispose(); vM.Dispose();
-
-        Tensor attnFlat = new(flat3, DType.F32);
-        backend.Permute0213(attnFlat, attn, heads, np, hd);
-        attn.Dispose();
-        Tensor attnOut = new(flat3, DType.F32);
-        backend.Linear(attnOut, attnFlat, W($"{p}.attn_out.weight"), Has($"{p}.attn_out.bias") ? W($"{p}.attn_out.bias") : null);
-        attnFlat.Dispose();
-        Tensor afterAttn = new(flat3, DType.F32);
-        backend.Add(afterAttn, x.Reshape(flat3), attnOut);
-        attnOut.Dispose();
-
-        // Non-gated GELU MLP.
-        Tensor ln2 = new(flat3, DType.F32);
-        backend.LayerNorm(ln2, afterAttn, W($"{p}.ln2.weight"), W($"{p}.ln2.bias"), Eps);
-        Tensor up = new(new TensorShape(1, np, Intermediate), DType.F32);
-        backend.Linear(up, ln2, W($"{p}.ffn_up.weight"), Has($"{p}.ffn_up.bias") ? W($"{p}.ffn_up.bias") : null);
-        Tensor gu = new(new TensorShape(1, np, Intermediate), DType.F32);
-        backend.Gelu(gu, up);
-        ln2.Dispose(); up.Dispose();
-        Tensor down = new(flat3, DType.F32);
-        backend.Linear(down, gu, W($"{p}.ffn_down.weight"), Has($"{p}.ffn_down.bias") ? W($"{p}.ffn_down.bias") : null);
-        gu.Dispose();
-        Tensor result = new(flat3, DType.F32);
-        backend.Add(result, afterAttn, down);
-        afterAttn.Dispose(); down.Dispose();
-        backend.Sync();
-        return result;
+        TensorShape shape = new(1, np, Hidden);
+        using Tensor input = x.Reshape(shape);
+        Tensor result = new(shape, DType.F32);
+        try
+        {
+            VisionTransformerOps.RunBlock(backend, result, input, _w, $"v.blk.{i}", cosT, sinT, mask, NumHeads,
+                Intermediate, Eps, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf, exactGelu: false);
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Adds the learned position embedding to <paramref name="embed"/> (host [np, hidden] in merge-block order); the stored √P×√P grid is bilinearly interpolated align-corners (HF and llama.cpp) to the (gh, gw) patch grid.</summary>

@@ -1,7 +1,10 @@
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.OutputParsing;
+using HartsyInference.ModelAssets.Tokenizers;
 using HartsyInference.LLM.Sampling;
 using HartsyInference.LLM.Transformer;
 
@@ -31,6 +34,8 @@ public sealed class MultimodalGenerator
     /// <summary>Builds the family-specific text segments that wrap the image embeddings: tokens before and after the image, which is spliced in between.</summary>
     private (int[] pre, int[] post) BuildPrompt(string question)
     {
+        if (_vision is MuseGlimmerVisionEncoder)
+            return BuildMusePrompt(_text.Template, _text.Tokenizer, question);
         if (_vision.Family == "idefics3")
         {
             // SmolVLM / Idefics3: "<|im_start|>User:<fake_token_around_image><global-img> [image] <fake_token_around_image>{q}<end_of_utterance>\nAssistant:"
@@ -77,6 +82,23 @@ public sealed class MultimodalGenerator
         return (g, gpost);
     }
 
+    /// <summary>Renders the publisher's image placeholder and splits the prompt at its embedding insertion point.</summary>
+    internal static (int[] Pre, int[] Post) BuildMusePrompt(IChatTemplate template, ILlmTokenizer tokenizer, string question)
+    {
+        string source = template.Source ?? throw new InvalidOperationException("Muse Glimmer requires the GGUF chat template.");
+        int Token(string literal) => tokenizer.SpecialId(literal)
+            ?? throw new InvalidOperationException($"Muse Glimmer vision token {literal} is missing.");
+        int marker = Token("<|patch|>");
+        JinjaChatTemplate multimodal = new(source, prependBos: true, renderImageBlocks: true);
+        ChatMessage user = ChatMessage.User(question) with { Blocks = [new ImageBlock(0), new TextBlock(question)] };
+        int[] ids = multimodal.Encode(tokenizer, [user], addGenerationPrompt: true);
+        int offset = Array.IndexOf(ids, marker);
+        if (offset < 0 || offset != Array.LastIndexOf(ids, marker))
+            throw new InvalidOperationException("Muse Glimmer chat template did not render exactly one image placeholder.");
+        return ([.. ids.AsSpan(0, offset), Token("<|image_start|>")],
+            [Token("<|image_end|>"), .. ids.AsSpan(offset + 1)]);
+    }
+
     /// <summary>Generates a reply to <paramref name="question"/> about the image given by normalized <paramref name="pixelValues"/> <c>[1, 3, imageSize, imageSize]</c>: builds the family-specific multimodal prompt, splices the image embeddings, and greedy-decodes.</summary>
     public unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens = 64, SamplingOptions? sampling = null)
     {
@@ -97,6 +119,11 @@ public sealed class MultimodalGenerator
         using Tensor imageEmbeds = _vision.Encode(visionBackend, pixelValues);
         double towerMs = System.Diagnostics.Stopwatch.GetElapsedTime(towerStarted).TotalMilliseconds;
         int imgTokens = (int)imageEmbeds.Shape[1];
+        bool muse = _vision is MuseGlimmerVisionEncoder;
+        if (imageEmbeds.Shape[2] != hidden)
+            throw new InvalidDataException("The vision projector width does not match the loaded text model.");
+        if (muse)
+            model.NormalizeEmbeddingRows(imageEmbeds);
         bool dbg = EngineKnobs.VlmDebug.Value;
         if (dbg)
         {
@@ -135,6 +162,9 @@ public sealed class MultimodalGenerator
 
         // 4. Prefill on the spliced embeddings, then greedy-decode token by token.
         HashSet<int> stops = new(_text.Tokenizer.StopIds);
+        MuseSparkOutputParser? parser = muse ? new(_text.Tokenizer) : null;
+        if (muse && _text.Tokenizer.SpecialId("<|eom|>") is int intermediateStop)
+            stops.Remove(intermediateStop);
         using FixedKvCache cache = new(model.Config.NumLayers, 1, model.Config.NumKvHeads, model.Config.HeadDim, seqLen + maxTokens + 1);
         System.Text.StringBuilder sb = new();
 
@@ -148,7 +178,8 @@ public sealed class MultimodalGenerator
         int pos = seqLen;
         for (int step = 0; step < maxTokens && !stops.Contains(token); step++)
         {
-            sb.Append(_text.Tokenizer.Decode([token]));
+            if (parser is null) sb.Append(_text.Tokenizer.Decode([token]));
+            else parser.Push(token, static _ => { });
             history.Add(token);
             using Tensor stepEmb = new(new TensorShape(1, 1, model.Config.HiddenSize), DType.F32);
             model.EmbedLookup(stepEmb, new[] { token });
@@ -156,8 +187,10 @@ public sealed class MultimodalGenerator
             pos++;
             token = SampleLast(model, h, 1, sampler, history);
         }
-        return new VisionGeneration(sb.ToString(), StoppedOnToken: stops.Contains(token))
+        parser?.Finish(static _ => { });
+        return new VisionGeneration(parser?.Result.Content ?? sb.ToString(), StoppedOnToken: stops.Contains(token))
         {
+            Reasoning = parser?.Result.Reasoning,
             PromptTokens = seqLen, Tokens = history.Count, PrefillMilliseconds = prefillMs,
             DecodeMilliseconds = System.Diagnostics.Stopwatch.GetElapsedTime(decodeStarted).TotalMilliseconds,
         };
