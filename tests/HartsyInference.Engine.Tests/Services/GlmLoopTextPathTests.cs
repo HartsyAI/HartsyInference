@@ -20,8 +20,8 @@ public sealed class GlmLoopTextPathTests
     {
         Assert.Throws<HartsyInferenceException>(() => GlmLoopHostPlanner.Plan(null, 32 * GiB));
         Assert.Throws<HartsyInferenceException>(() => GlmLoopHostPlanner.Plan(16 * GiB, null));
-        Assert.Throws<HartsyInferenceException>(() => GlmLoopHostPlanner.Plan(16 * GiB, 12 * GiB));
-        Assert.Throws<HartsyInferenceException>(() => GlmLoopHostPlanner.Plan(12 * GiB, 32 * GiB));
+        Assert.Throws<OutOfHostMemoryException>(() => GlmLoopHostPlanner.Plan(16 * GiB, 12 * GiB));
+        Assert.Throws<OutOfHostMemoryException>(() => GlmLoopHostPlanner.Plan(12 * GiB, 32 * GiB));
         ResidencyPlan plan = GlmLoopHostPlanner.Plan(16 * GiB, 32 * GiB);
         Assert.Equal(MemoryFitVerdict.Streamed, plan.Verdict);
         Assert.Equal(780_238_652_828, plan.MappedBytes);
@@ -159,7 +159,13 @@ public sealed class GlmLoopTextPathTests
         fixture.AssertPreserved();
         Exception failure = verdict == MemoryFitVerdict.Unknown
             ? await Assert.ThrowsAsync<NotSupportedException>(() => fixture.Engine.Text.GenerateAsync(fixture.Model, request))
-            : await Assert.ThrowsAsync<HartsyInferenceException>(() => fixture.Engine.Text.GenerateAsync(fixture.Model, request));
+            : await Assert.ThrowsAsync<OutOfHostMemoryException>(() => fixture.Engine.Text.GenerateAsync(fixture.Model, request));
+        if (failure is OutOfHostMemoryException shortage)
+        {
+            Assert.False(shortage.BlockedByReservation);
+            Assert.Equal(resource == "commit" ? WorkingSet : WorkingSet + 4 * GiB, shortage.RequiredBytes);
+            Assert.Equal(resource == "zero" ? 0 : shortage.RequiredBytes - 1, shortage.AvailableBytes);
+        }
         Assert.Contains(fit.Reason, failure.Message);
         fixture.AssertPreserved();
     }

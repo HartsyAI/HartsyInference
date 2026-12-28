@@ -188,7 +188,7 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
         string dir = Synthetic();
         EngineOptions options = new() { Hy4FlashStreamingBudgetBytes = 1024 };
         await RefusalKeepsTheLoadedModel(dir, "Insufficient host memory", options, device: "cpu");
-        Assert.Throws<HartsyInferenceException>(() => Hy4FlashHostPlanner.Plan(dir, 12L << 30, 1024));
+        Assert.Throws<OutOfHostMemoryException>(() => Hy4FlashHostPlanner.Plan(dir, 12L << 30, 1024));
     }
 
     [Fact]
@@ -360,10 +360,10 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
         MemoryFit capped = await engine.MemoryEstimation.AssessAsync(spec, work with { Text = tighter });
         Assert.Equal(MemoryFitVerdict.Infeasible, capped.Verdict);
         Assert.Contains("configured limit", capped.Reason);
-        await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, tighter));
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => engine.Text.GenerateAsync(spec, tighter));
         // The slot passed its warm check, then another process consumed one byte before the execution gate.
         watch.OnReady = () => room = warm - 1;
-        await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request));
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() => engine.Text.GenerateAsync(spec, request));
         Assert.Equal(2, watch.Active.Count);
         Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
     }
@@ -388,8 +388,16 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
             Assert.Contains(resource, fit.Reason);
             Assert.True(fit.Host!.Load!.BlockedByReservation);
             Assert.Equal(1, resource == "host" ? fit.Host!.Load!.PendingBytes : fit.Host!.Load!.PendingCommitBytes);
-            HartsyInferenceException failure = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request));
+            OutOfHostMemoryException failure = await Assert.ThrowsAsync<OutOfHostMemoryException>(() => engine.Text.GenerateAsync(spec, request));
+            Assert.True(failure.BlockedByReservation);
+            Assert.Equal(resource == "host" ? cold + (4L << 30) : cold, failure.RequiredBytes);
+            Assert.Equal(failure.RequiredBytes - 1, failure.AvailableBytes);
             Assert.Contains(fit.Reason, failure.Message);
+            List<TextChunk> chunks = [];
+            await foreach (TextChunk chunk in engine.Text.StreamAsync(spec, request)) chunks.Add(chunk);
+            OutOfHostMemoryException streamed = Assert.IsType<OutOfHostMemoryException>(Assert.Single(chunks).Fault);
+            Assert.True(streamed.BlockedByReservation);
+            Assert.Equal(failure.Message, streamed.Message);
             Assert.Equal("prior", slot.LoadedPath);
         }
         Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
@@ -548,7 +556,7 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
         slot.Backend = previous;
         slot.LoadedPath = "previous-model-directory";
 
-        HartsyInferenceException error = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request));
+        HartsyInferenceException error = await Assert.ThrowsAnyAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request));
 
         Assert.Contains(expected, error.Message, StringComparison.Ordinal);
         Assert.Same(previous, slot.Backend);

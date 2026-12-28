@@ -19,8 +19,8 @@ public sealed class Ling33FlashTextPathTests
     public void StreamingRequiresBothPhysicalRoomAndAnOperatorBudget()
     {
         const long small = 1L << 30;
-        Assert.Throws<HartsyInferenceException>(() => Ling33FlashHostPlanner.Plan(small, Room));
-        Assert.Throws<HartsyInferenceException>(() => Ling33FlashHostPlanner.Plan(Room, small));
+        Assert.Throws<OutOfHostMemoryException>(() => Ling33FlashHostPlanner.Plan(small, Room));
+        Assert.Throws<OutOfHostMemoryException>(() => Ling33FlashHostPlanner.Plan(Room, small));
         Assert.Throws<HartsyInferenceException>(() => Ling33FlashHostPlanner.Plan(Room, null));
         Assert.Equal(MemoryFitVerdict.Streamed, Ling33FlashHostPlanner.Plan(Room, Room).Verdict);
     }
@@ -143,7 +143,7 @@ public sealed class Ling33FlashTextPathTests
         Assert.Equal(resource == "reserve" ? 5L << 30 : Headroom, fit.Host.Load.ReserveBytes);
         Exception error = verdict == MemoryFitVerdict.Unknown
             ? await Assert.ThrowsAsync<NotSupportedException>(() => fixture.Generate(request))
-            : await Assert.ThrowsAsync<HartsyInferenceException>(() => fixture.Generate(request));
+            : await Assert.ThrowsAsync<OutOfHostMemoryException>(() => fixture.Generate(request));
         Assert.Contains(fit.Reason, error.Message);
         fixture.AssertPreserved();
     }
@@ -162,7 +162,7 @@ public sealed class Ling33FlashTextPathTests
         }
         else
             Assert.Equal(MemoryFitVerdict.Infeasible, (await fixture.Preview(request)).Verdict);
-        HartsyInferenceException ex = await Assert.ThrowsAsync<HartsyInferenceException>(() => fixture.Generate(request));
+        HartsyInferenceException ex = await Assert.ThrowsAnyAsync<HartsyInferenceException>(() => fixture.Generate(request));
         Assert.Contains(reason, ex.Message, StringComparison.OrdinalIgnoreCase);
         fixture.AssertPreserved();
     }

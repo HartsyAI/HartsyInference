@@ -25,13 +25,17 @@ internal sealed record StreamedTextMemory(string Name, string Family, ResidencyD
         };
     }
 
-    internal sealed record Admission(ResidencyPlan Plan, HostLoadBudget Load, HostMemoryReading Machine, StreamedTextMemory Profile)
+    internal sealed record Admission(ResidencyPlan Plan, HostLoadBudget Load, HostMemoryReading Machine, StreamedTextMemory Profile,
+        (long Required, long Available)? Shortfall)
     {
         internal ResidencyPlan RequireFit()
         {
             if (Plan.Verdict == MemoryFitVerdict.Unknown) throw new NotSupportedException(Plan.Reason);
+            if (Shortfall is { } need)
+                throw new OutOfHostMemoryException($"Insufficient host memory for streamed {Profile.Name}. {Plan.Reason}",
+                    need.Required, Machine.TotalBytes ?? 0, need.Available) { BlockedByReservation = Load.BlockedByReservation };
             if (Plan.Verdict == MemoryFitVerdict.Infeasible)
-                throw new HartsyInferenceException($"Insufficient host memory for streamed {Profile.Name}. {Plan.Reason}");
+                throw new HartsyInferenceException(Plan.Reason);
             return Plan;
         }
 
@@ -103,20 +107,32 @@ internal sealed record StreamedTextMemory(string Name, string Family, ResidencyD
         // tensors. The engine and request limits still cover the entire model including those copies.
         long capacity = free is long now ? Math.Min(now, long.MaxValue - retained) + retained : limit;
         ResidencyPlan plan = ResidencyPlanner.Plan(Demand with { HeadroomBytes = reserve }, Math.Min(capacity, limit));
+        // Keep the limiting pair with the forecast so the API can distinguish a temporary
+        // reservation conflict from a hard cap without parsing a human-readable message.
+        (long Required, long Available)? shortfall = null;
         if (peak > limit)
+        {
+            shortfall = (peak, limit);
             plan = plan with { Reason = MemoryReservation.LimitReason($"{Name} CPU working set and reserve", peak, limit) };
+        }
         else if (free is long physical && required + reserve > physical)
+        {
+            shortfall = (required + reserve, physical);
             plan = plan with
             {
                 Reason = MemoryReservation.Refusal(new MemoryClaim("host", required + reserve, raw.LoadRoom(true)),
                     physical, load.PendingBytes).Message + $" Includes {MemoryReservation.Size(reserve)} RAM headroom.",
             };
+        }
         else if (machine.AvailableCommitBytes is long commit && required > commit)
+        {
+            shortfall = (required, commit);
             plan = plan with
             {
                 Verdict = MemoryFitVerdict.Infeasible,
                 Reason = MemoryReservation.Refusal(new MemoryClaim("commit", required, raw.AvailableCommitBytes), commit, load.PendingCommitBytes).Message,
             };
+        }
         else if (!free.HasValue)
             plan = plan with { Verdict = MemoryFitVerdict.Unknown, Reason = UnknownRoom };
         else
@@ -138,6 +154,6 @@ internal sealed record StreamedTextMemory(string Name, string Family, ResidencyD
             ],
         };
         ResidencyPlanner.RequireAdmitted(plan);
-        return new Admission(plan, load, machine, this);
+        return new Admission(plan, load, machine, this, shortfall);
     }
 }
