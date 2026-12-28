@@ -185,6 +185,17 @@ python -B -m unittest discover -s tools/MemoryCampaign
 
 The auditor matches case fingerprints using the same path spellings and file times as the runner. It checks the WAV format and decoded samples, flags duplicate audio and distinguishes an unfinished attempt from one that never ran. The checked-in [speaker table](SPEAKERS.csv) adds elapsed milliseconds, sampled process peaks and launch-time memory from each matching `result.json`. Memory columns are bytes. The table excludes the generated audio and local filesystem paths.
 
+### Haru speech replay on CPU
+
+Use the existing audio cache root containing `tts/higurashi-ai--Haru-4B`. Choose a nonconstant mono PCM16 WAV at 24 kHz with a standard 44-byte header and at most 76,800 samples. Keep the manifest, logs and response local.
+
+```powershell
+python -B tools/MemoryCampaign/recipes.py $headers haru $root $manifest --recording $recording
+& $runner run $cli $manifest $results
+```
+
+This case exercises the native duplex loader. The manifest checks the recorded inventory and both companion hashes. The CLI checks the original checkpoint under the worker guard. The runner disables downloads, uses an empty settings file and rejects stand-ins. The 24-frame bound covers the recording and reply. The language model still allocates its normal context. Launch requires at least 24 GiB of free RAM and 30 GiB of commit. Stop at 8 GiB of remaining RAM, 10 GiB of remaining commit, a 16 GiB worker limit or 1,800 seconds. These are test safeguards. They do not predict the model's peak. Completion requires one nonconstant mono WAV with the input length rounded up to 3,200-sample frames. This does not assess conversation quality.
+
 ### PixVid sampler on CPU
 
 To isolate the real 1.3B transformer and convolutional pixel head from the large text encoder, point `HARTSY_PIXVID_1P3B` to the existing 480p safetensors file with its config and index alongside it. On an idle host with sufficient RAM and commit, run the following check with a process monitor.

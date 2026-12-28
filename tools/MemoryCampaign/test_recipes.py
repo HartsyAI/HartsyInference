@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+import wave
 
 import recipes
 
@@ -75,6 +76,64 @@ class RecipeTests(unittest.TestCase):
         self.header(lang / "embeddings/alba.safetensors", state)
         with self.assertRaisesRegex(ValueError, "speaker state"):
             list(recipes.speech(self.scan, "pockettts", self.root, "anna"))
+
+    def haru_fixture(self):
+        repo = Path("tts/higurashi-ai--Haru-4B")
+        weights = self.header(repo / "model.safetensors", {"test": [1]})
+        sidecars = [self.write(repo / name, name.encode()) for name in ("config.json", "tokenizer.json")]
+        pins = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sidecars}
+        self.enterContext(patch.object(recipes, "HARU_RELEASE", (1, weights.stat().st_size)))
+        self.enterContext(patch.dict(recipes.HARU_SIDECARS, pins))
+        recording = self.root / "recording.wav"
+        with wave.open(str(recording), "wb") as audio:
+            audio.setparams((1, 2, 24000, 0, "NONE", ""))
+            audio.writeframes(b"\0\0\1\0" * 1601)
+        return recording, weights, *sidecars
+
+    def test_haru_manifest_is_only_native_bounded_duplex(self):
+        files = self.haru_fixture()
+        log = self.write("headers.jsonl", json.dumps(next(iter(self.scan.values()))).encode())
+        manifest = self.root / "haru.json"
+        argv = ["recipes.py", str(log), "haru", str(self.root), str(manifest), "--recording", str(files[0])]
+        with patch("sys.argv", argv), patch("sys.stdout", StringIO()):
+            argv.extend(["--weights", str(files[1])])
+            with patch("sys.stderr", StringIO()), self.assertRaises(SystemExit):
+                recipes.main()
+            self.assertFalse(manifest.exists())
+            del argv[-2:]
+            recipes.main()
+        job, = json.loads(manifest.read_bytes())
+        self.assertEqual(job["Root"], str(self.root))
+        self.assertEqual(job["Files"], list(map(str, files)))
+        self.assertEqual(job["Arguments"], ["duplex", str(files[0]), "--speak-first", "--temperature", "0",
+                                            "--max-frames", "24", "--seed", "42"])
+        self.assertEqual((job["Model"], job["Backend"], job["Modality"], job["Extension"], job["TimeoutSeconds"]),
+                         ("haru", "cpu", "Speech", ".wav", 1800))
+        self.assertEqual(job["HostGuard"], dict(LaunchRamMiB=24576, LaunchCommitMiB=30720, MinimumRamMiB=8192,
+                                                MinimumCommitMiB=10240, MaximumProcessMiB=16384, WaitSeconds=0))
+
+    def test_haru_rejects_stale_scan_standins_and_wrong_companions(self):
+        recording, _, config, tokenizer = self.haru_fixture()
+        with self.assertRaisesRegex(ValueError, "stale"):
+            recipes.haru({}, self.root, recording)
+        manifest = self.write(".hartsy-standins.json", b"{}")
+        with self.assertRaisesRegex(ValueError, "stand-ins"):
+            recipes.haru(self.scan, self.root, recording)
+        manifest.unlink()
+        tokenizer.unlink()
+        with self.assertRaises(FileNotFoundError):
+            recipes.haru(self.scan, self.root, recording)
+        config.write_bytes(b"wrong")
+        with self.assertRaisesRegex(ValueError, "pinned Haru config"):
+            recipes.haru(self.scan, self.root, recording)
+
+    def test_haru_rejects_malformed_constant_and_oversize_recordings(self):
+        recording, *_ = self.haru_fixture()
+        data = recording.read_bytes()
+        for payload in (data[:-2], data[:44] + bytes(len(data) - 44), data + bytes(24 * 3200 * 2)):
+            recording.write_bytes(payload)
+            with self.assertRaises(ValueError):
+                recipes.haru(self.scan, self.root, recording)
 
     def test_pixvid_requires_matching_index(self):
         profile = recipes.PROFILES[recipes.PIXVID]

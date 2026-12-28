@@ -54,6 +54,11 @@ internal static class Program
                 Console.Error.WriteLine("Campaign interrupted. Resume with the same manifest and results directory.");
                 return 130;
             }
+            catch (Exception error) when (error is InvalidDataException or JsonException)
+            {
+                Console.Error.WriteLine($"Invalid campaign data. {error.Message}");
+                return 2;
+            }
         }
         if (args.Length < 3 || args[0] is "run" or "warm" or "warm-stream" or "warm-asr" or "warm-music" or "switch-cpu" ||
             (args[0] == "preview" && args.Length is not (4 or 5)))

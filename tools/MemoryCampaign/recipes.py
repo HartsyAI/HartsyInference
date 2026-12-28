@@ -6,6 +6,8 @@ live outside the root that supplies its side models. Use --image for vision
 or Hunyuan3D shape. Hunyuan3D and FastFrames-S use catalog paths only.
 Speech enumerates installed English voices. Set ESPEAK_DATA_DIR for Kokoro and
 keep it unchanged when running the CLI. An explicit --voice limits the sweep.
+For Haru only, point MODELS_ROOT directly at the existing audio cache and
+pass --recording with a short mono PCM16 WAV recorded at 24 kHz.
 
 Use the same trusted cache/environment for generation and replay. No downloads,
 model loads or writes to the model tree. Preflight validates the scanned weights
@@ -20,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import struct
 
 
 def observations(path):
@@ -194,6 +197,39 @@ def release_weight(scan, path, count, size):
     return path
 
 
+# The engine checks the checkpoint digest under the worker guard. Only hash
+# the small companions from HaruModel.Files() while building the manifest.
+HARU_RELEASE = (1022, 10540113510)
+HARU_SIDECARS = {
+    "config.json": "ff29b2dab25780d33fe1ea8efc3d1364d31e7bef95b0b08514b935305ba2f427",
+    "tokenizer.json": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+}
+
+
+def haru(scan, root, recording):
+    require(recording and recording.suffix.lower() == ".wav", "Haru requires --recording with a WAV input")
+    recording = recording.resolve(strict=True)
+    size = recording.stat().st_size
+    require(44 < size <= 44 + 24 * 3200 * 2 and size % 2 == 0, "Expected at most 24 Haru frames")
+    data = recording.read_bytes()
+    header = struct.pack("<4sI4s4sIHHIIHH4sI", b"RIFF", size - 8, b"WAVE", b"fmt ", 16, 1, 1, 24000,
+                         48000, 2, 16, b"data", size - 44)
+    require(data[:44] == header and data[44:] != data[44:46] * ((size - 44) // 2),
+            "Expected nonconstant canonical mono PCM16 at 24 kHz")
+    require(not (root / ".hartsy-standins.json").exists(), "Expected the original Haru cache without stand-ins")
+    repo = root / "tts/higurashi-ai--Haru-4B"
+    files = [recording, release_weight(scan, repo / "model.safetensors", *HARU_RELEASE)]
+    for name, digest in HARU_SIDECARS.items():
+        path = repo / name
+        require(path.stat().st_size <= 32 << 20 and hashlib.sha256(path.read_bytes()).hexdigest() == digest,
+                f"Expected pinned Haru {name}")
+        files.append(path)
+    args = ["duplex", str(recording), "--speak-first", "--temperature", "0", "--max-frames", "24", "--seed", "42"]
+    job = case("haru", root, "Speech", files, args, ".wav", 24576, 1800, 16384)
+    job["HostGuard"].update(LaunchCommitMiB=30720, MinimumRamMiB=8192, MinimumCommitMiB=10240)
+    return job
+
+
 def shape_files(scan, folder, release):
     count, size, digest = release
     weights = release_weight(scan, folder / "model.fp16.safetensors", count, size)
@@ -293,18 +329,24 @@ def visual(scan, family, root, weights=None, image=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("headers", type=Path)
-    parser.add_argument("family", choices=["pockettts", "kokoro", *PROFILES, *SHAPE, "fastframes-s"])
+    parser.add_argument("family", choices=["pockettts", "kokoro", "haru", *PROFILES, *SHAPE, "fastframes-s"])
     parser.add_argument("root", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--voice")
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--image", type=Path)
+    parser.add_argument("--recording", type=Path)
     args = parser.parse_args()
     try:
         scan = observations(args.headers)
         root = args.root.resolve(strict=True)
         require(root.is_dir(), "Expected a model root")
-        if args.family in SHAPE or args.family == "fastframes-s":
+        require(args.family == "haru" or args.recording is None, "--recording applies only to Haru")
+        if args.family == "haru":
+            require(args.voice is None and args.weights is None and args.image is None,
+                    "Haru accepts only --recording and the installed native cache")
+            jobs = [haru(scan, root, args.recording)]
+        elif args.family in SHAPE or args.family == "fastframes-s":
             require(args.weights is None and args.voice is None, "Catalog-only profile: omit --weights and --voice")
             jobs = [catalog_case(scan, args.family, root, args.image)]
         elif args.family in PROFILES:

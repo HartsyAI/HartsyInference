@@ -3,6 +3,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using HartsyInference.Audio.Cache;
+using HartsyInference.Audio.Io;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Engine;
 
@@ -22,12 +24,12 @@ internal static class CaseRunner
         Workload[] workloads = JsonSerializer.Deserialize(File.ReadAllText(manifest), CaseJson.Default.WorkloadArray)
             ?? throw new InvalidDataException("Expected an array of cases.");
         if (workloads.Length == 0) throw new InvalidDataException("Empty campaign.");
+        foreach (Workload work in workloads) Validate(work);
         string binaries = string.Join('\n', Directory.GetFiles(Path.GetDirectoryName(cli)!, "HartsyInference*.dll")
             .Order(StringComparer.Ordinal).Prepend(cli).Select(FileStamp));
         int failures = 0;
         foreach (Workload work in workloads)
         {
-            Validate(work);
             string settings = JsonSerializer.Serialize(work, CaseJson.Default.Workload);
             string sources = string.Join('\n', work.Files.Select(FileStamp));
             string key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{binaries}\n{settings}\n{sources}")));
@@ -36,7 +38,8 @@ internal static class CaseRunner
             string report = Path.Combine(folder, "result.json");
             if (File.Exists(report) && JsonSerializer.Deserialize(File.ReadAllText(report), CaseJson.Default.Observation)
                 is { Status: "completed", Outputs.Length: > 0 } previous &&
-                previous.Outputs.All(path => new FileInfo(path) is { Exists: true, Length: > 0 }))
+                previous.Outputs.All(path => new FileInfo(path) is { Exists: true, Length: > 0 }) &&
+                (work.Arguments[0] != "duplex" || ValidHaruReply(work, previous.Outputs)))
             {
                 Console.WriteLine($"{work.Model}: already completed");
                 continue;
@@ -68,6 +71,7 @@ internal static class CaseRunner
 
     private static void Validate(Workload work)
     {
+        if (work is null) throw new InvalidDataException("Expected a campaign case.");
         if (!Enum.TryParse(work.Modality, out Modality modality) || !Enum.IsDefined(modality))
             throw new InvalidDataException($"Unknown modality '{work.Modality}'.");
         if (work.Arguments is not { Length: > 0 } || work.Files is not { Length: > 0 } || work.TimeoutSeconds <= 0 ||
@@ -76,7 +80,9 @@ internal static class CaseRunner
             work.Extension.Equals(".log", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Supply a model, root, backend, input files, arguments, positive timeout and output extension.");
         work.HostGuard?.Validate();
-        if (work.Arguments[0] is not ("image" or "text" or "transcribe" or "signal" or "speak" or "3d" or "vision" or
+        if (work.Arguments[0] == "duplex")
+            ValidateHaru(work);
+        else if (work.Arguments[0] is not ("image" or "text" or "transcribe" or "signal" or "speak" or "3d" or "vision" or
             "music" or "convert" or "fx" or "video" or "restore" or "world"))
             throw new InvalidDataException("Expected a local inference command.");
         foreach (string argument in work.Arguments)
@@ -87,6 +93,53 @@ internal static class CaseRunner
         }
     }
 
+    // A fixed, native-precision recording replay. Root is the existing AudioModelCache itself. Do not accept
+    // arbitrary cache settings, repacks, references, transcripts, quantization-cache writes or live inputs.
+    private static void ValidateHaru(Workload work)
+    {
+        if (work.Modality != "Speech" || work.Model != "haru" || work.Backend != "cpu" || work.Extension != ".wav"
+            || work.Arguments is not ["duplex", _, "--speak-first", "--temperature", "0", "--max-frames", "24", "--seed", "42"]
+            || !Path.IsPathFullyQualified(work.Root) || !Path.IsPathFullyQualified(work.Arguments[1])
+            || !string.Equals(Path.GetExtension(work.Arguments[1]), ".wav", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("Expected the native Haru CPU recipe with a local WAV recording.");
+        if (work.TimeoutSeconds > 1800 || work.HostGuard is not
+            { LaunchRamMiB: >= 24576, LaunchCommitMiB: >= 30720, MinimumRamMiB: >= 8192, MinimumCommitMiB: >= 10240,
+                MaximumProcessMiB: <= 16384, WaitSeconds: <= 180 })
+            throw new InvalidDataException("Haru requires the bounded idle CPU guard from recipes.py.");
+        string repo = Path.Combine(work.Root, "tts", "higurashi-ai--Haru-4B");
+        string[] required = [work.Arguments[1], Path.Combine(repo, "model.safetensors"), Path.Combine(repo, "config.json"),
+            Path.Combine(repo, "tokenizer.json")];
+        if (!work.Files.SequenceEqual(required, StringComparer.Ordinal)
+            || File.Exists(Path.Combine(work.Root, ".hartsy-standins.json")))
+            throw new InvalidDataException("Use an original Haru audio cache and list the recording, weights, config and tokenizer.");
+    }
+
+    // Keep both the recording and model-only reply bounded to 24 frames. Check the exact canonical PCM16
+    // header before decoding, so a short file with a large declared chunk cannot allocate a large buffer.
+    private static int HaruSamples(string path)
+    {
+        const int headerBytes = 44;
+        using FileStream stream = File.OpenRead(path);
+        if (stream.Length is <= headerBytes or > headerBytes + 24 * 3200 * 2 || stream.Length % 2 != 0) return 0;
+        int samples = ((int)stream.Length - headerBytes) / 2;
+        Span<byte> header = stackalloc byte[headerBytes];
+        stream.ReadExactly(header);
+        byte[] expected = WavFile.Encode([new float[samples]], 24000, WavSampleFormat.Pcm16);
+        if (!header.SequenceEqual(expected.AsSpan(0, headerBytes))) return 0;
+        stream.Position = 0;
+        float[] audio = WavFile.Read(stream).Channels[0];
+        return audio.AsSpan().ContainsAnyExcept(audio[0]) ? samples : 0;
+    }
+
+    private static bool ValidHaruReply(Workload work, string[] files)
+    {
+        if (files.Length != 1 || !File.Exists(work.Arguments[1]) ||
+            !Path.GetExtension(files[0]).Equals(".wav", StringComparison.OrdinalIgnoreCase) ||
+            files[0].Equals(work.Arguments[1], StringComparison.OrdinalIgnoreCase)) return false;
+        int input = HaruSamples(work.Arguments[1]);
+        return input > 0 && HaruSamples(files[0]) == (input + 3199) / 3200 * 3200;
+    }
+
     private static async Task<Observation> ExecuteAsync(string cli, Workload work, string folder, CancellationToken cancel)
     {
         HostGuard guard = work.HostGuard ?? DefaultGuard;
@@ -94,6 +147,9 @@ internal static class CaseRunner
         string[] missing = [.. work.Files.Where(path => !File.Exists(path))];
         if (missing.Length > 0 || !Directory.Exists(work.Root))
             return row with { Status = "missing-assets", Missing = missing };
+        bool haru = work.Arguments[0] == "duplex";
+        if (haru && HaruSamples(work.Arguments[1]) == 0)
+            return row with { Status = "failed", Error = "Expected nonconstant mono PCM16 at 24 kHz, up to 24 Haru frames." };
         Stopwatch wait = Stopwatch.StartNew();
         while (true)
         {
@@ -106,6 +162,9 @@ internal static class CaseRunner
             if (remaining <= 0) return row with { Status = blocked };
             await Task.Delay((int)Math.Min(remaining, 1000), cancel);
         }
+        // A file can declare itself a stand-in even without a link manifest. That would skip the upstream pin.
+        if (haru && AudioStandIns.StandsIn(work.Root, work.Files[1]))
+            return row with { Status = "failed", Error = "Expected the original pinned Haru checkpoint." };
         string trial = Directory.CreateDirectory(Path.Combine(folder, Guid.NewGuid().ToString("N"))).FullName;
         ProcessStartInfo start = new(cli)
         {
@@ -116,6 +175,16 @@ internal static class CaseRunner
         foreach (string argument in new[] { "--model", work.Model, "--backend", work.Backend, "--output", trial,
             "--set", "paths.allowDownloads=false", "--set", $"paths.modelsRoot={Path.GetFullPath(work.Root)}" })
             start.ArgumentList.Add(argument);
+        if (haru)
+        {
+            // Ignore user settings (including precision overrides) on this fixed native replay.
+            string settings = Path.Combine(trial, "settings.json");
+            File.WriteAllText(settings, "{\"settings\":{}}");
+            start.ArgumentList.Add("--settings-file");
+            start.ArgumentList.Add(settings);
+            start.ArgumentList.Add("--set");
+            start.ArgumentList.Add($"paths.modelCacheRoot={Path.GetFullPath(work.Root)}");
+        }
         Stopwatch watch = Stopwatch.StartNew();
         using FileStream output = File.Create(Path.Combine(trial, "stdout.log"));
         using FileStream errors = File.Create(Path.Combine(trial, "stderr.log"));
@@ -179,9 +248,11 @@ internal static class CaseRunner
         }
         string[] files = [.. Directory.EnumerateFiles(trial, "*", SearchOption.AllDirectories)
             .Where(p => Path.GetExtension(p).Equals(work.Extension, StringComparison.OrdinalIgnoreCase) && new FileInfo(p).Length > 0)];
+        if (haru && stop is null && child.ExitCode == 0 && files.Length > 0 && !ValidHaruReply(work, files))
+            row = row with { Error = "Expected one nonconstant mono Haru reply covering the padded input." };
         return row with
         {
-            Status = stop ?? (child.ExitCode != 0 ? "failed" : files.Length == 0 ? "missing-output" : "completed"),
+            Status = stop ?? (child.ExitCode != 0 || row.Error is not null ? "failed" : files.Length == 0 ? "missing-output" : "completed"),
             ExitCode = child.ExitCode, Milliseconds = watch.ElapsedMilliseconds, PeakWorkingSet = peakRam, SampledPrivateBytes = peakPrivate,
             ProcessSamples = samples, LongestSampleGapMilliseconds = longestGap,
             Outputs = files, Trial = trial,
