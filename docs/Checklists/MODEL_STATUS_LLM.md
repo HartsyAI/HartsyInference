@@ -56,6 +56,11 @@ work, not a claim that the family is unimplemented. Current throughput belongs i
 
 Qwen-MoE shared-expert path is unit-test-verified against an HF reference (no 14 GB GGUF needed).
 
+## Ling-3.3-flash — dense decoder only
+
+[The first four layers](../Research/LING_33_FLASH_ARCHITECTURE.md) use direct-gate KDA and dense SwiGLU.
+The first layer passed a real-weight CPU test. Sparse layers, multimodal inputs and generation remain open.
+
 ## LLM — build-defer (🔧, wired but >12 GB)
 
 | Model | Notes |

@@ -9,7 +9,7 @@ namespace HartsyInference.LLM.Transformer.Kda;
 /// <param name="Heads">Heads; each keeps one <c>[HeadDim, HeadDim]</c> recurrent state.</param>
 /// <param name="HeadDim">Key and value width per head.</param>
 /// <param name="ConvKernel">Causal depthwise conv taps on q, k and v.</param>
-/// <param name="ForgetRank">Rank of the low-rank forget projection.</param>
+/// <param name="ForgetRank">Rank of the forget projection, or zero for one full projection.</param>
 /// <param name="GateLowerBound">Forget gate lower bound; the log-decay lies in (bound, 0).</param>
 public readonly record struct KdaSettings(int Hidden, int Heads, int HeadDim, int ConvKernel, int ForgetRank, float GateLowerBound)
 {
@@ -24,8 +24,8 @@ public readonly record struct KdaSettings(int Hidden, int Heads, int HeadDim, in
 /// gate is stored folded (see <see cref="FoldForgetGate"/>), so the layer needs no per-channel broadcast.</summary>
 /// <param name="QkvProj"><c>[3·KeyDim, Hidden]</c>: q, k and v projections stacked.</param>
 /// <param name="ConvTaps"><c>[ConvDim, ConvKernel]</c> depthwise taps.</param>
-/// <param name="ForgetDown"><c>[ForgetRank, Hidden]</c>.</param>
-/// <param name="ForgetUp"><c>[KeyDim, ForgetRank]</c>, the folded <c>diag(exp A)·W</c>.</param>
+/// <param name="ForgetDown"><c>[ForgetRank, Hidden]</c>, absent for a direct forget gate.</param>
+/// <param name="ForgetUp"><c>[KeyDim, ForgetRank]</c> or direct <c>[KeyDim, Hidden]</c>, the folded <c>diag(exp A)·W</c>.</param>
 /// <param name="ForgetBias"><c>[KeyDim]</c>, the folded <c>exp(A) ⊙ dt_bias</c>.</param>
 /// <param name="BetaProj"><c>[Heads, Hidden]</c>: write-strength projection, pre-sigmoid.</param>
 /// <param name="OutGateProj"><c>[KeyDim, Hidden]</c>; null when the gate is low-rank (<paramref name="OutGateDown"/> and <paramref name="OutGateUp"/>).</param>
@@ -33,7 +33,7 @@ public readonly record struct KdaSettings(int Hidden, int Heads, int HeadDim, in
 /// <param name="OutProj"><c>[Hidden, KeyDim]</c>.</param>
 /// <param name="OutGateDown"><c>[GateRank, Hidden]</c>: first factor of a low-rank output gate (GLM-5.3-Flash <c>g_a_proj</c>).</param>
 /// <param name="OutGateUp"><c>[KeyDim, GateRank]</c>: second factor (<c>g_b_proj</c>).</param>
-public sealed record KdaWeights(Tensor QkvProj, Tensor ConvTaps, Tensor ForgetDown, Tensor ForgetUp, Tensor ForgetBias,
+public sealed record KdaWeights(Tensor QkvProj, Tensor ConvTaps, Tensor? ForgetDown, Tensor ForgetUp, Tensor ForgetBias,
     Tensor BetaProj, Tensor? OutGateProj, Tensor OutNorm, Tensor OutProj, Tensor? OutGateDown = null, Tensor? OutGateUp = null);
 
 /// <summary>The carried state of one KDA layer across calls: the conv history and the recurrent state.</summary>
@@ -69,25 +69,34 @@ public sealed class KdaState : IDisposable
 /// <summary>The KDA layer forward pass, composed from shared backend ops.</summary>
 public static class KdaLayer
 {
-    /// <summary>Folds the forget gate's per-channel <c>exp(A)</c> and <c>dt_bias</c> into the low-rank up projection, so the gate
+    /// <summary>Folds the forget gate's per-channel <c>exp(A)</c> and <c>dt_bias</c> into the final projection, so the gate
     /// <c>−bound · sigmoid(exp(A)·(W·h + dt_bias))</c> is one <see cref="IBackend.Linear"/> and a sigmoid. Returns the folded
     /// <c>(ForgetUp, ForgetBias)</c> as new host-side F32 arrays in <c>[KeyDim, ForgetRank]</c> and <c>[KeyDim]</c>.</summary>
-    /// <param name="forgetUp">F32 <c>[KeyDim, ForgetRank]</c>, the checkpoint's <c>f_b_proj</c>.</param>
+    /// <param name="forgetUp">F32 <c>[KeyDim, ForgetRank]</c>, the checkpoint's <c>f_b_proj</c> or full <c>f_proj</c>.</param>
     /// <param name="aLog">F32 <c>[KeyDim]</c>, the checkpoint's <c>A_log</c> exponentiated per channel.</param>
     /// <param name="dtBias">F32 <c>[KeyDim]</c>.</param>
     public static (float[] Up, float[] Bias) FoldForgetGate(ReadOnlySpan<float> forgetUp, ReadOnlySpan<float> aLog, ReadOnlySpan<float> dtBias, int keyDim, int forgetRank)
     {
         if (forgetUp.Length != keyDim * forgetRank || aLog.Length != keyDim || dtBias.Length != keyDim)
             throw new ArgumentException($"FoldForgetGate needs forgetUp [{keyDim}, {forgetRank}], aLog and dtBias [{keyDim}].");
-        float[] up = new float[forgetUp.Length];
-        float[] bias = new float[keyDim];
-        for (int c = 0; c < keyDim; c++)
+        float[] up = forgetUp.ToArray();
+        float[] bias = dtBias.ToArray();
+        FoldForgetGateInPlace(up, aLog, bias, forgetRank);
+        return (up, bias);
+    }
+
+    /// <summary>Folds a privately owned direct or low-rank projection and its bias in place. This avoids two extra
+    /// copies of the full projection when loading Ling's direct gate.</summary>
+    internal static void FoldForgetGateInPlace(Span<float> projection, ReadOnlySpan<float> aLog, Span<float> bias, int width)
+    {
+        if (aLog.Length != bias.Length || projection.Length != (long)width * bias.Length)
+            throw new ArgumentException("Expected one forget projection row, log scale and bias per channel.");
+        for (int c = 0; c < bias.Length; c++)
         {
             float scale = MathF.Exp(aLog[c]);
-            for (int r = 0; r < forgetRank; r++) up[c * forgetRank + r] = scale * forgetUp[c * forgetRank + r];
-            bias[c] = scale * dtBias[c];
+            for (int r = 0; r < width; r++) projection[c * width + r] *= scale;
+            bias[c] *= scale;
         }
-        return (up, bias);
     }
 
     /// <summary>Runs the layer over <paramref name="tokens"/> tokens of <paramref name="input"/> (F32 <c>[tokens, Hidden]</c>) into
@@ -104,6 +113,11 @@ public static class KdaLayer
             throw new ArgumentException("A KDA layer needs exactly one output gate form: OutGateProj, or OutGateDown with OutGateUp.", nameof(w));
         if (down && (w.OutGateUp!.Shape.Rank != 2 || w.OutGateDown!.Shape.Rank != 2 || w.OutGateUp.Shape[1] != w.OutGateDown.Shape[0] || w.OutGateUp.Shape[0] != s.KeyDim || w.OutGateDown.Shape[1] != s.Hidden))
             throw new ArgumentException($"The low-rank output gate must be OutGateDown [rank, Hidden] and OutGateUp [KeyDim, rank]; got {w.OutGateDown!.Shape} and {w.OutGateUp!.Shape}.", nameof(w));
+        int forgetWidth = s.ForgetRank == 0 ? s.Hidden : s.ForgetRank;
+        if (s.ForgetRank < 0 || (w.ForgetDown is null) != (s.ForgetRank == 0)
+            || (w.ForgetDown is { } factor && factor.Shape != new TensorShape(s.ForgetRank, s.Hidden))
+            || w.ForgetUp.Shape != new TensorShape(s.KeyDim, forgetWidth))
+            throw new ArgumentException("KDA forget weights must match the configured rank. Rank zero uses only the full projection.", nameof(w));
         int tokens = checked((int)(input.ElementCount / s.Hidden));
         int keyDim = s.KeyDim;
         float qScale = 1f / MathF.Sqrt(s.HeadDim);
@@ -115,10 +129,17 @@ public static class KdaLayer
         using Tensor v = Alloc(tokens, keyDim);
         backend.SsmConvSplitPrefill(q, k, v, qkv, state.History, w.ConvTaps, s.ConvKernel, s.Heads, s.HeadDim, s.Heads, s.HeadDim, l2Eps ?? eps, qScale);
 
-        using Tensor forgetLow = Alloc(tokens, s.ForgetRank);
-        backend.Linear(forgetLow, input, w.ForgetDown, null);
         using Tensor forgetPre = Alloc(tokens, keyDim);
-        backend.Linear(forgetPre, forgetLow, w.ForgetUp, w.ForgetBias);
+        if (w.ForgetDown is { } forgetDown)
+        {
+            using Tensor forgetLow = Alloc(tokens, s.ForgetRank);
+            backend.Linear(forgetLow, input, forgetDown, null);
+            backend.Linear(forgetPre, forgetLow, w.ForgetUp, w.ForgetBias);
+        }
+        else
+        {
+            backend.Linear(forgetPre, input, w.ForgetUp, w.ForgetBias);
+        }
         using Tensor forgetSig = Alloc(tokens, keyDim);
         backend.Sigmoid(forgetSig, forgetPre);
         using Tensor logDecay = Alloc(tokens, keyDim);
