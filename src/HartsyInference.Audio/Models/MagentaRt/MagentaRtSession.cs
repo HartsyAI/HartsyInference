@@ -1,6 +1,8 @@
 using HartsyInference.Audio.Models.Codecs.SpectroStream;
 using HartsyInference.Audio.Sampling;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Layers.Attention;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Audio.Models.MagentaRt;
@@ -24,6 +26,7 @@ public sealed class MagentaRtSession : IDisposable
     private readonly SpectroStreamDecoder _decoder;
     private readonly MagentaDepthformerSession _state;
     private readonly SpectroStreamDecoderStream _stream;
+    private readonly List<Tensor>? _pins;
     private readonly CodebookSampler _sampler;
     private readonly Func<int, Tensor, int> _pick;
     private readonly int[] _silence;
@@ -72,10 +75,15 @@ public sealed class MagentaRtSession : IDisposable
         try
         {
             _stream = decoder.CreateStream(backend);
+            if (backend.Device.IsGpu)
+            {
+                _pins = [];
+                PinWindows(_pins);
+            }
         }
         catch
         {
-            _state.Dispose();
+            ReleaseState();
             throw;
         }
     }
@@ -147,6 +155,7 @@ public sealed class MagentaRtSession : IDisposable
             if (!codes.IsEmpty) _codes.CopyTo(codes.Slice(f * Codebooks, Codebooks));
             FramesGenerated++;
         }
+        if (frames > 0) RefreshPins();
     }
 
     /// <summary>Seeds the stream with known frames before generation (upstream's <c>prefill_state_from_tokens</c>):
@@ -179,6 +188,7 @@ public sealed class MagentaRtSession : IDisposable
             Step(control, masked, _discard);
         }
         _state.PreviousFrame = Absolute(codes.Slice((frames - 1) * codebooks, codebooks));
+        if (frames > 1) RefreshPins();
     }
 
     /// <summary>Prefills <paramref name="frames"/> frames of the silent codes (upstream's <c>prefill_silence</c>, 550 frames by
@@ -195,8 +205,59 @@ public sealed class MagentaRtSession : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _stream.Dispose();
-        _state.Dispose();
+        ReleaseState();
+    }
+
+    // A different request can free unpinned activations between calls on this stream.
+    private void PinWindows(List<Tensor> pins)
+    {
+        PinRing(_state.Encoder);
+        PinRing(_state.Temporal);
+        PinRing(_state.Cross);
+        PinRing(_state.Depth);
+        foreach (Tensor? history in _stream.Histories)
+            if (history is not null) Pin(history);
+        foreach (Tensor? tail in _stream.Tails)
+            if (tail is not null) Pin(tail);
+
+        void PinRing(RingKvCache cache)
+        {
+            for (int layer = 0; layer < cache.Layers; layer++)
+            {
+                Pin(cache.KeyBuffer(layer));
+                Pin(cache.ValueBuffer(layer));
+            }
+        }
+
+        void Pin(Tensor tensor)
+        {
+            pins.Add(tensor);
+            _backend.PinActivation(tensor);
+        }
+    }
+
+    // Paging to host clears a pin. Protect the next device writes before yielding the gate.
+    private void RefreshPins()
+    {
+        if (_pins is null) return;
+        foreach (Tensor tensor in _pins) _backend.PinActivation(tensor);
+    }
+
+    private void ReleaseState()
+    {
+        if (_pins is not null)
+        {
+            Exception? failure = null;
+            foreach (Tensor tensor in _pins)
+            {
+                try { _backend.UnpinActivation(tensor); }
+                catch (Exception error) { failure ??= error; }
+            }
+            if (failure is not null)
+                Logs.Warning($"[LiveMusic] Session pin cleanup failed ({failure.GetType().Name}).");
+        }
+        try { _stream?.Dispose(); }
+        finally { _state.Dispose(); }
     }
 
     private void Step(Control control, int[] inputIds, Span<float> audio)

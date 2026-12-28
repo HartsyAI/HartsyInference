@@ -40,7 +40,12 @@ public sealed class MagentaRtSessionGpuTests(ITestOutputHelper log) : IDisposabl
         MagentaTinySessionRun.Output cpu;
         using (CpuBackend backend = new())
             cpu = _run.Run(backend, options, 8, chunk: 1);
-        MagentaTinySessionRun.Output gpu = _run.Run(device, options, 8, chunk: 1);
+        // Reproduce AudioRuntime finishing a different request between frame calls.
+        MagentaTinySessionRun.Output gpu = _run.Run(device, options, 8, chunk: 1,
+            between: (_, completed) =>
+            {
+                if (completed is 1 or 4) device.FreeActivations();
+            });
         float audio = cpu.Audio.Zip(gpu.Audio).Max(p => MathF.Abs(p.First - p.Second));
         log.WriteLine($"codes equal: {cpu.Codes.SequenceEqual(gpu.Codes)}; audio max |diff| {audio:E2}");
         Assert.Equal(cpu.Codes, gpu.Codes);

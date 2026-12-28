@@ -4,6 +4,7 @@ using HartsyInference.Audio.Models.MagentaRt;
 using HartsyInference.Audio.Tests.SpectroStream;
 using HartsyInference.Audio.Tests.VoiceIsolator;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Memory.Vram;
@@ -24,6 +25,34 @@ namespace HartsyInference.Audio.Tests.MagentaRt;
 [Collection(nameof(SpectroStreamCounters))]
 public sealed class LiveMusicMemoryTests(ITestOutputHelper log)
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RejectedSecondCodebookReleasesThePreviousEmbedding(bool cancel)
+    {
+        using MagentaTinyDepthformer fixture = new();
+        using MagentaDepthformer model = fixture.Model(widen: true);
+        using CpuBackend backend = new();
+        long before = NativeBuffer.LiveBytes;
+        using (MagentaDepthformerSession session = model.CreateSession())
+        {
+            int picks = 0;
+            int Pick(int q, Tensor logits)
+            {
+                picks++;
+                if (q == 0) return 0;
+                if (cancel) throw new OperationCanceledException();
+                return fixture.Config.CodebookSize;
+            }
+
+            void Step() => model.Step(backend, session, fixture.Frames.AsSpan(0, fixture.Config.InputChannels), Pick);
+            if (cancel) Assert.Throws<OperationCanceledException>(Step);
+            else Assert.Throws<InvalidOperationException>(Step);
+            Assert.Equal(2, picks);
+        }
+        Assert.Equal(before, NativeBuffer.LiveBytes);
+    }
+
     [Fact]
     public async Task TinyColdAndConcurrentOpenOwnExactlyOneTrunkAndTwoHistories()
     {

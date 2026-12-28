@@ -132,18 +132,18 @@ public sealed class MagentaDepthformer : IDisposable
         using Tensor temporal = TemporalStep(backend, session, input, encoded);
         int[] frame = new int[Config.Codebooks];
         BeginDepth(session);
-        Tensor depthInput = temporal;
         for (int q = 0; q < Config.Codebooks; q++)
         {
+            // The first step borrows temporal. Every later step owns the preceding code's
+            // embedding, including when sampling is cancelled or rejects the next code.
+            using Tensor? previous = q == 0 ? null : EmbedId(frame[q - 1]);
             int code;
-            using (Tensor hidden = DepthStep(backend, session, depthInput))
+            using (Tensor hidden = DepthStep(backend, session, previous ?? temporal))
             using (Tensor logits = Logits(backend, hidden, q))
                 code = pick(q, logits);
             if ((uint)code >= (uint)Config.CodebookSize)
                 throw new InvalidOperationException($"Codebook {q} was given code {code}; it has {Config.CodebookSize}.");
             frame[q] = Config.CodebookStart(q) + code;
-            if (!ReferenceEquals(depthInput, temporal)) depthInput.Dispose();
-            if (q + 1 < Config.Codebooks) depthInput = EmbedId(frame[q]);
         }
         session.PreviousFrame = frame;
         return frame;
