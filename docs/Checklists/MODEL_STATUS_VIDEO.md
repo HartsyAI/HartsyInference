@@ -31,6 +31,9 @@ The ✅ here marks real-weight output checked. The catalog word (SUPPORTED_MODEL
 
 ## Built, validation-pending (🔧)
 
+[PixRenderer](../Research/PIXRENDERER_ARCHITECTURE.md) has a dedicated CUDA service for the streaming checkpoint
+and RGB input. The maximum clip length is 161 frames. See the parity ledger for trained component checks.
+
 [Loxi-Edit](../Research/LOXI_EDIT_ARCHITECTURE.md) has a dedicated offline service for the pinned two-expert release.
 The first and later groups have a trained comparison. Character detail and mouth motion still need validation.
 

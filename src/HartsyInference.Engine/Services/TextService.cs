@@ -1382,9 +1382,12 @@ public sealed partial class TextService : ITextService, IDisposable
             LoadLing33Flash(slot, deviceKey, checkpoint, path);
             return;
         }
-        HfTextDirectoryLoader.RequireSupported(checkpoint);
+        long? hy4Budget = HfTextDirectoryLoader.IsHy4Flash(checkpoint) ? _engine.Options.Hy4FlashStreamingBudgetBytes : null;
+        HfTextDirectoryLoader.RequireSupported(checkpoint, hy4Budget.HasValue);
         if (KeepsLoadedModel(slot, path, hfDirectory: true))
             return;
+        ResidencyPlan? hy4Plan = hy4Budget is long budget
+            ? Hy4FlashHostPlanner.Plan(checkpoint.Root, budget, HostMemoryInfo.LoadRoomBytes()) : null;
         // Before the unload, so a refused placement leaves the slot's model in place; only a load that will happen reads the config.
         if (HfTextDirectoryLoader.IsKimiK31(checkpoint))
         {
@@ -1443,10 +1446,10 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         if (HfTextDirectoryLoader.IsHy4Flash(checkpoint))
         {
-            // A host reference on the CPU, as DeepSeek-V4.1 runs. An oversize or tokenizer-less checkpoint is refused before the unload (RequireSupported);
-            // the BOS/EOS check, tokenizer parse and template compile still run after it, in Hy4FlashTextModel.Load.
-            LoadHostReferenceInto(slot, checkpoint, path, ReplaceWithHostBackend(slot, deviceKey, "Hy4 Flash"), gateOrdinals: [], plan: null);
-            Logs.Info($"[TextService] Loaded Hy4 Flash '{Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar))}' on the CPU host reference.");
+            LoadHostReferenceInto(slot, checkpoint, path, ReplaceWithHostBackend(slot, deviceKey, "Hy4 Flash"), gateOrdinals: [], plan: hy4Plan,
+                hy4WorkingSet: hy4Plan?.WorkingSetBytes);
+            string mode = hy4Plan is null ? "resident" : "layer streaming, text only";
+            Logs.Info($"[TextService] Loaded Hy4 Flash '{Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar))}' on CPU ({mode}).");
             return;
         }
         if (HfTextDirectoryLoader.IsQwen4(checkpoint))
@@ -1482,11 +1485,11 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <paramref name="gateOrdinals"/>, no KV pool since the sequence states own their storage) and load fields. The slot owns the backend from
     /// here; a failed load disposes it.</summary>
     private void LoadHostReferenceInto(TextDeviceSlot slot, HfCheckpointInfo checkpoint, string path, IBackend backend, IReadOnlyList<int> gateOrdinals,
-        ResidencyPlan? plan, Ernie5LoadOptions? ernie5 = null)
+        ResidencyPlan? plan, Ernie5LoadOptions? ernie5 = null, long? hy4WorkingSet = null)
     {
         try
         {
-            slot.HostReference = HfTextDirectoryLoader.LoadHostReference(checkpoint, backend, ernie5);
+            slot.HostReference = HfTextDirectoryLoader.LoadHostReference(checkpoint, backend, ernie5, hy4WorkingSet);
         }
         catch
         {

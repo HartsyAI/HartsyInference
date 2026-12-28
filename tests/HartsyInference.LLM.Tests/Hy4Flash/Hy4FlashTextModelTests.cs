@@ -201,6 +201,52 @@ public sealed class Hy4FlashTextModelTests(ITestOutputHelper output)
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void StreamedLayers_PreserveSequenceStateAndLogits(bool packed)
+    {
+        string dir = SyntheticCheckpoint(), twin = SyntheticCheckpoint();
+        try
+        {
+            if (packed) WriteMixedTwins(dir, twin);
+            using CpuBackend backend = new();
+            Hy4FlashStreamingProfile profile = Hy4FlashStreamingProfile.Inspect(dir, 128);
+            Assert.Throws<InvalidOperationException>(() => Hy4FlashTextModel.LoadStreamed(backend, dir, 128, profile.WorkingSetBytes - 1));
+            using Hy4FlashTextModel streamed = Hy4FlashTextModel.LoadStreamed(backend, dir, 128, profile.WorkingSetBytes);
+            using Hy4FlashTextModel dense = Hy4FlashTextModel.Load(backend, twin, 128);
+            Assert.Throws<NotSupportedException>(() => streamed.Vision);
+            Assert.False(streamed.Generation.Capabilities.SupportsBatchDecode);
+            using Hy4FlashSequenceState shortState = streamed.Model.CreateState(7);
+            Assert.All(shortState.Layers, layer => Assert.Equal(7, layer.Capacity));
+            using ISequenceState a = streamed.Generation.CreateSequenceState(new SequenceStateOptions { MaxSequenceTokens = 128 });
+            using ISequenceState b = dense.Generation.CreateSequenceState(new SequenceStateOptions { MaxSequenceTokens = 128 });
+            int[] ids = [.. Enumerable.Range(0, 75).Select(static i => 2 + i * 37 % 220)];
+            Stopwatch timer = Stopwatch.StartNew();
+            using Tensor actual = streamed.Generation.Prefill(new PrefillChunk(ids, 0), a);
+            using Tensor logits = streamed.Generation.ProjectLogits(actual, ids.Length);
+            timer.Stop();
+            using Tensor expected = dense.Generation.Prefill(new PrefillChunk(ids, 0), b);
+            using Tensor reference = dense.Generation.ProjectLogits(expected, ids.Length);
+            float worst = MaxRelative(reference.AsReadOnlySpan<float>(), logits.AsReadOnlySpan<float>());
+            output.WriteLine($"Streaming packed={packed}: prefill and projection {timer.Elapsed.TotalMilliseconds:F2} ms, max relative {worst:E3}.");
+            Assert.True(worst < 1e-5f, $"{worst:E3}");
+            a.Truncate(31);
+            b.Truncate(31);
+            foreach (int token in new[] { 22, 33, 44 })
+            {
+                using Tensor step = streamed.Generation.DecodeBatch([token], [a]);
+                using Tensor compare = dense.Generation.DecodeBatch([token], [b]);
+                Assert.True(MaxRelative(compare.AsReadOnlySpan<float>(), step.AsReadOnlySpan<float>()) < 1e-5f);
+            }
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+            Directory.Delete(twin, recursive: true);
+        }
+    }
+
     [Fact]
     public void Load_ReadsTheSyntheticCheckpointAndItsSpecialIds()
     {
