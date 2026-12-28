@@ -344,6 +344,14 @@ On a separate A40 with driver 595.112.13 and the same bundle, each arm ran in a 
 
 These controls implicate TF32 rounding on the F32 convolution path. The attention-only control left the error unchanged. For the upcoming released decoder comparison, the expected change is bounded. The same seeded latent must keep the same frame count and dimensions with mean frame SSIM of at least 0.999. This allows rounding after convolution and 8-bit pixel conversion. The tiny CPU comparison must still meet its original 0.0025 maximum error.
 
+### CUDA Diffusion after the decoder change
+
+The full Diffusion suite at `24a8e847a` used a clean Release bundle of compiled code and public fixtures, SHA-256 `ef7795a175bcb0798b0237afb2ec8c523bb5ef40359575a0fc9b3347e8f51ea7`. An RTX A5000 worker stopped making visible progress after four MiniMax H3 attention checks. Device use stayed at 333 MiB and utilization at 100% for over four minutes. We stopped that run. The last completed test does not identify the cause.
+
+A fresh NVIDIA L4 worker on Linux with driver 595.112.13 ran the same bundle with a 90-second inactivity timeout. The runner reported 164 passes, 89 skips and no failures in 154 seconds. Four passing Vulkan cases reported an internal skip, leaving 160 executed checks. Across 442 samples, free device memory started at 22,566 MiB and reached a minimum of 13,036 MiB. The MovieRoll check passed the original no-readback and 0.0025 error bounds with maximum absolute error 0.0002143. The two worker runs cannot establish A5000 reliability or real-checkpoint performance.
+
+With CUDA disabled on the Windows RTX 3060, the same revision and filter ran in 37.28 seconds. Of 253 cases, 63 passed and 190 were skipped with no failures. Another 23 of the passes returned early because CUDA was unavailable, leaving 40 executed checks. Free memory reached a minimum of 8,660 MiB over 73 samples. Cases shared by both platforms count in each run.
+
 ## MovieRoll released decoder comparison
 
 A fresh `f0f702850` build alternated with `b35a130bc`. Both used the same 257 PTX files on a Windows RTX 3060, driver 610.88, CUDA 13 and cuDNN 9.21.0.82. This is the released HunyuanVideo 1.5 VAE decoder, 5,042,560,980 bytes on disk, run directly by `MovieRollDecodeLatentsTests`. It bypasses the video recipe and its denoiser. A preliminary main attempt at a 17 Ã— 30 grid was stopped when free VRAM fell to 635 MiB. No output or comparison is claimed at that size.
@@ -365,9 +373,9 @@ The next comparison used the same decoder, seed, latent dimensions, chunk size, 
 
 | Arm | VSTest s | Decode s | First / minimum free MiB | Samples | Mean SSIM vs main |
 |---|---:|---:|---:|---:|---:|
-| Main 1 | 47.228 | 8.5 | 10,610 / 5,752 | 93 | — |
+| Main 1 | 47.228 | 8.5 | 10,610 / 5,752 | 93 | â€” |
 | Branch 1 | 12.316 | 5.8 | 10,610 / 6,040 | 26 | 0.99999609 |
-| Main 2 | 11.043 | 4.8 | 10,610 / 5,848 | 23 | — |
+| Main 2 | 11.043 | 4.8 | 10,610 / 5,848 | 23 | â€” |
 | Branch 2 | 11.485 | 5.3 | 10,610 / 6,040 | 24 | 0.99999609 |
 
 Both branch outputs matched all nine RGB frames of `b35a130bc` byte for byte (SHA-256 `7917e543e1275ffffdb12283bb023194b7d010b52ba4c3e398351615209efbf0`). Each main run reproduced its earlier digest. The maximum difference from main was one code value. The small pipeline test again returned 0.000008672 maximum absolute error and zero readbacks. Disk traffic overlapped the first round. The second branch decode took 0.5 s longer. Neither the timings nor the 288 and 192 MiB differences in sampled free VRAM isolate the effect of retiring tails.

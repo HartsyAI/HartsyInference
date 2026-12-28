@@ -49,6 +49,8 @@ The sources link to the evidence at the branch base or to the specific experimen
 
 [Ling-3.3-flash](https://github.com/HartsyAI/HartsyInference/pull/2071) has a trained first-token comparison through all 72 layers. It used selected ranges from 53 shards and 544 of the 34,816 routed experts. The maximum absolute difference from the reference across 157,184 logits was 0.0000124. The December 28 local reference directory has metadata and none of the 53 complete weight files needed by the streaming service. Full generation and warm reuse remain unverified.
 
+[GLM-5.4](https://github.com/HartsyAI/HartsyInference/blob/91dbd9d004047b34162fadd69862861e197bad26/docs/Checklists/PARITY_VERIFICATION.md#L598) has a one-token comparison on selected trained tensors at `c7d072623`. The 106 layer visits agreed on all 103 routed expert sets and the greedy token. The maximum absolute difference across 154,880 logits was 0.000008583. The local first-layer package has one 4,599,024,252-byte shard of the 282 required for the service. It lacks the release index. The December 28 Windows CPU run passed both [first-shard checks](../../tests/HartsyInference.LLM.Tests/GlmLoop/GlmLoopRealLayerTests.cs) with the cancellable projection code. Mapping, embedding and initialization took 344 ms. Layer zero took 4,856 ms for 20 tokens. The BF16 head produced a diagnostic row of 154,880 logits in 16,508 ms. The check compares eight positions including a tile boundary and the norm across all rows. Neither test loads the full checkpoint or generates a reply.
+
 ## Prior executions outside the candidate list
 
 | Modality | What ran | Limits |
