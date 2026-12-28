@@ -25,6 +25,7 @@ using HartsyInference.LLM.Ernie5;
 using HartsyInference.LLM.GlmLoop;
 using HartsyInference.LLM.Maxwell;
 using HartsyInference.LLM.Looped;
+using HartsyInference.LLM.Ling33Flash;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Kimi;
 using HartsyInference.LLM.Kimi.Vision;
@@ -561,6 +562,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 ImageData? image = LastImage(request);
                 // A text-only request after a quiet period gives back the room an image tower reserved, before it generates, so the cache
                 // refills into it. It runs under the device gate because the release trims the device's pool, which other backends share.
+                if (slot.HostReference is Ling33FlashTextModel && (image is not null || request.Tools is { Count: > 0 }))
+                    throw new NotSupportedException("Ling-3.3-flash accepts text only, without images or tool schemas.");
                 if (image is null) slot.Qwen4Tower?.ReleaseIfIdle();
                 // Without its tower the text route would drop the image silently, so the request is refused by name.
                 if (image is not null && slot.SsmModel?.Architecture == Qwen4GgufArchitecture && slot.Qwen4Tower is null)
@@ -1375,6 +1378,11 @@ public sealed partial class TextService : ITextService, IDisposable
     /// MiniMax-M3. DeepSeek-V4.1 keeps its weights on the host, so its slot gets a CPU backend whatever device was asked for.</summary>
     private void LoadHfDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path)
     {
+        if (checkpoint.ModelType == Ling33FlashTextModel.ModelType)
+        {
+            LoadLing33Flash(slot, deviceKey, checkpoint, path);
+            return;
+        }
         long? hy4Budget = HfTextDirectoryLoader.IsHy4Flash(checkpoint) ? _engine.Options.Hy4FlashStreamingBudgetBytes : null;
         HfTextDirectoryLoader.RequireSupported(checkpoint, hy4Budget.HasValue);
         if (KeepsLoadedModel(slot, path, hfDirectory: true))
