@@ -181,7 +181,7 @@ internal static class RecipeMemoryAdmission
                 throw new NotSupportedException("A split requires an engine with multiple configured GPUs.");
             ValidateSplit(memory, primary, placement, capabilities, nWay);
         }
-        if (!placement.IsSingle && (memory.VramLimitBytes is not null || memory.VramReserveBytes is not null))
+        if (!placement.IsSingle && memory.ConstrainsVram)
             throw new NotSupportedException("This recipe cannot enforce per-device memory limits on a component or multi-device placement.");
         return placement;
     }
@@ -301,6 +301,12 @@ internal static class RecipeMemoryAdmission
         }
     }
 
+    /// <summary>Recipes have no automatic host reserve to replace. After merging server and
+    /// request constraints, zero additional RAM headroom needs no proof of a full-generation
+    /// bound. Preserve zero limits, device headroom overrides and other workloads' defaults.</summary>
+    internal static MemoryPolicy RecipeBudget(MemoryPolicy memory) =>
+        memory.RamReserveBytes == 0 ? memory with { RamReserve = null } : memory;
+
     internal static bool HostBound(MemoryPolicy memory) =>
         memory.RamLimitBytes is not null || memory.RamReserveBytes is not null || !memory.AllowsStorage;
 
@@ -309,11 +315,11 @@ internal static class RecipeMemoryAdmission
         + "The requested host memory policy cannot be guaranteed.";
 
     private static bool DeviceBound(MemoryPolicy memory) =>
-        memory.VramLimitBytes is not null || memory.VramReserveBytes is not null || !memory.AllowsCpuOffload || memory.Mode == "gpu";
+        memory.ConstrainsVram || !memory.AllowsCpuOffload || memory.Mode == "gpu";
 
     /// <summary>An unprofiled recipe cannot claim to enforce a user-specified limit.</summary>
     internal static bool RequiresProfile(MemoryPolicy memory) =>
-        HostBound(memory) || DeviceBound(memory) || memory.PinnedRamLimitBytes is not null;
+        HostBound(RecipeBudget(memory)) || DeviceBound(memory) || memory.PinnedRamLimitBytes is not null;
 
     internal static string MissingComponent(string name) =>
         $"The header for {name} is missing or unreadable. Make the component available locally and preview again to verify memory limits.";
@@ -325,6 +331,7 @@ internal static class RecipeMemoryAdmission
     {
         cancel.ThrowIfCancellationRequested();
         MemoryDevices.ValidateBackend(backend, memory);
+        memory = RecipeBudget(memory);
         bool limits = RequiresProfile(memory);
         if (FastFramesLoadProfile.RecipeFor(spec) is { } fastFrames)
         {
@@ -404,7 +411,8 @@ internal static class RecipeMemoryAdmission
         MemoryPolicy memory, PlacementConfig placement, Func<string, IBackend> resolve, Func<HostMemoryReading> readHost, CancellationToken cancel)
     {
         if (!backend.Device.IsGpu && placement.IsSingle && CheckpointMemoryProfile.ForStagedCpu(spec) is null) return null;
-        bool capped = memory.VramLimitBytes is not null || memory.VramReserveBytes is not null;
+        memory = RecipeBudget(memory);
+        bool capped = memory.ConstrainsVram;
         MemoryEstimate estimate;
         CheckpointMemoryProfile profile;
         try
@@ -487,7 +495,7 @@ internal static class RecipeMemoryAdmission
                 throw new OutOfVramException(MemoryReservation.LimitReason($"{estimate.FamilyId} peak VRAM", bytes, limit), bytes, limit);
             throw MemoryReservation.Refusal(new MemoryClaim($"{estimate.FamilyId} peak VRAM", bytes, usable), usable, 0);
         }
-        if (!streamed || (memory.VramLimitBytes is null && memory.VramReserveBytes is not > 0)) return bytes;
+        if (!streamed || !memory.ConstrainsVram) return bytes;
         if (resident > usable)
             throw new NotSupportedException($"Only the streaming window for {estimate.FamilyId} fits the {usable:N0} byte VRAM budget. "
                 + $"The executor cannot bound the resident blocks under this policy. The resident peak is {resident:N0} bytes. "

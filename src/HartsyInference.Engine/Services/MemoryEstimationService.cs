@@ -193,7 +193,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
 
         if (spec.Modality == Modality.Mesh)
             return Task.FromResult(AssessMesh(spec, MeshEstimate(MeshService.IdOf(spec), request), request.Vram));
-        MemoryPolicy memory = _engine.ResolvePrimaryMemory(request.Memory);
+        MemoryPolicy memory = RecipeMemoryAdmission.RecipeBudget(_engine.ResolvePrimaryMemory(request.Memory));
         IBackend backend = _engine.Backend;
         VramPolicy policy = VramPolicyRegistry.Resolve(backend, request.Vram);
         PlacementConfig placement = RecipeMemoryAdmission.EffectivePlacement(_engine.Placement, _engine.PlacementSelector,
