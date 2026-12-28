@@ -157,9 +157,61 @@ public sealed record TextDeviceBudget(string Device, long RequiredBytes, long Av
     public long ExtraCastWorkspaceBytes { get; init; }
 }
 
-/// <summary>One CUDA primary examined by Auto before the slot lock. The final placement uses fresh readings.</summary>
+/// <summary>One primary examined by Auto before the slot lock. The final placement uses fresh readings.</summary>
 public sealed record TextPlacementCandidate(string Primary, string DeviceKey, TextPlacementMode Mode, bool Feasible,
-    bool TelemetryMissing, long RequiredBytes, long AvailableBytes, string Reason);
+    bool TelemetryMissing, long RequiredBytes, long AvailableBytes, string Reason)
+{
+    /// <summary>One budget per evaluated stage. A total alone can hide a shortage on one card.</summary>
+    public IReadOnlyList<TextDeviceBudget>? DeviceBudgets { get; init; }
+
+    /// <summary>Half-open layer ranges for the executor, in device order.</summary>
+    public IReadOnlyList<LlmStagePlan>? Stages { get; init; }
+
+    /// <summary>Incremental host peak when the loader has a host profile.</summary>
+    public long? HostRequiredBytes { get; init; }
+
+    /// <summary>Host room after applying this request's constraints, if known.</summary>
+    public long? HostAvailableBytes { get; init; }
+
+    /// <summary>Loader phase with the largest host requirement.</summary>
+    public string? HostPeakPhase { get; init; }
+
+    /// <summary>Projected system commit when the planner priced this resource.</summary>
+    public long? CommitBytes { get; init; }
+
+    /// <summary>Live system commit room, where reported.</summary>
+    public long? CommitAvailableBytes { get; init; }
+
+    /// <summary>Context used when sizing the candidate.</summary>
+    public int? ContextTokens { get; init; }
+
+    /// <summary>True for a preview based on an assumed request.</summary>
+    public bool AssumedContext { get; init; }
+
+    /// <summary>True when the device and host allocations draw from a shared memory pool.</summary>
+    public bool SharesHostMemory { get; init; }
+
+    /// <summary>True when the device budget is an estimate without live telemetry.</summary>
+    public bool DeviceBudgetEstimated { get; init; }
+
+    // Copy only planning facts. A placement can itself contain earlier probes, requests and loader state.
+    internal static TextPlacementCandidate Capture(string primary, TextPlacement plan) =>
+        new(primary, plan.DeviceKey, plan.Mode, plan.Feasible, plan.TelemetryMissing,
+            plan.RequiredBytes, plan.AvailableBytes, plan.Reason)
+        {
+            DeviceBudgets = plan.DeviceBudgets?.ToArray(),
+            Stages = plan.Stages?.ToArray(),
+            HostRequiredBytes = plan.HostRequiredBytes,
+            HostAvailableBytes = plan.HostAvailableBytes,
+            HostPeakPhase = plan.HostPeakPhase,
+            CommitBytes = plan.CommitBytes > 0 || plan.CommitAvailableBytes.HasValue ? plan.CommitBytes : null,
+            CommitAvailableBytes = plan.CommitAvailableBytes,
+            ContextTokens = plan.ContextTokens,
+            AssumedContext = plan.AssumedContext,
+            SharesHostMemory = plan.SharesHostMemory,
+            DeviceBudgetEstimated = plan.DeviceBudgetEstimated,
+        };
+}
 
 /// <summary>The planner's decision.</summary>
 /// <param name="Mode">The placement chosen; never <see cref="TextPlacementMode.Auto"/>.</param>
@@ -173,7 +225,7 @@ public sealed record TextPlacementCandidate(string Primary, string DeviceKey, Te
 public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadOnlyList<string> Devices, long ExpertBudgetBytes,
     long RequiredBytes, long AvailableBytes, string Reason)
 {
-    /// <summary>Examined CUDA primaries in probe order. A warm or resident fit can end the search early.</summary>
+    /// <summary>Examined primaries in probe order, including any CPU fallback. A warm or resident fit can end the search early.</summary>
     public IReadOnlyList<TextPlacementCandidate> AutoCandidates { get; init; } = [];
 
     /// <summary>Why a failed upload was retried before any tokens were generated.</summary>
@@ -265,6 +317,12 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
 
     /// <summary>Qwen4 layer and cache decisions passed to its specialized executor.</summary>
     internal Qwen4StagePlacement? Qwen4Stages { get; init; }
+
+    /// <summary>Whether an attached Qwen4 cache can admit a whole expert from its own layers, including on reuse.</summary>
+    internal bool? CanPrefetchExperts { get; init; }
+
+    /// <summary>A required prefetch executor was unavailable, distinct from an insufficient memory budget.</summary>
+    internal bool PrefetchRejected { get; init; }
 
     /// <summary>Whether expert misses may execute on the CPU.</summary>
     public bool CpuExperts { get; init; }

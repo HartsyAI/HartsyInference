@@ -2777,7 +2777,8 @@ public sealed partial class TextService : ITextService, IDisposable
         return MemoryReservation.Acquire(claims, cancel);
     }
 
-    internal static TextPlacement PlanFixedSplit(string path, TextRequest request, string[] devices, IReadOnlyList<float>? ratios)
+    internal static TextPlacement PlanFixedSplit(string path, TextRequest request, string[] devices, IReadOnlyList<float>? ratios,
+        bool preview = false)
     {
         MemoryPolicy policy = request.Memory ?? new MemoryPolicy();
         if (TextPlacementModes.Parse(request.Placement) is TextPlacementMode.Gpu or TextPlacementMode.Offload)
@@ -2789,7 +2790,7 @@ public sealed partial class TextService : ITextService, IDisposable
         MemoryPolicy effective = policy with { Devices = keys, SplitRatios = policy.SplitRatios ?? ratios?.ToArray() };
         TextPlacement plan = TextPlacementProbe.PlanGguf(path, keys[0], TextPlacementMode.Split, PlannedContextTokens(request),
             false, request, effective, requireAllDevices: true);
-        return ExpertOffloadSetup.CheckPrefetch(plan, effective) with { AdmissionPolicy = effective };
+        return ExpertOffloadSetup.CheckPrefetch(plan, effective, autoCandidate: preview) with { AdmissionPolicy = effective };
     }
 
     private static long? AdmissionRoom(IBackend backend, TextPlacement plan)

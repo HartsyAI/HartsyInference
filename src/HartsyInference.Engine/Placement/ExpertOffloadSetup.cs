@@ -67,11 +67,14 @@ public static class ExpertOffloadSetup
     {
         if (policy?.Prefetch != "on" || !plan.Feasible) return plan;
         // One byte is the Qwen4 host-only sentinel. Generic layer splits do not attach a cache.
-        if (plan is { CpuExperts: true, ExpertBudgetBytes: > 1 }
+        if (plan is { CpuExperts: true, ExpertBudgetBytes: > 1, CanPrefetchExperts: not false }
             && (plan.Mode == TextPlacementMode.Offload || plan is { Mode: TextPlacementMode.Split, Qwen4Stages: not null }))
             return plan;
-        if (!autoCandidate) throw new NotSupportedException(PrefetchRequirement);
-        return plan with { Feasible = false, Reason = PrefetchRequirement };
+        string reason = plan.CanPrefetchExperts == false
+            ? "No Qwen4 expert cache can hold a complete expert from its own layers. Increase the cache or use prefetch auto or off."
+            : PrefetchRequirement;
+        if (!autoCandidate) throw new NotSupportedException(reason);
+        return plan with { Feasible = false, PrefetchRejected = true, Reason = reason };
     }
 
     internal const string PrefetchRequirement =

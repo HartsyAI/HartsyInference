@@ -24,6 +24,27 @@ public sealed class ForcedTextDeviceSearchTests : IDisposable
     public void Dispose() => File.Delete(_path);
 
     [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AutoRetainsTheCpuAlternativeIncludingAZeroCommitReading(bool fits)
+    {
+        using InferenceEngine engine = new("auto", new EngineOptions { Memory = Allowed });
+        TextRequest work = new() { Messages = [] };
+        TextPlacement Forecast(string key, TextRequest _) => key == "cpu"
+            ? new(TextPlacementMode.Cpu, fits, [key], 0, 0, 0, "CPU alternative")
+                { HostRequiredBytes = 20, HostAvailableBytes = 30, CommitBytes = 10, CommitAvailableBytes = fits ? 10 : 0 }
+            : new(TextPlacementMode.Gpu, false, [key], 0, 140, 120, "VRAM shortage");
+        foreach (bool preview in new[] { true, false })
+        {
+            TextRequest result = ((TextService)engine.Text).ResolveAuto(_path, work, preview, Forecast);
+            Assert.Equal(["cuda:0", "cuda:2", "cpu"], result.AutoCandidates.Select(x => x.Primary));
+            Assert.Equal(fits, result.AutoCandidates[^1].Feasible);
+            Assert.Equal(fits ? 10 : 0, result.AutoCandidates[^1].CommitAvailableBytes);
+            Assert.Equal(fits, result.Device == "cpu");
+        }
+    }
+
+    [Theory]
     [InlineData("gpu", true)]
     [InlineData("gpu", false)]
     [InlineData("offload", true)]

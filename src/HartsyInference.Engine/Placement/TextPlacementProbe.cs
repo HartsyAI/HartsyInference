@@ -318,6 +318,7 @@ public static class TextPlacementProbe
             demand = Qwen4StagePlacement.ForResidentLoader(demand, devices[0]);
         }
 
+        long[]? qwen4ExpertLayers = null;
         TextPlacement Evaluate()
         {
             bool specialized = arch == SsmLanguageModel.Qwen4GgufArchitecture && devices.Count > 1;
@@ -329,17 +330,19 @@ public static class TextPlacementProbe
             if (arch == SsmLanguageModel.Qwen4GgufArchitecture)
             {
                 result = Qwen4StagePlacement.WithCastPolicy(result, policy, request?.CacheWeightCasts);
+                if (result is { Feasible: true, Mode: TextPlacementMode.Offload })
+                {
+                    qwen4ExpertLayers ??= TextService.Qwen4ByteSplit(probe.Descriptors.Values, demand.LayerCount, probe.Metadata).Expert;
+                    int count = probe.Metadata.GetInteger($"{arch}.expert_count");
+                    result = Qwen4StagePlacement.WithPrefetchCapacity(result, qwen4ExpertLayers, count);
+                }
                 result = result with { Qwen4PrefillBytes = demand.PrefillBytes };
                 if (probe.Descriptors.ContainsKey("output.weight") && probe.Descriptors.TryGetValue("token_embd.weight", out GgufTensorDescriptor? table)
                     && CudaBackend.SupportsEmbedRowLayout(table.DType, probe.Metadata.GetInteger($"{arch}.embedding_length")))
                     result = Qwen4StagePlacement.WithDeviceEmbedding(result, Tensor.ComputeByteSize(table.Shape, table.DType),
                         commit - expandedHost - GraphicsCommit(result, commit), devices[0]);
-                if (cappedQwen4)
-                {
-                    result = result with { ContextTokens = contextTokens, AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = reply };
-                    if (result.Feasible && result.CpuExperts)
-                        result = result with { Reason = $"{result.Reason} Uncached experts run on the CPU to respect the VRAM budget. Prefill may take longer." };
-                }
+                if (cappedQwen4 && result.Feasible && result.CpuExperts)
+                    result = result with { Reason = $"{result.Reason} Uncached experts run on the CPU to respect the VRAM budget. Prefill may take longer." };
             }
             if (result.Mode == TextPlacementMode.Offload && (policy.ExpertCacheRamBytes.HasValue || policy.PinnedRamLimitBytes.HasValue))
                 result = result with { ExpertHostBudgetBytes = Math.Min(policy.ExpertCacheRamBytes ?? long.MaxValue, policy.PinnedRamLimitBytes ?? long.MaxValue) };
@@ -368,6 +371,8 @@ public static class TextPlacementProbe
             || demand.FixedExpertCache.HasValue
             // Generic splits have no expert cache. Auto can still try another primary independently.
             || (generic && policy.Prefetch == "on" && single.Mode == TextPlacementMode.Offload)
+            || (policy.Prefetch == "on" && single is { Feasible: true, CanPrefetchExperts: true }
+                && single.ExpertBudgetBytes >= demand.ExpertBytes)
             || (mode == TextPlacementMode.Auto && single.Feasible && single.Mode == TextPlacementMode.Gpu))
             return single;
         if (policy.Devices is not null)
@@ -381,7 +386,14 @@ public static class TextPlacementProbe
                 .OrderByDescending(static g => g.FreeMemoryBytes).ThenBy(static g => g.Ordinal))
                 devices.Add(Read(gpu));
         }
-        return IncludeCpuRejection(Evaluate(), request?.CpuRejection);
+        TextPlacement multiDevice = IncludeCpuRejection(Evaluate(), request?.CpuRejection);
+        // Individually tiny stage caches cannot be pooled. Keep a viable single-device route
+        // when the optional split cannot meet the prefetch requirement or its full phase costs.
+        if (mode == TextPlacementMode.Auto && !requireAllDevices && policy.Prefetch == "on"
+            && single is { Feasible: true, CanPrefetchExperts: true }
+            && multiDevice is not { Feasible: true, CanPrefetchExperts: true })
+            return single;
+        return multiDevice;
 
         TextPlacementDevice Read(GpuTopologyInfo gpu)
         {
@@ -444,9 +456,11 @@ public static class TextPlacementProbe
         // Required prefetch needs a CPU-miss cache even when all the experts would fit on the GPU.
         // Filter Auto here, before the resident shortcut and optional cast retention, so the ordinary
         // offload planner prices the cache. CheckPrefetch still rejects unsupported or forced routes.
-        // Qwen4 owns its single and split cache choices in the stage planner.
+        // The Qwen4 single-device executor also attaches a CPU-miss cache. Its stage planner
+        // can subsequently choose a split, whose individual caches must satisfy the same request.
         bool singleCache = hybrid is { Experts: > 0 } || (hybrid is null
-            && demand is { IsMoe: true, SplitExpertOffload: false, DeviceExpertMisses: false });
+            && demand is { IsMoe: true, DeviceExpertMisses: false }
+            && (!demand.SplitExpertOffload || demand.SupportsEmptyExpertCache));
         if (mode == TextPlacementMode.Auto && policy.Prefetch == "on" && singleCache
             && demand.ExpertsHostRunnable && policy.AllowsCpuCompute && policy.AllowsCpuOffload && cacheWeightCasts != true
             && !demand.RequireAllDevices && demand.Ratios is null && devices.Count > 0
@@ -558,6 +572,15 @@ public static class TextPlacementProbe
             demand = demand with { KvFixedBytes = checked(demand.KvFixedBytes + workspace) };
         if (vulkan) demand = demand with { KvFixedBytes = checked(demand.KvFixedBytes + extra) };
         TextPlacement plan = TextPlacementPlanner.Plan(demand, budgets, spare, mode);
+        // Single-device Qwen4 rounds automatic cache sizes before attaching the cache. Reprice
+        // the resulting misses, device bytes and diagnostics together. A fixed size is exact.
+        if (demand.SupportsEmptyExpertCache && demand.FixedExpertCache is null
+            && plan is { Feasible: true, Mode: TextPlacementMode.Offload })
+        {
+            long attached = TextService.StableExpertBudget(plan.ExpertBudgetBytes);
+            if (attached != plan.ExpertBudgetBytes)
+                plan = TextPlacementPlanner.Plan(demand with { ExpertLimit = attached }, budgets, spare, mode);
+        }
         if (vulkan && extra > 0 && plan.DeviceBudgets is [var stage])
             plan = plan with { DeviceBudgets = [stage with { ReserveBytes = checked(stage.ReserveBytes + extra) }] };
         // System commit can be tighter than CUDA free memory on Windows. Try the largest

@@ -89,11 +89,13 @@ public sealed partial class TextService
         try
         {
             TextPlacement fallback = Forecast("cpu");
+            request = request with { AutoCandidates = [.. best.AutoCandidates, TextPlacementCandidate.Capture("cpu", fallback)] };
             if (!fallback.Feasible) return request with { CpuRejection = fallback.Reason };
         }
         catch (NotSupportedException unsupported)
         {
-            return request with { CpuRejection = unsupported.Message };
+            TextPlacementCandidate rejected = new("cpu", "cpu", TextPlacementMode.Cpu, false, false, 0, 0, unsupported.Message);
+            return request with { CpuRejection = unsupported.Message, AutoCandidates = [.. best.AutoCandidates, rejected] };
         }
         if (!preview) Logs.Warning($"[TextService] No allowed GPU fits. Using slower CPU execution. {best.Reason}");
         return request with { Device = "cpu", AutoFallbackReason = best.Reason };
@@ -159,8 +161,7 @@ public sealed partial class TextService
         foreach (string key in Candidates().Distinct(StringComparer.Ordinal))
         {
             TextPlacement next = forecast(key);
-            examined.Add(new(key, next.DeviceKey, next.Mode, next.Feasible, next.TelemetryMissing,
-                next.RequiredBytes, next.AvailableBytes, next.Reason));
+            examined.Add(TextPlacementCandidate.Capture(key, next));
             if (next.Feasible && next.Mode == TextPlacementMode.Gpu)
                 return (key, next with { AutoCandidates = examined.AsReadOnly() });
             if (best is null || PreferCandidate(next, best) || !best.Feasible && key == primary)

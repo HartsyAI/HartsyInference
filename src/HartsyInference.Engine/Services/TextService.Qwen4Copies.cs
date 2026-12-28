@@ -18,7 +18,7 @@ public sealed partial class TextService
             return plan;
         long wanted = plan.Qwen4Stages is { } stages
             ? Qwen4StageCopyCeilings(stages, hostCopyMb).Sum()
-            : CopyCeiling(expertBytes, StableExpertBudget(plan.ExpertBudgetBytes), hostCopyMb);
+            : CopyCeiling(expertBytes, plan.ExpertBudgetBytes, hostCopyMb);
         long capacity = Math.Min(plan.HostAvailableBytes ?? 0, policy.RamLimitBytes ?? long.MaxValue);
         long room = Math.Max(0, capacity - (plan.HostRequiredBytes ?? 0));
         if (plan.CommitAvailableBytes is long commit) room = Math.Min(room, Math.Max(0, commit - plan.CommitBytes));

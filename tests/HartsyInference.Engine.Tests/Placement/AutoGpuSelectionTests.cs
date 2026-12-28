@@ -47,6 +47,39 @@ public sealed class AutoGpuSelectionTests
     }
 
     [Fact]
+    public void CandidatePreservesRejectedStageAndHostReadingsWithoutKeepingThePlan()
+    {
+        List<TextDeviceBudget> budgets = [new("cuda:0", 120, 110, 20), new("cuda:1", 60, 300, 10)];
+        List<LlmStagePlan> stages = [new("cuda:0", 0, 2), new("cuda:1", 2, 7)];
+        TextPlacement split = new(TextPlacementMode.Split, false, ["cuda:0", "cuda:1"], 0, 180, 410, "stage zero")
+        {
+            HostRequiredBytes = 123, HostAvailableBytes = 0, HostPeakPhase = "upload",
+            CommitBytes = 101, CommitAvailableBytes = null, ContextTokens = 8192, AssumedContext = true,
+            DeviceBudgets = budgets, Stages = stages, DeviceBudgetEstimated = true,
+        };
+        (string key, TextPlacement chosen) = TextService.SelectAutoGpu("cuda:0", [], () => ["cuda:1"],
+            device => device == "cuda:0" ? split : Plan(device, true));
+        budgets.Clear();
+        stages.Clear();
+        Assert.Equal("cuda:1", key);
+        TextPlacementCandidate first = chosen.AutoCandidates[0];
+        Assert.False(first.Feasible);
+        Assert.Equal(120, first.DeviceBudgets![0].RequiredBytes);
+        Assert.Equal(110, first.DeviceBudgets[0].AvailableBytes);
+        Assert.Equal(20, first.DeviceBudgets[0].ReserveBytes);
+        Assert.Equal(2, first.Stages![1].StartLayer);
+        Assert.Equal(123, first.HostRequiredBytes);
+        Assert.Equal(0, first.HostAvailableBytes);
+        Assert.Equal("upload", first.HostPeakPhase);
+        Assert.Equal(101, first.CommitBytes);
+        Assert.Null(first.CommitAvailableBytes);
+        Assert.True(first.DeviceBudgetEstimated);
+        Assert.Equal(8192, first.ContextTokens);
+        Assert.True(first.AssumedContext);
+        Assert.Null(chosen.AutoCandidates[1].HostAvailableBytes);
+    }
+
+    [Fact]
     public void WarmSecondaryAvoidsReloadAndColdProbes()
     {
         List<string> probes = [];

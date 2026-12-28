@@ -49,8 +49,12 @@ public static class TextPlacementDemandReader
     {
         GgufMetadata meta = probe.Metadata;
         string arch = meta.GetString("general.architecture") ?? "";
-        TextTensorInfo[] tensors = [.. probe.Descriptors.Values.Select(static d => new TextTensorInfo(d.Name, d.DType, d.Shape.ElementCount, d.Shape.Rank > 0 ? d.Shape[0] : 0))];
         bool qwen4 = arch == SsmLanguageModel.Qwen4GgufArchitecture;
+        // The loader has merged every shard. Each trunk layer needs at least one tensor, so
+        // bound the single and split planners' per-layer arrays before trusting block_count.
+        if (qwen4 && Qwen4MtpLayout.TrunkLayers(meta) > probe.Descriptors.Count)
+            throw new InvalidDataException("The qwen4exp GGUF declares more trunk layers than tensors across all shards. Check block_count and the shard set.");
+        TextTensorInfo[] tensors = [.. probe.Descriptors.Values.Select(static d => new TextTensorInfo(d.Name, d.DType, d.Shape.ElementCount, d.Shape.Rank > 0 ? d.Shape[0] : 0))];
         TextPlacementDemand demand = ReadHeader(tensors,
             key => qwen4 && key == Qwen4CompressRatioKey ? Qwen4Config.GgufIndexerCompressRatio(meta) : ReadInteger(meta, $"{arch}.{key}"),
             contextTokens, includeRedundantSplits, kvF16, arch, out Dictionary<int, long> requiredCopies);
