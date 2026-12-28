@@ -7,7 +7,7 @@ using HartsyInference.ModelAssets.Tokenizers;
 namespace HartsyInference.Engine.Planning.Memory;
 
 /// <summary>Bounds shared by the CPU layer streaming loaders and their eager generation pipelines.</summary>
-internal sealed record StreamedTextContext(string Name, string Family, int Window)
+internal sealed record StreamedTextContext(string Name, string Family, int Window, int? CacheRows = null)
 {
     internal void Validate(MemoryPolicy limits, TextRequest request)
     {
@@ -16,19 +16,19 @@ internal sealed record StreamedTextContext(string Name, string Family, int Windo
         TextService.RequireNoVideo(request);
         if (request.Messages.Any(static message => message.Images is { Count: > 0 }))
             throw new NotSupportedException($"{Name} layer streaming supports text input only.");
-        if (request.PrefixCacheCapacityHint > Window)
-            throw new NotSupportedException($"{Name} prefix capacity cannot exceed {Window} tokens.");
+        if (request.PrefixCacheCapacityHint > (CacheRows ?? Window))
+            throw new NotSupportedException($"{Name} prefix capacity cannot exceed {CacheRows ?? Window} tokens.");
         if (request.IsLoadOnly) return;
         if (Refusal(request.RawTokenIds?.Count ?? 1, request.ForcedTokenIds?.Count ?? request.MaxTokens) is string reason)
             throw new NotSupportedException(reason);
     }
 
-    /// <summary>Match the eager pipeline including its extra cache position. Check again in the pipeline before allocating output lists.</summary>
+    /// <summary>At the exact context limit streamed replay can omit the spare cache row. Keep any model-specific prompt and reply limit.</summary>
     internal string? Refusal(int prompt, int output)
     {
-        long required = (long)prompt + output + 1;
+        long required = (long)prompt + output;
         return required <= Window ? null
-            : $"Streamed {Name} needs {required} positions for {prompt} prompt tokens, {output} output tokens and one cache slot. "
+            : $"Streamed {Name} needs {required} positions for {prompt} prompt tokens and {output} output tokens. "
                 + $"This loader supports {Window}. Shorten the request by {required - Window} tokens.";
     }
 

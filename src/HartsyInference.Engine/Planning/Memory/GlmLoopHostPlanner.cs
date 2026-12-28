@@ -11,13 +11,13 @@ namespace HartsyInference.Engine.Planning.Memory;
 internal static class GlmLoopHostPlanner
 {
     internal const int ContextTokens = 512;
-    // The pipeline reserves one extra row after the prompt and generation budget.
+    // Preserve the release profile and prefix capacity while enforcing the 512-token service limit.
     internal const int CacheRows = ContextTokens + 1;
     private const long GiB = 1L << 30;
     private const long Stored = 780_238_652_828;
     private const long Experts = 75L * 256 * 3 * 6144 * 2048 / 32 * 33;
 
-    internal static StreamedTextContext Context { get; } = new("GLM-5.4", GlmLoopTextModel.ModelType, CacheRows);
+    internal static StreamedTextContext Context { get; } = new("GLM-5.4", GlmLoopTextModel.ModelType, ContextTokens, CacheRows);
     private static readonly StreamedTextMemory Cold = CreateMemory();
 
     internal static string? Refusal(int prompt, int generation) => Context.Refusal(prompt, generation);

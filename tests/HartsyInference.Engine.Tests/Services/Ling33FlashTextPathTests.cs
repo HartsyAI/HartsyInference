@@ -63,13 +63,13 @@ public sealed class Ling33FlashTextPathTests
     }
 
     [Fact]
-    public void ContextIncludesTheSparePositionAndUsesTheActualForcedCount()
+    public void ContextAcceptsTheFullWindowAndUsesTheActualForcedCount()
     {
-        TextRequest request = Prompt() with { Messages = [], RawTokenIds = [1], MaxTokens = 2046, PrefixCacheCapacityHint = 2048 };
+        TextRequest request = Prompt() with { Messages = [], RawTokenIds = [1], MaxTokens = 2047, PrefixCacheCapacityHint = 2048 };
         StreamedTextContext context = Ling33FlashHostPlanner.Context;
         context.Validate(new MemoryPolicy(), request);
         context.Validate(new MemoryPolicy(), request with { ForcedTokenIds = [1], MaxTokens = int.MaxValue });
-        Assert.Throws<NotSupportedException>(() => context.Validate(new MemoryPolicy(), request with { MaxTokens = 2047 }));
+        Assert.Throws<NotSupportedException>(() => context.Validate(new MemoryPolicy(), request with { MaxTokens = 2048 }));
     }
 
     private static TextRequest Prompt() => new()
@@ -98,8 +98,8 @@ public sealed class Ling33FlashTextPathTests
         TextMessage message = prompt.Messages[0];
         TextRequest request = scenario switch
         {
-            "raw" => prompt with { Messages = [], RawTokenIds = new int[2047] },
-            "forced" => prompt with { Messages = [], RawTokenIds = [1], ForcedTokenIds = new int[2047] },
+            "raw" => prompt with { Messages = [], RawTokenIds = new int[2048] },
+            "forced" => prompt with { Messages = [], RawTokenIds = [1], ForcedTokenIds = new int[2048] },
             "hint" => prompt with { PrefixCacheCapacityHint = 2049 },
             "image" => prompt with { Messages = [message with { Images = [image] }] },
             "video" => prompt with { Messages = [message with { VideoFrames = [new TimedImage { Image = image, TimestampSeconds = 0 }] }] },

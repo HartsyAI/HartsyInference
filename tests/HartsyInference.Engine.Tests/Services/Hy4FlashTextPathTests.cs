@@ -294,6 +294,26 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
     }
 
     [Fact]
+    public async Task StreamedPreviewAdmitsTheLastPositionButNeverAnExtraOutput()
+    {
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        using InferenceEngine engine = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 8L << 30 });
+        engine.HostMemoryProbe = () => new HostMemoryReading(8L << 30, 8L << 30, 8L << 30);
+        const int window = HfTextDirectoryLoader.MaxSequenceTokens;
+        TextRequest exact = Prompt() with { Messages = [], RawTokenIds = [1], MaxTokens = window - 1 };
+        MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = exact });
+        Assert.Equal(MemoryFitVerdict.Streamed, fit.Verdict);
+        TextRequest extra = exact with { MaxTokens = window };
+        NotSupportedException preview = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = extra }));
+        NotSupportedException load = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, extra));
+        Assert.Equal(preview.Message, load.Message);
+        Assert.Contains("Shorten the request by 1", preview.Message);
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+    }
+
+    [Fact]
     public async Task StreamedColdAndWarmCallsReserveOnlyMissingCopiesAndRespectTheFullLimit()
     {
         string dir = Synthetic();
@@ -424,15 +444,15 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
     }
 
     [Fact]
-    public void StreamedSequenceBoundIncludesOneSparePositionAndUsesTheForcedOutputCount()
+    public void StreamedSequenceBoundAllowsTheFinalPositionAndUsesTheForcedOutputCount()
     {
         const int limit = HfTextDirectoryLoader.MaxSequenceTokens;
         TextRequest request = Prompt() with
         {
-            RawTokenIds = [1], Messages = [], PrefixCacheCapacityHint = limit, MaxTokens = limit - 2,
+            RawTokenIds = [1], Messages = [], PrefixCacheCapacityHint = limit, MaxTokens = limit - 1,
         };
         Hy4FlashHostPlanner.Context.Validate(new MemoryPolicy(), request);
-        Assert.Throws<NotSupportedException>(() => Hy4FlashHostPlanner.Context.Validate(new MemoryPolicy(), request with { MaxTokens = limit - 1 }));
+        Assert.Throws<NotSupportedException>(() => Hy4FlashHostPlanner.Context.Validate(new MemoryPolicy(), request with { MaxTokens = limit }));
         Hy4FlashHostPlanner.Context.Validate(new MemoryPolicy(), request with { ForcedTokenIds = [1, 2], MaxTokens = int.MaxValue });
     }
 
