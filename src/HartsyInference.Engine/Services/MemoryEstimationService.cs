@@ -180,7 +180,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             string selector = service.NormalizeDeviceKey(text.Device);
             TextDeviceSlot? current = service.SlotFor(selector);
             VramTier tier = PreviewTier(request.Vram, current is not null && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath) ? current.Backend : null);
-            if (current?.CollectiveReuseRefusal(spec.LocalPath) is string refusal)
+            if ((current?.SchedulerRefusal ?? current?.CollectiveReuseRefusal(spec.LocalPath)) is string refusal)
                 return Task.FromResult(new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Reason = refusal });
             if (HfTextDirectoryLoader.ValidateDirectoryPolicy(directory, limits, selector, text.Placement,
                 service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree))
@@ -195,7 +195,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             }
             if (directory.ModelType == MaxwellConfig.ModelType && selector == "cpu")
             {
-                MaxwellTextModel? loaded = current is not null && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath)
+                MaxwellTextModel? loaded = current is not null && current.Scheduler is not { IsStopping: true }
+                    && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath)
                     ? current.HostReference as MaxwellTextModel : null;
                 MaxwellCpuMemory maxwell;
                 try
@@ -806,8 +807,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         string device = service.NormalizeDeviceKey(input.Device);
         TextDeviceSlot? slot = service.SlotFor(device);
         VramTier tier = PreviewTier(estimate.Vram, slot is not null && TextDeviceSlot.SameModelPath(slot.LoadedPath, path) ? slot.Backend : null);
-        if (slot?.CollectiveReuseRefusal(path) is string peerRefusal)
-            return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Reason = peerRefusal };
+        if ((slot?.SchedulerRefusal ?? slot?.CollectiveReuseRefusal(path)) is string slotRefusal)
+            return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Reason = slotRefusal };
         string[] shards = service.ResolveShardDevices(device);
         string[] keys = shards.Length > 1 ? shards.Select(BackendFactory.CanonicalDeviceKey).ToArray() : [device];
         string arch = TextService.PeekArchitecture(path);
@@ -830,8 +831,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 Reason = $"No {keys[0]} memory forecast for {arch} GGUF with the requested features." };
         foreach (LoadedModelPlacement loaded in _engine.Text.LoadedPlacements)
         {
-            if (loaded.DeviceKey == device &&
-                TextDeviceSlot.SameModelPath(loaded.ModelPath, path))
+            if (loaded.DeviceKey == device && slot?.Scheduler is not { IsStopping: true }
+                && TextDeviceSlot.SameModelPath(loaded.ModelPath, path))
             {
                 if (service.PreviewWarmPrefetchRefusal(loaded, input) is { } rejected)
                     return FitFromPlacement(IncludeRefusedCandidate(rejected, input), tier);

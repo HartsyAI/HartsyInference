@@ -12,6 +12,7 @@ public sealed class GgufLanguageModel : IDisposable
 {
     private readonly GgufModelLoader.LoadedGgufModel? _handle;
     private readonly IDisposable? _owner;
+    private ConversionLifetime? _conversions;
     private int _disposed;
 
     /// <summary>GGUF quant formats the CUDA path supports directly (dequant-to-F16 and the fused GEMV); other quant tensors are dequantized to F32 at load.</summary>
@@ -282,7 +283,11 @@ public sealed class GgufLanguageModel : IDisposable
             ILlmTokenizer tokenizer = BuildTokenizer(handle.Metadata);
             IChatTemplate template = BuildTemplate(handle.Metadata, tokenizer);
 
-            return new GgufLanguageModel(handle, null, config, transformer, tokenizer, template) { CpuExpertStacks = stacks is null ? [] : stacks };
+            return new GgufLanguageModel(handle, null, config, transformer, tokenizer, template)
+            {
+                CpuExpertStacks = stacks is null ? [] : stacks,
+                _conversions = new ConversionLifetime(converted, transformer.EnumerateWeights()),
+            };
         }
         catch
         {
@@ -486,9 +491,56 @@ public sealed class GgufLanguageModel : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        Transformer.Dispose();
-        CpuExpertStacks = [];
-        _handle?.Dispose();
-        _owner?.Dispose();
+        try
+        {
+            if (_conversions is not null) _conversions.Release(Transformer);
+            else Transformer.Dispose();
+        }
+        finally
+        {
+            _conversions = null;
+            CpuExpertStacks = [];
+            _handle?.Dispose();
+            _owner?.Dispose();
+        }
+    }
+
+    /// <summary>On a successful load the decoder borrows the checkpoint's conversions. Some are only
+    /// used during construction (e.g. a scale folded into a norm), so tracking must not make those
+    /// permanent. A live row view already roots its parent, including through a flattened MoE stack.</summary>
+    internal sealed class ConversionLifetime
+    {
+        private readonly (WeakReference<Tensor> Copy, Tensor? Live)[] _copies;
+        private readonly WeakReference<Tensor>[] _views;
+
+        /// <summary>Records loader-owned allocations and any published aliases without extending their lifetime.</summary>
+        internal ConversionLifetime(HashSet<Tensor> converted, IEnumerable<Tensor>? weights = null)
+        {
+            _copies = new (WeakReference<Tensor>, Tensor?)[converted.Count];
+            int i = 0;
+            foreach (Tensor copy in converted) _copies[i++].Copy = new(copy);
+            // Replacing an expert stack must also release its old views and the parents they root.
+            _views = weights is null ? [] : [.. weights.Where(static t => !t.OwnsMemory).Select(static t => new WeakReference<Tensor>(t))];
+        }
+
+        /// <summary>Retires the borrower before invalidating its live views and freeing private storage.</summary>
+        internal void Release(IDisposable transformer)
+        {
+            // Hold the live copies through alias invalidation, without allocating during teardown.
+            for (int i = 0; i < _copies.Length; i++) _copies[i].Copy.TryGetTarget(out _copies[i].Live);
+            Exception? first = null;
+            ReleaseOne(transformer);
+            foreach (WeakReference<Tensor> view in _views)
+                if (view.TryGetTarget(out Tensor? alias)) ReleaseOne(alias);
+            foreach ((WeakReference<Tensor> Copy, Tensor? Live) entry in _copies)
+                if (entry.Live is not null) ReleaseOne(entry.Live);
+            if (first is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(first);
+
+            void ReleaseOne(IDisposable item)
+            {
+                try { item.Dispose(); }
+                catch (Exception ex) { first ??= ex; }
+            }
+        }
     }
 }

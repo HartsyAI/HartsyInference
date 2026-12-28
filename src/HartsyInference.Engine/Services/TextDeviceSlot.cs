@@ -117,6 +117,12 @@ internal sealed class TextDeviceSlot
         if (request.Memory?.Retention == "keep") KeepUntilUnload = true;
     }
 
+    /// <summary>A closing scheduler may still own device work after the last caller has left.</summary>
+    internal string? SchedulerRefusal => Scheduler is { IsStopping: true, IsLoopAlive: true } ? SchedulerBusy : null;
+
+    /// <summary>The slot must stay intact until the background loop exits.</summary>
+    internal string SchedulerBusy => $"The scheduler is stopping on '{LoadedPath}'. Retry once it has drained.";
+
     /// <summary>A communicator selected before a runtime policy change can still enable peer access.
     /// Only guard reuse of that model. A replacement chooses a new transport when it loads.</summary>
     internal string? CollectiveReuseRefusal(string path) =>

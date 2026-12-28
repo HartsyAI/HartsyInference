@@ -2,6 +2,7 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Tests.PlacementChecks;
 using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Looped;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 
@@ -65,6 +66,85 @@ public sealed class GgufConversionLifetimeTests
         KeyNotFoundException error = Assert.Throws<KeyNotFoundException>(() => GgufLanguageModel.Load(fixture.Path));
         Assert.Contains("model.norm.weight", error.Message);
         probe.AssertReleased(); // The split parent and the host-only F32 embedding.
+    }
+
+    [Fact]
+    public void DirectDisposeReleasesBothFusionsOverMappedWeights()
+    {
+        using CpuReplacementTests.Fixture fixture = new(false, true, checkpointOnly: true);
+        using Conversions probe = new();
+        using GgufLanguageModel model = GgufLanguageModel.Load(fixture.Path);
+        Assert.Equal((32 + 16 + 16 + 2 * 64) * 32 * sizeof(float), probe.LiveBytes);
+        model.Dispose();
+        model.Dispose();
+        probe.AssertReleased();
+    }
+
+    [Fact]
+    public void DirectDisposeReleasesUntiedEmbeddingAndInvalidatesConvertedExpertViews()
+    {
+        using CpuReplacementTests.Fixture fixture = new(true, false, granite: true, checkpointOnly: true);
+        using Conversions probe = new();
+        using GgufLanguageModel model = GgufLanguageModel.Load(fixture.Path, dequantizeToF32: true);
+        Tensor table = model.Transformer.EmbeddingTable!;
+        Assert.Equal(257 * 32 * sizeof(float), table.OwnedHostBytes);
+        Tensor[] experts = [.. model.Transformer.EnumerateWeights().Where(t => !t.OwnsMemory && t.ElementCount == 64 * 32)];
+        Assert.Equal(9, experts.Length);
+        foreach (Tensor expert in experts) Assert.Equal(64 * 32, expert.AsReadOnlySpan<float>().Length);
+        model.Dispose();
+        model.Dispose();
+        Assert.Equal(0, probe.LiveBytes);
+        foreach (Tensor expert in experts)
+            Assert.Throws<ObjectDisposedException>(() => { _ = expert.AsReadOnlySpan<float>().Length; });
+    }
+
+    [Fact]
+    public void LoopedDisposeReleasesWidenedEmbeddingAndProjectionsAlongsideBakedCopies()
+    {
+        string path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"{Guid.NewGuid():N}.gguf");
+        try
+        {
+            using (GgufWriter writer = new(path))
+            {
+                writer.SetMetadata("general.architecture", "dory");
+                writer.SetMetadata("dory.block_count", 1u);
+                writer.SetMetadata("dory.embedding_length", 32u);
+                writer.SetMetadata("dory.attention.head_count", 2u);
+                writer.SetMetadata("dory.attention.key_length", 16u);
+                writer.SetMetadata("dory.feed_forward_length", 64u);
+                writer.SetMetadata("dory.input_layer_count", 0u);
+                writer.SetMetadata("dory.recurrent_layer_count", 1u);
+                writer.SetMetadata("dory.output_layer_count", 0u);
+                writer.SetMetadata("dory.num_loops", 2u);
+                writer.SetMetadata("dory.layer_pattern", "*");
+                writer.SetMetadata("dory.rope.profile", new[] { 1 });
+                writer.SetMetadata("tokenizer.ggml.model", "llama");
+                writer.SetMetadata("tokenizer.ggml.tokens", new[] { "<unk>", "a" });
+                writer.SetMetadata("tokenizer.ggml.scores", new[] { 0f, 1f });
+                void Add(string key, params long[] shape)
+                {
+                    TensorShape dims = new(shape);
+                    writer.AddTensor(key, dims, DType.F16, () => new Tensor(dims, DType.F16));
+                }
+                Add("token_embd.weight", 2, 32);
+                Add("output.weight", 2, 32);
+                Add("output_scale.weight", 2);
+                foreach (string name in new[] { "attn_q", "attn_k", "attn_v", "attn_output", "attn_gate" })
+                    Add($"blk.0.{name}.weight", 32, 32);
+                foreach (string name in new[] { "residual_alpha", "attn_qk_scale", "attn_gate_scale" })
+                    Add($"blk.0.{name}.weight", 32);
+                writer.Flush();
+            }
+            using Conversions probe = new();
+            using LoopedLanguageModel model = LoopedLanguageModel.Load(path, dequantizeToF32: true);
+            Tensor head = model.Transformer.EnumerateWeights().First();
+            Assert.Equal(2 * 32 * sizeof(float), head.OwnedHostBytes);
+            Assert.True(probe.LiveBytes > 5 * 32 * 32 * sizeof(float));
+            model.Dispose();
+            model.Dispose();
+            Assert.Equal(0, probe.LiveBytes);
+        }
+        finally { File.Delete(path); }
     }
 
     [Fact]

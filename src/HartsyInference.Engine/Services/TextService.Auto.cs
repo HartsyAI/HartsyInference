@@ -74,7 +74,8 @@ public sealed partial class TextService
 
         // Check idle resident copies before opening a second copy. Only probe the full CUDA topology
         // after cheaper warm candidates and the primary have failed to produce a resident plan.
-        IEnumerable<string> warm = _slots.Where(pair => TextDeviceSlot.SameModelPath(pair.Value.LoadedPath, path) && pair.Key.StartsWith("cuda:", StringComparison.Ordinal)
+        IEnumerable<string> warm = _slots.Where(pair => pair.Value.Scheduler is not { IsStopping: true }
+            && TextDeviceSlot.SameModelPath(pair.Value.LoadedPath, path) && pair.Key.StartsWith("cuda:", StringComparison.Ordinal)
             && !pair.Key.Contains('+') && (policy.Devices is null || policy.Devices.Contains(pair.Key)))
             .Select(pair => pair.Key).OrderBy(key => key == device ? 0 : 1).ThenBy(BackendFactory.ParseOrdinal);
         IEnumerable<string> Eligible()
@@ -128,7 +129,11 @@ public sealed partial class TextService
     /// remains queued on its current device and is checked again under the slot lock before execution.</summary>
     private TextPlacement AutoCandidate(string key, string path, TextRequest request, MemoryPolicy policy)
     {
-        if (!_slots.TryGetValue(key, out TextDeviceSlot? slot) || !TextDeviceSlot.SameModelPath(slot.LoadedPath, path) || slot.PlannedPlacement is not { } loaded)
+        _slots.TryGetValue(key, out TextDeviceSlot? slot);
+        if (slot?.SchedulerRefusal is string busy)
+            return new TextPlacement(TextPlacementMode.Auto, false, [key], 0, 0, 0, busy) { TelemetryMissing = true };
+        if (slot is null || slot.Scheduler is { IsStopping: true }
+            || !TextDeviceSlot.SameModelPath(slot.LoadedPath, path) || slot.PlannedPlacement is not { } loaded)
             return PreviewSlot(key, path, request, autoCandidate: true);
         LoadedModelPlacement resident = new(key, path, loaded);
         if (PreviewWarmPrefetchRefusal(resident, request) is { } rejected) return rejected;

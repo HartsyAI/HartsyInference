@@ -2169,6 +2169,8 @@ public sealed partial class TextService : ITextService, IDisposable
         foreach (string key in deviceKey.Split('+')) MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(key), policy);
         if (!policy.AllowsMultiGpu && ResolveShardDevices(deviceKey).Length > 1)
             throw new ArgumentException("The requested placement uses multiple devices while multi-GPU is disabled.");
+        // A timed-out shutdown keeps the complete slot alive, but the closed queue cannot serve a warm hit.
+        if (!string.IsNullOrEmpty(spec.LocalPath) && slot.Scheduler is { IsStopping: true }) UnloadSlot(slot, reclaim: true);
         if (spec.LocalPath is string location)
         {
             if (slot.CollectiveReuseRefusal(location) is string refusal)
@@ -2709,7 +2711,8 @@ public sealed partial class TextService : ITextService, IDisposable
     /// before a load uses it too (<see cref="ReplacesLoadedModel"/>), so the wait and the reload cannot disagree. A Hugging Face directory keeps only a host reference model
     /// loaded from it; a GGUF keeps any model loaded from it. Paths compare ordinally, since a case-only difference names another file on a case-sensitive filesystem.</summary>
     private static bool KeepsLoadedModel(TextDeviceSlot slot, string path, bool hfDirectory) =>
-        TextDeviceSlot.SameModelPath(slot.LoadedPath, path) && (slot.MossVl is not null || slot.DeepseekOcr is not null || (hfDirectory
+        slot.Scheduler is not { IsStopping: true } && TextDeviceSlot.SameModelPath(slot.LoadedPath, path)
+        && (slot.MossVl is not null || slot.DeepseekOcr is not null || (hfDirectory
             ? slot.HostReference is not null || slot.SsmModel is not null || slot.Model is not null
             : slot.Model is not null || slot.SsmModel is not null || slot.Looped is not null || slot.TpTransformer is not null || slot.HostReference is not null));
 
@@ -3322,6 +3325,11 @@ public sealed partial class TextService : ITextService, IDisposable
                 + $"'{slot.LoadedPath}' stays resident.");
             return false;
         }
+        if (slot.Scheduler?.TryStop() == false)
+        {
+            Logs.Warning($"[TextService] The scheduler is stopping. '{slot.LoadedPath}' stays resident until unload is retried.");
+            return false;
+        }
         freed = UnloadSlot(slot, reclaim: true);
         if (slot.ExtraStageBackends is not null)
         {
@@ -3508,8 +3516,8 @@ public sealed partial class TextService : ITextService, IDisposable
         if (slot.HasLeases)
             throw new HartsyInferenceException($"Scheduled requests are still running on '{slot.LoadedPath}'; retry once they finish.");
         // Stopped before the model it drives is freed: its loop must not touch a freed model.
-        slot.Scheduler?.Dispose();
-        bool schedulerStopped = slot.Scheduler?.IsLoopAlive != true;
+        if (slot.Scheduler?.TryStop() == false)
+            throw new HartsyInferenceException(slot.SchedulerBusy);
         slot.Scheduler = null;
         slot.SchedulerPool?.Dispose();
         slot.SchedulerPool = null;
@@ -3562,7 +3570,7 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.TpComm = null;
         slot.TpCheckpoint?.Dispose();
         slot.TpCheckpoint = null;
-        if (schedulerStopped) ReleaseCpuWeights(slot);
+        ReleaseCpuWeights(slot);
         slot.Model?.Dispose();
         slot.Model = null;
         slot.Looped?.Dispose();

@@ -14,7 +14,7 @@ namespace HartsyInference.LLM.Looped;
 public sealed class LoopedLanguageModel : IDisposable
 {
     private readonly GgufModelLoader.LoadedGgufModel _handle;
-    private int _disposed;
+    private GgufLanguageModel.ConversionLifetime? _conversions;
 
     /// <summary>The architecture config read from the GGUF metadata and weights.</summary>
     public LoopedTransformerConfig Config { get; }
@@ -32,9 +32,10 @@ public sealed class LoopedLanguageModel : IDisposable
     public IChatTemplate Template { get; }
 
     private LoopedLanguageModel(GgufModelLoader.LoadedGgufModel handle, LoopedTransformerConfig config, LoopedTransformer transformer,
-        ILlmTokenizer tokenizer, IChatTemplate template)
+        ILlmTokenizer tokenizer, IChatTemplate template, GgufLanguageModel.ConversionLifetime conversions)
     {
         _handle = handle;
+        _conversions = conversions;
         Config = config;
         Transformer = transformer;
         Tokenizer = tokenizer;
@@ -61,7 +62,7 @@ public sealed class LoopedLanguageModel : IDisposable
                 transformer.LoadWeights(weights, "model");
                 ILlmTokenizer tokenizer = GgufLanguageModel.BuildTokenizer(handle.Metadata);
                 IChatTemplate template = GgufLanguageModel.BuildTemplate(handle.Metadata, tokenizer);
-                return new LoopedLanguageModel(handle, config, transformer, tokenizer, template);
+                return new LoopedLanguageModel(handle, config, transformer, tokenizer, template, new(converted));
             }
             catch
             {
@@ -79,8 +80,9 @@ public sealed class LoopedLanguageModel : IDisposable
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        Transformer.Dispose();
-        _handle.Dispose();
+        GgufLanguageModel.ConversionLifetime? conversions = Interlocked.Exchange(ref _conversions, null);
+        if (conversions is null) return;
+        try { conversions.Release(Transformer); }
+        finally { _handle.Dispose(); }
     }
 }

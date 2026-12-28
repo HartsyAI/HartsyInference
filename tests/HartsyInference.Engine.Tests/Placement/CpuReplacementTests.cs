@@ -1,4 +1,5 @@
 using System.Globalization;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
@@ -105,6 +106,66 @@ public sealed class CpuReplacementTests
         TextResult reused = await engine.Text.GenerateAsync(spec, tight);
         Assert.Equal(Assert.Single(result.TokenScores!), Assert.Single(reused.TokenScores!));
         Assert.Same(model, AssertLoadedWeights(engine, separate));
+    }
+
+    [Fact]
+    public async Task StoppingSchedulerKeepsTheEntireSlotUntilItsLoopHasExited()
+    {
+        using IDisposable knobs = KnobProfile.Create("cpu-drain").With(EngineKnobs.ContinuousBatching, true)
+            .With(EngineKnobs.AllowDownloads, false).Push();
+        using Fixture fixture = new(false, true);
+        using InferenceEngine engine = new("cpu", new EngineOptions { KvPageSize = 16, KvPoolBytesBudget = 16 * 1024 });
+        ModelSpec spec = new() { Requested = fixture.Path, LocalPath = fixture.Path, Modality = Modality.Text };
+        TextRequest work = new() { Messages = [], RawTokenIds = [65, 66], MaxTokens = 1, Temperature = 0 };
+        await engine.Text.GenerateAsync(spec, work);
+        TextDeviceSlot slot = ((TextService)engine.Text).SlotFor("cpu")!;
+        DynamicBatchScheduler scheduler = Assert.IsType<DynamicBatchScheduler>(slot.Scheduler);
+        GgufLanguageModel model = Assert.IsType<GgufLanguageModel>(slot.Model);
+        IBackend backend = Assert.IsAssignableFrom<IBackend>(slot.Backend);
+        PagedKvPool pool = Assert.IsType<PagedKvPool>(slot.SchedulerPool);
+
+        // Hold the loop after the request has become cancellable. Once the queue fails, no
+        // caller holds a lease but a repeated Dispose still returns before the loop exits.
+        TaskCompletionSource paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim resume = new();
+        scheduler.BeforeRemoveHeadForTests = () =>
+        {
+            paused.TrySetResult();
+            if (!resume.Wait(TimeSpan.FromSeconds(30))) throw new TimeoutException();
+        };
+        Task queued = scheduler.SubmitAsync(new() { RawTokenIds = [65, 66], MaxTokens = 1 }, null, default);
+        Task stop = Task.CompletedTask;
+        try
+        {
+            await paused.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            stop = Task.Run(scheduler.Dispose);
+            await Assert.ThrowsAsync<SchedulerStoppedException>(() => queued.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.False(slot.HasLeases);
+            Assert.True(scheduler.IsLoopAlive);
+            Assert.False(engine.Text.Unload());
+            MemoryFit preview = await engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = work });
+            Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+            Assert.Contains("scheduler is stopping", preview.Reason);
+            MemoryPolicy allowed = new() { Devices = ["cuda:0", "cuda:1"] };
+            TextService service = (TextService)engine.Text;
+            Assert.Equal([0, 1], service.LoadGateOrdinalsFor(slot, "cuda:0", fixture.Path, allowed).Order());
+            HartsyInferenceException busy = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, work));
+            Assert.Contains("scheduler is stopping", busy.Message);
+            Assert.Same(model, slot.Model);
+            Assert.Same(backend, slot.Backend);
+            Assert.Same(scheduler, slot.Scheduler);
+            Assert.Same(pool, slot.SchedulerPool);
+        }
+        finally
+        {
+            resume.Set();
+            await stop;
+        }
+        Assert.True(SpinWait.SpinUntil(() => !scheduler.IsLoopAlive, TimeSpan.FromSeconds(10)));
+        await engine.Text.GenerateAsync(spec, work);
+        Assert.NotSame(scheduler, slot.Scheduler);
+        Assert.NotSame(model, slot.Model);
+        Assert.True(engine.Text.Unload());
     }
 
     [Fact]
