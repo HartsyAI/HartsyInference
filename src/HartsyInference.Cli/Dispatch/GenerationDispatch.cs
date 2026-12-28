@@ -851,7 +851,7 @@ public static class GenerationDispatch
         VisionRequestValidator.Validate(request);
         VisionResult result = await engine.Vision.RunAsync(spec, request, cancel).ConfigureAwait(false);
 
-        if (VisionOutputWriter.HasStructured(result))
+        if (result.HasStructuredOutput())
         {
             return StructuredVisionArtifact(result, outputDir, inputPath);
         }

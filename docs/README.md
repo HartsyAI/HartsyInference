@@ -22,6 +22,7 @@ git preserves removed history.
 | ERNIE-5.5-Flash-Base one-pod real-weight run: pod, volume, pinned download, checks, expected output | [Checklists/ERNIE55_POD_RUNBOOK.md](Checklists/ERNIE55_POD_RUNBOOK.md) |
 | Qwen4-35B-A3B pod run plan: features covered, pod spec, pinned downloads, stages of `scripts/qwen4_pod_run.sh`, fixed gates | [Checklists/QWEN4_POD_RUNBOOK.md](Checklists/QWEN4_POD_RUNBOOK.md) |
 | FastFrames rented-GPU runbook: hardware per run, weights and hashes, the pod script, what to return | [Checklists/FASTFRAMES_GPU_RUNBOOK.md](Checklists/FASTFRAMES_GPU_RUNBOOK.md) |
+| CoWTracker2 point tracking, research terms, output conventions and outstanding validation | [Research/COWTRACKER2_ARCHITECTURE.md](Research/COWTRACKER2_ARCHITECTURE.md) |
 | CoLa3D geometry decoder and prompt inputs: key groups, shape VAE relation, unverified prompt conventions | [Research/COLA3D_GEOMETRY_DECODER.md](Research/COLA3D_GEOMETRY_DECODER.md) |
 | World live viewer (`--view`): pacing, control schemes, adding one for a new world model | [Research/WORLD_LIVE_VIEWER.md](Research/WORLD_LIVE_VIEWER.md) |
 | Qwen-VL image resize: PIL bicubic as the Hugging Face processor, measured on the Qwen3.5 tower, per caller | [Research/QWEN_VL_IMAGE_RESAMPLE.md](Research/QWEN_VL_IMAGE_RESAMPLE.md) |
