@@ -71,6 +71,10 @@ The CPU AudioGen Medium fixture uses one second of audio and guidance 1. Its 53 
 
 A model-free lease test supplies 30 bytes of host conversion and 10 bytes of decode storage. The cold open refused 29 bytes and succeeded at 30. Plain and timed lease calls refused 9 and succeeded at 10. After unpinning, the batch preview and execution still required 10 bytes and used the existing runner. No host or commit claim remained after each call. The follow-up CPU decoder fixture has two layers, eight channels, nine encoder rows and twelve text positions. Each of the plain and alignment passes claimed 2,688 bytes. Native allocation increased by 1,152 bytes during cross-attention setup. The remaining 1,536 bytes appeared on the first append, when the self-attention claim retired. A second token did not grow the caches. Both passes released all cache storage. Injected cancellation, failed projection and failed append tests returned to the native baseline. A competing admission could use the full test budget between passes, and the next pass had to reacquire its allocation.
 
+A missing first-open inventory initially left the CPU callback unset. A new regression test reproduced zero claimed bytes for a ten-byte cache. With the fix, both plain and timed calls refuse nine bytes and run with ten. A simulated CUDA runner keeps the cold conversion on the host and the decoder on the device. Its lease rejects nine free device bytes and accepts ten without probing host RAM. This is a model-free test. It does not measure GPU memory.
+
+The tiny file-backed Whisper tests load F16 and F32 weights and check the native and mapped counters immediately on disposal. Loading a checkpoint with a missing late tensor or an invalid tokenizer also restores the counters without a forced collection.
+
 Separate local folder fixtures compared the selected name and geometry with the loader for a miniature custom checkpoint. These checks do not establish an end-to-end peak for a production Whisper model.
 
 ### DeFormer host admission

@@ -20,6 +20,10 @@ internal sealed record AudioLoadProfile(long MappedBytes, long MaterializedBytes
 
     internal long DevicePeakBytes => checked(DeviceWeightBytes + DecodeCacheBytes);
 
+    /// <summary>Whisper uses resident CUDA caches. Their full size stays in DevicePeakBytes on the
+    /// original profile, while the host still needs cold conversions. Keep other backends conservative.</summary>
+    internal AudioLoadProfile TranscriptionHost(bool cuda) => cuda ? this with { DecodeCacheBytes = 0 } : this;
+
     internal long RequiredHostBytes(bool cached)
     {
         long run = checked(VoiceBytes + DecodeCacheBytes + ForwardWorkspaceBytes);

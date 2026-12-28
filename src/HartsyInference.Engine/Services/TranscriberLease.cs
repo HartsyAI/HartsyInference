@@ -33,13 +33,21 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     }
 
     /// <summary>Long-form decoding reuses one window at a time. Calls are serialized by BeginCall.</summary>
-    private AudioHostWindow? ReserveDecode(ref AudioRequest request)
+    private IDisposable? ReserveDecode(ref AudioRequest request)
     {
-        if (_probe is null || _decodeBytes == 0) return null;
+        // A first install may have no local inventory at open. The CPU decoder can still
+        // claim its actual cache sizes when the encoder and text dimensions are known.
+        if (_probe is null || (_decodeBytes == 0 && !_backend.Device.IsCpu)) return null;
+        if (_backend.Device.IsCuda)
+        {
+            (long free, long total) = AudioRuntime.SafeVramInfo(_backend);
+            if (total <= 0) return null;
+            return MemoryReservation.Acquire([new MemoryClaim(_backend.DeviceKey, _decodeBytes, Math.Clamp(free, 0, total))], Closing);
+        }
         AudioHostWindow window = AudioHostWindow.ForDecode(_probe, Closing);
         try
         {
-            window.Claim(_decodeBytes);
+            if (_decodeBytes > 0) window.Claim(_decodeBytes);
             if (_backend.Device.IsCpu) request = request with { PendingDecodeBytes = window.Claim };
             return window;
         }
@@ -75,7 +83,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         using (BeginCall())
         {
             ThrowIfClosed();
-            using AudioHostWindow? decode = ReserveDecode(ref options);
+            using IDisposable? decode = ReserveDecode(ref options);
             try
             {
                 text = windows.Count > 1
@@ -108,7 +116,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         using (BeginCall())
         {
             ThrowIfClosed();
-            using AudioHostWindow? decode = ReserveDecode(ref timed);
+            using IDisposable? decode = ReserveDecode(ref timed);
             try
             {
                 segments = windows.Count > 1

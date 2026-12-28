@@ -231,7 +231,7 @@ public sealed class TranscribeService : ITranscribeService
         AudioHostWindow? window = job.ReadProfile is null ? null
             : new AudioHostWindow(probe, static weights => weights with { DecodeCacheBytes = 0 }, supportsGpu: true);
         return await runtime.OpenLeaseAsync(backend, runtime.Stt, job.Key, load,
-            runner => new TranscriberLease(runtime, job.Key, runner, backend, sampleRate, probe,
+            runner => new TranscriberLease(runtime, job.Key, runner, backend, sampleRate, window is null ? null : probe,
                 window?.Weights?.DecodeCacheBytes ?? 0), cancel, estimateWeightBytes: job.EstimateWeightBytes,
             memory: job.Memory, readProfile: job.ReadProfile, hostWindow: window).ConfigureAwait(false);
     }

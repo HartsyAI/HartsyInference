@@ -166,6 +166,54 @@ public sealed class TranscriptionMemoryTests
     }
 
     [Fact]
+    public async Task LeaseWithoutAnInitialInventoryStillChecksActualCpuDecodeBytes()
+    {
+        using IDisposable offline = DownloadPermission.LocalOnly();
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = ModelResolver.Resolve("whisper:tiny", null, Modality.Transcribe);
+        string repo = TranscribeService.ResolveTarget(spec).Repo;
+        long room = 9;
+        engine.HostMemoryProbe = () => new HostMemoryReading(1000, room, room);
+        AudioJob job = engine.TranscribeInternal.BatchJob(spec, repo) with
+        {
+            ReadProfile = static () => null,
+            EstimateWeightBytes = static () => 0,
+        };
+
+        static void StartDecode(AudioRequest input)
+        {
+            input.PendingDecodeBytes?.Invoke(10);
+            Assert.Equal((10L, 10L), MemoryReservation.PendingHost());
+            input.PendingDecodeBytes?.Invoke(0);
+        }
+
+        SttRunner runner = new((_, _, input) =>
+        {
+            StartDecode(input);
+            return "ok";
+        })
+        {
+            Timed = (_, _, input) =>
+            {
+                StartDecode(input);
+                return [new SttSegment { Text = "ok", IsWord = true, Start = 0, End = 0.1 }];
+            },
+        };
+        using ITranscriberLease lease = await engine.TranscribeInternal.OpenRunnerAsync(job, 16_000,
+            _ => Task.FromResult<ISttRunner>(runner), CancellationToken.None);
+        AudioRequest request = new() { Audio = new AudioClip { Data = [] } };
+        float[] pcm = new float[1600];
+        Assert.Throws<OutOfHostMemoryException>(() => lease.Transcribe(pcm, 16_000, request));
+        Assert.Throws<OutOfHostMemoryException>(() => lease.TranscribeWords(pcm, 16_000, request));
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+        room = 10;
+        Assert.Equal("ok", lease.Transcribe(pcm, 16_000, request));
+        Assert.Equal("ok", Assert.Single(lease.TranscribeWords(pcm, 16_000, request)).Word);
+        Assert.Null(request.PendingDecodeBytes);
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+    }
+
+    [Fact]
     public async Task WarmServicePreviewAndTranscriptionAgreeOnTheRemainingDecodeBytes()
     {
         using IDisposable offline = DownloadPermission.LocalOnly();
@@ -246,6 +294,44 @@ public sealed class TranscriptionMemoryTests
         Assert.True(runtime.Stt.Unload(repo));
         Assert.False(runtime.PreviewWeights(job, out AudioLoadProfile? afterUnload)!.Value.Cached);
         Assert.Equal(Profile, afterUnload);
+    }
+
+    [Fact]
+    public async Task CudaWhisperBatchAndLeaseChargeDecoderOnlyOnDevice()
+    {
+        using IBackend device = DispatchProxy.Create<IBackend, AudioAdmissionTests.AudioDevice>();
+        AudioAdmissionTests.AudioDevice gpu = (AudioAdmissionTests.AudioDevice)device;
+        AudioRuntime runtime = new(new MemoryPolicy { VramLimit = "70" }) { HostRoomProbe = static () => 30 };
+        AudioJob job = new(runtime.Stt, "whisper-test") { ReadProfile = static () => Profile };
+        Assert.Equal(30L, Profile.TranscriptionHost(cuda: true).RequiredHostBytes(cached: false));
+        Assert.Equal(0L, Profile.TranscriptionHost(cuda: true).RequiredHostBytes(cached: true));
+        Assert.Equal(40L, Profile.TranscriptionHost(cuda: false).RequiredHostBytes(cached: false));
+
+        SttRunner runner = new((_, _, input) =>
+        {
+            Assert.Null(input.PendingDecodeBytes);
+            Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+            Assert.Equal(0L, MemoryReservation.Available(device.DeviceKey, 10));
+            return "ok";
+        });
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(15));
+        await runtime.RunAsync(device, job, ct =>
+        {
+            Assert.Equal(0L, MemoryReservation.Available("host", 30));
+            Assert.Equal(30L, MemoryReservation.Available(device.DeviceKey, 100));
+            return runtime.Stt.GetOrLoadAsync(job.Key, _ => Task.FromResult<ISttRunner>(runner), ct);
+        }, timeout.Token);
+        using (TranscriberLease lease = new(runtime, job.Key, runner, device, 16_000,
+            static () => throw new InvalidOperationException("CUDA cache must not probe host RAM."), Profile.DecodeCacheBytes))
+        {
+            AudioRequest request = new() { Audio = new AudioClip { Data = [] } };
+            gpu.Free = 9;
+            Assert.Throws<OutOfVramException>(() => lease.Transcribe(new float[1600], 16_000, request));
+            gpu.Free = 10;
+            Assert.Equal("ok", lease.Transcribe(new float[1600], 16_000, request));
+            Assert.Equal(10L, MemoryReservation.Available(device.DeviceKey, 10));
+        }
+        Assert.True(runtime.Stt.Unload(job.Key));
     }
 
     [Fact]

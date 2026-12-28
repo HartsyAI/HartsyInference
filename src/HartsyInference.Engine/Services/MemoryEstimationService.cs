@@ -422,8 +422,9 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         (long peak, long required) = gpu
             ? AudioRuntime.PlanDeviceWeights(snapshot.ForecastBytes, snapshot.HeldBytes ?? 0, reserve) : (0L, 0L);
         long? hostRoom = machine.LoadRoom(allowStorage: true);
+        AudioLoadProfile host = profile.TranscriptionHost(backend.Device.IsCuda);
         AudioMemoryPlan plan = new(backend.Device.ToString(), snapshot.Cached, profile.MappedBytes, profile.MaterializedBytes,
-            profile.DecodeCacheBytes, profile.RequiredHostBytes(snapshot.Cached), MemoryReservation.Available("host", hostRoom),
+            profile.DecodeCacheBytes, host.RequiredHostBytes(snapshot.Cached), MemoryReservation.Available("host", hostRoom),
             MemoryReservation.Available("commit", machine.AvailableCommitBytes), profile.DeviceWeightBytes, snapshot.HeldBytes,
             required, room, reserve) { ReclaimableHostBytes = reclaimable };
         unknown = unknown with { Audio = plan };
@@ -435,7 +436,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 return unknown with { Verdict = MemoryFitVerdict.Infeasible, Reason = MemoryReservation.LimitReason(backend.DeviceKey, peak, cap, loadOnly: true) };
         }
         List<MemoryClaim> claims = [];
-        profile.AddHostClaims(claims, snapshot.Cached, hostRoom, machine.AvailableCommitBytes);
+        host.AddHostClaims(claims, snapshot.Cached, hostRoom, machine.AvailableCommitBytes);
         try
         {
             RecipeMemoryAdmission.ValidateClaims(claims);

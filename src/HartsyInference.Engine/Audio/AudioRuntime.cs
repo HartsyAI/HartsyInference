@@ -672,12 +672,13 @@ internal sealed partial class AudioRuntime
             // A phase window already owns the host claim, including when a GPU runs the kernels.
             if (profile is not null && job.HostWindow is null)
             {
+                AudioLoadProfile host = ReferenceEquals(job.Cache, Stt) ? profile.TranscriptionHost(backend.Device.IsCuda) : profile;
                 if (AdmissionProbe is null)
-                    profile.AddHostClaims(claims, resident, HostRoomProbe(), HostMemoryInfo.AvailableCommitBytes());
+                    host.AddHostClaims(claims, resident, HostRoomProbe(), HostMemoryInfo.AvailableCommitBytes());
                 else
                 {
                     HostMemoryReading machine = AdmissionProbe();
-                    profile.AddHostClaims(claims, resident, machine.LoadRoom(allowStorage: true), machine.AvailableCommitBytes);
+                    host.AddHostClaims(claims, resident, machine.LoadRoom(allowStorage: true), machine.AvailableCommitBytes);
                 }
             }
             if (device.HasValue) claims.Add(device.Value);
