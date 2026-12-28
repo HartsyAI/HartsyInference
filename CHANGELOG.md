@@ -3,6 +3,14 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.561
+
+- Added opt-in GLM-5.4 CPU text generation for local MXFP8 checkpoints with a host memory budget and a 512-token limit.
+
+## alpha.560
+
+- Added opt-in Ling-3.3-flash text generation on CPU with streamed layers and routed experts.
+
 ## alpha.559
 
 - Added opt-in Hy4.1 Flash text generation on CPU with layer streaming and a host memory budget.

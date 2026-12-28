@@ -56,10 +56,13 @@ work, not a claim that the family is unimplemented. Current throughput belongs i
 
 Qwen-MoE shared-expert path is unit-test-verified against an HF reference (no 14 GB GGUF needed).
 
-## Ling-3.3-flash — dense decoder only
+## Ling-3.3-flash — CPU text reference
 
-[The first four layers](../Research/LING_33_FLASH_ARCHITECTURE.md) use direct-gate KDA and dense SwiGLU.
-The first layer passed a real-weight CPU test. Sparse layers, multimodal inputs and generation remain open.
+[Token IDs to logits](../Research/LING_33_FLASH_ARCHITECTURE.md#running-a-local-text-checkpoint) with streamed layers,
+direct-gate KDA, compressed sparse MLA and grouped expert routing. Real-weight checks cover dense layer 0,
+the layer-4 expert FFN, layer-7 attention and [one 72-layer BOS prediction](../Research/LING_33_FLASH_ARCHITECTURE.md#reproducing-the-bos-check)
+using a routed subset. [Local engine chat](../Research/LING_33_FLASH_ARCHITECTURE.md#opting-in-through-the-engine)
+requires an explicit host budget and the complete release. No full release generation, GPU or vision validation yet.
 
 ## LLM — build-defer (🔧, wired but >12 GB)
 
@@ -237,6 +240,7 @@ See [ROADMAP.md](ROADMAP.md) for cross-cutting infra (multi-GPU, kernel perf, qu
 - [ ] Nemotron-H (Mamba-proper hybrid — beyond the Jamba / Zamba2 / Granite-4 hybrids already in Phase 7).
 - [ ] Maxwell-V1.0-Flash (`maxwell-v1-flash`, `model_type` `maxwell_moe`, 35B total / 3B active, Apache-2.0): the Text path runs the real FP8 checkpoint on CUDA through TextService (RTX 4090, 2026-11-25): a 40-token greedy answer, coherent, in 22.8 s including load. Token budget: the CLI default `--max-tokens` is 256. The 40-token TextService run above stopped on the length limit. The 4090 session's runs of 2026-11-26 on engine `f4aa196b6` are recorded as reported in `PARITY_VERIFICATION.md` row 368 (no evidence file in the repo yet): the CLI at 40 tokens returned rc 0 with an empty response (188 s with `-q`, 35 s without), the API at 40 tokens returned HTTP 200 with the text empty and the reasoning filled, and the CLI at 1,024 tokens returned rc 0 in 405 s and stopped on length. No run produced a finished reply, so the token budget a full reply needs is unmeasured. Catalog status is `ValidationPending` with `CliDrivable = true` (the CLI `hartsy text -m maxwell-v1-flash` and `/v1/native/text` resolve it through TextService; the CLI/API real-weight run on the 4090 is pending, see `PARITY_VERIFICATION.md` row 368). Paths: CUDA on real FP8 weights, yes (above); tiny-config parity on CPU and CUDA, yes; CPU on real weights, not run; Vulkan, refused by name (`RequireMaxwellPlacement`); split placement across GPUs, refused; quant, only the checkpoint's native FP8 e4m3 with 128x128 block scales (no re-quant, no `--precision`); LoRA, none. Reference token comparison on real weights, not run: the reference is the BF16 repo (73.6 GB, not on disk; C: had 15 GB free), and the release file imports only under transformers 4.46.3 in the Docker image. Still open: Vulkan, a split placement (refused by name), the MTP layer (not loaded), image input, a host memory guard (the engine logs that none is checked), and batch decode runs one sequence at a time.
   The TextService load keeps the dense weights resident and sizes a device-only expert cache from free VRAM after 2 GiB of headroom: 18.20 GiB on the 4090, which held 4,477 experts. The direct-model run on the RTX 3060 (4 GB cache, 26.1 s prefill, 1.33 tok/s) is the earlier reference.
+- [ ] GLM-5.4 (`glm_loop`, 754B): [opt-in CPU Text service](../Research/GLM54_ARCHITECTURE.md) with a one-token check on selected release tensors through all 106 layer visits. Full checkpoint loading, multi-token generation on release weights, GPU, vision and MTP remain unverified.
 - [ ] Sage S2.1 Flash (`sage-s2.1-flash`, `model_type` `glm5_next`, 320B total / 18B active, MIT per the model card): structural; no real weights have run (642.7 GB BF16, 328.3 GB FP8).
   Bar (policy: huge MoE LLMs, here Hy4 Flash 220B and Sage S2.1 Flash 320B, are verified at tiny-config parity only):
   - Required: parity of every component on the tiny fixture against transformers; the catalog entry; status and PARITY rows that match what ran; no host loops on a device route. **Open:** the host loops below.

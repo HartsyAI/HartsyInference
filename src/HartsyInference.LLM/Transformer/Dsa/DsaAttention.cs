@@ -61,9 +61,20 @@ public sealed class DsaAttention : IDisposable
         DsaIndexer.RequireShape(weights.QA, settings.QLoraRank, settings.Dim, "q_a_proj");
         DsaIndexer.RequireShape(weights.KvA, settings.LatentDim, settings.Dim, "kv_a_proj_with_mqa");
         DsaIndexer.RequireShape(weights.QB, h * settings.QkHeadDim, settings.QLoraRank, "q_b_proj");
-        DsaIndexer.RequireShape(weights.KvB, h * qkv, settings.KvLoraRank, "kv_b_proj");
+        if (weights.ValueExpansion is { } expansion)
+        {
+            if (weights.KvB.DType != DType.F32 || weights.KvB.Shape != new TensorShape(h, settings.QkNopeDim, settings.KvLoraRank)
+                || expansion.DType != DType.F32 || expansion.Shape != new TensorShape(h, settings.KvLoraRank, settings.VDim))
+                throw new ArgumentException("Expected per-head F32 key absorption and value expansion matrices.", nameof(weights));
+        }
+        else
+        {
+            DsaIndexer.RequireShape(weights.KvB, h * qkv, settings.KvLoraRank, "kv_b_proj");
+        }
         DsaIndexer.RequireShape(weights.WoB, settings.Dim, h * settings.VDim, "wo_b");
-        if (weights.OGate is { } gate) DsaIndexer.RequireShape(gate, h * settings.VDim, settings.GateFromHidden ? settings.Dim : settings.QLoraRank, "o_gate");
+        if (weights.OGate is { } gate)
+            DsaIndexer.RequireShape(gate, settings.HeadWiseGate ? h : h * settings.VDim,
+                settings.GateFromHidden ? settings.Dim : settings.QLoraRank, "o_gate");
         if (weights.QANorm.ElementCount != settings.QLoraRank || weights.KvANorm.ElementCount != settings.KvLoraRank)
             throw new ArgumentException("The latent norms must match QLoraRank and KvLoraRank.", nameof(weights));
         if (weights.Sink is { } sink && (sink.DType != DType.F32 || sink.ElementCount != h))
@@ -75,7 +86,9 @@ public sealed class DsaAttention : IDisposable
         _w = weights;
         _rope = rope;
         _selector = selector;
-        (_keyAbsorb, _valueExpand) = FoldKvB(weights.KvB, settings);
+        (_keyAbsorb, _valueExpand) = weights.ValueExpansion is { } values
+            ? (weights.KvB.Reshape(weights.KvB.Shape), values.Reshape(values.Shape))
+            : FoldKvB(weights.KvB, settings);
     }
 
     private static DsaIndexerSelector TokenTopKSelector(IBackend backend, DsaAttentionSettings settings, DsaAttentionWeights weights, IRopeRowSource indexerRope)
@@ -160,7 +173,10 @@ public sealed class DsaAttention : IDisposable
             // ERNIE gates from the query latent; Kimi's g_proj gates from the hidden state (GateFromHidden).
             float[] gateIn = s.GateFromHidden ? x.ToArray() : qLatent;
             int gateCols = s.GateFromHidden ? s.Dim : s.QLoraRank;
-            AttentionOutputGate.ApplySigmoid(o, HostOps.Project(_backend, gateIn, tokens, gateCols, gateWeight, h * s.VDim, preserveF32Input: true));
+            float[] logits = HostOps.Project(_backend, gateIn, tokens, gateCols, gateWeight,
+                s.HeadWiseGate ? h : h * s.VDim, preserveF32Input: true);
+            if (s.HeadWiseGate) AttentionOutputGate.ApplyPerHead(o, logits, s.VDim);
+            else AttentionOutputGate.ApplySigmoid(o, logits);
         }
         HostOps.Project(_backend, o, tokens, h * s.VDim, _w.WoB, s.Dim, preserveF32Input: true).CopyTo(y);
         return selection;
