@@ -78,6 +78,12 @@ public static unsafe class WanDitOps
     /// (Wan TI2V I2V, Matrix-Game memory/past/current).</summary>
     public static (Tensor Temb, Tensor TimestepProj) ConditionTimeGroups(IBackend backend, float[] timesteps,
         int freqDim, int dim, Tensor emb1W, Tensor? emb1B, Tensor emb2W, Tensor? emb2B, Tensor projW, Tensor? projB)
+        => ConditionTimeGroups(backend, timesteps, freqDim, dim, emb1W, emb1B, emb2W, emb2B, projW, projB, doublePrecision: false);
+
+    /// <summary>Allows a checkpoint to request double precision sinusoidal phases.</summary>
+    internal static (Tensor Temb, Tensor TimestepProj) ConditionTimeGroups(IBackend backend, float[] timesteps,
+        int freqDim, int dim, Tensor emb1W, Tensor? emb1B, Tensor emb2W, Tensor? emb2B, Tensor projW, Tensor? projB,
+        bool doublePrecision)
     {
         int g = timesteps.Length;
         if (g == 1)
@@ -85,7 +91,7 @@ public static unsafe class WanDitOps
             Tensor temb = new Tensor(new TensorShape(1, dim), DType.F32);
             Tensor proj = new Tensor(new TensorShape([1L, 6, dim]), DType.F32);
             Tensor sinEmb = new Tensor(new TensorShape(1, freqDim), DType.F32);
-            DiTUtils.SinusoidalTimestepEmbedding(sinEmb, timesteps[0], 1, freqDim, 10000f);
+            DiTUtils.SinusoidalTimestepEmbedding(sinEmb, timesteps[0], 1, freqDim, 10000f, doublePrecision);
             Tensor e1 = new Tensor(new TensorShape(1, dim), DType.F32); backend.Linear(e1, sinEmb, emb1W, emb1B); sinEmb.Dispose();
             Tensor e1a = new Tensor(e1.Shape, DType.F32); backend.Silu(e1a, e1); e1.Dispose();
             Tensor temb2d = new Tensor(new TensorShape(1, dim), DType.F32); backend.Linear(temb2d, e1a, emb2W, emb2B); e1a.Dispose();
@@ -114,7 +120,7 @@ public static unsafe class WanDitOps
         for (int gi = 0; gi < g; gi++)
         {
             Tensor sinEmb = new Tensor(new TensorShape(1, freqDim), DType.F32);
-            DiTUtils.SinusoidalTimestepEmbedding(sinEmb, timesteps[gi], 1, freqDim, 10000f);
+            DiTUtils.SinusoidalTimestepEmbedding(sinEmb, timesteps[gi], 1, freqDim, 10000f, doublePrecision);
             Tensor e1 = new Tensor(new TensorShape(1, dim), DType.F32); backend.Linear(e1, sinEmb, emb1W, emb1B); sinEmb.Dispose();
             Tensor e1a = new Tensor(e1.Shape, DType.F32); backend.Silu(e1a, e1); e1.Dispose();
             tembParts[gi] = new Tensor(new TensorShape(1, dim), DType.F32);

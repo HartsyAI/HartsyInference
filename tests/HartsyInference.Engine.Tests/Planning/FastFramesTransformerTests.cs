@@ -17,8 +17,10 @@ public sealed class FastFramesTransformerTests
     private const int Width = 1536;
     private const string Prefix = FastFramesRecipe.GeneratorKeyPrefix;
 
-    [Fact]
-    public void WanPatchCopyIsReleasedAfterFailedLoadReplacementAndDisposal()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WanPatchCopyIsReleasedAfterFailedLoadReplacementAndDisposal(bool backboneOnly)
     {
         Dictionary<string, Tensor> staged = Generator(1, true).ToDictionary(
             t => t.Name[Prefix.Length..], t => new Tensor(t.Shape, DType.F32));
@@ -28,31 +30,38 @@ public sealed class FastFramesTransformerTests
             using WanVideoTransformer transformer = new(WanConfigDetector.Detect(weights));
             Tensor source = weights["patch_embedding.weight"];
             source.AsSpan<float>()[0] = 7f;
-            Tensor output = weights["proj_out.weight"];
-            weights.Remove("proj_out.weight");
+            void Load()
+            {
+                if (backboneOnly) transformer.LoadBackbone(weights);
+                else transformer.LoadWeights(weights);
+            }
+            string missing = backboneOnly ? "condition_embedder.time_embedder.linear_1.weight" : "proj_out.weight";
+            Tensor output = weights[missing];
+            weights.Remove(missing);
+            if (backboneOnly) weights.Remove("proj_out.weight");
             PatchProbe probe = new();
             Assert.Null(Tensor.LifetimeProbe);
             Tensor.LifetimeProbe = probe;
             try
             {
-                Assert.Throws<KeyNotFoundException>(() => transformer.LoadWeights(weights));
+                Assert.Throws<KeyNotFoundException>(Load);
             }
             finally
             {
                 Tensor.LifetimeProbe = null;
             }
             Assert.Equal(0, Assert.Single(probe.Copies).OwnedHostBytes);
-            weights.Add("proj_out.weight", output);
-            transformer.LoadWeights(weights);
+            weights.Add(missing, output);
+            Load();
             Tensor first = Assert.Single(transformer.EnumerateWeights().Except(weights.Values));
             Assert.Equal(7f, first.AsReadOnlySpan<float>()[0]);
-            transformer.LoadWeights(weights);
+            Load();
             Assert.Equal(0, first.OwnedHostBytes);
             Tensor second = Assert.Single(transformer.EnumerateWeights().Except(weights.Values));
             Assert.Equal(Width * 64L * sizeof(float), second.OwnedHostBytes);
             transformer.Dispose();
             Assert.Equal(0, second.OwnedHostBytes);
-            Assert.Throws<ObjectDisposedException>(() => transformer.LoadWeights(weights));
+            Assert.Throws<ObjectDisposedException>(Load);
             Assert.Equal(7f, source.AsReadOnlySpan<float>()[0]);
         }
         finally

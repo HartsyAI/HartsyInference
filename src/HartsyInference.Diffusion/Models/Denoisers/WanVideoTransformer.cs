@@ -103,16 +103,23 @@ public sealed unsafe partial class WanVideoTransformer : IDisposable, IStreamabl
         }
     }
 
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w) => LoadBackbone(w, loadOutput: OutputHead is null);
+
+    /// <summary>Load shared projections and blocks for a renderer with a separate interval head.</summary>
+    internal void LoadBackbone(IReadOnlyDictionary<string, Tensor> w) => LoadBackbone(w, loadOutput: false);
+
+    private void LoadBackbone(IReadOnlyDictionary<string, Tensor> w, bool loadOutput)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         // Reshape2d creates an owned matrix even for a borrowed F32 patch. Keep the same conversion
         // order so the half-precision patch scratch is gone before any norms are widened.
         Tensor pw = w["patch_embedding.weight"];
+        if (pw.ElementCount != (long)_config.InnerDim * _patchVec)
+            throw new ArgumentException("Patch projection does not match the configured patch size.", nameof(w));
         Tensor patch = WanDitOps.Reshape2d(pw, _config.InnerDim, _patchVec);
         try
         {
-            LoadProjections(w);
+            LoadProjections(w, loadOutput);
         }
         catch
         {
@@ -124,10 +131,10 @@ public sealed unsafe partial class WanVideoTransformer : IDisposable, IStreamabl
         previous?.Dispose();
     }
 
-    private void LoadProjections(IReadOnlyDictionary<string, Tensor> w)
+    private void LoadProjections(IReadOnlyDictionary<string, Tensor> w, bool loadOutput)
     {
         w.TryGetValue("patch_embedding.bias", out _patchB);
-        if (OutputHead is null)
+        if (loadOutput)
         {
             if (!w.ContainsKey("proj_out.weight") && w.ContainsKey(ConvPixelHeadWeights.BottleneckKey))
                 throw new NotSupportedException("This checkpoint predicts pixels through a convolutional head; build the transformer with a ConvPixelHead as its OutputHead.");
