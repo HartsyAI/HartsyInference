@@ -24,6 +24,7 @@ using HartsyInference.LLM.DeepSeekV41;
 using HartsyInference.LLM.Ernie5;
 using HartsyInference.LLM.Maxwell;
 using HartsyInference.LLM.Looped;
+using HartsyInference.LLM.Ling33Flash;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Kimi;
 using HartsyInference.LLM.Kimi.Vision;
@@ -571,6 +572,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 ImageData? image = LastImage(request);
                 // A text-only request after a quiet period gives back the room an image tower reserved, before it generates, so the cache
                 // refills into it. It runs under the device gate because the release trims the device's pool, which other backends share.
+                if (slot.HostReference is Ling33FlashTextModel && (image is not null || request.Tools is { Count: > 0 }))
+                    throw new NotSupportedException("Ling-3.3-flash accepts text only, without images or tool schemas.");
                 if (image is null) slot.Qwen4Tower?.ReleaseIfIdle();
                 // Without its tower the text route would drop the image silently, so the request is refused by name.
                 if (image is not null && slot.SsmModel?.Architecture == Qwen4GgufArchitecture && slot.Qwen4Tower is null)
@@ -1413,6 +1416,11 @@ public sealed partial class TextService : ITextService, IDisposable
     private void LoadHfDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path, MemoryPolicy limits,
         long? hy4Budget, CancellationToken cancel)
     {
+        if (checkpoint.ModelType == Ling33FlashTextModel.ModelType)
+        {
+            LoadLing33Flash(slot, deviceKey, checkpoint, path);
+            return;
+        }
         bool deepSeek = checkpoint.ModelType == DeepSeekV41Config.ModelType;
         HfTextDirectoryLoader.RequireSupported(checkpoint, hy4Budget.HasValue);
         if (KeepsLoadedModel(slot, path, hfDirectory: true))
@@ -1557,10 +1565,15 @@ public sealed partial class TextService : ITextService, IDisposable
             backend.Dispose();
             throw;
         }
+        BindHostReference(slot, path, backend, gateOrdinals, plan);
+    }
+
+    private void BindHostReference(TextDeviceSlot slot, string path, IBackend backend, IReadOnlyList<int> gateOrdinals, ResidencyPlan? plan)
+    {
         slot.Backend = backend;
-        slot.Pipeline = new TextGenerationPipeline(slot.HostReference.Generation, slot.HostReference.Tokenizer, slot.HostReference.Template)
+        slot.Pipeline = new TextGenerationPipeline(slot.HostReference!.Generation, slot.HostReference.Tokenizer, slot.HostReference.Template)
         {
-            Admission = hy4WorkingSet.HasValue ? Hy4FlashHostPlanner.ContextRefusal : null,
+            Admission = slot.HostReference is Hy4FlashTextModel { Streaming: true } ? Hy4FlashHostPlanner.ContextRefusal : null,
         };
         slot.Scheduler = CreateScheduler(slot, slot.HostReference.Generation, slot.HostReference.Tokenizer, slot.HostReference.Template, pool: null,
             gateOrdinals: gateOrdinals);

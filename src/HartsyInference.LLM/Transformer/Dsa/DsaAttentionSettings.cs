@@ -42,6 +42,9 @@ public sealed record DsaAttentionSettings
     /// <summary>Whether the output gate (<see cref="DsaAttentionWeights.OGate"/>) reads the hidden state (Kimi's g_proj) instead of the query latent (ERNIE).</summary>
     public bool GateFromHidden { get; init; }
 
+    /// <summary>One sigmoid multiplier per head, shared across its value channels, as in Ling-3.3-flash.</summary>
+    public bool HeadWiseGate { get; init; }
+
     /// <summary>Per-head query/key width.</summary>
     public int QkHeadDim => QkNopeDim + QkRopeDim;
 

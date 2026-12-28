@@ -1990,8 +1990,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         ProjectGatedExpert(backend, gate, x, gateW, shared);
         Tensor comb;
         // The clamp belongs to the routed experts unless ClampSharedExpert says otherwise; a shared expert beside them is then plain SiLU.
-        ActivationKind activation = shared && !_moe.ClampSharedExpert && _moe.Activation == ActivationKind.SwigluClamped ? ActivationKind.Silu : _moe.Activation;
-        if (activation is ActivationKind.SwigluOai or ActivationKind.SwigluClamped or ActivationKind.Situ)
+        bool clamped = _moe.Activation is ActivationKind.SwigluClamped or ActivationKind.SwigluPostClamped;
+        ActivationKind activation = shared && !_moe.ClampSharedExpert && clamped ? ActivationKind.Silu : _moe.Activation;
+        if (activation is ActivationKind.SwigluOai or ActivationKind.SwigluClamped or ActivationKind.SwigluPostClamped or ActivationKind.Situ)
         {
             Tensor gatedUp = new(ff, DType.F32);
             ProjectGatedExpert(backend, gatedUp, x, upW, shared);

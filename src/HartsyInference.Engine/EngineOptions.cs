@@ -10,6 +10,10 @@ public sealed class EngineOptions
     /// <summary>Server-wide limits for placement and admission.</summary>
     public Planning.Memory.MemoryPolicy? Memory { get; set; }
 
+    /// <summary>Explicit host working-memory budget in bytes for the local Ling-3.3-flash text reference, including
+    /// 4 GiB headroom. Null disables this high-I/O CPU path. The model must already be present on disk.</summary>
+    public long? Ling33FlashStreamingBudgetBytes { get; set; }
+
     /// <summary>Optional generation diagnostics; null preserves the ordinary execution path.</summary>
     public Diagnostics.IInferenceDiagnostics? Diagnostics { get; set; }
 
