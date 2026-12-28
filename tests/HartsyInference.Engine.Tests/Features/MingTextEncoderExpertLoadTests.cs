@@ -1,5 +1,6 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -108,7 +109,7 @@ public sealed class MingTextEncoderExpertLoadTests
 
     /// <summary>An asym_w4a8_int8 expert checkpoint, laid out as the Comfy-Org file stores it: packed 4-bit codes <c>[E, out, in/2]</c>, a
     /// per-group F32 relative scale <c>[E, out, in/16]</c>, a per-row F32 scale <c>[E, out]</c> and a 16-level F32 codebook.</summary>
-    private static Dictionary<string, Tensor> W4A8Checkpoint()
+    internal static Dictionary<string, Tensor> W4A8Checkpoint()
     {
         const string p = "thinker.layers.0.mlp.experts";
         Dictionary<string, Tensor> s = Base();
@@ -136,7 +137,7 @@ public sealed class MingTextEncoderExpertLoadTests
     }
 
     /// <summary>Writes <paramref name="tensors"/> to a temporary safetensors file, runs <paramref name="body"/> on its path, and deletes it.</summary>
-    private static void WithFile(Dictionary<string, Tensor> tensors, Action<string> body)
+    internal static void WithFile(Dictionary<string, Tensor> tensors, Action<string> body)
     {
         string path = Path.Combine(Path.GetTempPath(), $"ming-experts-{Guid.NewGuid():N}.safetensors");
         try
@@ -197,6 +198,10 @@ public sealed class MingTextEncoderExpertLoadTests
             using CheckpointSource source = CheckpointSource.Open(path, MingTextEncoder.OpenOptions);
             List<Tensor> allocated = [];
             Dictionary<string, Tensor> mapped = BailingMoeV2CheckpointMapper.Map(source.Weights, Tiny(), allocated);
+            long expected = Experts * (2 * Inter * Hidden + Hidden * Inter);
+            Assert.Equal(expected, allocated.Sum(t => t.DType.ComputeByteCount(t.ElementCount)));
+            Assert.Equal(expected, MingEncoderMemory.Read(path).Weights.OwnedBytes);
+            Assert.Equal(expected, MingEncoderMemory.Read(source).Weights.OwnedBytes);
             float[] codebook = Codebook();
 
             // The expected int8 grid, decoded here from the stored codes: level = codebook[code], q = level × relative scale of the group.

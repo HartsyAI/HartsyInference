@@ -41,6 +41,9 @@ public enum ActivationKind
     /// <summary>SiTU-GLU (ERNIE-5.5, MOSS-Image): gate <c>β · tanh(g / β) · sigmoid(g)</c> over the first half, value soft-capped to
     /// <c>β<sub>lin</sub> · tanh(u / β<sub>lin</sub>)</c> over the second; β and β<sub>lin</sub> come from the config. Gated FFNs only.</summary>
     Situ,
+
+    /// <summary>Ling-3.3-flash's capped activation: <c>min(silu(gate), limit) · clamp(up, ±limit)</c>.</summary>
+    SwigluPostClamped,
 }
 
 /// <summary>Block-max "lightning indexer" of MiniMax Sparse Attention: per query and per KV group it scores every key with a small dot-product branch, max-pools the scores over blocks of keys and keeps its top-k blocks after boosting the local ones, which count against k.</summary>

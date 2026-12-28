@@ -50,24 +50,18 @@ internal sealed unsafe class Hunyuan3DPlainBlock
         // Upstream concatenates the projections and views the result as (heads, 3 * headDim), so a head's "q", "k" and "v" are three
         // consecutive channel groups of the fused row, not the head's own slices of q, k and v. The weights were trained that way; the
         // rows are regrouped once here so plain per-projection Linears reproduce it.
-        Tensor q = F(w, $"{p}.attn1.to_q.weight"), k = F(w, $"{p}.attn1.to_k.weight"), v = F(w, $"{p}.attn1.to_v.weight");
-        (_sqW, _skW, _svW) = Regroup(q, k, v, 3);
-        Release(q, w[$"{p}.attn1.to_q.weight"]); Release(k, w[$"{p}.attn1.to_k.weight"]); Release(v, w[$"{p}.attn1.to_v.weight"]);
+        (_sqW, _skW, _svW) = LoadRegrouped(w[$"{p}.attn1.to_q.weight"], w[$"{p}.attn1.to_k.weight"], w[$"{p}.attn1.to_v.weight"]);
         _sqNorm = F(w, $"{p}.attn1.q_norm.weight"); _skNorm = F(w, $"{p}.attn1.k_norm.weight");
         _soW = F(w, $"{p}.attn1.out_proj.weight"); _soB = F(w, $"{p}.attn1.out_proj.bias");
         _cqW = F(w, $"{p}.attn2.to_q.weight");
-        Tensor ck = F(w, $"{p}.attn2.to_k.weight"), cv = F(w, $"{p}.attn2.to_v.weight");
-        (_ckW, _cvW, _) = Regroup(ck, cv, null, 2);
-        Release(ck, w[$"{p}.attn2.to_k.weight"]); Release(cv, w[$"{p}.attn2.to_v.weight"]);
+        (_ckW, _cvW, _) = LoadRegrouped(w[$"{p}.attn2.to_k.weight"], w[$"{p}.attn2.to_v.weight"]);
         _cqNorm = F(w, $"{p}.attn2.q_norm.weight"); _ckNorm = F(w, $"{p}.attn2.k_norm.weight");
         _coW = F(w, $"{p}.attn2.out_proj.weight"); _coB = F(w, $"{p}.attn2.out_proj.bias");
         if (w.ContainsKey($"{p}.attn2_2.to_q.weight"))
         {
             _n22W = F(w, $"{p}.norm2_2.weight"); _n22B = F(w, $"{p}.norm2_2.bias");
             _c2qW = F(w, $"{p}.attn2_2.to_q.weight");
-            Tensor c2k = F(w, $"{p}.attn2_2.to_k.weight"), c2v = F(w, $"{p}.attn2_2.to_v.weight");
-            (_c2kW, _c2vW, _) = Regroup(c2k, c2v, null, 2);
-            Release(c2k, w[$"{p}.attn2_2.to_k.weight"]); Release(c2v, w[$"{p}.attn2_2.to_v.weight"]);
+            (_c2kW, _c2vW, _) = LoadRegrouped(w[$"{p}.attn2_2.to_k.weight"], w[$"{p}.attn2_2.to_v.weight"]);
             _c2qNorm = F(w, $"{p}.attn2_2.q_norm.weight"); _c2kNorm = F(w, $"{p}.attn2_2.k_norm.weight");
             _c2oW = F(w, $"{p}.attn2_2.out_proj.weight"); _c2oB = F(w, $"{p}.attn2_2.out_proj.bias");
         }
@@ -352,48 +346,65 @@ internal sealed unsafe class Hunyuan3DPlainBlock
         return output;
     }
 
+    // Resolve all keys before casting. Only newly allocated casts are temporary, even on a failed load.
+    private (Tensor, Tensor, Tensor?) LoadRegrouped(Tensor a, Tensor b, Tensor? c = null)
+    {
+        using Tensor? first = CastWeight(a);
+        using Tensor? second = CastWeight(b);
+        using Tensor? third = c is null ? null : CastWeight(c);
+        return Regroup(first ?? a, second ?? b, third ?? c, c is null ? 2 : 3);
+    }
+
     /// <summary>Regroups the rows of <paramref name="parts"/> stacked as one fused projection so that head <c>h</c> reads channels
     /// <c>[h * parts * headDim, (h + 1) * parts * headDim)</c> of the fused row as its <paramref name="parts"/> consecutive groups.</summary>
     internal (Tensor First, Tensor Second, Tensor? Third) Regroup(Tensor a, Tensor b, Tensor? c, int parts)
     {
         Tensor[] sources = c is null ? [a, b] : [a, b, c];
-        int rows = (int)a.Shape[0], cols = (int)a.Shape[1];
-        long rowBytes = cols * a.DType.SizeInBytes;
+        if (parts != sources.Length || a.Shape.Rank != 2 || a.Shape[0] != _width || a.Shape[1] <= 0
+            || _heads * _headDim != _width || sources.Any(t => t.Shape != a.Shape || t.DType != a.DType))
+            throw new InvalidDataException($"Expected {parts} matching projection matrices with {_width} rows for {_heads} heads.");
+        int rows = _width, cols = checked((int)a.Shape[1]);
+        long rowBytes = (long)cols * a.DType.SizeInBytes;
         Tensor[] outputs = new Tensor[parts];
-        for (int part = 0; part < parts; part++)
+        try
         {
-            outputs[part] = new Tensor(new TensorShape(rows, cols), a.DType);
-            for (int head = 0; head < _heads; head++)
+            for (int part = 0; part < parts; part++)
             {
-                for (int j = 0; j < _headDim; j++)
+                outputs[part] = new Tensor(new TensorShape(rows, cols), a.DType);
+                for (int head = 0; head < _heads; head++)
                 {
-                    int fused = head * parts * _headDim + part * _headDim + j;
-                    Tensor source = sources[fused / rows];
-                    Buffer.MemoryCopy((byte*)source.DataPointer + (long)(fused % rows) * rowBytes,
-                        (byte*)outputs[part].DataPointer + ((long)head * _headDim + j) * rowBytes, rowBytes, rowBytes);
+                    for (int j = 0; j < _headDim; j++)
+                    {
+                        int fused = checked(head * parts * _headDim + part * _headDim + j);
+                        Tensor source = sources[fused / rows];
+                        Buffer.MemoryCopy((byte*)source.DataPointer + (long)(fused % rows) * rowBytes,
+                            (byte*)outputs[part].DataPointer + ((long)head * _headDim + j) * rowBytes, rowBytes, rowBytes);
+                    }
                 }
             }
+            return (outputs[0], outputs[1], parts > 2 ? outputs[2] : null);
         }
-
-        return (outputs[0], outputs[1], parts > 2 ? outputs[2] : null);
+        catch
+        {
+            foreach (Tensor? output in outputs) output?.Dispose();
+            throw;
+        }
     }
 
-    // F32 casts made only to feed Regroup are freed at once instead of waiting for the finalizer (about 1.4 GB over 21 blocks on the CPU path).
-    private static void Release(Tensor made, Tensor original)
-    {
-        if (!ReferenceEquals(made, original))
-            made.Dispose();
-    }
-
-    // Matrices stay F16 when the backend multiplies F16 weights directly; vectors (biases, norms) are always F32.
     private Tensor F(IReadOnlyDictionary<string, Tensor> w, string key)
     {
         Tensor t = w[key];
+        return CastWeight(t) ?? t;
+    }
+
+    // Null means the original tensor stays borrowed. Biases and norms always use F32.
+    private Tensor? CastWeight(Tensor t)
+    {
         if (_halfWeights && t.Shape.Rank == 2 && t.DType == DType.F16)
-            return t;
+            return null;
         // X-Part's matrices are BF16; a backend that multiplies F16 weights takes them as F16 (the weights are far inside the F16 range).
         if (_halfWeights && t.Shape.Rank == 2 && t.DType == DType.BF16)
             return t.CastTo(DType.F16);
-        return Hunyuan3DShapeVae.F32(t);
+        return t.DType == DType.F32 ? null : Hunyuan3DShapeVae.F32(t);
     }
 }

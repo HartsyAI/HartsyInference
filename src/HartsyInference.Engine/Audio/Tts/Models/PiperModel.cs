@@ -17,9 +17,18 @@ internal static class PiperModel
     /// <summary>Default English voice; its <c>.onnx</c> and <c>.onnx.json</c> auto-download on first use.</summary>
     private const string DefaultVoice = "en_US-lessac-medium";
 
-    private static string ResolveVoice(string variant) =>
-        string.IsNullOrWhiteSpace(variant) || variant.Equals("default", StringComparison.OrdinalIgnoreCase)
-            ? DefaultVoice : variant;
+    internal static string ResolveVoice(string variant)
+    {
+        if (string.IsNullOrWhiteSpace(variant) || variant.Equals("default", StringComparison.OrdinalIgnoreCase))
+            return DefaultVoice;
+        // A shorthand voice expands into several directories. Validate the expanded stem too,
+        // including inputs such as en_US-..-medium, before either a local probe or a download.
+        string stem = PiperPipeline.VoiceRepoPath(variant);
+        if (Path.IsPathRooted(stem) || stem.Contains('\\') || stem.Contains(':')
+            || stem.Split('/').Any(static part => part.TrimEnd() is "" or "." or ".."))
+            throw new ArgumentException("A Piper voice must be a relative path within the voice repository.", nameof(variant));
+        return variant;
+    }
 
     /// <summary>VITS scales duration, so a higher speaking speed needs a shorter length scale.</summary>
     internal static float LengthScale(float normal, double? speed) =>

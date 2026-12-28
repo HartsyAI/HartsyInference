@@ -1,4 +1,6 @@
+using System.Runtime.ExceptionServices;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Memory.Vram.Streaming;
@@ -71,11 +73,11 @@ public sealed class SeedVr2RestorePipeline : DiffusionPipelineBase
         ThrowIfDisposed();
         long startTicks = Environment.TickCount64;
 
-        long targetArea = FitTargetArea(options, frames.Count);
+        long targetArea = FitTargetArea(options, frames.Count, width, height);
         SeedVr2Preprocess.Result pre = SeedVr2Preprocess.Run(frames, width, height, targetArea);
         int outH = pre.Height, outW = pre.Width;
 
-        int chunkLen = Math.Min(SeedVr2Preprocess.PaddedFrameCount(Math.Max(options.ClipFrames, 1)), pre.Frames);
+        int chunkLen = options.ChunkLength(frames.Count);
         int overlap = Math.Min(options.Overlap, Math.Max(chunkLen - 1, 0));
         int step = Math.Max(chunkLen - overlap, 1);
 
@@ -180,34 +182,74 @@ public sealed class SeedVr2RestorePipeline : DiffusionPipelineBase
         return tokens * perToken + window + VaeDecodeReserveBytes(lt, lh, lw) + 256L * 1024 * 1024;
     }
 
-    /// <summary>The target area this restore can decode on this device: the requested area, or the largest area whose VAE decode
-    /// fits the free memory after the DiT's streaming window and a fixed reserve.</summary>
-    /// <remarks>The decode runs untiled, so its working set grows with the area. A large default target on a small card would
-    /// otherwise fail partway through the restore. The fitted area is logged, and the returned frames carry the size used.</remarks>
-    private long FitTargetArea(SeedVr2RestoreOptions options, int frameCount)
+    private long FitTargetArea(SeedVr2RestoreOptions options, int frameCount, int width, int height)
     {
-        const long ReserveBytes = 1536L * 1024 * 1024;
-        int chunk = Math.Min(SeedVr2Preprocess.PaddedFrameCount(Math.Max(options.ClipFrames, 1)), SeedVr2Preprocess.PaddedFrameCount(frameCount));
-        long pixelFrames = chunk;
-        long perPixel = pixelFrames * BytesPerPixelFrame;
-        long fixedBytes = 384L * 1024 * 1024;
-
+        if (!Backend.Device.IsGpu) return options.TargetArea;
         Backend.TrimMemoryPool();
-        long total = Backend.GetVramInfo().TotalBytes;
-        if (total <= 0)
+        long free = Backend.FreeMemoryBytes();
+        if (free < 0 || Backend.GetVramInfo().TotalBytes <= 0)
         {
+            Logs.Warning($"SeedVR2 cannot check untiled decode memory on {Backend.Device}. Keeping the requested area.");
             return options.TargetArea;
         }
-        long free = Backend.FreeMemoryBytes();
-        long usable = free - ReserveBytes - fixedBytes;
-        long maxPixels = Math.Max(usable / perPixel, 256L * 256);
-        long requested = options.TargetArea;
-        if (requested <= maxPixels)
-            return requested;
+        long target = SelectArea(options, frameCount, width, height, _decoder.Config.ActivationDType == DType.BF16,
+            free, Backend.DeviceKey);
+        if (target != options.TargetArea)
+        {
+            SeedVr2Preprocess.FrameSize fitted = SeedVr2Preprocess.Geometry(width, height, target);
+            Logs.Warning($"SeedVR2 reduced the automatic restore area to {fitted.CropW} by {fitted.CropH}. "
+                + $"Untiled decode has {free / 1048576.0:N1} MiB free on {Backend.Device}.");
+        }
+        return target;
+    }
 
-        Logs.Warning($"SeedVR2 restore target {requested} px needs ~{(requested * perPixel + fixedBytes) >> 20} MB to decode untiled, " +
-            $"and {free >> 20} MB is free; restoring at {maxPixels} px instead.");
-        return maxPixels;
+    /// <summary>The untiled VAE works on a divisible crop and a padded chunk. Check total capacity before
+    /// replacing another pipeline, then live free bytes once this pipeline owns its weights.</summary>
+    internal static long SelectArea(SeedVr2RestoreOptions options, int frameCount, int width, int height, bool bf16,
+        long available, string device)
+    {
+        const long fixedBytes = (1536L + 384) << 20;
+        long perPixel = options.ChunkLength(frameCount) * (bf16 ? BytesPerPixelFrameBf16 : BytesPerPixelFrameF32);
+        long Required(long area)
+        {
+            SeedVr2Preprocess.FrameSize shape = SeedVr2Preprocess.Geometry(width, height, area);
+            return checked(fixedBytes + perPixel * shape.CropW * shape.CropH);
+        }
+        long requested = options.TargetArea;
+        SeedVr2Preprocess.FrameSize full = SeedVr2Preprocess.Geometry(width, height, requested);
+        if (full.CropW == 0 || full.CropH == 0)
+            throw new ArgumentException("The SeedVR2 target is too small for a 16 by 16 crop at this aspect ratio.");
+        long requestedBytes = Required(requested);
+        if (requestedBytes <= available) return requested;
+
+        // Find the largest area whose actual crop fits. A zero-width crop can never be a fallback.
+        long low = 0, high = requested;
+        while (high - low > 1)
+        {
+            long mid = low + (high - low) / 2;
+            if (Required(mid) <= available) low = mid;
+            else high = mid;
+        }
+        const long minimumAutoArea = 256L * 256;
+        if (options.AutomaticTarget && low >= minimumAutoArea)
+        {
+            SeedVr2Preprocess.FrameSize fitted = SeedVr2Preprocess.Geometry(width, height, low);
+            if (fitted.CropH != 0 && fitted.CropW != 0) return low;
+        }
+
+        long need = requestedBytes;
+        if (options.AutomaticTarget && low < minimumAutoArea)
+        {
+            SeedVr2Preprocess.FrameSize smallest = SeedVr2Preprocess.Geometry(width, height, minimumAutoArea);
+            if (smallest.CropH > 0 && smallest.CropW > 0)
+            {
+                need = Required(minimumAutoArea);
+                full = smallest;
+            }
+        }
+        throw new OutOfVramException($"SeedVR2 untiled decode of {full.CropW} by {full.CropH} on {device} "
+            + $"needs about {need / 1048576.0:N1} MiB including headroom. {available / 1048576.0:N1} MiB available. "
+            + $"Free {Math.Ceiling((need - available) / 1048576.0):N0} MiB to keep this target.");
     }
 
     /// <summary>The per-pixel figure for the activation dtype the VAE actually runs at.</summary>
@@ -223,13 +265,83 @@ public sealed class SeedVr2RestorePipeline : DiffusionPipelineBase
         return pixelFrames * pixels * BytesPerPixelFrame + 384L * 1024 * 1024;
     }
 
+    /// <summary>One chunk's intermediate tensors and weight transfers. Release the intermediates at their
+    /// original phase boundaries. Anything still owned on failure must go before the next fit check.</summary>
+    internal sealed class ChunkResources(IBackend backend) : IDisposable
+    {
+        private readonly List<Tensor> _live = new(8);
+
+        internal Tensor Own(Tensor tensor)
+        {
+            _live.Add(tensor);
+            return tensor;
+        }
+
+        internal (Tensor Mean, Tensor LogVar) Own((Tensor Mean, Tensor LogVar) pair) =>
+            (Own(pair.Mean), Own(pair.LogVar));
+
+        internal void Release(Tensor tensor)
+        {
+            _live.Remove(tensor);
+            tensor.Dispose();
+        }
+
+        /// <summary>A partial preload and a failed forward both need synchronization and release. Unhook
+        /// any streaming window before freeing the resident weights. Always preserve the first failure.</summary>
+        internal T Run<T>(Func<IEnumerable<Tensor>> weights, Func<T> forward, BlockStreamingOptions? streaming = null)
+        {
+            BlockStreamingScope? stream = null;
+            ExceptionDispatchInfo? failure = null;
+            T result = default!;
+            try
+            {
+                if (streaming is null) backend.PreloadWeights(weights());
+                else stream = BlockStreamingScope.Open(streaming);
+                result = forward();
+            }
+            catch (Exception error)
+            {
+                failure = ExceptionDispatchInfo.Capture(error);
+            }
+            Attempt(backend.Sync);
+            if (stream is not null)
+            {
+                if (failure is null) Attempt(stream.EndStep);
+                Attempt(stream.Dispose);
+            }
+            Attempt(() => backend.FreeWeights(weights()));
+            Attempt(backend.TrimMemoryPool);
+            failure?.Throw();
+            return result;
+
+            void Attempt(Action action)
+            {
+                try { action(); }
+                catch (Exception error) { failure ??= ExceptionDispatchInfo.Capture(error); }
+            }
+        }
+
+        /// <summary>Successful chunks released each tensor already. A failed chunk must not lose its
+        /// original error if a tensor's device cleanup callback also fails.</summary>
+        public void Dispose()
+        {
+            for (int i = _live.Count - 1; i >= 0; i--)
+            {
+                try { _live[i].Dispose(); }
+                catch (Exception error) { Logs.Warning($"SeedVR2 intermediate release failed: {error.Message}"); }
+            }
+            _live.Clear();
+        }
+    }
+
     private float[] RestoreChunk(SeedVr2Preprocess.Result pre, int begin, int len,
         SeedVr2RestoreOptions options, int chunkIndex)
     {
         int h = pre.Height, w = pre.Width;
         float scaling = _decoder.Config.ScalingFactor;
 
-        Tensor pixels = new Tensor(new TensorShape([1L, 3, len, h, w]), DType.F32);
+        using ChunkResources chunkResources = new(Backend);
+        Tensor pixels = chunkResources.Own(new Tensor(new TensorShape([1L, 3, len, h, w]), DType.F32));
         Span<float> px = pixels.AsSpan<float>();
         for (int c = 0; c < 3; c++)
             pre.Data.AsSpan((int)(((long)c * pre.Frames + begin) * h * w), len * h * w)
@@ -240,12 +352,9 @@ public sealed class SeedVr2RestorePipeline : DiffusionPipelineBase
         // all three resident at 960×540-area peaked 23.98 GB for a ~0% wall win (uploads are not the
         // bottleneck; the DiT's rope/index/mod constants persist across chunks separately).
         long tEnc = Environment.TickCount64;
-        Backend.PreloadWeights(_encoder.EnumerateWeights());
-        (Tensor mean, Tensor logvar) = _encoder.Encode(Backend, pixels);
-        Backend.Sync();
-        Backend.FreeWeights(_encoder.EnumerateWeights());
-        Backend.TrimMemoryPool();
-        pixels.Dispose();
+        (Tensor mean, Tensor logvar) = chunkResources.Run(_encoder.EnumerateWeights,
+            () => chunkResources.Own(_encoder.Encode(Backend, pixels)));
+        chunkResources.Release(pixels);
         tEnc = Environment.TickCount64 - tEnc;
 
         int lt = (int)mean.Shape[2], lh = (int)mean.Shape[3], lw = (int)mean.Shape[4];
@@ -253,14 +362,14 @@ public sealed class SeedVr2RestorePipeline : DiffusionPipelineBase
         const int C = 16;
 
         // Posterior sample (use_sample: True) then ×scaling, laid out channels-last [t',h',w',16].
-        Tensor noiseA = NoiseHook?.Invoke("posterior", chunkIndex, new TensorShape(cells, C))
-            ?? SeedGenerator.CreateNoise(new TensorShape(cells, C), options.Seed * 977 + chunkIndex * 131);
-        Tensor noiseB = NoiseHook?.Invoke("init", chunkIndex, new TensorShape(cells, C))
-            ?? SeedGenerator.CreateNoise(new TensorShape(cells, C), options.Seed * 977 + chunkIndex * 131 + 7);
+        Tensor noiseA = chunkResources.Own(NoiseHook?.Invoke("posterior", chunkIndex, new TensorShape(cells, C))
+            ?? SeedGenerator.CreateNoise(new TensorShape(cells, C), options.Seed * 977 + chunkIndex * 131));
+        Tensor noiseB = chunkResources.Own(NoiseHook?.Invoke("init", chunkIndex, new TensorShape(cells, C))
+            ?? SeedGenerator.CreateNoise(new TensorShape(cells, C), options.Seed * 977 + chunkIndex * 131 + 7));
         ReadOnlySpan<float> m = mean.AsSpan<float>(), lv = logvar.AsSpan<float>();
         ReadOnlySpan<float> epsA = noiseA.AsSpan<float>(), initNoise = noiseB.AsSpan<float>();
 
-        Tensor ditIn = new Tensor(new TensorShape([(long)lt, lh, lw, 33]), DType.F32);
+        Tensor ditIn = chunkResources.Own(new Tensor(new TensorShape([(long)lt, lh, lw, 33]), DType.F32));
         Span<float> di = ditIn.AsSpan<float>();
         for (int cell = 0; cell < cells; cell++)
         {
@@ -275,32 +384,27 @@ public sealed class SeedVr2RestorePipeline : DiffusionPipelineBase
             }
             di[cell * 33 + 32] = 1f;
         }
-        mean.Dispose(); logvar.Dispose(); noiseA.Dispose();
+        chunkResources.Release(mean);
+        chunkResources.Release(logvar);
+        chunkResources.Release(noiseA);
 
         long tDit = Environment.TickCount64;
         // The DiT runs through the shared streaming scope: when the VRAM policy says it does not fit, each layer is made
         // resident just before it runs and evicted after, so a card too small for the whole model still restores. When it
         // fits, the scope preloads everything, which is the old full-residency path.
-        Tensor v;
-        using (BlockStreamingScope stream = BlockStreamingScope.Open(new BlockStreamingOptions
+        Tensor v = chunkResources.Run(_dit.EnumerateWeights,
+            () => chunkResources.Own(_dit.Forward(Backend, ditIn, _posEmb, Timestep)), new BlockStreamingOptions
         {
             Backend = Backend,
             Denoiser = _dit,
             ModelName = "SeedVR2",
             HeadroomBytes = DitActivationReserveBytes(lt, lh, lw),
-        }))
-        {
-            v = _dit.Forward(Backend, ditIn, _posEmb, Timestep);
-            Backend.Sync();
-            stream.EndStep();
-        }
-        Backend.FreeWeights(_dit.EnumerateWeights());
-        Backend.TrimMemoryPool();
-        ditIn.Dispose();
+        });
+        chunkResources.Release(ditIn);
         tDit = Environment.TickCount64 - tDit;
 
         // One Euler step from σ=1: x₀ = x_t − v with x_t = the init noise; then ÷scaling, channels-first.
-        Tensor latent = new Tensor(new TensorShape([1L, C, lt, lh, lw]), DType.F32);
+        Tensor latent = chunkResources.Own(new Tensor(new TensorShape([1L, C, lt, lh, lw]), DType.F32));
         Span<float> ls = latent.AsSpan<float>();
         ReadOnlySpan<float> vs = v.AsSpan<float>();
         for (int cell = 0; cell < cells; cell++)
@@ -309,17 +413,15 @@ public sealed class SeedVr2RestorePipeline : DiffusionPipelineBase
             for (int c = 0; c < C; c++)
                 ls[(c * lt + t0) * lh * lw + rem] = (initNoise[cell * C + c] - vs[cell * C + c]) / scaling;
         }
-        v.Dispose(); noiseB.Dispose();
+        chunkResources.Release(v);
+        chunkResources.Release(noiseB);
 
         long tDec = Environment.TickCount64;
-        Backend.PreloadWeights(_decoder.EnumerateWeights());
-        Tensor decoded = _decoder.Decode(Backend, latent);
-        Backend.Sync();
-        Backend.FreeWeights(_decoder.EnumerateWeights());
-        Backend.TrimMemoryPool();
-        latent.Dispose();
+        Tensor decoded = chunkResources.Run(_decoder.EnumerateWeights,
+            () => chunkResources.Own(_decoder.Decode(Backend, latent)));
+        chunkResources.Release(latent);
         float[] chunk = decoded.AsSpan<float>().ToArray();
-        decoded.Dispose();
+        chunkResources.Release(decoded);
         tDec = Environment.TickCount64 - tDec;
         Logs.Debug($"SeedVR2 chunk {chunkIndex} ({len}f): encode {tEnc} ms, dit {tDit} ms, decode {tDec} ms");
         return chunk;

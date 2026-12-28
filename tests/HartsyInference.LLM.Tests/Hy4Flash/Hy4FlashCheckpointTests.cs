@@ -1,7 +1,12 @@
+using System.Diagnostics;
 using System.Text.Json;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Hy4Flash;
+using HartsyInference.ModelAssets.Tokenizers;
+using HartsyInference.Tests;
+using HartsyInference.ModelAssets.SafeTensors;
 using Xunit.Abstractions;
 
 namespace HartsyInference.LLM.Tests.Hy4Flash;
@@ -10,6 +15,41 @@ namespace HartsyInference.LLM.Tests.Hy4Flash;
 /// F32 twin, the values it decodes to. The FP8 model is not compared with the unquantized HF dump, which differs by quantization error.</summary>
 public sealed class Hy4FlashCheckpointTests(ITestOutputHelper output)
 {
+    // Both Hy4.1 repositories have the same tokenizer blob. IDs from Hugging Face tokenizers with no special-token insertion.
+    [RealWeightsFact("HARTSY_HY41_TOKENIZER")]
+    [Trait("Category", "Integration")]
+    public void ReleasedTokenizer_MatchesMultilingualIds()
+    {
+        string directory = Path.GetDirectoryName(Environment.GetEnvironmentVariable("HARTSY_HY41_TOKENIZER"))!;
+        (string? bos, string? eos) = HfChatAssets.SpecialTokenLiterals(directory);
+        ILlmTokenizer tokenizer = HfChatAssets.LoadTokenizer(directory, [120025], bos, eos);
+        Assert.Equal(120000, tokenizer.BosId);
+        Assert.Equal(120025, tokenizer.EosId);
+        Assert.Equal([802, 5466, 19405, 63357, 13], tokenizer.Encode("The quick brown fox.", false));
+        Assert.Equal([63820, 7227, 1935, 298, 32468, 8853, 2252, 320], tokenizer.Encode("水面倒影，橙色的球。", false));
+        Assert.Equal([12433, 256, 6636, 5283, 36451, 98], tokenizer.Encode("Hello  123!\n🎥", false));
+    }
+
+    // First 4099 BF16 rows of the released lm_head, in a single shard with vocab_size reduced to match.
+    // Two inputs exercise the destination row stride across the full tile and the three-row tail.
+    [RealWeightsFact("HARTSY_HY41_HEAD_SLICE")]
+    [Trait("Category", "Integration")]
+    public void ReleasedHeadSlice_ProjectsBothSidesOfTileBoundary()
+    {
+        string directory = Path.GetDirectoryName(Environment.GetEnvironmentVariable("HARTSY_HY41_HEAD_SLICE"))!;
+        using Hy4FlashCheckpoint checkpoint = Hy4FlashCheckpoint.Open(directory);
+        using CpuBackend backend = new();
+        float[] input = [.. Enumerable.Range(0, 6144).Select(static i => (i * 187 % 257 - 128) / 64f)];
+        Stopwatch timer = Stopwatch.StartNew();
+        float[] actual = checkpoint.ProjectHead(backend, input, 2);
+        timer.Stop();
+        int[] indices = [0, 4095, 4096, 4097, 4098];
+        float[] numpy = [1.5395687f, -1.9889321f, 2.2072392f, -2.8808715f, -0.36156058f, 0.02220464f, 2.4566894f, -2.388873f, 1.9641664f, -1.234765f];
+        for (int i = 0; i < numpy.Length; i++)
+            Assert.InRange(Math.Abs(actual[i / 5 * 4099 + indices[i % 5]] - numpy[i]), 0f, 1e-5f);
+        output.WriteLine($"Two 4099-row projections in {timer.Elapsed.TotalMilliseconds:F2} ms. Tile boundary {actual[4095]}, {actual[4096]}.");
+    }
+
     private static string DataDir
     {
         get
@@ -74,6 +114,49 @@ public sealed class Hy4FlashCheckpointTests(ITestOutputHelper output)
         byte[] codes = new byte[130 * 150];
         float[] scale = new float[3];
         Assert.Throws<InvalidDataException>(() => Hy4FlashCheckpoint.DequantizeStack(codes, [1, 130, 150], scale, new float[codes.Length]));
+    }
+
+    [Theory]
+    [InlineData(".")]
+    [InlineData("fp8")]
+    public void ExpertRead_EqualsTheCorrespondingMatrixWithinTheStack(string variant)
+    {
+        using Hy4FlashCheckpoint source = Hy4FlashCheckpoint.Open(Path.Combine(DataDir, variant));
+        const string name = "model.layers.1.mlp.experts.down_proj";
+        using Tensor stack = source.Read(name), second = source.ReadExpert(name, 1);
+        int size = (int)second.ElementCount;
+        Assert.True(second.AsReadOnlySpan<float>().SequenceEqual(stack.AsReadOnlySpan<float>().Slice(size, size)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => source.ReadExpert(name, -1));
+    }
+
+    [Fact]
+    public void PackedExpert_UsesTheMatchingScaleGroupRowAndExpert()
+    {
+        string dir = Directory.CreateTempSubdirectory("hy41-groups").FullName;
+        try
+        {
+            File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Hy4Flash", "v41-int4.config.json"), Path.Combine(dir, "config.json"));
+            const string key = "model.layers.1.mlp.experts.down_proj";
+            using Tensor codes = new(new TensorShape(2, 2, 17), DType.I32);
+            using Tensor scales = new(new TensorShape(2, 2, 2), DType.BF16);
+            codes.AsSpan<int>().Clear();
+            codes.AsSpan<int>()[34..].Fill(unchecked((int)0xF9873210));
+            for (int i = 0; i < 8; i++) scales.AsSpan<ushort>()[i] = TensorCasts.F32ToBf16Bits(i + 1);
+            SafeTensorsWriter.Save(Path.Combine(dir, "w.safetensors"), new Dictionary<string, Tensor>
+            {
+                [key + "_packed"] = codes,
+                [key + "_scale"] = scales,
+            });
+            using Hy4FlashCheckpoint checkpoint = Hy4FlashCheckpoint.Open(dir);
+            using Tensor matrix = checkpoint.ReadExpert(key, 1);
+            float[] nibble = [-8, -7, -6, -5, -1, 0, 1, 7];
+            for (int i = 0; i < 272; i++)
+                Assert.Equal(nibble[i % 8] * (5 + 2 * (i / 136) + i % 136 / 128), matrix.AsReadOnlySpan<float>()[i]);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
     }
 
     [Fact]

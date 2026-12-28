@@ -1,6 +1,7 @@
 using HartsyInference.Audio.Io;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Engine.Planning.Memory;
 
 namespace HartsyInference.Engine.Requests;
 
@@ -219,6 +220,10 @@ public sealed record MusicRequest
 
     /// <summary>How the WAV in the result stores its samples; null is 16-bit PCM. Every family honours it, so it is never reported as an ignored input.</summary>
     public WavSampleFormat? WavFormat { get; init; }
+
+    /// <summary>Memory and retention restrictions for this music or score request, including any
+    /// cover transcription. The request may narrow the engine policy. The primary device stays fixed.</summary>
+    public MemoryPolicy? Memory { get; init; }
 
     /// <summary>Per-request VRAM lever overrides; null follows the backend's policy.</summary>
     public VramOverrides? Vram { get; init; }

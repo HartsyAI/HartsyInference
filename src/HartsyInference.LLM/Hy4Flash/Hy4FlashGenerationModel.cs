@@ -15,9 +15,11 @@ public sealed class Hy4FlashGenerationModel : HostReplayGenerationModel
     /// <param name="maxTokens">The longest sequence the model was loaded for.</param>
     public Hy4FlashGenerationModel(Hy4FlashModel model, IBackend outputBackend, int maxTokens)
         : base("Hy4 Flash", Required(model, nameof(model)).Config.VocabSize, model.Config.HiddenSize, model.Config.NumHiddenLayers,
-            outputBackend, maxTokens, "Hy4 Flash", "The Hy4 Flash text path takes text tokens only; image input runs through the vision path.", batchDecode: true)
+            outputBackend, maxTokens, "Hy4 Flash", "The Hy4 Flash text path takes text tokens only; image input runs through the vision path.",
+            batchDecode: !model.Streaming)
     {
         _model = model;
+        if (model.Streaming) Capabilities = Capabilities with { CanSkipFinalForward = true };
     }
 
     /// <summary>The per-position state every layer keeps (latent row and indexer key), for <paramref name="contextTokens"/> positions. The Engram token history (one int per position) is not counted.</summary>
@@ -31,9 +33,18 @@ public sealed class Hy4FlashGenerationModel : HostReplayGenerationModel
     /// <inheritdoc />
     protected override HostReplaySequenceState CreateReplayState(int capacity)
     {
-        Hy4FlashSequenceState caches = _model.CreateState();
+        Hy4FlashSequenceState caches = _model.CreateState(capacity);
         return new HostReplaySequenceState(capacity, _model.Config.HiddenSize,
-            (ids, hidden) => _model.ForwardHidden(ids, caches, allRows: true).AsSpan().CopyTo(hidden),
+            (ids, hidden) =>
+            {
+                int chunk = _model.Streaming ? Hy4FlashStreamingProfile.PrefillRows : Math.Max(1, ids.Length);
+                for (int start = 0; start < ids.Length; start += chunk)
+                {
+                    int count = Math.Min(chunk, ids.Length - start);
+                    float[] chunkHidden = _model.ForwardHidden(ids.Slice(start, count), caches, allRows: true);
+                    chunkHidden.AsSpan().CopyTo(hidden[(start * _model.Config.HiddenSize)..]);
+                }
+            },
             caches.Reset, caches.Dispose);
     }
 

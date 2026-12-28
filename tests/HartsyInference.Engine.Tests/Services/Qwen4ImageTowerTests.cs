@@ -7,6 +7,8 @@ using HartsyInference.Core.Moe;
 using HartsyInference.Core.Moe.Residency;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Multimodal;
 using HartsyInference.LLM.Qwen4;
@@ -97,6 +99,34 @@ public sealed class Qwen4ImageTowerTests : IDisposable
 
         Assert.Same(stage1, tower.ResidentOn);
         Assert.Empty(guard1.FreedWeights);
+
+        TextDeviceSlot warm = new()
+        {
+            LoadedPath = "warm.gguf", Qwen4Tower = tower,
+            PlannedPlacement = new(TextPlacementMode.Gpu, true, ["cuda:1"], 0, Gib, 20 * Gib, "resident"),
+        };
+        MemoryPolicy cap = new() { VramLimit = "4GiB" };
+        TextRequest text = new() { Messages = [new() { Role = TextRole.User, Content = "text" }], Memory = cap };
+        string? Validate(TextRequest request) => GgufRouteAdmission.Validate("warm.gguf", "qwen4exp", "cuda:1", [], 1, request, warm);
+        Assert.Null(Validate(text));
+        Assert.Same(stage1, tower.ResidentOn);
+        Assert.Throws<NotSupportedException>(() => Validate(text with { Memory = cap with { RamLimit = "8GiB" } }));
+        Assert.Throws<NotSupportedException>(() => Validate(text with { Memory = cap with { PinnedRamLimit = "1GiB" } }));
+        Assert.Throws<NotSupportedException>(() => Validate(text with
+        {
+            Messages = [new() { Role = TextRole.User, Content = "describe", Images = [new() { Width = 1, Height = 1, Rgb = [1, 2, 3] }] }],
+        }));
+
+        // A later VRAM-capped text request can return the owned tower immediately, even with no
+        // reservation from expert storage. A second release does not touch any other weights.
+        tower.ReleaseForCappedText();
+        Assert.Null(tower.ResidentOn);
+        Assert.Null(Validate(text));
+        Assert.Throws<NotSupportedException>(() => Validate(text with { Memory = cap with { RamLimit = "8GiB" } }));
+        Assert.NotEmpty(guard1.FreedWeights);
+        int released = guard1.FreedWeights.Count;
+        tower.ReleaseForCappedText();
+        Assert.Equal(released, guard1.FreedWeights.Count);
     }
 
     /// <summary>An upload that fails part way is released: the tower is not left resident, every tensor that went up is among the weights freed, and

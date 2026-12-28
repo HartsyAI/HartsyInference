@@ -22,6 +22,11 @@ public sealed class Qwen35VlGenerator
         _model = model; _tok = tok; _vision = vision; _backend = backend;
     }
 
+    /// <summary>Tokenizes both sides of the image splice for generation and context planning.</summary>
+    public static (int[] Before, int[] After) PromptParts(ILlmTokenizer tokenizer, string question, string turnTail) =>
+        (tokenizer.Encode("<|im_start|>user\n<|vision_start|>", addSpecial: true),
+            tokenizer.Encode($"<|vision_end|>{question}{turnTail}", addSpecial: true));
+
     /// <summary>Generates an answer about <paramref name="pixelValues"/>. The image's merged grid is read from those pixels via the Qwen3-VL tower
     /// (<see cref="Qwen3VlEncoder.MergedGrid"/>), never inferred from the token count: a 2×8 grid and a 4×4 grid both hold 16 tokens.</summary>
     public unsafe VisionGeneration Generate(Tensor pixelValues, string question, int maxTokens = 64, SamplingOptions? sampling = null,
@@ -42,9 +47,7 @@ public sealed class Qwen35VlGenerator
         int imgTokens = (int)imageEmbeds.Shape[1];
         // 2. Qwen-VL ChatML wrapping (same token layout as qwen25vl):
         //    "<|im_start|>user\n<|vision_start|> [image] <|vision_end|>{q}<|im_end|>\n<|im_start|>assistant\n"
-        int[] pre = _tok.Encode("<|im_start|>user\n<|vision_start|>", addSpecial: true);
-        // The turn tail is the loaded template's own rendering after the user content (see JinjaChatTemplate.TurnTailAfterUser).
-        int[] post = _tok.Encode($"<|vision_end|>{question}{turnTail}", addSpecial: true);
+        (int[] pre, int[] post) = PromptParts(_tok, question, turnTail);
         int seqLen = pre.Length + imgTokens + post.Length;
         Logs.Info($"[Qwen35VlGenerator] image grid MRopeImageGrid {{ T = {grid.T}, H = {grid.H}, W = {grid.W}, Tokens = {grid.Tokens} }}; prompt {seqLen} tokens; max new tokens {maxTokens}; reasoning open {ReasoningOpen(turnTail)}.");
 

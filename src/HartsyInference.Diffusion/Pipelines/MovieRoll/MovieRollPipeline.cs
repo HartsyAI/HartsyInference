@@ -30,6 +30,9 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
     /// <summary>Called with each forward's window and per-frame timesteps (see <see cref="MovieRollSampler.WindowObserver"/>); null does nothing.</summary>
     public Action<Tensor, float[]>? WindowObserver { get; init; }
 
+    /// <summary>The engine can also observe pressure on the physical card behind a process budget.</summary>
+    internal Func<IBackend, long, long>? ConstrainFree { get; init; }
+
     /// <summary>The largest single decoder activation the VAE decode may hold, in bytes: the decode runs in as few latent-frame chunks as keep the last
     /// level's activation under it (a whole-clip decode when the clip fits). Measured on the RTX 3060 (released VAE, 17 frames at 480x272, whole-card peak):
     /// whole clip 7,990 MiB and 42.5 s, chunks of two latent frames 8,929 MiB and 16.6 s, chunks of one 7,123 MiB and 13.9 s; the second size crosses the
@@ -152,51 +155,52 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         }
     }
 
-    /// <summary>The decode's live activations as a multiple of the largest one (one latent frame's last level): the decoder holds many at once (a resnet's input, its conv outputs, the norms, the
-    /// residual, the level before). Measured on 2026-12-03 with the engine's own allocator accounting (RTX 3060, real decoder, a 3-latent-frame decode): the pool-used peak was 16.1 times the
-    /// largest activation at 480x272 chunk 1 (4,098 MiB over 255 MiB), 14.6 at chunk 2 and 14.2 at 640x384 chunk 1 (6,816 MiB over 480 MiB): 14.2 to 16.1, and it did not grow with the chunk on
-    /// that decode, so 16 is the figure used (the chunk the pipeline picks is 1 from 480x272 up). An earlier 11 came from a whole-card reading at 864x480 chunk 2 on a 4090 (about 10.9 times the
-    /// chunk's activations, 21.6 GiB held with the pool's reserve counted), a different base: it stays as the evidence that chunk 2 does not fit a 24 GB card at 864x480, and the pipeline
-    /// does not pick it. The guard compares the device's TOTAL memory: there is no process-budget API to read here (the engine only detects, after the fact, that Windows is paging, and says so
-    /// in its log), so on a Windows card the process gets about two thirds of the total and a clip that passes can still page: a 640x384 decode on a 12 GiB card passed this arithmetic
-    /// (11 GiB of 12) and took 1,262 s.</summary>
-    internal const int DecodeLiveActivationMultiple = 16;
-
-    /// <summary>The device bytes a decode at this latent grid needs: the decoder's weights plus <see cref="DecodeLiveActivationMultiple"/> largest activations of the chunk the pipeline picks.</summary>
-    internal static long DecodeDeviceBytes(long decoderWeightBytes, long activationBytesPerLatentFrame, int chunkFrames) =>
-        decoderWeightBytes + DecodeLiveActivationMultiple * activationBytesPerLatentFrame * chunkFrames;
-
-    /// <summary>Why a decode at <paramref name="width"/> x <paramref name="height"/> cannot run on a device of <paramref name="totalDeviceBytes"/>, or null when it can or when the
-    /// device reports no memory (the CPU backend, an unreadable device). Compared with the device's total, not its free memory: a driver may page the rest, and what is free now says
-    /// little about what is free once the DiT is freed, so only a clip that cannot fit even an empty card is refused.</summary>
-    internal static string? DecodeRefusal(long decoderWeightBytes, long activationBytesPerLatentFrame, int chunkFrames, long totalDeviceBytes, int width, int height)
+    private (long Total, long Resident) DecoderWeights(bool checkResidency)
     {
-        if (totalDeviceBytes <= 0) return null;
-        long need = DecodeDeviceBytes(decoderWeightBytes, activationBytesPerLatentFrame, chunkFrames);
-        if (need <= totalDeviceBytes) return null;
-        // The largest area that fits, at this clip's aspect ratio and in multiples of 16: weights + multiple x (bytes per output pixel) x pixels <= total.
-        double bytesPerPixel = activationBytesPerLatentFrame / (double)Math.Max(1L, (long)width * height);
-        double maxPixels = Math.Max(0, totalDeviceBytes - decoderWeightBytes) / (DecodeLiveActivationMultiple * bytesPerPixel);
-        double scale = Math.Sqrt(maxPixels / ((double)width * height));
-        int exampleWidth = Math.Max(16, (int)(width * scale) / 16 * 16), exampleHeight = Math.Max(16, (int)(height * scale) / 16 * 16);
-        return $"MovieRoll cannot decode a {width}x{height} clip on this device: the decode needs about {need >> 20} MiB (the VAE decoder's {decoderWeightBytes >> 20} MiB of weights "
-            + $"plus about {DecodeLiveActivationMultiple} times the largest activation of one latent frame, {activationBytesPerLatentFrame >> 20} MiB at this size) and the device has "
-            + $"{totalDeviceBytes >> 20} MiB. The largest size it decodes is about {maxPixels / 1e6:F1} megapixels, for example {exampleWidth}x{exampleHeight} at this aspect ratio. "
-            + "Request a smaller size.";
+        long total = 0, resident = 0;
+        foreach (Tensor weight in _vae.EnumerateWeights())
+        {
+            long bytes = weight.DType.ComputeByteCount(weight.ElementCount);
+            total = checked(total + bytes);
+            if (checkResidency && Backend.IsWeightResident(weight)) resident = checked(resident + bytes);
+        }
+        return (total, resident);
     }
 
-    /// <summary>Refuses, before any text encoding or sampling, a clip whose decode cannot fit the device (see <see cref="DecodeRefusal"/>); a request that would otherwise sample for minutes
-    /// and fail at the end fails in seconds. Does nothing on a backend that reports no device memory.</summary>
-    public void RequireDecodeFits(int latentHeight, int latentWidth)
+    /// <summary>Recheck after the denoiser and its cache have drained and before uploading the VAE.</summary>
+    private MovieRollDecodeLease PlanDecodeChunk(int height, int width, int frames, MovieRollSamplerOptions options, out long resident)
     {
-        long total = Backend.GetVramInfo().TotalBytes;
+        resident = 0;
+        int preferred = Math.Min(frames, _vae.ChunkFramesFor(height, width, DecodeActivationBytes));
+        if (!Backend.Device.IsGpu) return new(preferred);
+        DeviceMemoryUsage usage = Backend.GetDeviceMemoryUsage();
+        if (ConstrainFree is not null) usage = usage with { FreeBytes = ConstrainFree(Backend, usage.FreeBytes) };
+        long reserve = VramPolicyRegistry.Resolve(Backend).HeadroomBytes ?? 0;
+        if (MovieRollDecodePlan.LiveRoom(usage, reserve, options.DecodeLimitBytes) is not long room)
+        {
+            Logs.Warning($"[MovieRoll] Free VRAM is unknown on {Backend.DeviceKey}. Decoding one latent frame at a time.");
+            return new(1);
+        }
+        (long total, resident) = DecoderWeights(checkResidency: true);
+        MovieRollDecodePlan plan = MovieRollDecodePlan.For(_vae, total, height, width, frames).Limit(options.DecodeLimitBytes, resident);
+        return options.ReserveDecode?.Invoke(plan, room) ?? new MovieRollDecodeLease(plan.RequireChunk(room, Backend.DeviceKey));
+    }
+
+    /// <summary>Checks the minimum decode at this resolution. Generation additionally accounts for the actual clip length.</summary>
+    public void RequireDecodeFits(int latentHeight, int latentWidth) => RequireDecodeFits(latentHeight, latentWidth, null);
+
+    internal void RequireDecodeFits(int latentHeight, int latentWidth, MovieRollSamplerOptions? options)
+    {
+        int frames = options?.OutputLatentFrames ?? 1;
+        // Splitting the temporal convolution never shortens the keys visible to the last query.
+        HunyuanVideo15VaeShuffle.RequireFrameAttention(_vae.Config.BlockOutChannels[^1], frames, checked(latentHeight * latentWidth));
+        (long free, long total) = Backend.GetVramInfo();
+        if (!Backend.Device.IsGpu && total <= 0) return;
+        long reserve = VramPolicyRegistry.Resolve(Backend).HeadroomBytes ?? 0;
+        MovieRollDecodePlan.RequireReadings(free, total, reserve, options?.DecodeLimitBytes);
         if (total <= 0) return;
-        long weights = 0;
-        foreach (Tensor weight in _vae.EnumerateWeights()) weights += weight.DType.ComputeByteCount(weight.ElementCount);
-        long perFrame = _vae.LargestActivationBytesPerLatentFrame(latentHeight, latentWidth);
-        int chunk = _vae.ChunkFramesFor(latentHeight, latentWidth, DecodeActivationBytes);
-        int compression = _vae.Config.SpatialCompression;
-        string? refusal = DecodeRefusal(weights, perFrame, chunk, total, latentWidth * compression, latentHeight * compression);
+        string? refusal = MovieRollDecodePlan.Refusal(_vae, DecoderWeights(checkResidency: false).Total, latentHeight, latentWidth,
+            frames, total, reserve, options?.DecodeLimitBytes);
         if (refusal is not null) throw new NotSupportedException(refusal);
     }
 
@@ -323,7 +327,7 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
         // the two, which this pipeline does not do yet, so it is refused rather than silently ignored.
         if (!ReferenceEquals(VaeBackend, Backend))
             throw new NotSupportedException("MovieRollPipeline decodes on the DiT backend only; a separate VaeBackend is not wired.");
-        RequireDecodeFits(latentHeight, latentWidth);
+        RequireDecodeFits(latentHeight, latentWidth, options);
         try
         {
             long sampleStart = Stopwatch.GetTimestamp();
@@ -344,12 +348,17 @@ public sealed class MovieRollPipeline : DiffusionPipelineBase
             using Tensor unscaled = new(latents.Shape, DType.F32);
             Backend.Scale(unscaled, latents, 1f / _vae.Config.ScalingFactor);
             // The decoder is placed for the decode and released after it even when vram.keepModels is on: re-uploading it is cheaper than holding it.
+            int height = (int)unscaled.Shape[3], width = (int)unscaled.Shape[4], count = (int)unscaled.Shape[2];
+            using MovieRollDecodeLease decode = PlanDecodeChunk(height, width, count, options, out long resident);
+            if (decode.Chunk < Math.Min(count, _vae.ChunkFramesFor(height, width, DecodeActivationBytes)))
+                Logs.Warning($"[MovieRoll] The VRAM budget limits VAE decode to {decode.Chunk} latent frames per chunk. Output length is unchanged.");
             _vaeResidency.Preload();
             try
             {
-                int chunk = _vae.ChunkFramesFor((int)unscaled.Shape[3], (int)unscaled.Shape[4], DecodeActivationBytes);
+                // A successful preload can still skip or evict weights. Retire only the observed gain.
+                decode.Uploaded?.Invoke(Math.Max(0, DecoderWeights(checkResidency: true).Resident - resident));
                 LogDeviceMemory("at the start of the decode (decoder weights placed)");
-                Tensor frames = Profiled(Backend, "decode", () => _vae.Decode(Backend, unscaled, chunk));
+                Tensor frames = Profiled(Backend, "decode", () => _vae.Decode(Backend, unscaled, decode.Chunk));
                 Backend.Sync();
                 Logs.Info($"[MovieRollPipeline] VAE decode took {Stopwatch.GetElapsedTime(decodeStart).TotalSeconds:F1} s.");
                 return frames;

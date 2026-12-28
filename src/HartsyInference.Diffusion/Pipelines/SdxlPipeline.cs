@@ -30,8 +30,7 @@ public sealed class SdxlPipeline : DiffusionPipelineBase
     private readonly VaeEncoder? _vaeEncoder;
     private readonly float _vaeScalingFactor;
 
-    /// <summary>Standard-profile residency (vram.keepModels): UNet weights stay GPU-resident across generations, skipping the per-generation free + ~2 s re-upload. SDXL's UNet (2.5 GB F16) + BF16 VAE + dual CLIP fit 24 GB together, so no evict-for-TE dance is needed.</summary>
-    private bool KeepModelsResident => VramLevers.KeepResident(Backend);
+    // Set only while the denoiser's device weights survive the transition to decode.
     private bool _unetResident;
 
     // Prompt-embedding cache: repeat prompts skip the whole dual-CLIP phase (~4.4 s/gen measured at
@@ -47,6 +46,47 @@ public sealed class SdxlPipeline : DiffusionPipelineBase
 
     /// <summary>The VAE decoder. Exposed for the same cross-pipeline-reuse reason as <see cref="VaeEncoder"/>.</summary>
     public VaeDecoder VaeDecoder => _vaeDecoder;
+
+    /// <summary>Whether the user explicitly requires the UNet to stay resident through decode. A policy lever
+    /// takes precedence over the request, run, host or settings-file value of vram.keepModels.</summary>
+    public static bool RequiresUnetRetention(VramPolicy policy) =>
+        VramLevers.KeepResident(policy)
+        && (policy.KeepResident == LeverState.On || KnobStore.SourceOf(EngineKnobs.KeepModels.Id) != "default");
+
+    /// <summary>Returns whether the UNet survives the phase transition and can skip its next preload.</summary>
+    internal static bool PrepareDecode(IBackend backend, IBackend vaeBackend, IEnumerable<Tensor> unetWeights,
+        VaeConfig config, IEnumerable<Tensor> decoderWeights, Tensor latent)
+    {
+        backend.Sync();
+        VramPolicy policy = VramPolicyRegistry.Resolve(backend);
+        if (!VramLevers.KeepResident(policy))
+        {
+            backend.FreeWeights(unetWeights);
+            return false;
+        }
+        if (RequiresUnetRetention(policy) || !backend.Device.IsGpu || backend.Device != vaeBackend.Device)
+            return true;
+
+        DType dtype = DtypeCastHelper.ActivationDtype(vaeBackend, decoderWeights);
+        long workspace = VaeDecoder.EstimateTiledDecodeBytes(config, (int)latent.Shape[2], (int)latent.Shape[3],
+            Math.Max(2, dtype.SizeInBytes), (int)latent.Shape[0]);
+        long free = vaeBackend.FreeMemoryBytes();
+        // Avoid querying the device cache tensor by tensor when even a cold decoder comfortably fits.
+        if (free >= checked(workspace + WeightBytes.Sum(decoderWeights))) return true;
+        // Only count missing uploads against live free bytes. A warm decoder can already own the entire weight set.
+        long need = checked(workspace + WeightBytes.Sum(decoderWeights.Where(weight => !vaeBackend.IsWeightResident(weight))));
+        if (free >= need) return true;
+
+        backend.TrimMemoryPool();
+        if (!ReferenceEquals(backend, vaeBackend)) vaeBackend.TrimMemoryPool();
+        free = vaeBackend.FreeMemoryBytes();
+        if (free >= need) return true;
+
+        Logs.Info($"[SDXL] Releasing the UNet before VAE decode. Estimated {need >> 20} MiB, {free >> 20} MiB free on {backend.Device}.");
+        backend.FreeWeights(unetWeights);
+        backend.TrimMemoryPool();
+        return false;
+    }
 
     /// <summary>Creates a new SDXL pipeline. Img2img is unavailable; use the overload accepting a <see cref="VaeEncoder"/> to enable it.</summary>
     public SdxlPipeline(IBackend backend, ClipTextEncoder clipL, ClipTextEncoder clipG, UNet unet, VaeDecoder vaeDecoder, float vaeScalingFactor = 0.13025f)
@@ -393,20 +433,10 @@ public sealed class SdxlPipeline : DiffusionPipelineBase
             clipGForRefiner.Dispose();
         }
 
-        // 6. VAE decode. Under vram.keepModels the UNet stays resident (2.5 GB F16 beside the
-        // VAE's banded-conv workspace fits 24 GB with ~14 GB headroom — measured peak 10.2 GB);
-        // otherwise free it to reclaim VRAM for the high-res VAE conv2d buffers. CLIP-L/CLIP-G were
-        // already released at the end of the text-encode phase above.
-        Backend.Sync();
-        if (KeepModelsResident)
-        {
-            _unetResident = true;
-        }
-        else
-        {
-            Backend.FreeWeights(_unet.EnumerateWeights());
-            _unetResident = false;
-        }
+        // 6. VAE decode. A single tile runs directly, so make room for it before handing over the latent.
+        _unetResident = false; // A failure partway through release must not skip the next preload.
+        _unetResident = PrepareDecode(Backend, VaeBackend, _unet.EnumerateWeights(), _vaeDecoder.Config,
+            _vaeDecoder.EnumerateWeights(), latent);
 
         // Pass the F32 denoise latent straight to DecodeTiled — it matches dtype to the VAE weights
         // internally (per-tile for the tiled path, once for the single-tile path). We deliberately do

@@ -108,6 +108,65 @@ FP8 layout: `quantization_config` sits **inside `text_config`** (`quant_method f
 `q_b_proj`, `linear_gate` (`*.weight_scale_inv`, BF16). `modules_to_not_convert` (744 entries) keeps embed, head, hc fns, indexers, q_a/kv_a/kv_b, shared experts, router, engram, ViT in BF16. The scales are **BF16**, not the F32 grids the
 engine's `Fp8BlockLinear` reads today: needs a BF16 grid reader. `hc_*`, `e_score_correction_bias`, sinks, the indexer pooling projections, key norm and `intra_group_ape` are F32 in both checkpoints; the router `mlp.gate.weight`, the Engram tables and the small Engram tensors are BF16; `lookup_table` is I32 (checked against the header inventories by `Hy4FlashWeightMap.Check`).
 
+### Hy4.1 Flash checkpoints
+
+Both [BF16](https://huggingface.co/tencent/Hy4.1-flash/tree/e08355106a4203e212bc512c809912a28d2509ff)
+and [INT4](https://huggingface.co/tencent/Hy4.1-flash-INT4/tree/511b3709fccd1889fbc2f5abb8b957fbdbaf1872) use the same
+backbone and chat template. Their 132-shard sets occupy 440,533,923,580 and 215,391,813,524 bytes respectively, including headers.
+The inventories under `Fixtures/Hy4Flash/v41*.tensors.json.gz` contain names, shapes, dtypes and byte counts from the headers.
+They cover 1,877 backbone keys in each variant plus 91 or 131 skipped speculative keys. INT4 adds 205 scale companions.
+
+The mixed profile lives in the root `quantization_config`. Layers 1–41 store gate/up and down as I32 `_packed` stacks with eight
+values per word. Each low-to-high nibble represents its unsigned value minus eight, following the
+[compressed-tensors unpacker](https://github.com/vllm-project/compressed-tensors/blob/c5128863a2cbd301f02905a0a5e7b241d78f9b38/src/compressed_tensors/compressors/pack_quantized/helpers.py).
+A BF16 `_scale` applies to 128 input columns per output row. For gate/up, the payload shape is `[512,3072,192]` and the grid
+is `[512,3072,12]`. Down has 1536 output rows. Attention q_b, o and linear_gate use E4M3 with BF16 128×128 `weight_scale` grids.
+The host reference widens the weights to F32 and uses F32 activations. It does not simulate dynamic activation quantization.
+
+The router groups tokens per selected expert. The mixed checkpoint reader uses byte offsets into each selected expert's two matrices
+and scales, releasing them after that group. A gate/up and down pair occupies 27 MiB decoded. Weight traffic still reaches
+roughly 2.39 GB of INT4 expert reads per decode token for 41 layers with 16 active experts and no host cache.
+That estimate excludes dense layer and output head reads. The released checkpoint exceeds the resident 1 GiB safety limit.
+
+### Opt-in CPU text streaming
+
+Set `EngineOptions.Hy4FlashStreamingBudgetBytes` before constructing the engine, for example `12L << 30`, then load a local
+Hugging Face model directory through the text service. Null retains resident loading and its 1 GiB checkpoint limit.
+The text-only route omits the vision tower and continuous batching. It uses F32 computations with one active sequence.
+The decoder processes at most 64 prefill rows per forward, releases each layer after use and reads the output head in
+tiles of up to 4,096 rows. Selected experts use the same byte-range path for BF16, block FP8 and packed INT4.
+The engine maps embeddings and Engram tables by row. Engram projection weights remain resident.
+
+`Hy4FlashStreamingProfile` checks every shard header before eviction and estimates a single full 16,384-token context.
+For each pinned Hy4.1 variant the estimate is 3.91 GiB, plus 4 GiB of headroom. The planner checks the lower of the
+configured budget and detected free RAM. This estimate excludes file-cache pages and caller-owned output buffers.
+The short INT4 generation in the [parity ledger](../Checklists/PARITY_VERIFICATION.md) exercised only a few positions.
+Full-context peak memory and sustained throughput remain unmeasured.
+
+The Engram hash seed uses the config layer id (2, 12, 22, 32). The pinned INT4 release has four identical I32 lookup
+tables, each with 120,818 entries and 92,620 unique values from 0 to 92,619. The loaded model draws its multipliers
+with `max(lookup_table) + 1` = 92,620. The uninitialized table size would produce different hashes.
+
+The pinned INT4 snapshot needs 215,391,813,524 bytes for 132 shards. Verify the LFS SHA-256 values and keep the
+full snapshot on fast local storage. One uncached single-row forward reads 8.17 GB of dense layers, 2.39 GB of
+expert weights (16 of 512 pairs in each of 41 layers), the 0.74 GB head and a few embedding and Engram rows.
+For two greedy outputs from a single input, a request without prefix retention reads about 22.62 GB plus initial loads.
+The first sample comes from prefill. A forward on that token yields the second. Retaining a prefix commits both
+tokens for the next request and costs one additional forward, about 11.31 GB of logical reads.
+A 64-row prefill can touch every expert and reach 85.53 GB in a single chunk. OS caching affects physical reads.
+
+For a CPU smoke test on an idle host, set `HARTSY_HY41_INT4_INDEX` to the complete snapshot's
+`model.safetensors.index.json` and run `ReleasedInt4_StreamsTwoGreedyTokensFromBos` alone in Engine.Tests with
+detailed console logging. It uses a 12 GiB host budget and raw BOS id 120000 to exercise prefill and decode.
+Use `ReleasedInt4_StreamsShortCompletion` to extend the three-token prompt “The quick brown”.
+Compare first and repeat runs for token ids, finite scores, wall time and test-process peak working set.
+
+The optional tokenizer test expects `HARTSY_HY41_TOKENIZER` to name the pinned `tokenizer.json` with its companion
+`tokenizer_config.json`. The two releases use identical blobs. The head test expects `HARTSY_HY41_HEAD_SLICE`
+to point to a stand-alone safetensors file of the first 4,099 BF16 rows of `lm_head.weight` from the BF16 release,
+with `text_config.vocab_size` reduced to 4,099 in a copy of `config.json` alongside the file.
+SHA-256 of the 25,184,256 payload bytes is `f9255dcbde4989dd1fd8a0e5879f5d81ca2d24c82abfd68a1c35314b1a3dd8ab`.
+
 ## Shared pieces other models can use
 
 - `ActivationKind.SwigluClamped`: plain SwiGLU with `min(gate, limit)` and `clamp(up, +-limit)`; limit is `MoeConfig.SwigluLimit`. In `MoeFeedForward` it clamps the routed experts only, the shared expert runs plain SiLU. The device and offload expert kernels do not run it yet.
@@ -130,8 +189,6 @@ Renames the reference applies at load (`conversion_mapping.py`): `learnable_sink
 - The transformers PR is unmerged and under review; the vLLM and SGLang implementations were not read. Only real weights or the HF classes run on a tiny config settle a disagreement.
 - Shipped config keys the reference never reads: `qk_norm`, `gating_type`, `o_groups`, vision `rope_2d_*`, `compressed_indexer_skip_fine_select`, `dsa_skip_attn_post_norm`, `enable_lm_head_fp32`.
 - Engram norms are `nn.RMSNorm(...)` without an eps argument: PyTorch then uses the dtype's machine epsilon, not `rms_norm_eps`. Treat the epsilon as a field until the HF run settles it.
-- The Engram multiplier seed is the config layer id (2, 12, 22, 32), not the zero-based layer index; the draw needs `max(lookup_table) + 1`, which is in the checkpoint and has not been read.
 - Engram n-grams in the pinned reference (`build_ngram_tokens`) shift raw ids with the pad id before a document start and zero the module's output at image, video and pad positions; unlike the DeepSeek-V4.1 hasher they do not block a lookback that crosses a dead token. The HF dump settles whether `forward` and `generate` differ here (they pass different document offsets).
-- The hash multipliers are drawn with `engram_lookup_table_size` (120,818) when the module is built and redrawn with `max(lookup_table) + 1` after the checkpoint loads. They agree only if that maximum plus one is 120,818. Reading the four `lookup_table` tensors (about 483 KB each, an HTTP range read) would settle it; not done without the user's approval.
 - `engram_fp8_embedding` is true in the base config and in the reference's default, false in the instruct and FP8 configs. When true the reference passes each looked-up row through a per-vector e4m3 round trip (`x + (q - x)`, value `q`); the engine implements it with the Engram module.
 

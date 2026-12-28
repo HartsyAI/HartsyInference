@@ -57,7 +57,8 @@ internal static class GatedFfn
     public static Tensor SwiGlu(IBackend backend, ActivationKind activation, Tensor gate, Tensor up, float clampLimit, float alpha,
         float situBeta, float situLinearBeta)
     {
-        if (activation == ActivationKind.SwigluClamped)
+        bool postClamp = activation == ActivationKind.SwigluPostClamped;
+        if (postClamp || activation == ActivationKind.SwigluClamped)
         {
             if (clampLimit <= 0f) throw new InvalidOperationException("The clamped SwiGLU needs a positive limit.");
             activation = ActivationKind.Silu;
@@ -67,10 +68,17 @@ internal static class GatedFfn
         Tensor gateAct = new(gate.Shape, DType.F32);
         if (clampLimit > 0f)
         {
-            Tensor gateClamped = new(gate.Shape, DType.F32);
-            backend.Clamp(gateClamped, gate, float.NegativeInfinity, clampLimit);
-            Activate(backend, activation, gateAct, gateClamped);
-            gateClamped.Dispose();
+            using Tensor intermediate = new(gate.Shape, DType.F32);
+            if (postClamp)
+            {
+                Activate(backend, activation, intermediate, gate);
+                backend.Clamp(gateAct, intermediate, float.NegativeInfinity, clampLimit);
+            }
+            else
+            {
+                backend.Clamp(intermediate, gate, float.NegativeInfinity, clampLimit);
+                Activate(backend, activation, gateAct, intermediate);
+            }
             Tensor upClamped = new(up.Shape, DType.F32);
             backend.Clamp(upClamped, up, -clampLimit, clampLimit);
             up.Dispose();

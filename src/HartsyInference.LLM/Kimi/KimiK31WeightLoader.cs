@@ -109,8 +109,7 @@ public sealed class KimiK31WeightLoader
         int keyRank = key / _shard.Ranks, firstChannel = _shard.Rank * keyRank;
 
         // q, k and v stacked in the order the KDA conv splits them. The depthwise taps are F32 [3 * keyRank, k], the rank-2 shape KdaWeights takes.
-        Tensor qkv = Own(ConcatRows(Part(p + "q_proj.weight", 0, key, h), Part(p + "k_proj.weight", 0, key, h), Part(p + "v_proj.weight", 0, key, h)),
-            p + "qkv_proj.weight");
+        Tensor qkv = Track(ConvertPart(ReadQkv(p, key, h), p + "qkv_proj.weight"));
         float[] taps =
         [
             .. HostPart(p + "q_conv1d.weight", 0, key, 1, k), .. HostPart(p + "k_conv1d.weight", 0, key, 1, k), .. HostPart(p + "v_conv1d.weight", 0, key, 1, k),
@@ -263,30 +262,31 @@ public sealed class KimiK31WeightLoader
     }
 
     // The rank's part as the dtype its backend runs (dense Linear weights).
-    private Tensor DensePart(string name, int dim, params long[] dims) => Own(Part(name, dim, dims), name);
+    private Tensor DensePart(string name, int dim, params long[] dims) => Track(ConvertPart(Part(name, dim, dims), name));
 
-    private Tensor F32Part(string name, int dim, params long[] dims) => Track(ToF32(Part(name, dim, dims)));
+    private Tensor F32Part(string name, int dim, params long[] dims) => Track(ConvertPart(Part(name, dim, dims)));
 
     private Tensor F32Whole(string name, params long[] dims) => F32Part(name, -1, dims);
 
-    // Applies the dense policy to an untracked part, disposing the part when the policy returned a copy.
-    private Tensor Own(Tensor part, string name)
+    // An untracked part survives only when the conversion returns that same tensor. Named projections
+    // use the backend's dense policy; the remaining weights and host-side vectors always need F32.
+    private Tensor ConvertPart(Tensor part, string? denseName = null)
     {
-        Tensor w = _dense(part, name);
-        if (!ReferenceEquals(w, part)) part.Dispose();
-        return Track(w);
-    }
-
-    private static Tensor ToF32(Tensor t)
-    {
-        Tensor f = TensorCasts.EnsureF32(t);
-        if (!ReferenceEquals(f, t)) t.Dispose();
-        return f;
+        Tensor? result = null;
+        try
+        {
+            result = denseName is null ? TensorCasts.EnsureF32(part) : _dense(part, denseName);
+            return result;
+        }
+        finally
+        {
+            if (!ReferenceEquals(result, part)) part.Dispose();
+        }
     }
 
     private float[] HostPart(string name, int dim, params long[] dims)
     {
-        Tensor f = ToF32(Part(name, dim, dims));
+        Tensor f = ConvertPart(Part(name, dim, dims));
         try
         {
             return f.AsReadOnlySpan<float>().ToArray();
@@ -300,7 +300,7 @@ public sealed class KimiK31WeightLoader
     // The first n values of a vector. A published vector may carry trailing padding past its heads; only the leading n are read.
     private float[] HostLeading(string name, int n)
     {
-        Tensor f = ToF32(_src.Read(name));
+        Tensor f = ConvertPart(_src.Read(name));
         try
         {
             if (f.Shape.Rank != 1 || f.Shape[0] < n)
@@ -318,7 +318,7 @@ public sealed class KimiK31WeightLoader
     {
         // TODO(kimi): the A_log layout (one value per head, or padded to headDim) is not confirmed against a real shard header. Finish it by reading
         // A_log from a real K3.1 shard and narrowing the accepted shapes to the one it stores.
-        Tensor f = ToF32(_src.Read(name));
+        Tensor f = ConvertPart(_src.Read(name));
         try
         {
             long len = f.Shape.Rank == 1 ? f.Shape[0] : -1;
@@ -346,41 +346,49 @@ public sealed class KimiK31WeightLoader
 
     private Tensor Make(float[] values, params long[] shape)
     {
-        Tensor t = new(new TensorShape(shape), DType.F32);
+        Tensor t = Track(new Tensor(new TensorShape(shape), DType.F32));
         values.CopyTo(t.AsSpan<float>());
-        return Track(t);
+        return t;
     }
 
-    // The parts' rows as one new tensor, copied byte for byte. The parts share a dtype and their trailing dimensions. The caller owns the
-    // result; the parts are disposed.
-    private static unsafe Tensor ConcatRows(params Tensor[] parts)
+    // Each rank slice is ours as soon as the read succeeds, even if a later projection is missing.
+    // Drop the three inputs before applying the dense policy to the fused matrix.
+    private unsafe Tensor ReadQkv(string prefix, int key, int hidden)
     {
-        long rows = 0;
-        foreach (Tensor p in parts)
+        using Tensor q = Part(prefix + "q_proj.weight", 0, key, hidden);
+        using Tensor k = Part(prefix + "k_proj.weight", 0, key, hidden);
+        using Tensor v = Part(prefix + "v_proj.weight", 0, key, hidden);
+        if (k.DType != q.DType || v.DType != q.DType)
+            throw new InvalidDataException("Row parts must share a dtype and rank.");
+        Tensor all = new(new TensorShape(3L * q.Shape[0], hidden), q.DType);
+        try
         {
-            if (p.DType != parts[0].DType || p.Shape.Rank != parts[0].Shape.Rank)
-                throw new InvalidDataException("Row parts must share a dtype and rank.");
-            rows += p.Shape[0];
+            int bytes = checked((int)q.DType.ComputeByteCount(q.ElementCount));
+            byte* dst = (byte*)all.DataPointer;
+            q.AsReadOnlySpan<byte>().CopyTo(new Span<byte>(dst, bytes));
+            k.AsReadOnlySpan<byte>().CopyTo(new Span<byte>(dst + bytes, bytes));
+            v.AsReadOnlySpan<byte>().CopyTo(new Span<byte>(dst + 2L * bytes, bytes));
+            return all;
         }
-        long[] dims = new long[parts[0].Shape.Rank];
-        for (int d = 0; d < dims.Length; d++) dims[d] = parts[0].Shape[d];
-        dims[0] = rows;
-        Tensor all = new(new TensorShape(dims), parts[0].DType);
-        long at = 0;
-        foreach (Tensor p in parts)
+        catch
         {
-            long bytes = p.DType.ComputeByteCount(p.ElementCount);
-            new ReadOnlySpan<byte>(p.DataPointer, checked((int)bytes)).CopyTo(new Span<byte>((byte*)all.DataPointer + at, checked((int)bytes)));
-            at += bytes;
-            p.Dispose();
+            all.Dispose();
+            throw;
         }
-        return all;
     }
 
     private Tensor Track(Tensor t)
     {
-        _owned.Add(t);
-        return t;
+        try
+        {
+            _owned.Add(t);
+            return t;
+        }
+        catch
+        {
+            t.Dispose();
+            throw;
+        }
     }
 
     private static void Expect(Tensor t, string name, DType dtype, long rows, long cols)

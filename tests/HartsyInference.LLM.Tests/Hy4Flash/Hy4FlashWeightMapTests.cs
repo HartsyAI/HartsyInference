@@ -6,7 +6,7 @@ using HartsyInference.LLM.Hy4Flash;
 
 namespace HartsyInference.LLM.Tests.Hy4Flash;
 
-/// <summary>Config and key-map checks against the real safetensors header inventories of the three Hy4 Flash checkpoints (headers only, no tensor data).</summary>
+/// <summary>Config and key-map checks against real Hy4 and Hy4.1 Flash safetensors headers, with no tensor data.</summary>
 public sealed class Hy4FlashWeightMapTests
 {
     private static string Fixture(string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", "Hy4Flash", name);
@@ -31,11 +31,43 @@ public sealed class Hy4FlashWeightMapTests
     [InlineData("instruct")]
     [InlineData("fp8")]
     [InlineData("base")]
+    [InlineData("v41")]
+    [InlineData("v41-int4")]
     public void RealInventory_MapsEveryKeyAndShape(string variant)
     {
         Hy4FlashWeightCoverage coverage = Hy4FlashWeightMap.Check(Config(variant), Tensors(variant));
         coverage.RequireComplete();
         Assert.Equal(Tensors(variant).Count, coverage.Keys.Total);
+    }
+
+    [Theory]
+    [InlineData("v41")]
+    [InlineData("v41-int4")]
+    public void StreamingPlan_ChargesOnlyTheLiveExpertAndLayer(string variant)
+    {
+        Hy4FlashStreamingProfile profile = Hy4FlashStreamingProfile.Measure(Config(variant), Tensors(variant), 16384);
+        Assert.Equal(27L << 20, profile.ExpertWorkingBytes);
+        Assert.True(profile.ExpertBytes > 70_000_000_000);
+        Assert.True(profile.EngramBytes > 120_000_000_000);
+        Assert.Equal(4_198_790_148L, profile.WorkingSetBytes);
+    }
+
+    [Fact]
+    public void MixedProfile_RejectsTheWrongGroupSizeOrStorageLayout()
+    {
+        JsonNode root = JsonNode.Parse(File.ReadAllText(Fixture("v41-int4.config.json")))!;
+        root["quantization_config"]!["config_groups"]!["moe_int4"]!["weights"]!["group_size"] = 64;
+        Assert.Throws<HartsyInferenceException>(() => Hy4FlashConfig.Parse(root.ToJsonString()));
+        List<Hy4FlashTensorInfo> tensors = Tensors("v41-int4");
+        int codes = tensors.FindIndex(static t => t.Name == "model.layers.1.mlp.experts.down_proj_packed");
+        int scale = tensors.FindIndex(static t => t.Name == "model.layers.1.mlp.experts.down_proj_scale");
+        tensors[codes] = tensors[codes] with { DType = "F32" };
+        tensors[scale] = tensors[scale] with { Shape = [512, 12, 1536] };
+        tensors.RemoveAll(static t => t.Name == "model.layers.1.self_attn.q_b_proj.weight_scale");
+        Hy4FlashWeightCoverage coverage = Hy4FlashWeightMap.Check(Config("v41-int4"), tensors);
+        Assert.Single(coverage.DtypeMismatches);
+        Assert.Equal(2, coverage.ScaleMismatches.Count);
+        Assert.Throws<InvalidDataException>(coverage.RequireComplete);
     }
 
     [Fact]

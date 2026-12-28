@@ -26,7 +26,8 @@ internal static class MimiDsmWeights
         return outw;
     }
 
-    private static string Remap(string k)
+    /// <summary>Canonical key shared by the codec and its header inventory.</summary>
+    internal static string Remap(string k)
     {
         // Split RVQ: rvq_first/rvq_rest → semantic/acoustic_residual_vector_quantizer, .vq.layers → .layers,
         // ._codebook.embedding_sum → .codebook.embed_sum (cluster_usage keeps its leaf name).

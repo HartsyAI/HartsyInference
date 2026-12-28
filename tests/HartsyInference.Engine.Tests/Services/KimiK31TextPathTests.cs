@@ -1,11 +1,14 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.Engine.Tests.Placement;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Kimi;
@@ -22,6 +25,42 @@ public sealed class KimiK31TextPathTests : IDisposable
     public void Dispose()
     {
         if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DisablingPeerAccessRefusesOnlyTheCachedNcclModelInPreviewAndExecution(bool gguf)
+    {
+        using CpuReplacementTests.Fixture? tiny = gguf ? new(false, true, checkpointOnly: true) : null;
+        string path = tiny?.Path ?? WriteCheckpoint("peer");
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, LocalPath = path, Modality = Modality.Text };
+        TextRequest request = Request(new TextMessage { Role = TextRole.User, Content = "Hi" }) with { MaxTokens = 1 };
+        TextDeviceSlot slot = ((TextService)engine.Text).EnsureSlot("cpu");
+        TensorParallelLoadTests.RecordingComm existing = new(2) { TransportName = "nccl" };
+        slot.LoadedPath = path;
+        slot.TpComm = existing;
+        slot.KeepUntilUnload = true;
+        using (KnobProfile.Create("peer-disabled").With(EngineKnobs.P2pDisable, true).Push())
+        {
+            MemoryFit preview = await engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request });
+            Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+            Assert.Contains("vram.p2pDisable", preview.Reason);
+            Assert.Contains("Unload", preview.Reason);
+            NotSupportedException error = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, request));
+            Assert.Equal(preview.Reason, error.Message);
+            Assert.Null(slot.CollectiveReuseRefusal(path + ".different"));
+            Assert.True(slot.KeepUntilUnload);
+            Assert.Same(existing, slot.TpComm);
+            Assert.Equal(0, existing.Disposals);
+            using HostStagedComm staged = new(2);
+            slot.TpComm = staged;
+            Assert.Null(slot.CollectiveReuseRefusal(path));
+            slot.TpComm = existing;
+        }
+        using (KnobProfile.Create("peer-enabled").With(EngineKnobs.P2pDisable, false).Push())
+            Assert.Null(slot.CollectiveReuseRefusal(path));
     }
 
     [Fact]

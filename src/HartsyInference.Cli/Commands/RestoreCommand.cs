@@ -3,6 +3,7 @@ using System.Globalization;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Registry;
 using Spectre.Console.Cli;
 
@@ -12,8 +13,52 @@ namespace HartsyInference.Cli.Commands;
 public sealed class RestoreCommand : Command<RestoreCommand.Settings>
 {
     /// <summary>Options for <c>hartsy restore</c>.</summary>
-    public sealed class Settings : CommandSettings
+    public sealed class Settings : DeviceMemoryCliSettings
     {
+        /// <summary>Allow CPU execution for this restore.</summary>
+        [CommandOption("--cpu-compute")]
+        [Description("Allow CPU execution (auto, on or off).")]
+        public string? CpuCompute { get; init; }
+
+        /// <summary>Allow an automatic CPU fallback.</summary>
+        [CommandOption("--cpu-fallback")]
+        [Description("Allow Auto to fall back to CPU (auto, on or off).")]
+        public string? CpuFallback { get; init; }
+
+        /// <summary>Whether SeedVR2 may stream denoiser blocks.</summary>
+        [CommandOption("--cpu-offload")]
+        [Description("Allow host weight staging (auto, on or off). GPU restore requires staging.")]
+        public string? CpuOffload { get; init; }
+
+        /// <summary>Whether the model may reread mapped weights.</summary>
+        [CommandOption("--storage-offload")]
+        [Description("Allow storage reads (auto or on). SeedVR2 cannot guarantee a fully resident mapping.")]
+        public string? StorageOffload { get; init; }
+
+        /// <summary>Maximum host memory a verified placement may consume.</summary>
+        [CommandOption("--ram-limit")]
+        [Description("Maximum host memory. SeedVR2 refuses hard limits until its full peak is profiled.")]
+        public string? RamLimit { get; init; }
+
+        /// <summary>Host memory to leave available.</summary>
+        [CommandOption("--ram-reserve")]
+        [Description("Host reserve. SeedVR2 refuses reserves until its full peak is profiled.")]
+        public string? RamReserve { get; init; }
+
+        internal MemoryPolicy? Policy()
+        {
+            MemoryPolicy memory = DevicePolicy() with
+            {
+                CpuCompute = CpuCompute,
+                CpuFallback = CpuFallback,
+                CpuOffload = CpuOffload,
+                StorageOffload = StorageOffload,
+                RamLimit = RamLimit,
+                RamReserve = RamReserve,
+            };
+            return memory == new MemoryPolicy() ? null : memory;
+        }
+
         /// <summary>Path to the video or image to restore.</summary>
         [CommandArgument(0, "<input>")]
         [Description("Path to the video (mp4/avi/…) or image (png/jpg/bmp) to restore.")]
@@ -26,7 +71,7 @@ public sealed class RestoreCommand : Command<RestoreCommand.Settings>
 
         /// <summary>Explicit checkpoint path override.</summary>
         [CommandOption("--model-path")]
-        [Description("Local DiT safetensors path (VAE + embeddings resolve as siblings).")]
+        [Description("Local DiT (.pth, .pt or .safetensors). Place the VAE and pos_emb.pt beside it or in their catalog folders.")]
         public string? ModelPath { get; init; }
 
         /// <summary>Target-area width; default 1280.</summary>
@@ -108,7 +153,7 @@ public sealed class RestoreCommand : Command<RestoreCommand.Settings>
 
         ParamState parameters = new ParamState(Modality.Restore)
         {
-            Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output,
+            Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output, Memory = settings.Policy(),
         };
         (int? width, int? height) = ResolveArea(settings);
         parameters.PutIfSet("width", width);
@@ -125,7 +170,9 @@ public sealed class RestoreCommand : Command<RestoreCommand.Settings>
         string label = CommandRunner.ResolveLabel(spec, settings.Model);
 
         return CommandRunner.Run(Modality.Restore, spec, settings.Input, parameters, settings.Backend,
-            settings.Quiet, settings.Output, label, showResponseRule: false);
+            settings.Quiet, settings.Output, label, showResponseRule: false,
+            engineOptions: parameters.Memory is null || !string.IsNullOrWhiteSpace(settings.RestoreDevice)
+                ? null : new EngineOptions { Memory = parameters.Memory });
     }
 
     private static (int? Width, int? Height) ResolveArea(Settings settings)

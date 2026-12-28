@@ -1,9 +1,11 @@
-using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.FastFrames;
 using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -51,6 +53,18 @@ public sealed class FastFramesRecipe : IVideoRecipe
     internal const string DecoderFile = "pixel_decoder.safetensors";
 
     private const string FamilyId = "fastframes";
+    private const string GeneratorEnvelope = "generator_ema";
+    private const string GeneratorPrefix = "model._fsdp_wrapped_module.";
+    internal const string GeneratorKeyPrefix = GeneratorEnvelope + "." + GeneratorPrefix;
+
+    /// <summary>Use the same checkpoint dispatch and conversion precision for header inspection and loading.</summary>
+    internal static bool IsTrainingCheckpoint(string path) =>
+        path.EndsWith(".pt", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".pth", StringComparison.OrdinalIgnoreCase);
+
+    internal static DType GeneratorType(bool cpu) => cpu ? DType.F32 : DType.F16;
+
+    internal static IReadOnlyList<PytorchTensorDescriptor> InspectGenerator(string path) =>
+        PytorchEnvelopeReader.Inspect(path, GeneratorEnvelope, GeneratorPrefix);
 
     /// <inheritdoc/>
     public string Name => FamilyId;
@@ -85,10 +99,40 @@ public sealed class FastFramesRecipe : IVideoRecipe
         Frames = FrameGrid.StepPlusOne(4, FrameNormalization.SnapNearest, MaxFrames),
     };
 
+    /// <summary>Use the generation plan's pixel-frame grid, including its default, tie breaking and clip cap.</summary>
+    internal int ResolveFrames(MemoryEstimateRequest request)
+    {
+        if (request.Batch != 1)
+            throw new NotSupportedException("FastFrames generates one clip at a time. Use batch 1.");
+        if (request.VideoInput is not null)
+            throw new NotSupportedException("FastFrames generates video from text only and cannot use an initial image.");
+        if (GeometryRefusal(request.Width, request.Height, request.VideoSwapModel, null) is { } refusal)
+            throw new NotSupportedException(refusal);
+        int frames = request.Frames ?? Defaults.Frames;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frames);
+        return Constraints.Frames.Normalize(frames)
+            ?? throw new NotSupportedException($"FastFrames requires {Constraints.Frames} frames.");
+    }
+
+    /// <inheritdoc/>
+    /// <remarks>The generic video planner already checks conditioning features and applies the frame grid.</remarks>
+    public string? RequestRefusal(VideoRequest request, VideoEffectiveSettings settings) =>
+        GeometryRefusal(settings.Width, settings.Height, request.VideoSwapModel, request.VideoSwapPercent);
+
+    private static string? GeometryRefusal(int width, int height, string? swapModel, double? swapPercent)
+    {
+        if (width != OutputWidth || height != OutputHeight)
+            return $"FastFrames generates {OutputWidth}x{OutputHeight} only; the request asked for {width}x{height}.";
+        if (!string.IsNullOrWhiteSpace(swapModel) || swapPercent.HasValue)
+            return "FastFrames uses a single generator and cannot apply a swap model or swap percentage.";
+        return null;
+    }
+
     /// <inheritdoc/>
     /// <remarks>The generator's blocks are placed per clip by <see cref="HartsyInference.Core.Memory.Vram.Streaming.BlockStreamingScope"/>
     /// in the rollout, with the frame cache reserved first. On a card that holds the whole generator the placement is resident-only.</remarks>
-    public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming;
+    public MemoryCapabilities MemorySupports => MemoryCapabilities.BlockStreaming
+        | MemoryCapabilities.ComponentPlacement | MemoryCapabilities.TextEncoderOnly;
 
     /// <inheritdoc/>
     public SamplingCapabilities.SamplingSupport SamplingSupportFor(string familyId, ResolvedModelVariant? variant) =>
@@ -98,21 +142,15 @@ public sealed class FastFramesRecipe : IVideoRecipe
     public IVideoRecipePipeline Construct(RecipeContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
-        string directory = Path.GetDirectoryName(Path.GetFullPath(context.CheckpointPath))
-            ?? throw new ArgumentException($"FastFrames generator path '{context.CheckpointPath}' has no folder.", nameof(context));
-        string refinerPath = Path.Combine(directory, RefinerFile);
-        string decoderPath = Path.Combine(directory, DecoderFile);
-        // Checked before the text encoder is resolved, so a folder missing a companion fails in a second, not after a download.
-        RequireCompanion(refinerPath);
-        RequireCompanion(decoderPath);
+        (string refinerPath, string decoderPath) = Companions(context.CheckpointPath);
 
         string umt5Path = ModelDownloader.EnsureSideModelAsync(SideModels.Umt5Xxl, onProgress: null, context.Cancel).GetAwaiter().GetResult();
         List<IDisposable> loaders = new List<IDisposable>();
         try
         {
             // F32 on CPU, where the kernels do not cast a half-precision bias; F16 on a GPU backend.
-            bool castForCpu = context.Backend is CpuBackend;
-            DType pickleDType = castForCpu ? DType.F32 : DType.F16;
+            bool castForCpu = context.Backend.Device.IsCpu;
+            DType pickleDType = GeneratorType(castForCpu);
             Dictionary<string, Tensor> transformerWeights = LoadTransformer(context.CheckpointPath, pickleDType, castForCpu, loaders);
             WanVideoConfig wan = WanConfigDetector.Detect(transformerWeights);
             FastFramesConfig config = ConfigFor(wan.InnerDim);
@@ -159,6 +197,18 @@ public sealed class FastFramesRecipe : IVideoRecipe
         _ => throw new NotSupportedException(
             $"A FastFrames generator is 1536 or 5120 wide; this one is {innerDim}. It is not a released FastFrames checkpoint."),
     };
+
+    /// <summary>Check both local files before resolving a text encoder or opening the training archive.</summary>
+    internal static (string Refiner, string Decoder) Companions(string path)
+    {
+        string directory = Path.GetDirectoryName(Path.GetFullPath(path))
+            ?? throw new ArgumentException($"FastFrames generator path '{path}' has no folder.", nameof(path));
+        string refiner = Path.Combine(directory, RefinerFile);
+        string decoder = Path.Combine(directory, DecoderFile);
+        RequireCompanion(refiner);
+        RequireCompanion(decoder);
+        return (refiner, decoder);
+    }
 
     private static void RequireCompanion(string path)
     {
@@ -212,7 +262,7 @@ public sealed class FastFramesRecipe : IVideoRecipe
     /// run of L would cast about 28.6 GB of BF16 to about 57 GB of F32 in host RAM, so CPU is not a supported path for L.</summary>
     internal static Dictionary<string, Tensor> ReadGenerator(string path, DType dtype, bool castForCpu, List<IDisposable> loaders)
     {
-        if (!path.EndsWith(".pt", StringComparison.OrdinalIgnoreCase) && !path.EndsWith(".pth", StringComparison.OrdinalIgnoreCase))
+        if (!IsTrainingCheckpoint(path))
         {
             CheckpointSource source = CheckpointSource.Open(path);
             loaders.Add(source);
@@ -226,7 +276,7 @@ public sealed class FastFramesRecipe : IVideoRecipe
 
         // The owner is registered before anything else touches the tensors, so every later failure frees them.
         (Dictionary<string, Tensor> weights, IDisposable owner) = PytorchEnvelopeReader.Read(
-            path, "generator_ema", "model._fsdp_wrapped_module.", dtype);
+            path, GeneratorEnvelope, GeneratorPrefix, dtype);
         loaders.Add(owner);
         return weights;
     }

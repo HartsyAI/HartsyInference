@@ -66,17 +66,34 @@ public sealed unsafe partial class MmapHandle : IDisposable
         // Open the file ourselves and measure the stream so the length follows symlinks to the
         // real target. FileInfo.Length reports the link's own size for a symlink, which yields a
         // truncated mapping and a bogus "invalid header length" on otherwise-valid weight files.
-        FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-        long fileLength = fs.Length;
-        MemoryMappedFile mmf = MemoryMappedFile.CreateFromFile(
-            fs, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
-        MemoryMappedViewAccessor accessor = mmf.CreateViewAccessor(0, fileLength, MemoryMappedFileAccess.Read);
+        return OpenReadOwned(new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read), filePath);
+    }
 
+    /// <summary>Take ownership of the open stream, including on failure. Map it from offset zero so
+    /// the mapping and positional reads use the same file that the caller inspected.</summary>
+    internal static MmapHandle OpenReadOwned(FileStream source, string filePath)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        MemoryMappedFile? mmf = null;
+        MemoryMappedViewAccessor? accessor = null;
         byte* pointer = null;
-        accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref pointer);
-
-        // The mapping owns fs and closes it with mmf, so this handle serves positional reads of the same inode.
-        return new MmapHandle(mmf, accessor, fs.SafeFileHandle, pointer, fileLength, filePath);
+        try
+        {
+            long fileLength = source.Length;
+            mmf = MemoryMappedFile.CreateFromFile(
+                source, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: false);
+            accessor = mmf.CreateViewAccessor(0, fileLength, MemoryMappedFileAccess.Read);
+            accessor.SafeMemoryMappedViewHandle.AcquirePointer(ref pointer);
+            return new MmapHandle(mmf, accessor, source.SafeFileHandle, pointer, fileLength, filePath);
+        }
+        catch
+        {
+            if (pointer != null) accessor!.SafeMemoryMappedViewHandle.ReleasePointer();
+            accessor?.Dispose();
+            if (mmf is null) source.Dispose();
+            else mmf.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Returns a pointer offset from the base; allows an offset equal to <see cref="ByteLength"/> so trailing zero-byte marker tensors resolve to a valid past-the-end pointer.</summary>

@@ -11,6 +11,14 @@ public sealed class GgufMetadata
     /// <summary>Number of metadata entries.</summary>
     public int Count => _values.Count;
 
+    internal GgufMetadata Copy()
+    {
+        GgufMetadata result = new();
+        foreach ((string key, object value) in _values)
+            result.Add(key, value is Array array ? array.Clone() : value);
+        return result;
+    }
+
     internal void Add(string key, object value)
     {
         _values[key] = value;

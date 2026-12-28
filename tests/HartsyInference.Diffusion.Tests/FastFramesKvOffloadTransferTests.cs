@@ -1,8 +1,10 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Layers.Attention;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.Diffusion.Tests;
@@ -10,6 +12,7 @@ namespace HartsyInference.Diffusion.Tests;
 /// <summary>The offloaded cache's copies, against a CPU backend that reports page-locked memory and ahead copies like CUDA's: the rows each layer's
 /// attention reads are the resident cache's, a buffer that already holds a layer's rows is not uploaded again, and with page-locked rows every
 /// later read finds its rows already uploaded ahead.</summary>
+[Collection(GlobalKnobStore.Name)]
 public sealed class FastFramesKvOffloadTransferTests
 {
     private const int Layers = 3, Frames = 4, Tokens = 2, Width = 4;
@@ -20,6 +23,210 @@ public sealed class FastFramesKvOffloadTransferTests
         for (int i = 0; i < t.AsSpan<float>().Length; i++)
             t.AsSpan<float>()[i] = fill + i * 0.3333f;
         return t;
+    }
+
+    [Fact]
+    public void FirstCpuWriteReportsExactlyTheAllocatedRowsAndRewritesKeepThem()
+    {
+        using CpuBackend cpu = new();
+        List<long> deltas = [];
+        List<Tensor> buffers = [];
+        using (FrameKvCache cache = new(cpu, Layers, Frames) { HostRowsMaterialized = deltas.Add })
+        {
+            Assert.Empty(deltas);
+            for (int layer = 0; layer < Layers; layer++)
+            {
+                IKvPrefixRewrite writer = (IKvPrefixRewrite)cache.RewriteFor(layer, 0);
+                KvPrefix prefix = writer.Append(cpu, Slot(1), Slot(2));
+                buffers.Add(prefix.Keys);
+                buffers.Add(prefix.Values);
+                Assert.Equal(layer + 1, deltas.Count);
+                Assert.Equal(prefix.Keys.OwnedHostBytes + prefix.Values.OwnedHostBytes, deltas[layer]);
+                Assert.Equal(2L * Frames * Tokens * Width * sizeof(float), deltas[layer]);
+                cache.Set(layer, 0, Slot(3), Slot(4));
+                cache.Set(layer, 1, Slot(5), Slot(6));
+                Assert.Equal(layer + 1, deltas.Count);
+            }
+            Assert.Equal(FrameKvCache.EstimateBytes(Layers, Frames, Tokens, Width, DType.F32), deltas.Sum());
+        }
+        Assert.All(buffers, static buffer => Assert.Equal(0, buffer.OwnedHostBytes));
+    }
+
+    [Fact]
+    public void OffloadedRowsReportWiderLastSlotsAndTwoCpuStagingPairs()
+    {
+        using CpuBackend cpu = new();
+        RecordingHostTransfer transfer = new();
+        IBackend backend = transfer.Wrap(cpu);
+        List<long> deltas = [];
+        using (FrameKvCache cache = new(backend, Layers, Frames, offload: true, storage: DType.F16, pinnedBudgetBytes: long.MaxValue)
+            { HostRowsMaterialized = deltas.Add })
+        {
+            for (int layer = 0; layer < Layers; layer++)
+            {
+                IKvPrefixRewrite writer = (IKvPrefixRewrite)cache.RewriteFor(layer, 0);
+                writer.Append(backend, Slot(1), Slot(2));
+                cache.Set(layer, 0, Slot(3), Slot(4));
+                Assert.Equal(layer + 3, deltas.Count);
+                Assert.Equal(FrameKvCache.OffloadedDeviceBytes(Frames, Tokens, Width, DType.F16), deltas.Take(2).Sum());
+                Assert.Equal(transfer.PinnedBytes, deltas.Skip(2).Sum());
+            }
+            Assert.Equal(FrameKvCache.OffloadedHostBytes(Layers, Frames, Tokens, Width, DType.F16, DType.F32), deltas.Skip(2).Sum());
+        }
+        Assert.Equal(0, transfer.PinnedBytes);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public void PinnedAllocationFailureRollsBackThePairAndAllowsRetry(int fail)
+    {
+        using CpuBackend cpu = new();
+        RecordingHostTransfer transfer = new() { FailAllocation = fail };
+        IBackend backend = transfer.Wrap(cpu);
+        long start = PinnedHostMemory.Bytes;
+        List<long> deltas = [];
+        using (FrameKvCache cache = new(backend, Layers, Frames, offload: true, pinnedBudgetBytes: long.MaxValue)
+            { HostRowsMaterialized = deltas.Add })
+        {
+            Assert.Throws<InvalidOperationException>(() => cache.Set(0, 0, Slot(1), Slot(2)));
+            Assert.False(cache.Has(0, 0));
+            Assert.Empty(deltas);
+            Assert.Equal(0, transfer.PinnedBytes);
+            Assert.Equal(0, cache.PinnedBytes);
+            Assert.Equal(start, PinnedHostMemory.Bytes);
+            cache.Set(0, 0, Slot(3), Slot(4));
+            Assert.Equal(transfer.PinnedBytes, Assert.Single(deltas));
+            Assert.True(cache.Has(0, 0));
+        }
+        Assert.Equal(start, PinnedHostMemory.Bytes);
+        Assert.Equal(0, transfer.PinnedBytes);
+    }
+
+    [Fact]
+    public void FailedValuePrefetchDrainsTheQueuedKeysBeforeReleasingMemory()
+    {
+        using CpuBackend cpu = new();
+        RecordingHostTransfer transfer = new() { Late = true, FailAheadUpload = 2 };
+        IBackend backend = transfer.Wrap(cpu);
+        long start = PinnedHostMemory.Bytes;
+        using (FrameKvCache cache = new(backend, Layers, Frames, offload: true, pinnedBudgetBytes: long.MaxValue))
+        {
+            cache.Set(0, 0, Slot(1), Slot(2));
+            cache.Set(1, 0, Slot(3), Slot(4));
+            IKvPrefixRewrite writer = (IKvPrefixRewrite)cache.RewriteFor(0, 1);
+            Assert.Throws<InvalidOperationException>(() => writer.Append(backend, Slot(5), Slot(6)));
+            Assert.Single(transfer.Uploads, static upload => upload.Ahead);
+            Assert.True(transfer.Pending > 0);
+        }
+        Assert.Empty(transfer.Outstanding);
+        Assert.Equal(0, transfer.Pending);
+        Assert.Equal(0, transfer.PinnedBytes);
+        Assert.Equal(start, PinnedHostMemory.Bytes);
+    }
+
+    [Theory]
+    [InlineData("ahead")]
+    [InlineData("compute")]
+    [InlineData("fence")]
+    public void UnconfirmedDrainKeepsBothSidesAndTheWaitTokenUntilRetry(string failure)
+    {
+        using CpuBackend cpu = new();
+        RecordingHostTransfer transfer = new() { Late = true };
+        IBackend backend = transfer.Wrap(cpu);
+        long start = PinnedHostMemory.Bytes;
+        using FrameKvCache cache = new(backend, Layers, Frames, offload: true, pinnedBudgetBytes: long.MaxValue);
+        cache.Set(0, 0, Slot(1), Slot(2));
+        cache.Set(1, 0, Slot(3), Slot(4));
+        IKvPrefixRewrite first = (IKvPrefixRewrite)cache.RewriteFor(0, 1);
+        KvPrefix current = first.Append(backend, Slot(5), Slot(6));
+        Tensor ahead = Assert.IsType<Tensor>(transfer.LastAheadTarget);
+        if (failure != "ahead")
+        {
+            // Consume the pending upload so only the final compute-stream fence remains.
+            IKvPrefixRewrite next = (IKvPrefixRewrite)cache.RewriteFor(1, 1);
+            next.Append(backend, Slot(7), Slot(8));
+        }
+        long pinned = transfer.PinnedBytes;
+        if (failure == "fence") transfer.FenceFailures = 2;
+        else transfer.HostWaitFailures = 2;
+        AggregateException error = Assert.Throws<AggregateException>(cache.Dispose);
+        Assert.Equal(2, error.InnerExceptions.Count);
+        Assert.Throws<ObjectDisposedException>(() => cache.Keys(0, 0));
+        FrameKvCache.DrainPending(cpu);
+        Assert.True(transfer.Pending > 0);
+        Assert.Equal(pinned, transfer.PinnedBytes);
+        Assert.Equal(start + pinned, PinnedHostMemory.Bytes);
+        Assert.True(current.Keys.OwnedHostBytes > 0);
+        Assert.True(current.Values.OwnedHostBytes > 0);
+        Assert.True(ahead.OwnedHostBytes > 0);
+
+        if (failure == "compute") cache.Dispose();
+        else
+        {
+            using FrameKvCache nextClip = new(backend, Layers, Frames);
+        }
+        Assert.Empty(transfer.Outstanding);
+        Assert.Equal(0, transfer.Pending);
+        Assert.Equal(0, current.Keys.OwnedHostBytes);
+        Assert.Equal(0, current.Values.OwnedHostBytes);
+        Assert.Equal(0, ahead.OwnedHostBytes);
+        Assert.Equal(0, cache.PinnedBytes);
+        Assert.Equal(start, PinnedHostMemory.Bytes);
+    }
+
+    [Fact]
+    public void FailedReaderAndDeviceWaitRemainOwnedForRetryAndIteratorDisposal()
+    {
+        using CpuBackend cpu = new();
+        RecordingHostTransfer transfer = new() { Late = true };
+        IBackend backend = transfer.Wrap(cpu);
+        using (FrameKvCache cache = new(backend, Layers, Frames, offload: true, pinnedBudgetBytes: long.MaxValue))
+        {
+            cache.Set(0, 0, Slot(1), Slot(2));
+            cache.Set(1, 0, Slot(3), Slot(4));
+            transfer.HostWaitFailures = 1;
+            Assert.Throws<InvalidOperationException>(() => cache.Keys(0, 0));
+            Assert.Equal(1f, cache.Keys(0, 0).AsReadOnlySpan<float>()[0]);
+            IKvPrefixRewrite first = (IKvPrefixRewrite)cache.RewriteFor(0, 1);
+            first.Append(backend, Slot(5), Slot(6));
+            transfer.DeviceWaitFailures = 1;
+            IKvPrefixRewrite next = (IKvPrefixRewrite)cache.RewriteFor(1, 1);
+            Assert.Throws<InvalidOperationException>(() => next.Append(backend, Slot(7), Slot(8)));
+            transfer.HostWaitFailures = 1;
+        }
+        Assert.Empty(transfer.Outstanding);
+        Assert.Equal(0, transfer.Pending);
+        Assert.Equal(0, transfer.PinnedBytes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedNativeFreeRetainsThePinUntilReleaseSucceeds(bool rollback)
+    {
+        using CpuBackend cpu = new();
+        RecordingHostTransfer transfer = new() { FailAllocation = rollback ? 2 : 0, FreeFailures = 1 };
+        IBackend backend = transfer.Wrap(cpu);
+        long start = PinnedHostMemory.Bytes;
+        using FrameKvCache cache = new(backend, Layers, Frames, offload: true, pinnedBudgetBytes: long.MaxValue);
+        if (rollback)
+        {
+            Assert.Throws<AggregateException>(() => cache.Set(0, 0, Slot(1), Slot(2)));
+        }
+        else
+        {
+            cache.Set(0, 0, Slot(1), Slot(2));
+            Assert.Throws<AggregateException>(cache.Dispose);
+        }
+        long remaining = (long)Frames * Tokens * Width * sizeof(float);
+        Assert.Equal(remaining, cache.PinnedBytes);
+        Assert.Equal(remaining, transfer.PinnedBytes);
+        Assert.Equal(start + remaining, PinnedHostMemory.Bytes);
+        cache.Dispose();
+        Assert.Equal(0, transfer.PinnedBytes);
+        Assert.Equal(0, cache.PinnedBytes);
+        Assert.Equal(start, PinnedHostMemory.Bytes);
     }
 
     /// <summary>The leading rows a prefix hands the attention, as floats.</summary>

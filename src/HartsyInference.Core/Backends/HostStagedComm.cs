@@ -27,8 +27,7 @@ public sealed unsafe class HostStagedComm : ICollectiveComm
     /// <inheritdoc/>
     public void AllReduceSum(IReadOnlyList<Tensor> buffers)
     {
-        ValidateRanks(buffers.Count, nameof(buffers));
-        long count = ValidateUniform(buffers, nameof(buffers));
+        long count = CollectiveLayout.ValidateUniform(buffers, _ranks, nameof(buffers));
         if (buffers[0].DType != DType.F32)
         {
             throw new ArgumentException($"Host-staged AllReduceSum is F32-only (got {buffers[0].DType}) — use the NCCL transport for F16/BF16 reductions.", nameof(buffers));
@@ -55,15 +54,7 @@ public sealed unsafe class HostStagedComm : ICollectiveComm
     /// <inheritdoc/>
     public void AllGather(IReadOnlyList<Tensor> sendBuffers, IReadOnlyList<Tensor> recvBuffers)
     {
-        ValidateRanks(sendBuffers.Count, nameof(sendBuffers));
-        ValidateRanks(recvBuffers.Count, nameof(recvBuffers));
-        long count = ValidateUniform(sendBuffers, nameof(sendBuffers));
-        long recvCount = ValidateUniform(recvBuffers, nameof(recvBuffers));
-        if (recvCount != count * _ranks)
-        {
-            throw new ArgumentException($"AllGather recv buffers must hold sendCount×ranks elements ({count}×{_ranks}), got {recvCount}.", nameof(recvBuffers));
-        }
-        nuint blockBytes = (nuint)(count * sendBuffers[0].DType.SizeInBytes);
+        nuint blockBytes = checked((nuint)CollectiveLayout.ValidateGather(sendBuffers, recvBuffers, _ranks));
         for (int src = 0; src < _ranks; src++)
         {
             byte* srcHost = (byte*)sendBuffers[src].DataPointer;
@@ -104,33 +95,5 @@ public sealed unsafe class HostStagedComm : ICollectiveComm
                 Buffer.MemoryCopy(srcHost + (nuint)(AllToAllLayout.SendOffset(elementCounts, src, dst) * size), dstHost, bytes, bytes);
             }
         }
-    }
-
-    private void ValidateRanks(int actual, string name)
-    {
-        if (actual != _ranks)
-        {
-            throw new ArgumentException($"Expected one tensor per rank ({_ranks}), got {actual}.", name);
-        }
-    }
-
-    private static long ValidateUniform(IReadOnlyList<Tensor> tensors, string name)
-    {
-        long count = tensors[0].ElementCount;
-        DType dtype = tensors[0].DType;
-        // Host reduction math is F32-only; AllGather is a raw copy and takes any FIXED-WIDTH dtype
-        // (block-quantized dtypes have no per-element byte size and are rejected by the size check below).
-        foreach (Tensor t in tensors)
-        {
-            if (t.ElementCount != count || t.DType != dtype)
-            {
-                throw new ArgumentException($"All ranks' tensors must share element count and dtype (expected {count}×{dtype}, got {t.ElementCount}×{t.DType}).", name);
-            }
-        }
-        if (dtype != DType.F32 && dtype.SizeInBytes == 0)
-        {
-            throw new ArgumentException($"Collectives over block-quantized dtype {dtype} are not supported.", name);
-        }
-        return count;
     }
 }

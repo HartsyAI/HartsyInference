@@ -11,11 +11,39 @@ internal static class DeepSeekV41HostPlanner
     /// <summary>Free RAM a load keeps beyond its working set, so the rest of the process is not starved.</summary>
     internal const long HostHeadroomBytes = 4L * 1024 * 1024 * 1024;
 
+    /// <summary>Apply policy to the same host demand in preview and load. The Engram reader always needs storage.</summary>
+    internal static ResidencyPlan Plan(ResidencyDemand demand, long availableBytes, MemoryPolicy limits)
+    {
+        DemandSupported(limits);
+        long capacity = Math.Min(availableBytes, limits.RamLimitBytes ?? long.MaxValue);
+        long reserve = Math.Max(demand.HeadroomBytes, limits.RamReserveBytes ?? 0);
+        if (reserve > long.MaxValue - demand.WorkingSet.Values.Sum())
+            throw new ArgumentException("The RAM reserve and working set exceed the representable memory budget.");
+        ResidencyPlan plan = ResidencyPlanner.Plan(demand with { HeadroomBytes = reserve }, capacity);
+        return ApplyStoragePolicy(plan, limits);
+    }
+
+    internal static void DemandSupported(MemoryPolicy limits)
+    {
+        if (!limits.AllowsCpuCompute || limits.Mode is not null || limits.SplitMode is not null || limits.SplitRatios is not null)
+            throw new NotSupportedException("DeepSeek-V4.1 requires the single CPU host executor.");
+        if (limits.ExpertCacheRamBytes.HasValue)
+            throw new NotSupportedException("The DeepSeek-V4.1 host executor cannot resize its expert cache.");
+    }
+
+    internal static ResidencyPlan ApplyStoragePolicy(ResidencyPlan plan, MemoryPolicy limits)
+    {
+        if (!limits.AllowsStorage && plan.Verdict != MemoryFitVerdict.Infeasible
+            && (plan.Verdict == MemoryFitVerdict.Streamed || plan.Components.Any(static c => c.Device == ResidencyPlanner.StorageDevice && c.Bytes > 0)))
+            throw new NotSupportedException("DeepSeek-V4.1 requires storage reads for the Engram table or mapped weights. Storage offload is disabled.");
+        return plan;
+    }
+
     /// <summary>Plans the checkpoint at <paramref name="directory"/> against <paramref name="availableBytes"/> of free host RAM. Opens headers only.</summary>
-    internal static ResidencyPlan Plan(string directory, long availableBytes)
+    internal static ResidencyPlan Plan(string directory, long availableBytes, MemoryPolicy? limits = null)
     {
         using DeepSeekV41Checkpoint checkpoint = DeepSeekV41Checkpoint.Open(directory);
-        return ResidencyPlanner.Plan(Demand(checkpoint), availableBytes);
+        return Plan(Demand(checkpoint), availableBytes, limits ?? new MemoryPolicy());
     }
 
     /// <summary>The demand of a checkpoint under the options the Text path loads with.</summary>

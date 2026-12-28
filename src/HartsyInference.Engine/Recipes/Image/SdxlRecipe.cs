@@ -5,7 +5,10 @@ using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.CheckpointConverters;
+using HartsyInference.ModelAssets.CheckpointConverters.Utils;
 using HartsyInference.ModelAssets.SafeTensors;
 using MergedLoraStack = HartsyInference.ModelAssets.Lora.LoraStack;
 using HartsyInference.ModelAssets.Metadata;
@@ -46,8 +49,24 @@ public sealed class SdxlRecipe : IArchitectureRecipe
     public ImageDefaults Defaults => FamilyDefaults;
 
     /// <inheritdoc/>
+    public MemoryCapabilities MemorySupports => MemoryCapabilities.CfgParallel | MemoryCapabilities.ComponentPlacement
+        | MemoryCapabilities.ResidentCfgReplica;
+
     /// <inheritdoc/>
-    public MemoryCapabilities MemorySupports => MemoryCapabilities.CfgParallel | MemoryCapabilities.ComponentPlacement;
+    public RecipeMemoryModel DescribeMemory(CheckpointHeader header) => new()
+    {
+        // Construct holds every component in owned F32 storage, including already-F32 mapped tensors.
+        StagedWeightType = DType.F32,
+        // Construct resolves a separate VAE only when SdxlCheckpointConverter converts no VAE tensors.
+        // A generic vae.* prefix or unrelated first_stage_model.* metadata does not satisfy that loader.
+        Vae = header.Descriptors.Keys.Any(static key => key.StartsWith("first_stage_model.", StringComparison.Ordinal)
+            && CheckpointConvertUtils.ConvertVaeKey(key["first_stage_model.".Length..]) is not null)
+            ? null : SideModels.SdxlVae,
+        RetainDenoiser = SdxlPipeline.RequiresUnetRetention,
+        DenoiserActivationBytes = CheckpointMemoryProfile.DefaultDenoiserWorkspace,
+        VaeActivationBytes = request => VaeDecoder.EstimateTiledDecodeBytes(VaeConfig.Sdxl,
+            Math.Max(1, request.Height / 8), Math.Max(1, request.Width / 8), DType.F32.SizeInBytes, 1),
+    };
 
     private static string ResolveComponent(ModelAsset asset, string component, CancellationToken cancel)
     {
@@ -65,14 +84,31 @@ public sealed class SdxlRecipe : IArchitectureRecipe
         }
     }
 
-    /// <summary>Guards against a file that opens but carries none of the expected tensors.</summary>
-    private static Dictionary<string, Tensor> RequireWeights(Dictionary<string, Tensor> weights, string component, string path)
+    /// <summary>Detach mapped VAE tensors in place and retain the F32 conversions owned by the caller.</summary>
+    internal static Dictionary<string, Tensor> TakeSideVaeWeights(Dictionary<string, Tensor> weights, string path)
     {
+        ArgumentNullException.ThrowIfNull(weights);
         if (weights.Count == 0)
+            throw new InvalidOperationException($"SDXL: the VAE file '{path}' contains no usable VAE tensors.");
+        try
         {
-            throw new InvalidOperationException($"SDXL: the {component} file '{path}' contains no usable {component} tensors.");
+            foreach (string key in weights.Keys.ToArray())
+            {
+                Tensor source = weights[key];
+                // LoadFluxVaeF32 already widened F16 and BF16. CastTo(F32) would duplicate that owned storage.
+                if (source.OwnsMemory && source.DType == DType.F32) continue;
+                weights[key] = source.CastTo(DType.F32);
+                if (source.OwnsMemory) source.Dispose();
+            }
+            return weights;
         }
-        return weights;
+        catch
+        {
+            // Includes both newly detached copies and conversions made before this pass.
+            foreach (Tensor weight in weights.Values)
+                if (weight.OwnsMemory) weight.Dispose();
+            throw;
+        }
     }
 
     public IRecipePipeline Construct(RecipeContext context)
@@ -98,8 +134,7 @@ public sealed class SdxlRecipe : IArchitectureRecipe
                 (Dictionary<string, Tensor> staged, SafeTensorsLoader vaeLoader) = LoaderVaeUtils.LoadFluxVaeF32(path);
                 using (vaeLoader)
                 {
-                    // The copy is taken before the file is released, as the checkpoint's own weights are.
-                    vaeWeights = RequireWeights(WeightStaging.ToOwnedF32(staged), "VAE", path);
+                    vaeWeights = TakeSideVaeWeights(staged, path);
                 }
                 Logs.Info($"[SdxlRecipe] VAE resolved as a separate file: {path}.");
             }
@@ -137,10 +172,6 @@ public sealed class SdxlRecipe : IArchitectureRecipe
             Logs.Error("[SdxlRecipe] Construction failed.", ex);
             loraStack?.Dispose();
             throw;
-        }
-        finally
-        {
-            // Safe: ToOwnedF32 copied every weight out of the mmap.
         }
     }
 }

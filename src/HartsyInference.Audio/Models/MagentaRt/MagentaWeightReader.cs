@@ -68,8 +68,7 @@ internal sealed class MagentaWeightReader
         Tensor stored = _source(name);
         if (stored.Shape.Rank != shape.Length || Enumerable.Range(0, shape.Length).Any(i => stored.Shape[i] != shape[i]))
             throw new InvalidDataException($"'{name}' is {stored.Shape}; this configuration expects [{string.Join(", ", shape)}].");
-        if (stored.DType != DType.F32 && stored.DType != DType.BF16 && stored.DType != DType.F16)
-            throw new NotSupportedException($"'{name}' is {stored.DType}; the depthformer reads F32, BF16 or F16 tensors.");
+        MagentaDepthformerCheckpoint.RequireSupported(name, stored.DType);
         return stored;
     }
 

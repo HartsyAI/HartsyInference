@@ -54,6 +54,8 @@
   <ItemGroup>
     <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
     <Compile Include="..\Shared\ResidencyRecorder.cs" Link="Shared\ResidencyRecorder.cs" />
+    <None Include="Fixtures\PixRendererEncoders\*.json.gz" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="..\Shared\RealWeightsFactAttribute.cs" Link="Shared\RealWeightsFactAttribute.cs" />
     <Compile Include="..\Shared\GpuDeviceFacts.cs" Link="Shared\GpuDeviceFacts.cs" />
     <Compile Include="..\HartsyInference.LLM.Tests\CudaPtxDirectory.cs" Link="Shared\CudaPtxDirectory.cs" />
   </ItemGroup>

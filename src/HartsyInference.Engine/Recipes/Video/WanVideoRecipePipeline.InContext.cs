@@ -60,8 +60,10 @@ public sealed partial class WanVideoRecipePipeline
             }
 
             Logs.Info($"[Bernini-R] {task}: {frames} frame(s) at {width}x{height}, {videos.Count} video(s), {images.Count} image(s).");
-            VideoGenerationRequest inner = new VideoGenerationRequest
+            VideoGenerationRequest inner = new WanVideoGenerationRequest
             {
+                // The target grid alone cannot establish spare room beside the variable reference streams.
+                DenoiserWorkspaceBytes = request.Memory?.VramLimitBytes is not null ? 0L : null,
                 Prompt = request.Prompt, NegativePrompt = negativePrompt, Width = width, Height = height,
                 Steps = settings.Steps, CfgScale = settings.CfgScale, Seed = RecipeRequestMapper.MapSeed(request.Seed),
                 Scheduler = SamplingParamResolver.ResolveSchedulerName(request), FlowShift = settings.FlowShift,

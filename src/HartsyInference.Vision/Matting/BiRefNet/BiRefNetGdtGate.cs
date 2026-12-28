@@ -1,6 +1,5 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
-using HartsyInference.Vision.Annotators;
 
 namespace HartsyInference.Vision.Matting.BiRefNet;
 
@@ -16,10 +15,7 @@ internal sealed class BiRefNetGdtGate
     /// <summary>Loads <c>{convPrefix}.0</c> with its BN at <c>{convPrefix}.1</c>, and the gate conv at <c>{attnPrefix}.0</c>.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string convPrefix, string attnPrefix, BiRefNetWeights weights)
     {
-        (Tensor convW, Tensor convB) = ConvBnFold.Fold(w, $"{convPrefix}.0", $"{convPrefix}.1", BatchNormEps);
-        weights.Own(convW); weights.Own(convB);
-        _convW = convW;
-        _convB = convB;
+        (_convW, _convB) = weights.Fold(w, $"{convPrefix}.0", $"{convPrefix}.1", BatchNormEps);
         _attnW = weights.Take(w[$"{attnPrefix}.0.weight"]);
         _attnB = weights.Take(w[$"{attnPrefix}.0.bias"]);
     }

@@ -92,7 +92,7 @@ public sealed class MeshGridLimitTests
     public async Task APlanReportsTheRefusalInsteadOfPlanningARunThatWouldOverflow()
     {
         using InferenceEngine engine = new("cpu");
-        ModelSpec spec = new() { Requested = "hunyuan3d-turbo", Modality = Modality.Mesh, Catalog = ModelCatalog.Find("hunyuan3d-turbo"), LocalPath = Path.GetTempPath() };
+        ModelSpec spec = new() { Requested = "hunyuan3d-turbo", Modality = Modality.Mesh, Catalog = ModelCatalog.Find("hunyuan3d-turbo") };
 
         MeshPlan plan = await engine.MeshPlanning.PlanAsync(spec, Request(1536));
 

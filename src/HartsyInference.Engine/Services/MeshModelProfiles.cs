@@ -1,5 +1,6 @@
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
+using HartsyInference.ThreeD.Models.Hunyuan3D.Paint;
 
 namespace HartsyInference.Engine.Services;
 
@@ -214,7 +215,8 @@ internal static class MeshModelProfiles
     private static MeshModelProfile Paint(string id, string terms, string note, MeshCost cost, Func<MeshRequest, double?>? peak) =>
         Profile(id, MeshInputKind.SceneMeshAndImage, MeshOutputKinds.TexturedMesh,
             [Steps(null, 0, null, "Sampler steps; 0 takes the checkpoint's default."),
-                Used(nameof(MeshRequest.GridResolution), "2048", 0, null, "texels", "The baked texture's edge, not a grid; 0 takes 2048."),
+                Used(nameof(MeshRequest.GridResolution), "2048", HunyuanPaintPipeline.MinTextureSize, null, "texels",
+                    "The baked texture's edge. Use 0 for the model default."),
                 Rejected(nameof(MeshRequest.FieldOfViewRadians)), Seed("Seeds the multiview noise."),
                 .. NoHairDeck(), .. NoTexture()],
             new MeshLicence

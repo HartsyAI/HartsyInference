@@ -82,6 +82,106 @@ public sealed class Qwen4PrefixReuseTests
         Assert.Equal(model.VocabSize, model.ForwardLastLogits(cpu, turn2[held.Count..]).Length);
     }
 
+    [Fact]
+    public void CappedRequest_ReleasesPreviouslyExpandedState_ButKeepsAnAdmittedPrefix()
+    {
+        using IBackend cpu = new CpuBackend();
+        // Physical cache pages round this odd reserve up. Ordinary padding is not growth.
+        using Qwen4SsmModel model = LoadPleGguf(cpu, reserve: 511);
+        Random random = new(3);
+        int[] prompt = RandomIds(random, 32, model.VocabSize);
+        Assert.Equal(0, model.ReusePrefix(prompt, 8, "conversation"));
+        model.ForwardLastLogits(cpu, prompt);
+        model.ReleaseExpandedContext();
+        int[] turn = [.. prompt, .. RandomIds(random, 8, model.VocabSize)];
+        Assert.Equal(prompt.Length, model.ReusePrefix(turn, 8, "conversation"));
+        int[] large = [.. prompt, .. RandomIds(random, 600, model.VocabSize)];
+        Assert.Equal(prompt.Length, model.ReusePrefix(large, 8, "conversation"));
+        // A capped preview predicts the release without actually discarding the longer conversation.
+        Assert.Equal(0, model.ContextStorageBytes(0, model.Trunk.Config.NumLayers, turn, "conversation", static _ => true).AllocatedBytes);
+        Assert.Equal(prompt.Length, model.ReusePrefix(turn, 8, "conversation"));
+        model.ReleaseExpandedContext();
+        Assert.Equal(0, model.ReusePrefix(turn, 8, "conversation"));
+    }
+
+    [Fact]
+    public void ContextStorage_OnlyCreditsRetainedDeviceBuffersInTheAdmittedScope()
+    {
+        using IBackend cpu = new CpuBackend();
+        const int reserve = 511;
+        using Qwen4SsmModel model = LoadPleGguf(cpu, reserve);
+        Qwen4Config cfg = model.Trunk.Config;
+        int layers = cfg.NumLayers;
+        int linear = Enumerable.Range(0, layers).Count(cfg.IsLinear);
+        Assert.Equal(layers - 1, linear);
+        Assert.False(cfg.IsLinear(layers - 1));
+        long oneState = linear * cfg.DeltaNetStateBytes();
+        long pending = Qwen4Config.PendingReserveBytes(reserve, cfg.HiddenSize, cfg.IndexerBudget, cfg.IndexerCompressRatio);
+        long kv = Qwen4Config.AttentionCacheRows(reserve, cfg.IndexerCompressRatio)
+            * Qwen4Config.AttentionCacheBytesPerToken(cfg.NumKvHeads, cfg.HeadDim);
+        long keys = Qwen4Config.IndexerReserveBytes(512, cfg.IndexerHeadDim, cfg.IndexerCompressRatio);
+        long required = kv + pending + keys + (Qwen4SsmModel.MaxMarks + 2) * oneState;
+        Random random = new(4);
+        int[] first = RandomIds(random, 32, model.VocabSize), second = [.. first, .. RandomIds(random, 32, model.VocabSize)];
+        int[] third = [.. second, 6];
+        const string scope = "first";
+        Assert.Equal((required, 0L), model.ContextStorageBytes(0, layers, first, scope, static _ => true));
+        Assert.Equal(0, model.ReusePrefix(first, 8, scope));
+        model.ForwardLastLogits(cpu, first);
+
+        // CPU buffers have no CUDA binding. A split charges each parameter once, including the output mixer.
+        long parameters = model.Trunk.PendingParameterBytes(0, layers);
+        Assert.True(parameters > 0);
+        Assert.Equal(parameters, model.Trunk.PendingParameterBytes(0, linear) + model.Trunk.PendingParameterBytes(linear, layers));
+        // The injected probe below simulates fully resident stages.
+        Assert.Equal((required, 0L), model.ContextStorageBytes(0, layers, second, scope));
+        Assert.Equal((required, 0L), model.ContextStorageBytes(0, layers, second, null, static _ => true));
+        Assert.Equal((required, 0L), model.ContextStorageBytes(0, layers, second, "other", static _ => true));
+        int[] miss = [.. second];
+        miss[0]++;
+        Assert.Equal((required, 0L), model.ContextStorageBytes(0, layers, miss, scope, static _ => true));
+        Assert.Equal((required, kv + pending + 2 * oneState), model.ContextStorageBytes(0, layers, second, scope, static _ => true));
+        Assert.Equal((kv + pending + keys, kv + pending), model.ContextStorageBytes(linear, layers, second, scope, static _ => true));
+        Assert.Equal(((Qwen4SsmModel.MaxMarks + 2) * oneState, 2 * oneState),
+            model.ContextStorageBytes(0, linear, second, scope, static _ => true));
+        Assert.Equal(first.Length, model.ReusePrefix(second, 8, scope));
+        model.ForwardLastLogits(cpu, second[first.Length..]);
+        Assert.Equal(2, model.MarkCount);
+        // Returning to the first prompt prunes the second mark. Neither preview should change the held state.
+        Assert.Equal((required, kv + pending + 2 * oneState), model.ContextStorageBytes(0, layers, first, scope, static _ => true));
+        Assert.Equal((required, kv + pending + 3 * oneState), model.ContextStorageBytes(0, layers, third, scope, static _ => true));
+        Assert.Equal(2, model.MarkCount);
+        Assert.Equal(first.Length - Qwen4SsmModel.MarkLead, model.ReusePrefix(first, 8, scope));
+        Assert.Equal(1, model.MarkCount);
+        model.ResetState();
+        Assert.Equal((required, 0L), model.ContextStorageBytes(0, layers, first, scope, static _ => true));
+    }
+
+    [Fact]
+    public void ContextStorage_AfterIndexerActivation_CreditsItsKeysInsteadOfReleasedPendingRows()
+    {
+        using IBackend cpu = new CpuBackend();
+        const int reserve = 511;
+        int layers = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(ModelDir, "config.json"))).NumLayers;
+        using Qwen4SsmModel model = Qwen4SsmModel.ForTrunkForTest(Qwen4Model.Load(ModelDir,
+            HartsyInference.LLM.Transformer.LlmPlacement.Single(cpu, layers), new Qwen4LoadOptions { ReservedContextTokens = reserve },
+            cfg => cfg with { IndexerBudget = 4 }));
+        model.Trunk.HostSelection = false;
+        Qwen4Config cfg = model.Trunk.Config;
+        int layer = Enumerable.Range(0, layers).First(i => !cfg.IsLinear(i));
+        int[] prompt = Ids(32, 0), follow = [.. prompt, 6];
+        Assert.Equal(0, model.ReusePrefix(prompt, 8, "scope"));
+        model.ForwardLastLogits(cpu, prompt);
+        (long required, long allocated) = model.ContextStorageBytes(layer, layer + 1, follow, "scope", static _ => true);
+        long pending = Qwen4Config.PendingReserveBytes(reserve, cfg.HiddenSize, cfg.IndexerBudget, cfg.IndexerCompressRatio);
+        Assert.True(allocated > 0);
+        Assert.Equal(pending, required - allocated);
+        // A residency probe that cannot establish device ownership of the two-dimensional indexer keys credits only K/V.
+        long kv = Qwen4Config.AttentionCacheRows(reserve, cfg.IndexerCompressRatio)
+            * Qwen4Config.AttentionCacheBytesPerToken(cfg.NumKvHeads, cfg.HeadDim);
+        Assert.Equal(kv, model.ContextStorageBytes(layer, layer + 1, follow, "scope", static tensor => tensor.Shape.Rank == 4).AllocatedBytes);
+    }
+
     /// <summary>A turn that adds fewer than <see cref="Qwen4SsmModel.MarkLead"/> tokens still takes a mark, at its first new token, so
     /// regenerating its reply goes back there (rather than to an older mark) and gives the first run's logits.</summary>
     [Fact]

@@ -48,7 +48,8 @@ public static class Program
                 knobScope = profile.Push();
                 // The level was resolved before the profile existed, so a --set that raises it only binds here.
                 Logs.MinLevel = ResolveLogLevel();
-                AnsiConsole.MarkupLine($"[#9aa4af]settings[/] [#2ea5e0]{Markup.Escape(profile.ToString())}[/]");
+                if (!args.Contains("--json", StringComparer.Ordinal))
+                    AnsiConsole.MarkupLine($"[#9aa4af]settings[/] [#2ea5e0]{Markup.Escape(profile.ToString())}[/]");
             }
         }
         catch (ArgumentException ex)
@@ -120,6 +121,15 @@ public static class Program
             config.AddCommand<ConvertCommand>("convert")
                 .WithDescription("Re-voice audio using a target speaker reference.")
                 .WithExample("convert", "source.wav", "-m", "openvoice", "--target", "reference.wav");
+            config.AddBranch("memory", memory =>
+            {
+                memory.SetDescription("Inspect hardware and preview a generation without loading model weights.");
+                memory.AddCommand<MemoryPlanCommand>("plan")
+                    .WithDescription("Estimate a text, image or video request against the active memory policy.");
+                memory.AddCommand<MemoryStatusCommand>("status")
+                    .WithAlias("devices")
+                    .WithDescription("Report host RAM, commit headroom and CUDA devices.");
+            });
             config.AddBranch("settings", settings =>
             {
                 settings.SetDescription("Read and change engine settings. They live in one file; 'settings path' prints it.");

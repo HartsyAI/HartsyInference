@@ -5,8 +5,10 @@ using HartsyInference.Cli.Dispatch;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using Spectre.Console.Cli;
 using Xunit;
 
 namespace HartsyInference.Cli.Tests;
@@ -43,6 +45,8 @@ public sealed class LiveMusicCliTests
             Style = "disco funk", Seconds = 12, Then = ["8:b", "4:a"], Seed = 5, Temperature = 0.7f, TopK = 20, StyleGuidance = 2f,
         };
         ParamState parameters = LiveMusicCommand.Parameters(settings);
+        Assert.Null(parameters.Memory);
+        Assert.Null(PlacementCli.Build(settings, settings.Backend).Options);
         Assert.Equal("12", parameters.Get("seconds"));
         Assert.Equal("5", parameters.Get("seed"));
         Assert.Equal("0.7", parameters.Get("temperature"));
@@ -58,6 +62,71 @@ public sealed class LiveMusicCliTests
     }
 
     [Fact]
+    public void OpeningAndPlanningCarryTheSameDeviceAllowlistAndMemoryPolicy()
+    {
+        LiveMusicCommand.Settings? open = null;
+        MemoryPlanCommand.Settings? plan = null;
+        CommandApp app = new();
+        app.Configure(config =>
+        {
+            config.Settings.StrictParsing = true;
+            config.AddDelegate<LiveMusicCommand.Settings>("live-music", (_, settings) =>
+            {
+                open = settings;
+                return 0;
+            });
+            config.AddDelegate<MemoryPlanCommand.Settings>("plan", (_, settings) =>
+            {
+                plan = settings;
+                return 0;
+            });
+        });
+        string[] flags = ["--model", "magenta-rt3", "--model-path", "local", "--devices", "cuda:3, cuda:1",
+            "--multi-gpu", "off", "--retention", "keep", "--ram-limit", "8GiB", "--vram-reserve", "1GiB"];
+        Assert.Equal(0, app.Run(["live-music", "--gpu", "3", .. flags]));
+        Assert.Equal(0, app.Run(["plan", "--modality", "livemusic", .. flags]));
+        Assert.NotNull(open);
+        Assert.NotNull(plan);
+        Assert.Equal(Modality.LiveMusic, plan.Modality);
+        Assert.Equal(open.ModelPath, plan.ModelPath);
+        (int? gpu, EngineOptions? options) = PlacementCli.Build(open, open.Backend);
+        Assert.Equal(3, gpu);
+        MemoryEstimateRequest estimate = plan.Estimate();
+        Assert.Null(estimate.Text);
+        Assert.Null(estimate.Duration);
+        foreach (MemoryPolicy? policy in new[] { LiveMusicCommand.Parameters(open).Memory, options?.Memory, estimate.Memory })
+        {
+            Assert.NotNull(policy);
+            Assert.Equal(new[] { "cuda:3", "cuda:1" }, policy.Devices);
+            Assert.Equal("off", policy.MultiGpu);
+            Assert.Equal("keep", policy.Retention);
+            Assert.Equal("8GiB", policy.RamLimit);
+            Assert.Equal("1GiB", policy.VramReserve);
+        }
+    }
+
+    [Fact]
+    public void UnsupportedStageOptionsAndTextPreviewsAreRefusedBeforeLoading()
+    {
+        Assert.Throws<ArgumentException>(() => LiveMusicCommand.Parameters(new() { LmShardGpu = 1 }));
+        Assert.Throws<ArgumentException>(() => LiveMusicCommand.Parameters(new() { TextEncoderGpu = 0 }));
+        Assert.Equal("off", LiveMusicCommand.Parameters(new() { Prefetch = "off" }).Memory!.Prefetch);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { Modality = Modality.LiveMusic, Prompt = "x" }.Estimate());
+    }
+
+    [Fact]
+    public void PolicyRefusalReachesDispatchBeforeAcquisitionOrOpeningTheStream()
+    {
+        FakeStream stream = new() { Refuse = true };
+        IInferenceEngine engine = FakeEngine.Create(stream);
+        ModelSpec spec = new() { Requested = "magenta-rt3", Modality = Modality.LiveMusic };
+        ParamState parameters = LiveMusicCommand.Parameters(new() { RamLimit = "1GiB" });
+        Assert.Throws<NotSupportedException>(() => GenerationDispatch.Validate(engine, spec, "", parameters));
+        Assert.Equal("1GiB", stream.Validated!.Memory!.RamLimit);
+        Assert.Null(stream.Request);
+    }
+
+    [Fact]
     public async Task TheRender_AppliesTheScheduleAtItsFrames_AndIsAWavOfTheAskedLength()
     {
         FakeStream stream = new();
@@ -65,13 +134,18 @@ public sealed class LiveMusicCliTests
         ParamState parameters = LiveMusicCommand.Parameters(new LiveMusicCommand.Settings
         {
             Style = "disco funk", Seconds = 1, Then = ["0.5:a jazz piano trio", "0.1:ambient", "5:too late"], Seed = 9,
+            MultiGpu = "off", Retention = "keep",
         });
         ModelSpec spec = new() { Requested = "magenta-rt3", Modality = Modality.LiveMusic, LocalPath = "x" };
 
+        GenerationDispatch.Validate(engine, spec, "disco funk", parameters);
         GeneratedArtifact artifact = await GenerationDispatch.RunAsync(engine, spec, "disco funk", parameters, null, quiet: true,
             CancellationToken.None);
 
         Assert.Equal(("disco funk", 9), (stream.Request!.Prompt, stream.Request.Seed));
+        Assert.Equal(stream.Validated, stream.Request);
+        Assert.Same(parameters.Memory, stream.Request.Memory);
+        Assert.Equal("keep", stream.Request.Memory!.Retention);
         // 1 s of 40 ms frames is 25; a change lands before the first frame that starts at or after its time.
         Assert.Equal([(3, "ambient"), (13, "a jazz piano trio")], stream.Styles);
         Assert.Equal(25, stream.FramesGenerated);
@@ -86,6 +160,8 @@ public sealed class LiveMusicCliTests
     private sealed class FakeStream : ILiveMusicSession
     {
         public LiveMusicRequest? Request { get; set; }
+        public LiveMusicRequest? Validated { get; set; }
+        public bool Refuse { get; init; }
         public List<(long Frame, string Prompt)> Styles { get; } = [];
         public bool Disposed { get; private set; }
         public int SampleRate => Rate;
@@ -134,6 +210,12 @@ public sealed class LiveMusicCliTests
 
     private sealed class FakeService(FakeStream stream) : ILiveMusicService
     {
+        public void Validate(ModelSpec spec, LiveMusicRequest request)
+        {
+            stream.Validated = request;
+            if (stream.Refuse) throw new NotSupportedException("Unsupported policy.");
+        }
+
         public Task<ILiveMusicSession> OpenAsync(ModelSpec spec, LiveMusicRequest request, CancellationToken cancel = default)
         {
             stream.Request = request;

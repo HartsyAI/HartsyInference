@@ -5,6 +5,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine;
+using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Audio.LiveMusic;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Requests;
@@ -40,7 +41,7 @@ public sealed class MagentaRtLiveMusicTests : IDisposable
 
         public long EstimateWeightBytes(string folder) => 0;
 
-        public ILiveMusicRunner Load(string folder, IBackend backend)
+        public ILiveMusicRunner Load(string folder, IBackend backend, AudioHostWindow window, LiveMusicDeviceWindow? device = null)
         {
             Loads++;
             MagentaDepthformer model = run.Tiny.Model(widen: false);

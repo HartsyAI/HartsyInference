@@ -18,6 +18,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="HartsyInference.Engine" />
     <InternalsVisibleTo Include="HartsyInference.LLM.Tests" />
     <InternalsVisibleTo Include="HartsyInference.Engine.Tests" />
     <InternalsVisibleTo Include="HartsyInference.Cuda.Tests" />

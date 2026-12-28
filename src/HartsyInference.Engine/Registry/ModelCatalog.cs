@@ -1378,6 +1378,8 @@ public static class ModelCatalog
             Hy4FlashCatalog.Instruct(),
             Hy4FlashCatalog.Fp8(),
             Hy4FlashCatalog.Base(),
+            Hy4FlashCatalog.Instruct41(),
+            Hy4FlashCatalog.Int4(),
             // Text / LLM — Maxwell-V1.0-Flash: host reference model (MaxwellModel, block-sparse attention with its indexer) on the Text path; CUDA real-weight run passed through TextService, reference token comparison pending.
             MaxwellCatalog.Build(),
 
@@ -3081,11 +3083,11 @@ public static class ModelCatalog
                 },
             },
             // DINOv3 ViT-L/16 is under the DINOv3 License (Meta, custom; not MIT or Apache-2.0) and gated on the hub.
-            // The 448 px conditioning configuration loads through Dinov2Preset.FromDinov3Weights; no CLI or VisionService path yet.
+            // Standalone image embeddings use the released 224 px grid. The 3D conditioner uses a separate 448 px grid.
             new CatalogEntry
             {
                 Id = "dinov3-vitl16", Modality = vis, DisplayName = "DINOv3 ViT-L/16 (pretrain)",
-                Architecture = "ViT-L/16 with RoPE, 4 storage tokens, LayerScale, GELU MLP", Status = vp, CliDrivable = false,
+                Architecture = "ViT-L/16 with RoPE, 4 storage tokens, LayerScale, GELU MLP", Status = vp, CliDrivable = true,
                 Assets = new ModelAsset[]
                 {
                     new() { Repo = "facebook/dinov3-vitl16-pretrain-lvd1689m", RepoPath = "model.safetensors",
@@ -3156,7 +3158,7 @@ public static class ModelCatalog
                 // sam3.pt. The mirror file's checksum is not yet compared with the upstream sha256 below; the downloader
                 // currently reads only Hugging Face repos, so the Repo below is the gated upstream and needs a token.
                 Id = "sam3", Modality = vis, DisplayName = "SAM 3 (text-grounded)", Architecture = "ViT (RoPE, windowed) + CLIP text tower + DETR-style detector + mask head", Status = st,
-                CliDrivable = false,
+                CliDrivable = true, // hartsy vision IMAGE -m sam3 -b cpu -p "red square"
                 Assets = new ModelAsset[]
                 {
                     new() { Repo = "facebook/sam3", RepoPath = "sam3.pt",

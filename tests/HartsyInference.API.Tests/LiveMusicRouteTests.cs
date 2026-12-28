@@ -117,6 +117,7 @@ public sealed class LiveMusicRouteTests : IAsyncLifetime
             ready.GetProperty("frameSamples").GetInt32(), ready.GetProperty("frameMs").GetDouble(), ready.GetProperty("leadFrames").GetInt32(),
             ready.GetProperty("format").GetString()));
         Assert.Equal(("disco funk", 4), (_stream.Request!.Prompt, _stream.Request.Seed));
+        Assert.Null(_stream.Request.Memory);
 
         (type, data) = await ReceiveAsync(socket);
         Assert.Equal(WebSocketMessageType.Binary, type);
@@ -167,6 +168,29 @@ public sealed class LiveMusicRouteTests : IAsyncLifetime
         Assert.True(last.GetProperty("stats").GetProperty("frames").GetInt64() >= 1);
         await Task.Delay(100);
         Assert.True(_stream.Disposed);
+    }
+
+    [Fact]
+    public async Task ARefusedOpenForwardsTheSessionPolicyAndReportsAnErrorBeforeReady()
+    {
+        _stream.OpenError = new NotSupportedException("The lease cannot enforce this memory limit.");
+        using ClientWebSocket socket = await ConnectAsync();
+        await SendTextAsync(socket, new
+        {
+            model = "magenta-rt3", modelPath = Path.GetTempPath(),
+            request = new { memory = new { devices = new[] { "cuda:2", "cuda:0" }, multiGpu = "off", ramLimit = "1GiB", retention = "keep" } },
+        });
+        (WebSocketMessageType type, byte[] data) = await ReceiveAsync(socket);
+        Assert.Equal(WebSocketMessageType.Text, type);
+        JsonElement error = Json(data);
+        Assert.Equal("error", error.GetProperty("type").GetString());
+        Assert.Contains("memory limit", error.GetProperty("message").GetString());
+        Assert.Equal(0, _stream.FramesGenerated);
+        Assert.NotNull(_stream.Request?.Memory);
+        Assert.Equal(new[] { "cuda:2", "cuda:0" }, _stream.Request.Memory.Devices);
+        Assert.Equal("off", _stream.Request.Memory.MultiGpu);
+        Assert.Equal("1GiB", _stream.Request.Memory.RamLimit);
+        Assert.Equal("keep", _stream.Request.Memory.Retention);
     }
 
     [Fact]
@@ -254,6 +278,7 @@ public sealed class LiveMusicRouteTests : IAsyncLifetime
     {
         private long _frames;
         public LiveMusicRequest? Request { get; set; }
+        public Exception? OpenError { get; set; }
         public List<(string Prompt, long Frame)> Styles { get; } = [];
         public IReadOnlyList<int>? Tokens { get; private set; }
         public (float Temperature, int TopK) Sampling { get; private set; }
@@ -300,6 +325,7 @@ public sealed class LiveMusicRouteTests : IAsyncLifetime
         public Task<ILiveMusicSession> OpenAsync(ModelSpec spec, LiveMusicRequest request, CancellationToken cancel = default)
         {
             stream.Request = request;
+            if (stream.OpenError is { } error) return Task.FromException<ILiveMusicSession>(error);
             return Task.FromResult<ILiveMusicSession>(stream);
         }
     }

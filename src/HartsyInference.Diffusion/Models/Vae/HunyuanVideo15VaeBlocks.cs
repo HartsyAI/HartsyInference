@@ -356,6 +356,22 @@ internal static class HunyuanVideo15VaeShuffle
     public static Tensor RepeatToChannels(IBackend backend, Tensor z, int outC)
         => RepeatChannels(backend, z, Quotient(outC, (int)z.Shape[1], "decoder start shortcut repeat"));
 
+    /// <summary>Returns a new activation. Both residual inputs remain with the caller.</summary>
+    internal static Tensor Add(IBackend backend, Tensor a, Tensor b)
+    {
+        Tensor output = new(a.Shape, DType.F32);
+        try
+        {
+            backend.Add(output, a, b);
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Single-head attention over all <c>T·H·W</c> tokens with MovieRoll's frame-causal mask (<c>prepare_causal_attention_mask</c>): a
     /// token attends to every token of its own frame and of every earlier frame. Scale is <c>1/√C</c>. This is not per-frame attention: earlier
     /// frames stay visible. It runs on the backend, one head-major SDPA per query frame over the keys that frame may see, so no S×S mask exists.
@@ -425,16 +441,26 @@ internal static class HunyuanVideo15VaeShuffle
             long past = (long)Frames * hw;
             long total = past + (long)frames * hw;
             Tensor newKeys = new(new TensorShape([1L, 1L, total, c]), DType.F32);
-            Tensor newValues = new(new TensorShape([1L, 1L, total, c]), DType.F32);
-            if (Keys is not null)
+            Tensor? newValues = null;
+            try
             {
-                StridedCopies.ScatterAxis(backend, newKeys, Keys, 2, 0);
-                StridedCopies.ScatterAxis(backend, newValues, Values!, 2, 0);
+                newValues = new Tensor(newKeys.Shape, DType.F32);
+                if (Keys is not null)
+                {
+                    StridedCopies.ScatterAxis(backend, newKeys, Keys, 2, 0);
+                    StridedCopies.ScatterAxis(backend, newValues, Values!, 2, 0);
+                }
+                StridedCopies.ScatterAxis(backend, newKeys, keys, 2, past);
+                StridedCopies.ScatterAxis(backend, newValues, values, 2, past);
             }
-            StridedCopies.ScatterAxis(backend, newKeys, keys, 2, past);
-            StridedCopies.ScatterAxis(backend, newValues, values, 2, past);
-            Keys?.Dispose();
-            Values?.Dispose();
+            catch
+            {
+                newKeys.Dispose();
+                newValues?.Dispose();
+                throw;
+            }
+            using Tensor? previousKeys = Keys;
+            using Tensor? previousValues = Values;
             Keys = newKeys;
             Values = newValues;
             Frames += frames;
@@ -547,19 +573,16 @@ internal sealed class HunyuanVideo15VaeResnet
     /// <summary>The block on <paramref name="x"/>; with a <paramref name="cache"/> the convs run as one chunk of a stream (their left context is the cache's).</summary>
     public Tensor Forward(IBackend backend, Tensor x, CausalStreamCache? cache = null)
     {
-        Tensor h = ConsumingOps.Silu(backend, _norm1.Forward(backend, x));
-        Tensor c1 = _conv1.ForwardStreaming(backend, h, cache);
-        h.Dispose();
-        Tensor h2 = ConsumingOps.Silu(backend, _norm2.Forward(backend, c1));
-        c1.Dispose();
-        Tensor c2 = _conv2.ForwardStreaming(backend, h2, cache);
-        h2.Dispose();
-        Tensor residual = _shortcut is null ? x : _shortcut.Forward(backend, x);
-        Tensor output = new(c2.Shape, DType.F32);
-        backend.Add(output, c2, residual);
-        c2.Dispose();
-        if (_shortcut is not null) residual.Dispose();
-        return output;
+        Tensor c1, h2, c2;
+        using (Tensor h = ConsumingOps.Silu(backend, _norm1.Forward(backend, x)))
+            c1 = _conv1.ForwardStreaming(backend, h, cache);
+        using (c1)
+            h2 = ConsumingOps.Silu(backend, _norm2.Forward(backend, c1));
+        using (h2)
+            c2 = _conv2.ForwardStreaming(backend, h2, cache);
+        using (c2)
+        using (Tensor? residual = _shortcut?.Forward(backend, x))
+            return HunyuanVideo15VaeShuffle.Add(backend, c2, residual ?? x);
     }
 }
 
@@ -581,19 +604,30 @@ internal sealed class HunyuanVideo15VaeMidAttention
     /// <summary>The block on <paramref name="x"/>; with a <paramref name="history"/> it is one chunk of a stream, whose frames also see the earlier chunks'.</summary>
     public Tensor Forward(IBackend backend, Tensor x, HunyuanVideo15VaeShuffle.AttentionHistory? history = null)
     {
-        Tensor hn = _norm.Forward(backend, x);
-        Tensor q = _q.Forward(backend, hn), k = _k.Forward(backend, hn), v = _v.Forward(backend, hn);
-        hn.Dispose();
-        Tensor attn = history is null
-            ? HunyuanVideo15VaeShuffle.FrameCausalAttention(backend, q, k, v)
-            : HunyuanVideo15VaeShuffle.FrameCausalAttentionChunk(backend, q, k, v, history);
-        q.Dispose(); k.Dispose(); v.Dispose();
-        Tensor projected = _proj.Forward(backend, attn);
-        attn.Dispose();
-        Tensor output = new(x.Shape, DType.F32);
-        backend.Add(output, x, projected);
-        projected.Dispose();
-        return output;
+        Tensor? q = null, k = null, v = null;
+        Tensor attn, projected;
+        try
+        {
+            using (Tensor hn = _norm.Forward(backend, x))
+            {
+                q = _q.Forward(backend, hn);
+                k = _k.Forward(backend, hn);
+                v = _v.Forward(backend, hn);
+            }
+            attn = history is null
+                ? HunyuanVideo15VaeShuffle.FrameCausalAttention(backend, q, k, v)
+                : HunyuanVideo15VaeShuffle.FrameCausalAttentionChunk(backend, q, k, v, history);
+        }
+        finally
+        {
+            q?.Dispose();
+            k?.Dispose();
+            v?.Dispose();
+        }
+        using (attn)
+            projected = _proj.Forward(backend, attn);
+        using (projected)
+            return HunyuanVideo15VaeShuffle.Add(backend, x, projected);
     }
 }
 

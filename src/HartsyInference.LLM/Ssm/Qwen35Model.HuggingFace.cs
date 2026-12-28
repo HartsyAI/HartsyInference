@@ -45,6 +45,7 @@ public sealed unsafe partial class Qwen35Model
         }
         int slots = plan?.Slots ?? cfg.NumLayers;
         List<Tensor> owned = [];
+        Qwen35Model? model = null;
         MoeFeedForward?[] moe = new MoeFeedForward?[slots];
         try
         {
@@ -80,7 +81,7 @@ public sealed unsafe partial class Qwen35Model
                 w[$"{dst}.post_attention_norm.weight"] = OnePlus(Require(hf, $"{src}.post_attention_layernorm.weight"), owned);
                 if (cfg.IsMoe)
                 {
-                    moe[i] = BuildHfMoe(hf, cfg, src);
+                    moe[i] = BuildHfMoe(hf, cfg, src, owned);
                 }
                 else
                 {
@@ -116,16 +117,17 @@ public sealed unsafe partial class Qwen35Model
             {
                 AddInjectionWeights(w, injection, owned);
             }
-            Qwen35Model model = new(null, w, cfg.HiddenSize, slots, cfg.VocabSize, cfg.RmsNormEps, cfg.FullAttentionInterval,
+            model = new(null, w, cfg.HiddenSize, slots, cfg.VocabSize, cfg.RmsNormEps, cfg.FullAttentionInterval,
                 linear, cfg.NumHeads, cfg.NumKvHeads, cfg.HeadDim, cfg.RotaryDim, cfg.RopeTheta, cfg.LinearConvKernel,
                 cfg.LinearKeyHeadDim, cfg.LinearValueHeadDim, cfg.LinearNumKeyHeads, cfg.LinearNumValueHeads, moe, maxSequenceLength);
             model._ownedTensors.AddRange(owned);
+            owned.Clear();
             model._headless = !cfg.TieWordEmbeddings && lmHeadKey is null;
             model.MropeSection = cfg.MropeSection ?? DefaultMropeSection;
             model.MropeInterleaved = cfg.MropeInterleaved;
             if (loop is not null)
             {
-                model.ConfigureLoop(loop, ReadMhcRouters(hf, loop, prefix, cfg.HiddenSize, owned), cfg.RopeScaling);
+                model.ConfigureLoop(loop, ReadMhcRouters(hf, loop, prefix, cfg.HiddenSize), cfg.RopeScaling);
             }
             else
             {
@@ -137,6 +139,7 @@ public sealed unsafe partial class Qwen35Model
         }
         catch
         {
+            model?.Dispose();
             foreach (Tensor t in owned) t.Dispose();
             throw;
         }
@@ -144,7 +147,7 @@ public sealed unsafe partial class Qwen35Model
 
     /// <summary>The routers of every physical layer in the plan's hyper-connection range, as F32 arrays.</summary>
     private static Dictionary<int, MhcRouterWeights> ReadMhcRouters(IReadOnlyDictionary<string, Tensor> hf, SenseNovaLoopConfig loop, string prefix,
-        int hidden, List<Tensor> owned)
+        int hidden)
     {
         int mix = 2 * loop.Streams + loop.Streams * loop.Streams;
         long width = (long)loop.Streams * hidden;
@@ -152,7 +155,9 @@ public sealed unsafe partial class Qwen35Model
         {
             Tensor t = Require(hf, key);
             if (t.ElementCount != expected) throw new InvalidDataException($"'{key}' holds {t.ElementCount} values; the router needs {expected}.");
-            return ToF32(t, owned).AsReadOnlySpan<float>().ToArray();
+            if (t.DType == DType.F32) return t.AsReadOnlySpan<float>().ToArray();
+            using Tensor converted = t.CastTo(DType.F32);
+            return converted.AsReadOnlySpan<float>().ToArray();
         }
         Dictionary<int, MhcRouterWeights> routers = [];
         for (int p = loop.MhcStart; p < loop.MhcEnd; p++)
@@ -168,7 +173,7 @@ public sealed unsafe partial class Qwen35Model
     /// <summary>One MoE layer of a HuggingFace Qwen3.5-MoE checkpoint: the router, the routed experts (per-expert tensors, or the fused
     /// <c>gate_up_proj</c> <c>[E, 2I, H]</c> and <c>down_proj</c> <c>[E, H, I]</c> stacks split into per-expert views), and the
     /// sigmoid-gated shared expert.</summary>
-    private static MoeFeedForward BuildHfMoe(IReadOnlyDictionary<string, Tensor> hf, Qwen35HfConfig cfg, string layer)
+    private static MoeFeedForward BuildHfMoe(IReadOnlyDictionary<string, Tensor> hf, Qwen35HfConfig cfg, string layer, List<Tensor> owned)
     {
         int e = cfg.NumExperts, inter = cfg.MoeIntermediateSize, hidden = cfg.HiddenSize;
         string mlp = $"{layer}.mlp";
@@ -219,7 +224,7 @@ public sealed unsafe partial class Qwen35Model
             Activation = ActivationKind.Silu,
         };
         MoeFeedForward ff = new(moeCfg, hidden, lowVram: false);
-        ff.LoadWeights(lw, layer);
+        ff.LoadWeights(lw, layer, owned);
         return ff;
     }
 
@@ -238,9 +243,14 @@ public sealed unsafe partial class Qwen35Model
         }
         ResetState();
         Tensor h = new(new TensorShape(1, seq, d), DType.F32);
-        for (int s = 0; s < seq; s++)
+        try
         {
-            CopyEmbeddingRow(W("token_embd.weight"), ids[s], d, (float*)h.DataPointer + (long)s * d);
+            EmbedLookup(h, ids);
+        }
+        catch
+        {
+            h.Dispose();
+            throw;
         }
         Tensor normed = RunTrunk(backend, h, seq);
         float[] result = new Span<float>((void*)normed.DataPointer, seq * d).ToArray();

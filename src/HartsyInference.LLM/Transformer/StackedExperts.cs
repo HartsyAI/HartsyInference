@@ -14,13 +14,32 @@ public static class StackedExperts
     /// <summary>Splits <paramref name="stacked"/> (<c>[E, outDim, inDim]</c>, or already flattened to <c>[E·outDim, inDim]</c>)
     /// into <paramref name="experts"/> views stored under <paramref name="targetFormat"/>, whose <c>{0}</c> is the expert index.</summary>
     public static void Split(IDictionary<string, Tensor> destination, Tensor stacked, string targetFormat, int experts, int outDim, int inDim)
+        => SplitCore(destination, stacked, targetFormat, experts, outDim, inDim, null);
+
+    /// <summary>A private CPU conversion and its aliases in disposal order. The caller must own the source.</summary>
+    internal sealed record CpuStack(Tensor[] Views, Tensor Flat, Tensor Source)
+    {
+        internal void Release()
+        {
+            foreach (Tensor view in Views) view.Dispose();
+            Flat.Dispose();
+            Source.Dispose();
+        }
+    }
+
+    internal static void SplitCore(IDictionary<string, Tensor> destination, Tensor stacked, string targetFormat, int experts,
+        int outDim, int inDim, List<CpuStack>? conversions)
     {
         Tensor flat = Flatten(stacked, experts, outDim, inDim);
+        Tensor[]? views = conversions is null ? null : new Tensor[experts];
         for (int x = 0; x < experts; x++)
         {
             string name = Name(targetFormat, x);
-            destination[name] = View(flat, (long)x * outDim, outDim, name);
+            Tensor view = View(flat, (long)x * outDim, outDim, name);
+            destination[name] = view;
+            if (views is not null) views[x] = view;
         }
+        if (views is not null) conversions!.Add(new CpuStack(views, flat, stacked));
     }
 
     /// <summary>Splits a fused gate+up stack (<c>[E, 2·inter, inDim]</c>, each expert's gate rows then its up rows, as ggml's

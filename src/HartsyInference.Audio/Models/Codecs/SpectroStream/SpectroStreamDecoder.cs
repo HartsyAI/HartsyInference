@@ -48,17 +48,16 @@ public sealed class SpectroStreamDecoder : IDisposable
         {
             _quantizer = new ResidualVectorQuantizer(config.RvqTruncation, config.CodebookSize, config.NumFeatures);
             built.Add(_quantizer);
-            _quantizer.LoadStacked(Require(weights, quantizerKey, [config.NumQuantizers, config.CodebookSize, config.NumFeatures]));
+            _quantizer.LoadStacked(Require(weights, quantizerKey, QuantizerShape(config)));
 
             Layout layout = Plan(config);
             _inputBins = layout.InputBins;
             _gridChannels = layout.GridChannels;
             _groups = config.ChannelSplits;
-            int projection = _inputBins * _gridChannels;
             ConvLoader load = new(weights, decoderPrefix, built);
-            _inputFirst = load.Conv("input_layer/conv1x1_first", config.NumFeatures, projection, 1, 1);
-            _inputBranch = load.Conv("input_layer/shortcut_layer/conv1x1_b1", config.NumFeatures, projection, 1, 1);
-            _inputBranchOut = load.Conv("input_layer/shortcut_layer/conv1x1_b2", projection, projection, 1, 1);
+            _inputFirst = load.Conv(layout.InputFirst);
+            _inputBranch = load.Conv(layout.InputBranch);
+            _inputBranchOut = load.Conv(layout.InputBranchOut);
 
             List<Block> blocks = [];
             int histories = 0, tails = 0;
@@ -69,24 +68,21 @@ public sealed class SpectroStreamDecoder : IDisposable
                 int tailSlot = -1, firstSlot = -1;
                 if (p.Resamples)
                 {
-                    up = load.Transposed($"{p.Name}/conv2dtranspose_{p.KernelTime}x{p.KernelFreq}", p.LaneIn, p.LaneOut,
-                        p.KernelTime, p.KernelFreq, p.StrideTime, p.StrideFreq);
+                    up = load.Transposed(p.First, p.StrideTime, p.StrideFreq);
                     tailSlot = up.TailFrames > 0 ? tails++ : -1;
                 }
                 else
                 {
-                    first = load.Conv($"{p.Name}/conv2d_3x3_a", p.LaneIn, p.LaneOut, 3, 3);
+                    first = load.Conv(p.First);
                     firstSlot = histories++;
                 }
-                StreamingCausalConv2d conv = load.Conv($"{p.Name}/conv2d_3x3", p.LaneOut, p.LaneOut, 3, 3);
-                StreamingCausalConv2d? shortcut = p.HasShortcut
-                    ? load.Conv($"{p.Name}/shortcut_layer/conv1x1", p.LaneIn, p.LaneOut, 1, 1) : null;
+                StreamingCausalConv2d conv = load.Conv(p.Second);
+                StreamingCausalConv2d? shortcut = p.HasShortcut ? load.Conv(p.Shortcut) : null;
                 blocks.Add(new Block(p.Lanes, p.Width, up, tailSlot, first, firstSlot, conv, histories++, shortcut,
                     p.StrideTime, p.StrideFreq));
             }
             _blocks = [.. blocks];
-            _output = load.Conv("output_layer/base_conv_last", layout.OutputLaneIn, config.NumChannels / _groups,
-                config.DecoderBaseKernel, config.DecoderBaseKernel);
+            _output = load.Conv(layout.Output);
             _historySlots = histories + 1;
             _tailSlots = tails;
             _synthesisWindow = StreamingIstft.OverlapCompensatedWindow(HannWindow.Get(config.StftFrameLength), config.StftFrameStep);
@@ -106,6 +102,14 @@ public sealed class SpectroStreamDecoder : IDisposable
     {
         using SafeTensorsLoader loader = new();
         loader.Load(path);
+        return Load(config, loader);
+    }
+
+    /// <summary>Copies weights from the caller's open mapping, checking payload sizes before borrowing any tensor.</summary>
+    internal static SpectroStreamDecoder Load(SpectroStreamConfig config, SafeTensorsLoader loader)
+    {
+        ArgumentNullException.ThrowIfNull(loader);
+        WeightBytes(config, loader.Descriptors);
         Dictionary<string, Tensor> tensors = loader.GetAllTensors();
         try
         {
@@ -114,6 +118,50 @@ public sealed class SpectroStreamDecoder : IDisposable
         finally
         {
             foreach (Tensor tensor in tensors.Values) tensor.Dispose();
+        }
+    }
+
+    /// <summary>Retained F32 tensors and the subset read by the backend. The CPU alone reads the truncated codebooks.</summary>
+    internal static (long PrivateBytes, long PreloadBytes) WeightBytes(SpectroStreamConfig config,
+        IReadOnlyDictionary<string, SafeTensorDescriptor> tensors) => WeightBytes(config, tensors, out _);
+
+    /// <summary>Includes the simultaneous F32 cast and reordered kernel in the private tensor peak during conversion.</summary>
+    internal static (long PrivateBytes, long PreloadBytes) WeightBytes(SpectroStreamConfig config,
+        IReadOnlyDictionary<string, SafeTensorDescriptor> tensors, out long loadPeakBytes)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        ArgumentNullException.ThrowIfNull(tensors);
+        Validate(config);
+        Layout layout = Plan(config);
+        Check(DefaultQuantizerKey, QuantizerShape(config));
+        checked
+        {
+            long rvq = (long)config.RvqTruncation * config.CodebookSize * config.NumFeatures * sizeof(float);
+            long retained = rvq;
+            loadPeakBytes = rvq;
+            foreach (ConvPlan layer in layout.InLoadOrder())
+            {
+                DType source = Check(layer.KernelKey(DefaultDecoderPrefix), layer.KernelShape);
+                Check(layer.BiasKey(DefaultDecoderPrefix), layer.BiasShape);
+                long kernel = layer.KernelShape.ElementCount * sizeof(float);
+                retained += kernel + layer.BiasShape.ElementCount * sizeof(float);
+                loadPeakBytes = Math.Max(loadPeakBytes, retained + (source == DType.F32 ? 0 : kernel));
+            }
+            return (retained, retained - rvq);
+        }
+
+        DType Check(string key, TensorShape expected)
+        {
+            if (!tensors.TryGetValue(key, out SafeTensorDescriptor? descriptor))
+                throw new InvalidDataException($"The SpectroStream checkpoint has no '{key}'.");
+            if (descriptor.Shape != expected)
+                throw new InvalidDataException($"'{key}' is {descriptor.Shape}, not {expected}.");
+            DType dtype = descriptor.DType;
+            if (!dtype.IsFloatingPoint && dtype != DType.F64)
+                throw new NotSupportedException($"SpectroStream cannot convert '{key}' from {dtype.Name} to F32.");
+            if (descriptor.ByteLength != checked(expected.ElementCount * dtype.SizeInBytes))
+                throw new InvalidDataException($"'{key}' has an invalid byte length for {expected} {dtype.Name}.");
+            return dtype;
         }
     }
 
@@ -142,6 +190,11 @@ public sealed class SpectroStreamDecoder : IDisposable
                 histories[block.ConvSlot] = block.Conv.CreateHistory(backend, block.Lanes, block.Width * block.UpFreq);
             }
             histories[^1] = _output.CreateHistory(backend, _groups, _config.NumBins);
+            StreamingIstft[] synthesizers = new StreamingIstft[_config.AudioChannels];
+            for (int a = 0; a < synthesizers.Length; a++)
+                synthesizers[a] = new StreamingIstft(_config.FftLength, _config.StftFrameStep, _synthesisWindow, normalizeOverlap: false);
+            return new SpectroStreamDecoderStream(histories, tails, _config.DecoderLookahead * _config.TimeStride, synthesizers,
+                _config.NumBins);
         }
         catch
         {
@@ -149,11 +202,6 @@ public sealed class SpectroStreamDecoder : IDisposable
             foreach (Tensor? t in tails) t?.Dispose();
             throw;
         }
-        StreamingIstft[] synthesizers = new StreamingIstft[_config.AudioChannels];
-        for (int a = 0; a < synthesizers.Length; a++)
-            synthesizers[a] = new StreamingIstft(_config.FftLength, _config.StftFrameStep, _synthesisWindow, normalizeOverlap: false);
-        return new SpectroStreamDecoderStream(histories, tails, _config.DecoderLookahead * _config.TimeStride, synthesizers,
-            _config.NumBins);
     }
 
     /// <summary>Decodes token frames, <paramref name="codes"/> frame-major <c>[frames, levels]</c> (codeword indices, not
@@ -218,13 +266,30 @@ public sealed class SpectroStreamDecoder : IDisposable
     /// lookahead counter <c>[1]</c>, the inverse STFT overlap <c>[1, frame - hop, audio channels]</c>), without masks.</summary>
     internal static IReadOnlyList<(string Name, int[] Shape)> DescribeState(SpectroStreamConfig config)
     {
+        List<(string, int[])> state = DescribeHistories(config);
+        state.Add(("lookahead countdown", [1]));
+        state.Add(("inverse stft overlap", [1, config.StftFrameLength - config.StftFrameStep, config.AudioChannels]));
+        return state;
+    }
+
+    /// <summary>F32 tensor bytes of one stream's convolution histories and transposed tails, excluding managed FFT state.</summary>
+    internal static long HistoryBytes(SpectroStreamConfig config)
+    {
+        long bytes = 0;
+        foreach ((_, int[] shape) in DescribeHistories(config))
+            bytes = checked(bytes + (long)shape[0] * shape[1] * shape[2] * shape[3] * sizeof(float));
+        return bytes;
+    }
+
+    private static List<(string, int[])> DescribeHistories(SpectroStreamConfig config)
+    {
         ArgumentNullException.ThrowIfNull(config);
         Validate(config);
         Layout layout = Plan(config);
         List<(string, int[])> state = [];
         foreach (BlockPlan b in layout.Blocks)
         {
-            int outWidth = b.Width * b.StrideFreq;
+            int outWidth = checked(b.Width * b.StrideFreq);
             if (b.Resamples && b.KernelTime > b.StrideTime)
                 state.Add(($"{b.Name}/transposed tail", [b.Lanes, b.KernelTime - b.StrideTime, outWidth, b.LaneOut]));
             if (!b.Resamples)
@@ -233,8 +298,6 @@ public sealed class SpectroStreamDecoder : IDisposable
         }
         state.Add(("output_layer/base_conv_last history",
             [config.ChannelSplits, config.DecoderBaseKernel - 1, config.NumBins, layout.OutputLaneIn]));
-        state.Add(("lookahead countdown", [1]));
-        state.Add(("inverse stft overlap", [1, config.StftFrameLength - config.StftFrameStep, config.AudioChannels]));
         return state;
     }
 
@@ -373,11 +436,44 @@ public sealed class SpectroStreamDecoder : IDisposable
         }
         if (width != config.NumBins)
             throw new InvalidDataException($"The ratios reach {width} bins, not {config.NumBins}.");
-        return new Layout(inputBins, depth, [.. blocks], laneIn);
+        return new Layout(config, inputBins, depth, [.. blocks], laneIn);
+    }
+
+    private static TensorShape QuantizerShape(SpectroStreamConfig config) =>
+        new(config.NumQuantizers, config.CodebookSize, config.NumFeatures);
+
+    private readonly record struct ConvPlan(string Name, int Input, int Output, int Time, int Frequency)
+    {
+        public TensorShape KernelShape => new(Time, Frequency, Input, Output);
+        public TensorShape BiasShape => new(Output);
+        public string KernelKey(string prefix) => $"{prefix}{Name}/conv/kernel";
+        public string BiasKey(string prefix) => $"{prefix}{Name}/conv/bias";
     }
 
     /// <summary>The decoder's shape plan.</summary>
-    private sealed record Layout(int InputBins, int GridChannels, BlockPlan[] Blocks, int OutputLaneIn);
+    private sealed record Layout(SpectroStreamConfig Config, int InputBins, int GridChannels, BlockPlan[] Blocks, int OutputLaneIn)
+    {
+        private int Projection => checked(InputBins * GridChannels);
+        public ConvPlan InputFirst => new("input_layer/conv1x1_first", Config.NumFeatures, Projection, 1, 1);
+        public ConvPlan InputBranch => new("input_layer/shortcut_layer/conv1x1_b1", Config.NumFeatures, Projection, 1, 1);
+        public ConvPlan InputBranchOut => new("input_layer/shortcut_layer/conv1x1_b2", Projection, Projection, 1, 1);
+        public ConvPlan Output => new("output_layer/base_conv_last", OutputLaneIn,
+            Config.NumChannels / Config.ChannelSplits, Config.DecoderBaseKernel, Config.DecoderBaseKernel);
+
+        public IEnumerable<ConvPlan> InLoadOrder()
+        {
+            yield return InputFirst;
+            yield return InputBranch;
+            yield return InputBranchOut;
+            foreach (BlockPlan block in Blocks)
+            {
+                yield return block.First;
+                yield return block.Second;
+                if (block.HasShortcut) yield return block.Shortcut;
+            }
+            yield return Output;
+        }
+    }
 
     /// <summary>One residual block's shapes, per lane.</summary>
     private sealed record BlockPlan(string Name, int Lanes, int Width, int LaneIn, int LaneOut, int StrideTime,
@@ -388,6 +484,12 @@ public sealed class SpectroStreamDecoder : IDisposable
         public int KernelTime => Math.Max(3, 2 * StrideTime);
 
         public int KernelFreq => Math.Max(3, 2 * StrideFreq);
+
+        public ConvPlan First => Resamples
+            ? new($"{Name}/conv2dtranspose_{KernelTime}x{KernelFreq}", LaneIn, LaneOut, KernelTime, KernelFreq)
+            : new($"{Name}/conv2d_3x3_a", LaneIn, LaneOut, 3, 3);
+        public ConvPlan Second => new($"{Name}/conv2d_3x3", LaneOut, LaneOut, 3, 3);
+        public ConvPlan Shortcut => new($"{Name}/shortcut_layer/conv1x1", LaneIn, LaneOut, 1, 1);
     }
 
     private static void Validate(SpectroStreamConfig config)
@@ -408,40 +510,43 @@ public sealed class SpectroStreamDecoder : IDisposable
             throw new ArgumentException("The lookahead must be non-negative and the RVQ truncation within the codebook levels.", nameof(config));
     }
 
-    private static Tensor Require(IReadOnlyDictionary<string, Tensor> weights, string key, ReadOnlySpan<long> shape)
+    private static Tensor Require(IReadOnlyDictionary<string, Tensor> weights, string key, TensorShape shape)
     {
         if (!weights.TryGetValue(key, out Tensor? tensor))
             throw new InvalidDataException($"The SpectroStream checkpoint has no '{key}'.");
-        if (tensor.Shape != new TensorShape(shape))
-            throw new InvalidDataException($"'{key}' is {tensor.Shape}, not {new TensorShape(shape)}.");
+        if (tensor.Shape != shape)
+            throw new InvalidDataException($"'{key}' is {tensor.Shape}, not {shape}.");
         return tensor;
     }
 
     /// <summary>Reads one convolution's HWIO kernel and bias, checks the shape, converts and records it for cleanup.</summary>
     private sealed class ConvLoader(IReadOnlyDictionary<string, Tensor> weights, string prefix, List<IDisposable> built)
     {
-        public StreamingCausalConv2d Conv(string name, int input, int output, int kt, int kf)
-        {
-            (Tensor kernel, Tensor bias) = Read(name, kt, kf, input, output);
-            StreamingCausalConv2d conv = new(HwioKernels.ToConv2d(kernel), bias);
-            built.Add(conv);
-            return conv;
-        }
+        public StreamingCausalConv2d Conv(ConvPlan plan) =>
+            Build(plan, HwioKernels.ToConv2d, static (kernel, bias) => new StreamingCausalConv2d(kernel, bias));
 
-        public StreamingConvTranspose2d Transposed(string name, int input, int output, int kt, int kf, int st, int sf)
-        {
-            (Tensor kernel, Tensor bias) = Read(name, kt, kf, input, output);
-            StreamingConvTranspose2d up = new(HwioKernels.ToConvTranspose2d(kernel), bias, st, sf,
-                StreamingConvTranspose2d.SameCropLeft(kf, sf));
-            built.Add(up);
-            return up;
-        }
+        public StreamingConvTranspose2d Transposed(ConvPlan plan, int st, int sf) =>
+            Build(plan, HwioKernels.ToConvTranspose2d, (kernel, bias) => new StreamingConvTranspose2d(kernel, bias, st, sf,
+                StreamingConvTranspose2d.SameCropLeft(plan.Frequency, sf)));
 
-        private (Tensor Kernel, Tensor Bias) Read(string name, int kt, int kf, int input, int output)
+        private T Build<T>(ConvPlan plan, Func<Tensor, Tensor> convert, Func<Tensor, Tensor, T> create) where T : IDisposable
         {
-            Tensor kernel = Require(weights, $"{prefix}{name}/conv/kernel", [kt, kf, input, output]);
-            Tensor bias = Require(weights, $"{prefix}{name}/conv/bias", [output]).CastTo(DType.F32);
-            return (kernel, bias);
+            Tensor source = Require(weights, plan.KernelKey(prefix), plan.KernelShape);
+            Tensor? bias = Require(weights, plan.BiasKey(prefix), plan.BiasShape).CastTo(DType.F32);
+            Tensor? kernel = null;
+            try
+            {
+                kernel = convert(source);
+                T layer = create(kernel, bias);
+                built.Add(layer);
+                kernel = bias = null;
+                return layer;
+            }
+            finally
+            {
+                kernel?.Dispose();
+                bias?.Dispose();
+            }
         }
     }
 

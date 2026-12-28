@@ -74,7 +74,7 @@ public sealed partial class MusicService
         ThrottledProgress throttle = new ThrottledProgress(progress ?? new LoggedProgress(LogTag));
         WavSampleFormat wavFormat = request.WavFormat ?? WavSampleFormat.Pcm16;
         IBackend backend = _engine.Backend;
-        MusicLoadContext loadContext = BuildLoadContext(backend, request);
+        MusicLoadContext loadContext = BuildLoadContext(backend, request, descriptor.SupportsLayerSharding);
         string checkpointKey = descriptor.CacheKey(selector);
         string key = checkpointKey + loadContext.CacheSuffix();
         RequireTranscriberDevice(steps);
@@ -84,7 +84,7 @@ public sealed partial class MusicService
             ScoreWork work = new ScoreWork(checkedRequest);
             StagedProgress staged = new StagedProgress(ScoreStages(steps, descriptor, request, ResidentAtStart(steps, key)), throttle);
             MusicRequest prepared = await PrepareScoreAsync(checkedRequest, work, staged, cancel).ConfigureAwait(false);
-            return await _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext, FootprintOf(descriptor, prepared)), async ct =>
+            return await _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext, prepared, FootprintOf(descriptor, prepared)), async ct =>
             {
                 if (!_engine.AudioRuntime.Music.IsResident(key))
                     staged.Report(MusicStageNames.Loading, 0, 1);
@@ -107,7 +107,7 @@ public sealed partial class MusicService
         MusicRequest request = checkedRequest.Request;
         MusicModelDescriptor descriptor = MusicCatalog.Resolve(selector.Id);
         IBackend backend = _engine.Backend;
-        MusicLoadContext loadContext = BuildLoadContext(backend, request);
+        MusicLoadContext loadContext = BuildLoadContext(backend, request, descriptor.SupportsLayerSharding);
         string checkpointKey = descriptor.CacheKey(selector);
         string key = checkpointKey + loadContext.CacheSuffix();
         ThrottledProgress? throttle = reportsProgress ? new ThrottledProgress(progress ?? new LoggedProgress(LogTag)) : null;
@@ -126,7 +126,7 @@ public sealed partial class MusicService
                 staged?.Complete();
                 return WithNotices(new ScorePlanResult { Abc = MusicScoreSteps.ScoreOf(prepared), Truncated = work.TranscriptionTruncated }, checkedRequest, work);
             }
-            ScorePlanResult result = await _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext), async ct =>
+            ScorePlanResult result = await _engine.AudioRuntime.RunAsync(backend, Job(key, checkpointKey, loadContext, prepared), async ct =>
             {
                 if (!_engine.AudioRuntime.Music.IsResident(key))
                     staged?.Report(MusicStageNames.Loading, 0, 1);
@@ -209,7 +209,7 @@ public sealed partial class MusicService
             staged is null ? null : (done, total) => staged.Report(MusicStageNames.Transcribe, done, total),
             ReleaseAfter: true);
         ScoreTranscriptResult transcript = await _engine.TranscribeInternal
-            .RunScoreAsync(MusicScoreSteps.TranscriberSpec, new AudioRequest { Audio = request.Cover! }, run, cancel).ConfigureAwait(false);
+            .RunScoreAsync(MusicScoreSteps.TranscriberSpec, new AudioRequest { Audio = request.Cover!, Memory = request.Memory }, run, cancel).ConfigureAwait(false);
         cancel.ThrowIfCancellationRequested();
 
         work.Notes[TranscriptionWindowsKey] = transcript.WindowCount.ToString(CultureInfo.InvariantCulture);

@@ -17,6 +17,10 @@ internal abstract class TensorLifetimeProbe
     /// tensor, so throwing here fails that op.</summary>
     public abstract void OnMaterializing(Tensor tensor);
 
+    /// <summary>An im2col workspace is live alongside the current tensors. The next image reuses the
+    /// same budget. Report the instantaneous byte count without adding a tensor to the live set.</summary>
+    public virtual void OnCpuScratch(long bytes) { }
+
     /// <summary><see cref="Tensor.Dispose"/> ran on <paramref name="tensor"/>, or <see cref="Tensor.IntoShape"/> handed its storage
     /// on. <paramref name="alreadyDisposed"/> is true when the tensor had been disposed before this call.</summary>
     public abstract void OnDisposed(Tensor tensor, bool alreadyDisposed);

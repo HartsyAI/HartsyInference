@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
 using HartsyInference.Audio.Cache;
+using HartsyInference.Cli.Dispatch;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using Spectre.Console;
 
@@ -51,7 +53,9 @@ public static class ModelAcquisition
 
     /// <summary>Downloads <paramref name="spec"/>'s catalog assets if missing (with confirmation). No-op for models with no preset assets.</summary>
     /// <returns>The spec pointed at the now-present primary file, to be disposed when the run ends.</returns>
-    public static AcquiredModel EnsurePresent(ModelSpec spec)
+    public static AcquiredModel EnsurePresent(ModelSpec spec) => EnsureForGeneration(spec, null);
+
+    internal static AcquiredModel EnsureForGeneration(ModelSpec spec, ParamState? parameters)
     {
         _fetchSteps++;
         // A Duo run also needs a backbone no catalog file provides, so it is refused before anything is offered.
@@ -60,7 +64,7 @@ public static class ModelAcquisition
             throw new DirectoryNotFoundException(refusal);
         }
         bool declined = false;
-        ModelSpec ready = Acquire(spec, ref declined);
+        ModelSpec ready = Acquire(spec, parameters, ref declined);
         return new AcquiredModel(ready, declined ? RefuseForThisRun(spec) : null);
     }
 
@@ -93,9 +97,26 @@ public static class ModelAcquisition
     private static bool MayDownload() =>
         MayDownload(InteractivePrompt.CanAsk, static () => InteractivePrompt.Confirm("Download these now?", defaultYes: false));
 
-    private static ModelSpec Acquire(ModelSpec spec, ref bool declined)
+    /// <summary>Omit only the Ming defaults replaced by the request. The recipe still gets the original catalog for validation.</summary>
+    internal static CatalogEntry? AcquisitionCatalog(ModelSpec spec, ParamState? parameters)
     {
-        if (spec.Catalog is not { } cat || cat.Assets.Count == 0)
+        if (parameters is null || spec is not { Modality: Modality.Image, Catalog: { Id: "ming-image" } catalog })
+            return spec.Catalog;
+
+        ComponentOverrides? components = GenerationDispatch.BuildImageComponents(parameters, spec);
+        bool ling = !string.IsNullOrWhiteSpace(components?.Ling);
+        bool vae = !string.IsNullOrWhiteSpace(components?.Vae);
+        if (!ling && !vae) return catalog;
+        return catalog with
+        {
+            Assets = [.. catalog.Assets.Where(asset =>
+                !(ling && asset == SideModels.MingImageTextEncoder02Int8ConvRot) && !(vae && asset == SideModels.MingImageVae))],
+        };
+    }
+
+    private static ModelSpec Acquire(ModelSpec spec, ParamState? parameters, ref bool declined)
+    {
+        if (AcquisitionCatalog(spec, parameters) is not { } cat || cat.Assets.Count == 0)
             return spec;
 
         if (UsesAudioCache(cat, spec.Modality))
@@ -151,6 +172,8 @@ public static class ModelAcquisition
 
         string? primary = isFolderFamily ? null : ModelDownloader.PrimaryLocalPath(cat);
         AnsiConsole.MarkupLine("[green]✓ model files ready.[/]");
+        // Fetching a missing sidecar must not replace an explicit SeedVR2 or Ming transformer.
+        if (spec.LocalPath is not null && (spec.Modality == Modality.Restore || cat.Id == "ming-image")) return spec;
         return primary is not null ? spec with { LocalPath = primary } : spec;
     }
 

@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.LLM.Transformer;
@@ -57,27 +58,50 @@ internal static class ProjectionOps
         return true;
     }
 
+    /// <summary>Check both the element count and byte count before tensor construction or native row offsets.</summary>
+    internal static long CheckedStorageBytes(DType dtype, long rows, long columns)
+    {
+        long elements = checked(rows * columns);
+        return checked(elements / dtype.BlockElementCount * (dtype.IsQuantized ? dtype.BlockByteSize : dtype.SizeInBytes));
+    }
+
     /// <summary>Concatenates weight (<c>[N,K]</c>) or bias (<c>[N]</c>) tensors along dim 0 (output rows) via a plain byte-level copy — correct for any dtype, including block-quantized formats, since a GGUF/our quant block never spans two output rows. Load-time only, used to fuse separate Q/K/V or gate/up projections into a single larger GEMV dispatch. All parts must share dtype and (for 2D) K.</summary>
     public static unsafe Tensor ConcatRows(params Tensor[] parts)
     {
+        if (parts.Length == 0) throw new ArgumentException("Expected at least one projection.", nameof(parts));
         DType dt = parts[0].DType;
-        long elementsPerRow = parts[0].ElementCount / parts[0].Shape[0];
+        int rank = parts[0].Shape.Rank;
+        long columns = rank == 2 ? parts[0].Shape[1] : 1;
         long totalRows = 0;
-        foreach (Tensor p in parts) totalRows += p.Shape[0];
-        TensorShape outShape = parts[0].Shape.Rank == 1 ? new TensorShape(totalRows)
-            : new TensorShape(totalRows, parts[0].Shape[1]);
-        Tensor result = new(outShape, dt);
-        long rowBytes = dt.ComputeByteCount(elementsPerRow);
-        byte* dst = (byte*)result.DataPointer;
-        long offset = 0;
         foreach (Tensor p in parts)
         {
-            byte* src = (byte*)p.DataPointer;
-            long bytes = p.Shape[0] * rowBytes;
-            Buffer.MemoryCopy(src, dst + offset, bytes, bytes);
-            offset += bytes;
+            if (rank is not (1 or 2) || p.Shape.Rank != rank || p.Shape[0] <= 0 || columns <= 0
+                || (rank == 2 && p.Shape[1] != columns) || p.DType != dt)
+                throw new ArgumentException($"Cannot fuse {p.DType} {p.Shape} with {dt} {parts[0].Shape}.", nameof(parts));
+            totalRows = checked(totalRows + p.Shape[0]);
         }
-        return result;
+        long totalBytes = CheckedStorageBytes(dt, totalRows, columns);
+        long rowBytes = dt.ComputeByteCount(columns); // Each quantized row must hold whole blocks.
+        TensorShape outShape = rank == 1 ? new TensorShape(totalRows) : new TensorShape(totalRows, columns);
+        Tensor result = new(outShape, dt);
+        try
+        {
+            byte* dst = (byte*)result.DataPointer;
+            long offset = 0;
+            foreach (Tensor p in parts)
+            {
+                byte* src = (byte*)p.DataPointer;
+                long bytes = p.Shape[0] * rowBytes;
+                Buffer.MemoryCopy(src, dst + offset, totalBytes - offset, bytes);
+                offset += bytes;
+            }
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Uploads <paramref name="source"/> once via a cheap, backend-agnostic <c>Scale(_, _, 1f)</c> identity op and returns the resident
@@ -121,6 +145,41 @@ internal static class ProjectionOps
             sin.Dispose();
         }
         return (residentCos, residentSin);
+    }
+
+    /// <summary>Projects [tokens, hidden] into [tokens, vocabulary] on the host. The CPU linear widens
+    /// narrow float weights to F32, so limit the temporary copy to one vocabulary window at a time.</summary>
+    public static void ProjectHostHead(IBackend backend, Tensor logits, Tensor hidden, Tensor head, int windowRows) =>
+        ProjectHostHead(backend, logits, hidden, head, windowRows, CancellationToken.None);
+
+    /// <summary>Checks for cancellation between host weight windows and before publishing the final projection.</summary>
+    internal static void ProjectHostHead(IBackend backend, Tensor logits, Tensor hidden, Tensor head, int windowRows, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        ArgumentOutOfRangeException.ThrowIfLessThan(windowRows, 1);
+        int rows = checked((int)hidden.Shape[0]);
+        int width = checked((int)hidden.Shape[1]);
+        int vocabulary = checked((int)head.Shape[0]);
+        if (backend.Device != DeviceKind.Cpu || (head.DType != DType.BF16 && head.DType != DType.F16)
+            || vocabulary <= windowRows || head.LowRankAdjunct is not null || head.QuantInfo is not null)
+        {
+            ProjectHead(backend, logits, hidden, head, width, rows, lowVram: false);
+            cancel.ThrowIfCancellationRequested();
+            return;
+        }
+
+        for (int start = 0; start < vocabulary;)
+        {
+            cancel.ThrowIfCancellationRequested();
+            int count = Math.Min(windowRows, vocabulary - start);
+            using Tensor weight = head.SliceRows(start, count);
+            using Tensor result = new(new TensorShape(rows, count), DType.F32);
+            ProjectHead(backend, result, hidden, weight, width, rows, lowVram: false);
+            cancel.ThrowIfCancellationRequested();
+            StridedCopies.ScatterAxis(backend, logits, result, axis: 1, start);
+            start += count;
+        }
+        cancel.ThrowIfCancellationRequested();
     }
 
     /// <summary>Projects <paramref name="hidden"/> <c>[1, t, hidden]</c> through the lm_head <paramref name="headW"/> into <paramref name="logits"/>: the fused

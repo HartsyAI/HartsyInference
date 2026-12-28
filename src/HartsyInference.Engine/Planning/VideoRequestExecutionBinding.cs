@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Planning;
@@ -161,6 +162,7 @@ internal sealed class VideoRequestExecutionBinding
         CaptureMedia(request.DrivingMaskVideo, mediaBuffers);
         return request with
         {
+            Memory = request.Memory is null ? null : MemoryPolicy.Resolve(null, request.Memory),
             ReferenceImages = SnapshotList(request.ReferenceImages, image => CaptureMedia(image, mediaBuffers),
                 nameof(VideoRequest.ReferenceImages)),
             ReferenceVideos = SnapshotList(request.ReferenceVideos, reference => CaptureMedia(reference, mediaBuffers),

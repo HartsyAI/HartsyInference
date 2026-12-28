@@ -25,7 +25,7 @@ public sealed class KnobProfileOldRoutesTests
         "numerics.graphDecode", "numerics.groupedLinear", "numerics.h3ChainCarryLatents", "numerics.hiftDeterministic",
         "numerics.hiftStreamMargin", "numerics.highPrecisionGemm", "numerics.int8AttnV2", "numerics.int8AttnV2F16Pv",
         "numerics.int8AttnV2MinTokens", "numerics.int8AttnV2Rotate", "numerics.int8AttnV2VTile", "numerics.int8FusedMma",
-        "numerics.int8MmaSwizzle", "numerics.int8MmaWideGate", "numerics.krea2FullPrecision", "numerics.lensBf16", "numerics.lmNormFast",
+        "numerics.int8MmaSwizzle", "numerics.int8MmaWideGate", "numerics.jitWorldBf16", "numerics.krea2FullPrecision", "numerics.lensBf16", "numerics.lmNormFast",
         "numerics.lmNormWide", "numerics.longcatAttentionF16", "numerics.longcatBf16Residual", "numerics.longcatDitBf16",
         "numerics.longcatFp8Ffn", "numerics.longcatInt8WeightOnly", "numerics.longcatRefine", "numerics.ltx2Ancestral",
         "numerics.ltx2DiffusionVae", "numerics.ltx2Gatefuse", "numerics.ltx2Ropef16", "numerics.ltx2SageTokenmajor", "numerics.ltx2Shift",
@@ -44,14 +44,15 @@ public sealed class KnobProfileOldRoutesTests
         "numerics.vkDisableCoopmat", "numerics.vkF16Gemm", "numerics.vkFlashCm2Prefill", "numerics.vkFlashDecodeSplit", "numerics.vkFp8",
         "numerics.vkInt8", "numerics.vkLlmGraph", "numerics.vkPushDescriptors", "numerics.vkSubmitPerOp", "numerics.vkTiledAttention",
         "numerics.w8a8", "numerics.wanF16", "numerics.wanSolverOrder", "numerics.xpartFastDecode",
-        // Qwen4 routes that are off by default (opt-in): at their default the old routes run, so the profile need not (and may not) pin them.
-        "numerics.qwen4DensePaged", "numerics.qwen4SplitPasses",
+        // These precision and scheduling routes require opt-in. A profile cannot pin a setting to its default.
+        "numerics.jitWorldBf16", "numerics.qwen4DensePaged", "numerics.qwen4SplitPasses",
     };
 
     [Fact]
     public void EveryNumericsSetting_IsPinnedOrNamedOlder()
     {
         KnobProfile profile = KnobProfiles.OldRoutes;
+        Assert.False(EngineKnobs.JitWorldBf16.Default);
         List<string> unclassified = [], both = [];
         foreach (object knob in KnobRegistry.All)
         {

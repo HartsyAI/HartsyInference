@@ -44,6 +44,8 @@ public sealed class Da3Backbone : IDisposable
     private readonly List<Tensor> _owned = [];   // the permuted Q/K copies made at load
     private int _headDim;
 
+    internal (int Width, int Height)? CachedPositionGrid => _encoder.CachedPositionGrid;
+
     public Da3Backbone(Da3Preset preset)
     {
         ArgumentNullException.ThrowIfNull(preset);
@@ -65,8 +67,10 @@ public sealed class Da3Backbone : IDisposable
 
     private void ReleaseOwned()
     {
+        _encoder.ReleasePositionCache();
         foreach (Tensor copy in _owned) copy.Dispose();
         _owned.Clear();
+        _cameraToken = null;
     }
 
     public IEnumerable<Tensor> EnumerateWeights()

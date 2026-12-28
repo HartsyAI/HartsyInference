@@ -19,8 +19,19 @@ public enum SeedVr2ColorTransfer
 /// an AREA (aspect preserved by AreaResize), never an output size or scale factor.</summary>
 public sealed record SeedVr2RestoreOptions
 {
-    /// <summary>Target pixel area (reference res_h·res_w = 1280·720).</summary>
-    public long TargetArea { get; init; } = 1280L * 720L;
+    private readonly long? _targetArea;
+
+    /// <summary>Target pixel area. Only the omitted default of 1280 by 720 may be reduced to fit.</summary>
+    public long TargetArea
+    {
+        get => _targetArea ?? 1280L * 720L;
+        init => _targetArea = value;
+    }
+
+    internal bool AutomaticTarget => _targetArea is null;
+
+    internal int ChunkLength(int frameCount) =>
+        Math.Min(SeedVr2Preprocess.PaddedFrameCount(Math.Max(ClipFrames, 1)), SeedVr2Preprocess.PaddedFrameCount(frameCount));
 
     /// <summary>RNG seed for the posterior sample and the init noise (reference default 666).</summary>
     public int Seed { get; init; } = 666;

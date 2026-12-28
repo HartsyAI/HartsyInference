@@ -9,6 +9,8 @@ public sealed record ParallelPlanRequest
 {
     public required Modality Modality { get; init; }
     public long ModelBytes { get; init; }
+    /// <summary>The engine's fixed CUDA primary, or null when the caller can choose the fastest GPU.</summary>
+    public int? PrimaryOrdinal { get; init; }
     public required IReadOnlyList<GpuTopologyInfo> Gpus { get; init; }
     public required IReadOnlyList<GpuLinkInfo> Links { get; init; }
 }
@@ -41,14 +43,17 @@ public static class ParallelPlanner
             return new ParallelPlan(PlacementConfig.Single, "single GPU visible — nothing to place across.");
         }
 
-        // Order candidate devices fastest-first by SM count (CUDA ordinal 0 is already fastest-first on
-        // healthy setups, but the probe is authoritative).
-        List<GpuTopologyInfo> ordered = [.. gpus.OrderByDescending(g => g.SmCount)];
+        // The engine runs stage zero on its own primary and only opens the remaining shards.
+        // Substituting a faster card at index zero would schedule the primary a second time.
+        if (request.PrimaryOrdinal is int primary && !gpus.Any(g => g.Ordinal == primary))
+            return new ParallelPlan(PlacementConfig.Single, $"CUDA primary {primary} is missing from the device inventory.");
+        List<GpuTopologyInfo> ordered = [.. gpus.OrderByDescending(g => g.Ordinal == request.PrimaryOrdinal)
+            .ThenByDescending(g => g.SmCount)];
         string[] devices = [.. ordered.Select(g => $"cuda:{g.Ordinal}")];
         bool fitsPrimary = request.ModelBytes <= 0 || request.ModelBytes * FitOverhead < ordered[0].FreeMemoryBytes;
         bool fitsEverySecondary = request.ModelBytes > 0
             && ordered.Skip(1).All(g => request.ModelBytes * FitOverhead < g.FreeMemoryBytes);
-        double smRatio = (double)ordered[^1].SmCount / Math.Max(1, ordered[0].SmCount);
+        double smRatio = (double)ordered.Min(g => g.SmCount) / Math.Max(1, ordered.Max(g => g.SmCount));
         bool balanced = smRatio >= BalancedSmRatio
             && ordered.All(g => g.CcMajor == ordered[0].CcMajor && g.CcMinor == ordered[0].CcMinor);
         // Fast fabric = every directed pair reports an NVLink-class link.
@@ -89,7 +94,7 @@ public static class ParallelPlanner
                         $"DiT block sharding for FIT ({topo}) — model exceeds the primary card; VRAM pooling, "
                         + "not latency (per-step boundary hand-off measured cheap).");
                 }
-                if (balanced && fastLinks)
+                if (balanced && fastLinks && (request.ModelBytes <= 0 || fitsEverySecondary))
                 {
                     // Latency: context parallelism replicates weights and splits the sequence — the win case
                     // is long sequences on balanced fast links; measured to LOSE at every geometry on the

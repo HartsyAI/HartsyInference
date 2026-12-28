@@ -98,8 +98,11 @@ public sealed class MoeExpertOffload : IDisposable
     /// <summary>Resident experts on the device, misses elsewhere; the planner never uploads.</summary>
     public IMissExecutionPolicy Policy => ResidentFirstPolicy.Instance;
 
+    /// <summary>First row count for device execution of a miss with the standard CPU runner.</summary>
+    public const int DefaultStreamRowThreshold = 16;
+
     /// <summary>Rows at or above which a miss runs on the device from a copy uploaded for that call.</summary>
-    public int StreamRowThreshold { get; init; } = 16;
+    public int StreamRowThreshold { get; init; } = DefaultStreamRowThreshold;
 
     /// <summary>Decayed accesses a miss needs before it may displace a resident expert.</summary>
     public double AdmitMinScore { get; init; } = 8.0;
@@ -109,6 +112,10 @@ public sealed class MoeExpertOffload : IDisposable
 
     /// <summary>Most misses one layer may queue for upload in one step while the cache has room.</summary>
     public int MaxFillsPerLayer { get; init; } = 16;
+
+    /// <summary>Controls speculative seed and post-layer uploads. A device-only miss still needs
+    /// the weights for this call, so AdmitNow remains available. Changed only between requests.</summary>
+    internal bool PrefetchEnabled { get; set; } = true;
 
     /// <summary>Where routed pairs have run so far.</summary>
     public MoeOffloadStats Stats => new(Interlocked.Read(ref _residentRows), Interlocked.Read(ref _streamedRows),
@@ -167,7 +174,7 @@ public sealed class MoeExpertOffload : IDisposable
     public void AfterLayer(List<ExpertKey> misses)
     {
         ArgumentNullException.ThrowIfNull(misses);
-        if (misses.Count == 0) return;
+        if (!PrefetchEnabled || misses.Count == 0) return;
         SelectAdmissions(misses, _admit);
         if (_admit.Count == 0) return;
         int started = CacheBase.Prefetch(CollectionsMarshal.AsSpan(_admit));
@@ -232,17 +239,22 @@ public sealed class MoeExpertOffload : IDisposable
 
     /// <summary>Fills the empty cache at load: up to <paramref name="perLayer"/> experts of each layer, in expert order, until the budget
     /// is full. A seed only; admission reshapes it to what is actually routed.</summary>
-    public void Seed(IReadOnlyList<(int Layer, int ExpertCount)> layers, int perLayer)
+    public void Seed(IReadOnlyList<(int Layer, int ExpertCount)> layers, int perLayer) =>
+        Seed(layers, perLayer, CancellationToken.None);
+
+    internal void Seed(IReadOnlyList<(int Layer, int ExpertCount)> layers, int perLayer, CancellationToken cancel)
     {
         ArgumentNullException.ThrowIfNull(layers);
-        if (perLayer <= 0) return;
+        cancel.ThrowIfCancellationRequested();
+        if (!PrefetchEnabled || perLayer <= 0) return;
         List<ExpertKey> keys = [];
         foreach ((int layer, int count) in layers)
         {
             keys.Clear();
             for (int e = 0; e < Math.Min(perLayer, count); e++) keys.Add(new ExpertKey(layer, e));
-            if (CacheBase.Prefetch(CollectionsMarshal.AsSpan(keys)) < keys.Count) break;
+            if (CacheBase.Prefetch(CollectionsMarshal.AsSpan(keys), cancel) < keys.Count) break;
         }
+        cancel.ThrowIfCancellationRequested();
     }
 
     /// <summary>Disposes the cache, which drains its uploads and frees every resident expert, then whatever the caller handed over.</summary>

@@ -66,7 +66,7 @@ public static class KimiK31Sharding
         return new KdaWeights(
             QkvProj: qkv,
             ConvTaps: taps,
-            ForgetDown: Replica(f.ForgetDown, owned, ranks),
+            ForgetDown: f.ForgetDown is { } down ? Replica(down, owned, ranks) : null,
             ForgetUp: Track(owned, TensorParallelTransformer.SliceOutRows(f.ForgetUp, rank, ranks, "kda.forget_up")),
             ForgetBias: Track(owned, TensorParallelTransformer.SliceOutRows(f.ForgetBias, rank, ranks, "kda.forget_bias")),
             BetaProj: Track(owned, TensorParallelTransformer.SliceOutRows(f.BetaProj, rank, ranks, "kda.beta_proj")),

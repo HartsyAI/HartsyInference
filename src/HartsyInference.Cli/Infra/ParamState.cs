@@ -1,4 +1,5 @@
 using System.Globalization;
+using HartsyInference.Engine.Planning.Memory;
 
 namespace HartsyInference.Cli.Infra;
 
@@ -22,6 +23,9 @@ public sealed class ParamState
 
     /// <summary>Backend selector: auto, cpu, cuda, or vulkan.</summary>
     public string Backend { get; set; } = "auto";
+
+    /// <summary>Explicit memory limits for this invocation.</summary>
+    public MemoryPolicy? Memory { get; init; }
 
     /// <summary>Selected model id (catalog id) or a local/HF path; null means "use the modality default".</summary>
     public string? Model { get; set; }

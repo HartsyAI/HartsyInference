@@ -14,6 +14,7 @@ public sealed class MusicRequestRuleCoverageTests
         [nameof(MusicRequest.Duration)] = "checked against the family's limit, not by an input row",
         [nameof(MusicRequest.Seed)] = "every family reads it",
         [nameof(MusicRequest.WavFormat)] = "the service writes the WAV for every family",
+        [nameof(MusicRequest.Memory)] = "validated by the engine before opening any model runner",
         [nameof(MusicRequest.Vram)] = "an engine lever, not a model input",
         [nameof(MusicRequest.Settings)] = "an engine setting, not a model input",
         [nameof(MusicRequest.RepaintStart)] = "only meaningful with Repaint, which has a row",

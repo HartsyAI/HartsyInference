@@ -68,7 +68,7 @@ internal sealed class Ernie5Layer : IDisposable
                     _moeInputs.Add(t);
                 }
                 _moe = new MoeFeedForward(MoeSettings(cfg), cfg.HiddenSize, lowVram: false);
-                _moe.LoadWeights(moe, prefix);
+                _moe.LoadWeights(moe, prefix, _owned);
             }
         }
         catch

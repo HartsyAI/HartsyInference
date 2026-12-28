@@ -14,6 +14,26 @@ namespace HartsyInference.LLM.Tests.Qwen4;
 public sealed class Qwen4PrefixReuseCudaTests
 {
     [CudaFact]
+    public void Cuda_ContextStorage_CreditsBindingsOnlyForAReusableConversation()
+    {
+        string dir = Path.Combine(Qwen4CachedDecodeTests.FixtureRoot, "tiny_ple", "model");
+        Qwen4Config cfg = Qwen4Config.FromJson(File.ReadAllText(Path.Combine(dir, "config.json")));
+        using IBackend backend = new CudaBackend(0, CudaPtxDirectory.Resolve());
+        using Qwen4SsmModel model = Qwen4SsmModel.ForTrunkForTest(Qwen4Model.Load(dir,
+            HartsyInference.LLM.Transformer.LlmPlacement.Single(backend, cfg.NumLayers), new Qwen4LoadOptions { ReservedContextTokens = 511 }));
+        int[] prompt = [.. Enumerable.Repeat(3, 32)], next = [.. prompt, 4];
+        (long required, long cold) = model.ContextStorageBytes(0, cfg.NumLayers, prompt, "chat");
+        Assert.Equal(0, cold);
+        Assert.Equal(0, model.ReusePrefix(prompt, 8, "chat"));
+        model.ForwardLastLogits(backend, prompt);
+        (long warmRequired, long warm) = model.ContextStorageBytes(0, cfg.NumLayers, next, "chat");
+        Assert.Equal(required, warmRequired);
+        Assert.InRange(warm, 1L, required - 1);
+        Assert.Equal(0, model.ContextStorageBytes(0, cfg.NumLayers, next, "other").AllocatedBytes);
+        Assert.Equal(prompt.Length, model.ReusePrefix(next, 8, "chat"));
+    }
+
+    [CudaFact]
     public void Cuda_AMarkAndRollBackAcrossDeviceNgramSteps_EqualAFreshRun()
     {
         string dir = Path.Combine(Qwen4CachedDecodeTests.FixtureRoot, "tiny_ple");

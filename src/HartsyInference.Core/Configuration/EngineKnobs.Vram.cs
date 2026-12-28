@@ -155,7 +155,7 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> OrphanSweep =
         Bool("vram.orphanSweep", true, KnobScope.Runtime, KnobDomain.Vram, "Kill-switch for freeing activation buffers displaced by a cache rebind; 0 restores the pre-fix leak.");
 
-    /// <summary>Forces every CUDA peer-access query to false, so cross-GPU copies never use direct P2P/NVLink addressing.</summary>
+    /// <summary>Disables direct CUDA peer copies and uses host staging for single-process cross-GPU collectives. Applies when creating the communicator.</summary>
     public static readonly Knob<bool> P2pDisable =
         Bool("vram.p2pDisable", false, KnobScope.Runtime, KnobDomain.Vram, "Forces every CUDA peer-access query to false, so cross-GPU copies never use direct P2P/NVLink addressing.");
 

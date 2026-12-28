@@ -1,9 +1,14 @@
+using HartsyInference.Engine.Planning.Memory;
+
 namespace HartsyInference.Engine.Requests;
 
 /// <summary>A full-duplex spoken conversation: a character card, an optional voice reference, and how the model samples. The model
 /// listens and speaks at once, so there is no text to read aloud; the user's audio arrives frame by frame.</summary>
 public sealed record DuplexSpeechRequest
 {
+    /// <summary>Memory and placement constraints for this request, subject to the engine policy.</summary>
+    public MemoryPolicy? Memory { get; init; }
+
     /// <summary>The character card, as text; empty for none.</summary>
     public string Card { get; init; } = "";
 

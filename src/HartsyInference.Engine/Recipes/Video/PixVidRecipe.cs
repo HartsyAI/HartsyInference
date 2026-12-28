@@ -6,6 +6,7 @@ using HartsyInference.Diffusion.Models.Heads;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Prompting;
 using HartsyInference.Diffusion.Utilities;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Variants;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -69,7 +70,8 @@ public sealed class PixVidRecipe : IVideoRecipe
 
     /// <inheritdoc/>
     public MemoryCapabilities MemorySupports =>
-        MemoryCapabilities.BlockStreaming | MemoryCapabilities.Chunking | MemoryCapabilities.PhaseUnload | MemoryCapabilities.ComponentPlacement;
+        MemoryCapabilities.BlockStreaming | MemoryCapabilities.Chunking | MemoryCapabilities.PhaseUnload
+        | MemoryCapabilities.ComponentPlacement | MemoryCapabilities.TextEncoderOnly;
 
     /// <inheritdoc/>
     public bool RefusesUnhonouredPlacements => true;
@@ -84,7 +86,12 @@ public sealed class PixVidRecipe : IVideoRecipe
         ArgumentNullException.ThrowIfNull(context);
         // Read first, so a wrong release or a missing file fails before the text encoder is resolved and perhaps downloaded.
         PixVidRelease release = PixVidRelease.ReadBeside(context.CheckpointPath);
+        bool localEncoder = File.Exists(ModelDownloader.TargetPath(SideModels.Umt5Xxl));
         string umt5Path = ModelDownloader.EnsureSideModelAsync(SideModels.Umt5Xxl, onProgress: null, context.Cancel).GetAwaiter().GetResult();
+        // A newly fetched encoder could not have been part of the pre-construction claim.
+        using MemoryReservation? lateEncoder = !localEncoder && FastFramesEncoder.Read(umt5Path) is { } encoder
+            ? MemoryReservation.AcquireHost(HostMemoryReading.Read(),
+                encoder.ThroughPrompt(context.TextEncoderBackendOrDefault.Device.IsCpu), context.Cancel) : null;
         List<IDisposable> loaders = [];
         try
         {
@@ -106,7 +113,6 @@ public sealed class PixVidRecipe : IVideoRecipe
             loaders.Add(transformer);
             transformer.LoadWeights(weights);
             (T5TextEncoder umt5, T5Tokenizer tokenizer) = VideoRecipeUtils.LoadUmt5(umt5Path, loaders);
-            loaders.Add(umt5);
             loaders.Add(tokenizer);
 
             PixelVideoPipeline pipeline = new(context.Backend, transformer, dit, ConfigFor(release, weights));

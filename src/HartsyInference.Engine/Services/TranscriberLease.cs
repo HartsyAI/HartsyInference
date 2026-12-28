@@ -2,6 +2,7 @@ using HartsyInference.Audio.Dsp.Windowing;
 using HartsyInference.Audio.Io;
 using HartsyInference.Core.Backends;
 using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Services;
@@ -15,21 +16,62 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     // Never stale: a backend change revokes the lease before the engine drops this backend.
     private readonly IBackend _backend;
     private readonly int _inputSampleRate;
+    private readonly Func<HostMemoryReading>? _probe;
+    private readonly long _decodeBytes;
 
     /// <summary>Pins <paramref name="key"/> in the engine's STT cache; <paramref name="inputSampleRate"/> is the rate the
     /// runner expects.</summary>
-    internal TranscriberLease(AudioRuntime runtime, string key, ISttRunner runner, IBackend backend, int inputSampleRate)
+    internal TranscriberLease(AudioRuntime runtime, string key, ISttRunner runner, IBackend backend, int inputSampleRate,
+        Func<HostMemoryReading>? probe = null, long decodeBytes = 0)
         : base(runtime, runtime.Stt, key)
     {
         _runner = runner;
         _backend = backend;
         _inputSampleRate = inputSampleRate;
+        _probe = probe;
+        _decodeBytes = decodeBytes;
+    }
+
+    /// <summary>Long-form decoding reuses one window at a time. Calls are serialized by BeginCall.</summary>
+    private IDisposable? ReserveDecode(ref AudioRequest request)
+    {
+        // First installs may lack an inventory at open. CPU and CUDA can still claim the
+        // actual size once the encoder and text dimensions are known.
+        if (_probe is null) return null;
+        if (_backend.Device.IsCuda)
+        {
+            WhisperDeviceWindow device = new(_backend, Closing);
+            try
+            {
+                if (_decodeBytes > 0) device.Claim(_decodeBytes);
+                request = request with { PendingDecodeBytes = device.Claim };
+                return device;
+            }
+            catch
+            {
+                device.Dispose();
+                throw;
+            }
+        }
+        if (_decodeBytes == 0 && !_backend.Device.IsCpu) return null;
+        AudioHostWindow window = AudioHostWindow.ForDecode(_probe, Closing);
+        try
+        {
+            if (_decodeBytes > 0) window.Claim(_decodeBytes);
+            if (_backend.Device.IsCpu) request = request with { PendingDecodeBytes = window.Claim };
+            return window;
+        }
+        catch
+        {
+            window.Dispose();
+            throw;
+        }
     }
 
     /// <inheritdoc/>
     public void PlaceWeights()
     {
-        lock (CallLock)
+        using (BeginCall())
         {
             ThrowIfClosed();
             _backend.PreloadWeights(_runner.Weights);
@@ -39,13 +81,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     /// <inheritdoc/>
     public string Transcribe(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options)
     {
-        ThrowIfClosed();
-        ArgumentNullException.ThrowIfNull(options);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
-        if (pcm.IsEmpty)
-        {
-            throw new ArgumentException("No audio supplied to transcribe.", nameof(pcm));
-        }
+        ValidateCall(pcm, sampleRate, options);
         // The service takes a timed decode's text when these are set, so a plain decode here would not mean the same.
         if (options.WordTimestamps || options.Diarization)
         {
@@ -54,9 +90,10 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         }
         (float[] audio, IReadOnlyList<SpeechWindow> windows) = Prepare(pcm, sampleRate);
         string text;
-        lock (CallLock)
+        using (BeginCall())
         {
             ThrowIfClosed();
+            using IDisposable? decode = ReserveDecode(ref options);
             try
             {
                 text = windows.Count > 1
@@ -77,13 +114,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     /// <inheritdoc/>
     public IReadOnlyList<WordSegment> TranscribeWords(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options)
     {
-        ThrowIfClosed();
-        ArgumentNullException.ThrowIfNull(options);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
-        if (pcm.IsEmpty)
-        {
-            throw new ArgumentException("No audio supplied to transcribe.", nameof(pcm));
-        }
+        ValidateCall(pcm, sampleRate, options);
         if (options.Diarization)
         {
             throw new ArgumentException("A transcriber lease does not diarize; request it through "
@@ -92,9 +123,10 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         AudioRequest timed = options with { WordTimestamps = true };
         (float[] audio, IReadOnlyList<SpeechWindow> windows) = Prepare(pcm, sampleRate);
         IReadOnlyList<SttSegment>? segments;
-        lock (CallLock)
+        using (BeginCall())
         {
             ThrowIfClosed();
+            using IDisposable? decode = ReserveDecode(ref timed);
             try
             {
                 segments = windows.Count > 1
@@ -122,6 +154,22 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
             }
         }
         return words;
+    }
+
+    private void ValidateCall(ReadOnlySpan<float> pcm, int sampleRate, AudioRequest options)
+    {
+        ThrowIfClosed();
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
+        if (pcm.IsEmpty)
+        {
+            throw new ArgumentException("No audio supplied to transcribe.", nameof(pcm));
+        }
+        if (options.Memory is not null)
+        {
+            throw new ArgumentException("A transcriber lease has already pinned its model. Use ITranscribeService.RunAsync "
+                + "to apply a memory policy per request.", nameof(options));
+        }
     }
 
     /// <summary>Checks the clip against the length limit and returns it at the runner's rate, planned into its windows.</summary>

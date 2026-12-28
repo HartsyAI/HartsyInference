@@ -43,6 +43,30 @@ public sealed class SamplerChain
         return state == 0 ? DefaultSeed : state;
     }
 
+    /// <summary>Upper bound on numeric work arrays used by the standard host sampler, excluding logits
+    /// and grammar state. Include a full sort when the probability distribution is not known yet.</summary>
+    public static long NumericWorkspaceBytes(SamplingOptions options, int vocabSize)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfNegative(vocabSize);
+        long row = (long)vocabSize * sizeof(float);
+        long bytes = options.Greedy ? 0 : row;
+        if (options.PenaltyLastN != 0)
+        {
+            if (options.RepetitionPenalty != 1) bytes += row;
+            if (options.PresencePenalty != 0 || options.FrequencyPenalty != 0) bytes += row;
+        }
+        if (options.TopK > 0 && options.TopK < vocabSize) bytes += (long)options.TopK * sizeof(float);
+        if (options.MinP > 0) bytes += row;
+        if (options.TopP < 1)
+        {
+            // TopPStep stores probabilities and indices for both the full row and the filtered candidates.
+            bytes += 4 * row;
+            if (vocabSize >= SamplerMath.RadixMinimum) bytes += 3 * row;
+        }
+        return bytes;
+    }
+
     /// <summary>Builds the ordered chain (JSON grammar, repetition penalty, presence and frequency penalties, temperature, top-k, top-p,
     /// min-p), including only the steps active for the given options; the grammar step goes FIRST as a hard structural constraint (though
     /// order doesn't actually affect correctness here). <paramref name="tokenizer"/>/<paramref name="vocabSize"/> are required only when

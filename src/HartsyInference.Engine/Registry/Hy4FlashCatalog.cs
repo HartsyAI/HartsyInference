@@ -28,7 +28,19 @@ internal static class Hy4FlashCatalog
         Row(BaseId, "Hy4 Flash Base", "tencent/Hy4-flash-base", "95b9f8239e2f63cb837c91704f070ae47332ebdf", "official", "Official (BF16)", 438_829_461_044,
             "Pre-trained base: no chat roles in its chat_template.jinja, so the instruct template is used as the checkpoint ships it. Same refusal as the BF16 build on the host reference.");
 
-    private static CatalogEntry Row(string id, string displayName, string repo, string revision, string variantId, string variantName, long bytes, string notes) => new()
+    /// <summary>The Hy4.1 BF16 instruct checkpoint.</summary>
+    internal static CatalogEntry Instruct41() =>
+        Row("hy4.1-flash", "Hy4.1 Flash", "tencent/Hy4.1-flash", "e08355106a4203e212bc512c809912a28d2509ff", "official", "Official (BF16)",
+            440_533_923_580, "Default resident limit 1 GiB. Opt-in CPU text streaming via local path. Full generation unverified.", 132);
+
+    /// <summary>The Hy4.1 compressed-tensors checkpoint.</summary>
+    internal static CatalogEntry Int4() =>
+        Row("hy4.1-flash-int4", "Hy4.1 Flash INT4", "tencent/Hy4.1-flash-INT4", "511b3709fccd1889fbc2f5abb8b957fbdbaf1872", "official",
+            "Official (INT4 experts, FP8 attention)", 215_391_813_524, "Default resident limit 1 GiB. Opt-in CPU text streaming. "
+            + "F32 activation math. Short CPU generation tested on the complete INT4 release.", 132);
+
+    private static CatalogEntry Row(string id, string displayName, string repo, string revision, string variantId, string variantName, long bytes,
+        string notes, int shards = 148) => new()
     {
         // Hy4Flash has the config reader, key map, the host reference text forward matching the Hugging Face classes on a tiny config (see PARITY_VERIFICATION),
         // and the Text path wiring. No real checkpoint has run, so Structural.
@@ -48,7 +60,7 @@ internal static class Hy4FlashCatalog
                 {
                     Repo = repo, Revision = revision,
                     TargetSubdir = $"LLM/{id}", IndexFile = "model.safetensors.index.json",
-                    FileCount = 148, TotalBytes = bytes,
+                    FileCount = shards, TotalBytes = bytes,
                 },
                 // Licence: Tencent Hy License 1.0 (Apache-2.0 derived). Section 10: a MaaS operator needs a separate written licence above US$50M worldwide gross
                 // revenue in any 12 months or a product above 100M monthly active users; no territory limit. Internal use is exempt.

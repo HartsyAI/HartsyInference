@@ -18,8 +18,16 @@ internal static unsafe class WhisperOps
     public static Tensor ProjectLinear(IBackend backend, Tensor input, Tensor weight, Tensor? bias, int batch, int seqLen, int inDim, int outDim)
     {
         Tensor output = new(new TensorShape(batch, seqLen, outDim), DType.F32);
-        backend.Linear(output, input, weight, bias);
-        return output;
+        try
+        {
+            backend.Linear(output, input, weight, bias);
+            return output;
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Keeps <paramref name="weights"/> resident on <paramref name="backend"/>. A card that cannot hold them falls

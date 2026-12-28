@@ -16,16 +16,17 @@ public sealed unsafe class MoshiConditioner : IDisposable
     private static readonly string[] CfgValues = ["1.0", "1.5", "2.0", "2.5", "3.0", "3.5", "4.0"];
 
     private Tensor? _cfgEmbed, _cfgProj, _controlEmbed, _controlProj, _speakerProj, _speakerPadding;
+    private readonly MoshiWeights _weights = new();
     private int _disposed;
 
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix = "condition_provider.conditioners")
     {
-        _cfgEmbed = WhisperOps.EnsureF32(w[$"{prefix}.cfg.embed.weight"]);          // [8,16]
-        _cfgProj = WhisperOps.EnsureF32(w[$"{prefix}.cfg.output_proj.weight"]);     // [2048,16]
-        _controlEmbed = WhisperOps.EnsureF32(w[$"{prefix}.control.embed.weight"]);  // [2,2048]
-        _controlProj = WhisperOps.EnsureF32(w[$"{prefix}.control.output_proj.weight"]); // [2048,2048]
-        _speakerProj = WhisperOps.EnsureF32(w[$"{prefix}.speaker_wavs.output_proj.weight"]); // [2048,512]
-        _speakerPadding = WhisperOps.EnsureF32(w[$"{prefix}.speaker_wavs.learnt_padding"]);  // [1,1,2048]
+        _cfgEmbed = _weights.Take(w[$"{prefix}.cfg.embed.weight"]);          // [8,16]
+        _cfgProj = _weights.Take(w[$"{prefix}.cfg.output_proj.weight"]);     // [2048,16]
+        _controlEmbed = _weights.Take(w[$"{prefix}.control.embed.weight"]);  // [2,2048]
+        _controlProj = _weights.Take(w[$"{prefix}.control.output_proj.weight"]); // [2048,2048]
+        _speakerProj = _weights.Take(w[$"{prefix}.speaker_wavs.output_proj.weight"]); // [2048,512]
+        _speakerPadding = _weights.Take(w[$"{prefix}.speaker_wavs.learnt_padding"]);  // [1,1,2048]
     }
 
     /// <summary>The cfg LUT bin for a guidance coefficient (e.g. 2.0 → 2); -1 if not a supported value.</summary>
@@ -95,6 +96,7 @@ public sealed unsafe class MoshiConditioner : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _weights.Dispose();
         GC.SuppressFinalize(this);
     }
 }

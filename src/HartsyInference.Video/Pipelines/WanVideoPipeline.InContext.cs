@@ -119,7 +119,7 @@ public sealed unsafe partial class WanVideoPipeline
                     stream = PlaceExpert(expert, active, headroom);
                     active = expert;
                     streamed |= stream.Streaming;
-                    textKv ??= OpenTextKvCache(stream, tokens, promptEmbeds, negativeEmbeds, second: null, blockAct);
+                    textKv ??= OpenTextKvCache(request, stream, tokens, promptEmbeds, negativeEmbeds, second: null, blockAct);
                 }
                 float scale = ReferenceEquals(expert, _transformer) ? 1f : guidance.LowNoiseScale;
                 for (int i = 0; i < scales.Length; i++) scales[i] = branches[i + 1].Scale * scale;

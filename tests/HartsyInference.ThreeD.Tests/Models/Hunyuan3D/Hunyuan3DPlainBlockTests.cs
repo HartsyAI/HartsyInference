@@ -30,6 +30,55 @@ public sealed unsafe class Hunyuan3DPlainBlockTests
     }
 
     [Fact]
+    public void Regroup_FailureDuringCopyLeavesBorrowedInputsIntact()
+    {
+        Hunyuan3DPlainBlock block = new(Width, Heads, skip: false, moe: false, Experts, TopK);
+        using Tensor first = new(new TensorShape(Width, Width), DType.F32);
+        using Tensor last = new(first.Shape, DType.F32);
+        first.AsSpan<float>()[0] = 3;
+        last.Dispose(); // Resolving its data pointer fails after the first output is complete.
+        Assert.Throws<ObjectDisposedException>(() => block.Regroup(first, first, last, 3));
+        Assert.Equal(3f, first.AsReadOnlySpan<float>()[0]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LoadWeights_OnlyRetainsRegroupedProjectionsAndBorrowsAllSources(bool halfWeights)
+    {
+        Hunyuan3DPlainBlock block = new(Width, Heads, skip: false, moe: false, Experts, TopK);
+        using Tensor norm = new(new TensorShape(Width), DType.F32);
+        using Tensor q = new(new TensorShape(Width, Width), DType.F16);
+        using Tensor k = new(q.Shape, DType.BF16);
+        using Tensor malformed = new(new TensorShape(Width + 1, Width), DType.F16);
+        Dictionary<string, Tensor> weights = [];
+        foreach (string name in new[] { "b.norm1", "b.norm2", "b.norm3" })
+            weights[name + ".weight"] = weights[name + ".bias"] = norm;
+        weights["b.attn1.to_q.weight"] = q;
+        weights["b.attn1.to_k.weight"] = k;
+        weights["b.attn1.to_v.weight"] = malformed;
+        Assert.Throws<InvalidDataException>(() => block.LoadWeights(weights, "b", halfWeights));
+        Assert.All(block.EnumerateWeights(), t => Assert.Same(norm, t));
+
+        // Retry with a borrowed projection and stop immediately after the regroup.
+        weights["b.attn1.to_v.weight"] = q;
+        Assert.Throws<KeyNotFoundException>(() => block.LoadWeights(weights, "b", halfWeights));
+        Tensor[] copies = [.. block.EnumerateWeights().Where(t => !ReferenceEquals(t, norm))];
+        try
+        {
+            Assert.Equal(3, copies.Length);
+            Assert.All(copies, t => Assert.Equal(halfWeights ? DType.F16 : DType.F32, t.DType));
+        }
+        finally
+        {
+            foreach (Tensor copy in copies) copy.Dispose();
+        }
+        q.AsSpan<Half>()[0] = (Half)1;
+        k.AsSpan<ushort>()[0] = 0;
+        malformed.AsSpan<Half>()[0] = (Half)1;
+    }
+
+    [Fact]
     public void Regroup_ReadsEachHeadsQkvAsConsecutiveGroupsOfTheFusedRow()
     {
         // Upstream: cat(q, k, v) along the channel axis, then view (heads, 3 * headDim). Head h's "q" is fused channels

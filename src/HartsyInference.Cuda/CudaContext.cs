@@ -199,6 +199,9 @@ public sealed class CudaContext : IDisposable
         return (free, total);
     }
 
+    /// <summary>Optional live Windows framebuffer budget. Use at placement boundaries, outside the operator hot path.</summary>
+    public long? PhysicalFreeBytes() => WindowsGpuMemory.PhysicalFree(this);
+
     /// <summary>Returns the number of CUDA-capable devices in the system.</summary>
     public static int GetDeviceCount()
     {

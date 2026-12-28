@@ -1,5 +1,7 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Looped;
 using HartsyInference.LLM.Multimodal;
@@ -59,6 +61,9 @@ internal sealed class TextDeviceSlot
     /// <summary>The KV pool <see cref="Scheduler"/> draws from, or null when the model keeps its own sequence storage.</summary>
     public PagedKvPool? SchedulerPool { get; set; }
 
+    /// <summary>The fixed pipeline can run while the drained scheduler still holds its page buffers. Read under the slot lock with no leases.</summary>
+    public long RetainedKvBytes => checked((PrefixCache?.BytesUsed ?? 0) + (SchedulerPool?.AllocatedBytes ?? 0));
+
     private readonly object _leaseGate = new();
     private int _leases;
 
@@ -101,6 +106,36 @@ internal sealed class TextDeviceSlot
 
     /// <summary>Full path of the currently-loaded model (a GGUF file or a Hugging Face directory), or null if nothing is loaded.</summary>
     public string? LoadedPath { get; set; }
+
+    /// <summary>An explicit keep on any successful load or reuse prevents opportunistic eviction until this model leaves the slot.</summary>
+    internal bool KeepUntilUnload { get; set; }
+
+    /// <summary>Caller holds the slot lock or a scheduler lease. Concurrent completions can
+    /// only set the flag. Unload clears it under the slot lock after all leases drain.</summary>
+    internal void RecordRetention(TextRequest request)
+    {
+        if (request.Memory?.Retention == "keep") KeepUntilUnload = true;
+    }
+
+    /// <summary>A closing scheduler may still own device work after the last caller has left.</summary>
+    internal string? SchedulerRefusal => Scheduler is { IsStopping: true, IsLoopAlive: true } ? SchedulerBusy : null;
+
+    /// <summary>The slot must stay intact until the background loop exits.</summary>
+    internal string SchedulerBusy => $"The scheduler is stopping on '{LoadedPath}'. Retry once it has drained.";
+
+    /// <summary>A communicator selected before a runtime policy change can still enable peer access.
+    /// Only guard reuse of that model. A replacement chooses a new transport when it loads.</summary>
+    internal string? CollectiveReuseRefusal(string path) =>
+        TpComm?.Transport == "nccl" && EngineKnobs.P2pDisable.Value && SameModelPath(LoadedPath, path)
+            ? "The loaded model uses NCCL. vram.p2pDisable=true requires host staging. Unload this model and retry to create a host-staged communicator."
+            : null;
+
+    /// <summary>Compare checkpoint paths consistently before preview, reuse, lease waits and replacement.
+    /// Keep case and link spelling significant. A different path can select different adjacent sidecars.</summary>
+    internal static bool SameModelPath(string? loaded, string? requested) =>
+        !string.IsNullOrEmpty(loaded) && !string.IsNullOrEmpty(requested)
+        && (string.Equals(loaded, requested, StringComparison.Ordinal)
+            || string.Equals(Path.GetFullPath(loaded), Path.GetFullPath(requested), StringComparison.Ordinal));
 
     /// <summary>Splice vision encoder (gemma3 / qwen2.5-vl / siglip family), or null when text-only / mllama.</summary>
     public IVlmImageEncoder? SpliceVision { get; set; }

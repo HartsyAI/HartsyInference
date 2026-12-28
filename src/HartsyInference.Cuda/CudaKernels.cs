@@ -442,14 +442,20 @@ public sealed partial class CudaKernels : IDisposable
     /// that the device can JIT (≤ <paramref name="sm"/>). The rank comes from each file's header, never its name. A tuned
     /// variant above the Turing floor (<c>sm_89</c>, <c>sm_120a</c>) is eligible only on its exact capability. When nothing is
     /// eligible the baseline comes back, so the caller's architecture gate still reports it skipped.</summary>
-    public static string PtxPath(string ptxDir, string kernel, int sm)
+    public static string PtxPath(string ptxDir, string kernel, int sm) =>
+        EligiblePtxPath(ptxDir, kernel, sm) ?? Path.Combine(ptxDir, $"{kernel}.ptx");
+
+    private static string? EligiblePtxPath(string ptxDir, string kernel, int sm)
     {
+        if (sm <= 0 || !Directory.Exists(ptxDir)) return null;
         string baseline = Path.Combine(ptxDir, $"{kernel}.ptx");
-        if (sm <= 0 || !Directory.Exists(ptxDir)) return baseline;
-        string best = baseline;
+        string? best = null;
         int bestSm = -1;
         if (File.Exists(baseline) && Eligible(baseline, sm, tuned: false) is { } baselineSm)
+        {
+            best = baseline;
             bestSm = baselineSm;
+        }
         // Ordinal order makes a tie between two variants with the same target deterministic, whatever the file system returns.
         foreach (string variant in Directory.EnumerateFiles(ptxDir, $"{kernel}.sm*.ptx").Order(StringComparer.Ordinal))
         {

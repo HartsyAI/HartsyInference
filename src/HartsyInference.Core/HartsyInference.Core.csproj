@@ -15,6 +15,7 @@
     <!-- For TensorLifetimeProbe, the test seam the DiT exception-safety sweeps install. -->
     <InternalsVisibleTo Include="HartsyInference.Diffusion.Tests" />
     <InternalsVisibleTo Include="HartsyInference.ThreeD.Tests" />
+    <InternalsVisibleTo Include="HartsyInference.Engine.Tests" />
   </ItemGroup>
 
   <ItemGroup>

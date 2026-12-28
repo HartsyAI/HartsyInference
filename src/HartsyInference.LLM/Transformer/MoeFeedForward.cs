@@ -50,7 +50,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
 
     /// <summary>Largest batch the device-resident routed stage serves: every (token, slot) pair reads its expert's rows once, which only
     /// beats the grouped per-expert path while few tokens share an expert.</summary>
-    internal const int IndexedMaxTokens = 16;
+    public const int IndexedMaxTokens = 16;
 
     /// <summary>Largest batch the fused expert stage (<see cref="MoeConfig.FusedDecode"/>) serves: decode and short draft-verify blocks.</summary>
     internal const int FusedMaxTokens = 8;
@@ -119,6 +119,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         RefuseUngatedOrPerExpertNorm("Expert offload");
         ArgumentNullException.ThrowIfNull(offload);
         ArgumentOutOfRangeException.ThrowIfNegative(layer);
+        if (HostExpertMissesOnly && offload.Host is null)
+            throw new NotSupportedException("Expert offload without temporary uploads needs a CPU runner.");
         // Offload may plan any expert on the host, so an activation the host runtime cannot run is refused here, not mid-forward. An offload
         // without a host runner runs every miss on the device, where every activation runs.
         if (offload.Host is not null) _ = HostExpertProgram(_moe.Activation);
@@ -138,6 +140,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
 
     /// <summary>Where this block's routed experts run: the offload attached to it, or null when every expert runs on the device.</summary>
     public MoeExpertOffload? Offload => _offload;
+
+    /// <summary>An offloaded block may only upload weights within its cache. No temporary expert copies, even on a large batch.</summary>
+    internal bool HostExpertMissesOnly { get; set; }
 
     /// <summary>True when the router carries a trained expert selection bias.</summary>
     public bool HasSelectionBias => _correctionBias is not null;
@@ -197,10 +202,27 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// <summary>Experts this block holds.</summary>
     internal int LocalExperts => _localExperts;
 
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix)
+    private (Func<int, Tensor> GateUp, Func<int, Tensor> Down)? _readExpert;
+
+    /// <summary>Load the router and dense projections, then read owned F32 matrices only for selected experts on the host path.</summary>
+    internal void LoadStreamedExperts(IReadOnlyDictionary<string, Tensor> weights, string prefix, Func<int, Tensor> gateUp, Func<int, Tensor> down)
+    {
+        LoadWeights(weights, prefix);
+        if (!_moe.GatedRoutedExperts || IsExpertShard || _upW.Length != 0 || UseHostExpertRuntime)
+            throw new InvalidOperationException("Streamed experts require a complete gated bank without resident projections or a host cache.");
+        _readExpert = (gateUp, down);
+    }
+
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix) =>
+        LoadWeights(w, prefix, owned: null);
+
+    /// <summary>The enclosing loader owns new F32 routing and norm tensors, including on a later shape failure.
+    /// F32 inputs and the expert projections remain borrowed.</summary>
+    internal void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, List<Tensor>? owned)
     {
         MoeTopologyFactory.RejectGroupLimitedLogitAdd(_moe);
         // The opt-in runtime caches the layer's weights on first use; a reload must not keep serving the old copies.
+        _readExpert = null;
         _hostCache?.Dispose();
         _hostCache = null;
         _hostWeights = null;
@@ -213,9 +235,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         string block = $"{prefix}.mlp";
         // Routers and router vectors may be BF16 or F16 in the checkpoint; they widen to F32 here (exactly), so the router GEMM and the
         // device router see the same F32 values an F32 checkpoint holds.
-        _routerW = RouterF32(w[$"{block}.gate.weight"], $"{block}.gate.weight");
+        _routerW = RouterF32(w[$"{block}.gate.weight"], $"{block}.gate.weight", owned);
         RequireShape(_routerW, $"{block}.gate.weight", _moe.NumExperts, _modelHidden);
-        _routerW2 = _moe.SplitFeatureRouting ? RouterF32(w[$"{block}.gate.weight_1"], $"{block}.gate.weight_1") : null;
+        _routerW2 = _moe.SplitFeatureRouting ? RouterF32(w[$"{block}.gate.weight_1"], $"{block}.gate.weight_1", owned) : null;
         if (_routerW2 is not null) RequireShape(_routerW2, $"{block}.gate.weight_1", _moe.NumExperts, _modelHidden);
         // DeepSeek-V3 / Kimi-K2 router correction bias (added to the selection scores only). Optional: V2-Lite and
         // every softmax-routed MoE lack it. Read once to a host array (it is a tiny [E] vector used per token).
@@ -225,7 +247,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         if (_moe.RouterNames is null && w.TryGetValue($"{block}.gate.e_score_correction_bias", out Tensor? cb))
         {
             string key = $"{block}.gate.e_score_correction_bias";
-            Tensor cbF32 = RouterF32(cb, key);
+            Tensor cbF32 = RouterF32(cb, key, owned);
             _correctionBias = HostVector(cbF32, _moe.NumExperts, key);
             _correctionBiasT = cbF32;
         }
@@ -233,11 +255,11 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         {
             throw new InvalidDataException($"{_moe.Scoring} routing requires an e_score_correction_bias tensor.");
         }
-        LoadNamedRouters(w, block);
-        Tensor? routedScaleT = _moe.LearnedRoutedScale ? RouterF32(w[$"{block}.gate.routed_scaling_factor_param"], $"{block}.gate.routed_scaling_factor_param") : null;
+        LoadNamedRouters(w, block, owned);
+        Tensor? routedScaleT = _moe.LearnedRoutedScale ? RouterF32(w[$"{block}.gate.routed_scaling_factor_param"], $"{block}.gate.routed_scaling_factor_param", owned) : null;
         _routedScale = routedScaleT is null ? null : HostVector(routedScaleT, _moe.NumExperts, $"{block}.gate.routed_scaling_factor_param");
         _routedScaleT = routedScaleT;
-        LoadLatentAndExpertNorm(w, block);
+        LoadLatentAndExpertNorm(w, block, owned);
         int e = _localExperts;
         _packed = null;
         if (w.ContainsKey($"{block}.experts.{_firstExpert}.up_proj.weight"))
@@ -275,13 +297,13 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             _shDownW = w[$"{sp}.down_proj.weight"];
             if (_moe.SharedExpertOutputNorm)
             {
-                _shNorm = GenericTransformer.EnsureF32(w[$"{sp}.norm.weight"]);
+                _shNorm = Widen(w[$"{sp}.norm.weight"], owned);
                 if (_shNorm.ElementCount != _modelHidden)
                     throw new InvalidDataException($"{sp}.norm.weight must hold {_modelHidden} values, got {_shNorm.Shape}.");
             }
             // The shared-expert sigmoid gate ([1, hidden]) is optional (Qwen2-MoE has it; some variants don't).
             w.TryGetValue($"{block}.shared_expert_gate.weight", out Tensor? sg);
-            _shGateScoreW = sg is null ? null : RouterF32(sg, $"{block}.shared_expert_gate.weight");
+            _shGateScoreW = sg is null ? null : RouterF32(sg, $"{block}.shared_expert_gate.weight", owned);
             // The shared expert reads and writes the model width, not the expert width (a latent block's routed width is the latent).
             if (_shGateW is not null) RequireShape(_shGateW, $"{sp}.gate_proj.weight", _moe.SharedExpertIntermediateSize, _modelHidden);
             RequireShape(_shUpW, $"{sp}.up_proj.weight", _moe.SharedExpertIntermediateSize, _modelHidden);
@@ -315,14 +337,26 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         _downW = [];
     }
 
+    private static Tensor Widen(Tensor source, List<Tensor>? owned)
+    {
+        Tensor result = GenericTransformer.EnsureF32(source);
+        if (!ReferenceEquals(result, source)) owned?.Add(result);
+        return result;
+    }
+
+    /// <summary>Routing projections run in single precision even on a backend with packed expert kernels.</summary>
+    internal static bool IsGgufRouter(string name) =>
+        name.EndsWith(".ffn_gate_inp.weight", StringComparison.Ordinal)
+        || name.EndsWith(".ffn_gate_inp_shexp.weight", StringComparison.Ordinal);
+
     /// <summary>A router or router-vector weight as F32, through the same <see cref="GenericTransformer.EnsureF32"/> the rest of the engine uses:
     /// F32 passes through, F16 and BF16 cast, and quantized GGUF formats (Q8_0, the K-quants) dequantize at load. A dtype that cannot convert
     /// to F32 is refused by name, with the tensor key and its dtype.</summary>
-    private static Tensor RouterF32(Tensor t, string key)
+    internal static Tensor RouterF32(Tensor t, string key, List<Tensor>? owned = null)
     {
         try
         {
-            return GenericTransformer.EnsureF32(t);
+            return Widen(t, owned);
         }
         catch (HartsyInferenceException ex)
         {
@@ -368,7 +402,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
 
     /// <summary>Loads each named router's matrix and selection bias (<see cref="MoeConfig.RouterNames"/>); the gate's become the single-router fields the
     /// rest of the block reads. Null names load nothing.</summary>
-    private void LoadNamedRouters(IReadOnlyDictionary<string, Tensor> w, string block)
+    private void LoadNamedRouters(IReadOnlyDictionary<string, Tensor> w, string block, List<Tensor>? owned)
     {
         _namedRouterW = null;
         _namedRouterBias = null;
@@ -382,9 +416,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             string wKey = $"{block}.{names[r]}.weight", bKey = $"{block}.{names[r]}.e_score_correction_bias";
             if (!w.TryGetValue(wKey, out Tensor? rw) || !w.TryGetValue(bKey, out Tensor? rb))
                 throw new InvalidDataException($"Named router '{names[r]}' needs {wKey} and {bKey}.");
-            _namedRouterW[r] = r == 0 ? _routerW : RouterF32(rw, wKey);
+            _namedRouterW[r] = r == 0 ? _routerW : RouterF32(rw, wKey, owned);
             RequireShape(_namedRouterW[r], wKey, _moe.NumExperts, _modelHidden);
-            Tensor biasT = RouterF32(rb, bKey);
+            Tensor biasT = RouterF32(rb, bKey, owned);
             _namedRouterBiasT[r] = biasT;
             _namedRouterBias[r] = HostVector(biasT, _moe.NumExperts, bKey);
         }
@@ -423,7 +457,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     }
 
     /// <summary>Loads the optional latent entry/exit projections and the per-expert output norm the config asks for.</summary>
-    private void LoadLatentAndExpertNorm(IReadOnlyDictionary<string, Tensor> w, string block)
+    private void LoadLatentAndExpertNorm(IReadOnlyDictionary<string, Tensor> w, string block, List<Tensor>? owned)
     {
         _latentDown = _latentNorm = _latentUp = _postExpertNorm = _postExpertOnes = null;
         _expertScaleRows = null;
@@ -431,25 +465,28 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         {
             // The latent norm weight keeps its Muse Spark name wherever MoeConfig.LatentNorm places it.
             _latentDown = w[$"{block}.pre_expert_proj.weight"];
-            _latentNorm = _moe.LatentNorm == MoeLatentNorm.None ? null : GenericTransformer.EnsureF32(w[$"{block}.pre_expert_norm.weight"]);
+            _latentNorm = _moe.LatentNorm == MoeLatentNorm.None ? null : Widen(w[$"{block}.pre_expert_norm.weight"], owned);
             _latentUp = w[$"{block}.post_expert_proj.weight"];
             RequireShape(_latentDown, $"{block}.pre_expert_proj.weight", _hidden, _modelHidden);
             RequireShape(_latentUp, $"{block}.post_expert_proj.weight", _modelHidden, _hidden);
         }
         if (_moe.ExpertOutputNorm == ExpertOutputNorm.ScaleThenRms)
         {
-            _postExpertNorm = GenericTransformer.EnsureF32(w[$"{block}.post_expert_norm.weight"]);
-            _postExpertOnes = GenericTransformer.Ones(_hidden);
+            _postExpertNorm = Widen(w[$"{block}.post_expert_norm.weight"], owned);
         }
         else if (_moe.ExpertOutputNorm == ExpertOutputNorm.RmsThenExpertScale)
         {
             // One [hidden] row per expert; each local expert keeps a zero-copy view of its own row.
-            Tensor scales = GenericTransformer.EnsureF32(w[$"{block}.post_expert_norm.weight"]);
+            Tensor scales = Widen(w[$"{block}.post_expert_norm.weight"], owned);
             RequireShape(scales, $"{block}.post_expert_norm.weight", _moe.NumExperts, _hidden);
             _postExpertNorm = scales;
-            _postExpertOnes = GenericTransformer.Ones(_hidden);
             _expertScaleRows = new Tensor[_localExperts];
             for (int i = 0; i < _localExperts; i++) _expertScaleRows[i] = scales.SliceRows(_firstExpert + i, 1).Reshape(new TensorShape(_hidden));
+        }
+        if (_postExpertNorm is not null)
+        {
+            _postExpertOnes = GenericTransformer.Ones(_hidden);
+            owned?.Add(_postExpertOnes);
         }
     }
 
@@ -800,13 +837,16 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                     if (ex == _prefetchLast) prefetch.Dispose();
                 }
 
-                Tensor gathered = new(new TensorShape(1, ne, _hidden), DType.F32);
+                using Tensor gathered = new(new TensorShape(1, ne, _hidden), DType.F32);
                 backend.GatherRows(gathered, x, idx);
-                Tensor expOut = RoutedExpert(backend, gathered, ne, ex);
-                gathered.Dispose();
+                using Tensor expOut = RoutedExpert(backend, gathered, ne, ex);
                 backend.ScatterAddRows(output, expOut, idx, wts);
-                expOut.Dispose();
             }
+        }
+        catch
+        {
+            output.Dispose();
+            throw;
         }
         finally
         {
@@ -828,7 +868,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             _prefetchFirst = new int[expertTokens.Length];
             _prefetchEnd = new int[expertTokens.Length];
         }
-        if (threads == 0)
+        if (threads == 0 || _readExpert is not null)
         {
             Array.Clear(_prefetchFirst);
             Array.Clear(_prefetchEnd);
@@ -873,6 +913,17 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     {
         // The bank arrays hold this block's range; a whole block's range starts at expert 0, so the offset is zero there.
         int local = expert - _firstExpert;
+        if (_readExpert is { } read)
+        {
+            int intermediate = _moe.MoeIntermediateSize;
+            using Tensor fused = read.GateUp(expert);
+            using Tensor down = read.Down(expert);
+            RequireShape(fused, "gate_up_proj", 2 * intermediate, _hidden);
+            RequireShape(down, "down_proj", _hidden, intermediate);
+            using Tensor gate = fused.SliceRows(0, intermediate);
+            using Tensor up = fused.SliceRows(intermediate, intermediate);
+            return NormExpertRows(backend, SwiGlu(backend, x, rows, gate, up, down, intermediate, _hidden), expert);
+        }
         Tensor raw = _packed is not null
             ? PackedSwiGlu(backend, x, rows, _packed[local])
             : _moe.GatedRoutedExperts
@@ -1018,13 +1069,15 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// uploaded for this call. The remaining misses run on the CPU: their rows are gathered on the device and read back in one copy
     /// BEFORE any device expert is queued, since a host read waits for the queue; the device experts are then queued and the CPU
     /// experts computed while they run. Each CPU expert's output is combined with its own weighted scatter-add, as on the direct path:
-    /// the combine kernel requires distinct rows within one call.</summary>
+    /// the combine kernel requires distinct rows within one call. With <see cref="HostExpertMissesOnly"/> a large batch instead
+    /// runs the missed experts in bounded chunks after the resident ones, without uploading any missing weights.</summary>
     private unsafe void RunRoutedWithOffload(IBackend backend, Tensor x, int n, Tensor output, List<int>[] expertTokens,
         List<float>[] expertWeights)
     {
         MoeExpertOffload offload = _offload!;
         int e = _moe.NumExperts;
         int h = _hidden;
+        bool bounded = HostExpertMissesOnly && n >= Math.Min(offload.StreamRowThreshold, MoeExpertOffload.DefaultStreamRowThreshold);
         int pairs = 0;
         for (int ex = 0; ex < e; ex++) pairs += expertTokens[ex].Count;
         if (_offIds.Length < pairs) _offIds = new int[Math.Max(pairs, _offIds.Length * 2)];
@@ -1062,7 +1115,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             int hostExperts = 0, hostRows = 0;
             for (int i = 0; i < distinct; i++)
             {
-                if (_offPlan[i].Placement == ExpertPlacement.Cpu && !offload.Streams(_offPlan[i].Rows))
+                if (!bounded && _offPlan[i].Placement == ExpertPlacement.Cpu && !offload.Streams(_offPlan[i].Rows))
                 {
                     hostExperts++;
                     hostRows += _offPlan[i].Rows;
@@ -1094,7 +1147,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 for (int i = 0; i < distinct; i++)
                 {
                     ExpertAssignment assignment = _offPlan[i];
-                    bool streamed = assignment.Placement == ExpertPlacement.Cpu && offload.Streams(assignment.Rows);
+                    bool streamed = !bounded && assignment.Placement == ExpertPlacement.Cpu && offload.Streams(assignment.Rows);
                     if (assignment.Placement != ExpertPlacement.Gpu && !streamed) continue;
                     int ex = assignment.Key.Expert;
                     ReadOnlySpan<int> idx = CollectionsMarshal.AsSpan(expertTokens[ex]);
@@ -1115,7 +1168,11 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             }
 
             // 3. Host experts, computed while the device runs, then combined one expert at a time.
-            if (hostExperts > 0)
+            if (bounded)
+            {
+                RunBoundedHostMisses(backend, x, output, expertTokens, expertWeights, offload, distinct);
+            }
+            else if (hostExperts > 0)
             {
                 using StageProfiler.Scope hostExpertsScope = StageProfiler.Begin(backend, "moe", "host_experts");
                 ExpertProgram program = HostExpertProgram(_moe.Activation);
@@ -1167,6 +1224,37 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         {
             using (StageProfiler.Begin(backend, "moe", "plan"))
                 offload.AfterLayer(_offMisses);
+        }
+    }
+
+    /// <summary>Keep the ordinary combine order (resident experts, then misses in plan order) without a device copy of missed weights
+    /// or an input and output table for all routed pairs. A token appears at most once per expert, so a range of its rows scatters
+    /// independently. The host runner reads the same packed projections and the same F32 rows as for a short prompt.</summary>
+    private void RunBoundedHostMisses(IBackend backend, Tensor x, Tensor output, List<int>[] expertTokens,
+        List<float>[] expertWeights, MoeExpertOffload offload, int distinct)
+    {
+        using StageProfiler.Scope scope = StageProfiler.Begin(backend, "moe", "host_experts");
+        ExpertProgram program = HostExpertProgram(_moe.Activation);
+        IExpertHostRunner runner = offload.Host!;
+        for (int i = 0; i < distinct; i++)
+        {
+            ExpertAssignment assignment = _offPlan[i];
+            if (assignment.Placement != ExpertPlacement.Cpu) continue;
+            int ex = assignment.Key.Expert;
+            ReadOnlySpan<int> indices = CollectionsMarshal.AsSpan(expertTokens[ex]);
+            ReadOnlySpan<float> weights = CollectionsMarshal.AsSpan(expertWeights[ex]);
+            for (int at = 0; at < assignment.Rows; at += MoeExpertOffload.DefaultStreamRowThreshold)
+            {
+                int rows = Math.Min(MoeExpertOffload.DefaultStreamRowThreshold, assignment.Rows - at);
+                ReadOnlySpan<int> slice = indices.Slice(at, rows);
+                using Tensor input = new(new TensorShape(1, rows, _hidden), DType.F32);
+                using Tensor raw = new(new TensorShape(rows, _hidden), DType.F32);
+                backend.GatherRows(input, x, slice);
+                runner.Run(program, assignment.Key, input.AsReadOnlySpan<float>(), rows, raw.AsSpan<float>());
+                using Tensor result = NormExpertRows(backend, raw);
+                backend.ScatterAddRows(output, result, slice, weights.Slice(at, rows));
+            }
+            offload.Record(ExpertPlacement.Cpu, streamed: false, assignment.Rows);
         }
     }
 
@@ -1310,7 +1398,7 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     {
         declinedMissing = 0;
         reading = default;
-        if (_offload is null || n <= IndexedMaxTokens || !HartsyInference.Core.Configuration.EngineKnobs.MoeIndexed.Value
+        if (_offload is null || HostExpertMissesOnly || n <= IndexedMaxTokens || !HartsyInference.Core.Configuration.EngineKnobs.MoeIndexed.Value
             || !HartsyInference.Core.Configuration.EngineKnobs.MoeGroupedOffload.Value) return false;
         if (_packed is not null || UseHostExpertRuntime || _namedRouterW is not null || IsExpertShard) return false;
         _deviceShapeOk ??= DeviceRoutedShapeOk();
@@ -1902,8 +1990,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         ProjectGatedExpert(backend, gate, x, gateW, shared);
         Tensor comb;
         // The clamp belongs to the routed experts unless ClampSharedExpert says otherwise; a shared expert beside them is then plain SiLU.
-        ActivationKind activation = shared && !_moe.ClampSharedExpert && _moe.Activation == ActivationKind.SwigluClamped ? ActivationKind.Silu : _moe.Activation;
-        if (activation is ActivationKind.SwigluOai or ActivationKind.SwigluClamped or ActivationKind.Situ)
+        bool clamped = _moe.Activation is ActivationKind.SwigluClamped or ActivationKind.SwigluPostClamped;
+        ActivationKind activation = shared && !_moe.ClampSharedExpert && clamped ? ActivationKind.Silu : _moe.Activation;
+        if (activation is ActivationKind.SwigluOai or ActivationKind.SwigluClamped or ActivationKind.SwigluPostClamped or ActivationKind.Situ)
         {
             Tensor gatedUp = new(ff, DType.F32);
             ProjectGatedExpert(backend, gatedUp, x, upW, shared);

@@ -10,6 +10,7 @@ internal sealed class AudioRunnerCache<TRunner>(string category) : IAudioRunnerC
     private readonly ConcurrentDictionary<string, TRunner> _entries = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, int> _pins = new(StringComparer.Ordinal);
     private readonly object _loadLock = new();
+    private int _retiring;
 
     /// <inheritdoc/>
     public string Category { get; } = category;
@@ -37,8 +38,11 @@ internal sealed class AudioRunnerCache<TRunner>(string category) : IAudioRunnerC
     /// <inheritdoc/>
     public bool IsResident(string key) => _entries.ContainsKey(key);
 
+    /// <summary>Read a loaded runner under the audio runtime's generation lock.</summary>
+    internal TRunner? Resident(string key) => _entries.GetValueOrDefault(key);
+
     /// <summary>Keys of every resident runner, in no particular order. Diagnostics and test seam.</summary>
-    internal IReadOnlyCollection<string> ResidentKeys => [.. _entries.Keys];
+    public IReadOnlyCollection<string> ResidentKeys => [.. _entries.Keys];
 
     /// <inheritdoc/>
     public IDisposable Pin(string key)
@@ -89,7 +93,36 @@ internal sealed class AudioRunnerCache<TRunner>(string category) : IAudioRunnerC
     }
 
     /// <inheritdoc/>
-    public bool IsEmpty => _entries.IsEmpty;
+    bool IAudioRunnerCache.UnloadIfUnpinned(string key) => Unload(key);
+
+    /// <inheritdoc/>
+    public bool IsEmpty => _entries.IsEmpty && Volatile.Read(ref _retiring) == 0;
+
+    /// <inheritdoc/>
+    void IAudioRunnerCache.DetachAll(Action<string, Action> retire)
+    {
+        foreach (string key in _entries.Keys)
+        {
+            Interlocked.Increment(ref _retiring);
+            if (!_entries.TryRemove(key, out TRunner? runner))
+            {
+                Interlocked.Decrement(ref _retiring);
+                continue;
+            }
+            // Detached runners can still own device allocations. Keep device-wide sweeps disabled until disposal.
+            retire(new AudioJob(this, key).ModelKey, () =>
+            {
+                try
+                {
+                    DisposeRunner(key, runner, null);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _retiring);
+                }
+            });
+        }
+    }
 
     /// <summary>Removes the entry and disposes its runner; false when there was none.</summary>
     private bool Drop(string key, Action<TRunner>? beforeDispose = null)
@@ -98,6 +131,12 @@ internal sealed class AudioRunnerCache<TRunner>(string category) : IAudioRunnerC
         {
             return false;
         }
+        DisposeRunner(key, runner, beforeDispose);
+        return true;
+    }
+
+    private void DisposeRunner(string key, TRunner runner, Action<TRunner>? beforeDispose)
+    {
         try
         {
             // A failing hook must not keep the runner's own memory: it is disposed in every case, and the failure is logged.
@@ -114,7 +153,6 @@ internal sealed class AudioRunnerCache<TRunner>(string category) : IAudioRunnerC
         {
             Logs.Warning($"[Audio] Unloading resident model '{key}' failed: {ex.Message}");
         }
-        return true;
     }
 
     /// <summary>Releases one hold on <paramref name="key"/>, removing the entry at zero so <see cref="IsPinned"/> stays a plain lookup.</summary>

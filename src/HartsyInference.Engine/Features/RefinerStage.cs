@@ -1,6 +1,7 @@
 using HartsyInference.Core.Logging;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
@@ -200,7 +201,14 @@ public static class RefinerStage
             Steps = spec.Steps,
             CfgScale = spec.CfgScale,
         };
-        ImageResult refined = engine.GenerateWithVramCleanup(() => refinerPipeline.Generate(resolvedRefine, ImageEffectiveSettings.Of(resolvedRefine), progress, cancel));
+        MemoryEstimateRequest work = new(width, height, Batch: resolvedRefine.Batch, Vram: resolvedRefine.Vram)
+        {
+            Memory = resolvedRefine.Memory,
+        };
+        ImageRequest run = RecipeMemoryAdmission.GenerationRequest(refinerPipeline, resolvedRefine, engine.MemoryPolicy);
+        ImageResult refined = engine.GenerateWithVramCleanup(
+            () => refinerPipeline.Generate(run, ImageEffectiveSettings.Of(run), progress, cancel),
+            refinerSpec, work, cancel);
         Dictionary<string, string> meta = new Dictionary<string, string>(refined.Meta, StringComparer.OrdinalIgnoreCase)
         {
             ["refiner_model"] = Path.GetFileName(spec.Model),

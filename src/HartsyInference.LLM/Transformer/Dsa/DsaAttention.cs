@@ -61,9 +61,20 @@ public sealed class DsaAttention : IDisposable
         DsaIndexer.RequireShape(weights.QA, settings.QLoraRank, settings.Dim, "q_a_proj");
         DsaIndexer.RequireShape(weights.KvA, settings.LatentDim, settings.Dim, "kv_a_proj_with_mqa");
         DsaIndexer.RequireShape(weights.QB, h * settings.QkHeadDim, settings.QLoraRank, "q_b_proj");
-        DsaIndexer.RequireShape(weights.KvB, h * qkv, settings.KvLoraRank, "kv_b_proj");
+        if (weights.ValueExpansion is { } expansion)
+        {
+            if (weights.KvB.DType != DType.F32 || weights.KvB.Shape != new TensorShape(h, settings.QkNopeDim, settings.KvLoraRank)
+                || expansion.DType != DType.F32 || expansion.Shape != new TensorShape(h, settings.KvLoraRank, settings.VDim))
+                throw new ArgumentException("Expected per-head F32 key absorption and value expansion matrices.", nameof(weights));
+        }
+        else
+        {
+            DsaIndexer.RequireShape(weights.KvB, h * qkv, settings.KvLoraRank, "kv_b_proj");
+        }
         DsaIndexer.RequireShape(weights.WoB, settings.Dim, h * settings.VDim, "wo_b");
-        if (weights.OGate is { } gate) DsaIndexer.RequireShape(gate, h * settings.VDim, settings.GateFromHidden ? settings.Dim : settings.QLoraRank, "o_gate");
+        if (weights.OGate is { } gate)
+            DsaIndexer.RequireShape(gate, settings.HeadWiseGate ? h : h * settings.VDim,
+                settings.GateFromHidden ? settings.Dim : settings.QLoraRank, "o_gate");
         if (weights.QANorm.ElementCount != settings.QLoraRank || weights.KvANorm.ElementCount != settings.KvLoraRank)
             throw new ArgumentException("The latent norms must match QLoraRank and KvLoraRank.", nameof(weights));
         if (weights.Sink is { } sink && (sink.DType != DType.F32 || sink.ElementCount != h))
@@ -75,7 +86,9 @@ public sealed class DsaAttention : IDisposable
         _w = weights;
         _rope = rope;
         _selector = selector;
-        (_keyAbsorb, _valueExpand) = FoldKvB(weights.KvB, settings);
+        (_keyAbsorb, _valueExpand) = weights.ValueExpansion is { } values
+            ? (weights.KvB.Reshape(weights.KvB.Shape), values.Reshape(values.Shape))
+            : FoldKvB(weights.KvB, settings);
     }
 
     private static DsaIndexerSelector TokenTopKSelector(IBackend backend, DsaAttentionSettings settings, DsaAttentionWeights weights, IRopeRowSource indexerRope)
@@ -96,7 +109,13 @@ public sealed class DsaAttention : IDisposable
     /// <remarks>The indexer scores each chunk as one F32 <c>[tokens, startPos + tokens]</c> buffer (<see cref="DsaIndexer.Select"/>), so a
     /// long prompt should be prefilled in bounded chunks.</remarks>
     /// <param name="x">Normalized hidden states, <c>[tokens, Dim]</c>.</param>
-    public void Forward(ReadOnlySpan<float> x, int tokens, int startPos, DsaAttentionState state, Span<float> y)
+    public void Forward(ReadOnlySpan<float> x, int tokens, int startPos, DsaAttentionState state, Span<float> y) =>
+        ForwardSelected(x, tokens, startPos, state, y);
+
+    /// <summary>Returns the rows selected for this chunk so other layers can reuse them. With a prefix, the selection addresses the
+    /// first visit's cache and the current visit contributes its causal window to the same softmax.</summary>
+    internal DsaKeySelection ForwardSelected(ReadOnlySpan<float> x, int tokens, int startPos, DsaAttentionState state, Span<float> y,
+        DsaKeySelection? reuse = null, DsaAttentionState? prefix = null, int window = 0)
     {
         ArgumentNullException.ThrowIfNull(state);
         DsaAttentionSettings s = _s;
@@ -107,6 +126,12 @@ public sealed class DsaAttention : IDisposable
         if (_rope is not null && startPos + tokens > _rope.Length) throw new ArgumentOutOfRangeException(nameof(startPos), "The rope table does not reach this position.");
         Tensor keyAbsorb = _keyAbsorb ?? throw new ObjectDisposedException(nameof(DsaAttention));
         Tensor valueExpand = _valueExpand!;
+        if (prefix is not null && (reuse is null || ReferenceEquals(state, prefix) || window < 1 || prefix.Length != startPos + tokens
+            || prefix.Latent.Shape[1] != s.LatentDim))
+            throw new ArgumentException("Two-bank DSA needs the first visit's selection, a separate aligned cache and a positive window.");
+        if (prefix is null && window != 0)
+            throw new ArgumentException("A second window requires a prefix cache.", nameof(window));
+        if (reuse is not null) ValidateSelection(reuse, tokens, startPos);
         if (startPos == 0) state.Reset();
         int h = s.Heads, kvr = s.KvLoraRank, rd = s.QkRopeDim, latent = s.LatentDim, endPos = startPos + tokens;
         int[] positions = HostOps.Range(startPos, tokens);
@@ -135,12 +160,12 @@ public sealed class DsaAttention : IDisposable
             keyPe.AsSpan(t * rd, rd).CopyTo(cache.Slice((startPos + t) * latent + kvr, rd));
         }
 
-        _selector.Append(x, tokens, startPos, state.IndexKeys);
+        if (reuse is null) _selector.Append(x, tokens, startPos, state.IndexKeys);
         state.Length = endPos;
-        DsaKeySelection selection = _selector.Select(x, qLatent, positions, endPos, state.IndexKeys);
+        DsaKeySelection selection = reuse ?? _selector.Select(x, qLatent, positions, endPos, state.IndexKeys);
 
         float[] query = AbsorbQueries(q, tokens, keyAbsorb);
-        float[] latentOut = Attend(query, tokens, selection, state);
+        float[] latentOut = Attend(query, tokens, selection, state, prefix, window);
         float[] o = ExpandValues(latentOut, tokens, valueExpand);
 
         if (_w.OGate is { } gateWeight)
@@ -148,9 +173,25 @@ public sealed class DsaAttention : IDisposable
             // ERNIE gates from the query latent; Kimi's g_proj gates from the hidden state (GateFromHidden).
             float[] gateIn = s.GateFromHidden ? x.ToArray() : qLatent;
             int gateCols = s.GateFromHidden ? s.Dim : s.QLoraRank;
-            AttentionOutputGate.ApplySigmoid(o, HostOps.Project(_backend, gateIn, tokens, gateCols, gateWeight, h * s.VDim, preserveF32Input: true));
+            float[] logits = HostOps.Project(_backend, gateIn, tokens, gateCols, gateWeight,
+                s.HeadWiseGate ? h : h * s.VDim, preserveF32Input: true);
+            if (s.HeadWiseGate) AttentionOutputGate.ApplyPerHead(o, logits, s.VDim);
+            else AttentionOutputGate.ApplySigmoid(o, logits);
         }
         HostOps.Project(_backend, o, tokens, h * s.VDim, _w.WoB, s.Dim, preserveF32Input: true).CopyTo(y);
+        return selection;
+    }
+
+    private static void ValidateSelection(DsaKeySelection selection, int tokens, int startPos)
+    {
+        if (selection.Width < 1 || selection.Counts.Length != tokens || selection.Rows.Length != (long)tokens * selection.Width)
+            throw new ArgumentException("The selection must contain one row per query.", nameof(selection));
+        for (int t = 0; t < tokens; t++)
+        {
+            int count = selection.Counts[t];
+            if (count < 1 || count > selection.Width || selection.Rows.AsSpan(t * selection.Width, count).ContainsAnyExceptInRange(0, startPos + t))
+                throw new ArgumentException("The selection must contain only causal cache slots.", nameof(selection));
+        }
     }
 
     // [tokens, heads, QkHeadDim] queries to [tokens, heads, LatentDim]: the no-position part times each head's key rows, then the rotated part.
@@ -177,15 +218,29 @@ public sealed class DsaAttention : IDisposable
     }
 
     // Each query attends the rows its selection names; K is the whole latent row, V its latent prefix (MQA, one KV head).
-    private float[] Attend(float[] query, int tokens, DsaKeySelection selection, DsaAttentionState state)
+    private float[] Attend(float[] query, int tokens, DsaKeySelection selection, DsaAttentionState state,
+        DsaAttentionState? prefix, int window)
     {
         int h = _s.Heads, kvr = _s.KvLoraRank, latent = _s.LatentDim;
         float[] latentOut = new float[tokens * h * kvr];
         for (int t = 0; t < tokens; t++)
         {
-            int count = selection.Counts[t];
+            int end = state.Length - tokens + t + 1;
+            int local = Math.Min(window, end);
+            int selected = selection.Counts[t];
+            int count = selected + local;
             using Tensor keys = new(new TensorShape(count, latent), DType.F32);
-            _backend.GatherRows(keys, state.Latent, selection.Rows.AsSpan(t * selection.Width, count));
+            ReadOnlySpan<int> rows = selection.Rows.AsSpan(t * selection.Width, selected);
+            if (prefix is null)
+                _backend.GatherRows(keys, state.Latent, rows);
+            else
+            {
+                // The same position can appear in both banks with different values. Keep both in one attention call.
+                using Tensor sparse = new(new TensorShape(selected, latent), DType.F32);
+                _backend.GatherRows(sparse, prefix.Latent, rows);
+                using Tensor recent = state.Latent.SliceRows(end - local, local);
+                _backend.Concat(keys, [sparse, recent], 0);
+            }
             using Tensor qT = HostMath.Tensor(query.AsSpan(t * h * latent, h * latent), 1, h * latent);
             using Tensor oT = new(new TensorShape(1, h * kvr), DType.F32);
             AttentionCall call = new()
@@ -237,11 +292,12 @@ public sealed class DsaAttention : IDisposable
         // folding in the checkpoint dtype or dropping the source copy once both matrices are built.
         int h = s.Heads, nope = s.QkNopeDim, vd = s.VDim, kvr = s.KvLoraRank, per = nope + vd;
         Tensor f32 = ProjectionOps.EnsureF32(kvB);
+        Tensor? keyAbsorb = null, valueExpand = null;
         try
         {
             ReadOnlySpan<float> w = f32.AsReadOnlySpan<float>();
-            Tensor keyAbsorb = new(new TensorShape(h, nope, kvr), DType.F32);
-            Tensor valueExpand = new(new TensorShape(h, kvr, vd), DType.F32);
+            keyAbsorb = new Tensor(new TensorShape(h, nope, kvr), DType.F32);
+            valueExpand = new Tensor(new TensorShape(h, kvr, vd), DType.F32);
             Span<float> k = keyAbsorb.AsSpan<float>(), v = valueExpand.AsSpan<float>();
             for (int head = 0; head < h; head++)
             {
@@ -253,6 +309,12 @@ public sealed class DsaAttention : IDisposable
                 }
             }
             return (keyAbsorb, valueExpand);
+        }
+        catch
+        {
+            valueExpand?.Dispose();
+            keyAbsorb?.Dispose();
+            throw;
         }
         finally
         {

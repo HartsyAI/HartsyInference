@@ -56,6 +56,42 @@ public sealed class KdaLayerTests
     }
 
     [Fact]
+    public void DirectForgetGateEqualsTheFactorProductAndRequiresRankZero()
+    {
+        KdaSettings s = Settings;
+        const int tokens = 5;
+        Random random = new(33);
+        using CpuBackend backend = new();
+        KdaWeights low = RandomWeights(random);
+        using Tensor qkv = low.QkvProj, taps = low.ConvTaps, factor = low.ForgetDown!, projection = low.ForgetUp;
+        using Tensor bias = low.ForgetBias, beta = low.BetaProj, gate = low.OutGateProj!, norm = low.OutNorm, output = low.OutProj;
+        using Tensor input = Make(Floats(random, tokens * s.Hidden, -1f, 1f), tokens, s.Hidden);
+        using Tensor expected = new(input.Shape, DType.F32);
+        using Tensor actual = new(input.Shape, DType.F32);
+        using KdaState reference = new(s);
+        using KdaState state = new(s);
+        KdaLayer.Forward(backend, s, low, input, expected, reference);
+
+        using Tensor matrix = new(new TensorShape(s.KeyDim, s.Hidden), DType.F32);
+        ReadOnlySpan<float> down = low.ForgetDown!.AsReadOnlySpan<float>();
+        ReadOnlySpan<float> up = low.ForgetUp.AsReadOnlySpan<float>();
+        Span<float> product = matrix.AsSpan<float>();
+        product.Clear();
+        for (int o = 0; o < s.KeyDim; o++)
+            for (int i = 0; i < s.Hidden; i++)
+                for (int r = 0; r < s.ForgetRank; r++)
+                    product[o * s.Hidden + i] += up[o * s.ForgetRank + r] * down[r * s.Hidden + i];
+
+        KdaWeights direct = low with { ForgetDown = null, ForgetUp = matrix };
+        KdaSettings full = s with { ForgetRank = 0 };
+        Assert.Throws<ArgumentException>(() => KdaLayer.Forward(backend, s, direct, input, actual, state));
+        Assert.Throws<ArgumentException>(() => KdaLayer.Forward(backend, full, low, input, actual, state));
+        KdaLayer.Forward(backend, full, direct, input, actual, state);
+        for (int i = 0; i < actual.ElementCount; i++)
+            Assert.InRange(MathF.Abs(expected.AsReadOnlySpan<float>()[i] - actual.AsReadOnlySpan<float>()[i]), 0f, 1e-6f);
+    }
+
+    [Fact]
     public void LowRankOutputGate_EqualsTheFactorProductAsOneMatrix()
     {
         const int tokens = 5, rank = 3;

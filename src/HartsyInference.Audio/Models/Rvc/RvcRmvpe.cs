@@ -104,20 +104,12 @@ public sealed unsafe class RvcRmvpe : IDisposable
     {
         if (_encBn is null) throw new InvalidOperationException("RvcRmvpe weights not loaded.");
 
-        // E2E.forward: mel [1,melBins,T] -> transpose -> [1,1,T,melBins].
-        Tensor x = new(new TensorShape(1, 1, frames, melBins), DType.F32);
-        float* mp = (float*)mel.DataPointer;
-        float* xp = (float*)x.DataPointer;
-        for (int m = 0; m < melBins; m++)
-            for (int t = 0; t < frames; t++)
-                xp[(long)t * melBins + m] = mp[(long)m * frames + t];
-
-        // Encoder BatchNorm on 1 channel, then stages.
-        _encBn!.Apply(x, 1, frames * melBins);
+        Tensor x = PrepareInput(mel, melBins, frames);
+        int h = (int)x.Shape[2], wDim = melBins;
+        _encBn.Apply(x, 1, h * wDim);
         DebugHook?.Invoke("enc_bn", x);
 
         Tensor[] skips = new Tensor[Stages];
-        int h = frames, wDim = melBins;
         for (int i = 0; i < Stages; i++)
         {
             (Tensor pre, Tensor pooled) = _encoder[i].Forward(backend, x, h, wDim);
@@ -170,22 +162,13 @@ public sealed unsafe class RvcRmvpe : IDisposable
         flat.Dispose();
         Tensor revOutR = _gruRev!.Forward(backend, revIn, 1, h);
         revIn.Dispose();
-        Tensor rev = ReverseTime(revOutR, h, GruHidden);
+        Tensor bigru = JoinDirections(fwd, revOutR, frames);
+        fwd.Dispose();
         revOutR.Dispose();
-        Tensor bigru = new(new TensorShape(1, h, 2 * GruHidden), DType.F32);
-        float* bp = (float*)bigru.DataPointer;
-        float* ffp = (float*)fwd.DataPointer;
-        float* rrp = (float*)rev.DataPointer;
-        for (int t = 0; t < h; t++)
-        {
-            for (int k = 0; k < GruHidden; k++) bp[(long)t * 2 * GruHidden + k] = ffp[(long)t * GruHidden + k];
-            for (int k = 0; k < GruHidden; k++) bp[(long)t * 2 * GruHidden + GruHidden + k] = rrp[(long)t * GruHidden + k];
-        }
-        fwd.Dispose(); rev.Dispose();
         DebugHook?.Invoke("gru", bigru);
 
         // fc: Linear(512 -> 360) + sigmoid.
-        Tensor logits = WhisperOps.ProjectLinear(backend, bigru, _fcW!, _fcB, 1, h, 2 * GruHidden, _cfg.NumBins);
+        Tensor logits = WhisperOps.ProjectLinear(backend, bigru, _fcW!, _fcB, 1, frames, 2 * GruHidden, _cfg.NumBins);
         bigru.Dispose();
         float* lp = (float*)logits.DataPointer;
         for (long i = 0; i < logits.ElementCount; i++) lp[i] = 1f / (1f + MathF.Exp(-lp[i]));
@@ -199,17 +182,13 @@ public sealed unsafe class RvcRmvpe : IDisposable
         float[,] mel2d = _mel.Compute(pcm16k);
         int melBins = _cfg.MelBins;
         int frames = mel2d.GetLength(1);
-        Tensor mel = new(new TensorShape(1, melBins, frames), DType.F32);
+        using Tensor mel = new(new TensorShape(1, melBins, frames), DType.F32);
         float* mp = (float*)mel.DataPointer;
         for (int m = 0; m < melBins; m++)
             for (int t = 0; t < frames; t++) mp[(long)m * frames + t] = mel2d[m, t];
 
-        Tensor hidden = Hidden(backend, mel, melBins, frames);
-        mel.Dispose();
-        float* lp = (float*)hidden.DataPointer;
-        float[] f0 = DecodeF0(lp, frames);
-        hidden.Dispose();
-        return f0;
+        using Tensor hidden = Hidden(backend, mel, melBins, frames);
+        return DecodeF0(hidden, frames);
     }
 
     public IEnumerable<Tensor> EnumerateWeights()
@@ -224,6 +203,53 @@ public sealed unsafe class RvcRmvpe : IDisposable
         if (_gruRev is not null) foreach (Tensor t in _gruRev.EnumerateWeights()) yield return t;
         if (_fcW is not null) yield return _fcW;
         if (_fcB is not null) yield return _fcB;
+    }
+
+    /// <summary>Transposes the mel and right-pads time with zeros for the five pooling stages, as in RMVPE mel2hidden.</summary>
+    internal static Tensor PrepareInput(Tensor mel, int melBins, int frames)
+    {
+        const int alignment = 1 << Stages;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(frames);
+        if (melBins != GruIn / 3 || mel.DType != DType.F32 || mel.Shape != new TensorShape(1, melBins, frames))
+        {
+            throw new ArgumentException($"RMVPE needs an F32 mel of shape [1, {GruIn / 3}, {frames}].", nameof(mel));
+        }
+        int padded = checked((frames + alignment - 1) / alignment * alignment);
+        int elements = checked(padded * melBins);
+        ReadOnlySpan<float> source = mel.AsReadOnlySpan<float>();
+        Tensor input = new(new TensorShape(1, 1, padded, melBins), DType.F32);
+        Span<float> destination = input.AsSpan<float>();
+        for (int m = 0; m < melBins; m++)
+        {
+            for (int t = 0; t < frames; t++)
+            {
+                destination[t * melBins + m] = source[m * frames + t];
+            }
+        }
+        destination[(frames * melBins)..elements].Clear();
+        return input;
+    }
+
+    /// <summary>Aligns both GRU directions on the padded timeline, keeping only original frames for projection.</summary>
+    internal static Tensor JoinDirections(Tensor forward, Tensor reverse, int frames)
+    {
+        int padded = checked((int)forward.Shape[1]);
+        if (frames <= 0 || frames > padded || forward.Shape != new TensorShape(1, padded, GruHidden)
+            || reverse.Shape != forward.Shape || forward.DType != DType.F32 || reverse.DType != DType.F32)
+        {
+            throw new ArgumentException($"Both GRU directions must cover {frames} frames with {GruHidden} F32 features.");
+        }
+        ReadOnlySpan<float> left = forward.AsReadOnlySpan<float>();
+        ReadOnlySpan<float> right = reverse.AsReadOnlySpan<float>();
+        Tensor output = new(new TensorShape(1, frames, 2 * GruHidden), DType.F32);
+        Span<float> joined = output.AsSpan<float>();
+        for (int t = 0; t < frames; t++)
+        {
+            Span<float> row = joined.Slice(t * 2 * GruHidden, 2 * GruHidden);
+            left.Slice(t * GruHidden, GruHidden).CopyTo(row);
+            right.Slice((padded - 1 - t) * GruHidden, GruHidden).CopyTo(row[GruHidden..]);
+        }
+        return output;
     }
 
     private static Tensor ReverseTime(Tensor x, int t, int dim)
@@ -245,14 +271,20 @@ public sealed unsafe class RvcRmvpe : IDisposable
         return d;
     }
 
-    private float[] DecodeF0(float* posterior, int frames)
+    /// <summary>Decodes exactly one posterior row per original frame, excluding any padding.</summary>
+    internal float[] DecodeF0(Tensor hidden, int frames)
     {
         int bins = _cfg.NumBins;
+        if (hidden.DType != DType.F32 || hidden.Shape != new TensorShape(1, frames, bins))
+        {
+            throw new ArgumentException($"RMVPE needs an F32 posterior of shape [1, {frames}, {bins}].", nameof(hidden));
+        }
+        ReadOnlySpan<float> posterior = hidden.AsReadOnlySpan<float>();
         int win = _cfg.LocalAverageWindow;
         float[] f0 = new float[frames];
         for (int t = 0; t < frames; t++)
         {
-            long rowOff = (long)t * bins;
+            int rowOff = checked(t * bins);
             int argmax = 0;
             float peak = posterior[rowOff];
             for (int k = 1; k < bins; k++)

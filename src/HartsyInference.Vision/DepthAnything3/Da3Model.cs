@@ -32,6 +32,7 @@ public sealed class Da3Model : IDisposable
     public const int MaxViews = 8;
 
     public Da3Preset Preset { get; }
+    internal (int Width, int Height)? CachedPositionGrid => _backbone.CachedPositionGrid;
 
     public Da3Model(Da3Preset preset)
     {
@@ -51,10 +52,18 @@ public sealed class Da3Model : IDisposable
         foreach ((string key, Tensor tensor) in weights)
             if (tensor.DType != DType.F32) throw new NotSupportedException($"Depth Anything 3 takes F32 weights; '{key}' is {tensor.DType}.");
         Da3Layout layout = Da3Layout.Detect(weights);
-        _backbone.LoadWeights(weights, layout);
-        _head.LoadWeights(weights, layout.Root + "head");
-        _camera.LoadWeights(weights, layout.Root + "cam_dec");
-        _loaded = true;
+        try
+        {
+            _backbone.LoadWeights(weights, layout);
+            _head.LoadWeights(weights, layout.Root + "head");
+            _camera.LoadWeights(weights, layout.Root + "cam_dec");
+            _loaded = true;
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     public IEnumerable<Tensor> EnumerateWeights()
@@ -81,6 +90,11 @@ public sealed class Da3Model : IDisposable
         return new Da3Prediction(head, pose, cameras, features.ReferenceView);
     }
 
-    /// <summary>Frees the permuted Q/K copies made at load; the other weights are borrowed from the loader that read them. Free the weights from a device first.</summary>
-    public void Dispose() => _backbone.Dispose();
+    /// <summary>Frees the permuted Q/K copies and position caches. The other weights are borrowed from the loader. Free device weights first.</summary>
+    public void Dispose()
+    {
+        _loaded = false;
+        _backbone.Dispose();
+        _head.ReleasePositionCache();
+    }
 }

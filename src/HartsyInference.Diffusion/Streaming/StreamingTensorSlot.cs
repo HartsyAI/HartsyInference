@@ -36,9 +36,17 @@ public sealed class StreamingTensorSlot : IStreamingState
             throw new ObjectDisposedException(nameof(StreamingTensorSlot));
         }
 
-        Release(ref _staged);
-        _backend.PinActivation(next);
-        _staged = next;
+        try
+        {
+            Release(ref _staged);
+            _backend.PinActivation(next);
+            _staged = next;
+        }
+        catch
+        {
+            next.Dispose();
+            throw;
+        }
     }
 
     /// <inheritdoc />

@@ -101,6 +101,14 @@ internal sealed class Qwen4ImageTower : IDisposable
         return features;
     }
 
+    /// <summary>A capped text-only request owns the slot lock and every stage gate. A tower retained by a
+    /// previous image is now idle and outside the certified text placement. Keep the host encoder for reuse.</summary>
+    internal void ReleaseForCappedText()
+    {
+        if (_resident is { } device && !device.Backend.Device.IsCpu)
+            Release(device, "the text request has a hard VRAM limit");
+    }
+
     /// <summary>Gives back a reservation once no image has come for <see cref="IdleReleaseAfter"/>: the tower is freed, the expert cache's budget and
     /// host-copy cap return, and the cache refills on its next use. Only a reservation is released; a tower that fits beside its cache stays as it
     /// always has. Called under the slot lock and the device gate, before a text-only request generates.</summary>
