@@ -267,6 +267,49 @@ public sealed class FastFramesLoadProfileTests
         Assert.Equal(34, gpu.Parts[0].OwnedBytes);
     }
 
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void OnlyAnAllCpuClipCanIgnoreGpuOffloadAndVramLimits(bool cpu, bool cpuText)
+    {
+        FastFramesLoadProfile profile = FastFramesLoadProfile.FromDescriptors([Descriptor(DType.F16, 100)],
+            cpu, new(300), new(100), cpuText: cpuText);
+        HostMemoryReading machine = new(8_000, 4_000, 4_000);
+        MemoryPolicy zero = new() { RamReserve = "0", VramReserve = "0" };
+        MemoryPolicy gpuLimits = zero with { CpuOffload = "off", VramLimit = "1GiB", VramReserve = "1MiB" };
+        foreach (bool cached in new[] { false, true })
+        {
+            long? bias = cached ? 0 : null;
+            using (profile.Admit(machine, zero, cached, default))
+                Assert.DoesNotContain("cannot be guaranteed", profile.Preview(machine, zero, VramTier.Auto, bias).Reason);
+            MemoryFit preview = profile.Preview(machine, gpuLimits, VramTier.Auto, bias);
+            Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+            if (cpu && cpuText)
+            {
+                Assert.DoesNotContain("cannot be guaranteed", preview.Reason);
+                using MemoryReservation? claim = profile.Admit(machine, gpuLimits, cached, default);
+                Assert.Equal(cached ? 4_000 : 3_400, MemoryReservation.Available("host", 4_000));
+            }
+            else
+            {
+                Assert.Contains("cannot be guaranteed", preview.Reason);
+                Assert.Throws<NotSupportedException>(() => profile.Admit(machine, gpuLimits, cached, default));
+            }
+            foreach (MemoryPolicy hard in new MemoryPolicy[]
+            {
+                new() { Mode = "gpu" }, new() { RamLimit = "1GiB" }, new() { RamReserve = "1" },
+                new() { PinnedRamLimit = "0" }, new() { StorageOffload = "off" },
+            })
+            {
+                Assert.Contains("cannot be guaranteed", profile.Preview(machine, hard, VramTier.Auto, bias).Reason);
+                Assert.Throws<NotSupportedException>(() => profile.Admit(machine, hard, cached, default));
+            }
+            Assert.Equal(4_000, MemoryReservation.Available("host", 4_000));
+        }
+    }
+
     [Fact]
     public void ShortageRefusesBeforeOpeningWeightsAndColdClaimsReturnAfterLoad()
     {

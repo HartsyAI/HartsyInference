@@ -130,14 +130,27 @@ internal sealed record FastFramesLoadProfile(HostMemoryEstimate Estimate, bool I
                 LoadPeakWithMappings = combined,
                 MappedBytes = mapped,
                 Parts = parts,
-            }, encoder is not null) { PromptCastBytes = cast };
+            }, encoder is not null) { PromptCastBytes = cast, CpuOnly = cpu && cpuText };
         }
     }
 
     private long PromptCastBytes { get; init; }
+    private bool CpuOnly { get; init; }
+
+    // The primary owns the generator, refiner and decoder. A separate text encoder can still use a GPU.
+    // Keep placement validation intact and scope only the claims for this load.
+    private MemoryPolicy LoadPolicy(MemoryPolicy memory) => memory with
+    {
+        RamReserve = memory.RamReserveBytes == 0 ? null : memory.RamReserve,
+        VramReserve = CpuOnly || memory.VramReserveBytes == 0 ? null : memory.VramReserve,
+        VramLimit = CpuOnly ? null : memory.VramLimit,
+        CpuOffload = CpuOnly ? null : memory.CpuOffload,
+    };
+
 
     internal MemoryFit Preview(HostMemoryReading machine, MemoryPolicy memory, VramTier tier, long? missingBias = null)
     {
+        memory = LoadPolicy(memory);
         long work = checked(missingBias.GetValueOrDefault() + Math.Max(PromptCastBytes, Estimate.Video?.RequiredBytes ?? 0));
         string reuse = missingBias.HasValue
             ? $"Cached default components. This clip needs at least {MemoryReservation.Size(work)} more. "
@@ -147,6 +160,7 @@ internal sealed record FastFramesLoadProfile(HostMemoryEstimate Estimate, bool I
 
     internal MemoryReservation? Admit(HostMemoryReading machine, MemoryPolicy memory, bool cached, CancellationToken cancel)
     {
+        memory = LoadPolicy(memory);
         List<MemoryClaim> claims = RecipeMemoryAdmission.HostClaims(machine, memory, cached, Estimate, streamed: false);
         if (RecipeMemoryAdmission.RequiresProfile(memory))
         {
