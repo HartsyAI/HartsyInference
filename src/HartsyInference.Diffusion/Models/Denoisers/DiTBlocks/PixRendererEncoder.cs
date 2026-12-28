@@ -120,7 +120,10 @@ internal sealed class PixRendererEncoder : IDisposable
             throw new ArgumentException($"Expected F32 [1,3,T,H,W] with H and W multiples of 16, got {pixels.DType} {shape}.", nameof(pixels));
         bool first = _history.Count == 0;
         if (_appearance ? shape[2] != 1 : first ? shape[2] is not (1 or 5 or 9) : shape[2] is not (4 or 8 or 12))
-            throw new ArgumentException($"Invalid PixRenderer chunk length {shape[2]} for {(_appearance ? "appearance" : first ? "start" : "continuation")}.");
+        {
+            string phase = _appearance ? "appearance" : first ? "start" : "continuation";
+            throw new ArgumentException($"Invalid PixRenderer chunk length {shape[2]} for {phase}.", nameof(pixels));
+        }
         int frames = (int)shape[2], h = checked((int)shape[3]) / 4, w = checked((int)shape[4]) / 4;
         if (!first && (_history[0].Shape[2] != h / 2 || _history[0].Shape[3] != w / 2))
             throw new ArgumentException("The frame size changed during the structure stream.", nameof(pixels));
