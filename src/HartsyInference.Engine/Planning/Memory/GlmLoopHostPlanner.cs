@@ -2,6 +2,7 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Engine.Placement;
+using HartsyInference.LLM.GlmLoop;
 using HartsyInference.ModelAssets.Metadata;
 
 namespace HartsyInference.Engine.Planning.Memory;
@@ -16,16 +17,38 @@ internal static class GlmLoopHostPlanner
     private const long Stored = 780_238_652_828;
     private const long Experts = 75L * 256 * 3 * 6144 * 2048 / 32 * 33;
 
-    internal static string? Refusal(int prompt, int generation) => (long)prompt + generation > ContextTokens
-        ? $"GLM-5.4 CPU text supports up to {ContextTokens} tokens across prompt and generation."
-        : null;
+    internal static StreamedTextContext Context { get; } = new("GLM-5.4", GlmLoopTextModel.ModelType, CacheRows);
+    private static readonly StreamedTextMemory Cold = CreateMemory();
 
-    internal static ResidencyPlan Plan(long? budget, long? available)
+    internal static string? Refusal(int prompt, int generation) => Context.Refusal(prompt, generation);
+
+    internal static long RequireBudget(long? budget)
     {
         if (budget is null or <= 0)
             throw new HartsyInferenceException("GLM-5.4 CPU inference is disabled. Set EngineOptions.Glm54StreamingBudgetBytes explicitly.");
-        if (available is null or <= 0)
+        return budget.Value;
+    }
+
+    internal static ResidencyPlan Plan(long? budget, long? available)
+    {
+        long limit = RequireBudget(budget);
+        if (available is null)
             throw new HartsyInferenceException("Cannot establish available host memory for GLM-5.4.");
+        HostMemoryReading machine = new(null, available, null);
+        return Cold.Evaluate(limit, new MemoryPolicy(), machine, machine, cached: false).RequireFit();
+    }
+
+    /// <summary>Each physical layer retains its two folded F32 matrices through every visit.
+    /// Only those known private bytes reduce the next claim. The limits still cover the entire working set.</summary>
+    internal static StreamedTextMemory Memory(long foldedBytes = 0)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(foldedBytes);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(foldedBytes, Cold.Demand.WorkingSet[ResidencyAccount.DenseWeights]);
+        return foldedBytes == 0 ? Cold : Cold with { RetainedBytes = foldedBytes };
+    }
+
+    private static StreamedTextMemory CreateMemory()
+    {
         ResidencyDemand demand = new()
         {
             DenseBytes = Stored - Experts,
@@ -42,20 +65,7 @@ internal static class GlmLoopHostPlanner
             },
             HeadroomBytes = 4 * GiB,
         };
-        ResidencyPlan plan = ResidencyPlanner.Plan(demand, Math.Min(budget.Value, available.Value));
-        if (plan.Verdict == MemoryFitVerdict.Infeasible)
-            throw new HartsyInferenceException($"Insufficient host memory for GLM-5.4. {plan.Reason}");
-        if (plan.Verdict == MemoryFitVerdict.Streamed)
-            plan = plan with
-            {
-                Components =
-                [
-                    new ComponentResidency(ResidencyComponent.DenseWeights, ResidencyMode.Streamed, ResidencyPlanner.StorageDevice, Stored - Experts),
-                    new ComponentResidency(ResidencyComponent.RoutedExperts, ResidencyMode.CpuExecute, ResidencyPlanner.HostDevice, Experts),
-                ],
-            };
-        ResidencyPlanner.RequireAdmitted(plan);
-        return plan;
+        return new StreamedTextMemory(Context.Name, Context.Family, demand, Stored);
     }
 
     // Pin the layout the estimate sizes. The low-level decoder also accepts tiny and floating-point checkpoints.

@@ -111,7 +111,7 @@ public sealed partial class TextService : ITextService, IDisposable
         ArgumentNullException.ThrowIfNull(request);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.DeploymentId);
         TextRequest loadRequest = ResolveAuto(request.Model.LocalPath,
-            new TextRequest { Messages = [], Device = request.Device, Memory = request.Memory }, preview: false);
+            new TextRequest { Messages = [], IsLoadOnly = true, Device = request.Device, Memory = request.Memory }, preview: false);
         string deviceKey = NormalizeDeviceKey(loadRequest.Device);
         DeploymentRecord record = BeginDeployment(request.DeploymentId, request.Model, deviceKey, out int attempt);
         TextDeviceSlot slot = _slots.GetOrAdd(deviceKey, static _ => new TextDeviceSlot());
@@ -480,8 +480,22 @@ public sealed partial class TextService : ITextService, IDisposable
             request = TextSamplingDefaults.WithDefaultThinking(request, TextSamplingDefaults.ArchitectureOf(slot));
             if (scheduler is null)
             {
-                // The pipeline route generates under the lock, as it always has.
-                GenOutcome outcome = await Task.Run(() => RunPipeline(slot, deviceKey, spec, request, sink, diagnosticId, cancel), cancel).ConfigureAwait(false);
+                GenOutcome outcome;
+                try
+                {
+                    outcome = await Task.Run(() => RunPipeline(slot, deviceKey, spec, request, sink, diagnosticId, cancel), cancel)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (request.AlwaysFreeMemory == true && !slot.HasLeases
+                    && TextDeviceSlot.SameModelPath(slot.LoadedPath, spec.LocalPath))
+                {
+                    // Cancellation can skip the worker or its device gate. A completed pipeline unload already cleared LoadedPath.
+                    bool freed;
+                    using (DeviceGate.AcquireAllOrdinals(GateOrdinalsFor(slot, deviceKey)))
+                        freed = ReleaseSlotModel(slot);
+                    if (freed) CollectReleased(reclaim: true);
+                    throw;
+                }
                 slot.RecordRetention(request);
                 return LogStats(outcome);
             }
@@ -585,6 +599,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
                 if (slot.MossVl is null) RequireNoVideo(request);
                 using MemoryReservation? running = ReserveTextRun(slot, spec, request, cancel);
+                using IDisposable? glmPrefetch = slot.HostReference is GlmLoopTextModel ? GlmLoopPrefetchScope(request.Memory) : null;
                 ApplyExpertPrefetch(slot, request.Memory);
                 started = true;
                 outcome = slot.DeepseekOcr is not null ? RunDeepseekOcr(slot, request, sink, cancel)
@@ -1417,6 +1432,11 @@ public sealed partial class TextService : ITextService, IDisposable
     private void LoadHfDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path, MemoryPolicy limits,
         long? hy4Budget, TextRequest request, CancellationToken cancel)
     {
+        if (checkpoint.ModelType == GlmLoopTextModel.ModelType)
+        {
+            LoadGlmLoop(slot, checkpoint, path, limits, request, cancel);
+            return;
+        }
         if (checkpoint.ModelType == Ling33FlashTextModel.ModelType)
         {
             LoadLing33Flash(slot, deviceKey, checkpoint, path, limits, request, cancel);
@@ -2416,7 +2436,7 @@ public sealed partial class TextService : ITextService, IDisposable
             long? hy4Budget = HfTextDirectoryLoader.IsHy4Flash(hfCheckpoint) ? _engine.Options.Hy4FlashStreamingBudgetBytes : null;
             HfTextDirectoryLoader.ValidateDirectoryPolicy(hfCheckpoint, policy, deviceKey, request.Placement,
                 ResolveShardDevices(deviceKey), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree,
-                streamedRequest: hy4Budget.HasValue || hfCheckpoint.ModelType == Ling33FlashTextModel.ModelType ? request : null);
+                streamedRequest: hy4Budget.HasValue || HfTextDirectoryLoader.IsPinnedCpuStream(hfCheckpoint) ? request : null);
             if (hy4Budget.HasValue)
                 Hy4FlashHostPlanner.CheckPrompt(hfCheckpoint.Root, request,
                     KeepsLoadedModel(slot, path, hfDirectory: true) ? slot.HostReference as Hy4FlashTextModel : null);
@@ -2441,11 +2461,6 @@ public sealed partial class TextService : ITextService, IDisposable
                 }
                 UnloadSlot(slot, reclaim: true);
                 LoadMossVl(slot, deviceKey, path, request);
-                return;
-            }
-            if (hfCheckpoint.ModelType == GlmLoopTextModel.ModelType)
-            {
-                LoadGlmLoop(slot, deviceKey, hfCheckpoint, path, request);
                 return;
             }
             LoadHfDirectory(slot, deviceKey, hfCheckpoint, path, policy, hy4Budget, request, cancel);

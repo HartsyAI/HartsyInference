@@ -10,6 +10,7 @@ using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.LLM.Ling33Flash;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Glm5Next;
+using HartsyInference.LLM.GlmLoop;
 using HartsyInference.LLM.Kimi;
 using HartsyInference.LLM.Models.Ergo;
 using HartsyInference.LLM.Models.Lfm3;
@@ -32,6 +33,9 @@ internal static class HfTextDirectoryLoader
     internal static bool IsSingleDeviceVision(string? type) =>
         type is LLM.Models.MossVl.MossVlConfig.ModelType or LLM.Models.DeepseekOcr.DeepseekOcrConfig.ModelType;
 
+    internal static bool IsPinnedCpuStream(HfCheckpointInfo info) =>
+        info.ModelType is Ling33FlashTextModel.ModelType or GlmLoopTextModel.ModelType;
+
     /// <summary>Check the actual directory executor before a warm return or replacement. Returns true for
     /// the dedicated CPU routes whose admission is handled by <see cref="ValidateHostRoute"/>.</summary>
     internal static bool ValidateDirectoryPolicy(HfCheckpointInfo info, MemoryPolicy limits, string device,
@@ -46,8 +50,11 @@ internal static class HfTextDirectoryLoader
             throw new ArgumentException("A directory split needs distinct devices and multi-GPU enabled.");
         if (limits.PrimaryDevice is string primary && keys[0] != primary)
             throw new ArgumentException($"The first directory stage must run on {primary}.");
-        if (info.ModelType == Ling33FlashTextModel.ModelType && (split || tensorParallelDegree > 1))
-            throw new NotSupportedException("Ling-3.3-flash does not support split placement or tensor parallelism.");
+        if (IsPinnedCpuStream(info) && (split || tensorParallelDegree > 1))
+        {
+            string name = info.ModelType == GlmLoopTextModel.ModelType ? GlmLoopHostPlanner.Context.Name : Ling33FlashHostPlanner.Context.Name;
+            throw new NotSupportedException($"{name} does not support split placement or tensor parallelism.");
+        }
         if (ValidateHostRoute(info, limits, device, placement, streamedRequest)) return true;
         if (info.ModelType == MaxwellConfig.ModelType)
         {
@@ -109,8 +116,7 @@ internal static class HfTextDirectoryLoader
         TextRequest? streamedRequest = null)
     {
         bool deepSeek = info.ModelType == DeepSeekV41Config.ModelType;
-        bool ling = info.ModelType == Ling33FlashTextModel.ModelType;
-        if (!deepSeek && !ling && !IsHy4Flash(info) && !IsQwen4(info) && info.ModelType != MiniMaxM3HfConfigReader.ModelType)
+        if (!deepSeek && !IsPinnedCpuStream(info) && !IsHy4Flash(info) && !IsQwen4(info) && info.ModelType != MiniMaxM3HfConfigReader.ModelType)
             return false;
         if (!limits.AllowsCpuCompute || limits.Mode is not null || limits.SplitMode is not null || limits.SplitRatios is not null
             || limits.PrimaryDevice is not null || device.Contains('+')
@@ -118,9 +124,15 @@ internal static class HfTextDirectoryLoader
             || TextPlacementModes.Parse(placement ?? EngineKnobs.TextPlacement.Value) != TextPlacementMode.Auto)
             throw new NotSupportedException($"The {info.ModelType} directory loader runs only on CPU. The requested placement does not permit that route.");
         if (deepSeek) DeepSeekV41HostPlanner.DemandSupported(limits);
-        else if (ling)
+        else if (info.ModelType == GlmLoopTextModel.ModelType)
         {
-            TextRequest text = streamedRequest ?? new TextRequest { Messages = [] };
+            TextRequest text = streamedRequest ?? new TextRequest { Messages = [], IsLoadOnly = true };
+            TextService.RequireGlmLoopRequest(text);
+            GlmLoopHostPlanner.Context.Validate(limits, text);
+        }
+        else if (info.ModelType == Ling33FlashTextModel.ModelType)
+        {
+            TextRequest text = streamedRequest ?? new TextRequest { Messages = [], IsLoadOnly = true };
             Ling33FlashHostPlanner.Context.Validate(limits, text);
             if (text.Tools is { Count: > 0 })
                 throw new NotSupportedException("Ling-3.3-flash accepts text only, without tool schemas.");

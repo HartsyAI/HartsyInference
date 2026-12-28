@@ -16,6 +16,7 @@ using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.DeepSeekV41;
+using HartsyInference.LLM.GlmLoop;
 using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.LLM.Ling33Flash;
 using HartsyInference.LLM.Maxwell;
@@ -128,20 +129,31 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 ?? throw new NotSupportedException($"No device-memory peak is recorded for 3D model '{id}', so there is no estimate."));
         }
         if (spec.Modality == Modality.Text && Directory.Exists(spec.LocalPath)
-            && HfCheckpointDirectory.TryProbe(spec.LocalPath) is { ModelType: Ling33FlashTextModel.ModelType } ling)
+            && HfCheckpointDirectory.TryProbe(spec.LocalPath) is { } pinned && HfTextDirectoryLoader.IsPinnedCpuStream(pinned))
         {
+            TextRequest input = request.Text ?? new TextRequest { Messages = [], IsLoadOnly = true };
+            MemoryPolicy limits = ResolveTextLimits(_engine.MemoryPolicy, request);
+            TextService service = (TextService)_engine.Text;
+            TextRequest text = service.ResolveAuto(spec.LocalPath, input with { Memory = limits }, preview: true);
+            string selector = service.NormalizeDeviceKey(text.Device);
+            HfTextDirectoryLoader.ValidateDirectoryPolicy(pinned, limits, selector, text.Placement,
+                service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree,
+                streamedRequest: text);
+            if (pinned.ModelType == GlmLoopTextModel.ModelType)
+            {
+                GlmLoopHostPlanner.RequireBudget(_engine.Options.Glm54StreamingBudgetBytes);
+                CheckGlmPrompt(pinned.Root, text, null);
+                return Task.FromResult(GlmLoopHostPlanner.Memory().Estimate());
+            }
             Ling33FlashHostPlanner.RequireBudget(_engine.Options.Ling33FlashStreamingBudgetBytes);
-            TextRequest input = request.Text ?? new TextRequest { Messages = [] };
-            HfTextDirectoryLoader.ValidateHostRoute(ling, ResolveTextLimits(_engine.MemoryPolicy, request),
-                input.Device ?? "cpu", input.Placement, input);
-            CheckLingPrompt(ling.Root, input, null);
+            CheckLingPrompt(pinned.Root, text, null);
             return Task.FromResult(Ling33FlashHostPlanner.Memory.Estimate());
         }
         if (spec.Modality == Modality.Text && _engine.Options.Hy4FlashStreamingBudgetBytes.HasValue
             && Directory.Exists(spec.LocalPath) && HfCheckpointDirectory.TryProbe(spec.LocalPath) is { } hy4
             && HfTextDirectoryLoader.IsHy4Flash(hy4))
         {
-            TextRequest streamed = request.Text ?? new TextRequest { Messages = [] };
+            TextRequest streamed = request.Text ?? new TextRequest { Messages = [], IsLoadOnly = true };
             Hy4FlashHostPlanner.Context.Validate(ResolveTextLimits(_engine.MemoryPolicy, request), streamed);
             Hy4FlashHostPlanner.CheckPrompt(hy4.Root, streamed, null);
             return Task.FromResult(Hy4FlashHostPlanner.Estimate(
@@ -197,7 +209,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         {
             MemoryPolicy limits = ResolveTextLimits(_engine.MemoryPolicy, request);
             TextService service = (TextService)_engine.Text;
-            TextRequest input = request.Text ?? new TextRequest { Messages = [] };
+            TextRequest input = request.Text ?? new TextRequest { Messages = [], IsLoadOnly = true };
             TextRequest text = service.ResolveAuto(spec.LocalPath, input with { Memory = limits }, preview: true);
             string selector = service.NormalizeDeviceKey(text.Device);
             TextDeviceSlot? current = service.SlotFor(selector);
@@ -207,10 +219,12 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             long? hy4Budget = HfTextDirectoryLoader.IsHy4Flash(directory) ? _engine.Options.Hy4FlashStreamingBudgetBytes : null;
             if (HfTextDirectoryLoader.ValidateDirectoryPolicy(directory, limits, selector, text.Placement,
                 service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree,
-                streamedRequest: hy4Budget.HasValue || directory.ModelType == Ling33FlashTextModel.ModelType ? text : null))
+                streamedRequest: hy4Budget.HasValue || HfTextDirectoryLoader.IsPinnedCpuStream(directory) ? text : null))
             {
                 if (directory.ModelType == DeepSeekV41Config.ModelType)
                     return Task.FromResult(TextFit(spec.LocalPath, tier, limits));
+                if (directory.ModelType == GlmLoopTextModel.ModelType)
+                    return Task.FromResult(AssessGlmLoop(directory.Root, current, text, limits, tier, cancel));
                 if (directory.ModelType == Ling33FlashTextModel.ModelType)
                 {
                     long limit = Ling33FlashHostPlanner.RequireBudget(_engine.Options.Ling33FlashStreamingBudgetBytes);
@@ -821,10 +835,39 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         };
     }
 
+    private MemoryFit AssessGlmLoop(string directory, TextDeviceSlot? slot, TextRequest text,
+        MemoryPolicy limits, VramTier tier, CancellationToken cancel)
+    {
+        long budget = GlmLoopHostPlanner.RequireBudget(_engine.Options.Glm54StreamingBudgetBytes);
+        // Keep the tokenizer and credited folded matrices alive while sampling the warm budget.
+        TextDeviceSlot? warm = slot is not null && TextDeviceSlot.SameModelPath(slot.LoadedPath, directory) ? slot : null;
+        if (warm is not null && !warm.Lock.Wait(0, cancel))
+            return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier, Reason = "The GLM-5.4 slot is busy. Retry the estimate when idle." };
+        try
+        {
+            GlmLoopTextModel? loaded = warm is not null && TextDeviceSlot.SameModelPath(warm.LoadedPath, directory)
+                ? warm.HostReference as GlmLoopTextModel : null;
+            StreamedTextMemory.Admission admission = GlmLoopHostPlanner.Memory(loaded?.FoldedBytes ?? 0)
+                .Assess(budget, limits, _engine.HostMemoryProbe, cancel, cached: loaded is not null);
+            if (admission.Plan.Verdict == MemoryFitVerdict.Streamed) CheckGlmPrompt(directory, text, loaded);
+            return admission.Preview(tier);
+        }
+        finally { warm?.Lock.Release(); }
+    }
+
+    private static void CheckGlmPrompt(string directory, TextRequest request, GlmLoopTextModel? loaded)
+    {
+        if (loaded is null) GlmLoopHostPlanner.RequireRelease(directory);
+        if (request.RawTokenIds is not null || request.IsLoadOnly) return;
+        (ModelAssets.Tokenizers.ILlmTokenizer tokenizer, LLM.ChatTemplates.IChatTemplate template) = loaded is null
+            ? GlmLoopTextModel.ReadPromptAssets(directory) : (loaded.Tokenizer, loaded.Template);
+        GlmLoopHostPlanner.Context.CheckPrompt(request, tokenizer, template);
+    }
+
     private static void CheckLingPrompt(string directory, TextRequest request, Ling33FlashTextModel? loaded)
     {
         if (loaded is null) Ling33FlashHostPlanner.RequireRelease(directory);
-        if (request.RawTokenIds is not null || request.Messages.Count == 0) return;
+        if (request.RawTokenIds is not null || request.IsLoadOnly) return;
         if (loaded is not null) Ling33FlashHostPlanner.Context.CheckPrompt(request, loaded.Tokenizer, loaded.Template);
         else
         {

@@ -258,6 +258,42 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
     };
 
     [Fact]
+    public async Task CancellationAfterLoadHonorsUnloadWithoutReleasingAnUnrelatedSlot()
+    {
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        TextRequest request = Prompt() with { Memory = new MemoryPolicy { Retention = "unload" } };
+        Watch watch = new();
+        using InferenceEngine engine = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 8L << 30, Diagnostics = watch });
+        TextDeviceSlot slot = ((TextService)engine.Text).EnsureSlot("cpu");
+        slot.LoadedPath = "previous-model";
+        slot.KeepUntilUnload = true;
+        HostMemoryReading room = new(8L << 30, 8L << 30, 8L << 30);
+        using CancellationTokenSource before = new();
+        engine.HostMemoryProbe = () =>
+        {
+            before.Cancel();
+            return room;
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.Text.GenerateAsync(spec, request, before.Token));
+        Assert.Equal("previous-model", slot.LoadedPath);
+        Assert.True(slot.KeepUntilUnload);
+        Assert.Equal(1, slot.Lock.CurrentCount);
+
+        using CancellationTokenSource after = new();
+        engine.HostMemoryProbe = () => room;
+        watch.OnReady = after.Cancel;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.Text.GenerateAsync(spec, request, after.Token));
+        Assert.Empty(watch.Active);
+        Assert.Null(slot.LoadedPath);
+        Assert.Null(slot.HostReference);
+        Assert.Null(slot.ResidencyPlan);
+        Assert.False(slot.KeepUntilUnload);
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+        Assert.Equal(1, slot.Lock.CurrentCount);
+    }
+
+    [Fact]
     public async Task StreamedColdAndWarmCallsReserveOnlyMissingCopiesAndRespectTheFullLimit()
     {
         string dir = Synthetic();

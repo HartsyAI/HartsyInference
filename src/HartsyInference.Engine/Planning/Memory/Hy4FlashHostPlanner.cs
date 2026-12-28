@@ -15,7 +15,7 @@ internal static class Hy4FlashHostPlanner
 
     internal static void CheckPrompt(string directory, TextRequest request, Hy4FlashTextModel? loaded)
     {
-        if (request.RawTokenIds is not null || request.Messages.Count == 0) return;
+        if (request.RawTokenIds is not null || request.IsLoadOnly) return;
         (ILlmTokenizer tokenizer, IChatTemplate template) = loaded is null
             ? Hy4FlashTextModel.ReadPromptAssets(directory) : (loaded.Tokenizer, loaded.Template);
         Context.CheckPrompt(request, tokenizer, template);

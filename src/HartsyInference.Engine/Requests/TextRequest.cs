@@ -6,6 +6,10 @@ namespace HartsyInference.Engine.Requests;
 /// <summary>Native chat/completion request. Carries the conversation, sampling knobs, tool definitions, and the decode hints the local backend honors. Per-request knobs (temperature/topP/seed/maxTokens) live here; nullable knobs fall back to the model/engine default when unset.</summary>
 public sealed record TextRequest
 {
+    /// <summary>Only deployment and previews without a text request omit generation work.
+    /// An empty message list can still carry a system prompt and the default reply budget.</summary>
+    internal bool IsLoadOnly { get; init; }
+
     /// <summary>Engine-only placement evidence. Never carries the prompt or a checkpoint handle.</summary>
     internal IReadOnlyList<Placement.TextPlacementCandidate> AutoCandidates { get; init; } = [];
 

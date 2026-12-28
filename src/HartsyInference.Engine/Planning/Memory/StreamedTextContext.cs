@@ -18,6 +18,7 @@ internal sealed record StreamedTextContext(string Name, string Family, int Windo
             throw new NotSupportedException($"{Name} layer streaming supports text input only.");
         if (request.PrefixCacheCapacityHint > Window)
             throw new NotSupportedException($"{Name} prefix capacity cannot exceed {Window} tokens.");
+        if (request.IsLoadOnly) return;
         if (Refusal(request.RawTokenIds?.Count ?? 1, request.ForcedTokenIds?.Count ?? request.MaxTokens) is string reason)
             throw new NotSupportedException(reason);
     }
@@ -33,7 +34,7 @@ internal sealed record StreamedTextContext(string Name, string Family, int Windo
 
     internal void CheckPrompt(TextRequest request, ILlmTokenizer tokenizer, IChatTemplate template)
     {
-        if (request.RawTokenIds is not null || request.Messages.Count == 0) return;
+        if (request.RawTokenIds is not null || request.IsLoadOnly) return;
         bool raw = TextService.NeedsRawCompletion(template, tokenizer);
         GenerationRequest generation = TextService.BuildRequest(request, raw, tokenizer,
             TextService.ShouldInjectToolPrompt(request, raw, template), Family);
