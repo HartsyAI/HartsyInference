@@ -17,6 +17,7 @@ using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.DeepSeekV41;
 using HartsyInference.LLM.Hy4Flash;
+using HartsyInference.LLM.Ling33Flash;
 using HartsyInference.LLM.Maxwell;
 using HartsyInference.ModelAssets.Checkpoints;
 
@@ -126,12 +127,22 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             return Task.FromResult(MeshMemoryProfile.Estimate(id, MeshEstimate(id, request))
                 ?? throw new NotSupportedException($"No device-memory peak is recorded for 3D model '{id}', so there is no estimate."));
         }
+        if (spec.Modality == Modality.Text && Directory.Exists(spec.LocalPath)
+            && HfCheckpointDirectory.TryProbe(spec.LocalPath) is { ModelType: Ling33FlashTextModel.ModelType } ling)
+        {
+            Ling33FlashHostPlanner.RequireBudget(_engine.Options.Ling33FlashStreamingBudgetBytes);
+            TextRequest input = request.Text ?? new TextRequest { Messages = [] };
+            HfTextDirectoryLoader.ValidateHostRoute(ling, ResolveTextLimits(_engine.MemoryPolicy, request),
+                input.Device ?? "cpu", input.Placement, input);
+            CheckLingPrompt(ling.Root, input, null);
+            return Task.FromResult(Ling33FlashHostPlanner.Memory.Estimate());
+        }
         if (spec.Modality == Modality.Text && _engine.Options.Hy4FlashStreamingBudgetBytes.HasValue
             && Directory.Exists(spec.LocalPath) && HfCheckpointDirectory.TryProbe(spec.LocalPath) is { } hy4
             && HfTextDirectoryLoader.IsHy4Flash(hy4))
         {
             TextRequest streamed = request.Text ?? new TextRequest { Messages = [] };
-            Hy4FlashHostPlanner.Validate(ResolveTextLimits(_engine.MemoryPolicy, request), streamed);
+            Hy4FlashHostPlanner.Context.Validate(ResolveTextLimits(_engine.MemoryPolicy, request), streamed);
             Hy4FlashHostPlanner.CheckPrompt(hy4.Root, streamed, null);
             return Task.FromResult(Hy4FlashHostPlanner.Estimate(
                 Hy4FlashStreamingProfile.Inspect(hy4.Root, HfTextDirectoryLoader.MaxSequenceTokens)));
@@ -196,10 +207,20 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             long? hy4Budget = HfTextDirectoryLoader.IsHy4Flash(directory) ? _engine.Options.Hy4FlashStreamingBudgetBytes : null;
             if (HfTextDirectoryLoader.ValidateDirectoryPolicy(directory, limits, selector, text.Placement,
                 service.ResolveShardDevices(selector), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree,
-                streamedHy4: hy4Budget.HasValue ? text : null))
+                streamedRequest: hy4Budget.HasValue || directory.ModelType == Ling33FlashTextModel.ModelType ? text : null))
             {
                 if (directory.ModelType == DeepSeekV41Config.ModelType)
                     return Task.FromResult(TextFit(spec.LocalPath, tier, limits));
+                if (directory.ModelType == Ling33FlashTextModel.ModelType)
+                {
+                    long limit = Ling33FlashHostPlanner.RequireBudget(_engine.Options.Ling33FlashStreamingBudgetBytes);
+                    Ling33FlashTextModel? loadedLing = current is not null && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath)
+                        ? current.HostReference as Ling33FlashTextModel : null;
+                    StreamedTextMemory.Admission admission = Ling33FlashHostPlanner.Memory.Assess(limit, limits, _engine.HostMemoryProbe,
+                        cancel, cached: loadedLing is not null);
+                    if (admission.Plan.Verdict == MemoryFitVerdict.Streamed) CheckLingPrompt(directory.Root, text, loadedLing);
+                    return Task.FromResult(admission.Preview(tier));
+                }
                 if (hy4Budget is long budget)
                 {
                     HfTextDirectoryLoader.RequireSupported(directory, streamHy4: true);
@@ -798,6 +819,18 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             EffectiveTier = tier,
             Reason = plan.Reason,
         };
+    }
+
+    private static void CheckLingPrompt(string directory, TextRequest request, Ling33FlashTextModel? loaded)
+    {
+        if (loaded is null) Ling33FlashHostPlanner.RequireRelease(directory);
+        if (request.RawTokenIds is not null || request.Messages.Count == 0) return;
+        if (loaded is not null) Ling33FlashHostPlanner.Context.CheckPrompt(request, loaded.Tokenizer, loaded.Template);
+        else
+        {
+            (ModelAssets.Tokenizers.ILlmTokenizer tokenizer, LLM.ChatTemplates.IChatTemplate template) = TextService.LingPromptAssets(directory);
+            Ling33FlashHostPlanner.Context.CheckPrompt(request, tokenizer, template);
+        }
     }
 
     /// <summary>Nested text options may narrow the estimate or server limits, never replace them.</summary>

@@ -33,6 +33,11 @@ public sealed partial class TextService
         MemoryPolicy policy = request.Memory ?? new MemoryPolicy();
         string device = NormalizeDeviceKey(request.Device);
         ValidateCpuSelection(requested, _engine.RequestedBackend, device, policy);
+        if (input.Device is not null && device != "cpu" && Directory.Exists(path)
+            && ProbeHfDirectory(path) is { } directory
+            && (directory.ModelType == LLM.Ling33Flash.Ling33FlashTextModel.ModelType
+                || (HfTextDirectoryLoader.IsHy4Flash(directory) && _engine.Options.Hy4FlashStreamingBudgetBytes.HasValue)))
+            throw new NotSupportedException($"The {directory.ModelType} streaming loader runs only on CPU. Use CPU or Auto placement.");
         if (policy.Prefetch == "on" && (path is null || !IsGgufCheckpoint(path)))
             throw new NotSupportedException(ExpertOffloadSetup.PrefetchRequirement);
         if (input.Device is not null || policy.PrimaryDevice is not null || device.Contains('+')

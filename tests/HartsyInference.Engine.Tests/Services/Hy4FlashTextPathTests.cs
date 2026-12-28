@@ -187,8 +187,28 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
     {
         string dir = Synthetic();
         EngineOptions options = new() { Hy4FlashStreamingBudgetBytes = 1024 };
-        await RefusalKeepsTheLoadedModel(dir, "Insufficient host memory", options);
+        await RefusalKeepsTheLoadedModel(dir, "Insufficient host memory", options, device: "cpu");
         Assert.Throws<HartsyInferenceException>(() => Hy4FlashHostPlanner.Plan(dir, 12L << 30, 1024));
+    }
+
+    [Fact]
+    public async Task StreamingRejectsAnExplicitGpuBeforeEvictionOrMemoryChecks()
+    {
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        TextRequest request = Prompt() with { Device = "vulkan:0" };
+        using InferenceEngine engine = new("cpu", new EngineOptions { Hy4FlashStreamingBudgetBytes = 1024 });
+        engine.HostMemoryProbe = () => throw new InvalidOperationException("Check the requested route first.");
+        TextDeviceSlot slot = ((TextService)engine.Text).EnsureSlot("vulkan:0");
+        slot.Backend = new CpuBackend();
+        slot.LoadedPath = "prior";
+        NotSupportedException preview = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request }));
+        NotSupportedException load = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Contains("only on CPU", load.Message);
+        Assert.Equal(preview.Message, load.Message);
+        Assert.Equal("prior", slot.LoadedPath);
+        Assert.IsType<CpuBackend>(slot.Backend);
     }
 
     [Fact]
@@ -375,9 +395,9 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
         {
             RawTokenIds = [1], Messages = [], PrefixCacheCapacityHint = limit, MaxTokens = limit - 2,
         };
-        Hy4FlashHostPlanner.Validate(new MemoryPolicy(), request);
-        Assert.Throws<NotSupportedException>(() => Hy4FlashHostPlanner.Validate(new MemoryPolicy(), request with { MaxTokens = limit - 1 }));
-        Hy4FlashHostPlanner.Validate(new MemoryPolicy(), request with { ForcedTokenIds = [1, 2], MaxTokens = int.MaxValue });
+        Hy4FlashHostPlanner.Context.Validate(new MemoryPolicy(), request);
+        Assert.Throws<NotSupportedException>(() => Hy4FlashHostPlanner.Context.Validate(new MemoryPolicy(), request with { MaxTokens = limit - 1 }));
+        Hy4FlashHostPlanner.Context.Validate(new MemoryPolicy(), request with { ForcedTokenIds = [1, 2], MaxTokens = int.MaxValue });
     }
 
     [Fact]
@@ -455,19 +475,19 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
     }
 
     // The loaded model must survive a refused load: the slot keeps its backend and the path it was loaded from.
-    private async Task RefusalKeepsTheLoadedModel(string dir, string expected, EngineOptions? options = null)
+    private async Task RefusalKeepsTheLoadedModel(string dir, string expected, EngineOptions? options = null, string device = "vulkan:0")
     {
         ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
         TextRequest request = new()
         {
             Messages = [new TextMessage { Role = TextRole.User, Content = "Hello" }],
-            Device = "vulkan:0",
+            Device = device,
             Temperature = 0,
             MaxTokens = 1,
         };
         using InferenceEngine engine = new("cpu", options);
         TextService text = (TextService)engine.Text;
-        TextDeviceSlot slot = text.EnsureSlot("vulkan:0");
+        TextDeviceSlot slot = text.EnsureSlot(device);
         CpuBackend previous = new();
         slot.Backend = previous;
         slot.LoadedPath = "previous-model-directory";

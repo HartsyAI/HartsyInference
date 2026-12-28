@@ -47,6 +47,8 @@ The sources link to the evidence at the branch base or to the specific experimen
 | `longcat-video-distilled` | The [distilled recipe](../../src/HartsyInference.Engine/Recipes/Video/LongCatVideoDistilledRecipe.cs) attaches `cfg_step_lora` and changes the schedule on the same LongCat DiT and video pipeline. Count the base graph once. The adapter and 16-step result remain unverified. |
 | `pixvid-t2v-14b-480p`, `pixvid-t2v-14b-960p` | [Sharded loader checks](https://github.com/HartsyAI/HartsyInference/pull/1898) did not produce a full clip. The 960p case exhausted VRAM. Credit the 1.3B run for the common graph only. Keep the larger storage and resolution paths unverified. |
 
+[Ling-3.3-flash](https://github.com/HartsyAI/HartsyInference/pull/2071) has a trained first-token comparison through all 72 layers. It used selected ranges from 53 shards and 544 of the 34,816 routed experts. The maximum absolute difference from the reference across 157,184 logits was 0.0000124. The December 28 local reference directory has metadata and none of the 53 complete weight files needed by the streaming service. Full generation and warm reuse remain unverified.
+
 ## Prior executions outside the candidate list
 
 | Modality | What ran | Limits |

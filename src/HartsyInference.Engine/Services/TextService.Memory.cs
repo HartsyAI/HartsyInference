@@ -12,6 +12,7 @@ using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Hy4Flash;
+using HartsyInference.LLM.Ling33Flash;
 using HartsyInference.LLM.Multimodal;
 using HartsyInference.ModelAssets.Tokenizers;
 using HartsyInference.LLM.Ssm;
@@ -115,6 +116,13 @@ public sealed partial class TextService
     /// <summary>The slot lock and device gate are held. The load reservation has ended and weights already affect live free readings.</summary>
     private MemoryReservation? ReserveTextRun(TextDeviceSlot slot, ModelSpec spec, TextRequest request, CancellationToken cancel)
     {
+        if (slot.HostReference is Ling33FlashTextModel)
+        {
+            long budget = Ling33FlashHostPlanner.RequireBudget(_engine.Options.Ling33FlashStreamingBudgetBytes);
+            MemoryPolicy limits = request.Memory ?? MemoryPolicy.Resolve(_engine.MemoryPolicy, null);
+            return Ling33FlashHostPlanner.Memory.Assess(budget, limits, _engine.HostMemoryProbe, cancel, cached: true)
+                .Acquire(_engine.HostMemoryProbe, cancel);
+        }
         if (slot.HostReference is Hy4FlashTextModel { StreamingProfile: { } profile })
         {
             long budget = _engine.Options.Hy4FlashStreamingBudgetBytes

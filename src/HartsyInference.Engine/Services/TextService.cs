@@ -1414,11 +1414,11 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <summary>Loads a Hugging Face text directory: a host reference model (DeepSeek-V4.1, ERNIE-5.5, Kimi K3.1), a stateful family, or
     /// MiniMax-M3. DeepSeek-V4.1 keeps its weights on the host, so its slot gets a CPU backend whatever device was asked for.</summary>
     private void LoadHfDirectory(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path, MemoryPolicy limits,
-        long? hy4Budget, CancellationToken cancel)
+        long? hy4Budget, TextRequest request, CancellationToken cancel)
     {
         if (checkpoint.ModelType == Ling33FlashTextModel.ModelType)
         {
-            LoadLing33Flash(slot, deviceKey, checkpoint, path);
+            LoadLing33Flash(slot, deviceKey, checkpoint, path, limits, request, cancel);
             return;
         }
         bool deepSeek = checkpoint.ModelType == DeepSeekV41Config.ModelType;
@@ -1450,7 +1450,7 @@ public sealed partial class TextService : ITextService, IDisposable
         }
         // Validate a replacement before unloading. The actual claim below rechecks the live reading.
         ResidencyPlan? deepSeekPlan = deepSeek ? EnsureRamHeadroomForDeepSeekV41(checkpoint.Root, limits) : null;
-        Hy4FlashHostPlanner.Admission? hy4Admission = hy4Budget is long budget
+        StreamedTextMemory.Admission? hy4Admission = hy4Budget is long budget
             ? Hy4FlashHostPlanner.Assess(checkpoint.Root, budget, limits, null, _engine.HostMemoryProbe, cancel) : null;
         using MemoryReservation? hy4Claim = hy4Admission?.Acquire(_engine.HostMemoryProbe, cancel);
         // Before the unload, so a refused placement leaves the slot's model in place; only a load that will happen reads the config.
@@ -1573,7 +1573,12 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.Backend = backend;
         slot.Pipeline = new TextGenerationPipeline(slot.HostReference!.Generation, slot.HostReference.Tokenizer, slot.HostReference.Template)
         {
-            Admission = slot.HostReference is Hy4FlashTextModel { Streaming: true } ? Hy4FlashHostPlanner.ContextRefusal : null,
+            Admission = slot.HostReference switch
+            {
+                Ling33FlashTextModel => Ling33FlashHostPlanner.Context.Refusal,
+                Hy4FlashTextModel { Streaming: true } => Hy4FlashHostPlanner.Context.Refusal,
+                _ => null,
+            },
         };
         slot.Scheduler = CreateScheduler(slot, slot.HostReference.Generation, slot.HostReference.Tokenizer, slot.HostReference.Template, pool: null,
             gateOrdinals: gateOrdinals);
@@ -2409,7 +2414,7 @@ public sealed partial class TextService : ITextService, IDisposable
             long? hy4Budget = HfTextDirectoryLoader.IsHy4Flash(hfCheckpoint) ? _engine.Options.Hy4FlashStreamingBudgetBytes : null;
             HfTextDirectoryLoader.ValidateDirectoryPolicy(hfCheckpoint, policy, deviceKey, request.Placement,
                 ResolveShardDevices(deviceKey), BackendFactory.CudaKernelRefusal, _engine.Placement.TensorParallelDegree,
-                streamedHy4: hy4Budget.HasValue ? request : null);
+                streamedRequest: hy4Budget.HasValue || hfCheckpoint.ModelType == Ling33FlashTextModel.ModelType ? request : null);
             if (hy4Budget.HasValue)
                 Hy4FlashHostPlanner.CheckPrompt(hfCheckpoint.Root, request,
                     KeepsLoadedModel(slot, path, hfDirectory: true) ? slot.HostReference as Hy4FlashTextModel : null);
@@ -2436,7 +2441,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 LoadMossVl(slot, deviceKey, path, request);
                 return;
             }
-            LoadHfDirectory(slot, deviceKey, hfCheckpoint, path, policy, hy4Budget, cancel);
+            LoadHfDirectory(slot, deviceKey, hfCheckpoint, path, policy, hy4Budget, request, cancel);
             return;
         }
         if (KeepsLoadedModel(slot, path, hfDirectory: false))

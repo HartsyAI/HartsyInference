@@ -2,6 +2,7 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Engine.Placement;
+using HartsyInference.LLM.Ling33Flash;
 using HartsyInference.ModelAssets.Metadata;
 
 namespace HartsyInference.Engine.Planning.Memory;
@@ -16,13 +17,28 @@ internal static class Ling33FlashHostPlanner
     private const long Stored = 566_681_940_319;
     private const long Experts = 68L * 512 * 3 * (4096 * 1280 + 32 * 10 * sizeof(float));
 
-    /// <summary>Checks the operator budget and measured free RAM independently of model availability.</summary>
-    internal static ResidencyPlan Plan(long? budget, long? available)
+    internal static StreamedTextContext Context { get; } = new("Ling-3.3-flash", Ling33FlashTextModel.ModelType, ContextTokens);
+    internal static StreamedTextMemory Memory { get; } = CreateMemory();
+
+    internal static long RequireBudget(long? budget)
     {
         if (budget is null or <= 0)
             throw new HartsyInferenceException("Ling-3.3-flash CPU streaming is disabled. Set EngineOptions.Ling33FlashStreamingBudgetBytes explicitly.");
-        if (available is null or <= 0)
+        return budget.Value;
+    }
+
+    /// <summary>Checks the operator budget and measured free RAM independently of model availability.</summary>
+    internal static ResidencyPlan Plan(long? budget, long? available)
+    {
+        long limit = RequireBudget(budget);
+        if (available is null)
             throw new HartsyInferenceException("Cannot establish available host memory for Ling-3.3-flash.");
+        HostMemoryReading machine = new(null, available, null);
+        return Memory.Evaluate(limit, new MemoryPolicy(), machine, machine, cached: false).RequireFit();
+    }
+
+    private static StreamedTextMemory CreateMemory()
+    {
         // 63 KDA recurrent and convolution states plus nine MLA latent and raw indexer key/gate caches.
         const long sequence = sizeof(float) * (63L * 8192 * (128 + 3 * 3) + 9L * ContextTokens * (512 + 64 + 2 * 128));
         ResidencyDemand demand = new()
@@ -40,19 +56,8 @@ internal static class Ling33FlashHostPlanner
             },
             HeadroomBytes = 4 * GiB,
         };
-        ResidencyPlan plan = ResidencyPlanner.Plan(demand, Math.Min(budget.Value, available.Value));
-        if (plan.Verdict == MemoryFitVerdict.Infeasible)
-            throw new HartsyInferenceException($"Insufficient host memory for streamed Ling-3.3-flash. {plan.Reason}");
-        plan = plan with
-        {
-            Components =
-            [
-                new ComponentResidency(ResidencyComponent.DenseWeights, ResidencyMode.Streamed, ResidencyPlanner.StorageDevice, Stored - Experts),
-                new ComponentResidency(ResidencyComponent.RoutedExperts, ResidencyMode.CpuExecute, ResidencyPlanner.HostDevice, Experts),
-            ],
-        };
-        ResidencyPlanner.RequireAdmitted(plan);
-        return plan;
+        // The mapped model retains no expanded decoder layers or sequence state between requests.
+        return new StreamedTextMemory(Context.Name, Context.Family, demand, Stored);
     }
 
     /// <summary>Checks the release metadata and shard inventory before replacing any loaded model.</summary>

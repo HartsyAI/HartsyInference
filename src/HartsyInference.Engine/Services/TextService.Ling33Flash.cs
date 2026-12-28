@@ -1,9 +1,8 @@
 using System.Text.Json;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
-using HartsyInference.Core.Memory.Host;
-using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Ling33Flash;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -13,19 +12,34 @@ namespace HartsyInference.Engine.Services;
 
 public sealed partial class TextService
 {
-    private void LoadLing33Flash(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path)
+    internal static (ILlmTokenizer Tokenizer, IChatTemplate Template) LingPromptAssets(string directory) =>
+        HfChatAssets.Load(directory, [156892, 156895], "<|startoftext|>", "<|role_end|>", hfWhitespace: true);
+
+    private void LoadLing33Flash(TextDeviceSlot slot, string deviceKey, HfCheckpointInfo checkpoint, string path,
+        MemoryPolicy limits, TextRequest request, CancellationToken cancel)
     {
         if (ResolveShardDevices(deviceKey).Length >= 2 || _engine.Placement.TensorParallelDegree > 1)
             throw new NotSupportedException("The Ling-3.3-flash host reference does not support split placement.");
-        long? budget = _engine.Options.Ling33FlashStreamingBudgetBytes;
-        if (budget > 0 && KeepsLoadedModel(slot, path, hfDirectory: true)) return;
-        ResidencyPlan plan = Ling33FlashHostPlanner.Plan(budget, HostMemoryInfo.LoadRoomBytes());
+        long budget = Ling33FlashHostPlanner.RequireBudget(_engine.Options.Ling33FlashStreamingBudgetBytes);
+        bool cached = KeepsLoadedModel(slot, path, hfDirectory: true);
+        StreamedTextMemory.Admission admission = Ling33FlashHostPlanner.Memory.Assess(budget, limits, _engine.HostMemoryProbe, cancel, cached);
+        if (cached)
+        {
+            if (slot.HostReference is not Ling33FlashTextModel)
+                throw new NotSupportedException("The model type at this path changed. Unload it before loading Ling-3.3-flash.");
+            slot.ResidencyPlan = admission.RequireFit();
+            Ling33FlashHostPlanner.Context.CheckPrompt(request, slot.HostReference.Tokenizer, slot.HostReference.Template);
+            return;
+        }
+        using MemoryReservation claim = admission.Acquire(_engine.HostMemoryProbe, cancel);
         Ling33FlashHostPlanner.RequireRelease(checkpoint.Root);
 
         // A missing shard, a malformed header or a broken tokenizer must not eject the currently loaded model.
+        cancel.ThrowIfCancellationRequested();
         using JsonDocument config = JsonDocument.Parse(File.ReadAllBytes(checkpoint.ConfigPath));
-        (ILlmTokenizer tokenizer, IChatTemplate template) = HfChatAssets.Load(checkpoint.Root, [156892, 156895],
-            "<|startoftext|>", "<|role_end|>", hfWhitespace: true);
+        (ILlmTokenizer tokenizer, IChatTemplate template) = LingPromptAssets(checkpoint.Root);
+        Ling33FlashHostPlanner.Context.CheckPrompt(request, tokenizer, template);
+        cancel.ThrowIfCancellationRequested();
         IBackend backend = CreateBackendFor("cpu");
         HfQuantCheckpoint? source = null;
         Ling33FlashTextModel? model = null;
@@ -34,6 +48,7 @@ public sealed partial class TextService
             source = HfQuantCheckpoint.Open(checkpoint.Root);
             model = new Ling33FlashTextModel(backend, source, config.RootElement, tokenizer, template, Ling33FlashHostPlanner.ContextTokens);
             source = null; // The model owns the mapping.
+            cancel.ThrowIfCancellationRequested();
             UnloadSlot(slot, reclaim: true);
             DisposeSlotBackends(slot);
         }
@@ -45,7 +60,7 @@ public sealed partial class TextService
             throw;
         }
         slot.HostReference = model;
-        BindHostReference(slot, path, backend, [], plan);
+        BindHostReference(slot, path, backend, [], admission.Plan);
         Logs.Info("[TextService] Ling-3.3-flash is running on the CPU. Decoder layers are streamed again at every token.");
     }
 }
