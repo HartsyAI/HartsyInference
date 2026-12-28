@@ -77,5 +77,5 @@ internal static class GlmLoopHostPlanner
         TokenizerConfig: "1bcaf12d1c8d92dbeda0c41c93de2907f2f4053a0e3029fc2ceffd09dee8dd81", AdviseRandom: true);
 
     /// <summary>Checks the release pins and the exact weight inventory before replacing a loaded model.</summary>
-    internal static VerifiedTextCheckpoint RequireRelease(string directory) => Release.Open(directory);
+    internal static VerifiedTextCheckpoint RequireRelease(string directory, CancellationToken cancel = default) => Release.Open(directory, cancel);
 }

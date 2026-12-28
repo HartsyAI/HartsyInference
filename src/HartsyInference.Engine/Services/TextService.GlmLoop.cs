@@ -29,7 +29,7 @@ public sealed partial class TextService
         }
         StreamedTextMemory.Admission admission = GlmLoopHostPlanner.Memory().Assess(budget, limits, _engine.HostMemoryProbe, cancel, cached: false);
         using MemoryReservation claim = admission.Acquire(_engine.HostMemoryProbe, cancel);
-        using VerifiedTextCheckpoint release = GlmLoopHostPlanner.RequireRelease(checkpoint.Root);
+        using VerifiedTextCheckpoint release = GlmLoopHostPlanner.RequireRelease(checkpoint.Root, cancel);
 
         // Leave the old model in place on a failed preflight, bad header or tokenizer error.
         cancel.ThrowIfCancellationRequested();

@@ -32,7 +32,7 @@ public sealed partial class TextService
             return;
         }
         using MemoryReservation claim = admission.Acquire(_engine.HostMemoryProbe, cancel);
-        using VerifiedTextCheckpoint release = Ling33FlashHostPlanner.RequireRelease(checkpoint.Root);
+        using VerifiedTextCheckpoint release = Ling33FlashHostPlanner.RequireRelease(checkpoint.Root, cancel);
 
         // A missing shard, a malformed header or a broken tokenizer must not eject the currently loaded model.
         cancel.ThrowIfCancellationRequested();

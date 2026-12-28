@@ -142,6 +142,16 @@ from the pinned release. The service checks their SHA-256 digests and checks all
 file length (566,681,940,319 bytes). It does not hash every byte of the weights. The model, tokenizer and template
 must open before the old model is evicted. Nothing is downloaded by this route.
 
+For a consolidated local copy, keep the original config and tokenizer. Replace the index and shards with
+a single `.safetensors` file of any name. Keep `chat_template.jinja` or embed the same text in
+`__metadata__.chat_template`. The standalone file takes precedence. Both forms must match the original
+template's SHA-256, including line endings. Retain the license and verify weight file contents separately.
+
+Both layouts must contain all 211,321 tensors and exactly 566,654,500,960 payload bytes. The
+[inventory digest](GLM54_ARCHITECTURE.md#using-the-text-service) from the pinned release headers is
+`bfecdadd56fba93190ee4bbbbfffe37d368432b8b226e26e4c108ac9a11ddbfe`. Preserve every tensor, including the
+vision weights and inverse scales. The service checks the complete inventory before mapping any weights.
+
 The official tokenizer and template matched Python's token IDs for the user message “Hello” with thinking
 enabled and disabled. The test also checks NFC and Chinese. The generation adapter is tested on a tiny
 hybrid checkpoint. No full-release chat response or sustained throughput measurement is available. Loading a

@@ -68,5 +68,5 @@ internal static class Ling33FlashHostPlanner
         PayloadBytes: 566_654_500_960, ShardedBytes: Stored, ShardCount: 53);
 
     /// <summary>Checks the release pins and the exact weight inventory before replacing a loaded model.</summary>
-    internal static VerifiedTextCheckpoint RequireRelease(string directory) => Release.Open(directory);
+    internal static VerifiedTextCheckpoint RequireRelease(string directory, CancellationToken cancel = default) => Release.Open(directory, cancel);
 }
