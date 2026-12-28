@@ -85,6 +85,96 @@ public sealed class Hy4FlashTextModelTests(ITestOutputHelper output)
         return dir;
     }
 
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(3, true)]
+    public void StreamedEagerDecode_SkipsOnlyTheUnusedLogitsRow(int outputs, bool forced)
+    {
+        string dir = SyntheticCheckpoint();
+        try
+        {
+            using CpuBackend backend = new();
+            using Hy4FlashTextModel resident = Hy4FlashTextModel.Load(backend, dir, 16);
+            using Hy4FlashTextModel streamed = Hy4FlashTextModel.LoadStreamed(backend, dir, 16, 1L << 30);
+            Assert.False(streamed.Generation.OutputBackend.Device.IsGpu);
+            List<float[]> baseline = [], actual = [];
+            resident.Model.Trace = (name, values) => { if (name == "logits") baseline.Add(values); };
+            streamed.Model.Trace = (name, values) => { if (name == "logits") actual.Add(values); };
+            GenerationRequest request = new()
+            {
+                RawTokenIds = [1],
+                MaxTokens = outputs,
+                ForcedTokenIds = forced ? [5, 2, 82] : null,
+                RecordTokenScores = true,
+                Sampling = new() { Greedy = true },
+            };
+            TextGenerationPipeline reference = new(resident.Generation, resident.Tokenizer, resident.Template);
+            TextGenerationPipeline pipeline = new(streamed.Generation, streamed.Tokenizer, streamed.Template);
+            List<int> emitted = [];
+            GenerationResult expected = reference.Generate(request);
+            GenerationResult result = pipeline.Generate(request, emitted.Add);
+            Assert.Equal(outputs, emitted.Count);
+            Assert.Equal(expected.TokenIds, emitted);
+            Assert.Equal(expected.TokenIds, result.TokenIds);
+            Assert.Equal(expected.Text, result.Text);
+            Assert.Equal(expected.TokenScores, result.TokenScores);
+            Assert.Equal(outputs + 1, baseline.Count);
+            Assert.Equal(outputs, actual.Count);
+            for (int i = 0; i < outputs; i++) Assert.Equal(baseline[i], actual[i]);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void StreamedEagerDecode_RetainsTheFinalTokenAndOnlyCommittedTokensOnCancellation()
+    {
+        string dir = SyntheticCheckpoint();
+        try
+        {
+            using CpuBackend backend = new();
+            using Hy4FlashTextModel streamed = Hy4FlashTextModel.LoadStreamed(backend, dir, 16, 1L << 30);
+            TextGenerationPipeline pipeline = new(streamed.Generation, streamed.Tokenizer, streamed.Template);
+            using RetainedSequence retained = new();
+            GenerationRequest request = new()
+            {
+                RawTokenIds = [1],
+                ForcedTokenIds = [5, 82],
+                PrefixCacheCapacityHint = 16,
+                PrefixCacheHeadroomTokens = 16,
+                PrefixCacheMaxBytes = 1L << 30,
+            };
+            pipeline.Generate(request, retained);
+            Assert.Equal([1, 5, 82], retained.TokenIds);
+            Assert.Equal(3, retained.Cache!.Length);
+
+            GenerationRequest extended = request with { RawTokenIds = [1, 5, 82, 31] };
+            GenerationResult continued = pipeline.Generate(extended, retained);
+            Assert.Equal(3, continued.ReusedPromptTokens);
+            Assert.Equal([1, 5, 82, 31, 5, 82], retained.TokenIds);
+            Assert.Equal(pipeline.Generate(extended).TokenScores, continued.TokenScores);
+
+            using CancellationTokenSource cancel = new();
+            void Stop(int id)
+            {
+                if (id != 82) return;
+                cancel.Cancel();
+                cancel.Token.ThrowIfCancellationRequested();
+            }
+            Assert.Throws<OperationCanceledException>(() => pipeline.Generate(request, retained, Stop, cancel.Token));
+            Assert.Equal([1, 5], retained.TokenIds);
+            Assert.Equal(2, retained.Cache!.Length);
+            Assert.Throws<OperationCanceledException>(() => pipeline.Generate(request, ct: cancel.Token));
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     private static float MaxRelative(ReadOnlySpan<float> expected, ReadOnlySpan<float> actual)
     {
         float scale = 1e-30f, worst = 0f;
