@@ -217,6 +217,8 @@ public sealed class TextGenerationPipeline
                     generated.Add(next);
                     onToken?.Invoke(next);
                     if (request.IsHalted) { stopped = true; break; }
+                    // The current score and callback are complete. Only a retained cache needs this final token committed.
+                    if (step + 1 == maxNew && reuse is null && _model.Capabilities.CanSkipFinalForward) break;
 
                     using Tensor hidden = _model.Prefill(new PrefillChunk(new[] { next }, cache.Length), cache);
                     using Tensor logits = _model.ProjectLogits(hidden, 1);
