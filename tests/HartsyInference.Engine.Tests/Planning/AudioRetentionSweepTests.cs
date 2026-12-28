@@ -80,6 +80,105 @@ public sealed class AudioRetentionSweepTests
         Assert.False(runtime.Tts.IsResident("kept"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RejectedColdAdmissionLeavesNoProfileDeviceCreditOrHostLease(bool stream)
+    {
+        using IBackend device = DispatchProxy.Create<IBackend, AudioAdmissionTests.AudioDevice>();
+        ((AudioAdmissionTests.AudioDevice)device).Free = 59;
+        AudioRuntime runtime = new() { HostRoomProbe = static () => 64L << 30 };
+        AudioJob job = new(runtime.Tts, "changed-file:123")
+        {
+            Memory = new MemoryPolicy { VramLimit = "100" },
+            ReadProfile = static () => new AudioLoadProfile(0, 10, 60, 0),
+            HostWindow = Window(500),
+        };
+        async Task Run()
+        {
+            if (stream)
+            {
+                await foreach (int item in runtime.RunStreamAsync<int>(device, job,
+                    _ => throw new InvalidOperationException("Unexpected stream."), CancellationToken.None))
+                    Assert.Fail($"Unexpected item {item}.");
+            }
+            else
+            {
+                await runtime.RunAsync<int>(device, job, _ => throw new InvalidOperationException("Unexpected load."),
+                    CancellationToken.None);
+            }
+        }
+        await Assert.ThrowsAsync<OutOfVramException>(Run);
+        Assert.False(runtime.Tts.IsResident(job.Key));
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+        Assert.Equal(100L, MemoryReservation.Available(device.DeviceKey, 100));
+
+        // An independently published runner has no inventory and must not inherit the refused forecast.
+        using MemoryStream storage = new();
+        await runtime.Tts.GetOrLoadAsync(job.Key, _ => Fake(storage), CancellationToken.None);
+        (bool Cached, long ForecastBytes, long? HeldBytes) preview =
+            runtime.PreviewWeights(new AudioJob(runtime.Tts, job.Key), out AudioLoadProfile? profile)!.Value;
+        Assert.Null(profile);
+        Assert.Equal(0L, preview.ForecastBytes);
+        Assert.Null(preview.HeldBytes);
+        runtime.UnloadAll();
+    }
+
+    [Fact]
+    public async Task RefusedWarmWindowPreservesTheUnprojectedRunnerInventory()
+    {
+        using IBackend device = DispatchProxy.Create<IBackend, AudioAdmissionTests.AudioDevice>();
+        AudioRuntime runtime = new() { HostRoomProbe = static () => 64L << 30 };
+        using MemoryStream storage = new();
+        AudioLoadProfile weights = new(0, 10, 60, 0);
+        AudioJob job = new(runtime.Tts, "warm") { ReadProfile = () => weights, HostWindow = Window(500) };
+        await runtime.RunAsync(device, job, ct => runtime.Tts.GetOrLoadAsync(job.Key, _ => Fake(storage), ct),
+            CancellationToken.None);
+        AudioJob refusal = job with { Memory = new MemoryPolicy { Retention = "unload" }, HostWindow = Window(19) };
+        await Assert.ThrowsAsync<OutOfHostMemoryException>(() =>
+            runtime.RunAsync(device, refusal, _ => Task.FromResult(0), CancellationToken.None));
+
+        (bool Cached, long ForecastBytes, long? HeldBytes) preview =
+            runtime.PreviewWeights(new AudioJob(runtime.Tts, job.Key), out AudioLoadProfile? profile)!.Value;
+        Assert.True(preview.Cached);
+        Assert.Same(weights, profile);
+        Assert.Equal(60L, preview.ForecastBytes);
+        Assert.True(storage.CanRead);
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+        runtime.UnloadAll();
+    }
+
+    [Fact]
+    public async Task CleanupFailureAfterUnloadDoesNotProtectTheNextRunnerAtTheSameKey()
+    {
+        using IBackend device = DispatchProxy.Create<IBackend, CleanupFailureDevice>();
+        AudioRuntime runtime = new() { HostRoomProbe = static () => 64L << 30 };
+        using MemoryStream kept = new(), replacement = new();
+        await KeepAsync(runtime, device, kept);
+        ((CleanupFailureDevice)device).Fail = true;
+        AudioJob unload = new(runtime.Tts, "kept") { Memory = new MemoryPolicy { Retention = "unload" } };
+        await runtime.RunAsync(device, unload, _ => Task.FromResult(0), CancellationToken.None);
+        Assert.False(kept.CanRead);
+
+        ((CleanupFailureDevice)device).Fail = false;
+        await runtime.Tts.GetOrLoadAsync(unload.Key, _ => Fake(replacement), CancellationToken.None);
+        await runtime.RunAsync(device, new AudioJob(runtime.DeFormer, "next"), _ => Task.FromResult(0), CancellationToken.None);
+        Assert.False(replacement.CanRead);
+        Assert.False(runtime.Tts.IsResident(unload.Key));
+    }
+
+    private static AudioHostWindow Window(long room) => new(() => new HostMemoryReading(1000, room, 500),
+        static profile => profile with { ForwardWorkspaceBytes = 20 }, supportsGpu: true);
+
+    public class CleanupFailureDevice : AudioAdmissionTests.AudioDevice
+    {
+        internal bool Fail { get; set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
+            Fail && targetMethod?.Name == "FreeActivations" ? throw new InvalidOperationException("Cleanup failed.")
+                : base.Invoke(targetMethod, args);
+    }
+
     private static Task KeepAsync(AudioRuntime runtime, IBackend device, MemoryStream storage)
     {
         AudioJob job = new(runtime.Tts, "kept") { Memory = new MemoryPolicy { Retention = "keep" } };

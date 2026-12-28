@@ -167,11 +167,11 @@ internal sealed partial class AudioRuntime
         using AudioHostWindow? window = job.HostWindow;
         using MemoryReservation? workspace = reserveResident is not null && job.Cache.IsResident(job.Key) ? reserveResident(cancel) : null;
         using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel, out long conversions);
-        Action weightsLoaded = window is null ? OnWeightsLoaded(reservation, conversions) : window.Loaded;
         LoadProbe probe = default;
         bool succeeded = false;
         try
         {
+            Action weightsLoaded = window is null ? OnWeightsLoaded(reservation, conversions) : window.Loaded;
             probe = LoadProbe.Begin(backend, job, MeasureWarm(backend, job));
             T result;
             try
@@ -246,11 +246,11 @@ internal sealed partial class AudioRuntime
         IAsyncEnumerator<T>? items = null;
         using AudioHostWindow? window = job.HostWindow;
         using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel, out long conversions);
-        Action weightsLoaded = window is null ? OnWeightsLoaded(reservation, conversions) : window.Loaded;
         LoadProbe probe = default;
         bool completed = false;
         try
         {
+            Action weightsLoaded = window is null ? OnWeightsLoaded(reservation, conversions) : window.Loaded;
             probe = LoadProbe.Begin(backend, job, MeasureWarm(backend, job));
             items = work(cancel, weightsLoaded).GetAsyncEnumerator(cancel);
             bool yielded = false;
@@ -628,12 +628,44 @@ internal sealed partial class AudioRuntime
         if (backend.Device.IsGpu && DeviceBudgeted(job) && job.ReadProfile is not null && profile is null)
             throw new NotSupportedException("No verified local Whisper inventory for this runner. Check the selected variant and its local model files."
                 + (resident ? " Unload and reopen the model to refresh its inventory." : ""));
-        if (!resident)
+        // Admission precedes the work's try/finally for both batch and streaming. Publish only the
+        // runner inventory, never the window's per-call projection, after all claims have succeeded.
+        string key = job.ModelKey;
+        MemoryReservation? reservation = null;
+        try
         {
-            _retained.Remove(job.ModelKey);
-            if (profile is null) _residentProfiles.Remove(job.ModelKey);
-            else _residentProfiles[job.ModelKey] = profile;
+            reservation = ReserveLoad(backend, job, stages, profile, resident, cancel, out long? deviceForecast);
+            if (!resident)
+            {
+                ForgetRunner(key);
+                if (profile is not null) _residentProfiles[key] = profile;
+                if (deviceForecast is long bytes) _residentWeights[key] = (bytes, null);
+            }
+            return reservation;
         }
+        catch
+        {
+            reservation?.Dispose();
+            if (!resident)
+            {
+                ForgetRunner(key);
+                if (_lastKey == key) _lastKey = null;
+            }
+            throw;
+        }
+    }
+
+    private void ForgetRunner(string key)
+    {
+        _residentWeights.Remove(key);
+        _residentProfiles.Remove(key);
+        _retained.Remove(key);
+    }
+
+    private MemoryReservation? ReserveLoad(IBackend backend, AudioJob job, IReadOnlyList<IBackend>? stages,
+        AudioLoadProfile? profile, bool resident, CancellationToken cancel, out long? deviceForecast)
+    {
+        deviceForecast = null;
         MemoryReservation? Reserve(MemoryClaim? device = null)
         {
             List<MemoryClaim> claims = [];
@@ -686,7 +718,7 @@ internal sealed partial class AudioRuntime
         // A cached runner need not hold any device weights between calls (Dia, F5, ZipVoice, YuE).
         // Keep the original switch and streaming behavior for automatic, unrestricted execution.
         EvictOthersUnderMemoryPressure(backend, job, cached && !capped ? 0 : required - reserve);
-        if (!cached) _residentWeights[job.ModelKey] = (forecast, null);
+        if (!cached) deviceForecast = forecast;
         if (stages is { Count: > 0 } || (cached && !capped && profile is null) || required == 0) return Reserve();
         (long free, long total) = SafeVramInfo(backend);
         if (total <= 0 && capped) throw new NotSupportedException("The audio device stopped reporting free VRAM.");
@@ -751,8 +783,7 @@ internal sealed partial class AudioRuntime
                 if (ReferenceEquals(cache, job.Cache) && key == job.Key) continue;
                 string modelKey = new AudioJob(cache, key).ModelKey;
                 if (_retained.Contains(modelKey) || !cache.UnloadIfUnpinned(key)) continue;
-                _residentWeights.Remove(modelKey);
-                _residentProfiles.Remove(modelKey);
+                ForgetRunner(modelKey);
                 evicted.Add(modelKey);
             }
         }
@@ -777,6 +808,7 @@ internal sealed partial class AudioRuntime
         {
             return false;
         }
+        ForgetRunner(new AudioJob(cache, key).ModelKey);
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
@@ -855,29 +887,28 @@ internal sealed partial class AudioRuntime
     /// <summary>Post-run device hygiene, then what the run taught. Drops leftover GPU activations and returns pool-reserved-but-free blocks to the driver; cached (promoted) weights stay resident, so warm latency is unaffected — without this, finished generations left multi-GB of dead activations and pool reservations on the card. What a successful load still holds after that is its runner's footprint.</summary>
     private void FinishRun(IBackend backend, AudioJob job, LoadProbe probe, bool succeeded)
     {
+        bool cleaned = false;
         try
         {
             if (job.Memory?.Retention == "unload" && job.Cache.UnloadIfUnpinned(job.Key))
                 _lastKey = null;
             backend.FreeActivations();
             backend.TrimMemoryPool();
+            cleaned = true;
         }
         catch (Exception ex)
         {
             if (_residentWeights.TryGetValue(job.ModelKey, out (long ForecastBytes, long? HeldBytes) previous))
                 _residentWeights[job.ModelKey] = (previous.ForecastBytes, null);
             Logs.Warning($"[Audio] Post-generation device cleanup failed: {ex.Message}");
-            return;
         }
         if (!job.Cache.IsResident(job.Key))
         {
-            _residentWeights.Remove(job.ModelKey);
-            _residentProfiles.Remove(job.ModelKey);
-            _retained.Remove(job.ModelKey);
+            ForgetRunner(job.ModelKey);
             return;
         }
         if (succeeded && job.Memory?.Retention == "keep") _retained.Add(job.ModelKey);
-        if (!probe.Loads && !MeasureWarm(backend, job)) return;
+        if (!cleaned || !probe.Loads && !MeasureWarm(backend, job)) return;
         if (!_residentWeights.TryGetValue(job.ModelKey, out (long ForecastBytes, long? HeldBytes) resident)) return;
         // A failed load or a stopped stream can still leave a runner in the cache. Keep its own
         // forecast, never a previous runner's credit. A later call can pay for a complete upload.
