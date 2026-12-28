@@ -314,16 +314,19 @@ The original 42 skips were 37 Vulkan checks (no compatible driver), three whole-
 
 ## December 28 integration suites
 
-Release .NET 10, one project at a time, `Category=GpuIntegration`. The Windows Core run used the sources at `513a4d5b5`. Vision and the Linux projects used `98833146f`. The local RTX 3060 had both CUDA and Vulkan enabled. The Linux RTX A5000 used driver 595.112.13, CUDA 13 and cuDNN 9.21.0.82. Its bundle contained public binaries and committed fixtures only, SHA-256 `cc23a7ab33903ab6a29804286fc3663861d8fa3edbe2570dbfa9ae93e99c3d82`. Model downloads were disabled. The Linux worker had no usable Vulkan ICD or RAID files.
+Release .NET 10, one project at a time, `Category=GpuIntegration`. The Windows Core run used the sources at `513a4d5b5`. Vision, ThreeD, Audio and the Linux projects used `98833146f`. Engine used `b35a130bc`. The local RTX 3060 had both CUDA and Vulkan enabled except where indicated. The Linux RTX A5000 used driver 595.112.13, CUDA 13 and cuDNN 9.21.0.82. Its bundle contained public binaries and committed fixtures only, SHA-256 `cc23a7ab33903ab6a29804286fc3663861d8fa3edbe2570dbfa9ae93e99c3d82`. Model downloads were disabled. The Linux worker had no usable Vulkan ICD or RAID files.
 
 | Suite | Device | Runner passes | Guard returns within passes | Runner skips | Failures | Minimum free MiB |
 |---|---|---:|---:|---:|---:|---:|
 | Core | RTX 3060 | 218 | 0 | 6 | 0 | 7,387 |
 | Vision | RTX 3060 | 14 | 0 | 0 | 0 | 10,282 |
+| ThreeD | RTX 3060 | 33 | 11 | 6 | 0 | 7,116 |
+| Engine | RTX 3060 | 60 | 0 | 87 | 0 | 10,323 |
+| Audio, Vulkan only | RTX 3060 | 28 | 7 | 39 | 0 | 10,355 |
 | Audio | RTX A5000 | 38 | 7 | 29 | 0 | 23,654 |
 | Diffusion | RTX A5000 | 161 | 4 | 91 | 1 | 9,852 |
 
-Samples measure free memory across the card. Short peaks can fall between samples. All eleven Linux guard returns reported Vulkan unavailable. The Core skips include two profile checks run separately with `numerics.tileFromDevice=true` and four multi-rank tests. Earlier workers exercised two and four ranks. Eight ranks remain unverified.
+Samples measure free memory across the card. Short peaks can fall between samples. All eleven Linux guard returns reported Vulkan unavailable. ThreeD returned early for missing external inputs. The seven guard returns in the Windows Audio run required CUDA. The Vulkan MusicCoCa test ran the installed encoder and reported matching noise bytes. The Core skips include two profile checks run separately with `numerics.tileFromDevice=true` and four multi-rank tests. Earlier workers exercised two and four ranks. Eight ranks remain unverified.
 
 `WanActivationPeakGpuTests.TheForwardsActivationsFitTheirReserve` completed both calls at 33,390 tokens. The measured activation peak was 5,478 MiB against 6,753 MiB reserved for activations. Keeping converted weights added 3,122 MiB, reaching 8,600 MiB. Both synthetic YuE2 swaps passed. The real YuE2 checkpoint was absent from this worker.
 
@@ -340,3 +343,18 @@ On a separate A40 with driver 595.112.13 and the same bundle, each arm ran in a 
 | `numerics.highPrecisionGemm=true` | 0.000006199 | Yes |
 
 These controls implicate TF32 rounding on the F32 convolution path. The attention-only control left the error unchanged. For the upcoming released decoder comparison, the expected change is bounded. The same seeded latent must keep the same frame count and dimensions with mean frame SSIM of at least 0.999. This allows rounding after convolution and 8-bit pixel conversion. The tiny CPU comparison must still meet its original 0.0025 maximum error.
+
+## MovieRoll released decoder comparison
+
+A fresh `f0f702850` build alternated with `b35a130bc`. Both used the same 257 PTX files on a Windows RTX 3060, driver 610.88, CUDA 13 and cuDNN 9.21.0.82. This is the released HunyuanVideo 1.5 VAE decoder, 5,042,560,980 bytes on disk, run directly by `MovieRollDecodeLatentsTests`. It bypasses the video recipe and its denoiser. A preliminary main attempt at a 17 × 30 grid was stopped when free VRAM fell to 635 MiB. No output or comparison is claimed at that size.
+
+The paired runs decode the same three F32 latent frames from `TorchCompatibleNoise`, seed 7, at 8 × 12 with one latent per chunk. Each produces nine 192 × 128 RGB frames. The input file SHA-256 is `29d72076afbb1382cfda52deb96cf6c18dc83eb127abe909eafc22dd529c8dc2`. Wall time covers the test run as timed by VSTest. The decoder timer includes device synchronization. Milliseconds per frame divide decode time by nine. The pre-run card reading was 10,639 MiB free. Samples roughly 0.5 seconds apart include the whole card and can miss short peaks.
+
+| Arm | Wall s | Decode s | ms/frame | Minimum free MiB | Mean SSIM vs main |
+|---|---:|---:|---:|---:|---:|
+| Main 1 | 11.108 | 4.8 | 533 | 5,716 | — |
+| Branch 1 | 12.000 | 5.5 | 611 | 6,004 | 0.99999609 |
+| Main 2 | 10.764 | 4.7 | 522 | 5,844 | — |
+| Branch 2 | 10.868 | 4.9 | 544 | 6,004 | 0.99999609 |
+
+The lowest individual frame SSIM was 0.99999381 using a 7 × 7 uniform window, sample covariance, and a mean across color channels. The maximum difference was one code value. Each arm repeated its own pixels exactly. The branch took 0.7 and 0.2 seconds longer to decode. The corrected F32 convolution path met the predeclared 0.999 floor. On the tiny full pipeline, the RTX 3060 maximum absolute error fell to 0.000008672 with zero readbacks and default settings.
