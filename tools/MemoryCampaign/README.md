@@ -2,6 +2,8 @@
 
 Use a trusted local model tree, .NET 10 and Python 3.12 or later. The campaign distinguishes physical files, catalog entries, memory forecasts and executions. A projection or a readable header alone says nothing about output quality.
 
+Use [one checkpoint per architecture](VERIFICATION.md#architecture-coverage-on-december-28-utc) to plan live runs. Keep the per-file inventory and per-attempt reports for diagnosis.
+
 ## Inventory and catalog
 
 From the repository root on Windows, with an existing results directory, run

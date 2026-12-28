@@ -1,8 +1,35 @@
 # Local memory verification, 2026-12-26
 
 On Windows, the [offline campaign](README.md) used .NET 10, an i7-9700K and existing weights on E:. The comparison
-used CLI builds from `639a1ceb6` and the Auto memory worktree. Other jobs were active. Only the CPU lane is covered
-here.
+used CLI builds from `639a1ceb6` and the Auto memory worktree. Other jobs were active. The architecture summary includes results from
+[CUDA checks](CUDA.md), which record the hardware and placement for those runs.
+
+## Architecture coverage on December 28 UTC
+
+Pick one complete local checkpoint per architecture across all modalities. Prefer the smallest supported package with its required sidecars. Identify the architecture from GGUF metadata or the package configuration and confirm the engine route. Count copies, sizes, fine-tunes and quantizations once when they run the same graph. Keep distinct graphs separate even if they share a catalog name. Repeat a covered architecture only for a specific regression, placement or hardware check.
+
+These are historical **execution** results across revisions. The [initial CLI records](COVERAGE.csv) and [follow-ups](FOLLOWUP.csv) give 69 keys with a completed observation. Grouping the keys as described below leaves 53 representatives with output. [SDXL on the 4090](CUDA.md#sdxl-and-depth-on-the-linux-gpu-host) adds one outside those CSV successes. The 54 representatives span 11 modalities. Output alone establishes neither numerical parity nor coverage on every device. The 324 catalog keys include missing packages and can also hide multiple architectures, so there is no reliable percentage yet.
+
+| Modality | Representative catalog IDs with output | Open checks and limits |
+|---|---|---|
+| Decision | — | Tiny Clef-2 service fixture and real head checks only. |
+| Embedding | — | Qwen3-Embedding HF component ran. The service needs a complete GGUF. |
+| Fx | `demucs`, `kim-vocal-2`, `resemble-enhance`, `voice-isolator`, `voice-isolator-realtime` | The realtime isolator is causal. DeFormer S timed out. |
+| Image | `sd15`, `sdxl` | SDXL failed on the 3060. Check the Flux2 Klein package separately. |
+| LiveMusic | — | Opening a Magenta RT3 stream alone cannot verify inference. |
+| Mesh | `budget3d-idol`, `hunyuan3d-mini`, `hunyuan3d-part` | Idol, shape and P3-SAM are separate. Check the YAML before grouping other Hunyuan3D builds. |
+| Music | `musicgen`, `stableaudio` | MusicGen Small and Stable Audio Open Small ran. AudioGen shares a decoder but its loader remains untested end to end. |
+| Restore | — | The scan found SeedVR2 fixtures only. |
+| Signal | `universal-brain-base` | Base case only. |
+| Speech | `bark`, `chatterbox`, `cosyvoice`, `csm`, `f5`, `fishspeech`, `gptsovits`, `indextts`, `kokoro`, `melotts`, `neutts`, `piper`, `pockettts`, `qwen3tts`, `sparktts`, `styletts2`, `zipvoice` | Kyutai TTS, Haru and IndexTTS2 still need synthesis. Each speaker pack uses its parent architecture. |
+| Text | `granite-moe`, `llama3`, `qwen35` | Both Nanbeige 3B quants generated tokens without visible text. Dense Qwen3.5 cannot verify [the reported MoE path](AUTO_PLACEMENT.md#qwen-regression). |
+| Transcribe | `coheretranscribe`, `kyutaistt`, `moonshine`, `moonshinestreaming`, `whisper` | Moonshine's sliding-window encoder is separate. Kyutai recognition cannot verify synthesis. |
+| Video | `bernini-r-1.3b` | Five PNG frames matched. FastFrames and PixVid still need full runs. |
+| Vision | `birefnet`, `birefnet-v2-dis5k`, `da3-s`, `da3-mono-l`, `depth-anything`, `depthpro2-s`, `dinov2`, `dinov3-vitl16`, `grounding-dino`, `real-esrgan-x4plus`, `rmbg`, `sam3`, `yolo11` | BiRefNet general passed the shapes control after a zero portrait mask. YOLO used an explicit detector. |
+| VoiceConvert | `openvoice`, `rvc` | Non-silent audio. Voice quality remains unchecked. |
+| World | — | No full checkpoint execution recorded. |
+
+To reproduce the grouping for this snapshot, start with one completed result per CLI key and exclude the two Nanbeige cases pending visible output. Count Whisper, Distil-Whisper and the LocalAgreement wrapper together. Both Cohere sizes already use one CLI key. Among the 25 Vision keys, count nine BiRefNet results as two generations, four DA3 results as any-view and single-view, and four DepthPro2 sizes as one. See the [BiRefNet](../../src/HartsyInference.Engine/Registry/BiRefNetCatalog.cs) and [DA3](../../src/HartsyInference.Engine/Registry/Da3Catalog.cs) definitions. Preserve the original device, variant, failure and timing records for diagnosis. The open checks above are examples. Reconcile new local packages against the inventory before scheduling another run.
 
 ## Retained output checks on December 27
 
