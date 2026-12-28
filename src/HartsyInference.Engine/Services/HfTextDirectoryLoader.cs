@@ -312,7 +312,7 @@ internal static class HfTextDirectoryLoader
     private const string MiniMaxM3Bos = "]~b]";
     private const string MiniMaxM3Eos = "[e~[";
 
-    /// <summary>Refuses a directory the Text path cannot run for a reason visible without opening a weight (an unsupported model_type, no tokenizer.json), so the caller can do it before it unloads anything.</summary>
+    /// <summary>Checks the text directory before eviction, without reading any tensor payloads.</summary>
     /// <exception cref="HartsyInferenceException">The model_type is not supported or the tokenizer is missing.</exception>
     internal static void RequireSupported(HfCheckpointInfo info, bool streamHy4 = false)
     {

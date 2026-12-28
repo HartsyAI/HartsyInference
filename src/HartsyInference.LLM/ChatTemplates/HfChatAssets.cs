@@ -13,12 +13,26 @@ public static class HfChatAssets
     /// <exception cref="HartsyInferenceException">The file is not valid JSON.</exception>
     public static (string? Bos, string? Eos) SpecialTokenLiterals(string directory)
     {
+        (string? bos, string? eos, _) = ReadTokenizerConfig(directory, readTemplate: false);
+        return (bos, eos);
+    }
+
+    /// <summary>Reads the token literals and, when requested, the HF string template from the same tokenizer config.</summary>
+    internal static (string? Bos, string? Eos, string? Template) ReadTokenizerConfig(string directory, bool readTemplate)
+    {
         string path = Path.Combine(directory, "tokenizer_config.json");
-        if (!File.Exists(path)) return (null, null);
+        if (!File.Exists(path)) return (null, null, null);
         try
         {
             using JsonDocument document = JsonDocument.Parse(File.ReadAllText(path));
-            return (Literal(document.RootElement, "bos_token"), Literal(document.RootElement, "eos_token"));
+            JsonElement root = document.RootElement;
+            string? source = null;
+            if (readTemplate && root.TryGetProperty("chat_template", out JsonElement value) && value.ValueKind != JsonValueKind.Null)
+            {
+                if (value.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(source = value.GetString()))
+                    throw new HartsyInferenceException($"Expected a non-empty 'chat_template' string in '{path}'.");
+            }
+            return (Literal(root, "bos_token"), Literal(root, "eos_token"), source);
         }
         catch (JsonException ex)
         {
