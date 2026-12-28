@@ -29,18 +29,19 @@ public sealed partial class TextService
         }
         StreamedTextMemory.Admission admission = GlmLoopHostPlanner.Memory().Assess(budget, limits, _engine.HostMemoryProbe, cancel, cached: false);
         using MemoryReservation claim = admission.Acquire(_engine.HostMemoryProbe, cancel);
-        GlmLoopHostPlanner.RequireRelease(checkpoint.Root);
+        using VerifiedTextCheckpoint release = GlmLoopHostPlanner.RequireRelease(checkpoint.Root, cancel);
 
         // Leave the old model in place on a failed preflight, bad header or tokenizer error.
         cancel.ThrowIfCancellationRequested();
-        (ILlmTokenizer tokenizer, IChatTemplate template) = GlmLoopTextModel.ReadPromptAssets(checkpoint.Root);
+        (ILlmTokenizer tokenizer, IChatTemplate template) = GlmLoopTextModel.ReadPromptAssets(checkpoint.Root, release.Template);
         GlmLoopHostPlanner.Context.CheckPrompt(request, tokenizer, template);
         cancel.ThrowIfCancellationRequested();
         IBackend backend = CreateBackendFor("cpu");
         GlmLoopTextModel? model = null;
         try
         {
-            model = GlmLoopTextModel.Load(backend, checkpoint.Root, GlmLoopHostPlanner.CacheRows, tokenizer, template, cancel);
+            model = GlmLoopTextModel.Load(backend, checkpoint.Root, GlmLoopHostPlanner.CacheRows, tokenizer, template, cancel,
+                () => new GlmLoopCheckpoint(release.TakeWeights()));
             cancel.ThrowIfCancellationRequested();
             UnloadSlot(slot, reclaim: true);
             DisposeSlotBackends(slot);

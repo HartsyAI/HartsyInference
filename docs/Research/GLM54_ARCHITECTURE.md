@@ -10,6 +10,21 @@ For a complete local copy of the original Z.AI release, enable CPU loading expli
 `directory` contains the unmodified `config.json`, `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`,
 safetensors index and all 282 shards. Retain the release license with the files.
 
+The Text service also accepts a local consolidated checkpoint. Keep the same JSON files. Replace the index and
+all shards with exactly one `.safetensors` file under any filename. Keep `chat_template.jinja` or copy its exact
+text into the string `__metadata__.chat_template` in that file. The service compares the UTF-8 bytes with the
+published SHA-256 before rendering, so preserve line endings. A standalone template takes precedence.
+
+Both layouts require all 118,980 tensors and 780,221,386,756 payload bytes. Preserve every name, dtype, shape
+and raw tensor, including the vision weights and U8 scale bytes. The inventory digest covers those names,
+dtypes and shapes in ordinal name order. For each tensor append the UTF-8 name and dtype, each terminated by
+NUL, then its little-endian 32-bit rank and 64-bit dimensions. The SHA-256 from the pinned headers is
+`5125c3168e7f7ca6e1e09043ba67d823dfbc6210bcdcee1e77a5362157704e5b`. The engine checks the validated header
+ranges cover the entire payload. Verify the actual weight bytes separately before use.
+
+For header-only validation, point `HARTSY_GLM54_INDEX` at the original index or `HARTSY_GLM54_SINGLE` at the
+single file and run the matching `PinnedTextReleaseTests` integration check in the Engine tests.
+
 ```csharp
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;

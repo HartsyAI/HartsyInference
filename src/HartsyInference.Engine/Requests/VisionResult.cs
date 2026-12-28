@@ -48,6 +48,15 @@ public sealed record VisionResult
     /// <summary>Tracked objects in one frame (<see cref="VisionMode.Track"/>).</summary>
     public IReadOnlyList<VisionTrackedObject>? Tracks { get; init; }
 
+    /// <summary>Sparse tracks in query order for a point tracker. No object masks are implied.</summary>
+    public IReadOnlyList<VisionTrackedPoint>? PointTracks { get; init; }
+
     /// <summary>One result per input view, in order, for a multi-view <see cref="VisionBatchRequest"/>.</summary>
     public IReadOnlyList<VisionResult>? Views { get; init; }
+
+    /// <summary>True for results that need coordinate conventions in JSON and a sidecar on disk.</summary>
+    public bool HasStructuredOutput() =>
+        DepthMap is not null || PointMap is not null || Normals is not null || Matte is not null || Camera is not null
+        || Poses is not null || Faces is not null || IntrinsicMaps is not null || Tracks is not null
+        || PointTracks is not null || Views is not null;
 }

@@ -23,6 +23,7 @@ git preserves removed history.
 | Qwen4-35B-A3B pod run plan: features covered, pod spec, pinned downloads, stages of `scripts/qwen4_pod_run.sh`, fixed gates | [Checklists/QWEN4_POD_RUNBOOK.md](Checklists/QWEN4_POD_RUNBOOK.md) |
 | FastFrames rented-GPU runbook: hardware per run, weights and hashes, the pod script, what to return | [Checklists/FASTFRAMES_GPU_RUNBOOK.md](Checklists/FASTFRAMES_GPU_RUNBOOK.md) |
 | ActionMeshV2: asset motion, checkpoint pins and research restrictions | [Research/ACTIONMESHV2_ARCHITECTURE.md](Research/ACTIONMESHV2_ARCHITECTURE.md) |
+| CoWTracker2 point tracking, research terms, output conventions and outstanding validation | [Research/COWTRACKER2_ARCHITECTURE.md](Research/COWTRACKER2_ARCHITECTURE.md) |
 | GLM-5.4 middle-layer recurrence, index sharing, two-cache attention and evidence | [Research/GLM54_ARCHITECTURE.md](Research/GLM54_ARCHITECTURE.md) |
 | CoLa3D geometry decoder and prompt inputs: key groups, shape VAE relation, unverified prompt conventions | [Research/COLA3D_GEOMETRY_DECODER.md](Research/COLA3D_GEOMETRY_DECODER.md) |
 | World live viewer (`--view`): pacing, control schemes, adding one for a new world model | [Research/WORLD_LIVE_VIEWER.md](Research/WORLD_LIVE_VIEWER.md) |

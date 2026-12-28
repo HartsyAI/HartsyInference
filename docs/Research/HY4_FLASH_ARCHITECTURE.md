@@ -147,6 +147,21 @@ The Engram hash seed uses the config layer id (2, 12, 22, 32). The pinned INT4 r
 tables, each with 120,818 entries and 92,620 unique values from 0 to 92,619. The loaded model draws its multipliers
 with `max(lookup_table) + 1` = 92,620. The uninitialized table size would produce different hashes.
 
+#### Single file or original shards
+
+Pass the directory to the text service for either layout. Keep the original `config.json`, `tokenizer.json`,
+`tokenizer_config.json`, `generation_config.json` and license beside the weights. For chat, include
+`chat_template.jinja` or copy its exact contents into the string field `tokenizer_config.json` → `chat_template`.
+The standalone file takes precedence. Without either template the model runs completions.
+An unindexed consolidated directory holds one `.safetensors` file, for example `hy41-flash-int4.safetensors`. Keep the
+original shard index and its files in a separate directory. An index left alongside the single file must refer
+only to that file. The loader rejects an index pointing at another checkpoint or an uncovered payload range.
+
+Preserve tensor names, shapes, dtypes and raw bytes, including packed expert stacks, scales, vision and drafter
+tensors. The pinned INT4 release has 215,391,551,556 payload bytes. The single file adds its own header. The
+resident limit counts actual selected file lengths. The streaming planner uses the same tensor inventory for
+both layouts and keeps the same host budget and storage policy.
+
 The pinned INT4 snapshot needs 215,391,813,524 bytes for 132 shards. Verify the LFS SHA-256 values and keep the
 full snapshot on fast local storage. One uncached single-row forward reads 8.17 GB of dense layers, 2.39 GB of
 expert weights (16 of 512 pairs in each of 41 layers), the 0.74 GB head and a few embedding and Engram rows.
@@ -159,7 +174,9 @@ For a CPU smoke test on an idle host, set `HARTSY_HY41_INT4_INDEX` to the comple
 `model.safetensors.index.json` and run `ReleasedInt4_StreamsTwoGreedyTokensFromBos` alone in Engine.Tests with
 detailed console logging. It uses a 12 GiB host budget and raw BOS id 120000 to exercise prefill and decode.
 Use `ReleasedInt4_StreamsShortCompletion` to extend the three-token prompt “The quick brown”.
-Compare first and repeat runs for token ids, finite scores, wall time and test-process peak working set.
+Set `HARTSY_HY41_INT4_SINGLE` to the consolidated `.safetensors` file and run
+`ReleasedSingleInt4_StreamsShortCompletion` for the same request. Compare both layouts for token ids, finite
+scores, wall time and test-process peak working set.
 
 The optional tokenizer test expects `HARTSY_HY41_TOKENIZER` to name the pinned `tokenizer.json` with its companion
 `tokenizer_config.json`. The two releases use identical blobs. The head test expects `HARTSY_HY41_HEAD_SLICE`

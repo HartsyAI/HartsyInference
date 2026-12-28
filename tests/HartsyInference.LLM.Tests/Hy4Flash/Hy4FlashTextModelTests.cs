@@ -247,6 +247,125 @@ public sealed class Hy4FlashTextModelTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void ChatTemplate_PrefersStandaloneThenTokenizerConfigThenCompletion()
+    {
+        string dir = SyntheticCheckpoint();
+        try
+        {
+            string path = Path.Combine(dir, "chat_template.jinja");
+            string config = Path.Combine(dir, "tokenizer_config.json");
+            string source = File.ReadAllText(path);
+            Dictionary<string, object> fields = JsonSerializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(config))!;
+            fields["chat_template"] = false;
+            File.WriteAllText(config, JsonSerializer.Serialize(fields));
+            Assert.Equal(source, Hy4FlashTextModel.ReadPromptAssets(dir).Template.Source);
+            File.Delete(path);
+            Assert.Throws<HartsyInferenceException>(() => Hy4FlashTextModel.ReadPromptAssets(dir));
+            fields["chat_template"] = source;
+            File.WriteAllText(config, JsonSerializer.Serialize(fields));
+            Hy4FlashChatTemplate template = Assert.IsType<Hy4FlashChatTemplate>(Hy4FlashTextModel.ReadPromptAssets(dir).Template);
+            Assert.Equal(source, template.Source);
+            fields.Remove("chat_template");
+            File.WriteAllText(config, JsonSerializer.Serialize(fields));
+            Assert.IsType<RawCompletionTemplate>(Hy4FlashTextModel.ReadPromptAssets(dir).Template);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData("model.safetensors")]
+    [InlineData("hy41-flash-int4.safetensors")]
+    public void ConsolidatedInt4_MatchesIndexedWeightsForAdmissionAndGeneration(string name)
+    {
+        string single = SyntheticCheckpoint(), indexed = SyntheticCheckpoint();
+        try
+        {
+            WriteMixedTwins(single, indexed);
+            string file = Path.Combine(single, name);
+            File.Move(Path.Combine(single, "weights.safetensors"), file);
+            File.Copy(Path.Combine(single, "config.json"), Path.Combine(indexed, "config.json"), overwrite: true);
+            File.Delete(Path.Combine(indexed, "weights.safetensors"));
+            using (Hy4FlashCheckpoint source = Hy4FlashCheckpoint.Open(single))
+            {
+                Assert.Single(source.Set.Shards);
+                Assert.Equal(0, source.Set.MappedShardCount);
+                WriteTwoShards(indexed, source.Set);
+            }
+
+            Hy4FlashStreamingProfile profile = Hy4FlashStreamingProfile.Inspect(single, 64);
+            Assert.Equal(Hy4FlashStreamingProfile.Inspect(indexed, 64), profile);
+            using CpuBackend backend = new();
+            using Hy4FlashTextModel a = Hy4FlashTextModel.LoadStreamed(backend, single, 64, profile.WorkingSetBytes);
+            using Hy4FlashTextModel b = Hy4FlashTextModel.LoadStreamed(backend, indexed, 64, profile.WorkingSetBytes);
+            Assert.True(a.Model.Config.IsMixedInt4);
+            using Hy4FlashSequenceState left = a.Model.CreateState(), right = b.Model.CreateState();
+            int[] prompt = [1, 5, 10];
+            Assert.Equal(b.Model.Forward(prompt, right, allRows: true), a.Model.Forward(prompt, left, allRows: true));
+            Assert.Equal(b.Model.Forward([7], right), a.Model.Forward([7], left));
+        }
+        finally
+        {
+            Directory.Delete(single, recursive: true);
+            Directory.Delete(indexed, recursive: true);
+        }
+    }
+
+    // Split the tiny packed fixture, with weights and their scales deliberately in different files.
+    private static void WriteTwoShards(string directory, ShardedSafeTensorSet source)
+    {
+        Dictionary<string, string> map = new(StringComparer.Ordinal);
+        foreach (IGrouping<bool, string> group in source.Inventory.Keys.GroupBy(static key => key.EndsWith("_scale", StringComparison.Ordinal)))
+        {
+            string file = group.Key ? "model-00002-of-00002.safetensors" : "model-00001-of-00002.safetensors";
+            Dictionary<string, Tensor> tensors = new(StringComparer.Ordinal);
+            try
+            {
+                foreach (string key in group)
+                {
+                    map.Add(key, file);
+                    tensors.Add(key, source.GetTensor(key));
+                }
+                SafeTensorsWriter.Save(Path.Combine(directory, file), tensors);
+            }
+            finally
+            {
+                foreach (Tensor tensor in tensors.Values) tensor.Dispose();
+            }
+        }
+        Assert.Equal(2, map.Values.Distinct().Count());
+        string json = JsonSerializer.Serialize(new { metadata = new { total_size = source.TotalTensorBytes }, weight_map = map });
+        File.WriteAllText(Path.Combine(directory, "model.safetensors.index.json"), json);
+    }
+
+    [Fact]
+    public void IndexedWeightBudget_CountsEveryFileNamedByTheIndex()
+    {
+        string directory = SyntheticCheckpoint();
+        try
+        {
+            string weights = Path.Combine(directory, "weights.safetensors");
+            Dictionary<string, string> map = SafeTensorHeaderReader.Read(weights).Tensors.Keys.ToDictionary(key => key, _ => "data.bin");
+            string index = Path.Combine(directory, "model.safetensors.index.json");
+            File.WriteAllText(index, JsonSerializer.Serialize(new { weight_map = map }));
+            string file = Path.Combine(directory, "data.bin");
+            File.Move(weights, file);
+            long bytes = new FileInfo(file).Length;
+            Hy4FlashTextModel.RequireLoadable(directory, bytes);
+            Assert.Throws<HartsyInferenceException>(() => Hy4FlashTextModel.RequireLoadable(directory, bytes - 1));
+            File.Copy(file, Path.Combine(directory, "model.safetensors"));
+            Assert.Throws<HartsyInferenceException>(() => Hy4FlashTextModel.RequireLoadable(directory));
+            Assert.Throws<HartsyInferenceException>(() => Hy4FlashStreamingProfile.Inspect(directory, 64));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public void StreamedMixedExperts_MatchTheDenseTwinThroughPrefillAndGreedyDecode()
     {
         string mixed = SyntheticCheckpoint(), twin = SyntheticCheckpoint();
