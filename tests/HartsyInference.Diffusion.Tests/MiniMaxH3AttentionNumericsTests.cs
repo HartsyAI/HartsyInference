@@ -5,10 +5,12 @@ using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.Duo;
 using HartsyInference.Diffusion.Tests.Duo;
 using HartsyInference.Tests.Shared;
 using Xunit;
 using Xunit.Abstractions;
+using static HartsyInference.Diffusion.Tests.Duo.MiniMaxH3DuoForwardTests;
 
 namespace HartsyInference.Diffusion.Tests;
 
@@ -38,6 +40,43 @@ public sealed class MiniMaxH3AttentionNumericsTests
         {
             Assert.True((e.Numerics.Refused & AttentionFormats.F16) != 0,
                 $"an H3 attention call on row {e.Implementation} does not refuse F16 (refused: {e.Numerics.Refused}).");
+        }
+    }
+
+    [Theory]
+    [InlineData(false, 3)]
+    [InlineData(true, 3)]
+    [InlineData(true, 100)]
+    public void OnlyTiledRecordingBlocksReceiveTheSessionBf16Grant(bool enabled, int chunkRows)
+    {
+        using IBackend cpu = new HartsyInference.Core.Backends.Cpu.CpuBackend();
+        using MiniMaxH3Transformer model = MiniMaxH3DuoForwardTests.Transformer();
+        using IDisposable scope = KnobProfile.Create("jit-attention").With(EngineKnobs.JitWorldBf16, enabled).Push();
+        using MiniMaxH3Transformer.JitSession session = new(model, cpu);
+        using IDisposable changed = KnobProfile.Create("next-recording").With(EngineKnobs.JitWorldBf16, !enabled).Push();
+        JitWorldBlock block = new([2, 3], [0, 1, 1, 1, 1], [false, true, false, true, false], 1, true, 2, 2);
+        using Tensor text = MakeTensor(new TensorShape(5, TextDim), Values(31, 5 * TextDim));
+        using Tensor video = MakeTensor(new TensorShape(11, VideoIn), Values(32, 11 * VideoIn));
+        using Tensor audio = MakeTensor(new TensorShape(2, AudioIn), Values(33, 2 * AudioIn));
+        // A recorded scene starts dense, then carries its projections into the larger tiled continuation.
+        using Tensor dense = model.ForwardJitWorld(cpu, block, text, video, audio, JitWorldSampler.Time(0),
+            chunkRowsOverride: 100, session: session, step: 0);
+        using AttentionEvidenceSession evidence = AttentionEvidence.Begin();
+        using Tensor result = model.ForwardJitWorld(cpu, block, text, video, audio, JitWorldSampler.Time(0),
+            chunkRowsOverride: chunkRows, session: session, step: 0);
+        cpu.Sync();
+        AttentionEvidenceEvent[] rows = [.. evidence.Snapshot().Where(e => e.Kind == AttentionEvidenceKind.Execution)];
+        float[] expectedRows = dense.AsReadOnlySpan<float>().ToArray();
+        for (int i = 0; i < expectedRows.Length; i++)
+            Assert.InRange(Math.Abs(expectedRows[i] - result.AsReadOnlySpan<float>()[i]), 0f, 1e-5f);
+        int tiles = (block.Layout.Length + chunkRows - 1) / chunkRows;
+        Assert.True(rows.Length >= tiles);
+        Assert.False(model.SelfAttention.Config.AllowBf16);
+        for (int i = 0; i < rows.Length; i++)
+        {
+            AttentionNumerics expected = enabled && tiles > 1 && i >= rows.Length - tiles
+                ? AttentionNumerics.Bf16Storage : AttentionNumerics.Exact;
+            Assert.Equal(expected with { Refused = AttentionFormats.F16 }, rows[i].Numerics);
         }
     }
 
