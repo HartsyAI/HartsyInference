@@ -366,6 +366,8 @@ public static class TextPlacementProbe
         TextPlacement single = IncludeCpuRejection(Evaluate(), request?.CpuRejection);
         if (hybrid || !policy.AllowsMultiGpu || mode is TextPlacementMode.Gpu or TextPlacementMode.Offload
             || demand.FixedExpertCache.HasValue
+            // Generic splits have no expert cache. Auto can still try another primary independently.
+            || (generic && policy.Prefetch == "on" && single.Mode == TextPlacementMode.Offload)
             || (mode == TextPlacementMode.Auto && single.Feasible && single.Mode == TextPlacementMode.Gpu))
             return single;
         if (policy.Devices is not null)
@@ -442,7 +444,10 @@ public static class TextPlacementProbe
         // Required prefetch needs a CPU-miss cache even when all the experts would fit on the GPU.
         // Filter Auto here, before the resident shortcut and optional cast retention, so the ordinary
         // offload planner prices the cache. CheckPrefetch still rejects unsupported or forced routes.
-        if (mode == TextPlacementMode.Auto && policy.Prefetch == "on" && hybrid is { Experts: > 0 }
+        // Qwen4 owns its single and split cache choices in the stage planner.
+        bool singleCache = hybrid is { Experts: > 0 } || (hybrid is null
+            && demand is { IsMoe: true, SplitExpertOffload: false, DeviceExpertMisses: false });
+        if (mode == TextPlacementMode.Auto && policy.Prefetch == "on" && singleCache
             && demand.ExpertsHostRunnable && policy.AllowsCpuCompute && policy.AllowsCpuOffload && cacheWeightCasts != true
             && !demand.RequireAllDevices && demand.Ratios is null && devices.Count > 0
             && devices[0].Device.StartsWith("cuda:", StringComparison.Ordinal))
