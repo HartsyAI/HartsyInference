@@ -45,28 +45,43 @@ public sealed class KvCache : IKvCache, IDisposable
         _v = new Tensor?[numLayers];
     }
 
-    /// <summary>Appends a new K/V block <c>[B, num_kv_heads, tNew, head_dim]</c> for <paramref name="layer"/> on-device; the cache takes a fresh resident copy (concat), so the caller still owns and may dispose the inputs. Does not change <see cref="CurrentLength"/> — call <see cref="AdvanceLength"/> after all layers.</summary>
+    /// <summary>Appends a K/V block <c>[B, num_kv_heads, tNew, head_dim]</c> on-device. The caller owns the inputs.
+    /// Call <see cref="AdvanceLength"/> after all layers. A failed copy resets the entire cache.</summary>
     public void AppendStep(IBackend backend, int layer, Tensor newK, Tensor newV)
     {
         ThrowIfDisposed();
-        _k[layer] = Grow(backend, _k[layer], newK);
-        _v[layer] = Grow(backend, _v[layer], newV);
+        Tensor? previousKey = _k[layer];
+        try
+        {
+            // Keep the normal peak at one extra prefix. Release the old K before growing V.
+            _k[layer] = Grow(backend, previousKey, newK);
+            _v[layer] = Grow(backend, _v[layer], newV);
+        }
+        catch
+        {
+            // Earlier layers may have advanced, and K may already have replaced its old
+            // prefix. There is no consistent previous position to roll back to.
+            Reset();
+            throw;
+        }
     }
 
     private Tensor Grow(IBackend backend, Tensor? existing, Tensor add)
     {
-        int tNew = (int)add.Shape[2];
-        if (existing is null)
+        int length = checked((int)add.Shape[2] + (existing is null ? 0 : (int)existing.Shape[2]));
+        Tensor grown = new(new TensorShape(BatchSize, NumKvHeads, length, HeadDim), DType.F32);
+        try
         {
-            Tensor copy = new(new TensorShape(BatchSize, NumKvHeads, tNew, HeadDim), DType.F32);
-            backend.Concat(copy, [add], dim: 2);
-            return copy;
+            if (existing is null) backend.Concat(grown, [add], dim: 2);
+            else backend.Concat(grown, [existing, add], dim: 2);
+            existing?.Dispose();
+            return grown;
         }
-        int prevLen = (int)existing.Shape[2];
-        Tensor grown = new(new TensorShape(BatchSize, NumKvHeads, prevLen + tNew, HeadDim), DType.F32);
-        backend.Concat(grown, [existing, add], dim: 2);
-        existing.Dispose();
-        return grown;
+        catch
+        {
+            grown.Dispose();
+            throw;
+        }
     }
 
     /// <summary>The layer's resident K prefix <c>[B, num_kv_heads, len, head_dim]</c>.</summary>

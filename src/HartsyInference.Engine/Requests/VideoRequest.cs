@@ -1,5 +1,6 @@
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Recipes.Video;
 
@@ -188,6 +189,9 @@ public sealed record VideoRequest
 
     /// <summary>Arch-specific or host-registered params not named by the flat contract.</summary>
     public IReadOnlyDictionary<string, object> Extra { get; init; } = new Dictionary<string, object>();
+
+    /// <summary>Optional request restrictions within the engine's memory policy.</summary>
+    public MemoryPolicy? Memory { get; init; }
 
     /// <summary>Per-request VRAM lever overrides; null follows the backend's policy.</summary>
     public VramOverrides? Vram { get; init; }

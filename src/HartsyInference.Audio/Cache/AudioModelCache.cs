@@ -49,15 +49,21 @@ public static class AudioModelCache
     /// present yet.</summary>
     public static string GetRepoDirectory(string hfRepoId, string category)
     {
+        string dir = RepoDirectoryPath(hfRepoId, category);
+        AudioStandIns.EnsureSynced(CacheRoot);
+        Directory.CreateDirectory(dir);
+        return dir;
+    }
+
+    /// <summary>Computes the repo directory without creating it or synchronizing stand-ins.</summary>
+    internal static string RepoDirectoryPath(string hfRepoId, string category)
+    {
         // The double-dash convention matches HF's own hub cache layout, so a user who
         // already has whisper downloaded under ~/.cache/huggingface/hub can symlink it
         // into ours without renaming. Only the org/name separator becomes `--`; existing
         // dashes in repo names stay single.
         string safe = hfRepoId.Replace("/", "--", StringComparison.Ordinal);
-        AudioStandIns.EnsureSynced(CacheRoot);
-        string dir = Path.Combine(CacheRoot, category, safe);
-        Directory.CreateDirectory(dir);
-        return dir;
+        return Path.Combine(CacheRoot, category, safe);
     }
 
     /// <summary>Returns the local path of <paramref name="filename"/> if it is already on disk (directly or via a

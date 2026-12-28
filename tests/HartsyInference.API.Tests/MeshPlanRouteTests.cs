@@ -129,4 +129,48 @@ public sealed class MeshPlanRouteTests : IAsyncLifetime
         Assert.True(plan.RootElement.GetProperty("isValid").GetBoolean());
         Assert.Contains(plan.RootElement.GetProperty("issues").EnumerateArray(), i => i.GetProperty("code").GetString() == "mesh.field.ignored");
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnreadableShapeBlocksPlanningWithoutDisclosingTheCheckpoint(bool badConfig)
+    {
+        DirectoryInfo folder = Directory.CreateTempSubdirectory("mesh-plan-");
+        try
+        {
+            const string model = "hunyuan3d-mini";
+            string path = Path.Combine(folder.FullName, "model.fp16.safetensors");
+            // A truncated length prefix, or a valid empty header with a malformed sibling config.
+            byte[] bytes = badConfig ? [2, 0, 0, 0, 0, 0, 0, 0, (byte)'{', (byte)'}'] : [2];
+            await File.WriteAllBytesAsync(path, bytes);
+            if (badConfig)
+                await File.WriteAllTextAsync(Path.Combine(folder.FullName, "config.yaml"), folder.Name);
+
+            using HttpResponseMessage response = await _http.PostAsJsonAsync("/v1/native/mesh/plan",
+                Body(model, new { image = Image(), previewTriangles = badConfig ? -1 : 0 }, path));
+
+            Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+            string text = await response.Content.ReadAsStringAsync();
+            Assert.DoesNotContain(folder.Name, text, StringComparison.OrdinalIgnoreCase);
+            using JsonDocument plan = JsonDocument.Parse(text);
+            Assert.False(plan.RootElement.GetProperty("isValid").GetBoolean());
+            JsonElement memory = plan.RootElement.GetProperty("memory");
+            Assert.Equal("Unknown", memory.GetProperty("verdict").GetString());
+            JsonElement issues = plan.RootElement.GetProperty("issues");
+            JsonElement failure = issues.EnumerateArray().Single(i => i.GetProperty("code").GetString() == "mesh.model.unreadable");
+            Assert.Equal("Error", failure.GetProperty("severity").GetString());
+            Assert.Equal(failure.GetProperty("message").GetString(), memory.GetProperty("reason").GetString());
+            if (badConfig)
+                Assert.Contains(issues.EnumerateArray(), i => i.GetProperty("code").GetString() == "mesh.request.invalid");
+
+            using HttpResponseMessage preview = await _http.PostAsJsonAsync("/v1/native/memory/plan",
+                new { model, modelPath = path, modality = "Mesh" });
+            Assert.Equal(HttpStatusCode.BadRequest, preview.StatusCode);
+            Assert.DoesNotContain(folder.Name, await preview.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
 }

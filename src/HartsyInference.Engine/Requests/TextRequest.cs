@@ -6,6 +6,22 @@ namespace HartsyInference.Engine.Requests;
 /// <summary>Native chat/completion request. Carries the conversation, sampling knobs, tool definitions, and the decode hints the local backend honors. Per-request knobs (temperature/topP/seed/maxTokens) live here; nullable knobs fall back to the model/engine default when unset.</summary>
 public sealed record TextRequest
 {
+    /// <summary>Only deployment and previews without a text request omit generation work.
+    /// An empty message list can still carry a system prompt and the default reply budget.</summary>
+    internal bool IsLoadOnly { get; init; }
+
+    /// <summary>Engine-only placement evidence. Never carries the prompt or a checkpoint handle.</summary>
+    internal IReadOnlyList<Placement.TextPlacementCandidate> AutoCandidates { get; init; } = [];
+
+    /// <summary>Reason an automatically selected backend was rejected. Only the engine supplies this.</summary>
+    internal string? AutoFallbackReason { get; init; }
+
+    /// <summary>Why the CPU alternative failed during this request's Auto selection.</summary>
+    internal string? CpuRejection { get; init; }
+
+    /// <summary>Request restrictions within the engine memory policy.</summary>
+    public Planning.Memory.MemoryPolicy? Memory { get; init; }
+
     /// <summary>The conversation so far, oldest first.</summary>
     public required IReadOnlyList<TextMessage> Messages { get; init; }
 
@@ -156,7 +172,8 @@ public sealed record TextRequest
     public int? PrefixCacheCapacityHint { get; init; }
 
     /// <summary>Overrides the device backend's <c>CacheWeightCasts</c> (cache a dequantized copy of quantized
-    /// weights vs. a transient per-GEMM dequant); null leaves the backend's own default (on). Takes effect when
+    /// weights vs. a transient per-GEMM dequant). Null lets profiled CUDA loaders keep copies when they fit
+    /// and otherwise leaves the backend default. Takes effect when
     /// the slot's backend is first created for this device, like <see cref="LowVramQuant"/> — a later request on
     /// an already-loaded slot does not change it without a reload. Measured on Qwen3-4B-Q4_K_M/4090: on costs
     /// ~7.3 GB resident once warm; off costs a ~50 ms fixed dequant tax per prefill call (prompt-length
@@ -167,10 +184,9 @@ public sealed record TextRequest
     /// Q/K/V and gate/up projections' ORIGINAL split tensors, on top of their fused replacements — see
     /// <see cref="HartsyInference.LLM.Transformer.GenericTransformer.EnumerateWeights"/>'s <c>includeRedundantSplits</c>.
     /// Null preserves the existing default (included, matching every other caller of this request type historically).
-    /// False excludes them: the fused tensors alone serve every <c>TextGenerationPipeline</c> single-sequence decode
-    /// and prefill path, so for that path the split originals are pure duplicate upload — only the batch scheduler's
-    /// mixed-dtype split-projection path reads them (via its own lazy auto-promotion on first use, unaffected by
-    /// this flag). Takes effect when the slot's backend is first created for this device, like
+    /// False excludes the optional copies of fully fused projections. When only Q and K can fuse, the model still
+    /// needs the original Q and K matrices for multi-token prefill. Those matrices are included in both modes
+    /// and on their owning split stage. Takes effect when the slot's backend is first created for this device, like
     /// <see cref="CacheWeightCasts"/> — a later request on an already-loaded slot does not change it without a
     /// reload. Measured on Qwen3-4B-Q4_K_M: the split originals are ~1.21 GiB of the ~3.53 GiB default single-device
     /// upload (file is 2.33 GiB); only the sharded and tensor-parallel load paths already exclude them by default.</summary>

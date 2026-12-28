@@ -31,13 +31,13 @@ internal static class Hy4FlashCatalog
     /// <summary>The Hy4.1 BF16 instruct checkpoint.</summary>
     internal static CatalogEntry Instruct41() =>
         Row("hy4.1-flash", "Hy4.1 Flash", "tencent/Hy4.1-flash", "e08355106a4203e212bc512c809912a28d2509ff", "official", "Official (BF16)",
-            440_533_923_580, "Host reference limited to 1 GiB. Individual expert reads supported. Full checkpoint generation unavailable.", 132);
+            440_533_923_580, "Default resident limit 1 GiB. Opt-in CPU text streaming via local path. Full generation unverified.", 132);
 
     /// <summary>The Hy4.1 compressed-tensors checkpoint.</summary>
     internal static CatalogEntry Int4() =>
         Row("hy4.1-flash-int4", "Hy4.1 Flash INT4", "tencent/Hy4.1-flash-INT4", "511b3709fccd1889fbc2f5abb8b957fbdbaf1872", "official",
-            "Official (INT4 experts, FP8 attention)", 215_391_813_524, "Host reference limited to 1 GiB. Weight decoding only. "
-            + "Dynamic activation quantization and full checkpoint generation unavailable.", 132);
+            "Official (INT4 experts, FP8 attention)", 215_391_813_524, "Default resident limit 1 GiB. Opt-in CPU text streaming. "
+            + "F32 activation math. Short CPU generation tested on the complete INT4 release.", 132);
 
     private static CatalogEntry Row(string id, string displayName, string repo, string revision, string variantId, string variantName, long bytes,
         string notes, int shards = 148) => new()

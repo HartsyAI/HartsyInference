@@ -17,6 +17,18 @@ public static class MeshEndpoints
     /// <summary>The model edits that may run at once.</summary>
     private static readonly SemaphoreSlim OperateGate = new(2);
 
+    internal static ModelSpec ResolveMesh(string model, string? modelPath)
+    {
+        try
+        {
+            return ModelResolver.Resolve(model, modelPath, Modality.Mesh);
+        }
+        catch (ModelPathNotFoundException)
+        {
+            throw new ArgumentException("The supplied mesh model path does not exist. Correct it or omit it to use the catalog.");
+        }
+    }
+
     /// <summary>Maps <c>/v1/native/mesh</c> and its SSE step-preview variant.</summary>
     public static void MapMeshEndpoints(this WebApplication app)
     {
@@ -223,7 +235,7 @@ public static class MeshEndpoints
         {
             try
             {
-                ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Mesh);
+                ModelSpec spec = ResolveMesh(req.Model, req.ModelPath);
                 MeshPlan plan = await engine.MeshPlanning.PlanAsync(spec, req.ToMeshRequest(), ct);
                 NativeMeshPlanResponse response = NativeMeshPlanResponse.Create(plan);
                 return plan.IsValid ? Results.Ok(response) : Results.Json(response, statusCode: StatusCodes.Status422UnprocessableEntity);
@@ -240,31 +252,43 @@ public static class MeshEndpoints
 
         app.MapPost("/v1/native/mesh", async (NativeMeshRequest req, IInferenceEngine engine, InferenceQueue queue, CancellationToken ct) =>
         {
-            ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Mesh);
             try
             {
+                ModelSpec spec = ResolveMesh(req.Model, req.ModelPath);
                 MeshRequest request = req.ToMeshRequest();
                 MeshResult result = await queue.EnqueueAsync(() => engine.Mesh.GenerateAsync(spec, request, progress: null, ct), ct);
                 return Results.Ok(WithSavedPath(result, ArtifactPersistence.Save(req, result.Data, req.Request.Prompt, result.Format)));
             }
             catch (Exception ex)
             {
-                return GenerationErrors.Map(ex);
+                return GenerationErrors.Map(ex, NativeVideoPlanResponse.SanitizeError(ex.Message));
             }
         });
 
         app.MapPost("/v1/native/mesh/stream", async (NativeMeshRequest req, IInferenceEngine engine, InferenceQueue queue, HttpContext ctx, CancellationToken ct) =>
         {
-            ModelSpec spec = ModelResolver.Resolve(req.Model, req.ModelPath, Modality.Mesh);
             await SseHelpers.RunAsync(ctx, queue, async (writer, jsonOptions) =>
             {
-                // Runs inside the queue's held slot — call the service directly, not through a second EnqueueAsync.
-                Progress<StepPreview> progress = new Progress<StepPreview>(p =>
-                    writer.TryWrite(SseHelpers.Event("progress", StepPreviewPayload.Create(p), jsonOptions)));
-                MeshRequest request = req.ToMeshRequest();
-                MeshResult result = await engine.Mesh.GenerateAsync(spec, request, progress, ct);
-                writer.TryWrite(SseHelpers.Event("complete",
-                    WithSavedPath(result, ArtifactPersistence.Save(req, result.Data, req.Request.Prompt, result.Format)), jsonOptions));
+                // Progress must reach the channel before a subsequent failure chooses HTTP or SSE.
+                bool written = false;
+                IProgress<StepPreview> progress = SseHelpers.InlineProgress<StepPreview>(p =>
+                {
+                    written |= writer.TryWrite(SseHelpers.Event("progress", StepPreviewPayload.Create(p), jsonOptions));
+                });
+                try
+                {
+                    ModelSpec spec = ResolveMesh(req.Model, req.ModelPath);
+                    MeshRequest request = req.ToMeshRequest();
+                    MeshResult result = await engine.Mesh.GenerateAsync(spec, request, progress, ct);
+                    writer.TryWrite(SseHelpers.Event("complete",
+                        WithSavedPath(result, ArtifactPersistence.Save(req, result.Data, req.Request.Prompt, result.Format)), jsonOptions));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    string message = NativeVideoPlanResponse.SanitizeError(ex.Message);
+                    if (!written) throw new PreStreamRefusalException(ex, message);
+                    writer.TryWrite(SseHelpers.ErrorEvent(message, jsonOptions));
+                }
             }, ct);
         });
     }

@@ -521,6 +521,156 @@ public sealed class FastFramesUpstreamParityTests(Xunit.Abstractions.ITestOutput
         Assert.True(video[4].Rgb.AsSpan().SequenceEqual(again[4].Rgb));
     }
 
+    /// <summary>Each layer allocates rows for the entire clip on its first write. Later denoise passes, the clean
+    /// pass and refinement replace rows without charging the same allocation again.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HostFrameBudgetSurvivesPressureAndCountsEachPairOnce(bool offload)
+    {
+        using TinyModel model = new();
+        using Tensor prompt = PaddedPrompt(model);
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+        using CpuBackend backend = new();
+        using FastFramesPipeline pipeline = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny)
+        {
+            OffloadFrameCache = offload,
+        };
+        const long layerBytes = 2L * Frames * (Height / 2) * (Width / 2) * 64 * sizeof(float);
+
+        long[] pairs = offload ? [layerBytes, layerBytes, layerBytes, layerBytes] : [layerBytes, layerBytes];
+        long totalBytes = pairs.Sum();
+        Assert.Equal(totalBytes, pipeline.RequiredHostRows(Frames));
+        FastFramesPixelDecoderConfig decoder = model.Decoder.Config;
+        long plane = (long)decoder.Dim * (decoder.LowBlocks + decoder.HighBlocks) * (Height / 2) * (Width / 2) * sizeof(float);
+        Assert.Equal(2 * plane, pipeline.RequiredHostHistory(Frames));
+
+        ClipBudget cold = new(refuseAt: 0);
+        Assert.Same(cold.Refusal, Assert.Throws<InvalidOperationException>(() =>
+            pipeline.GenerateWithBudget(prompt, noise, Frames, cold, null, default).ToList()));
+        Assert.Equal(totalBytes, Assert.Single(cold.Reservations));
+        Assert.Empty(cold.Materializations);
+        Assert.Empty(cold.DecoderGrowth);
+        Assert.Empty(cold.Rechecks);
+        Assert.False(model.Transformer.TextCrossAttentionKvOpen);
+
+        // The first latent frame yields one RGB frame. A recheck failure must stop before the next four.
+        ClipBudget pressure = new(refuseAt: 2);
+        int delivered = 0;
+        Assert.Same(pressure.Refusal, Assert.Throws<InvalidOperationException>(() =>
+        {
+            foreach (VideoFrame _ in pipeline.GenerateWithBudget(prompt, noise, Frames, pressure, null, default))
+                delivered++;
+        }));
+        Assert.Equal(1, delivered);
+        Assert.Equal(plane, Assert.Single(pressure.DecoderGrowth));
+        Assert.Equal(new[] { 0L, totalBytes }, pressure.Rechecks);
+        Assert.False(model.Transformer.TextCrossAttentionKvOpen);
+
+        ClipBudget accepted = new();
+        List<VideoFrame> actual = [];
+        int completed = 0;
+        foreach (VideoFrame frame in pipeline.GenerateWithBudget(prompt, noise, Frames, accepted,
+            (done, _) => completed = done, default))
+        {
+            if (actual.Count == 0)
+            {
+                Assert.Equal(0, completed);
+                Assert.Equal(totalBytes, Assert.Single(accepted.Reservations));
+                Assert.Equal(pairs, accepted.Materializations);
+                Assert.Equal(0L, Assert.Single(accepted.Rechecks));
+            }
+            actual.Add(frame);
+        }
+        Assert.Equal(Frames, completed);
+        Assert.Equal(totalBytes, Assert.Single(accepted.Reservations));
+        Assert.Equal(pairs, accepted.Materializations);
+        Assert.Equal(new[] { 0L, totalBytes, totalBytes }, accepted.Rechecks);
+        Assert.Equal(new[] { plane, plane }, accepted.DecoderGrowth);
+        Assert.False(model.Transformer.TextCrossAttentionKvOpen);
+
+        List<VideoFrame> expected = pipeline.GenerateFrames(prompt, noise, Frames).ToList();
+        Assert.Equal(9, actual.Count);
+        Assert.Equal(expected.Count, actual.Count);
+        for (int i = 0; i < actual.Count; i++)
+            Assert.Equal(expected[i].Rgb, actual[i].Rgb);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void BatchedPromptCountsEveryTextRowAndOptionalCacheMissPreservesRgb(bool admit)
+    {
+        using TinyModel model = new();
+        using Tensor prompt = FastFramesOps.CopyF32(model.Io["prompt_embeds"], new TensorShape(1, 8, 16));
+        SavedNoise noise = new(model.Io["noise"], model.Io["transition"]);
+        using CpuBackend backend = new();
+        using FastFramesPipeline pipeline = new(backend, model.Transformer, model.Refiner, model.Decoder, Tiny);
+        ClipBudget budget = new() { AllowText = admit };
+        List<VideoFrame> actual = [];
+        foreach (VideoFrame frame in pipeline.GenerateWithBudget(prompt, noise, Frames, budget, null, default))
+        {
+            Assert.Equal(admit, model.Transformer.TextCrossAttentionKvOpen);
+            Assert.False(budget.PendingText);
+            actual.Add(frame);
+        }
+        Assert.Equal(2L * 2 * 8 * 64 * sizeof(float), Assert.Single(budget.TextRequests));
+        Assert.False(model.Transformer.TextCrossAttentionKvOpen);
+        using Tensor flat = PaddedPrompt(model);
+        List<VideoFrame> expected = pipeline.GenerateFrames(flat, noise, Frames).ToList();
+        Assert.Equal(9, actual.Count);
+        for (int i = 0; i < actual.Count; i++) Assert.Equal(expected[i].Rgb, actual[i].Rgb);
+    }
+
+    private sealed class ClipBudget(int refuseAt = -1) : IFastFramesHostBudget
+    {
+        internal bool AllowText { get; init; } = true;
+        internal bool PendingText { get; private set; }
+        internal List<long> TextRequests { get; } = [];
+
+        public IDisposable? TryReserveText(long bytes)
+        {
+            TextRequests.Add(bytes);
+            if (!AllowText) return null;
+            PendingText = true;
+            return new TextClaim(this);
+        }
+
+        private sealed class TextClaim(ClipBudget owner) : IDisposable
+        {
+            public void Dispose() => owner.PendingText = false;
+        }
+
+        internal InvalidOperationException Refusal { get; } = new("injected host pressure");
+        internal List<long> Reservations { get; } = [];
+        internal List<long> Materializations { get; } = [];
+        internal List<long> Rechecks { get; } = [];
+
+        public void ReserveCache(long bytes)
+        {
+            Reservations.Add(bytes);
+            if (refuseAt == 0) throw Refusal;
+        }
+
+        internal List<long> DecoderGrowth { get; } = [];
+
+        public void DecoderMaterialized(long bytes) => DecoderGrowth.Add(bytes);
+
+        public void Materialized(long bytes)
+        {
+            Assert.Single(Reservations);
+            Assert.Single(Rechecks);
+            Materializations.Add(bytes);
+        }
+
+        public void Recheck()
+        {
+            Assert.Single(Reservations);
+            Rechecks.Add(Materializations.Sum());
+            if (Rechecks.Count == refuseAt) throw Refusal;
+        }
+    }
+
     /// <summary>The constructor refuses a recipe or a component that does not fit the others, naming both sides, before any frame runs.</summary>
     [Fact]
     public void ThePipelineRefusesComponentsThatDoNotFitItsRecipe()

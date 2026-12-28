@@ -7,8 +7,10 @@ using HartsyInference.LLM.Ernie5;
 using HartsyInference.LLM.Maxwell;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Hy4Flash;
+using HartsyInference.LLM.Ling33Flash;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Glm5Next;
+using HartsyInference.LLM.GlmLoop;
 using HartsyInference.LLM.Kimi;
 using HartsyInference.LLM.Models.Ergo;
 using HartsyInference.LLM.Models.Lfm3;
@@ -16,7 +18,11 @@ using HartsyInference.LLM.OutputParsing;
 using HartsyInference.LLM.Models.Spark;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
+using HartsyInference.Core.Configuration;
 using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Engine.Services;
@@ -24,6 +30,128 @@ namespace HartsyInference.Engine.Services;
 /// <summary>Opens a Hugging Face safetensors directory for the Text path; the host reference models (DeepSeek-V4.1, ERNIE-5.5, Maxwell, Kimi K3.1, Hy4 Flash, glm5_next), stateful families (LFM3, Spark-X) and MiniMax-M3 are recognised.</summary>
 internal static class HfTextDirectoryLoader
 {
+    internal static bool IsSingleDeviceVision(string? type) =>
+        type is LLM.Models.MossVl.MossVlConfig.ModelType or LLM.Models.DeepseekOcr.DeepseekOcrConfig.ModelType;
+
+    internal static bool IsPinnedCpuStream(HfCheckpointInfo info) =>
+        info.ModelType is Ling33FlashTextModel.ModelType or GlmLoopTextModel.ModelType;
+
+    /// <summary>Ling and GLM require the CPU stream. Hy4 also has a resident loader.</summary>
+    internal static bool UsesCpuStream(HfCheckpointInfo info, long? hy4Budget) =>
+        IsPinnedCpuStream(info) || (hy4Budget.HasValue && IsHy4Flash(info));
+
+    /// <summary>Check the actual directory executor before a warm return or replacement. Returns true for
+    /// the dedicated CPU routes whose admission is handled by <see cref="ValidateHostRoute"/>.</summary>
+    internal static bool ValidateDirectoryPolicy(HfCheckpointInfo info, MemoryPolicy limits, string device,
+        string? placement, IReadOnlyList<string> stages, Func<int, string?> cudaRefusal, int tensorParallelDegree = 1,
+        TextRequest? streamedRequest = null)
+    {
+        IReadOnlyList<string> selectors = device.Contains('+') ? device.Split('+') : stages.Count >= 2 ? stages : [device];
+        string[] keys = [.. selectors.Select(BackendFactory.CanonicalDeviceKey)];
+        foreach (string key in keys) MemoryDevices.RequireAllowed(key, limits);
+        bool split = keys.Length > 1;
+        if (split && (!limits.AllowsMultiGpu || keys.Distinct().Count() != keys.Length))
+            throw new ArgumentException("A directory split needs distinct devices and multi-GPU enabled.");
+        if (limits.PrimaryDevice is string primary && keys[0] != primary)
+            throw new ArgumentException($"The first directory stage must run on {primary}.");
+        if ((split || tensorParallelDegree > 1) && (IsPinnedCpuStream(info) || (streamedRequest is not null && IsHy4Flash(info))))
+        {
+            string name = info.ModelType switch
+            {
+                GlmLoopTextModel.ModelType => GlmLoopHostPlanner.Context.Name,
+                Ling33FlashTextModel.ModelType => Ling33FlashHostPlanner.Context.Name,
+                _ => Hy4FlashHostPlanner.Context.Name,
+            };
+            throw new NotSupportedException($"{name} does not support split placement or tensor parallelism.");
+        }
+        if (ValidateHostRoute(info, limits, device, placement, streamedRequest)) return true;
+        if (info.ModelType == MaxwellConfig.ModelType)
+        {
+            if (split || tensorParallelDegree > 1)
+                throw new NotSupportedException("Maxwell has no split placement yet. Load it on one device.");
+            TextService.RequireMaxwellPlacement(device);
+        }
+        // These loaders have no rank executor. The engine's layer hints are best effort only.
+        if (split && (IsSingleDeviceVision(info.ModelType) || IsStatefulFamily(info) || IsNanbeige(info)))
+        {
+            if (device.Contains('+') || tensorParallelDegree > 1 || limits.AllowFallback == false || IsNanbeige(info))
+                throw new NotSupportedException($"The {info.ModelType} directory has no split executor. Select one device.");
+            if (device == "cpu")
+                throw new ArgumentException("CPU execution cannot use GPU stages. Select CPU without a split.");
+        }
+
+        // ERNIE's split preloads every routed expert. Its single GPU path and Maxwell instead upload
+        // mapped experts on demand. A GPU selector alone cannot establish a resident execution path.
+        bool ernie = info.ModelType == Ernie5Config.ModelType;
+        bool gpu = keys.Any(static key => key != "cpu");
+        bool preload = gpu && ((split && ernie) || IsErgo(info) || IsNanbeige(info));
+        TextPlacementMode mode = TextPlacementModes.Parse(limits.Mode ?? placement ?? EngineKnobs.TextPlacement.Value);
+        bool layers = split && (ernie || IsErgo(info));
+        bool ranks = split && IsKimiK31(info);
+        if (mode == TextPlacementMode.Offload || limits.SplitRatios is not null
+            || limits.SplitMode is "expert" or "component" || limits.SplitMode == "tensor" && !ranks
+            || limits.SplitMode == "layer" && !layers || mode == TextPlacementMode.Split && !(layers || ranks)
+            || mode == TextPlacementMode.Gpu && (!preload || split))
+            throw new NotSupportedException($"The {info.ModelType} directory cannot execute the requested placement on {device}.");
+
+        if (limits.RamLimitBytes.HasValue || limits.RamReserveBytes > 0 || limits.PinnedRamLimitBytes.HasValue)
+            throw new NotSupportedException($"The {info.ModelType} directory cannot verify RAM or pinned memory limits and reserves.");
+        if (gpu && (limits.VramLimitBytes.HasValue || limits.VramReserveBytes > 0))
+            throw new NotSupportedException($"The {info.ModelType} directory cannot verify VRAM limits and reserves.");
+        if (!preload && !limits.AllowsStorage)
+            throw new NotSupportedException($"The {info.ModelType} directory cannot guarantee execution without rereading mapped weights. Storage offload is disabled.");
+        if (gpu && !preload && !limits.AllowsCpuOffload)
+            throw new NotSupportedException($"The {info.ModelType} directory cannot guarantee GPU-resident weights. CPU offload is disabled.");
+        if (gpu && !preload && IsHostReferenceFamily(info) && (limits.ExpertCacheVramBytes.HasValue || limits.ExpertCacheRamBytes.HasValue))
+            throw new NotSupportedException($"The {info.ModelType} directory cannot enforce expert cache limits.");
+
+        // Only query actual CUDA ranks, after policy checks and the dedicated CPU routes above.
+        if (layers || ranks || device.Contains('+'))
+        {
+            foreach (string key in keys) TextPlacementProbe.RequireCudaKernels(key, cudaRefusal);
+        }
+        else
+        {
+            string primaryKey = BackendFactory.CanonicalDeviceKey(device);
+            MemoryDevices.RequireAllowed(primaryKey, limits);
+            TextPlacementProbe.RequireCudaKernels(primaryKey, cudaRefusal);
+        }
+        return false;
+    }
+
+    /// <summary>These directory executors always replace the slot backend with a CPU backend.
+    /// Validate that route before evicting or reusing a model, even for a slot named after a GPU.</summary>
+    internal static bool ValidateHostRoute(HfCheckpointInfo info, MemoryPolicy limits, string device, string? placement,
+        TextRequest? streamedRequest = null)
+    {
+        bool deepSeek = info.ModelType == DeepSeekV41Config.ModelType;
+        if (!deepSeek && !IsPinnedCpuStream(info) && !IsHy4Flash(info) && !IsQwen4(info) && info.ModelType != MiniMaxM3HfConfigReader.ModelType)
+            return false;
+        if (!limits.AllowsCpuCompute || limits.Mode is not null || limits.SplitMode is not null || limits.SplitRatios is not null
+            || limits.PrimaryDevice is not null || device.Contains('+')
+            || (!limits.AllowsCpuFallback && device != "cpu")
+            || TextPlacementModes.Parse(placement ?? EngineKnobs.TextPlacement.Value) != TextPlacementMode.Auto)
+            throw new NotSupportedException($"The {info.ModelType} directory loader runs only on CPU. The requested placement does not permit that route.");
+        if (deepSeek) DeepSeekV41HostPlanner.DemandSupported(limits);
+        else if (info.ModelType == GlmLoopTextModel.ModelType)
+        {
+            TextRequest text = streamedRequest ?? new TextRequest { Messages = [], IsLoadOnly = true };
+            TextService.RequireGlmLoopRequest(text);
+            GlmLoopHostPlanner.Context.Validate(limits, text);
+        }
+        else if (info.ModelType == Ling33FlashTextModel.ModelType)
+        {
+            TextRequest text = streamedRequest ?? new TextRequest { Messages = [], IsLoadOnly = true };
+            Ling33FlashHostPlanner.Context.Validate(limits, text);
+            if (text.Tools is { Count: > 0 })
+                throw new NotSupportedException("Ling-3.3-flash accepts text only, without tool schemas.");
+        }
+        else if (IsHy4Flash(info) && streamedRequest is not null) Hy4FlashHostPlanner.Context.Validate(limits, streamedRequest);
+        else if (limits.RamLimitBytes.HasValue || limits.RamReserveBytes.HasValue || limits.ExpertCacheRamBytes.HasValue || !limits.AllowsStorage)
+            throw new NotSupportedException($"The {info.ModelType} CPU loader has no profile for enforcing the requested host or storage constraints.");
+        return true;
+    }
+
     /// <summary>The <c>model_type</c> of a Kimi K3.1 checkpoint.</summary>
     internal const string KimiK31ModelType = "kimi_k31";
 
@@ -109,9 +237,13 @@ internal static class HfTextDirectoryLoader
     /// backend; ERNIE-5.5 and Kimi K3.1 run on the backend they are given.</summary>
     /// <exception cref="HartsyInferenceException">The directory's model_type is not supported, it has no usable tokenizer.json, or the checkpoint is invalid.</exception>
     /// <param name="ernie5">ERNIE-5.5 load options in place of <see cref="Ernie5OptionsFor"/>, such as a layer split over several devices.</param>
-    internal static IHostReferenceTextModel LoadHostReference(HfCheckpointInfo info, IBackend backend, Ernie5LoadOptions? ernie5 = null)
+    /// <param name="hy4WorkingSet">Admitted layer-streaming working set in bytes, excluding headroom.</param>
+    internal static IHostReferenceTextModel LoadHostReference(HfCheckpointInfo info, IBackend backend, Ernie5LoadOptions? ernie5 = null,
+        long? hy4WorkingSet = null)
     {
-        RequireSupported(info);
+        RequireSupported(info, hy4WorkingSet is not null);
+        if (IsHy4Flash(info) && hy4WorkingSet is long bytes)
+            return Hy4FlashTextModel.LoadStreamed(backend, info.Root, MaxSequenceTokens, bytes);
         if (string.Equals(info.ModelType, Ernie5Config.ModelType, StringComparison.Ordinal))
             return Ernie5TextModel.Load(backend, info.Root, ernie5 ?? Ernie5OptionsFor(backend.Device));
         return (FindHostReferenceFamily(info) ?? DeepSeekV41Family).Load(info, backend);
@@ -182,12 +314,12 @@ internal static class HfTextDirectoryLoader
 
     /// <summary>Refuses a directory the Text path cannot run for a reason visible without opening a weight (an unsupported model_type, no tokenizer.json), so the caller can do it before it unloads anything.</summary>
     /// <exception cref="HartsyInferenceException">The model_type is not supported or the tokenizer is missing.</exception>
-    internal static void RequireSupported(HfCheckpointInfo info)
+    internal static void RequireSupported(HfCheckpointInfo info, bool streamHy4 = false)
     {
         if (string.Equals(info.ModelType, Ernie5Config.ModelType, StringComparison.Ordinal))
             Ernie5Config.RequireRunnable(info.Root, info.ConfigPath);
         // Refused here, before TextService unloads the model it replaces.
-        FindHostReferenceFamily(info)?.RequireRunnable?.Invoke(info);
+        if (!streamHy4 || !IsHy4Flash(info)) FindHostReferenceFamily(info)?.RequireRunnable?.Invoke(info);
         bool stateful = IsStatefulFamily(info);
         bool miniMax = string.Equals(info.ModelType, MiniMaxM3HfConfigReader.ModelType, StringComparison.Ordinal);
         bool ergo = IsErgo(info);

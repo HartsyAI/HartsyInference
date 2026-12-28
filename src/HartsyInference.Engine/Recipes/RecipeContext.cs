@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Variants;
 
 namespace HartsyInference.Engine.Recipes;
@@ -18,6 +19,9 @@ public sealed record RecipeContext
     /// multi-gigabyte download when the caller goes away (an HTTP client disconnect included). Defaults to
     /// <see cref="CancellationToken.None"/> for the construction paths that have no request behind them.</summary>
     public CancellationToken Cancel { get; init; }
+
+    /// <summary>Fresh process and machine readings for a side model loaded during generation.</summary>
+    internal Func<HostMemoryReading> HostMemoryProbe { get; init; } = HostMemoryReading.Read;
 
     /// <summary>Compute backend the constructed pipeline runs on.</summary>
     public required IBackend Backend { get; init; }
@@ -53,6 +57,10 @@ public sealed record RecipeContext
     /// (<c>ROADMAP.md</c> item 7 tracks generalizing them too). Populated alongside <see cref="DitShardBackend"/>
     /// from the same <c>PlacementConfig.ShardDevices</c> list, so a 2-device config gives both the same information.</summary>
     public IReadOnlyList<IBackend>? DitShardBackends { get; init; }
+
+    /// <summary>Admitted resident block ranges. A profiled executor verifies these against its prepared
+    /// weights before use. Unprofiled requests keep the recipe's original construction-time split.</summary>
+    internal DitStagePlan? DitPlan { get; init; }
 
     /// <summary>Ordered rank backends for context parallelism (the video DiT's token-sequence split); rank 0 is
     /// always <see cref="Backend"/>. Null/empty = no context parallelism. Like <see cref="CfgParallelBackend"/> the

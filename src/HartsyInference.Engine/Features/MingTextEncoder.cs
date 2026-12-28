@@ -3,6 +3,7 @@ using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Utilities;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.LLM.Models.Ming;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -27,6 +28,11 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
     public const string DirectVlmStream = "directvlm";
 
     private static readonly string[] Streams = [ConnectorStream, DirectVlmStream];
+    internal static readonly string[] RequiredInputs =
+    [
+        "query_tokens", "tokenizer_json", "proj_in.weight", "proj_in.bias", "proj_out.weight", "proj_out.bias",
+        "proj_directvlm.0.weight", "proj_directvlm.1.weight", "proj_directvlm.1.bias",
+    ];
     private static readonly string[] CompanionSuffixes = [".weight_scale", ".weight_scale_2", ".scale_weight", ".scale_input", ".input_scale",
         ".comfy_quant", ".weight_s_rel", ".weight_s_channel", ".weight_codebook", ".weight_correction"];
     private readonly MingConditioningEncoder _encoder;
@@ -37,12 +43,16 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
     private int[]? _lastDirectVlmLengths;
     private int _disposed;
 
-    private MingTextEncoder(MingConditioningEncoder encoder, ILlmTokenizer tokenizer, CheckpointSource source, List<Tensor> owned)
+    internal PartialHostAdmission Admission { get; }
+
+    private MingTextEncoder(MingConditioningEncoder encoder, ILlmTokenizer tokenizer, CheckpointSource source, List<Tensor> owned,
+        PartialHostAdmission admission)
     {
         _encoder = encoder;
         _tokenizer = tokenizer;
         _source = source;
         _owned = owned;
+        Admission = admission;
     }
 
     /// <inheritdoc/>
@@ -65,18 +75,25 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
     /// <summary>Opens the Ming-Image text encoder file at <paramref name="path"/> (a Comfy-Org <c>text_encoders/ming_image_0.2_ling_mini_2.0_*.safetensors</c>).</summary>
     /// <exception cref="FileNotFoundException">The file is missing.</exception>
     /// <exception cref="InvalidDataException">A required tensor is missing.</exception>
-    public static MingTextEncoder Load(string path)
+    public static MingTextEncoder Load(string path) => LoadAdmitted(path, new(), HostMemoryReading.Read, CancellationToken.None);
+
+    internal static MingTextEncoder LoadAdmitted(string path, MemoryPolicy memory, Func<HostMemoryReading> probe,
+        CancellationToken cancel)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
+        cancel.ThrowIfCancellationRequested();
         if (!File.Exists(path)) throw new FileNotFoundException("The Ming-Image text encoder file is missing.", path);
-        CheckpointSource source = CheckpointSource.Open(path, OpenOptions);
         List<Tensor> owned = [];
         GenericTransformer? textModel = null, connector = null;
+        CheckpointSource source = CheckpointSource.Open(path, OpenOptions);
         try
         {
+            // Inspect the actual mapped quantization descriptors before the mapper decodes any stacked experts.
+            cancel.ThrowIfCancellationRequested();
+            PartialHostAdmission admission = MingEncoderMemory.Read(source);
+            using MemoryReservation? claim = ReserveHost(admission, memory, probe, cached: false, cancel);
             IReadOnlyDictionary<string, Tensor> w = source.Weights;
-            foreach (string key in new[] { "query_tokens", "tokenizer_json", "proj_in.weight", "proj_in.bias", "proj_out.weight", "proj_out.bias",
-                         "proj_directvlm.0.weight", "proj_directvlm.1.weight", "proj_directvlm.1.bias" })
+            foreach (string key in RequiredInputs)
             {
                 if (!w.ContainsKey(key)) throw new InvalidDataException($"Ming-Image text encoder '{Path.GetFileName(path)}' has no '{key}'.");
             }
@@ -85,14 +102,15 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
 
             // The text decoder: thinker.* mapped to the engine names (W4A8 decoded to int8, expert stacks split), then the headless load.
             TransformerConfig textCfg = BailingMoeV2ConfigFactory.MingImageTextEncoder;
+            cancel.ThrowIfCancellationRequested();
             Dictionary<string, Tensor> text = BailingMoeV2CheckpointMapper.Map(w, textCfg, owned);
-            textModel = new GenericTransformer(textCfg);
-            textModel.LoadWeightsNoLmHead(text, "model");
+            cancel.ThrowIfCancellationRequested();
+            textModel = GenericTransformer.LoadOwnedHeadless(textCfg, text, "model", includeEmbedding: true);
 
             // The connector: Qwen2.5-1.5B, int8 ConvRot per layer, loaded headless under connector.*.
+            cancel.ThrowIfCancellationRequested();
             TransformerConfig connectorCfg = TransformerConfig.Qwen2_5_1_5B with { Bidirectional = true };
-            connector = new GenericTransformer(connectorCfg);
-            connector.LoadWeightsHeadless(connectorWeights, "connector");
+            connector = GenericTransformer.LoadOwnedHeadless(connectorCfg, connectorWeights, "connector", includeEmbedding: false);
 
             MingConditioningEncoder encoder = new(new MingConditioningWeights(
                 textModel, textCfg, connector, connectorCfg,
@@ -102,8 +120,9 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
                 F32(w, "proj_directvlm.0.weight", owned), F32(w, "proj_directvlm.1.weight", owned), F32(w, "proj_directvlm.1.bias", owned)));
 
             ILlmTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(new MemoryStream(w["tokenizer_json"].AsReadOnlySpan<byte>().ToArray()));
+            cancel.ThrowIfCancellationRequested();
             Logs.Info($"[Ming-Image] text encoder {Path.GetFileName(path)}: BailingMoeV2 {textCfg.NumLayers} layers, connector Qwen2.5-1.5B (bidirectional).");
-            return new MingTextEncoder(encoder, tokenizer, source, owned);
+            return new MingTextEncoder(encoder, tokenizer, source, owned, admission);
         }
         catch
         {
@@ -112,6 +131,27 @@ public sealed class MingTextEncoder : INamedConditioningEncoder, IDisposable
             connector?.Dispose();
             foreach (Tensor t in owned) t.Dispose();
             source.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Only the first load allocates the decoded weights. A cached encoder still counts toward a hard limit.</summary>
+    internal static MemoryReservation? ReserveHost(PartialHostAdmission admission, MemoryPolicy memory,
+        Func<HostMemoryReading> probe, bool cached, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (admission.Weights.OwnedBytes == 0) return null;
+        MemoryPolicy budget = RecipeMemoryAdmission.RecipeBudget(memory);
+        MemoryReservation? claim = admission.Reserve(cached ? default : probe(), budget, cancel, cached);
+        try
+        {
+            claim?.RecheckHost(probe, cancel);
+            cancel.ThrowIfCancellationRequested();
+            return claim;
+        }
+        catch
+        {
+            claim?.Dispose();
             throw;
         }
     }

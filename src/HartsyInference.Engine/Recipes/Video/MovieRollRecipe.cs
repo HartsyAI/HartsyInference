@@ -134,6 +134,30 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
         Cfg = null,
     };
 
+    /// <summary>Use the same window, cache and decode geometry for a header forecast and the generation gate.
+    /// This does not establish a complete profile for the optional glyph encoder or the text prompt.</summary>
+    internal (long Denoiser, long Decode) Workspaces(MemoryEstimateRequest request, string? kvSetting)
+    {
+        int frames = Constraints.Frames.Normalize(request.Frames ?? Defaults.Frames)!.Value;
+        int chunks = (frames - 1) / (4 * ChunkFrames);
+        int height = VideoRecipeUtils.SnapToMultiple(request.Height, 16) / 16;
+        int width = VideoRecipeUtils.SnapToMultiple(request.Width, 16) / 16;
+        HunyuanVideo15Config dit = HunyuanVideo15Config.Full;
+        using HunyuanVideo15Vae vae = new(HunyuanVideo15VaeConfig.Default);
+        int latents = SamplerOptions(chunks).OutputLatentFrames;
+        HunyuanVideo15VaeShuffle.RequireFrameAttention(vae.Config.BlockOutChannels[^1], latents, checked(height * width));
+        // At the first recompute the maximum history has been reached. Further chunks repeat
+        // the same window. Bound the schedule allocation even for arbitrarily long previews.
+        int saturated = Math.Max(KvRecomputeThreshold + 1, DenoisingSteps.Length);
+        MovieRollSamplerOptions options = SamplerOptions(Math.Min(saturated, chunks));
+        // Auto can keep F32 on a roomy card. A smaller explicit cap cannot assume it will narrow.
+        DType kv = string.Equals(kvSetting, MovieRollMemoryPlan.KvF16, StringComparison.OrdinalIgnoreCase) ? DType.F16 : DType.F32;
+        MovieRollMemoryPlan.Estimate sampler = MovieRollMemoryPlan.Plan(options, DenoisingSteps.Length, dit.NumBlocks,
+            height, width, dit.HiddenSize, dit.MlpDim, kv);
+        MovieRollDecodePlan decode = MovieRollDecodePlan.For(vae, 0, height, width, latents);
+        return (sampler.HeadroomBytes, decode.MinimumBytes);
+    }
+
     /// <summary>Whether the DiT's block attention may narrow to F16: <c>numerics.movieRollAttentionF16</c> (on by default) on CUDA only. CPU and Vulkan keep the F32 attention whatever the knob says.</summary>
     internal static bool AttentionF16For(bool cuda) => cuda && EngineKnobs.MovieRollAttentionF16.Value;
 
@@ -233,7 +257,10 @@ public sealed class MovieRollRecipe : IVideoRecipe, IVideoDeviceCheck
 
             // The window is one chunk per denoising step (the DMD rollout requires window == len(denoising_step_list)).
             MovieRollPipeline pipeline = new MovieRollPipeline(context.Backend, dit!, vae!,
-                MovieRollSchedule.Distilled(DenoisingSteps, windowSize: DenoisingSteps.Length, TimestepShift));
+                MovieRollSchedule.Distilled(DenoisingSteps, windowSize: DenoisingSteps.Length, TimestepShift))
+            {
+                ConstrainFree = MemoryDeviceInventory.ConstrainFree,
+            };
             Logs.Info($"[MovieRollRecipe] MovieRoll ready (distilled text-to-video) after {Stopwatch.GetElapsedTime(loadStart).TotalSeconds:F1} s.");
             return new MovieRollRecipePipeline(context.Backend, pipeline, dit!, vae!, llama!, qwen, new Qwen2Tokenizer(), glyphFactory, loaders, streamLoader);
         }

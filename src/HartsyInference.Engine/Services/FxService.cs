@@ -4,6 +4,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
 
@@ -139,7 +140,7 @@ public sealed partial class FxService : IFxService
         // stays on the host whichever backend runs.
         IBackend gpu = _engine.Backend;
         return WithCpuFallbackAsync(gpu, _cpuBackend.Value,
-            backend => IsolateVoiceOnAsync(backend, selector, request, realtime, cacheKey, cancel), cancel);
+            backend => IsolateVoiceOnAsync(backend, selector, request, realtime, cacheKey, cancel), cancel, _engine.MemoryPolicy);
     }
 
     private Task<StemsResult> IsolateVoiceOnAsync(IBackend backend, AudioModelSelector selector, FxSeparateRequest request, bool realtime,
@@ -170,7 +171,7 @@ public sealed partial class FxService : IFxService
                 Format = "wav",
                 SampleRate = runner.SampleRate,
             };
-        }, cancel, callerFallsBackFromOutOfVram: HasCpuFallback(backend));
+        }, cancel, callerFallsBackFromOutOfVram: HasCpuFallback(backend, _engine.MemoryPolicy));
     }
 
     private static bool IsMdxSeparator(AudioModelSelector selector, FxSeparateRequest request)
@@ -184,14 +185,16 @@ public sealed partial class FxService : IFxService
     private Task<StemsResult> SeparateVocalsAsync(AudioModelSelector selector, FxSeparateRequest request, CancellationToken cancel)
     {
         RejectDemucsOnlyKnobs(request);
-        return WithCpuFallbackAsync(_engine.Backend, _cpuBackend.Value, backend => SeparateVocalsOnAsync(backend, selector, request, cancel), cancel);
+        return WithCpuFallbackAsync(_engine.Backend, _cpuBackend.Value,
+            backend => SeparateVocalsOnAsync(backend, selector, request, cancel), cancel, _engine.MemoryPolicy);
     }
 
     /// <summary>Runs <paramref name="run"/> on <paramref name="engine"/> when that is CUDA or Vulkan, and on <paramref name="cpu"/> otherwise. A GPU run that still ends
     /// out of video memory after the audio runtime's own retry, wrapped or not, runs again on the CPU. Shared by the Kim_Vocal_2 and voice-isolator routes.</summary>
-    internal static async Task<T> WithCpuFallbackAsync<T>(IBackend engine, IBackend cpu, Func<IBackend, Task<T>> run, CancellationToken cancel)
+    internal static async Task<T> WithCpuFallbackAsync<T>(IBackend engine, IBackend cpu, Func<IBackend, Task<T>> run, CancellationToken cancel,
+        MemoryPolicy? policy = null)
     {
-        if (!HasCpuFallback(engine))
+        if (!engine.Device.IsGpu)
         {
             return await run(cpu).ConfigureAwait(false);
         }
@@ -199,7 +202,7 @@ public sealed partial class FxService : IFxService
         {
             return await run(engine).ConfigureAwait(false);
         }
-        catch (Exception ex) when (AudioRuntime.IsUncancelledOutOfVram(ex, cancel))
+        catch (Exception ex) when (HasCpuFallback(engine, policy) && AudioRuntime.IsUncancelledOutOfVram(ex, cancel))
         {
             Logs.Warning($"[Audio] Not enough video memory on {engine.Device}; running on the CPU instead, which takes far longer.");
             return await run(cpu).ConfigureAwait(false);
@@ -207,7 +210,9 @@ public sealed partial class FxService : IFxService
     }
 
     /// <summary>Whether a run on <paramref name="backend"/> under <see cref="WithCpuFallbackAsync{T}"/> has a CPU run to fall back to.</summary>
-    private static bool HasCpuFallback(IBackend backend) => backend.Device.Type is DeviceType.Cuda or DeviceType.Vulkan;
+    private static bool HasCpuFallback(IBackend backend, MemoryPolicy? policy) =>
+        backend.Device.IsGpu && policy?.AllowFallback != false && policy?.AllowsCpuCompute != false
+        && policy?.AllowsCpuFallback != false && policy?.Mode != "gpu";
 
     private Task<StemsResult> SeparateVocalsOnAsync(IBackend backend, AudioModelSelector selector, FxSeparateRequest request, CancellationToken cancel)
     {
@@ -233,7 +238,7 @@ public sealed partial class FxService : IFxService
                 Format = "wav",
                 SampleRate = runner.SampleRate,
             };
-        }, cancel, callerFallsBackFromOutOfVram: HasCpuFallback(backend));
+        }, cancel, callerFallsBackFromOutOfVram: HasCpuFallback(backend, _engine.MemoryPolicy));
     }
 
     /// <summary>The vocals of <paramref name="audio"/> for the video driving-audio pre-step, in both forms: a 44.1 kHz stereo WAV clip (16-bit PCM) for a soundtrack or a recipe that decodes it, and 16 kHz mono taken from the float stem the way the reference does, for a speech encoder.</summary>

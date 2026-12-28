@@ -332,7 +332,11 @@ public sealed class MeshLifecycleTests : IDisposable
         Assert.Equal(RigKey(rig), MeshService.RunKeyOf("unirig", Spec("unirig", rig), request));
         Assert.Equal(MeshRunCounter.KeyOf("part", Path.GetFullPath(part)), MeshService.RunKeyOf("hunyuan3d-part", Spec("hunyuan3d-part", part), request));
         Assert.Equal(MeshRunCounter.KeyOf("paint", paint), MeshService.RunKeyOf("hunyuan3d-paint21", Spec("hunyuan3d-paint21", paint), request));
-        Assert.Equal(MeshRunCounter.KeyOf("image", rig), MeshService.RunKeyOf("hunyuan3d-turbo", Spec("hunyuan3d-turbo", rig), request));
+        ModelSpec bundled = Spec("hunyuan3d-turbo", rig);
+        ModelSpec flash = bundled with { Catalog = HartsyInference.Engine.Registry.ModelCatalog.Find("hunyuan3d-turbo") };
+        Assert.Equal(MeshRunCounter.KeyOf("image", $"{rig}|hunyuan3d-turbo"), MeshService.RunKeyOf("hunyuan3d-turbo", bundled, request));
+        Assert.Equal(MeshRunCounter.KeyOf("image", $"{rig}|hunyuan3d-turbo-flashvdm"), MeshService.RunKeyOf("hunyuan3d-turbo", flash, request));
+        Assert.NotEqual(MeshService.RunKeyOf("hunyuan3d-fast", Spec("hunyuan3d-fast", rig), request), MeshService.RunKeyOf("hunyuan3d-turbo", flash, request));
         Assert.Equal(MeshRunCounter.KeyOf("scene", $"{rig}|Fixed"), MeshService.RunKeyOf("cola3d", Spec("cola3d", rig), request));
     }
 

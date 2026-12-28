@@ -8,6 +8,15 @@ namespace HartsyInference.Engine.Planning.Memory;
 /// that decision under the tier the generation will actually run with.</remarks>
 public sealed record MemoryFit
 {
+    /// <summary>Executable placement projected for this request.</summary>
+    public Placement.TextPlacement? Placement { get; init; }
+
+    /// <summary>Weight and decode allocations for audio runners with a local checkpoint inventory.</summary>
+    public AudioMemoryPlan? Audio { get; init; }
+
+    /// <summary>Physical device budgets and half-open block ranges when the DiT loader supports header planning.</summary>
+    public DitStagePlan? DitPlan { get; init; }
+
     /// <summary>How the generation fits this device.</summary>
     public required MemoryFitVerdict Verdict { get; init; }
 
@@ -17,6 +26,10 @@ public sealed record MemoryFit
     /// <summary>Usable bytes on this device (total VRAM less the engine's fixed reserve, plus pooled shard devices).
     /// Zero when unknown.</summary>
     public long CapacityBytes { get; init; }
+
+    /// <summary>Budget used for the primary GPU alone, where reported. Zero means the budget is exhausted.
+    /// Null means no separate capacity was established. For a split, inspect the other stage budgets too.</summary>
+    public long? DeviceCapacityBytes { get; init; }
 
     /// <summary>The tier after the request's overrides were applied to the backend's policy.</summary>
     public required VramTier EffectiveTier { get; init; }

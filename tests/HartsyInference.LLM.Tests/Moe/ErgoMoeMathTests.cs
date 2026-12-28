@@ -80,6 +80,36 @@ public sealed class ErgoMoeMathTests
         return t;
     }
 
+    [Theory]
+    [InlineData(ExpertOutputNorm.RmsThenExpertScale)]
+    [InlineData(ExpertOutputNorm.ScaleThenRms)]
+    public void LayerOwnsTwoConvertedNormsAndOneGeneratedVector(ExpertOutputNorm norm)
+    {
+        Dictionary<string, Tensor> weights = Tensors(new Weights(new Random(77)), norm, sharedNorm: true);
+        List<Tensor> owned = [];
+        try
+        {
+            foreach (string key in new[] { $"{P}.mlp.post_expert_norm.weight", $"{P}.mlp.shared_expert.norm.weight" })
+            {
+                using Tensor source = weights[key];
+                weights[key] = source.CastTo(DType.BF16);
+            }
+            MoeFeedForward block = new(Config(norm), Hidden, lowVram: false);
+            block.LoadWeights(weights, P, owned);
+            Assert.Equal(3, owned.Count);
+            Assert.All(owned, tensor =>
+            {
+                Assert.Equal(DType.F32, tensor.DType);
+                Assert.DoesNotContain(tensor, weights.Values);
+            });
+        }
+        finally
+        {
+            foreach (Tensor tensor in owned) tensor.Dispose();
+            foreach (Tensor tensor in weights.Values) tensor.Dispose();
+        }
+    }
+
     private static double Relu2(double v) => v > 0 ? v * v : 0;
 
     private static double[] Rms(double[] v, double[]? weight = null)

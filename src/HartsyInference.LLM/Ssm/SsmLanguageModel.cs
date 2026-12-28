@@ -46,7 +46,8 @@ public sealed class SsmLanguageModel : IDisposable
             "mamba" => MambaModel.Load(path),
             "rwkv7" => Rwkv7Model.Load(path),
             "rwkv6" or "rwkv" => RwkvModel.Load(path),
-            "qwen35" or "qwen35moe" or "sensenova_loop" => Qwen35Model.Load(path, dequantizeToF32: dequantizeToF32),
+            "qwen35" or "qwen35moe" or "sensenova_loop" => Qwen35Model.Load(path, Qwen35Model.MaxAttnSeqLen, dequantizeToF32,
+                backend?.Capabilities.QuantizedTypes),
             _ => throw new NotSupportedException($"'{architecture}' is not a supported SSM architecture."),
         };
         try

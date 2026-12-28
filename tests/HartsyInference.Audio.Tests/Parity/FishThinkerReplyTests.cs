@@ -1,14 +1,21 @@
 using System.Text;
 using HartsyInference.Audio.Models.FishThinker;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Engine.Services;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace HartsyInference.Audio.Tests.Parity;
 
-public sealed class FishThinkerReplyTests
+// The local checkpoint check observes process-wide native and mapping counters.
+[CollectionDefinition(nameof(FishThinkerHostCounters), DisableParallelization = true)]
+public sealed class FishThinkerHostCounters;
+
+[Collection(nameof(FishThinkerHostCounters))]
+public sealed class FishThinkerReplyTests(ITestOutputHelper output)
 {
     internal const string Template = "AB{{ messages[-1].content }}CD";
     private const string Call = "\n<function=lookup>\n<parameter=key>\nblue\n</parameter>\n<parameter=count>\n2\n</parameter>\n</function>\n";
@@ -44,13 +51,22 @@ public sealed class FishThinkerReplyTests
     public void LocalCheckpointOpensAndClosesTwiceWithoutRunningTheFullDecoder()
     {
         using CpuBackend cpu = new();
+        string directory = Environment.GetEnvironmentVariable(LocalThinkerFactAttribute.Variable)!;
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        long native = NativeBuffer.LiveBytes, mapped = MmapHandle.LiveMappedBytes;
         for (int i = 0; i < 2; i++)
         {
-            using FishThinkerReplyService service = FishThinkerReplyService.OpenLocal(cpu, Environment.GetEnvironmentVariable(LocalThinkerFactAttribute.Variable)!, 1);
+            using FishThinkerReplyService service = FishThinkerReplyService.OpenLocal(cpu, directory, 1);
+            long mappedBytes = MmapHandle.LiveMappedBytes - mapped;
+            output.WriteLine($"Open {i + 1} mapped={mappedBytes} native={NativeBuffer.LiveBytes - native}");
+            Assert.True(mappedBytes > 0);
             // The user prefix alone exceeds this context. Fail before the first full-model projection.
             InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => service.Generate([new float[320]], new()));
             Assert.Contains("context is full", error.Message);
             service.Dispose();
+            Assert.Equal(native, NativeBuffer.LiveBytes);
+            Assert.Equal(mapped, MmapHandle.LiveMappedBytes);
             Assert.Throws<ObjectDisposedException>(() => service.Generate([new float[320]], new()));
         }
     }

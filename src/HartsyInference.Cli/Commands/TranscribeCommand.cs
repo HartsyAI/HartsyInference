@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using HartsyInference.Cli.Infra;
+using HartsyInference.Engine.Planning.Memory;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -9,7 +10,7 @@ namespace HartsyInference.Cli.Commands;
 public sealed class TranscribeCommand : Command<TranscribeCommand.Settings>
 {
     /// <summary>Options for <c>hartsy transcribe</c>.</summary>
-    public sealed class Settings : CommandSettings
+    public sealed class Settings : DeviceMemoryCliSettings
     {
         /// <summary>Path to the WAV file to transcribe.</summary>
         [CommandArgument(0, "<audio>")]
@@ -81,7 +82,9 @@ public sealed class TranscribeCommand : Command<TranscribeCommand.Settings>
         // Transcribe models are HF repo ids resolved by the handler, not local paths.
         ModelSpec spec = new ModelSpec { Requested = settings.Model, Modality = Modality.Transcribe, Catalog = ModelCatalog.Find(settings.Model) };
 
+        MemoryPolicy memory = settings.DevicePolicy();
         return CommandRunner.Run(Modality.Transcribe, spec, settings.Audio, parameters, settings.Backend, settings.Quiet,
-            settings.Output, settings.Model, showResponseRule: false);
+            settings.Output, settings.Model, showResponseRule: false,
+            engineOptions: memory == new MemoryPolicy() ? null : new EngineOptions { Memory = memory });
     }
 }

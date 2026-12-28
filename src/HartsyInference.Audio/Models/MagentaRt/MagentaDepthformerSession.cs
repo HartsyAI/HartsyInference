@@ -12,10 +12,11 @@ public sealed class MagentaDepthformerSession : IDisposable
     internal MagentaDepthformerSession(MagentaDepthformerConfig config)
     {
         _config = config;
-        Encoder = new RingKvCache(config.Encoder.Layers, config.Encoder.Heads, config.EncoderPast + 1, config.Encoder.HeadDim);
-        Temporal = new RingKvCache(config.Temporal.Layers, config.Temporal.Heads, config.TemporalPast + 1, config.Temporal.HeadDim);
-        Cross = new RingKvCache(config.Temporal.Layers, config.Temporal.Heads, config.CrossPast + 1, config.Temporal.HeadDim);
-        Depth = new RingKvCache(config.Depth.Layers, config.Depth.Heads, config.Codebooks, config.Depth.HeadDim);
+        WindowSet windows = Windows(config);
+        Encoder = windows.Encoder.Create();
+        Temporal = windows.Temporal.Create();
+        Cross = windows.Cross.Create();
+        Depth = windows.Depth.Create();
         Weighting = BuildWeighting(config.DistanceDropAlpha);
         PreviousFrame = Enumerable.Repeat(config.StartId, config.Codebooks).ToArray();
     }
@@ -58,6 +59,30 @@ public sealed class MagentaDepthformerSession : IDisposable
         Depth.Dispose();
         Weighting.Dispose();
     }
+
+    private readonly record struct Window(MagentaStackSpec Stack, int Capacity)
+    {
+        internal RingKvCache Create() => new(Stack.Layers, Stack.Heads, Capacity, Stack.HeadDim);
+
+        internal long Bytes => checked(2L * sizeof(float) * Stack.Layers * Stack.Heads * Capacity * Stack.HeadDim);
+    }
+
+    private readonly record struct WindowSet(Window Encoder, Window Temporal, Window Cross, Window Depth);
+
+    private static WindowSet Windows(MagentaDepthformerConfig config) =>
+        new(new(config.Encoder, checked(config.EncoderPast + 1)), new(config.Temporal, checked(config.TemporalPast + 1)),
+            new(config.Temporal, checked(config.CrossPast + 1)), new(config.Depth, config.Codebooks));
+
+    /// <summary>Ring tensors have shapes at open. Each layer allocates its full F32 key and value buffers on first append.</summary>
+    internal static long WindowBytes(MagentaDepthformerConfig config)
+    {
+        WindowSet windows = Windows(config);
+        return checked(windows.Encoder.Bytes + windows.Temporal.Bytes + windows.Cross.Bytes + windows.Depth.Bytes);
+    }
+
+    /// <summary>All backends build the distance weights in a full F32 table on the host at stream open.</summary>
+    internal static long GateBytes(MagentaDepthformerConfig config) =>
+        checked((long)config.Temporal.Heads * (config.TemporalPast + 1) * (config.TemporalPast + 1) * sizeof(float));
 
     private DistanceWeightedValues BuildWeighting(float alpha)
     {

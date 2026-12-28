@@ -91,7 +91,9 @@ public sealed class MeshPreparationService : IMeshPreparationService, IDisposabl
                 throw new NotSupportedException(
                     "Preparing an image without alpha needs the BiRefNet matting checkpoint (Vision/BiRefNet-matting/model.safetensors); install it or send an image with alpha.");
             }
-            float[] coverage = matter.Alpha(backend, image.Rgb, image.Width, image.Height);
+            float[] coverage = matter is SerializedMatter shared
+                ? shared.Alpha(backend, image.Rgb, image.Width, image.Height, cancel)
+                : matter.Alpha(backend, image.Rgb, image.Width, image.Height);
             cancel.ThrowIfCancellationRequested();
             source = image with { Alpha = [.. coverage.Select(a => (byte)Math.Clamp((int)MathF.Round(a * 255f), 0, 255))] };
             matted = true;
@@ -179,10 +181,17 @@ public sealed class MeshPreparationService : IMeshPreparationService, IDisposabl
             }
         }
 
-        public float[] Alpha(IBackend backend, ReadOnlySpan<byte> rgb, int width, int height)
+        public float[] Alpha(IBackend backend, ReadOnlySpan<byte> rgb, int width, int height) =>
+            Alpha(backend, rgb, width, height, default);
+
+        internal float[] Alpha(IBackend backend, ReadOnlySpan<byte> rgb, int width, int height, CancellationToken cancel)
         {
             lock (owner._gate)
+            {
+                // Matting must not enqueue unrelated kernels on a stream capturing a shape step.
+                using IDisposable device = MeshDeviceLease.Acquire(backend, cancel);
                 return (owner._matter ??= owner._createMatter()).Alpha(backend, rgb, width, height);
+            }
         }
     }
 }

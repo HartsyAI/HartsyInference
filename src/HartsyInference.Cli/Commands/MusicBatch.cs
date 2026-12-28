@@ -35,11 +35,10 @@ internal static class MusicBatch
         string folder = Path.GetFullPath(string.IsNullOrWhiteSpace(settings.Output) ? Path.Combine(RepoPaths.OutputRoot(), "batch-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)) : settings.Output);
         using CancellationTokenSource cts = new();
         using IDisposable cancelBinding = CommandRunner.BindCancelKey(cts);
-        using InferenceEngine engine = gpu.HasValue || engineOptions is not null
-            ? new InferenceEngine(settings.Backend, gpu ?? 0, engineOptions)
-            : new InferenceEngine(settings.Backend);
         try
         {
+            // The command policy also constrains lines that supply their own memory object.
+            using InferenceEngine engine = CommandRunner.CreateEngine(settings.Backend, gpu, engineOptions);
             MusicRequest defaults = GenerationDispatch.BuildMusicRequest("", parameters);
             IReadOnlyList<MusicBatchSong> songs = MusicBatchFile.Parse(File.ReadAllLines(file), defaults, out IReadOnlyList<string> errors);
             List<string> problems = [.. errors, .. Problems(engine.Music, spec, songs)];

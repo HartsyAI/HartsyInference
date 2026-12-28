@@ -488,6 +488,9 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     /// (e.g. AuraFlow 6.8B) on a single 24 GB card.</remarks>
     public bool CacheWeightCasts { get; set; } = true;
 
+    /// <summary>Maximum extra scratch for the optional grouped cuBLAS path above the per-expert fallback.</summary>
+    public long GroupedExpertScratchLimitBytes { get; set; } = long.MaxValue;
+
     /// <summary>Lazily-initialized FP8 GEMM executor, exposed for diagnostic/benchmarking callers.</summary>
     /// <remarks>Production GEMM dispatch goes through <see cref="MatMul"/> / <see cref="Linear"/>.</remarks>
     public Fp8GemmExecutor Fp8Executor
@@ -8881,12 +8884,18 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         return (cos, sin);
     }
 
+    /// <summary>Whether the CUDA row-gather kernels accept this layout. This check opens no device.
+    /// The selected backend also verifies that the required kernel is present before uploading the table.</summary>
+    public static bool SupportsEmbedRowLayout(DType tableType, int width) =>
+        width > 0 && (tableType == DType.F32 || tableType == DType.F16 || tableType == DType.BF16
+            || (tableType == DType.Q8_0 && width % tableType.BlockElementCount == 0));
+
     /// <inheritdoc/>
     /// <remarks>Q8_0 needs whole 32-value blocks per row and the <c>lm_embed_gather_decode_q8_0</c> entry, which an older PTX lacks.</remarks>
     public bool CanGatherEmbedRow(DType tableType, int width)
     {
-        if (tableType == DType.F32 || tableType == DType.F16 || tableType == DType.BF16) return true;
-        if (tableType != DType.Q8_0 || width % 32 != 0) return false;
+        if (!SupportsEmbedRowLayout(tableType, width)) return false;
+        if (tableType != DType.Q8_0) return true;
         EnsureKernels();
         return _kernels!.HasEmbedGatherQ8_0;
     }
@@ -9809,7 +9818,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         (long free, long total) = CudaMemory.GetMemInfo();
         (long reserved, long used) = GetMemPoolUsage();
-        return new DeviceMemoryUsage(free, total, reserved, used, _transferState.CachedBytes, _transferState.ActivationBytes);
+        return new DeviceMemoryUsage(free, total, reserved, used, _transferState.CachedBytes, _transferState.ActivationBytes)
+        {
+            WeightCastBytes = _transferState.CachedCastBytes,
+        };
     }
 
     /// <summary>Exception filter for a failed preload: logs the weight that failed with the same figures as the trace, then declines, so the
@@ -10050,7 +10062,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         using OpScope _op = EnterOp();
         (long free, long total) = CudaMemory.GetMemInfo();
         (long reserved, long used) = GetMemPoolUsage();
-        return new DeviceMemoryUsage(free, total, reserved, used, _transferState.CachedBytes, _transferState.ActivationBytes);
+        return new DeviceMemoryUsage(free, total, reserved, used, _transferState.CachedBytes, _transferState.ActivationBytes)
+        {
+            WeightCastBytes = _transferState.CachedCastBytes,
+        };
     }
 
     /// <inheritdoc/>

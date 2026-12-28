@@ -3,6 +3,7 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Core.IO;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.HuggingFace;
+using HartsyInference.Engine.Registry;
 using HartsyInference.ModelAssets.PyTorch;
 
 namespace HartsyInference.Engine;
@@ -86,11 +87,23 @@ public static class ModelDownloader
     /// <summary>
     /// The subset of <paramref name="entry"/>'s assets present neither at their catalog path nor, for an entry whose loader reads <see cref="CatalogEntry.LoadsFromFolder"/>, in
     /// <paramref name="checkpointFolder"/> (an existing folder named with <c>--model-path</c>) under the asset's exact file name: such a folder is the install, wherever the catalog would
-    /// have put it. The folder is ignored for every other entry, whose loaders look their side files up under the catalog folders. The match is by the catalog's file name only (no
+    /// have put it. Restore also accepts a transformer file and checks the VAE and positive embedding beside it.
+    /// For folder-based entries the match is by the catalog's file name only (no
     /// <c>.ckpt</c> spelling, no <see cref="ModelAsset.LegacyTargetNames"/>), so a folder of other spellings is still asked about.
     /// </summary>
     public static IReadOnlyList<ModelAsset> MissingAssets(CatalogEntry entry, string? checkpointFolder)
     {
+        if (entry.Modality == Modality.Restore && checkpointFolder is not null && File.Exists(checkpointFolder))
+        {
+            (string? vae, string? embedding) = SeedVr2Files.FindSidecars(entry, checkpointFolder);
+            return entry.Assets.Where(asset => asset.Role switch
+            {
+                "transformer" => false,
+                "vae" => vae is null,
+                "embeddings" => embedding is null,
+                _ => !File.Exists(TargetPath(asset)),
+            }).ToList();
+        }
         string? folder = entry.LoadsFromFolder && checkpointFolder is not null && Directory.Exists(checkpointFolder) ? checkpointFolder : null;
         return SideModels.Selected(entry.Assets)
             .Where(a => !(folder is not null && File.Exists(Path.Combine(folder, a.FileName))) && !File.Exists(TargetPath(a)) && FindRepacked(a) is null)

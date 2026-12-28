@@ -142,6 +142,9 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     /// <summary>True while the background loop is running; goes false cleanly on <see cref="Dispose"/> or if it faults — callers tracking serving health should treat <c>false</c> after successful construction as "this model's chat traffic is dead and won't recover without reloading the model."</summary>
     public bool IsLoopAlive => !_loopTask.IsCompleted;
 
+    /// <summary>Shutdown is irreversible even when the loop outlives the bounded wait.</summary>
+    internal bool IsStopping => Volatile.Read(ref _disposed) != 0;
+
     /// <summary>Sequences decoding now (a snapshot the loop refreshes between rounds).</summary>
     public int ActiveCount => Volatile.Read(ref _activeCount);
 
@@ -760,15 +763,21 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     }
 
     /// <summary>Stops the background loop and fails every request it has not finished: queued requests fail at once, and active sequences fail when the loop exits. Each fails with <see cref="SchedulerStoppedException"/>, so no caller waits on a loop that will not run. Does NOT dispose the <see cref="PagedKvPool"/>: the caller owns it. A pool serves one scheduler at a time, since the pool regrows its buffers without a lock.</summary>
-    public void Dispose()
+    public void Dispose() => TryStop();
+
+    /// <summary>Stops admission and reports whether the owner can now free the pool, weights and backend.</summary>
+    internal bool TryStop()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return !IsLoopAlive;
         _shutdown.Cancel();
         _incoming.Writer.TryComplete();
         FailQueued();
         try { _loopTask.Wait(TimeSpan.FromSeconds(5)); } catch { /* best-effort shutdown */ }
         // Only once the loop has stopped: it still reads the token while it runs.
         if (_loopTask.IsCompleted) _shutdown.Dispose();
+        else _ = _loopTask.ContinueWith(static (_, state) => ((CancellationTokenSource)state!).Dispose(), _shutdown,
+            CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return !IsLoopAlive;
     }
 
     /// <summary>Completes every request still waiting, both submitted and in the admission queue: as cancelled when its own token already fired, else with <see cref="SchedulerStoppedException"/>.</summary>

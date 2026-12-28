@@ -1,6 +1,8 @@
 using System.ComponentModel;
 using System.Globalization;
 using HartsyInference.Cli.Infra;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Vision;
 using HartsyInference.ModelAssets.Checkpoints;
 using Spectre.Console;
@@ -8,25 +10,67 @@ using Spectre.Console.Cli;
 
 namespace HartsyInference.Cli.Commands;
 
-/// <summary>Runs a vision model on an image: CLIP embedding or YOLO detection, chosen by the model id.</summary>
+/// <summary>Runs a vision operation chosen by the model id or the requested mode.</summary>
 public sealed class VisionCommand : Command<VisionCommand.Settings>
 {
     /// <summary>Options for <c>hartsy vision</c>.</summary>
-    public sealed class Settings : CommandSettings
+    public sealed class Settings : DeviceMemoryCliSettings
     {
+        /// <summary>Allow the model to run on the CPU.</summary>
+        [CommandOption("--cpu-compute")]
+        [Description("Allow CPU model execution (auto, on or off).")]
+        public string? CpuCompute { get; init; }
+
+        /// <summary>Allow automatic selection to fall back to CPU.</summary>
+        [CommandOption("--cpu-fallback")]
+        [Description("Allow automatic fallback to CPU (auto, on or off).")]
+        public string? CpuFallback { get; init; }
+
+        /// <summary>Maximum planned host memory for a profiled vision model.</summary>
+        [CommandOption("--ram-limit")]
+        [Description("Maximum planned host memory, e.g. 24GiB. Requires a memory profile for the model.")]
+        public string? RamLimit { get; init; }
+
+        /// <summary>Host memory to keep free during a profiled vision operation.</summary>
+        [CommandOption("--ram-reserve")]
+        [Description("Leave this much host memory free, e.g. 4GiB. Requires a memory profile for the model.")]
+        public string? RamReserve { get; init; }
+
+        /// <summary>Retention after the image or sequence finishes.</summary>
+        [CommandOption("--retention")]
+        [Description("Model retention after the request (auto, keep or unload). Unload requires loader support.")]
+        public string? Retention { get; init; }
+
+        internal MemoryPolicy? Policy()
+        {
+            MemoryPolicy memory = DevicePolicy() with
+            {
+                CpuCompute = CpuCompute,
+                CpuFallback = CpuFallback,
+                RamLimit = RamLimit,
+                RamReserve = RamReserve,
+                Retention = Retention,
+            };
+            return memory == new MemoryPolicy() ? null : memory;
+        }
+
         /// <summary>Path to the input image, or a folder of images for frame and multi-view modes.</summary>
         [CommandArgument(0, "<image>")]
         [Description("Path to the input image, or a folder of .png/.bmp images (sorted by name): the frames for track/interpolate (and metric-depth with --fps), or the views for multi-view depth/metric-depth/geometry.")]
         public string Image { get; init; } = "";
 
-        /// <summary>Model id: clip (embed) or yolo8 / yolo11 (detect).</summary>
+        /// <summary>Model id for the requested vision operation.</summary>
         [CommandOption("-m|--model")]
-        [Description("Model id: clip (embed), yolo8 / yolo11 (detect), depthpro2-s / -b / -l / -h (metric depth; research-only weights), da3-s / da3-b (Depth Anything 3 relative depth and camera pose; a folder of images is one scene), da3-mono-l / da3-metric-l (Depth Anything 3 single-image depth with a sky mask; the metric one needs --focal-px for metres), or birefnet and its other checkpoints, such as birefnet-matting, birefnet-lite and birefnet-v2-dis5k (foreground matte).")]
+        [Description("Model id: clip (embed), dinov2 / dinov3-vitl16 (image-only embed), yolo8 / yolo11 (detect), "
+            + "depthpro2-s / -b / -l / -h (metric depth; research-only weights), da3-s / da3-b "
+            + "(Depth Anything 3 relative depth and camera pose; a folder of images is one scene), da3-mono-l / da3-metric-l "
+            + "(Depth Anything 3 single-image depth with a sky mask; the metric one needs --focal-px for metres), "
+            + "or birefnet and its other checkpoints, such as birefnet-matting, birefnet-lite and birefnet-v2-dis5k (foreground matte).")]
         public string Model { get; init; } = "clip";
 
         /// <summary>Path to the model .safetensors.</summary>
         [CommandOption("--model-path")]
-        [Description("Path to the model .safetensors checkpoint.")]
+        [Description("Path to the model checkpoint, including sam3.pt for text-grounded segmentation on CPU.")]
         public string? ModelPath { get; init; }
 
         /// <summary>Compute backend selector.</summary>
@@ -36,7 +80,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         /// <summary>Detection confidence threshold.</summary>
         [CommandOption("-c|--confidence")]
-        [Description("Detection confidence threshold (YOLO only).")]
+        [Description("Detection or instance confidence threshold, including SAM 3 (default 0.25).")]
         public float Confidence { get; init; } = 0.25f;
 
         /// <summary>Vision operation; inferred from the model id when omitted.</summary>
@@ -96,7 +140,7 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         /// <summary>Text query for open-vocabulary detect/segment (Grounding DINO, CLIPSeg).</summary>
         [CommandOption("-p|--prompt")]
-        [Description("Text query for open-vocabulary detect/segment (e.g. \"a fox\").")]
+        [Description("Text query for open-vocabulary detect/segment (e.g. \"a fox\"). Required for sam3.")]
         public string? Prompt { get; init; }
 
         /// <summary>Directory to save the result text to.</summary>
@@ -121,16 +165,25 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
 
         // A Depth Pro 2 file named by --model-path alone (-m left at its clip default) is a metric-depth request, found by its own tensors.
         string model = settings.Model;
-        bool depthPro2File = !model.Contains("depthpro2", StringComparison.OrdinalIgnoreCase) && IsDepthPro2File(settings.ModelPath);
+        if (model.Equals("clip", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(Path.GetFileName(settings.ModelPath), "sam3.pt", StringComparison.OrdinalIgnoreCase))
+            model = "sam3";
+        bool sam3 = model.Equals("sam3", StringComparison.OrdinalIgnoreCase);
+        bool depthPro2File = !sam3 && !model.Contains("depthpro2", StringComparison.OrdinalIgnoreCase) && IsDepthPro2File(settings.ModelPath);
         if (depthPro2File && string.Equals(model, "clip", StringComparison.OrdinalIgnoreCase))
             model = settings.ModelPath!;
         // A Depth Anything 3 file named by --model-path alone is a depth request, found by its own tensors.
-        bool da3File = !depthPro2File && !model.Contains("da3", StringComparison.OrdinalIgnoreCase) && IsDepthAnything3File(settings.ModelPath);
+        bool da3File = !sam3 && !depthPro2File && !model.Contains("da3", StringComparison.OrdinalIgnoreCase)
+            && IsDepthAnything3File(settings.ModelPath);
         if (da3File && string.Equals(model, "clip", StringComparison.OrdinalIgnoreCase))
             model = settings.ModelPath!;
-        ParamState parameters = new ParamState(Modality.Vision) { Backend = settings.Backend, Model = model, OutputDir = settings.Output };
+        ModelSpec spec = ModelResolver.Resolve(model, settings.ModelPath, Modality.Vision);
+        ParamState parameters = new(Modality.Vision)
+        {
+            Backend = settings.Backend, Model = model, OutputDir = settings.Output, Memory = settings.Policy(),
+        };
         parameters.Put("confidence", settings.Confidence.ToString(CultureInfo.InvariantCulture));
-        parameters.Put("mode", settings.Mode ?? (depthPro2File ? "metric-depth" : da3File ? "depth" : InferMode(model)));
+        parameters.Put("mode", settings.Mode ?? (depthPro2File ? "metric-depth" : da3File ? "depth" : InferMode(model, spec)));
         if (!string.IsNullOrWhiteSpace(settings.Prompt))
         {
             parameters.Put("query", settings.Prompt);
@@ -173,11 +226,11 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
             parameters.Put("unbuffered", "true");
         }
 
-        ModelSpec spec = ModelResolver.Resolve(model, settings.ModelPath, Modality.Vision);
         string label = CommandRunner.ResolveLabel(spec, model);
 
         return CommandRunner.Run(Modality.Vision, spec, settings.Image, parameters, settings.Backend, settings.Quiet,
-            settings.Output, label, showResponseRule: false);
+            settings.Output, label, showResponseRule: false,
+            engineOptions: parameters.Memory is MemoryPolicy memory ? new EngineOptions { Memory = memory } : null);
     }
 
     /// <summary>True when <paramref name="path"/> is an existing file whose tensors are a Depth Pro 2 depth network.</summary>
@@ -193,8 +246,10 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
     }
 
     /// <summary>Picks the operation a model id implies: detect, segment, embed, or one of the single-image annotator modes.</summary>
-    internal static string InferMode(string model)
+    internal static string InferMode(string model, ModelSpec? spec = null)
     {
+        // An unlabelled local path can contain a detector name, e.g. Paint's standalone dino/model.safetensors.
+        if (spec is { Catalog: null } && VisionService.IsDinoImageEncoder(spec)) return "embed";
         string id = model.ToLowerInvariant();
         if (id.Contains("depthpro2") || id.Contains("depth-pro-2"))
         {
@@ -211,6 +266,10 @@ public sealed class VisionCommand : Command<VisionCommand.Settings>
         if (id.Contains("open-vision-banana"))
         {
             return "segment";
+        }
+        if (id.Contains("dinov2") || id.Contains("dinov3"))
+        {
+            return "embed";
         }
         if (id.Contains("clipseg") || id.Contains("sam"))
         {

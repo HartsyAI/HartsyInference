@@ -14,7 +14,7 @@ namespace HartsyInference.Vision.Dinov3;
 /// <c>norm.*</c>), using a preset from <see cref="Dinov2Preset.FromDinov3Weights"/>. F32 weights are borrowed (the loader owns them); a 16-bit
 /// tensor is widened into a copy the encoder owns and frees on the next load or <see cref="Dispose"/>. Input is ImageNet-normalized pixels from
 /// <see cref="Dinov2ImagePreprocessor"/>.</para></summary>
-public sealed class Dinov3VisionEncoder : IDisposable
+public sealed class Dinov3VisionEncoder : IDinoVisionEncoder
 {
     internal const string Family = "DINOv3";
     private const int HeadDim = 64;
@@ -119,10 +119,20 @@ public sealed class Dinov3VisionEncoder : IDisposable
     {
         Tensor h = EncodeBlocks(backend, pixelValues, _layers.Length - 1);
         if (!_preset.HasFinalNorm) return h;
-        Tensor normed = new(h.Shape, DType.F32);
-        backend.LayerNorm(normed, h, _finalLnW!, _finalLnB!, _preset.LayerNormEps);
-        h.Dispose();
-        return normed;
+        using (h)
+        {
+            Tensor normed = new(h.Shape, DType.F32);
+            try
+            {
+                backend.LayerNorm(normed, h, _finalLnW!, _finalLnB!, _preset.LayerNormEps);
+                return normed;
+            }
+            catch
+            {
+                normed.Dispose();
+                throw;
+            }
+        }
     }
 
     /// <summary>The token sequence after blocks <c>0..lastBlock</c>, before the final norm; <paramref name="lastBlock"/> of -1
@@ -234,26 +244,42 @@ public sealed class Dinov3VisionEncoder : IDisposable
         int prefix = 1 + _preset.NumRegisterTokens;
         int seqLen = prefix + numPatches;
 
-        Tensor seq = EmbedTokens(backend, pixelValues, batch, hidden, gridH, gridW, prefix, seqLen);
-        // Without a caller's cache the tables live for this call.
-        using Dinov3RopeCache? ownRope = rope is null ? new Dinov3RopeCache() : null;
-        (Tensor cos, Tensor sin, Tensor? crossCos, Tensor? crossSin) = (rope ?? ownRope!).Get(new Dinov3RopeCache.Key(batch, prefix, gridH, gridW,
-            HeadDim, _preset.RoundRopePeriodsToBf16, _preset.RopeNormalizesByLongSide,
-            crossFrameBlocks.IsEmpty ? null : ring is null ? batch : 0, RopePeriods), rope is null ? null : backend);
-        Tensor h = seq;
+        Tensor h = EmbedTokens(backend, pixelValues, batch, hidden, gridH, gridW, prefix, seqLen);
         bool hIsTap = false;
-        for (int i = 0; i <= lastBlock; i++)
+        try
         {
-            Tensor next = !crossFrameBlocks.Contains(i) ? _layers[i].Forward(backend, h, cos, sin)
-                : ring is null ? JointBlock(backend, _layers[i], h, prefix, crossCos!, crossSin!)
-                : CachedBlock(backend, i, h, prefix, crossCos!, crossSin!, ring);
-            if (prefixResetBlocks.Contains(i)) CrossFrameTokens.RestorePrefix(backend, next, h, prefix);
-            if (!hIsTap) h.Dispose();
-            h = next;
-            hIsTap = taps is not null && tapBlocks.Contains(i);
-            if (hIsTap) taps![i] = h;
+            // Without a caller's cache the tables live for this call.
+            using Dinov3RopeCache? ownRope = rope is null ? new Dinov3RopeCache() : null;
+            (Tensor cos, Tensor sin, Tensor? crossCos, Tensor? crossSin) = (rope ?? ownRope!).Get(new Dinov3RopeCache.Key(batch, prefix, gridH, gridW,
+                HeadDim, _preset.RoundRopePeriodsToBf16, _preset.RopeNormalizesByLongSide,
+                crossFrameBlocks.IsEmpty ? null : ring is null ? batch : 0, RopePeriods), rope is null ? null : backend);
+            for (int i = 0; i <= lastBlock; i++)
+            {
+                Tensor previous = h;
+                bool previousIsTap = hIsTap;
+                h = !crossFrameBlocks.Contains(i) ? _layers[i].Forward(backend, previous, cos, sin)
+                    : ring is null ? JointBlock(backend, _layers[i], previous, prefix, crossCos!, crossSin!)
+                    : CachedBlock(backend, i, previous, prefix, crossCos!, crossSin!, ring);
+                hIsTap = false;
+                try
+                {
+                    if (prefixResetBlocks.Contains(i)) CrossFrameTokens.RestorePrefix(backend, h, previous, prefix);
+                }
+                finally
+                {
+                    if (!previousIsTap) previous.Dispose();
+                }
+                hIsTap = taps is not null && tapBlocks.Contains(i);
+                if (hIsTap) taps![i] = h;
+            }
+            return h;
         }
-        return h;   // with taps, the last block is always tapped: the tensor is in taps and the caller must not dispose it
+        catch
+        {
+            // CollectTaps owns every published tap, including a previous block when the next one failed.
+            if (!hIsTap) h.Dispose();
+            throw;
+        }
     }
 
     // One block over every frame as one sequence; each frame keeps the prefix it went in with.
@@ -264,8 +290,16 @@ public sealed class Dinov3VisionEncoder : IDisposable
         if (frames.Shape[0] == 1)
         {
             Tensor alone = layer.Forward(backend, frames, cos, sin);
-            CrossFrameTokens.RestorePrefix(backend, alone, frames, prefix);
-            return alone;
+            try
+            {
+                CrossFrameTokens.RestorePrefix(backend, alone, frames, prefix);
+                return alone;
+            }
+            catch
+            {
+                alone.Dispose();
+                throw;
+            }
         }
 
         using Tensor joint = CrossFrameTokens.Join(backend, frames, prefix);
@@ -327,8 +361,16 @@ public sealed class Dinov3VisionEncoder : IDisposable
 
         // One op writes the whole output, so a GPU backend allocates it on the device instead of uploading a host buffer first.
         Tensor next = new(frame.Shape, DType.F32);
-        backend.Concat(next, [prefixRows, patchOut], 1);
-        return next;
+        try
+        {
+            backend.Concat(next, [prefixRows, patchOut], 1);
+            return next;
+        }
+        catch
+        {
+            next.Dispose();
+            throw;
+        }
     }
 
     // Patch projection, then [CLS, storage, patches] per batch item. No position embedding is added: RoPE does that in attention. Every step is a

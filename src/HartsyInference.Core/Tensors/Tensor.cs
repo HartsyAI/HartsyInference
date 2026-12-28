@@ -409,6 +409,10 @@ public sealed unsafe class Tensor : IDisposable
     /// <remarks>True even before the lazy host buffer is allocated, since it reflects how the tensor was constructed.</remarks>
     public bool OwnsMemory => _ownsLazy;
 
+    /// <summary>Allocated host storage directly owned by this tensor. Does not fault in lazy
+    /// buffers, synchronize a device binding or credit a view with its parent's storage.</summary>
+    internal long OwnedHostBytes => _ownedBuffer is null || _disposed ? 0 : _byteSize;
+
     /// <summary>True while this tensor owns its memory lazily, no host buffer has ever been allocated for it, and no backend holds a device copy that was written since: nothing has read or
     /// written it anywhere, so its contents are exactly the zeros the first host access would see (<see cref="EnsureHostBuffer"/> zeroes). A tensor last written on ANOTHER backend (a second
     /// device, CFG-parallel, Vulkan) has no host buffer either but carries a pending sync callback or an extra binding: its device copy is the data, so it is not "never materialised" and a

@@ -33,29 +33,50 @@ public static class GenerationDispatch
 
     /// <summary>Checks the request the run will build, before the model is fetched: a modality whose service can refuse a request without a
     /// model throws here, so a refusal costs no download. The other modalities have no pre-check and return.</summary>
-    public static void Validate(IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters)
+    public static void Validate(IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters) =>
+        Validate(engine, spec, prompt, parameters, out _);
+
+    /// <summary>Keep the validated reference recordings and turn files for this one dispatch.</summary>
+    internal static void Validate(IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, out SpeechRequest? speech)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(parameters);
+        speech = null;
         if (spec.Modality == Modality.Music)
         {
             engine.Music.Validate(spec, BuildMusicRequest(prompt, parameters), parameters.GetBool("score-only", false));
         }
+        if (spec.Modality == Modality.LiveMusic)
+        {
+            engine.LiveMusic.Validate(spec, LiveMusicDispatch.Request(prompt, parameters));
+        }
+        if (spec.Modality == Modality.Speech && !parameters.GetBool("duplex", false))
+        {
+            speech = BuildSpeechRequest(prompt, parameters);
+            engine.Speech.Validate(spec, speech);
+        }
+        bool chained = spec.Modality == Modality.Video && parameters.GetStringOrNull("restore") is not null;
+        if ((spec.Modality == Modality.Restore || chained) && engine.Restore is RestoreService restore)
+            restore.ValidateMemory(BuildRestoreRequest(parameters, chained));
     }
 
     /// <summary>Runs one generation for <paramref name="spec"/>.</summary>
     /// <remarks><paramref name="prompt"/> is the text prompt for the generative modalities and an input file path for
     /// transcribe / vision / 3d / world. Frame sequences (video, world) are written under <paramref name="outputDir"/>
     /// as they have no single-file artifact.</remarks>
-    public static async Task<GeneratedArtifact> RunAsync(
+    public static Task<GeneratedArtifact> RunAsync(
         IInferenceEngine engine,
         ModelSpec spec,
         string prompt,
         ParamState parameters,
         string? outputDir,
         bool quiet,
-        CancellationToken cancel)
+        CancellationToken cancel) => RunAsync(engine, spec, prompt, parameters, outputDir, quiet, null, cancel);
+
+    /// <summary>Run with any speech request prepared before model acquisition.</summary>
+    internal static async Task<GeneratedArtifact> RunAsync(IInferenceEngine engine, ModelSpec spec, string prompt,
+        ParamState parameters, string? outputDir, bool quiet, SpeechRequest? speech, CancellationToken cancel)
     {
         ArgumentNullException.ThrowIfNull(engine);
         ArgumentNullException.ThrowIfNull(spec);
@@ -64,7 +85,7 @@ public static class GenerationDispatch
         {
             Modality.Image => await ImageAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
             Modality.Text => await TextAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
-            Modality.Speech => await SpeechAsync(engine, spec, prompt, parameters, cancel).ConfigureAwait(false),
+            Modality.Speech => await SpeechAsync(engine, spec, prompt, parameters, speech, cancel).ConfigureAwait(false),
             Modality.Music => await MusicAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false),
             Modality.Transcribe => await TranscribeAsync(engine, spec, prompt, parameters, cancel).ConfigureAwait(false),
             Modality.Vision => await VisionAsync(engine, spec, prompt, parameters, outputDir, cancel).ConfigureAwait(false),
@@ -274,13 +295,9 @@ public static class GenerationDispatch
         if (stop == StopReason.Cancelled) throw new OperationCanceledException();
     }
 
-    /// <summary>Chat completion through <see cref="ITextService"/>; streams live unless <c>--quiet</c> takes the one-shot path. A streamed reply prints the
-    /// model's reasoning dimmed under a <c>thinking</c> rule, then the answer under an <c>answer</c> rule; <c>--hide-thinking</c> prints the answer only.</summary>
-    private static async Task<GeneratedArtifact> TextAsync(
-        IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
+    /// <summary>Resolve the same conversation, images, template switches and completion budget for planning and generation.</summary>
+    internal static TextRequest BuildTextRequest(ParamState parameters, string prompt, bool returnsSvg)
     {
-        if (parameters.GetBool("realtime", false))
-            return await RealtimeDispatch.RunAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false);
         double? temperature = parameters.GetDoubleOrNull("temperature");
         List<ImageData> images = [];
         if (parameters.GetStringOrNull("image") is { Length: > 0 } imagePaths)
@@ -343,13 +360,26 @@ public static class GenerationDispatch
             WeightPrecision = parameters.GetStringOrNull("precision"),
             AlwaysFreeMemory = parameters.GetBool("always-free-memory", false) ? true : null,
             Placement = parameters.GetStringOrNull("placement"),
+            CacheWeightCasts = parameters.GetBoolOrNull("cache-weight-casts"),
+            Memory = parameters.Memory,
         };
         // A model that writes long replies by nature (image to SVG) fills in its own limit when none is given.
-        bool returnsSvg = TextService.ReturnsSvg(spec.LocalPath);
         int? requestedLimit = RequestedLimit(parameters, forced?.Count ?? 0, returnsSvg);
         if (requestedLimit is int limit)
             request = request with { MaxTokens = limit };
+        return request;
+    }
 
+    /// <summary>Chat completion through <see cref="ITextService"/>; streams live unless <c>--quiet</c> takes the one-shot path. A streamed reply prints the
+    /// model's reasoning dimmed under a <c>thinking</c> rule, then the answer under an <c>answer</c> rule; <c>--hide-thinking</c> prints the answer only.</summary>
+    private static async Task<GeneratedArtifact> TextAsync(
+        IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, bool quiet, CancellationToken cancel)
+    {
+        if (parameters.GetBool("realtime", false))
+            return await RealtimeDispatch.RunAsync(engine, spec, prompt, parameters, quiet, cancel).ConfigureAwait(false);
+        bool returnsSvg = TextService.ReturnsSvg(spec.LocalPath);
+        TextRequest request = BuildTextRequest(parameters, prompt, returnsSvg);
+        string? scoresOut = parameters.GetStringOrNull("scores-out");
         IReadOnlyList<string>? removed = null;
         string? rawText = null;
         StringBuilder text = new StringBuilder();
@@ -428,7 +458,7 @@ public static class GenerationDispatch
             Streamed = !quiet,
             // The reply as the model wrote it goes beside a cleaned one, as <name>.raw.txt.
             Companions = rawText is null ? [] : [("raw.txt", new System.Text.UTF8Encoding(false).GetBytes(rawText))],
-            SlugHint = conversation is not null && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
+            SlugHint = parameters.GetStringOrNull("messages-file") is { Length: > 0 } && prompt.Length == 0 ? Path.GetFileNameWithoutExtension(parameters.Get("messages-file")) : null,
         };
         artifact.Meta["stopped_on"] = stop.ToString().ToLowerInvariant();
         if (removed is { Count: > 0 })
@@ -462,13 +492,32 @@ public static class GenerationDispatch
     /// <remarks>F5-style models also read <c>ref-text</c> alongside <c>reference</c>. Fish Audio Drama 3 reads <c>references</c> and
     /// <c>history</c> turn files (<see cref="SpeechTurnFile"/>) and writes the take's turns to <c>save-turns</c>.</remarks>
     private static async Task<GeneratedArtifact> SpeechAsync(
-        IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, CancellationToken cancel)
+        IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, SpeechRequest? prepared, CancellationToken cancel)
     {
         if (parameters.GetBool("duplex", false))
             return await DuplexDispatch.RunAsync(engine, spec, parameters, cancel).ConfigureAwait(false);
-        double speed = parameters.GetFloat("speed", 1f);
-        SpeechRequest request = new SpeechRequest
+        SpeechRequest request = prepared ?? BuildSpeechRequest(prompt, parameters);
+        AudioResult result = await engine.Speech.SynthesizeAsync(spec, request, cancel).ConfigureAwait(false);
+        GeneratedArtifact artifact = AudioArtifact(result, "speech");
+        if (parameters.GetStringOrNull("save-turns") is { } turnsPath)
         {
+            if (result.Turns is not { Count: > 0 } turns)
+            {
+                throw new InvalidOperationException("--save-turns needs a model that returns its turns (Fish Audio Drama 3).");
+            }
+            SpeechTurnFile.Save(turnsPath, turns);
+            artifact.Meta["turns"] = turnsPath;
+        }
+        return artifact;
+    }
+
+    /// <summary>One speech request mapping for pre-download validation and synthesis.</summary>
+    internal static SpeechRequest BuildSpeechRequest(string prompt, ParamState parameters)
+    {
+        double speed = parameters.GetFloat("speed", 1f);
+        return new SpeechRequest
+        {
+            Memory = parameters.Memory,
             Vram = ParseVramOverrides(parameters),
             Text = prompt,
             Voice = parameters.Get("voice"),
@@ -495,18 +544,6 @@ public static class GenerationDispatch
             MaxTokens = parameters.GetIntOrNull("max-tokens"),
             NormalizeLoudness = parameters.GetBool("no-normalize", false) ? false : null,
         };
-        AudioResult result = await engine.Speech.SynthesizeAsync(spec, request, cancel).ConfigureAwait(false);
-        GeneratedArtifact artifact = AudioArtifact(result, "speech");
-        if (parameters.GetStringOrNull("save-turns") is { } turnsPath)
-        {
-            if (result.Turns is not { Count: > 0 } turns)
-            {
-                throw new InvalidOperationException("--save-turns needs a model that returns its turns (Fish Audio Drama 3).");
-            }
-            SpeechTurnFile.Save(turnsPath, turns);
-            artifact.Meta["turns"] = turnsPath;
-        }
-        return artifact;
     }
 
     /// <summary>The <c>--reasoning-effort</c> value, read by <see cref="EncodeOptions.ParseReasoningEffort"/> as the chat API reads it: an integer in [1, 100], or a
@@ -668,6 +705,7 @@ public static class GenerationDispatch
         return new MusicRequest
         {
             Vram = ParseVramOverrides(parameters),
+            Memory = parameters.Memory,
             Prompt = prompt,
             Genre = parameters.Get("genre"),
             Duration = parameters.GetIntOrNull("duration"),
@@ -841,6 +879,7 @@ public static class GenerationDispatch
         {
             Image = image,
             Mode = visionMode,
+            Memory = parameters.Memory,
             Prompt = parameters.Get("query"),
             Threshold = parameters.GetFloat("confidence", 0.25f),
             TargetWidth = parameters.GetIntOrNull("width"),
@@ -959,6 +998,7 @@ public static class GenerationDispatch
         {
             Images = images,
             Mode = mode,
+            Memory = parameters.Memory,
             Kind = frames ? VisionSequenceKind.Frames : VisionSequenceKind.Views,
             Fps = frames ? parameters.GetDoubleOrNull("fps") : null,
             InterpolationFactor = parameters.GetIntOrNull("factor"),
@@ -1096,12 +1136,9 @@ public static class GenerationDispatch
         if (parameters.GetStringOrNull("restore") is { } restoreModel && frames.Count > 0)
         {
             ModelSpec restoreSpec = ModelResolver.Resolve(restoreModel, null, Modality.Restore);
-            RestoreRequest restoreRequest = new RestoreRequest
+            RestoreRequest restoreRequest = BuildRestoreRequest(parameters, chained: true) with
             {
-                Vram = ParseVramOverrides(parameters),
                 Frames = frames.Select(f => new ImageData { Rgb = f.Rgb, Width = f.Width, Height = f.Height }).ToList(),
-                TargetWidth = parameters.GetIntOrNull("restore-width"),
-                TargetHeight = parameters.GetIntOrNull("restore-height"),
             };
             ConsoleStepProgress? restoreProgress = quiet ? null : new ConsoleStepProgress("restore");
             List<VideoFrame> restored = new List<VideoFrame>();
@@ -1593,6 +1630,27 @@ public static class GenerationDispatch
             ? ["fire", "right", "right", "right", "right", "left", "left", "left", "left"] : ["forward"];
     }
 
+    /// <summary>Keep an omitted restore area unset. A chained restore never inherits generation dimensions or sampling controls.</summary>
+    internal static RestoreRequest BuildRestoreRequest(ParamState parameters, bool chained)
+    {
+        RestoreRequest restore = new()
+        {
+            Memory = parameters.Memory,
+            Vram = ParseVramOverrides(parameters),
+            Device = parameters.GetStringOrNull("restore-device"),
+            TargetWidth = parameters.GetIntOrNull(chained ? "restore-width" : "width"),
+            TargetHeight = parameters.GetIntOrNull(chained ? "restore-height" : "height"),
+        };
+        return chained ? restore : restore with
+        {
+            ClipFrames = parameters.GetIntOrNull("clip-frames"),
+            Overlap = parameters.GetIntOrNull("overlap"),
+            Strength = parameters.GetFloatOrNull("strength"),
+            Fps = parameters.GetDoubleOrNull("fps"),
+            Seed = parameters.GetIntOrNull("seed") is int s and >= 0 ? s : null,
+        };
+    }
+
     /// <summary>Video/image restoration through <see cref="IRestoreService"/>; video inputs are decoded ONCE here (ffmpeg subprocess) so the source fps is known for the MP4 remux.</summary>
     private static async Task<GeneratedArtifact> RestoreAsync(
         IInferenceEngine engine, ModelSpec spec, string prompt, ParamState parameters, string? outputDir,
@@ -1607,18 +1665,7 @@ public static class GenerationDispatch
 
         double sourceFps = 25.0;
         RestoreRequest request;
-        RestoreRequest baseRequest = new RestoreRequest
-        {
-            Vram = ParseVramOverrides(parameters),
-            Device = parameters.GetStringOrNull("restore-device"),
-            TargetWidth = parameters.GetIntOrNull("width"),
-            TargetHeight = parameters.GetIntOrNull("height"),
-            ClipFrames = parameters.GetIntOrNull("clip-frames"),
-            Overlap = parameters.GetIntOrNull("overlap"),
-            Strength = parameters.GetFloatOrNull("strength"),
-            Fps = parameters.GetDoubleOrNull("fps"),
-            Seed = parameters.GetIntOrNull("seed") is int s and >= 0 ? s : null,
-        };
+        RestoreRequest baseRequest = BuildRestoreRequest(parameters, chained: false);
         if (isImage)
         {
             request = baseRequest with { Image = LoadImage(inputPath) };

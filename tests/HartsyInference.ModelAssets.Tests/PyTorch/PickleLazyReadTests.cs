@@ -50,6 +50,21 @@ public sealed class PickleLazyReadTests : IDisposable
     }
 
     [Fact]
+    public void LazyDescriptorsPredictWhichTensorsUseReorderScratch()
+    {
+        using PytorchPickleLoader lazy = new();
+        lazy.OpenLazy(_path);
+        Assert.False(lazy.Descriptors["a.weight"].RequiresReorder);
+        Assert.True(lazy.Descriptors["b"].RequiresReorder);
+        Assert.Empty(lazy.GetAllTensors());
+
+        using PytorchPickleLoader whole = new();
+        whole.Load(_path);
+        foreach ((string name, PytorchTensorDescriptor descriptor) in lazy.Descriptors)
+            Assert.Equal(descriptor.RequiresReorder, whole.Descriptors[name].RequiresReorder);
+    }
+
+    [Fact]
     public void ReadTensor_GivesTheSameValuesInAnyOrderAndForARepeatedTensor()
     {
         using PytorchPickleLoader loader = new();

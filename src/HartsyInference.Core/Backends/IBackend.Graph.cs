@@ -1,5 +1,12 @@
 namespace HartsyInference.Core.Backends;
 
+/// <summary>Identifies a device error specific to graph recording. After aborting capture,
+/// the same uncommitted step can run eagerly. Device faults and allocation failures propagate.</summary>
+public interface IGraphCaptureError
+{
+    bool CanRetryEagerly { get; }
+}
+
 // Backend-agnostic capture and replay of an op sequence as one graph handle.
 public partial interface IBackend
 {

@@ -1,5 +1,6 @@
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Video.Pipelines;
 
 namespace HartsyInference.Engine.Requests;
@@ -47,6 +48,9 @@ public sealed record RestoreRequest
 
     /// <summary>Per-request VRAM lever overrides; null follows the backend's policy.</summary>
     public VramOverrides? Vram { get; init; }
+
+    /// <summary>Device and offload restrictions for this restore. Unset values inherit the engine policy.</summary>
+    public MemoryPolicy? Memory { get; init; }
 
     /// <summary>Per-request engine settings (profile + individual overrides); null keeps the machine's configuration.</summary>
     public RequestSettings? Settings { get; init; }

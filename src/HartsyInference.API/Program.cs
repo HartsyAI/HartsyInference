@@ -9,7 +9,7 @@ public sealed class Program
         builder.Services.AddHartsyInference(options =>
         {
             // Bind from the "HartsyInference" configuration section (appsettings.json / env vars).
-            builder.Configuration.GetSection("HartsyInference").Bind(options);
+            options.BindConfiguration(builder.Configuration.GetSection("HartsyInference"));
         });
 
         WebApplication app = builder.Build();

@@ -180,6 +180,19 @@ public sealed unsafe partial class GenericTransformerModelTests
         return best;
     }
 
+    [Fact]
+    public void TeacherForcingUsesTheSuppliedCountAndSamplingTrimsTheUncommittedScore()
+    {
+        using Fixture f = new(0xA5A5u);
+        TextGenerationPipeline pipeline = new(f.Adapter, new StubTokenizer());
+        GenerationResult forced = pipeline.Generate(Req([1], 65536) with { ForcedTokenIds = [2] });
+        Assert.Equal([2], forced.TokenIds);
+        Assert.Equal(1, Assert.IsType<List<int>>(forced.TokenIds).Capacity);
+        Assert.Equal(2, Assert.Single(forced.TokenScores!).TokenId);
+        GenerationResult scored = pipeline.Generate(Req([1], 1) with { RecordTokenScores = true });
+        Assert.Equal(Assert.Single(scored.TokenIds), Assert.Single(scored.TokenScores!).TokenId);
+    }
+
     [Theory]
     [InlineData(3, 40, 0xA5A5u)]
     public void Pipeline_OverAdapter_MatchesDirectGreedyLoop(int promptLen, int maxTokens, uint seed)

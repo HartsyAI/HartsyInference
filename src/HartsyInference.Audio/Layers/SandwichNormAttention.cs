@@ -80,8 +80,16 @@ internal sealed class SandwichNormAttention
     private Tensor Norm(IBackend backend, Tensor x)
     {
         Tensor normed = new(x.Shape, DType.F32);
-        backend.RmsNorm(normed, x, _w.PreNorm, _eps);
-        return normed;
+        try
+        {
+            backend.RmsNorm(normed, x, _w.PreNorm, _eps);
+            return normed;
+        }
+        catch
+        {
+            normed.Dispose();
+            throw;
+        }
     }
 
     private Tensor Attend(IBackend backend, Tensor x, Tensor normed, RingKvCache cache, int layer, Tensor cos, Tensor sin,
@@ -92,8 +100,16 @@ internal sealed class SandwichNormAttention
         using Tensor projected = new(x.Shape, DType.F32);
         backend.Linear(projected, attended, _w.Output, null);
         Tensor result = new(x.Shape, DType.F32);
-        backend.RmsNormAdd(result, x, projected, _w.PostNorm, _eps);
-        return result;
+        try
+        {
+            backend.RmsNormAdd(result, x, projected, _w.PostNorm, _eps);
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
     }
 
     /// <summary>A head-major <c>[1, heads, 1, headDim]</c> projection, rotated when tables are given. For one step the
@@ -101,9 +117,17 @@ internal sealed class SandwichNormAttention
     private Tensor Project(IBackend backend, Tensor input, Tensor weight, Tensor? cos, Tensor? sin)
     {
         Tensor projected = new(new TensorShape(1, _heads, 1, _headDim), DType.F32);
-        backend.Linear(projected, input, weight, null);
-        if (cos is not null && sin is not null)
-            backend.Rotary(RotaryCall.HeadMajor(projected, cos, sin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf));
-        return projected;
+        try
+        {
+            backend.Linear(projected, input, weight, null);
+            if (cos is not null && sin is not null)
+                backend.Rotary(RotaryCall.HeadMajor(projected, cos, sin, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf));
+            return projected;
+        }
+        catch
+        {
+            projected.Dispose();
+            throw;
+        }
     }
 }

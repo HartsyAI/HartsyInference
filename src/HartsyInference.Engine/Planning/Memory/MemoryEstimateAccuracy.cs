@@ -6,8 +6,8 @@ public enum MemoryEstimateAccuracy
     /// <summary>The family's recipe described its activations with the same formulas its pipeline budgets with.</summary>
     Recipe,
 
-    /// <summary>Weight bytes come from the checkpoint header; activations are a generic pixel-scaled allowance
-    /// because the family has not described its own. Trust the weights, treat the activations as a guess.</summary>
+    /// <summary>Checkpoint weight inventory with a partial estimate. Activations can include a generic
+    /// pixel allowance or a known schedule with some side components still unpriced.</summary>
     HeaderOnly,
 
     /// <summary>The peak is a whole-card figure recorded from a real run of the model at this geometry, not computed. Appended last so the other values keep theirs.</summary>

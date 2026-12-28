@@ -208,8 +208,10 @@ public static class CompatEndpoints
             if (inputs.Count == 0)
                 return HartsyInferenceServiceExtensions.Problem(StatusCodes.Status400BadRequest, "Field 'input' must be non-empty.", "invalid_request_error");
 
+            if (req.Hartsy?.CacheWeightCasts is not null)
+                return HartsyInferenceServiceExtensions.Problem(StatusCodes.Status400BadRequest, "hartsy.cacheWeightCasts requires a chat request.", "invalid_request_error");
             ModelSpec spec = ModelResolver.Resolve(req.Model, modelPathArg: null, Modality.Embedding);
-            EmbeddingRequest embeddingRequest = new EmbeddingRequest { Input = inputs };
+            EmbeddingRequest embeddingRequest = new EmbeddingRequest { Input = inputs, Memory = req.Hartsy?.Memory };
             try
             {
                 EmbeddingResult result = await queue.EnqueueAsync(() => engine.Embeddings.GenerateAsync(spec, embeddingRequest, ct), ct);
@@ -243,8 +245,10 @@ public static class CompatEndpoints
                     $"response_format '{req.ResponseFormat}' is not supported yet — only 'wav' is (the engine always produces a pre-encoded WAV container).", "invalid_request_error");
             }
 
+            if (req.Hartsy?.CacheWeightCasts is not null)
+                return HartsyInferenceServiceExtensions.Problem(StatusCodes.Status400BadRequest, "hartsy.cacheWeightCasts requires a chat request.", "invalid_request_error");
             ModelSpec spec = ModelResolver.Resolve(req.Model, modelPathArg: null, Modality.Speech);
-            SpeechRequest speechRequest = new SpeechRequest { Text = req.Input, Voice = req.Voice, Speed = req.Speed };
+            SpeechRequest speechRequest = new SpeechRequest { Text = req.Input, Voice = req.Voice, Speed = req.Speed, Memory = req.Hartsy?.Memory };
             try
             {
                 AudioResult result = await queue.EnqueueAsync(() => engine.Speech.SynthesizeAsync(spec, speechRequest, ct), ct);
@@ -359,11 +363,14 @@ public static class CompatEndpoints
 
     // Adapter: OpenAI image DTO → the engine's native ImageRequest (carries only the fields OpenAI's schema
     // expresses; LoRA/ControlNet/etc. are native-route-only, per this file's class doc).
-    private static ImageRequest ToImageRequest(ImageGenerationRequest req)
+    internal static ImageRequest ToImageRequest(ImageGenerationRequest req)
     {
+        if (req.Hartsy?.CacheWeightCasts is not null)
+            throw new Microsoft.AspNetCore.Http.BadHttpRequestException("hartsy.cacheWeightCasts requires a chat request.");
         (int? width, int? height) = ParseSize(req.Size);
         return new ImageRequest
         {
+            Memory = req.Hartsy?.Memory,
             Prompt = req.Prompt,
             NegativePrompt = req.NegativePrompt,
             Width = width,
@@ -426,6 +433,8 @@ public static class CompatEndpoints
         ImageBudget imageBudget = new();
         TextRequest request = new TextRequest
         {
+            Memory = req.Hartsy?.Memory,
+            CacheWeightCasts = req.Hartsy?.CacheWeightCasts,
             Messages = [.. req.Messages.Select(m => ToTextMessage(m, imageBudget))],
             Temperature = req.Temperature,
             TopP = req.TopP,

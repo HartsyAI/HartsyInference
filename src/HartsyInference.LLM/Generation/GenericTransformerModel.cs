@@ -10,7 +10,7 @@ namespace HartsyInference.LLM.Generation;
 public sealed class GenericTransformerModel : IGenerationModel, IGraphDecodable
 {
     // Speculative verify batches this many draft tokens per pass; larger only adds rejected work.
-    private const int MaxDraftTokens = 16;
+    internal const int MaxDraftTokens = 16;
 
     private readonly GenericTransformer _transformer;
     private readonly IBackend _backend;

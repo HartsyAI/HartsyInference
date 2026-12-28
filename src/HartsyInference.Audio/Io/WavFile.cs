@@ -248,6 +248,11 @@ public static class WavFile
     public static void Write(Stream stream, IReadOnlyList<float[]> channels, int sampleRate, WavSampleFormat format)
     {
         ArgumentNullException.ThrowIfNull(stream);
+        WriteChannels(stream, channels, FrameCount(channels), sampleRate, format);
+    }
+
+    private static int FrameCount(IReadOnlyList<float[]> channels)
+    {
         ArgumentNullException.ThrowIfNull(channels);
         if (channels.Count == 0)
         {
@@ -256,10 +261,16 @@ public static class WavFile
         int frames = int.MaxValue;
         foreach (float[] channel in channels)
         {
+            ArgumentNullException.ThrowIfNull(channel);
             frames = Math.Min(frames, channel.Length);
         }
+        return frames;
+    }
+
+    private static void WriteChannels(Stream stream, IReadOnlyList<float[]> channels, int frames, int sampleRate, WavSampleFormat format)
+    {
         WriteHeader(stream, channels.Count, frames, sampleRate, format);
-        float[] block = new float[Math.Min(frames, BufferFrames) * channels.Count];
+        float[] block = new float[BlockSamples(frames, channels.Count)];
         byte[] buffer = new byte[block.Length * BytesPerSample(format)];
         for (int start = 0; start < frames; start += BufferFrames)
         {
@@ -280,23 +291,48 @@ public static class WavFile
     /// <summary>Encodes the channels as a WAV in <paramref name="format"/> and returns the bytes.</summary>
     public static byte[] Encode(IReadOnlyList<float[]> channels, int sampleRate, WavSampleFormat format)
     {
-        using MemoryStream stream = new MemoryStream();
-        Write(stream, channels, sampleRate, format);
-        return stream.ToArray();
+        int frames = FrameCount(channels);
+        byte[] bytes = new byte[EncodedLength(frames, channels.Count, format)];
+        using MemoryStream stream = new(bytes, writable: true);
+        WriteChannels(stream, channels, frames, sampleRate, format);
+        return bytes;
+    }
+
+    /// <summary>Payload bytes for the returned WAV and both interleaving buffers, excluding caller-owned channels.</summary>
+    internal static long EncodePeakBytes(long frames, int channels, WavSampleFormat format) =>
+        EncodedLength(frames, channels, format) + (long)BlockSamples(frames, channels) * (sizeof(float) + BytesPerSample(format));
+
+    private static int BlockSamples(long frames, int channels) => checked((int)Math.Min(frames, BufferFrames) * channels);
+
+    private static int EncodedLength(long frames, int channels, WavSampleFormat format)
+    {
+        long length = FileBytes(frames, channels, format);
+        if (length > Array.MaxLength)
+        {
+            throw new ArgumentException($"A {length}-byte WAV exceeds the byte array limit. Use the stream writer instead.");
+        }
+        return (int)length;
     }
 
     /// <summary>The size of the file <see cref="Write(Stream, ReadOnlySpan{float}, int, WavSampleFormat)"/> produces for this much audio.</summary>
-    /// <exception cref="ArgumentException">The file would pass the 4 GB limit of a RIFF container.</exception>
+    /// <exception cref="ArgumentException">The channel count, frame count or file size does not fit the WAV format.</exception>
     public static long FileBytes(long frames, int channels, WavSampleFormat format)
     {
-        long data = frames * channels * BytesPerSample(format);
-        long total = HeaderBytes(format) + data + (data & 1);
-        if (frames < 0 || channels < 1 || total - 8 > uint.MaxValue)
+        int width = BytesPerSample(format);
+        if (channels < 1 || channels > ushort.MaxValue / width)
+        {
+            throw new ArgumentException($"Invalid WAV block alignment for {channels} channels as {format}.", nameof(channels));
+        }
+        int header = HeaderBytes(format);
+        // The RIFF size excludes eight header bytes and includes even-byte padding.
+        long maxData = (uint.MaxValue + 8L - header) & ~1L;
+        if (frames < 0 || frames > maxData / (channels * width))
         {
             throw new ArgumentException(
                 $"{frames} frames of {channels} channel(s) as {format} do not fit in a WAV: the RIFF container is limited to 4 GB.");
         }
-        return total;
+        long data = frames * channels * width;
+        return header + data + (data & 1);
     }
 
     /// <summary>A RIFF chunk with an odd size is followed by one pad byte that the chunk size does not count.</summary>

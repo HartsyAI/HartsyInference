@@ -52,6 +52,9 @@ public static class DeploymentStateMachine
 /// already holds replaces it.</summary>
 public sealed record DeploymentRequest
 {
+    /// <summary>Resource constraints applied to the initial load.</summary>
+    public Planning.Memory.MemoryPolicy? Memory { get; init; }
+
     /// <summary>The caller's name for the deployment.</summary>
     public required string DeploymentId { get; init; }
 

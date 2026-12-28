@@ -29,8 +29,9 @@ internal static class ByteWeightedSplitPlanner
     /// <param name="reserveBytes">Kept free on every device for workspace and the context's activations.</param>
     /// <param name="runtimeBytesPerLayer">Charged to every layer on top of its weights: the KV cache of the admitted context for that layer.</param>
     /// <param name="ratios">An explicit split (tensor-split style) in place of the byte-balanced one; it is still checked for fit.</param>
+    /// <param name="retention">Additional shrink-copy bytes by stage beyond the prefill reserve.</param>
     public static SplitPlan Plan(IReadOnlyList<string> devices, IReadOnlyList<long> freeBytes, IReadOnlyList<long> layerBytes, long headBytes, long reserveBytes,
-        long runtimeBytesPerLayer = 0, IReadOnlyList<float>? ratios = null)
+        long runtimeBytesPerLayer = 0, IReadOnlyList<float>? ratios = null, StageRetention retention = default)
     {
         ArgumentNullException.ThrowIfNull(devices);
         ArgumentNullException.ThrowIfNull(freeBytes);
@@ -42,15 +43,16 @@ internal static class ByteWeightedSplitPlanner
 
         int stages = devices.Count, layers = layerBytes.Count;
         long[] prefix = new long[layers + 1];
-        for (int i = 0; i < layers; i++) prefix[i + 1] = prefix[i] + layerBytes[i] + runtimeBytesPerLayer;
+        for (int i = 0; i < layers; i++) prefix[i + 1] = checked(prefix[i] + layerBytes[i] + runtimeBytesPerLayer);
         long[] budget = new long[stages];
         for (int s = 0; s < stages; s++) budget[s] = Math.Max(0, freeBytes[s] - reserveBytes - (s == stages - 1 ? headBytes : 0));
 
-        int[] cuts = ratios is null ? BalanceByBytes(prefix, budget, stages, layers) : CutsByRatio(prefix, ratios, stages, layers);
+        int[] cuts = ratios is null ? BalanceByBytes(prefix, budget, stages, layers, retention)
+            : CutsByRatio(prefix, ratios, stages, layers);
         List<SplitStage> plan = new(stages);
         for (int s = 0; s < stages; s++)
         {
-            long required = prefix[cuts[s + 1]] - prefix[cuts[s]] + (s == stages - 1 ? headBytes : 0);
+            long required = checked(retention.Interval(prefix, cuts[s], cuts[s + 1]) + (s == stages - 1 ? headBytes : 0));
             // The budget already took the head off the last stage; the requirement here is weights only, so compare like with like.
             long weightsBudget = Math.Max(0, freeBytes[s] - reserveBytes);
             plan.Add(new SplitStage(devices[s], cuts[s], cuts[s + 1], required, weightsBudget));
@@ -63,12 +65,12 @@ internal static class ByteWeightedSplitPlanner
     }
 
     /// <summary>The cut points <c>[0, c1, …, layers]</c> that minimize the largest share of any stage's budget it uses (a stage with no budget is never chosen when another cut exists).</summary>
-    private static int[] BalanceByBytes(long[] prefix, long[] budget, int stages, int layers)
+    private static int[] BalanceByBytes(long[] prefix, long[] budget, int stages, int layers, StageRetention retention)
     {
         const double Infinity = double.PositiveInfinity;
-        double Cost(int stage, int from, int to, long extra)
+        double Cost(int stage, int from, int to)
         {
-            long need = prefix[to] - prefix[from] + extra;
+            long need = retention.Interval(prefix, from, to);
             return budget[stage] <= 0 ? Infinity : (double)need / budget[stage];
         }
         double[,] best = new double[stages + 1, layers + 1];
@@ -82,7 +84,7 @@ internal static class ByteWeightedSplitPlanner
                 for (int k = s - 1; k < j; k++)
                 {
                     if (double.IsInfinity(best[s - 1, k])) continue;
-                    double c = Math.Max(best[s - 1, k], Cost(s - 1, k, j, 0));
+                    double c = Math.Max(best[s - 1, k], Cost(s - 1, k, j));
                     if (c < best[s, j]) { best[s, j] = c; at[s, j] = k; }
                 }
             }

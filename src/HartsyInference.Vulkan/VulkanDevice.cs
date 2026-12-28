@@ -72,6 +72,13 @@ public sealed class VulkanDevice : IDisposable
         return d;
     }
 
+    /// <summary>Use the same ranking as Create without allocating a logical device or command queue.</summary>
+    internal static int RankedOrdinal(VulkanInstance instance)
+    {
+        nint[] devices = instance.EnumeratePhysicalDevices();
+        return Array.IndexOf(devices, PickBest(devices, instance.Handle).Item1);
+    }
+
     private static (nint, VulkanCapabilities, VkPhysicalDeviceMemoryProperties) PickBest(nint[] phys, nint instance)
     {
         nint best = 0;

@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Globalization;
+using HartsyInference.Cli.Infra;
 using HartsyInference.Engine.Requests;
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -10,7 +11,7 @@ namespace HartsyInference.Cli.Commands;
 public sealed class ScoreBudgetCommand : Command<ScoreBudgetCommand.Settings>
 {
     /// <summary>Options for <c>hartsy score budget</c>.</summary>
-    public sealed class Settings : CommandSettings
+    public sealed class Settings : MemoryPlacementCliSettings
     {
         /// <summary>The score file.</summary>
         [CommandArgument(0, "<file>")]
@@ -58,23 +59,29 @@ public sealed class ScoreBudgetCommand : Command<ScoreBudgetCommand.Settings>
         public bool Json { get; init; }
     }
 
+    /// <summary>Use the same request policy for score validation and its token budget.</summary>
+    internal static MusicRequest BuildRequest(Settings settings, string abc) => new()
+    {
+        Prompt = settings.Lyrics,
+        Genre = settings.Genre,
+        Duration = settings.Duration,
+        Yue2Cot = settings.Cot,
+        Yue2Abc = abc,
+        Memory = settings.Policy(),
+    };
+
     /// <inheritdoc/>
     public override int Execute(CommandContext context, Settings settings)
     {
         try
         {
-            MusicRequest request = new MusicRequest
-            {
-                Prompt = settings.Lyrics,
-                Genre = settings.Genre,
-                Duration = settings.Duration,
-                Yue2Cot = settings.Cot,
-                Yue2Abc = Infra.ScoreFiles.Read(settings.File),
-            };
+            MusicRequest request = BuildRequest(settings, Infra.ScoreFiles.Read(settings.File));
             ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.Music);
             using CancellationTokenSource cts = new CancellationTokenSource();
             using IDisposable cancelBinding = CommandRunner.BindCancelKey(cts);
-            using InferenceEngine engine = new InferenceEngine(settings.Backend);
+            (int? gpu, EngineOptions? options) = PlacementCli.Build(settings, settings.Backend, Modality.Music,
+                PlacementCli.TryModelBytes(settings.Model));
+            using InferenceEngine engine = CommandRunner.CreateEngine(settings.Backend, gpu, options);
             // Before the fetch: a request the model cannot run must not cost a download.
             engine.Music.Validate(spec, request, scoreOnly: true);
             using Infra.AcquiredModel acquired = Infra.ModelAcquisition.EnsurePresent(spec);

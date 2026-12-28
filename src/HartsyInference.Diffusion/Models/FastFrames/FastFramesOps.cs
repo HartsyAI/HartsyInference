@@ -8,6 +8,11 @@ namespace HartsyInference.Diffusion.Models.FastFrames;
 /// token tensors, weights in the engine's <c>[out, in]</c> layout, every result a fresh tensor the caller disposes.</summary>
 internal static class FastFramesOps
 {
+    /// <summary>Header-only counterpart to <see cref="CheckpointTensors.Require"/> for configuration detection.</summary>
+    internal static TensorShape RequireShape(IReadOnlyDictionary<string, TensorShape> shapes, string family, string key) =>
+        shapes.TryGetValue(key, out TensorShape shape) ? shape
+            : throw new KeyNotFoundException($"{family} checkpoint has no tensor '{key}'.");
+
     /// <summary><c>x @ w^T + bias</c> for <c>x [S, in]</c> and <c>w [out, in]</c>.</summary>
     public static Tensor Linear(IBackend backend, Tensor x, Tensor weight, Tensor? bias)
     {

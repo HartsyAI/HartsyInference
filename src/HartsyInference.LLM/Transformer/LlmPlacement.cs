@@ -60,9 +60,12 @@ public sealed record LlmPlacement
     public static long DeviceBudget(long free, long total, bool allWeights = false)
     {
         if (free <= 0 || total <= 0) return 0;
-        long headroom = allWeights ? Math.Max(4L << 30, total * 5 / 100) : Math.Max(3L << 30, total * 15 / 100);
-        return Math.Max(free - headroom, 0);
+        return Math.Max(free - DeviceHeadroom(total, allWeights), 0);
     }
+
+    /// <summary>Bytes that a placement must leave outside its resident matrices and cache state.</summary>
+    public static long DeviceHeadroom(long total, bool allWeights) =>
+        allWeights ? Math.Max(4L << 30, total * 5 / 100) : Math.Max(3L << 30, total * 15 / 100);
 
     /// <summary>The backend each layer runs on, in layer order: the stage's backend for every layer in its range.</summary>
     public IBackend[] BackendPerLayer()

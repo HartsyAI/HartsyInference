@@ -26,6 +26,9 @@ public interface IVideoRecipe
     /// nobody has wired reports each configured-but-ignored setting instead of silently doing nothing with it.</summary>
     MemoryCapabilities MemorySupports => MemoryCapabilities.None;
 
+    /// <summary>The memory placements wired by the pipeline that serves this variant.</summary>
+    MemoryCapabilities MemorySupportsFor(ResolvedModelVariant? variant, ModelAssets.Checkpoints.CheckpointHeader? header = null) => MemorySupports;
+
     /// <summary>True when the family refuses the CFG-parallel, DiT-shard and context-parallel placements. The engine refuses them before the
     /// memory report, so a refusing family never reaches the CFG-parallel warning; the recipe re-checks without a warning.</summary>
     bool RefusesUnhonouredPlacements => false;

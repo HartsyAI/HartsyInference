@@ -38,7 +38,15 @@ internal sealed class SandwichNormFeedForward
         using Tensor down = new(x.Shape, DType.F32);
         backend.Linear(down, hidden, _w.Down, _w.DownBias);
         Tensor result = new(x.Shape, DType.F32);
-        backend.RmsNormAdd(result, x, down, _w.PostNorm, _eps);
-        return result;
+        try
+        {
+            backend.RmsNormAdd(result, x, down, _w.PostNorm, _eps);
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
     }
 }

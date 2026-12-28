@@ -10,7 +10,7 @@ namespace HartsyInference.Cli.Commands;
 public sealed class ImageCommand : Command<ImageCommand.Settings>
 {
     /// <summary>Options for <c>hartsy image</c> (inherits the shared multi-GPU placement flags).</summary>
-    public sealed class Settings : PlacementCliSettings
+    public sealed class Settings : MemoryPlacementCliSettings
     {
         /// <summary>The positive prompt.</summary>
         [CommandArgument(0, "<prompt>")]

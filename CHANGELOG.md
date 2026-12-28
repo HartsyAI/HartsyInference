@@ -3,6 +3,30 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.563
+
+- Added model-aware memory planning with GPU selection, RAM and VRAM limits, and CPU and storage offload controls in the engine, CLI and HTTP API.
+
+## alpha.562
+
+- Fixed exact context limits and removed an unused decode pass for CPU streaming in Hy4 Flash, Ling-3.3-flash and GLM-5.4.
+
+## alpha.561
+
+- Added opt-in GLM-5.4 CPU text generation for local MXFP8 checkpoints with a host memory budget and a 512-token limit.
+
+## alpha.560
+
+- Added opt-in Ling-3.3-flash text generation on CPU with streamed layers and routed experts.
+
+## alpha.559
+
+- Added opt-in Hy4.1 Flash text generation on CPU with layer streaming and a host memory budget.
+
+## alpha.558
+
+- Added PixRenderer streaming video rendering from RGB structure frames and text on CUDA.
+
 ## alpha.557
 
 - Added Hy4.1 Flash BF16 and INT4 checkpoint support. The host reference reads selected INT4 experts on demand and still limits models to 1 GiB.

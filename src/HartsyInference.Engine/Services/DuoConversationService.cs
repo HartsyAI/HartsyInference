@@ -9,6 +9,7 @@ using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Features.DuoConversation;
 using HartsyInference.Engine.Features.DuoIntent;
 using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.Models.Qwen3Vl;
@@ -97,6 +98,14 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
         }
         // Resolved before anything loads, through the resolver the CLI and the HTTP open check with, so all three refuse alike.
         DuoSpeechSelection? speech = SpeechSelection(request);
+        // Snapshot caller-owned lists before any await. The Realization's recipe sees neither the
+        // speech pair nor the Intent split, so validate their combined placement before opening either.
+        string[] intentDevicesToOpen = [.. request.IntentExtraDevices];
+        if (engine.MemoryPolicy is { } memory)
+        {
+            PrimaryModelAdmission.Validate(engine, Modality.Video, request: null);
+            (intentDevicesToOpen, speech) = ResolveDevices(engine.ComputeBackend.Device, memory, intentDevicesToOpen, speech);
+        }
 
         VideoRequest video = new()
         {
@@ -116,6 +125,7 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
         {
             // Built first, so a device the machine lacks is refused before anything loads.
             DuoSpeechPlacement? placement = speech is null ? null : PlaceSpeech(speech, owned, slots);
+            ValidateOpenedDevices(slots);
             LeasedVideoRecipe leased = await Task.Run(() => engine.GetOrConstructVideoRecipeLeased(plan.Model,
                 settings.Apply(VideoRequestExecutionBinding.RequireUnchanged(plan, video)), plan, cancel), cancel).ConfigureAwait(false);
             owned.Add(leased.Lease);
@@ -161,13 +171,14 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
             owned.Add(primary);
             slots.Add(primary);
             List<IBackend> extra = [];
-            foreach (string device in request.IntentExtraDevices)
+            foreach (string device in intentDevicesToOpen)
             {
                 IBackend backend = BackendFactory.Create(device);
                 extra.Add(backend);
                 owned.Add(backend);
                 slots.Add(backend);
             }
+            ValidateOpenedDevices(slots);
             // Every device the conversation touches, the recogniser's included: the session releases its parts inside these slots.
             IBackend[] gated = [.. slots];
             IBackend[] intentBackends = [primary, .. extra];
@@ -221,6 +232,57 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
             }
             throw;
         }
+    }
+
+    /// <summary>Resolve the speech ordinals and the Intent's additional devices once, then validate the union.
+    /// An aligner and an Intent stage can violate single-GPU policy even if each would be legal alone.</summary>
+    internal static (string[] Intent, DuoSpeechSelection? Speech) ResolveDevices(DeviceKind primary, MemoryPolicy memory,
+        IReadOnlyList<string> intentDevices, DuoSpeechSelection? speech)
+    {
+        string Resolve(string selector)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(selector);
+            if (!BackendFactory.IsValidSelector(selector))
+                throw new ArgumentException($"Invalid Duo device '{selector}'. Use cpu, cuda:N or vulkan:N.");
+            string kind = BackendFactory.Kind(selector);
+            bool restricted = memory.Devices is not null || !memory.AllowsMultiGpu || memory.Mode == "gpu";
+            if (restricted && (kind == "auto" || kind == "vulkan" && !BackendFactory.HasExplicitOrdinal(selector)))
+                throw new ArgumentException($"Duo device '{selector}' selects a GPU automatically. Name an explicit permitted ordinal.");
+            string selected = BackendFactory.Resolve(selector);
+            if (selected == "cpu" && kind == "auto" && !memory.AllowsCpuFallback)
+                throw new ArgumentException("No GPU is available and CPU fallback is disabled.");
+            // A bare Vulkan selector ranks devices. Preserve that behavior for unrestricted sessions.
+            return selected == "vulkan" && !BackendFactory.HasExplicitOrdinal(selector) ? "vulkan"
+                : BackendFactory.IsDeviceKind(selected) ? $"{selected}:{BackendFactory.ParseOrdinal(selector)}" : selected;
+        }
+
+        string[] intent = [.. intentDevices.Select(Resolve)];
+        List<string> additional = [.. intent];
+        if (speech?.RecognizerDevice is { } device)
+        {
+            string recognizer = Resolve(DuoSpeechSelection.DeviceSelector(device, primary));
+            string? aligner = speech.AlignerDevice is { } second ? Resolve(DuoSpeechSelection.DeviceSelector(second, primary)) : null;
+            additional.Add(recognizer);
+            if (aligner is not null) additional.Add(aligner);
+            speech = speech with { RecognizerDevice = recognizer, AlignerDevice = aligner };
+        }
+        ValidateDevices(primary, memory, additional);
+        return (intent, speech);
+    }
+
+    private void ValidateOpenedDevices(List<IBackend> slots)
+    {
+        if (engine.MemoryPolicy is { } policy)
+            ValidateDevices(slots[0].Device, policy, [.. slots.Skip(1).Select(static backend => backend.Device.ToString())]);
+    }
+
+    private static void ValidateDevices(DeviceKind primary, MemoryPolicy memory, IReadOnlyList<string> additional)
+    {
+        int gpus = MemoryDevices.ValidatePlacement(memory, primary.ToString(), new PlacementConfig { ShardDevices = additional });
+        if (gpus > 0 && memory.ConstrainsVram)
+            throw new NotSupportedException("Live Duo cannot verify VRAM limits or reserves for its speech and Intent devices.");
+        if (!memory.AllowsStorage)
+            throw new NotSupportedException("Live Duo cannot guarantee that all file-backed weights remain in RAM.");
     }
 
     /// <summary>Refuses a conversation the loaded Intent leaves no room for, before the Intent's first forward: with its weights placed, the

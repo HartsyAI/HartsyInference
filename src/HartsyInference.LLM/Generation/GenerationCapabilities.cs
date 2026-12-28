@@ -6,6 +6,9 @@ public sealed record GenerationCapabilities
     /// <summary>Prefill with an embeds override must still receive the token ids (per-layer embedding inputs, Engram).</summary>
     public bool NeedsTokenIdsWithEmbeds { get; init; }
 
+    /// <summary>In eager decode, the final emitted token can be left uncommitted when no cache will survive the call.</summary>
+    internal bool CanSkipFinalForward { get; init; }
+
     /// <summary>Verify-forward plus <see cref="ISequenceState.Truncate"/> rollback is supported, so prompt-lookup speculation may run.</summary>
     public bool SupportsSpeculation { get; init; }
 

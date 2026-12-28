@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 
@@ -10,7 +11,10 @@ public sealed class DeployRequest
     [JsonPropertyName("deployment_id")] public string? DeploymentId { get; set; }
     [JsonPropertyName("model")] public string? Model { get; set; }
 
-    /// <summary>The device to load onto (for example <c>cuda:0</c>). Null uses the engine's primary device; automatic placement is not offered yet.</summary>
+    /// <summary>Memory restrictions for this deployment, subject to server limits.</summary>
+    [JsonPropertyName("memory")] public MemoryPolicy? Memory { get; set; }
+
+    /// <summary>Optional deployment device. The engine chooses when omitted.</summary>
     [JsonPropertyName("device")] public string? Device { get; set; }
 }
 

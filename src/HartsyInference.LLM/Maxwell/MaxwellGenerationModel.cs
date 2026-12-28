@@ -24,13 +24,16 @@ public sealed class MaxwellGenerationModel : HostReplayGenerationModel
     public MaxwellModel Model => _model;
 
     /// <summary>An upper bound on the F32 caches of a sequence of <paramref name="contextTokens"/> tokens: each layer keeps keys, values and indexer
-    /// keys, and the caches grow by doubling but never past the state's capacity, which is at most <see cref="HostReplayGenerationModel.MaxTokens"/>.</summary>
+    /// keys, and the caches grow by doubling but never past the state's capacity, which is at most <see cref="HostReplayGenerationModel.MaxTokens"/>.
+    /// On CPU the dense K/V tensors also occupy host memory and can remain allocated after switching to sparse attention.</summary>
     public override long EstimateSequenceBytes(int contextTokens)
     {
         MaxwellConfig c = _model.Config;
         long rowFloats = 2L * c.NumKeyValueHeads * c.HeadDim + c.Sparse.IndexerHeadDim;
-        long rows = Math.Max(contextTokens, Math.Min(2L * contextTokens, MaxTokens));
-        return rows * c.NumHiddenLayers * rowFloats * sizeof(float);
+        // CPU prefix retention passes the sequence capacity. Doubling can never exceed that capacity.
+        long rows = OutputBackend.Device.IsCpu ? contextTokens : Math.Max(contextTokens, Math.Min(2L * contextTokens, MaxTokens));
+        long denseRows = _model.CpuDenseAttention ? Math.Min(contextTokens, c.Sparse.DenseCausalLimit) : 0;
+        return checked((rows * rowFloats + denseRows * 2 * c.NumKeyValueHeads * c.HeadDim) * c.NumHiddenLayers * sizeof(float));
     }
 
     /// <inheritdoc />
@@ -41,6 +44,9 @@ public sealed class MaxwellGenerationModel : HostReplayGenerationModel
             (ids, hidden) => _model.ForwardHidden(ids, caches, allRows: true).AsSpan().CopyTo(hidden),
             caches.Reset, caches.Dispose);
     }
+
+    /// <inheritdoc />
+    private protected override IDisposable? ReserveProjection(int rows) => _model.ReserveGenerationProjection(rows);
 
     /// <inheritdoc />
     protected override void ProjectRows(ReadOnlySpan<float> hidden, int rows, Span<float> logits) => _model.Logits(hidden, rows).AsSpan().CopyTo(logits);

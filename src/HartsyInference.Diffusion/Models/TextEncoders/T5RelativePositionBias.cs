@@ -2,7 +2,7 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Diffusion.Models.TextEncoders;
 
-/// <summary>Computes T5's learned relative position bias for self-attention. Uses bucketed log-linear distance mapping with a learned [numBuckets, numHeads] lookup table. Computed once (layer 0) and broadcast to all encoder layers.</summary>
+/// <summary>Computes T5's learned relative position bias for self-attention. One instance serves all layers with a shared bias, or one layer with its own table.</summary>
 public sealed unsafe class T5RelativePositionBias(int numBuckets, int maxDistance, int numHeads)
 {
     private readonly int _numBuckets = numBuckets;
@@ -14,7 +14,20 @@ public sealed unsafe class T5RelativePositionBias(int numBuckets, int maxDistanc
 
     /// <summary>Cached bias tensor [1, numHeads, seqLen, seqLen] for the last computed sequence length.</summary>
     private Tensor? _cachedBias;
-    private int _cachedSeqLen;
+
+    private Tensor? CachedFor(int sequenceLength) =>
+        _cachedBias is { } bias && bias.Shape[2] == sequenceLength ? bias : null;
+
+    /// <summary>A replacement is allocated in full before the previous sequence's buffer is released.</summary>
+    internal long MissingBytes(int sequenceLength) => CachedFor(sequenceLength) is null
+        ? checked((long)_numHeads * sequenceLength * sequenceLength * sizeof(float)) : 0;
+
+    /// <summary>Releases the computed bias without touching the checkpoint's learned table.</summary>
+    internal void ReleaseCachedBias()
+    {
+        _cachedBias?.Dispose();
+        _cachedBias = null;
+    }
 
     /// <summary>Loads the relative_attention_bias.weight tensor [numBuckets, numHeads]. Auto-casts to F32 if needed (ComputeBias uses float* directly).</summary>
     public void LoadWeights(Tensor biasTable)
@@ -31,8 +44,8 @@ public sealed unsafe class T5RelativePositionBias(int numBuckets, int maxDistanc
     /// <summary>Computes position bias [1, numHeads, seqLen, seqLen]. Cached for repeated calls with same seqLen.</summary>
     public Tensor ComputeBias(int seqLen)
     {
-        if (_cachedBias is not null && _cachedSeqLen == seqLen)
-            return _cachedBias;
+        if (CachedFor(seqLen) is { } cached)
+            return cached;
 
         if (_biasTable is null)
             throw new InvalidOperationException("Bias table weights not loaded.");
@@ -52,8 +65,25 @@ public sealed unsafe class T5RelativePositionBias(int numBuckets, int maxDistanc
         // Look up bias values: output[h, q, k] = biasTable[bucket[q,k], h]
         TensorShape biasShape = new TensorShape(1, _numHeads, seqLen, seqLen);
         Tensor bias = new Tensor(biasShape, DType.F32);
+        try
+        {
+            FillBias(bias, bucketIndices, seqLen);
+        }
+        catch
+        {
+            bias.Dispose();
+            throw;
+        }
 
-        float* tablePtr = (float*)_biasTable.DataPointer;
+        Tensor? previous = _cachedBias;
+        _cachedBias = bias;
+        previous?.Dispose();
+        return bias;
+    }
+
+    private void FillBias(Tensor bias, int[] bucketIndices, int seqLen)
+    {
+        float* tablePtr = (float*)_biasTable!.DataPointer;
         float* outPtr = (float*)bias.DataPointer;
 
         for (int q = 0; q < seqLen; q++)
@@ -70,12 +100,6 @@ public sealed unsafe class T5RelativePositionBias(int numBuckets, int maxDistanc
                 }
             }
         }
-
-        _cachedBias?.Dispose();
-        _cachedBias = bias;
-        _cachedSeqLen = seqLen;
-
-        return bias;
     }
 
     /// <summary>Computes the relative position bucket index using T5's log-linear bucketing scheme. Matches HuggingFace transformers T5Attention._relative_position_bucket exactly.</summary>

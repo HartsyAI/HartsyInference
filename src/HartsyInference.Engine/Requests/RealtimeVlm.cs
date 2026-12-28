@@ -6,6 +6,18 @@ public sealed record RealtimeVlmRequest
     /// <summary>The device to run on; null uses the engine's primary device.</summary>
     public string? Device { get; init; }
 
+    /// <summary>Restrictions within the server policy. Unload takes effect when the live loop stops.</summary>
+    public Planning.Memory.MemoryPolicy? Memory { get; init; }
+
+    /// <summary>Requested placement, as for <see cref="TextRequest.Placement"/>.</summary>
+    public string? Placement { get; init; }
+
+    /// <summary>Whether to release the model on session close, as for <see cref="TextRequest.AlwaysFreeMemory"/>.</summary>
+    public bool? AlwaysFreeMemory { get; init; }
+
+    /// <summary>Whether to keep cast weights, as for <see cref="TextRequest.CacheWeightCasts"/>.</summary>
+    public bool? CacheWeightCasts { get; init; }
+
     /// <summary>The system prompt; null uses the model's own live-session prompt.</summary>
     public string? SystemPrompt { get; init; }
 
@@ -41,6 +53,14 @@ public sealed record RealtimeVlmRequest
 
     /// <summary>Re-quantizes a checkpoint folder's plain projections on load, as for <see cref="TextRequest.WeightPrecision"/>.</summary>
     public string? WeightPrecision { get; init; }
+
+    /// <summary>Carry the same constraints into cold admission and reuse as for a single turn.</summary>
+    internal TextRequest LoadRequest() => new()
+    {
+        Messages = [], Device = Device, Memory = Memory, Placement = Placement,
+        AlwaysFreeMemory = AlwaysFreeMemory, CacheWeightCasts = CacheWeightCasts,
+        LowVramQuant = LowVramQuant, WeightPrecision = WeightPrecision,
+    };
 }
 
 /// <summary>What a live session reports.</summary>

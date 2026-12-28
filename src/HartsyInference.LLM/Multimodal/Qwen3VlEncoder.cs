@@ -10,7 +10,6 @@ namespace HartsyInference.LLM.Multimodal;
 /// <remarks><b>DeepStack</b> (multi-decoder-layer visual injection) is NOT implemented here: the mmproj this was built against (<c>unsloth/Qwen3.5-0.8B-GGUF</c>) carries no <c>deepstack_{norm,fc1,fc2}</c> merger tensors, so llama.cpp runs it with <c>n_deepstack_layers = 0</c>. If a future mmproj carries those tensors, the encoder must emit the extra streams and the decoder must add them at layers 0..n-1 — see the phased plan.</remarks>
 public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
 {
-    private readonly GgufModelLoader.LoadedGgufModel _handle;
     private readonly IReadOnlyDictionary<string, Tensor> _w;
     private readonly Tensor _patchWSum;   // w0 + w1 (temporal frames summed) → [hidden, 3*patch*patch]
     private readonly Tensor? _patchBias;  // [hidden]
@@ -35,41 +34,48 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
     public int ImageSize => ImageSizeVal;
     public string Family => "qwen3vl";
 
-    private Qwen3VlEncoder(GgufModelLoader.LoadedGgufModel handle, IReadOnlyDictionary<string, Tensor> w,
+    private Qwen3VlEncoder(IReadOnlyDictionary<string, Tensor> w,
         Tensor patchWSum, Tensor? patchBias, Tensor? posEmbd, int posGrid, int hidden, int layers, int heads, int inter,
         int patch, int merge, int image, int projDim, float[] mean, float[] std, float eps)
     {
-        _handle = handle; _w = w; _patchWSum = patchWSum; _patchBias = patchBias; _posEmbd = posEmbd; _posGrid = posGrid;
+        _w = w; _patchWSum = patchWSum; _patchBias = patchBias; _posEmbd = posEmbd; _posGrid = posGrid;
         Hidden = hidden; NumLayers = layers; NumHeads = heads; HeadDim = hidden / heads; Intermediate = inter;
         PatchSize = patch; Merge = merge; ImageSizeVal = image; ProjectionDim = projDim;
         ImageMean = mean; ImageStd = std; Eps = eps <= 0f ? 1e-6f : eps;
         int g = image / patch; TokensPerImage = (g * g) / (merge * merge);
     }
 
-    /// <summary>Copies rows [<paramref name="row0"/>, row0+rows) of a 2D [R,C] tensor into a fresh [rows,C].</summary>
-    private static Tensor SliceRows(Tensor t, int row0, int rows)
+    // GGUF stores the three projections as contiguous row-major blocks already.
+    private static void SplitProjection(Dictionary<string, Tensor> weights, string prefix, string suffix, TensorShape shape)
     {
-        int cols = (int)t.Shape[1];
-        Tensor outp = new(new TensorShape(rows, cols), DType.F32);
-        Buffer.MemoryCopy((float*)t.DataPointer + (long)row0 * cols, (void*)outp.DataPointer,
-            (long)rows * cols * 4, (long)rows * cols * 4);
-        return outp;
+        string key = $"{prefix}.attn_qkv.{suffix}";
+        if (!weights.TryGetValue(key, out Tensor? fused)) return;
+        int count = checked((int)shape.ElementCount);
+        if (fused.DType != DType.F32 || fused.ElementCount != checked(3 * count))
+            throw new InvalidDataException($"{key} must contain three F32 projections of shape {shape}.");
+        const string parts = "qkv";
+        ReadOnlySpan<float> values = fused.AsReadOnlySpan<float>();
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string part = $"{prefix}.attn_{parts[i]}.{suffix}";
+            if (weights.Remove(part, out Tensor? previous)) previous.Dispose();
+            Tensor slice = new(shape, DType.F32);
+            weights.Add(part, slice);
+            values.Slice(i * count, count).CopyTo(slice.AsSpan<float>());
+        }
+        weights.Remove(key);
+        fused.Dispose();
     }
 
-    /// <summary>Copies elements [<paramref name="e0"/>, e0+n) of a rank-1 tensor into a fresh [n].</summary>
-    private static Tensor SliceVec(Tensor t, int e0, int n)
-    {
-        Tensor outp = new(new TensorShape(n), DType.F32);
-        Buffer.MemoryCopy((float*)t.DataPointer + (long)e0, (void*)outp.DataPointer, (long)n * 4, (long)n * 4);
-        return outp;
-    }
-
+    /// <summary>Loads an owned F32 vision tower and closes the source mapping before returning.</summary>
     public static Qwen3VlEncoder Load(string mmprojPath)
     {
         (Dictionary<string, Tensor> w, GgufModelLoader.LoadedGgufModel handle) = GgufModelLoader.LoadDequantized(mmprojPath, DType.F32);
+        Tensor? wSum = null;
         try
         {
             GgufMetadata m = handle.Metadata;
+            handle.Dispose();
             int hidden = (int)m.GetUInt32("clip.vision.embedding_length");
             int layers = (int)m.GetUInt32("clip.vision.block_count");
             int heads = (int)m.GetUInt32("clip.vision.attention.head_count");
@@ -82,24 +88,15 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
             float[] mean = m.GetFloatArray("clip.vision.image_mean") ?? [0.48145467f, 0.45782750f, 0.40821072f];
             float[] std = m.GetFloatArray("clip.vision.image_std") ?? [0.26862955f, 0.26130259f, 0.27577710f];
 
-            // Split the fused per-block QKV ([3*hidden, hidden] post-relabel; bias [3*hidden]) into separate
-            // q/k/v tensors so the block math matches the standard separate-projection path. Concatenation order is
-            // [q | k | v] along the output (row) axis.
+            if (hidden <= 0 || patch <= 0 || heads <= 0 || merge <= 0 || layers < 0 || layers > w.Count)
+                throw new InvalidDataException("Invalid Qwen3-VL projection dimensions.");
+            w.EnsureCapacity(checked(w.Count + layers * 4 + 1));
             for (int i = 0; i < layers; i++)
             {
                 string p = $"v.blk.{i}";
                 if (!w.ContainsKey($"{p}.attn_qkv.weight")) continue;
-                Tensor qkvW = TensorCasts.RelabelRank2Copy(w[$"{p}.attn_qkv.weight"]);   // [3H, H]
-                w[$"{p}.attn_q.weight"] = SliceRows(qkvW, 0, hidden);
-                w[$"{p}.attn_k.weight"] = SliceRows(qkvW, hidden, hidden);
-                w[$"{p}.attn_v.weight"] = SliceRows(qkvW, 2 * hidden, hidden);
-                qkvW.Dispose();
-                if (w.TryGetValue($"{p}.attn_qkv.bias", out Tensor? qkvB))
-                {
-                    w[$"{p}.attn_q.bias"] = SliceVec(qkvB, 0, hidden);
-                    w[$"{p}.attn_k.bias"] = SliceVec(qkvB, hidden, hidden);
-                    w[$"{p}.attn_v.bias"] = SliceVec(qkvB, 2 * hidden, hidden);
-                }
+                SplitProjection(w, p, "weight", new TensorShape(hidden, hidden));
+                SplitProjection(w, p, "bias", new TensorShape(hidden));
             }
 
             // Relabel remaining nn.Linear weights (attn_out, ffn up/down, merger mm.0/mm.2) to [out, in].
@@ -108,29 +105,38 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
                 if (!key.EndsWith(".weight", StringComparison.Ordinal) || w[key].Shape.Rank != 2) continue;
                 if (key.Contains("attn_out") || key.Contains("ffn_up") || key.Contains("ffn_down")
                     || key == "mm.0.weight" || key == "mm.2.weight")
-                    w[key] = TensorCasts.RelabelRank2Copy(w[key]);
+                    w[key] = w[key].IntoShape(new TensorShape(w[key].Shape[1], w[key].Shape[0]));
             }
 
             // Patch embed: two temporal conv frames [hidden,3,patch,patch] → summed [hidden, 3*patch*patch]
             // (a single image duplicates the two temporal frames).
             if (inter <= 0) inter = (int)(w["v.blk.0.ffn_up.weight"].ElementCount / hidden);
-            int pin = 3 * patch * patch;
+            int pin = checked(3 * patch * patch);
             Tensor w0 = w["v.patch_embd.weight"];
             Tensor? w1 = w.TryGetValue("v.patch_embd.weight.1", out Tensor? tw1) ? tw1 : null;
-            Tensor wSum = new(new TensorShape(hidden, pin), DType.F32);
+            int frameElements = checked(hidden * pin);
+            if (w0.DType != DType.F32 || w0.ElementCount != frameElements
+                || w1 is not null && (w1.DType != DType.F32 || w1.ElementCount != frameElements))
+                throw new InvalidDataException("Invalid Qwen3-VL patch embedding.");
+            wSum = new(new TensorShape(hidden, pin), DType.F32);
             float* d = (float*)wSum.DataPointer; float* a = (float*)w0.DataPointer;
             if (w1 is not null) { float* b = (float*)w1.DataPointer; for (long i = 0; i < (long)hidden * pin; i++) d[i] = a[i] + b[i]; }
-            else new ReadOnlySpan<float>(a, hidden * pin).CopyTo(new Span<float>(d, hidden * pin));
+            else new ReadOnlySpan<float>(a, frameElements).CopyTo(new Span<float>(d, frameElements));
             Tensor? patchBias = w.TryGetValue("v.patch_embd.bias", out Tensor? pb) ? pb : null;
 
             // Learned absolute position embedding: [P, hidden] over a √P×√P grid, bilinearly interpolated per image.
             Tensor? posEmbd = w.TryGetValue("v.position_embd.weight", out Tensor? pe) ? pe : null;
             int posGrid = posEmbd is not null ? PositionGrid(posEmbd.ElementCount, hidden) : 0;
 
-            return new Qwen3VlEncoder(handle, w, wSum, patchBias, posEmbd, posGrid,
+            return new Qwen3VlEncoder(w, wSum, patchBias, posEmbd, posGrid,
                 hidden, layers, heads, inter, patch, merge, image, projDim, mean, std, eps);
         }
-        catch { handle.Dispose(); throw; }
+        catch
+        {
+            wSum?.Dispose();
+            foreach (Tensor tensor in w.Values) tensor.Dispose();
+            throw;
+        }
     }
 
     /// <summary>The side of the learned square position grid: the table holds <c>side² · hidden</c> values. The GGUF keeps it in ggml order
@@ -146,8 +152,7 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
     }
 
     /// <summary>The tensors <see cref="Encode"/> reads on a backend, for a caller that places the tower on a device and frees it: the summed
-    /// patch embedding and every block, norm and merger tensor. The fused QKV they were split from, the two patch frames and the position
-    /// table (read on the host) are left out.</summary>
+    /// patch embedding and every block, norm and merger tensor. The two patch frames and the position table stay on the host.</summary>
     public IEnumerable<Tensor> DeviceWeights
     {
         get
@@ -205,6 +210,33 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxPixels);
         using GgufLoader header = new();
         header.Load(mmprojPath);
+        return Profile(header).DeviceBytes(maxPixels);
+    }
+
+    /// <summary>Owned F32 storage and extra split scratch above the retained size, excluding the source mapping.</summary>
+    internal static (long Owned, long Temporary) HostProfile(GgufLoader header)
+    {
+        checked
+        {
+            long copied = 0, largestSplit = 0;
+            long patch = header.Metadata.GetUInt32("clip.vision.patch_size");
+            long sum = header.Metadata.GetUInt32("clip.vision.embedding_length") * 3L * patch * patch * sizeof(float);
+            foreach (GgufTensorDescriptor d in header.Descriptors.Values)
+            {
+                // LoadDequantized also owns copies of tensors stored as F32.
+                long bytes = d.Shape.ElementCount * sizeof(float);
+                copied += bytes;
+                if (d.Name.EndsWith(".attn_qkv.weight", StringComparison.Ordinal))
+                    largestSplit = Math.Max(largestSplit, bytes);
+            }
+            // Each split replaces its fused source before the next split or patch sum is built.
+            return (copied + sum, Math.Max(0, largestSplit - sum));
+        }
+    }
+
+    /// <summary>Reads the persistent and pixel-dependent parts of the vision estimate from an open projector.</summary>
+    public static Qwen3VlMemory Profile(GgufLoader header)
+    {
         long weights = 0;
         GgufMetadata m = header.Metadata;
         // The tensors DeviceWeights yields: the two patch frames upload as one summed [hidden, 3 * patch * patch] matrix, and the position table stays on the host.
@@ -216,13 +248,8 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
         }
         long patchSide = Math.Max(1u, m.GetUInt32("clip.vision.patch_size", 16u));
         weights += m.GetUInt32("clip.vision.embedding_length") * 3 * patchSide * patchSide * sizeof(float);
-        long patch = Math.Max(1u, m.GetUInt32("clip.vision.patch_size", 16u)), heads = m.GetUInt32("clip.vision.attention.head_count");
-        long hidden = m.GetUInt32("clip.vision.embedding_length"), inter = m.GetUInt32("clip.vision.feed_forward_length");
-        long merge = m.GetUInt32("clip.vision.spatial_merge_size", 2u);
-        long np = maxPixels / (patch * patch);
-        // The scores of every head plus the additive mask, and a dozen [np, width] buffers alive in one block.
-        long activations = (heads + 1) * np * np * sizeof(float) + 12 * np * Math.Max(inter, hidden * merge * merge) * sizeof(float);
-        return weights + activations;
+        return new Qwen3VlMemory(weights, checked((int)patchSide), checked((int)m.GetUInt32("clip.vision.spatial_merge_size", 2u)),
+            m.GetUInt32("clip.vision.attention.head_count"), m.GetUInt32("clip.vision.embedding_length"), m.GetUInt32("clip.vision.feed_forward_length"));
     }
 
     /// <summary>Largest patch count <see cref="Encode"/> accepts. Full attention allocates an <c>[np, np]</c> F32 mask, so 8192 patches is a 256 MiB
@@ -390,6 +417,6 @@ public sealed unsafe class Qwen3VlEncoder : IVlmImageEncoder
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _patchWSum.Dispose();
-        _handle.Dispose();
+        foreach (Tensor tensor in _w.Values) tensor.Dispose();
     }
 }

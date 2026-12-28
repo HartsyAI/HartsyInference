@@ -91,6 +91,12 @@ public sealed unsafe class IdolImageTo3DPipeline
     private readonly string _directory;
     private readonly IForegroundMatter? _matter;
     private readonly Func<string, Flux2VaeEncoderHandle> _loadVae;
+
+    /// <summary>Retire the encoder's pending weight claim once its host copies exist.</summary>
+    internal Action? OnDinoLoaded { get; init; }
+
+    /// <summary>Check current room after opening the VAE and before allocating its input and scratch.</summary>
+    internal Action? OnVaeLoaded { get; init; }
     private readonly DType _blockDType;
 
     /// <param name="backend">Runs every stage.</param>
@@ -188,6 +194,7 @@ public sealed unsafe class IdolImageTo3DPipeline
         Tensor feature1;
         using (Dinov3ImageConditioner dino = Dinov3ImageConditioner.Load(dinoPath, IdolImageProcessor.Size))
         {
+            OnDinoLoaded?.Invoke();
             _backend.PreloadWeights(dino.EnumerateWeights());
             try
             {
@@ -205,6 +212,7 @@ public sealed unsafe class IdolImageTo3DPipeline
         try
         {
             using Flux2VaeEncoderHandle vae = _loadVae(Path.Combine(_directory, VaeFile));
+            OnVaeLoaded?.Invoke();
             // The encoder's weights stay where the encoder put them; a request releases them with the handle.
             Tensor feature2 = IdolConditioner.VaeTokens(_backend, vae.Encoder, vae.BnMean, vae.BnVar, prepared);
             _ = feature2.DataPointer;

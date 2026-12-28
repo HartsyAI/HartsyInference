@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Transformer;
 using Xunit;
@@ -29,6 +30,21 @@ public sealed class Qwen4MappedWeightsTests
         float[] logits = mapped.Logits(ids);
         Qwen4EngineParityTests.AssertClose($"{fixture} mapped logits", Qwen4EngineParityTests.ReadExpected(dir, "logits"), logits);
         Qwen4EngineParityTests.AssertClose($"{fixture} mapped vs F32 logits", reference.Logits(ids), logits);
+    }
+
+    [Fact]
+    public void PreloadAndExecutionShareBothF32RouterCopies()
+    {
+        using IBackend backend = new CpuBackend();
+        using Qwen4Model model = Qwen4Model.LoadMapped(Path.Combine(Root, "tiny_ple", "model"), backend);
+        for (int layer = 0; layer < model.Config.NumLayers; layer++)
+        {
+            Tensor[] dense = [.. model.MoeBlock(layer)!.EnumerateDenseWeights()];
+            HashSet<Tensor> planned = [.. model.EnumerateStageDenseGroups(layer, layer + 1, last: false).SelectMany(group => group)];
+            Assert.Equal(DType.F32, dense[0].DType);
+            Assert.Equal(DType.F32, dense[^1].DType);
+            Assert.All(dense, tensor => Assert.Contains(tensor, planned));
+        }
     }
 
     [Fact]

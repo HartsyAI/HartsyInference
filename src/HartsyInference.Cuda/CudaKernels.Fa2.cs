@@ -3,6 +3,10 @@ namespace HartsyInference.Cuda;
 // Causal grouped-query FlashAttention-2 for LLM prefill (Kernels/lm/flash_attn_causal_f16.cu): F16 tensor cores, F32 accumulation.
 public sealed partial class CudaKernels
 {
+    private const string Fa2CausalKernel = "flash_attn_causal_f16";
+    private const string KvScatterF16Kernel = "kv_scatter_f16";
+    private const string DecodeGqaKernel = "flash_attn_decode_gqa";
+
     private CudaModule? _fa2Module, _decodeGqaModule, _decodeGqaPagedModule, _decodeLengthsModule, _decodeMergeModule, _kvScatterF16Module, _normFastModule;
     private readonly nint[] _normFast = new nint[6], _addNormFast = new nint[6];   // index log2(K): K = 2, 4, 8, 16, 32 -> 1..5
 
@@ -80,11 +84,17 @@ public sealed partial class CudaKernels
     /// <summary>True when flash_attn_causal_f16.ptx loaded and the device has the m16n8k16 F16 tensor-core instruction (sm_80 and later).</summary>
     public bool HasFa2Causal => _fa2D128 != 0 && _fa2D64 != 0 && _kvToF16 != 0 && CudaArch.HasMmaK16(Sm);
 
+    /// <summary>Checks the three PTX targets required for F16 KV without creating a CUDA context.</summary>
+    internal static bool HasF16KvModules(string directory, int sm) =>
+        EligiblePtxPath(directory, Fa2CausalKernel, sm) is not null
+        && EligiblePtxPath(directory, KvScatterF16Kernel, sm) is not null
+        && EligiblePtxPath(directory, DecodeGqaKernel, sm) is not null;
+
     private void LoadFa2Kernels()
     {
         // Each module gates on its own load. A missing FA2 module (sm_80-only, so no Turing build) must not skip the modules
         // below it, which Turing runs and the F16 KV cache and cuDNN rows depend on.
-        string path = Ptx("flash_attn_causal_f16");
+        string path = Ptx(Fa2CausalKernel);
         if (CanLoad(path))
         {
             _fa2Module = LoadOwnedModule(path);
@@ -92,7 +102,7 @@ public sealed partial class CudaKernels
             _fa2D64 = _fa2Module.GetFunction("lm_fa2_causal_d64");
             _kvToF16 = _fa2Module.GetFunction("lm_kv_to_f16");
         }
-        string scatter = Ptx("kv_scatter_f16");
+        string scatter = Ptx(KvScatterF16Kernel);
         if (CanLoad(scatter))
         {
             _kvScatterF16Module = LoadOwnedModule(scatter);
@@ -114,7 +124,7 @@ public sealed partial class CudaKernels
                 _addNormFast[log] = _normFastModule.GetFunction($"lm_add_rmsnorm_q8_1_fast_k{1 << log}");
             }
         }
-        string decode = Ptx("flash_attn_decode_gqa");
+        string decode = Ptx(DecodeGqaKernel);
         if (CanLoad(decode))
         {
             _decodeGqaModule = LoadOwnedModule(decode);

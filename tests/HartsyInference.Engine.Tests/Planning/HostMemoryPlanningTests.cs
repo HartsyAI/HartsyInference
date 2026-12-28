@@ -2,6 +2,10 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers;
+using HartsyInference.Diffusion.Models.TextEncoders;
+using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Diffusion.Pipelines.MovieRoll;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
@@ -26,6 +30,146 @@ public sealed class HostMemoryPlanningTests : IDisposable
         .With(EngineKnobs.ModelsRoot, Path.Combine(Path.GetTempPath(), "host-memory-no-models")).Push();
 
     public HostMemoryPlanningTests() => Directory.CreateDirectory(_dir);
+
+    [Theory]
+    [InlineData(1, 1, "auto")]
+    [InlineData(81, 5, "auto")]
+    [InlineData(81, 5, "f16")]
+    [InlineData(816, 51, "f32")]
+    public void MovieRollPreviewAndCapUseTheActualRollingWindowAndEmittedFrames(int requested, int chunks, string storage)
+    {
+        using IDisposable knobs = KnobProfile.Create("movie-roll-profile").With(EngineKnobs.MovieRollKv, storage).Push();
+        ModelSpec spec = new() { Requested = "movieroll", Modality = Modality.Video, LocalPath = WriteTinyTransformer(DType.BF16, out _) };
+        CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(spec);
+        MemoryEstimate forecast = profile.Estimate(new(865, 481, requested), static _ => true);
+        Assert.Equal(MemoryEstimateAccuracy.HeaderOnly, forecast.Accuracy);
+        MemoryPhase denoiser = forecast.Phases.Single(static p => p.Component == MemoryComponent.Denoiser);
+        MemoryPhase decoder = forecast.Phases.Single(static p => p.Component == MemoryComponent.Vae);
+        HunyuanVideo15Config dit = HunyuanVideo15Config.Full;
+        MovieRollSamplerOptions options = MovieRollRecipe.SamplerOptions(chunks);
+        MovieRollMemoryPlan.Estimate actual = MovieRollMemoryPlan.Plan(options, MovieRollRecipe.DenoisingSteps.Length, dit.NumBlocks,
+            30, 54, dit.HiddenSize, dit.MlpDim, storage == "f16" ? DType.F16 : DType.F32);
+        Assert.Equal(actual.HeadroomBytes, denoiser.ActivationBytes);
+        using HunyuanVideo15Vae vae = new(HunyuanVideo15VaeConfig.Default);
+        Assert.Equal(MovieRollDecodePlan.For(vae, 0, 30, 54, options.OutputLatentFrames).MinimumBytes, decoder.ActivationBytes);
+        if (chunks == 5 && storage == "auto")
+        {
+            Assert.True(actual.KvBytes > 13 * GiB);
+            long cap = denoiser.ResidentBytes - 1;
+            MemoryPolicy memory = new() { VramLimit = FormattableString.Invariant($"{cap}") };
+            OutOfVramException error = Assert.Throws<OutOfVramException>(() =>
+                RecipeMemoryAdmission.DeviceClaimBytes(forecast, VramPolicy.For(VramTier.Auto), memory, streamed: false, cap));
+            Assert.True(error.RequestedBytes > cap);
+        }
+    }
+
+    [Fact]
+    public void MovieRollRechecksBothSidecarStampsAndOnlyUploadsTheF32Decoder()
+    {
+        string root = Path.Combine(_dir, "movie-assets");
+        using IDisposable knobs = KnobProfile.Create("movie-roll-sidecars").With(EngineKnobs.ModelsRoot, root)
+            .With(EngineKnobs.SideModelAutofetch, false).Push();
+        ModelSpec spec = new() { Requested = "movieroll", Modality = Modality.Video, LocalPath = WriteTinyTransformer(DType.BF16, out _) };
+        string path = ModelDownloader.TargetPath(SideModels.MovieRollVae);
+        string text = ModelDownloader.TargetPath(SideModels.Qwen25Vl7BHunyuan);
+        Assert.StartsWith(root, path);
+        Assert.StartsWith(root, text);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(text)!);
+        void WriteVae(int elements)
+        {
+            using Tensor encoder = new(new TensorShape(5), DType.F32);
+            using Tensor decoder = new(new TensorShape(elements), DType.F16);
+            SafeTensorsWriter.Save(path, new Dictionary<string, Tensor>
+            {
+                ["encoder.norm_out.gamma"] = encoder,
+                ["decoder.norm_out.gamma"] = decoder,
+            });
+        }
+        Assert.Contains("VAE", CheckpointMemoryProfile.For(spec).MissingStagedComponent);
+        WriteVae(7);
+        Assert.Contains("text encoder", CheckpointMemoryProfile.For(spec).MissingStagedComponent);
+        using Tensor embedding = new(new TensorShape(4, 2), DType.BF16);
+        using Tensor final = new(new TensorShape(2), DType.F32);
+        using Tensor scale = new(new TensorShape(2), DType.F16);
+        using Tensor projection = new(new TensorShape(2, 2), DType.F8E4M3);
+        Dictionary<string, Tensor> tensors = new()
+        {
+            ["model.embed_tokens.weight"] = embedding,
+            ["model.norm.weight"] = final,
+            ["visual.patch_embed.proj.weight"] = projection,
+            ["lm_head.weight"] = embedding,
+            ["model.layers.0.self_attn.k_proj.bias"] = scale,
+        };
+        SafeTensorsWriter.Save(text, tensors);
+        Assert.Contains("text encoder", CheckpointMemoryProfile.For(spec).MissingStagedComponent);
+        LlamaStyleEncoderConfig config = LlamaStyleEncoderConfig.Qwen2_5_VL_7B;
+        for (int i = 0; i < config.NumLayers; i++)
+        {
+            string layer = $"model.layers.{i}.";
+            tensors[layer + "input_layernorm.weight"] = scale;
+            tensors[layer + "post_attention_layernorm.weight"] = scale;
+            foreach (string key in new[] { "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+                "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj" })
+                tensors[layer + key + ".weight"] = projection;
+        }
+        SafeTensorsWriter.Save(text, tensors);
+        CheckpointMemoryProfile first = CheckpointMemoryProfile.For(spec);
+        Assert.Null(first.MissingStagedComponent);
+        MemoryPhase Decoder(CheckpointMemoryProfile profile) => profile.Estimate(new(480, 272, 17), static _ => true)
+            .Phases.Single(static entry => entry.Component == MemoryComponent.Vae);
+        Assert.Equal(28, Decoder(first).WeightBytes);
+        long preload = first.Estimate(new(480, 272, 17), static _ => true)
+            .Phases.Single(static entry => entry.Component == MemoryComponent.TextEncoder).WeightBytes;
+        using (SafeTensorsLoader loader = new())
+        using (LlamaStyleEncoder model = new(config))
+        {
+            loader.Load(text);
+            model.LoadWeights(loader.GetAllTensors());
+            Assert.Equal(model.EnumerateWeights().Sum(static t => Tensor.ComputeByteSize(t.Shape, t.DType)), preload);
+        }
+        HostMemoryEstimate host = first.HostEstimate(streamed: false);
+        HostMemoryPart vae = host.Parts.Single(static entry => entry.Name == "VAE");
+        Assert.Equal(48, vae.OwnedBytes);
+        Assert.Equal(34, vae.MappedBytes);
+        Assert.Equal(32 + 16 * config.NumLayers, host.Parts.Single(static entry => entry.Name == "text encoder").OwnedBytes);
+        Assert.Equal(host.Parts.Sum(static part => part.MappedBytes) - vae.MappedBytes, host.AdditionalMappedBytes(cached: true));
+        // Cold admission includes both live F32 copies even on a fully resident GPU path. The source
+        // VAE mapping closed before the larger text sidecar opened. Neither copy is charged twice on reuse.
+        Assert.Equal(host.AdditionalMappedBytes(cached: true), host.AdditionalMappedBytes(cached: false));
+        foreach (bool streamed in new[] { false, true })
+        {
+            HostMemoryEstimate estimate = first.HostEstimate(streamed);
+            long minimum = 48 + 32 + 16 * config.NumLayers;
+            Assert.Equal(minimum, estimate.StagedBytes);
+            HostMemoryReading machine = new(8 * GiB, 6 * GiB, minimum - 1);
+            OutOfHostMemoryException refused = Assert.Throws<OutOfHostMemoryException>(() =>
+                MemoryReservation.Acquire(RecipeMemoryAdmission.HostClaims(machine, new(), false, estimate, streamed)));
+            Assert.Equal(minimum, refused.RequiredBytes);
+            Assert.Contains("commit", refused.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Empty(RecipeMemoryAdmission.HostClaims(machine, new(), true, estimate, streamed));
+        }
+        WriteVae(9);
+        Assert.Equal(36, Decoder(CheckpointMemoryProfile.For(spec)).WeightBytes);
+        File.Delete(text);
+        Assert.Contains("text encoder", CheckpointMemoryProfile.For(spec).MissingStagedComponent);
+        File.Delete(path);
+        Assert.Contains("VAE", CheckpointMemoryProfile.For(spec).MissingStagedComponent);
+    }
+
+    [Fact]
+    public void UnknownCommitDoesNotEraseOwnedBytesBeforeAnotherLoadGetsAReading()
+    {
+        using (MemoryReservation pending = MemoryReservation.AcquireHost(new HostMemoryReading(8 * GiB, 6 * GiB, null), GiB, default))
+        {
+            Assert.Equal(GiB, MemoryReservation.Available("commit", 2 * GiB));
+            Assert.Throws<OutOfHostMemoryException>(() => pending.Recheck("commit", 0));
+            OutOfHostMemoryException refusal = Assert.Throws<OutOfHostMemoryException>(() =>
+                MemoryReservation.AcquireHost(new HostMemoryReading(8 * GiB, 6 * GiB, GiB), 1, default));
+            Assert.True(refusal.BlockedByReservation);
+        }
+        Assert.Equal(2 * GiB, MemoryReservation.Available("commit", 2 * GiB));
+    }
 
     public void Dispose()
     {
@@ -174,6 +318,101 @@ public sealed class HostMemoryPlanningTests : IDisposable
         Assert.Contains("numerics.flux2Qwen8bEncoder=fp8", refused.Message);
         Assert.Equal(1 * GiB, refused.TotalBytes);
         Assert.True(refused.RequiredBytes > 0);
+    }
+
+    [Fact]
+    public void TheEngineRechecksFreshHostRoomAndRollsBackItsColdReservation()
+    {
+        using InferenceEngine engine = new("cpu");
+        int reads = 0;
+        engine.HostMemoryProbe = () => new HostMemoryReading(64 * GiB, ++reads == 1 ? 32 * GiB : 0, 64 * GiB);
+        engine.HostDeviceProbe = (_, _) => Streaming;
+        ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
+        // The simulated streaming route already has a firm host claim. Do not ask an unprofiled CPU
+        // forward pass to enforce an explicit generation limit just to exercise the construction recheck.
+        ImageRequest request = new() { Prompt = "" };
+
+        OutOfHostMemoryException error = Assert.Throws<OutOfHostMemoryException>(() => engine.GetOrConstructRecipe(spec, request));
+
+        Assert.Equal(2, reads);
+        Assert.Equal(0L, error.AvailableBytes);
+        Assert.Empty(engine.LoadedPipelineKeys);
+        Assert.Equal(32 * GiB, MemoryReservation.Available("host", 32 * GiB));
+        Assert.Equal(64 * GiB, MemoryReservation.Available("commit", 64 * GiB));
+    }
+
+    [Fact]
+    public async Task CpuRecipePreviewReportsPartialLoadWithoutClaimingAGenerationFit()
+    {
+        using InferenceEngine engine = new("cpu");
+        engine.HostMemoryProbe = () => new HostMemoryReading(64 * GiB, 32 * GiB, 64 * GiB);
+        ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
+        MemoryEstimateRequest work = new(512, 512);
+        MemoryFit preview = await engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+        Assert.Contains("generation peak", preview.Reason);
+        Assert.Contains("host RAM available", preview.Reason);
+        Assert.NotNull(preview.Host);
+        Assert.NotEqual(0, preview.Host.Estimate.OwnedBytes);
+
+        engine.HostMemoryProbe = () => new HostMemoryReading(64 * GiB, null, null);
+        MemoryFit missing = await engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Unknown, missing.Verdict);
+        Assert.Contains("Available host RAM is unknown", missing.Reason);
+    }
+
+    [Theory]
+    [InlineData(false, "limit")]
+    [InlineData(false, "reserve")]
+    [InlineData(false, "storage")]
+    [InlineData(true, "limit")]
+    [InlineData(true, "reserve")]
+    [InlineData(true, "storage")]
+    public async Task CpuLoadAloneCannotAuthorizeAHostBoundGeneration(bool video, string constraint)
+    {
+        MemoryPolicy memory = constraint switch
+        {
+            "limit" => new() { RamLimit = "32 GiB" },
+            "reserve" => new() { RamReserve = "1 GiB" },
+            _ => new() { StorageOffload = "off" },
+        };
+        using InferenceEngine engine = new("cpu", new EngineOptions { Memory = memory });
+        HostMemoryReading machine = new(64 * GiB, 32 * GiB, 64 * GiB);
+        engine.HostMemoryProbe = () => machine;
+        string path = WriteTinyTransformer(DType.F32, out _);
+        ModelSpec spec = video ? new ModelSpec { Requested = "hunyuan-video", Modality = Modality.Video, LocalPath = path } : OvbSpec(path);
+        MemoryEstimateRequest work = new(512, 512);
+        MemoryFit preview = await engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+        Assert.Contains("host memory policy cannot be guaranteed", preview.Reason);
+        NotSupportedException refusal = video
+            ? Assert.Throws<NotSupportedException>(() => engine.GetOrConstructVideoRecipe(spec))
+            : Assert.Throws<NotSupportedException>(() => engine.GetOrConstructRecipe(spec));
+        Assert.Equal(preview.Reason, refusal.Message);
+        Assert.Empty(engine.LoadedPipelineKeys);
+
+        HostMemoryDevice cpu = HostMemoryDevice.Of(engine.Backend, 0, VramPolicy.For(VramTier.Auto));
+        NotSupportedException warm = Assert.Throws<NotSupportedException>(() =>
+            RecipeMemoryAdmission.Admit(spec, work, machine, cpu, engine.Backend, memory, engine.Placement,
+                cached: true, idleBytes: 0, CancellationToken.None, _ => engine.Backend));
+        Assert.Equal(preview.Reason, warm.Message);
+    }
+
+    [Fact]
+    public async Task ExplicitHostLimitIsCheckedEvenForResidentConstruction()
+    {
+        using InferenceEngine engine = new("cpu", new EngineOptions { Memory = new MemoryPolicy { RamLimit = "1MiB" } });
+        engine.HostMemoryProbe = () => new HostMemoryReading(64 * GiB, 32 * GiB, 64 * GiB);
+        engine.HostDeviceProbe = (_, _) => Resident;
+        ModelSpec spec = OvbSpec(WriteTinyTransformer(DType.F32, out _));
+
+        MemoryFit preview = await engine.MemoryEstimation.AssessAsync(spec, new MemoryEstimateRequest(512, 512));
+        OutOfHostMemoryException error = Assert.Throws<OutOfHostMemoryException>(() => engine.GetOrConstructRecipe(spec));
+
+        Assert.Equal(MemoryFitVerdict.Infeasible, preview.Verdict);
+        Assert.Equal(error.Message, preview.Reason);
+        Assert.Equal(1L << 20, error.TotalBytes);
+        Assert.Empty(engine.LoadedPipelineKeys);
     }
 
     [Fact]
@@ -398,6 +637,56 @@ public sealed class HostMemoryPlanningTests : IDisposable
         Declared = true,
         Parts = [new HostMemoryPart("denoiser", owned, mapped, firm)],
     };
+
+    [Fact]
+    public async Task SdxlChargesOwnedF32CopiesAndPinnedUnetDuringDecode()
+    {
+        string path = Path.Combine(_dir, "sdxl-mixed.safetensors");
+        using Tensor unet = new(new TensorShape(8, 8), DType.F16);
+        using Tensor clipL = new(new TensorShape(4, 8), DType.BF16);
+        using Tensor clipG = new(new TensorShape(8), DType.F32);
+        using Tensor vae = new(new TensorShape(2, 1, 3, 3), DType.F16);
+        SafeTensorsWriter.Save(path, new Dictionary<string, Tensor>
+        {
+            ["model.diffusion_model.input_blocks.0.0.weight"] = unet,
+            ["conditioner.embedders.0.transformer.text_model.embeddings.token_embedding.weight"] = clipL,
+            ["conditioner.embedders.1.model.text_projection"] = clipG,
+            ["first_stage_model.decoder.conv_in.weight"] = vae,
+        });
+        ModelSpec spec = new() { Modality = Modality.Image, Requested = "sdxl", LocalPath = path };
+        CheckpointMemoryProfile profile = CheckpointMemoryProfile.For(spec);
+        HostMemoryEstimate host = profile.HostEstimate(streamed: false);
+        Assert.Equal((64 + 32 + 8 + 18) * 4, host.StagedBytes);
+        Assert.Equal(host.StagedBytes + CheckpointMemoryProfile.HostRuntimeBytes, host.OwnedBytes);
+        Assert.Equal((64 + 32 + 18) * 2 + 8 * 4, host.MappedBytes);
+        VramPolicy policy = VramPolicy.For(VramTier.Auto) with { KeepResident = LeverState.Off };
+        MemoryEstimate ordinary = profile.Estimate(new(512, 512), static _ => false, policy);
+        Assert.Equal(256, ordinary.Phases.Single(phase => phase.Component == MemoryComponent.Denoiser).WeightBytes);
+        Assert.Equal(160, ordinary.Phases.Single(phase => phase.Component == MemoryComponent.TextEncoder).WeightBytes);
+        MemoryPhase decode = ordinary.Phases.Single(phase => phase.Component == MemoryComponent.Vae);
+        Assert.Equal(72, decode.WeightBytes);
+        Assert.True(decode.ActivationBytes >= 2 * GiB);
+        Assert.Equal(decode.ResidentBytes, ordinary.PeakResidentBytes);
+        VramPolicy keep = policy with { KeepResident = LeverState.On };
+        MemoryEstimate retained = profile.Estimate(new(512, 512), static _ => false, keep);
+        Assert.Equal(decode.ResidentBytes + 256, retained.PeakResidentBytes);
+        Assert.Equal(decode.ResidentBytes, retained.PeakBytes(true, static role => role == MemoryComponent.Vae));
+        Assert.Equal(MemoryFitVerdict.Infeasible, MemoryFitJudge.Judge(retained, keep, false,
+            ordinary.PeakResidentBytes, ordinary.PeakResidentBytes, static _ => true).Verdict);
+
+        using InferenceEngine engine = new("cpu");
+        engine.HostMemoryProbe = () => new HostMemoryReading(16 * GiB, 8 * GiB, 12 * GiB);
+        MemoryFit fit = await engine.MemoryEstimation.AssessAsync(spec, new(512, 512));
+        Assert.Equal(MemoryFitVerdict.Resident, fit.Verdict);
+        Assert.Equal(decode.ActivationBytes + host.StagedBytes, fit.Host!.Estimate.OwnedBytes);
+        engine.HostMemoryProbe = () => new HostMemoryReading(16 * GiB, 8 * GiB, 1);
+        MemoryFit refused = await engine.MemoryEstimation.AssessAsync(spec, new(512, 512));
+        Assert.Equal(MemoryFitVerdict.Infeasible, refused.Verdict);
+        Assert.Contains("commit", refused.Reason);
+        Assert.Throws<OutOfHostMemoryException>(() =>
+            engine.GetOrConstructRecipe(spec, new ImageRequest { Prompt = "test", Width = 512, Height = 512 }));
+        Assert.Equal(1L, MemoryReservation.Available("commit", 1));
+    }
 
     private static ModelSpec OvbSpec(string path) =>
         new() { Requested = "flux2:open-vision-banana-4b", Modality = Modality.Image, LocalPath = path };

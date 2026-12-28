@@ -25,8 +25,19 @@ internal readonly struct HfConfigFields(JsonElement element, string scope, strin
     public string? OptionalString(string name) => Find(name) is { ValueKind: JsonValueKind.String } s ? s.GetString() : null;
 
     /// <summary>The array <paramref name="name"/> as integers.</summary>
-    public int[] Ints(string name) =>
-        Find(name) is { ValueKind: JsonValueKind.Array } a ? [.. a.EnumerateArray().Select(static e => e.GetInt32())] : throw Missing(name, "an array of integers");
+    public int[] Ints(string name)
+    {
+        if (Find(name) is not { ValueKind: JsonValueKind.Array } array) throw Missing(name, "an array of integers");
+        int[] values = new int[array.GetArrayLength()];
+        int index = 0;
+        foreach (JsonElement entry in array.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Number || !entry.TryGetInt32(out values[index]))
+                throw Missing($"{name}[{index}]", "an integer");
+            index++;
+        }
+        return values;
+    }
 
     /// <summary>The nested object <paramref name="name"/>, scoped under this one.</summary>
     public HfConfigFields Object(string name) =>

@@ -17,10 +17,11 @@ public sealed unsafe class Sam3Pipeline : ITextGroundedSegmenter
     private readonly Sam3Transformer _transformer;
     private readonly Sam3SegmentationHead _head;
     private readonly AnyFormatCheckpointLoader _loader;
+    private readonly Sam3WeightAccess _casts;
     private bool _disposed;
 
     private Sam3Pipeline(Sam3Config config, Sam3Tokenizer tokenizer, Sam3TextEncoder textEncoder, Sam3VisionBackbone vision,
-        Sam3Transformer transformer, Sam3SegmentationHead head, AnyFormatCheckpointLoader loader)
+        Sam3Transformer transformer, Sam3SegmentationHead head, AnyFormatCheckpointLoader loader, Sam3WeightAccess casts)
     {
         _config = config;
         _tokenizer = tokenizer;
@@ -29,6 +30,7 @@ public sealed unsafe class Sam3Pipeline : ITextGroundedSegmenter
         _transformer = transformer;
         _head = head;
         _loader = loader;
+        _casts = casts;
     }
 
     /// <summary>Loads a SAM 3 checkpoint (<c>sam3.pt</c> through the safe-subset pickle reader, or a safetensors export)
@@ -39,6 +41,7 @@ public sealed unsafe class Sam3Pipeline : ITextGroundedSegmenter
         ArgumentException.ThrowIfNullOrWhiteSpace(checkpointPath);
 
         AnyFormatCheckpointLoader loader = new();
+        Sam3WeightAccess casts = new();
         Sam3Tokenizer? tokenizer = null;
         Sam3VisionBackbone? vision = null;
         try
@@ -47,17 +50,19 @@ public sealed unsafe class Sam3Pipeline : ITextGroundedSegmenter
             Sam3WeightGroups groups = Sam3Converter.Convert(loader.GetAllTensors(), config);
 
             tokenizer = new Sam3Tokenizer();
-            Sam3TextEncoder textEncoder = new(config, groups.TextEncoder);
-            vision = new Sam3VisionBackbone(config, groups.VisionTrunk, groups.VisionNeck);
-            Sam3Transformer transformer = new(config, groups.FusionEncoder, groups.Decoder, groups.GeometryEncoder);
-            Sam3SegmentationHead head = new(config, groups.SegmentationHead, groups.Scoring);
-            return new Sam3Pipeline(config, tokenizer, textEncoder, vision, transformer, head, loader);
+            Sam3TextEncoder textEncoder = new(config, casts.Bind(groups.TextEncoder));
+            vision = new Sam3VisionBackbone(config, casts.Bind(groups.VisionTrunk), casts.Bind(groups.VisionNeck));
+            Sam3Transformer transformer = new(config, casts.Bind(groups.FusionEncoder), casts.Bind(groups.Decoder),
+                casts.Bind(groups.GeometryEncoder));
+            Sam3SegmentationHead head = new(config, casts.Bind(groups.SegmentationHead), casts.Bind(groups.Scoring));
+            return new Sam3Pipeline(config, tokenizer, textEncoder, vision, transformer, head, loader, casts);
         }
         catch (Exception ex)
         {
             Logs.Error($"Failed to load SAM 3 pipeline from '{checkpointPath}'.", ex);
             vision?.Dispose();
             tokenizer?.Dispose();
+            casts.Dispose();
             loader.Dispose();
             throw;
         }
@@ -178,6 +183,7 @@ public sealed unsafe class Sam3Pipeline : ITextGroundedSegmenter
         _disposed = true;
         _vision.Dispose();
         _tokenizer.Dispose();
+        _casts.Dispose();
         _loader.Dispose();
     }
 

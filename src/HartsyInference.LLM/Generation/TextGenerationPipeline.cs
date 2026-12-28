@@ -55,7 +55,9 @@ public sealed class TextGenerationPipeline
         _stopIds = [.. tokenizer.StopIds];
     }
 
-    /// <summary>Generates text for <paramref name="request"/>, invoking <paramref name="onToken"/> per produced token; cancelling via <paramref name="ct"/> stops between layers during the prompt prefill and between tokens during decode, and throws, discarding already-produced tokens (rely on <paramref name="onToken"/> for partial output, which still fires for every token generated before cancellation is observed).</summary>
+    /// <summary>Generates text for <paramref name="request"/>, invoking <paramref name="onToken"/> per produced token.
+    /// Cancellation throws during prefill or between decode tokens. Streamed decoders can also stop between layers
+    /// and projection tiles. Use <paramref name="onToken"/> for partial output before cancellation.</summary>
     public GenerationResult Generate(GenerationRequest request, Action<int>? onToken = null, CancellationToken ct = default)
         => Generate(request, reuse: null, onToken, ct);
 
@@ -67,7 +69,8 @@ public sealed class TextGenerationPipeline
     /// conversation. A retained cache too small for this call grows by copying its reusable prefix on device.
     /// <paramref name="reuse"/> is updated in place with this call's full sequence (prompt + generated tokens)
     /// whether the call completes normally or is cancelled during decode — a stream filter's intentional stop and
-    /// caller cancellation both leave the cache in a valid, consistently-committed state, so either is safe to keep.
+    /// cancellation between committed steps leave a valid state. An interrupted streamed forward that resets the
+    /// sequence also drops the retained prefix.
     /// A cancellation during the prompt prefill, which commits nothing, and an exception from the backend itself (an
     /// unknown, possibly-inconsistent state) drop it instead. What is kept is copied down to its length plus
     /// <see cref="GenerationRequest.PrefixCacheHeadroomTokens"/>, and freed instead when even that exceeds
@@ -84,7 +87,6 @@ public sealed class TextGenerationPipeline
 
         int vocab = _tp?.Config.VocabSize ?? _model!.Info.VocabSize;
         SamplerChain sampler = SamplerChain.FromOptions(request.Sampling, _tokenizer, vocab);
-        List<int> generated = new(request.MaxTokens);
         HashSet<int> stops = _stopIds;
         if (request.StopTokenIds is not null) { stops = [.. _stopIds]; foreach (int s in request.StopTokenIds) stops.Add(s); }
 
@@ -96,12 +98,12 @@ public sealed class TextGenerationPipeline
                 if ((uint)id >= (uint)vocab) throw new ArgumentException($"Forced token id {id} is outside the vocabulary [0, {vocab}).", nameof(request));
         }
         // Scores are taken on the eager loop only: the graph and speculative paths never see a full logits row on the host.
-        List<TokenScore>? scores = request.RecordTokenScores || forced is not null ? new() : null;
+        bool scoring = request.RecordTokenScores || forced is not null;
         int maxNew = forced?.Count ?? request.MaxTokens;
 
         if (_tp is not null)
         {
-            if (scores is not null)
+            if (scoring)
                 throw new NotSupportedException("Teacher forcing and token scores are not served on the tensor-parallel path.");
             return GenerateTp(request, promptIds, sampler, stops, onToken, ct);
         }
@@ -112,7 +114,7 @@ public sealed class TextGenerationPipeline
         IGraphDecodable? graphModel = _model as IGraphDecodable;
         bool graphDecodeExplicit = request.GraphDecode ?? EngineKnobs.GraphDecode.Value;
         DeviceSamplerConfig? deviceSampler = DeviceSamplerFor(request.Sampling);
-        if (scores is null && graphDecodeExplicit && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
+        if (!scoring && graphDecodeExplicit && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
             && (request.Sampling.Greedy || (deviceSampler is not null && graphModel?.SupportsDeviceSampling(_backend) == true))
             && graphModel?.GraphDecodeRefusal(_backend) is { } refusal)
             throw new NotSupportedException(refusal);
@@ -122,8 +124,19 @@ public sealed class TextGenerationPipeline
         // grown by copy when the retained buffer is too small — and only the diverging tail below is prefilled.
         // A deployment that bounds its context (Ergo) refuses an over-long request here, by name, before any cache is allocated or a token prefilled.
         if (Admission?.Invoke(promptIds.Length, maxNew) is { } admissionRefusal) throw new HartsyInferenceException(admissionRefusal);
-        int maxSeq = promptIds.Length + maxNew + 1;
-        (ISequenceState cache, int reusedLen) = AcquireCache(reuse, promptIds, maxSeq, request.PrefixCacheCapacityHint, request.Loops ?? 0);
+        // Streamed host replay commits at most one row per input and output token, even if the caller retains the cache.
+        // Shed the spare row only at an exact fit. A larger request still goes through the model's capacity check.
+        int maxSeq = checked(promptIds.Length + maxNew + 1);
+        if (_model is HostReplayGenerationModel { Capabilities.CanSkipFinalForward: true } replay
+            && (long)promptIds.Length + maxNew == replay.MaxTokens)
+            maxSeq = replay.MaxTokens;
+        List<int> generated = new(maxNew);
+        // Sampling can score one uncommitted token. Teacher forcing stops at its final supplied token.
+        List<TokenScore>? scores = scoring ? new(maxNew + (forced is null ? 1 : 0)) : null;
+        // A streamed decoder can spend minutes reading layers and head tiles for a single token.
+        HostReplayGenerationModel? interruptible = _model is HostReplayGenerationModel { InterruptibleDecode: true } host ? host : null;
+        (ISequenceState cache, int reusedLen) = AcquireCache(reuse, promptIds, maxSeq, request.PrefixCacheCapacityHint,
+            request.Loops ?? 0, interruptible is null ? CancellationToken.None : ct);
         bool committed = false;
         // True only once cache.Length is guaranteed >= promptIds.Length (the first prefill below has returned).
         // The catch block below commits on cancellation ONLY once this is true: the first Prefill observes `ct`
@@ -138,10 +151,10 @@ public sealed class TextGenerationPipeline
             bool stopped;
             int next;
             // Logits for the LAST prompt position only: sampling reads a single row (see GenericTransformerModel.Prefill).
-            // reusedLen is always < promptIds.Length (AcquireCache clamps it), so this chunk is never empty. Only this
-            // forward takes `ct`: decode steps are one token each and already stop between tokens.
+            // reusedLen is always < promptIds.Length (AcquireCache clamps it), so this chunk is never empty.
+            Tensor ProjectLast(Tensor hidden) => interruptible?.ProjectLogits(hidden, 1, ct) ?? _model!.ProjectLogits(hidden, 1);
             using (Tensor hidden = _model!.Prefill(new PrefillChunk(promptIds.AsMemory(reusedLen), reusedLen, LastRowOnly: true), cache, ct))
-            using (Tensor logits = _model.ProjectLogits(hidden, 1))
+            using (Tensor logits = ProjectLast(hidden))
             {
                 Span<float> lastRow = LastRow(logits, 1, vocab);
                 next = NextToken(lastRow, sampler, generated, forced, 0, scores);
@@ -217,9 +230,12 @@ public sealed class TextGenerationPipeline
                     generated.Add(next);
                     onToken?.Invoke(next);
                     if (request.IsHalted) { stopped = true; break; }
+                    // The current score and callback are complete. Only a retained cache needs this final token committed.
+                    if (step + 1 == maxNew && reuse is null && _model.Capabilities.CanSkipFinalForward) break;
 
-                    using Tensor hidden = _model.Prefill(new PrefillChunk(new[] { next }, cache.Length), cache);
-                    using Tensor logits = _model.ProjectLogits(hidden, 1);
+                    PrefillChunk chunk = new(new[] { next }, cache.Length);
+                    using Tensor hidden = interruptible is null ? _model.Prefill(chunk, cache) : interruptible.Prefill(chunk, cache, ct);
+                    using Tensor logits = ProjectLast(hidden);
                     Span<float> row = LastRow(logits, 1, vocab);
                     // The last forced token is committed like any other, but nothing follows it to score.
                     if (forced is not null && step + 1 == forced.Count) continue;
@@ -229,6 +245,8 @@ public sealed class TextGenerationPipeline
 
             committed = true;
             double decodeMs = clock.Elapsed.TotalMilliseconds - prefillMs;
+            if (scores is not null && scores.Count > generated.Count)
+                scores.RemoveRange(generated.Count, scores.Count - generated.Count);
             return new GenerationResult
             {
                 TokenIds = generated,
@@ -238,8 +256,7 @@ public sealed class TextGenerationPipeline
                 ReusedPromptTokens = reusedLen,
                 PrefillMilliseconds = prefillMs,
                 DecodeMilliseconds = decodeMs,
-                // The loop scores the token it would add next; a stop or the token limit leaves that one unadded.
-                TokenScores = scores is null ? null : scores.Count > generated.Count ? scores.GetRange(0, generated.Count) : scores,
+                TokenScores = scores,
             };
         }
         catch (OperationCanceledException)
@@ -253,7 +270,8 @@ public sealed class TextGenerationPipeline
             // cancellation before the prompt itself finished prefilling has no committed state at all (cache.Length
             // is still short of promptIds.Length), and the finally block's reconciliation formula assumes the full
             // prompt is already in — falling through to the genuine-fault branch below discards cleanly instead.
-            committed = firstPrefillDone;
+            // An interrupted streamed layer resets its entire replay state, including the original prompt.
+            committed = firstPrefillDone && (interruptible is null || cache.Length >= promptIds.Length);
             throw;
         }
         finally
@@ -357,7 +375,8 @@ public sealed class TextGenerationPipeline
     /// <c>old.Length</c> (defensive — Generate's own bookkeeping keeps <c>reuse.TokenIds</c> within that bound already,
     /// but <see cref="FixedKvCache.Truncate"/> throws instead of clamping, so a future bug here should degrade to less
     /// reuse, not a crash).</summary>
-    private (ISequenceState Cache, int ReusedLen) AcquireCache(RetainedSequence? reuse, int[] promptIds, int maxSeq, int? capacityHint, int loops)
+    private (ISequenceState Cache, int ReusedLen) AcquireCache(RetainedSequence? reuse, int[] promptIds, int maxSeq, int? capacityHint,
+        int loops, CancellationToken replayCancel)
     {
         // A retained state the model no longer accepts for this request (a looped model asked for another loop count) is dropped
         // rather than reused: its keys were computed under a configuration this forward will not repeat.
@@ -370,7 +389,20 @@ public sealed class TextGenerationPipeline
             int commonLen = Math.Min(CommonPrefixLength(reuse.TokenIds, promptIds), old.Length);
             int reusedLen = Math.Max(0, Math.Min(commonLen, promptIds.Length - 1));
             // Before the grow below, too: a resize copies the committed length, so only the reused prefix moves.
-            old.Truncate(reusedLen);
+            if (replayCancel.CanBeCanceled && old is HostReplaySequenceState replay)
+            {
+                // Truncating these caches reruns the retained prefix. A failed replay invalidates the old token ids.
+                try
+                {
+                    replay.Truncate(reusedLen, replayCancel);
+                }
+                catch
+                {
+                    reuse.Dispose();
+                    throw;
+                }
+            }
+            else old.Truncate(reusedLen);
             if (old.Capacity >= maxSeq)
             {
                 return (old, reusedLen);
@@ -543,6 +575,11 @@ public sealed class TextGenerationPipeline
     // there's no per-request tradeoff worth exposing yet. The drafting itself lives in PromptLookupDraftProvider.
     private const int SpecMaxDraftTokens = 8;
     private static readonly ISpeculativeDraftProvider DefaultSpecDraftProvider = new PromptLookupDraftProvider();
+
+    /// <summary>Largest hidden and logits batch for ordinary single-device transformer speculation.
+    /// The first generated token consumes one output position before verification starts.</summary>
+    public static int MaximumVerificationRows(int outputTokens) =>
+        Math.Clamp(outputTokens, 1, 1 + Math.Min(SpecMaxDraftTokens, GenericTransformerModel.MaxDraftTokens));
 
     /// <summary>Chooses the draft provider for each speculative round and whether speculation stays enabled. When null,
     /// speculative decoding drafts with prompt lookup exactly as before. The selector keeps measurements across calls,

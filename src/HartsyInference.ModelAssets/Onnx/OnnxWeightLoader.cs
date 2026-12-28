@@ -32,22 +32,36 @@ public sealed unsafe class OnnxWeightLoader : IDisposable
         {
             foreach (OnnxTensor t in model.Initializers)
             {
-                if (t.DataType != DtFloat && t.DataType != DtFloat16) continue;     // skip int constants
-                if (t.RawLength == 0) continue;                                     // typed (non-raw) data: skipped
-                DType dtype = t.DataType == DtFloat ? DType.F32 : DType.F16;
-                TensorShape shape = ToShape(t.Dims);
-                long expected = shape.ElementCount * dtype.SizeInBytes;
-                if (expected != t.RawLength)
-                {
-                    throw new InvalidDataException(
-                        $"ONNX initializer '{t.Name}': raw_data is {t.RawLength} bytes but shape {shape} " +
-                        $"({dtype.Name}) needs {expected}.");
-                }
-                Tensor tensor = new(shape, dtype);
+                if (InitializerLayout(t, buffer.Length) is not { } layout) continue;
+                Tensor tensor = new(layout.Shape, layout.Type);
                 Buffer.MemoryCopy(basePtr + t.RawOffset, (void*)tensor.DataPointer, t.RawLength, t.RawLength);
                 _tensors[t.Name] = tensor;
             }
         }
+    }
+
+    /// <summary>The raw top-level weights materialized by Load. Integer constants and typed
+    /// (non-raw) data stay in the source file. Planning inspects the same layout without copying.</summary>
+    internal static (TensorShape Shape, DType Type)? InitializerLayout(OnnxTensor t, int bufferLength)
+    {
+        if (t.DataType is not (DtFloat or DtFloat16) || t.RawLength == 0) return null;
+        DType dtype = t.DataType == DtFloat ? DType.F32 : DType.F16;
+        TensorShape shape = ToShape(t.Dims);
+        long expected = dtype.SizeInBytes;
+        foreach (long dim in t.Dims)
+        {
+            if (dim <= 0) throw new InvalidDataException($"ONNX initializer '{t.Name}' has invalid shape {shape}.");
+            expected = checked(expected * dim);
+        }
+        if (expected != t.RawLength)
+        {
+            throw new InvalidDataException(
+                $"ONNX initializer '{t.Name}': raw_data is {t.RawLength} bytes but shape {shape} " +
+                $"({dtype.Name}) needs {expected}.");
+        }
+        if (t.RawOffset < 0 || t.RawOffset > bufferLength - t.RawLength)
+            throw new InvalidDataException($"ONNX initializer '{t.Name}' extends past its file.");
+        return (shape, dtype);
     }
 
     /// <summary>All materialized weight tensors as name → owned Tensor. Valid until <see cref="Dispose"/>.</summary>

@@ -8,8 +8,11 @@ internal static partial class NcclApi
     private const string LibName = "nccl";
 
     internal const int Success = 0;
+    internal const int UnhandledCudaError = 1;
+    internal const int InProgress = 7;
+    internal const int MinimumVersion = 21803;
 
-    /// <summary>Opaque 128-byte rendezvous blob (<c>ncclUniqueId</c>) — only needed for the multi-process <see cref="ncclCommInitRank"/> path; single-process uses <see cref="ncclCommInitAll"/>.</summary>
+    /// <summary>Opaque 128-byte rendezvous blob shared by ranks, including ranks in one process.</summary>
     [StructLayout(LayoutKind.Sequential, Size = 128)]
     internal struct NcclUniqueId
     {
@@ -46,9 +49,39 @@ internal static partial class NcclApi
     [LibraryImport(LibName)]
     internal static partial int ncclGetUniqueId(out NcclUniqueId uniqueId);
 
-    /// <summary>Single-process init: one communicator per entry of <paramref name="devlist"/> (CUDA ordinals), all created by ONE calling thread. NCCL sets each device current internally via the runtime API, which shares the primary contexts <see cref="CudaContext"/> retains.</summary>
+    // ncclConfig_v21700 from NVIDIA nccl.h.in v2.18.3-1. The header size and version describe
+    // this prefix. Later NCCL versions supply their defaults for the remaining fields.
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct Config
+    {
+        internal nuint Size;
+        internal uint Magic;
+        internal uint Version;
+        internal int Blocking;
+        internal int CgaClusterSize;
+        internal int MinCtas;
+        internal int MaxCtas;
+        internal nint NetName;
+        internal int SplitShare;
+
+        internal static unsafe Config NonBlocking => new()
+        {
+            Size = (nuint)sizeof(Config),
+            Magic = 0xcafebeef,
+            Version = MinimumVersion,
+            Blocking = 0,
+            CgaClusterSize = int.MinValue,
+            MinCtas = int.MinValue,
+            MaxCtas = int.MinValue,
+            SplitShare = int.MinValue
+        };
+    }
+
     [LibraryImport(LibName)]
-    internal static unsafe partial int ncclCommInitAll(nint* comms, int ndev, int* devlist);
+    internal static partial int ncclCommInitRankConfig(out nint comm, int nranks, NcclUniqueId commId, int rank, ref Config config);
+
+    [LibraryImport(LibName)]
+    internal static partial int ncclCommGetAsyncError(nint comm, out int asyncError);
 
     [LibraryImport(LibName)]
     internal static partial int ncclCommInitRank(out nint comm, int nranks, NcclUniqueId commId, int rank);

@@ -10,6 +10,9 @@ internal sealed record MusicLoadContext
     /// <summary>The engine's primary compute backend (never disposed by loaders).</summary>
     internal required IBackend Backend { get; init; }
 
+    /// <summary>Cold CPU music admission before private weight copies.</summary>
+    internal Action<MusicHostProfile>? BeforeMusicLoad { get; init; }
+
     /// <summary>Ordered shard stages (selector + resolved backend) when the engine placement has ≥2 <c>ShardDevices</c>; null = single-device. Backends belong to the engine pool — do not dispose.</summary>
     internal IReadOnlyList<(string Selector, IBackend Backend)>? ShardStages { get; init; }
 
@@ -26,14 +29,19 @@ internal sealed record MusicLoadContext
     internal bool IsSharded => ShardStages is { Count: >= 2 };
 
     /// <summary>Runner-cache key suffix so a quant/placement/LoRA change never reuses a stale runner. Empty for the single-device Q4_K default with no LoRA that changes anything, keeping existing cache keys byte-identical. The LoRAs are described as the image keys describe them, so a strength of zero shares the base model's runner.</summary>
-    internal string CacheSuffix()
+    internal string CacheSuffix() => Suffix(LmQuant, Loras, IsSharded ? string.Join("+", ShardStages!.Select(s => s.Selector)) : "");
+
+    /// <summary>Preview the single-device cache key without opening a backend.</summary>
+    internal static string SingleDeviceSuffix(MusicRequest request) =>
+        Suffix(AudioLmQuantPolicy.Resolve(sharded: false), request.Loras, "");
+
+    private static string Suffix(AudioLmQuant quant, LoraStack? stack, string shard)
     {
-        string loras = RecipeCacheKey.DescribeLoras(Loras);
-        if (!IsSharded && LmQuant == AudioLmQuant.Q4K && loras.Length == 0)
+        string loras = RecipeCacheKey.DescribeLoras(stack);
+        if (shard.Length == 0 && quant == AudioLmQuant.Q4K && loras.Length == 0)
         {
             return "";
         }
-        string shard = IsSharded ? string.Join("+", ShardStages!.Select(s => s.Selector)) : "";
-        return $"|lmq={LmQuant}|shard={shard}{(loras.Length == 0 ? "" : "|" + loras)}";
+        return $"|lmq={quant}|shard={shard}{(loras.Length == 0 ? "" : "|" + loras)}";
     }
 }

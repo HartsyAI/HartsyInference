@@ -15,7 +15,7 @@ namespace HartsyInference.Cli.Commands;
 public sealed class VideoCommand : Command<VideoCommand.Settings>
 {
     /// <summary>Options for <c>hartsy video</c>.</summary>
-    public sealed class Settings : PlacementCliSettings
+    public sealed class Settings : MemoryPlacementCliSettings
     {
         /// <summary>The video description.</summary>
         [CommandArgument(0, "[prompt]")]
@@ -363,6 +363,11 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
         [Description("Restore target-area height (default 720).")]
         public int? RestoreHeight { get; init; }
 
+        /// <summary>Optional device for the subsequent SeedVR2 restore.</summary>
+        [CommandOption("--restore-device")]
+        [Description("Device for --restore, e.g. cuda:1. It must satisfy the same allowed device list.")]
+        public string? RestoreDevice { get; init; }
+
         /// <summary>The folder a Duo run reads its Intent rows, reference latent and noise from.</summary>
         [CommandOption("--duo-run-folder")]
         [Description("Duo only: folder with manifest.json naming the Intent rows, reference latent and noise. Use with no prompt; --frames is 17 per block.")]
@@ -516,11 +521,17 @@ public sealed class VideoCommand : Command<VideoCommand.Settings>
         parameters.PutIfSet("sparse-attention", settings.SparseAttention);
         parameters.PutLoras(settings.Loras, settings.LoraWeights);
         parameters.Put("seed", settings.Seed.ToString(CultureInfo.InvariantCulture));
+        if (!settings.Restore.IsSet && settings.RestoreDevice is not null)
+        {
+            AnsiConsole.MarkupLine("[red]--restore-device requires --restore.[/]");
+            return 1;
+        }
         if (settings.Restore.IsSet)
         {
             parameters.Put("restore", string.IsNullOrWhiteSpace(settings.Restore.Value) ? "seedvr2-3b" : settings.Restore.Value);
             parameters.PutIfSet("restore-width", settings.RestoreWidth);
             parameters.PutIfSet("restore-height", settings.RestoreHeight);
+            parameters.PutIfSet("restore-device", settings.RestoreDevice);
         }
 
         ModelSelector selector = ModelSelector.Parse(settings.Model);

@@ -12,7 +12,7 @@ public sealed class NativeLiveMusicOpenRequest
     /// <summary>Explicit model folder; wins over catalog resolution. Must be an absolute path.</summary>
     public string? ModelPath { get; set; }
 
-    /// <summary>The first style, the seed and the sampling.</summary>
+    /// <summary>The first style, seed, sampling and optional memory policy for the session.</summary>
     public LiveMusicRequest Request { get; set; } = new();
 
     /// <summary>Frames the server may run ahead of playback, 1 to 50. More absorbs slow frames; fewer makes a style change heard sooner.</summary>

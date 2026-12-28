@@ -1,11 +1,16 @@
 using System.Runtime.InteropServices;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 
 namespace HartsyInference.Cuda;
 
 /// <summary>Exception thrown when a CUDA Driver API or cuBLAS call returns a non-zero error code.</summary>
-public sealed class CudaException : HartsyInferenceException
+public sealed class CudaException : HartsyInferenceException, IGraphCaptureError
 {
+    // CUDA driver stream capture unsupported, invalidated, isolation or implicit dependency.
+    // A launch fault, unmatched capture or cross-thread use cannot be retried this way.
+    bool IGraphCaptureError.CanRetryEagerly => ErrorCode is 900 or CudaDriverApi.CUDA_ERROR_STREAM_CAPTURE_INVALIDATED or 905 or 906;
+
     /// <summary>The raw CUDA error code returned by the driver.</summary>
     public int ErrorCode { get; }
 

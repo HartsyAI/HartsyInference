@@ -88,6 +88,9 @@ public sealed record MeshRequest
     /// <summary>A named bundle of quality settings: <see cref="MeshQuality.Default"/> keeps the model's defaults, <see cref="MeshQuality.High"/> and <see cref="MeshQuality.Max"/> fill <see cref="Steps"/>, <see cref="GridResolution"/> and <see cref="TextureSize"/> where the request leaves them at 0 (the model's descriptor lists the values). A model with no preset rejects both.</summary>
     public MeshQuality Quality { get; init; }
 
+    /// <summary>Per-request admission limits within the engine policy.</summary>
+    public Planning.Memory.MemoryPolicy? Memory { get; init; }
+
     /// <summary>Per-request VRAM lever overrides; null follows the backend's policy.</summary>
     public VramOverrides? Vram { get; init; }
 

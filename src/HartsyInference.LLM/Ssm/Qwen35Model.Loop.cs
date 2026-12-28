@@ -66,19 +66,21 @@ public sealed unsafe partial class Qwen35Model
     private Tensor Constant(int count, float value)
     {
         Tensor t = new(new TensorShape(count), DType.F32);
-        t.AsSpan<float>().Fill(value);
         _mhcDeviceTensors.Add(t);
+        t.AsSpan<float>().Fill(value);
         return t;
     }
 
     private MhcRouterTensors Router(float[] projection, float[] bias, int mix, int flat)
     {
+        if (projection.LongLength != (long)mix * flat || bias.Length != mix)
+            throw new InvalidDataException($"Expected an mHC projection [{mix}, {flat}] and bias [{mix}].");
         Tensor w = new(new TensorShape(mix, flat), DType.F32);
+        _mhcDeviceTensors.Add(w);
         projection.AsSpan().CopyTo(w.AsSpan<float>());
         Tensor b = new(new TensorShape(mix), DType.F32);
-        bias.AsSpan().CopyTo(b.AsSpan<float>());
-        _mhcDeviceTensors.Add(w);
         _mhcDeviceTensors.Add(b);
+        bias.AsSpan().CopyTo(b.AsSpan<float>());
         return new MhcRouterTensors(w, b);
     }
 

@@ -21,7 +21,7 @@ public sealed record Da3SingleViewPrediction(float[] Depth, float[] Sky, int Ima
 
 /// <summary>Depth Anything 3's single-view models (<c>DA3MONO-LARGE</c>, <c>DA3METRIC-LARGE</c>): the plain DINOv2 ViT-L of <see cref="DepthAnythingV2Model"/> (four final-normed taps, no
 /// camera token, RoPE or all-view attention) into a <see cref="DptHead"/> with <c>exp</c> depth and a sky decoder. The images of one call are independent of each other.</summary>
-public sealed class Da3SingleViewModel
+public sealed class Da3SingleViewModel : IDisposable
 {
     private readonly Dinov2VisionEncoder _backbone;
     private readonly DptHead _head;
@@ -31,6 +31,7 @@ public sealed class Da3SingleViewModel
     public const int MaxImages = 4;
 
     public Da3Preset Preset { get; }
+    internal (int Width, int Height)? CachedPositionGrid => _backbone.CachedPositionGrid;
 
     public Da3SingleViewModel(Da3Preset preset)
     {
@@ -49,10 +50,19 @@ public sealed class Da3SingleViewModel
         foreach ((string key, Tensor tensor) in weights)
             if (tensor.DType != DType.F32) throw new NotSupportedException($"Depth Anything 3 takes F32 weights; '{key}' is {tensor.DType}.");
         Da3Layout layout = Da3Layout.Detect(weights);
+        _loaded = false;
+        _backbone.ReleasePositionCache();
         List<Tensor> owned = [];
         _backbone.LoadWeights(layout.BackboneWeights(weights, Preset, owned));   // a single-view model permutes nothing, so nothing is owned
         _head.LoadWeights(weights, layout.Root + "head", coarsestHasSkipUnit: false, skyHead: true);
         _loaded = true;
+    }
+
+    /// <summary>Discards the interpolated position cache. All loaded weights remain the caller's.</summary>
+    public void Dispose()
+    {
+        _loaded = false;
+        _backbone.ReleasePositionCache();
     }
 
     public IEnumerable<Tensor> EnumerateWeights()
@@ -72,16 +82,24 @@ public sealed class Da3SingleViewModel
             throw new ArgumentException($"pixels must be [images,3,H,W] with H and W multiples of {patch}; got {pixels.Shape}.", nameof(pixels));
         int images = (int)pixels.Shape[0], height = (int)pixels.Shape[2], width = (int)pixels.Shape[3];
 
-        Tensor[] taps = _backbone.EncodeIntermediates(backend, pixels, Preset.OutLayers);
-        Tensor[] features = new Tensor[taps.Length];
-        for (int i = 0; i < taps.Length; i++)
+        // Replace each tap with its owned patch copy so cleanup also covers any unprocessed taps.
+        Tensor[] features = _backbone.EncodeIntermediates(backend, pixels, Preset.OutLayers);
+        Tensor depth, sky;
+        try
         {
-            features[i] = DepthAnythingV2Model.SlicePatchTokens(taps[i], 1 + Preset.Backbone.NumRegisterTokens);
-            taps[i].Dispose();
-            tap?.Invoke($"feat_{i}", features[i]);
+            for (int i = 0; i < features.Length; i++)
+            {
+                Tensor sequence = features[i];
+                features[i] = DepthAnythingV2Model.SlicePatchTokens(sequence, 1 + Preset.Backbone.NumRegisterTokens);
+                sequence.Dispose();
+                tap?.Invoke($"feat_{i}", features[i]);
+            }
+            (depth, sky) = _head.ForwardWithSky(backend, features, height / patch, width / patch, tap);
         }
-        (Tensor depth, Tensor sky) = _head.ForwardWithSky(backend, features, height / patch, width / patch, tap);
-        foreach (Tensor feature in features) feature.Dispose();
+        finally
+        {
+            foreach (Tensor feature in features) feature.Dispose();
+        }
         using (depth) using (sky)
         {
             return new Da3SingleViewPrediction(depth.AsReadOnlySpan<float>().ToArray(), sky.AsReadOnlySpan<float>().ToArray(), images, height, width);

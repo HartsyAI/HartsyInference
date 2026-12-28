@@ -1,6 +1,7 @@
 using HartsyInference.Engine.Features;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
@@ -8,6 +9,7 @@ using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Requests;
 using HartsyInference.Diffusion.Utilities;
 using HartsyInference.Engine.Planning;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -94,10 +96,12 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
                 VideoRecipeUtils.PatchAlignedMultiple(_config.VaeSpatialCompression, _config.PatchSize));
         }
 
+        using IDisposable? phases = PrepareCappedPhases(request, width, height, numFrames, prompt, negative, out long? workspace);
         (Tensor promptEmbeds, Tensor negEmbeds) = EncodeWeightedPrompts(prompt, negative);
 
-        VideoGenerationRequest inner = new VideoGenerationRequest
+        VideoGenerationRequest inner = new WanVideoGenerationRequest
         {
+            DenoiserWorkspaceBytes = workspace,
             Prompt = prompt,
             NegativePrompt = negative,
             Width = width,
@@ -217,10 +221,12 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
         (int width, int height) = VideoRecipeUtils.ResolveResolution(settings,
             VideoRecipeUtils.PatchAlignedMultiple(_config.VaeSpatialCompression, _config.PatchSize));
 
+        using IDisposable? phases = PrepareCappedPhases(request, width, height, numFrames, prompt, negative, out long? workspace);
         (Tensor promptEmbeds, Tensor negEmbeds) = EncodeWeightedPrompts(prompt, negative);
 
-        VideoGenerationRequest inner = new VideoGenerationRequest
+        VideoGenerationRequest inner = new WanVideoGenerationRequest
         {
+            DenoiserWorkspaceBytes = workspace,
             Prompt = prompt,
             NegativePrompt = negative,
             Width = width,
@@ -290,12 +296,10 @@ public sealed partial class WanVideoRecipePipeline : IVideoRecipePipeline
     /// the cache keeps its own copies.</remarks>
     private (Tensor Prompt, Tensor Negative) EncodeWeightedPrompts(string prompt, string negative)
     {
-        if (_cachedPromptEmbeds is not null && _cachedNegativeEmbeds is not null
-            && string.Equals(prompt, _cachedPrompt, StringComparison.Ordinal)
-            && string.Equals(negative, _cachedNegative, StringComparison.Ordinal))
+        if (HasPrompt(prompt, negative))
         {
             Logs.Info("[Wan] prompt-embedding cache hit — umT5 phase skipped");
-            return (_cachedPromptEmbeds.To(_cachedPromptEmbeds.Device), _cachedNegativeEmbeds.To(_cachedNegativeEmbeds.Device));
+            return (_cachedPromptEmbeds!.To(_cachedPromptEmbeds.Device), _cachedNegativeEmbeds!.To(_cachedNegativeEmbeds.Device));
         }
         (Tensor promptEmbeds, Tensor negativeEmbeds) =
             VideoRecipeUtils.EncodeWeightedWanPrompts(_textBackend, _umt5, _tokenizer, _config.TextDim, prompt, negative);

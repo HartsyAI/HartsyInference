@@ -70,8 +70,16 @@ internal sealed class StreamingConvTranspose2d : IDisposable
         if (TailFrames == 0)
             return null;
         Tensor tail = new(new TensorShape((long)TailFrames * lanes, OutChannels, 1, (long)width * _strideWidth), DType.F32);
-        backend.Fill(tail, 0f);
-        return tail;
+        try
+        {
+            backend.Fill(tail, 0f);
+            return tail;
+        }
+        catch
+        {
+            tail.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Upsamples <paramref name="input"/> and advances <paramref name="tail"/> past it. The caller owns the

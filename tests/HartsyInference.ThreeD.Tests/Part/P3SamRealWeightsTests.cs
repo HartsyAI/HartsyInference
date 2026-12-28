@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ThreeD.Models.Hunyuan3D.Part;
@@ -61,6 +63,10 @@ public sealed class P3SamRealWeightsTests(ITestOutputHelper output)
         watch.Restart();
         P3SamHeads.Result result = heads.Segment(backend, prepared, unit.AsSpan(0, 3));
         output.WriteLine($"one prompt: {watch.Elapsed.TotalSeconds:F1} s; predicted IoU {string.Join(", ", result.Iou.Select(v => v.ToString("F3")))}; mask sizes {string.Join(", ", result.Masks.Select(m => m.Count(p => p > 0.5f)))}");
+        using IncrementalHash digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (float[] values in result.Masks.Append(result.Iou))
+            digest.AppendData(MemoryMarshal.AsBytes(values.AsSpan()));
+        output.WriteLine($"mask and IoU digest {Convert.ToHexString(digest.GetHashAndReset())}");
         Assert.All(result.Iou, v => Assert.InRange(v, 0f, 1f));
         Assert.All(result.Masks.SelectMany(m => m), v => Assert.True(float.IsFinite(v)));
     }

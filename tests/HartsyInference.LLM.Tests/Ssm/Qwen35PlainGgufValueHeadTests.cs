@@ -54,6 +54,32 @@ public sealed unsafe class Qwen35PlainGgufValueHeadTests
     }
 
     [Fact]
+    public void TiedQ8EmbeddingUsesThePlannedRepresentationAndTheSameHostGather()
+    {
+        (Dictionary<string, float[]> raw, Dictionary<string, Tensor> hf) = SenseNovaLoopTests.TinyWeights(11, 2);
+        string path = Path.Combine(Path.GetTempPath(), $"qwen35_packed_{Guid.NewGuid():N}.gguf");
+        try
+        {
+            WritePlainTinyGguf(path, raw, fused: true, quantizedEmbedding: true);
+            using CpuBackend backend = new();
+            using Qwen35Model packed = Qwen35Model.Load(path, 32, false, new HashSet<DType> { DType.Q8_0 });
+            using Qwen35Model expanded = Qwen35Model.Load(path, 32, true);
+            using Qwen35Model partial = Qwen35Model.Load(path, 32, false, new HashSet<DType> { DType.Q4_K });
+            Assert.Equal(DType.Q8_0, packed.HeadTable.DType);
+            Assert.Equal(DType.F32, expanded.HeadTable.DType);
+            Assert.Equal(DType.F32, partial.HeadTable.DType);
+            float[] expected = expanded.ForwardHiddenStates(backend, Ids);
+            Assert.Equal(expected, packed.ForwardHiddenStates(backend, Ids));
+            Assert.Equal(expected, partial.ForwardHiddenStates(backend, Ids));
+        }
+        finally
+        {
+            foreach (Tensor tensor in hf.Values) tensor.Dispose();
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void QuantizedSsmOut_KeepsItsTypeWhenAskedAndTheBlocksDivideTheHeadWidth()
     {
         // 128-wide heads against Q8_0's 32-element blocks: a head is four whole blocks, so the columns move as bytes and the type stays.
@@ -208,7 +234,7 @@ public sealed unsafe class Qwen35PlainGgufValueHeadTests
 
     /// <summary>Writes the tiny checkpoint as llama.cpp's converter lays out a plain Qwen3.5 file: separate or fused qkv, gate, beta and alpha projections, the
     /// value heads of every linear-attention layer tiled, <c>A_log</c> as <c>-exp</c>, one added to every norm weight but the linear-attention norm.</summary>
-    private static void WritePlainTinyGguf(string path, Dictionary<string, float[]> hf, bool fused)
+    private static void WritePlainTinyGguf(string path, Dictionary<string, float[]> hf, bool fused, bool quantizedEmbedding = false)
     {
         const string root = "model.language_model";
         const string arch = "qwen35";
@@ -240,6 +266,11 @@ public sealed unsafe class Qwen35PlainGgufValueHeadTests
         {
             Tensor t = cols > 0 ? Matrix(data, rows, cols) : Vector(data);
             keep.Add(t);
+            if (quantizedEmbedding && name == "token_embd.weight")
+            {
+                t = GgufQuantizer.Quantize(t, DType.Q8_0);
+                keep.Add(t);
+            }
             writer.AddTensor(name, t);
         }
         float[] OnePlus(float[] w) => w.Select(v => v + 1f).ToArray();

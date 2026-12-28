@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
 using HartsyInference.ThreeD.Models.CoLa3D;
 using HartsyInference.ThreeD.Pipelines;
@@ -20,7 +21,10 @@ internal static class MeshRequestValidator
             throw new ArgumentOutOfRangeException(nameof(request), request.PreviewTriangles, "PreviewTriangles must not be negative; 0 returns no preview.").ForField(nameof(MeshRequest.PreviewTriangles));
         // An id the engine does not know fails as an unknown model below, not as a range error.
         if (MeshModelProfiles.Find(id) is not null)
+        {
             MeshSeed.Require(request);
+            RequireNonnegativeGrid(request.GridResolution);
+        }
         if (request.Quality != MeshQuality.Default && MeshModelProfiles.Find(id)?.Presets.ContainsKey(request.Quality) == false)
             throw new NotSupportedException($"3D model '{id}' has no {request.Quality} preset; leave Quality at Default.").ForField(nameof(MeshRequest.Quality));
         if (request.Control is not null && !MeshModelIds.OmniMesh.Contains(id))
@@ -102,13 +106,45 @@ internal static class MeshRequestValidator
                     .ForField(nameof(MeshRequest.Image));
             }
         }
-        else if (id == "triposr")
-        {
-            TagPipelineErrors(() => TripoSrPipeline.ValidateGrid(request.GridResolution));
-        }
+        else
+            ValidateGrid(id, request.GridResolution);
+    }
+
+    private static void RequireNonnegativeGrid(int grid)
+    {
+        if (grid < 0)
+            throw new ArgumentOutOfRangeException(nameof(grid), grid, "GridResolution must be nonnegative. Use 0 for the default.")
+                .ForField(nameof(MeshRequest.GridResolution));
+    }
+
+    /// <summary>The grid checks a memory preview can perform without an input image or scene.</summary>
+    internal static void ValidateGrid(string id, int grid)
+    {
+        RequireNonnegativeGrid(grid);
+        if (grid == 0) return;
+        if (id == "triposr")
+            TagPipelineErrors(() => TripoSrPipeline.ValidateGrid(grid));
         else if (MeshModelIds.Hunyuan3D.Contains(id))
+            TagPipelineErrors(() => Hunyuan3DShapePipeline.ValidateGrid(grid, UsesFlashVdm(id)));
+        else if (id == MeshModelIds.Trellis2)
+            TagPipelineErrors(() => Trellis2ImageTo3DPipeline.ResolveType(grid));
+        else if (id == MeshModelIds.Pixal3D)
+            TagPipelineErrors(() => Pixal3DImageTo3DPipeline.ResolveGrid(grid));
+        else if (MeshModelIds.SceneMesh.Contains(id))
+            ValidateSceneGrid(grid, null);
+        else if (MeshModelProfiles.Find(id) is { } profile)
         {
-            TagPipelineErrors(() => Hunyuan3DShapePipeline.ValidateGrid(request.GridResolution, UsesFlashVdm(id)));
+            MeshFieldSpec field = profile.Fields.Single(f => f.Name == nameof(MeshRequest.GridResolution));
+            if (field.Access == MeshFieldAccess.Rejected)
+                throw new NotSupportedException($"3D model '{id}' does not accept a grid. Leave GridResolution at 0.")
+                    .ForField(field.Name);
+            if (field.Access != MeshFieldAccess.Used) return;
+            if (grid < field.Min || grid > field.Max)
+            {
+                string range = field.Max is null ? $"at least {field.Min}" : $"between {field.Min} and {field.Max}";
+                throw new ArgumentOutOfRangeException(nameof(grid), grid, $"The '{id}' grid must be {range}. Use 0 for the default.")
+                    .ForField(field.Name);
+            }
         }
     }
 
@@ -180,11 +216,15 @@ internal static class MeshRequestValidator
             throw new NotSupportedException($"3D model '{id}' decomposes a triangle scene; supply MeshRequest.SceneMesh as obj or glb.").ForField(nameof(MeshRequest.SceneMesh));
         if (request.Image is not null)
             throw new NotSupportedException($"3D model '{id}' takes a scene mesh, not an image; leave MeshRequest.Image empty.").ForField(nameof(MeshRequest.Image));
-        CoLa3DPrompt? prompt = request.ScenePrompt is null ? null : MeshService.ToCoLa3DPrompt(request.ScenePrompt);
+        ValidateSceneGrid(request.GridResolution, request.ScenePrompt is null ? null : MeshService.ToCoLa3DPrompt(request.ScenePrompt));
+    }
+
+    private static void ValidateSceneGrid(int grid, CoLa3DPrompt? prompt)
+    {
         CoLa3DConfig.QuerySourceKind source = prompt?.Kind ?? CoLa3DConfig.QuerySourceKind.Fixed;
         try
         {
-            CoLa3DPipeline.ValidateRequest(CoLa3DConfig.ForQuerySource(source), request.GridResolution, prompt);
+            CoLa3DPipeline.ValidateRequest(CoLa3DConfig.ForQuerySource(source), grid, prompt);
         }
         catch (ArgumentException error) when (error.ParamName == "resolution")
         {
@@ -222,8 +262,7 @@ internal static class MeshRequestValidator
             throw new NotSupportedException($"3D model '{id}' takes no scene prompt; ScenePrompt applies to cola3d.").ForField(nameof(MeshRequest.ScenePrompt));
         if (request.Steps is < 0 or > 1000)
             throw new ArgumentOutOfRangeException(nameof(request), request.Steps, "The X-Part flow steps must be between 1 and 1000 (0 takes the default of 50).").ForField(nameof(MeshRequest.Steps));
-        if (request.GridResolution != 0 && request.GridResolution is < 32 or > 512)
-            throw new ArgumentOutOfRangeException(nameof(request), request.GridResolution, "The X-Part grid must be between 32 and 512 (0 takes the default of 256; upstream's is 512).").ForField(nameof(MeshRequest.GridResolution));
+        ValidateGrid(id, request.GridResolution);
     }
 
     /// <summary>Omni takes an image and a control signal; Steps (0 takes 50) and GridResolution (0 takes 384, else 32 to 512) are real settings.</summary>
@@ -239,8 +278,7 @@ internal static class MeshRequestValidator
         RequireMatteForAuto(id, request, matterAvailable);
         if (request.Steps is < 0 or > 1000)
             throw new ArgumentOutOfRangeException(nameof(request), request.Steps, "The Omni flow steps must be between 1 and 1000 (0 takes the default of 50).").ForField(nameof(MeshRequest.Steps));
-        if (request.GridResolution != 0 && request.GridResolution is < 32 or > 512)
-            throw new ArgumentOutOfRangeException(nameof(request), request.GridResolution, "The Omni grid must be between 32 and 512 (0 takes the default of 384).").ForField(nameof(MeshRequest.GridResolution));
+        ValidateGrid(id, request.GridResolution);
         OmniControlMapper.Validate(id, request.Control);
     }
 
@@ -286,10 +324,8 @@ internal static class MeshRequestValidator
         if (request.ScenePrompt is not null)
             throw new NotSupportedException($"3D model '{id}' takes no scene prompt; ScenePrompt applies to cola3d.").ForField(nameof(MeshRequest.ScenePrompt));
         RequireMatteForAuto(id, request, matterAvailable);
-        if (request.Steps < 0 || request.GridResolution < 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(request), "Steps and GridResolution must not be negative.")
-                .ForField(request.Steps < 0 ? nameof(MeshRequest.Steps) : nameof(MeshRequest.GridResolution));
-        }
+        if (request.Steps < 0)
+            throw new ArgumentOutOfRangeException(nameof(request), "Steps must not be negative.").ForField(nameof(MeshRequest.Steps));
+        ValidateGrid(id, request.GridResolution);
     }
 }

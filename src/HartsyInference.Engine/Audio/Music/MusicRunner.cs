@@ -17,6 +17,9 @@ internal sealed class MusicRunner(
     /// <summary>The checkpoint identity a stage bundle records; null for a family that saves no stages.</summary>
     internal CheckpointIdentity? Identity { get; init; }
 
+    /// <summary>Immutable facts for the loaded CPU checkpoint, independent of later file changes.</summary>
+    internal MusicHostProfile? HostProfile { get; init; }
+
     /// <summary>Optional context-budget delegate; left null by models with no token budget to report.</summary>
     internal Func<MusicRequest, ScorePlanResult>? Budgeter { get; init; }
 

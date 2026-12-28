@@ -46,20 +46,32 @@ public sealed class FastFramesPixelDecoder : IDisposable
     public FastFramesPixelDecoderConfig Config => _config;
 
     /// <summary>Reads a decoder's shape from its checkpoint (names with or without the <c>pixel_head.</c> prefix that FastFrames-L
-    /// carries): the width from <c>entry_pw</c>, the input width from <c>bridge.weight</c> when there is one, the block counts
+    /// carries): the width from <c>modulation</c>, the input width from <c>bridge.weight</c> when there is one, the block counts
     /// from the block names.</summary>
-    public static FastFramesPixelDecoderConfig DetectConfig(IReadOnlyDictionary<string, Tensor> weights)
+    public static FastFramesPixelDecoderConfig DetectConfig(IReadOnlyDictionary<string, Tensor> weights) =>
+        DetectConfig(weights, key => CheckpointTensors.Require(weights, "FastFrames decoder", key).Shape);
+
+    /// <summary>Detects the same decoder configuration from checkpoint headers without allocating weights.</summary>
+    public static FastFramesPixelDecoderConfig DetectConfigFromShapes(IReadOnlyDictionary<string, TensorShape> shapes) =>
+        DetectConfig(shapes, key => FastFramesOps.RequireShape(shapes, "FastFrames decoder", key));
+
+    private static FastFramesPixelDecoderConfig DetectConfig<T>(IReadOnlyDictionary<string, T> weights,
+        Func<string, TensorShape> require)
     {
+        ArgumentNullException.ThrowIfNull(weights);
         string prefix = weights.ContainsKey("pixel_head.modulation") ? "pixel_head." : "";
-        int dim = (int)CheckpointTensors.Require(weights, "FastFrames decoder", prefix + "modulation").Shape[2];
-        int inputDim = weights.TryGetValue("bridge.weight", out Tensor? bridge) ? (int)bridge.Shape[1] : dim;
+        TensorShape modulation = require(prefix + "modulation");
+        if (modulation.Rank != 3 || modulation[2] is <= 0 or > int.MaxValue)
+            throw new InvalidDataException($"FastFrames decoder tensor '{prefix}modulation' has invalid shape {modulation}.");
+        int dim = (int)modulation[2];
+        int inputDim = weights.ContainsKey("bridge.weight") ? (int)require("bridge.weight")[1] : dim;
         int low = 0, high = 0;
         while (weights.ContainsKey($"{prefix}conv_low.{low}.dw.weight"))
             low++;
         while (weights.ContainsKey($"{prefix}conv_high.{high}.dw.weight"))
             high++;
-        int ffn = (int)(CheckpointTensors.Require(weights, "FastFrames decoder", $"{prefix}conv_low.0.pw1.weight").Shape[0] / dim);
-        int patch = (int)CheckpointTensors.Require(weights, "FastFrames decoder", prefix + "fc_out.weight").Shape[0];
+        int ffn = (int)(require($"{prefix}conv_low.0.pw1.weight")[0] / dim);
+        int patch = (int)require(prefix + "fc_out.weight")[0];
         // fc_out emits PatchT·PatchH·PatchW·OutChannels = 3072 for (4, 16, 16, 3); the patch is the released one.
         FastFramesPixelDecoderConfig defaults = new();
         if (patch != defaults.PatchT * defaults.PatchH * defaults.PatchW * defaults.OutChannels)

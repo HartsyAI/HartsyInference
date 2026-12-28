@@ -33,6 +33,9 @@ public sealed class P3SamAutoMask(IBackend backend, P3SamFeatures features, P3Sa
     /// <summary>Receives one line per stage with its wall time (sampling, features, prompts, masks, labelling).</summary>
     public Action<string>? StageLog { get; set; }
 
+    // Cumulative native CPU bytes after setup, after the first prompt creates the reusable buffers, and zero after release.
+    internal Action<long>? CpuHeadBytes { get; init; }
+
     /// <summary>Segments the mesh: <paramref name="vertices"/> (<c>[V, 3]</c>) and <paramref name="faces"/> (<c>[F, 3]</c>), already cleaned.</summary>
     public P3SamPartLabeler.Result Run(float[] vertices, int[] faces, Options? options = null, CancellationToken cancellationToken = default)
     {
@@ -56,25 +59,38 @@ public sealed class P3SamAutoMask(IBackend backend, P3SamFeatures features, P3Sa
 
         float[] unitFloat = [.. unit.Select(v => (float)v)];
         int[] prompts = SurfaceSampler.FarthestPointIndices(unitFloat, options.PromptCount);
-        using P3SamHeads.Prepared prepared = heads.Prepare(backend, feature, unitFloat, options.PointCount);
-        Stage("prompts and head setup");
-
         bool[][] masks = new bool[prompts.Length][];
         float[] iou = new float[prompts.Length];
-        for (int k = 0; k < prompts.Length; k++)
+        // Labelling needs only the selected masks and scores. Release the per-point head buffers before it starts.
+        Action<long>? observe = CpuHeadBytes is not null && backend.Device.IsCpu ? CpuHeadBytes : null;
+        P3SamHeads.Prepared prepared = heads.Prepare(backend, feature, unitFloat, options.PointCount);
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            P3SamHeads.Result r = heads.Segment(backend, prepared, unitFloat.AsSpan(prompts[k] * 3, 3));
-            int best = 0;
-            for (int m = 1; m < 3; m++)
-                if (r.Iou[m] > r.Iou[best])
-                    best = m;
-            masks[k] = [.. r.Masks[best].Select(p => p > 0.5f)];
-            iou[k] = r.Iou[best];
-            if ((k + 1) % 50 == 0)
-                StageLog?.Invoke($"  prompt {k + 1}/{prompts.Length}: {clock.Elapsed.TotalSeconds:F2} s into the mask stage");
+            observe?.Invoke(prepared.CpuBytes);
+            Stage("prompts and head setup");
+            for (int k = 0; k < prompts.Length; k++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                P3SamHeads.Result r = heads.Segment(backend, prepared, unitFloat.AsSpan(prompts[k] * 3, 3));
+                if (k == 0)
+                    observe?.Invoke(prepared.CpuBytes);
+                int best = 0;
+                for (int m = 1; m < 3; m++)
+                    if (r.Iou[m] > r.Iou[best])
+                        best = m;
+                masks[k] = [.. r.Masks[best].Select(p => p > 0.5f)];
+                iou[k] = r.Iou[best];
+                if ((k + 1) % 50 == 0)
+                    StageLog?.Invoke($"  prompt {k + 1}/{prompts.Length}: {clock.Elapsed.TotalSeconds:F2} s into the mask stage");
+            }
+        }
+        finally
+        {
+            prepared.Dispose();
+            observe?.Invoke(0);
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         Stage($"masks for {prompts.Length} prompts");
         P3SamPartLabeler.Result result = P3SamPartLabeler.Label(vertices, faces, unitFloat, pointFace, masks, iou, options.PostProcess, options.Threshold);
         Stage("labels and boxes");

@@ -12,6 +12,7 @@ public sealed class GgufLanguageModel : IDisposable
 {
     private readonly GgufModelLoader.LoadedGgufModel? _handle;
     private readonly IDisposable? _owner;
+    private ConversionLifetime? _conversions;
     private int _disposed;
 
     /// <summary>GGUF quant formats the CUDA path supports directly (dequant-to-F16 and the fused GEMV); other quant tensors are dequantized to F32 at load.</summary>
@@ -28,6 +29,12 @@ public sealed class GgufLanguageModel : IDisposable
 
     /// <summary>The GGUF <c>general.architecture</c> string (e.g. "qwen2", "qwen3", "llama").</summary>
     public string Architecture => _handle?.Architecture ?? Config.Architecture ?? string.Empty;
+
+    /// <summary>Directory models have an external owner. Only a GGUF load can own conversion buffers.</summary>
+    internal bool HasGgufHandle => _handle is not null;
+
+    /// <summary>Only populated for profiled CPU loads. The engine releases these after active leases drain.</summary>
+    internal IReadOnlyList<StackedExperts.CpuStack> CpuExpertStacks { get; private set; } = [];
 
     /// <summary>The tokenizer built from the GGUF's embedded vocab/merges/special tokens.</summary>
     public ILlmTokenizer Tokenizer { get; }
@@ -143,7 +150,7 @@ public sealed class GgufLanguageModel : IDisposable
     };
 
     /// <summary>Compiles the model's own Jinja <c>chat_template</c> when present, but stays tolerant: some models ship templates using constructs the engine doesn't support (Python slicing), so falls back to ChatML (when the tokenizer has <c>&lt;|im_start|&gt;</c>/<c>&lt;|im_end|&gt;</c>) or <see cref="RawCompletionTemplate"/> rather than failing the whole load — a bare <see cref="GenerationRequest.Prompt"/> should never crash regardless of what turn format the model natively wants.</summary>
-    internal static IChatTemplate BuildTemplate(GgufMetadata meta, ILlmTokenizer tokenizer)
+    public static IChatTemplate BuildTemplate(GgufMetadata meta, ILlmTokenizer tokenizer)
     {
         IChatTemplate ChatMlOrRaw() =>
             tokenizer.SpecialId("<|im_start|>") is not null && tokenizer.SpecialId("<|im_end|>") is not null
@@ -194,15 +201,17 @@ public sealed class GgufLanguageModel : IDisposable
     public sealed class TpCheckpoint : IDisposable
     {
         private readonly GgufModelLoader.LoadedGgufModel _handle;
+        private readonly HashSet<Tensor> _converted;
         private int _disposed;
 
         /// <summary>The GGUF architecture the checkpoint was loaded as (for example <c>llama</c>).</summary>
         public string Architecture => _handle.Architecture;
 
         internal TpCheckpoint(GgufModelLoader.LoadedGgufModel handle, Dictionary<string, Tensor> weights,
-            TransformerConfig config, ILlmTokenizer tokenizer, IChatTemplate template)
+            TransformerConfig config, ILlmTokenizer tokenizer, IChatTemplate template, HashSet<Tensor> converted)
         {
             _handle = handle;
+            _converted = converted;
             Weights = weights;
             Config = config;
             Tokenizer = tokenizer;
@@ -217,9 +226,12 @@ public sealed class GgufLanguageModel : IDisposable
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            // Mirrors GenericTransformer's weight ownership: dict values are mmap-borrowed views or owned
-            // dequant/split copies — Tensor.Dispose is safe for both.
-            foreach (Tensor t in Weights.Values) t.Dispose();
+            // Invalidate all aliases before releasing their backing conversions. A fused projection
+            // or expert stack disappears from Weights when it is replaced by zero-copy slices.
+            foreach (Tensor tensor in Weights.Values)
+                if (!_converted.Contains(tensor)) tensor.Dispose();
+            foreach (Tensor tensor in _converted) tensor.Dispose();
+            _converted.Clear();
             _handle.Dispose();
         }
     }
@@ -227,16 +239,20 @@ public sealed class GgufLanguageModel : IDisposable
     /// <summary>Loads the checkpoint for tensor-parallel use — same relabel/dequant/fused-split pipeline as <see cref="Load"/>, stopping before <see cref="GenericTransformer"/> construction.</summary>
     public static TpCheckpoint LoadForTensorParallel(string path, bool lowVramQuant = false)
     {
+        HashSet<Tensor> converted = new(ReferenceEqualityComparer.Instance);
         GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(path);
         try
         {
-            (Dictionary<string, Tensor> weights, TransformerConfig config) = PrepareWeights(handle, lowVramQuant, dequantizeToF32: false);
+            // Both depend only on metadata. Reject a broken tokenizer before widening private
+            // tensors that the mapping alone cannot release on a failed load.
             ILlmTokenizer tokenizer = BuildTokenizer(handle.Metadata);
             IChatTemplate template = BuildTemplate(handle.Metadata, tokenizer);
-            return new TpCheckpoint(handle, weights, config, tokenizer, template);
+            (Dictionary<string, Tensor> weights, TransformerConfig config) = PrepareWeights(handle, lowVramQuant, dequantizeToF32: false, converted: converted);
+            return new TpCheckpoint(handle, weights, config, tokenizer, template, converted);
         }
         catch
         {
+            foreach (Tensor tensor in converted) tensor.Dispose();
             handle.Dispose();
             throw;
         }
@@ -245,21 +261,46 @@ public sealed class GgufLanguageModel : IDisposable
     /// <summary>Loads the GGUF at <paramref name="path"/>; <paramref name="lowVramQuant"/> keeps weights compressed on-device instead of caching dequantized F16, and <paramref name="dequantizeToF32"/> widens every quantized/half tensor to F32 for the CPU backend (F32-only, can't consume compressed projection weights). <paramref name="keepQuantized"/> exempts those quantized formats from <paramref name="dequantizeToF32"/>: a backend that reads only some block formats directly (Vulkan) keeps them packed and has the rest widened.</summary>
     public static GgufLanguageModel Load(string path, bool lowVramQuant = false, bool dequantizeToF32 = false,
         IReadOnlySet<DType>? keepQuantized = null)
+        => LoadCore(path, lowVramQuant, dequantizeToF32, keepQuantized, trackCpuExpertStacks: false);
+
+    internal static GgufLanguageModel LoadCore(string path, bool lowVramQuant, bool dequantizeToF32,
+        IReadOnlySet<DType>? keepQuantized, bool trackCpuExpertStacks, bool skipProjectionFusion = false)
     {
+        if (skipProjectionFusion && (!dequantizeToF32 || keepQuantized is { Count: > 0 }))
+            throw new ArgumentException("Separate CPU projections require fully widened F32 weights.", nameof(skipProjectionFusion));
+        HashSet<Tensor> converted = new(ReferenceEqualityComparer.Instance);
         GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(path);
+        List<StackedExperts.CpuStack>? stacks = null;
+        GenericTransformer? transformer = null;
         try
         {
-            (Dictionary<string, Tensor> weights, TransformerConfig config) = PrepareWeights(handle, lowVramQuant, dequantizeToF32, keepQuantized);
-            GenericTransformer transformer = new(config);
-            transformer.LoadWeights(weights, "model");
+            if (trackCpuExpertStacks && dequantizeToF32 && keepQuantized is not { Count: > 0 } && handle.Architecture == "granitemoe")
+                stacks = [];
+            (Dictionary<string, Tensor> weights, TransformerConfig config) = PrepareWeights(handle, lowVramQuant, dequantizeToF32, keepQuantized, stacks, converted);
+            transformer = new(config, skipProjectionFusion);
+            transformer.LoadWeightsCore(weights, "model", lmHeadKey: null, rollback: converted);
 
             ILlmTokenizer tokenizer = BuildTokenizer(handle.Metadata);
             IChatTemplate template = BuildTemplate(handle.Metadata, tokenizer);
 
-            return new GgufLanguageModel(handle, null, config, transformer, tokenizer, template);
+            return new GgufLanguageModel(handle, null, config, transformer, tokenizer, template)
+            {
+                CpuExpertStacks = stacks is null ? [] : stacks,
+                _conversions = new ConversionLifetime(converted, transformer.EnumerateWeights()),
+            };
         }
         catch
         {
+            // No pipeline can have borrowed the views yet. Later failures (including tokenizer
+            // validation) must release the tracked conversions even without a model to unload.
+            transformer?.Dispose();
+            if (stacks is not null)
+                foreach (StackedExperts.CpuStack stack in stacks)
+                {
+                    converted.Remove(stack.Source);
+                    stack.Release();
+                }
+            foreach (Tensor tensor in converted) tensor.Dispose();
             handle.Dispose();
             throw;
         }
@@ -267,14 +308,15 @@ public sealed class GgufLanguageModel : IDisposable
 
     /// <summary>The shared load core: relabel GGUF dims → dequant unsupported formats → split fused tensors → infer config; everything up to (but excluding) transformer construction.</summary>
     internal static (Dictionary<string, Tensor> Weights, TransformerConfig Config) PrepareWeights(
-        GgufModelLoader.LoadedGgufModel handle, bool lowVramQuant, bool dequantizeToF32, IReadOnlySet<DType>? keepQuantized = null)
+        GgufModelLoader.LoadedGgufModel handle, bool lowVramQuant, bool dequantizeToF32, IReadOnlySet<DType>? keepQuantized = null,
+        List<StackedExperts.CpuStack>? cpuStacks = null, HashSet<Tensor>? converted = null)
     {
         if (SsmArchitectures.Contains(handle.Architecture))
             throw new NotSupportedException($"'{handle.Architecture}' is a state-space (non-transformer) architecture — load it via HartsyInference.LLM.Ssm.SsmLanguageModel, not GgufLanguageModel.");
         if (Looped.LoopedConfigFactory.Architectures.Contains(handle.Architecture))
             throw new NotSupportedException($"'{handle.Architecture}' is a looped (latent-recurrent) architecture — load it via HartsyInference.LLM.Looped.LoopedLanguageModel, not GgufLanguageModel.");
 
-        Dictionary<string, Tensor> weights = RelabelAndWidenWeights(handle, dequantizeToF32, keepQuantized);
+        Dictionary<string, Tensor> weights = RelabelAndWidenWeights(handle, dequantizeToF32, keepQuantized, converted);
 
         // Phi-3 fuses q/k/v into one attn_qkv tensor and gate/up into one ffn_up tensor; split them into the
         // separate projections the transformer expects (contiguous row-byte copy, dtype-preserving → works
@@ -288,15 +330,18 @@ public sealed class GgufLanguageModel : IDisposable
         TransformerConfig config = GgufConfigFactory.FromGguf(handle.Metadata, weights, lowVramQuant);
         // MoE: GGUF stacks all experts into one 3D tensor per projection; split them into the per-expert 2D
         // weights the MoE block loads (reshape to 2D + contiguous row-byte slice, dtype-preserving).
-        if (config.Moe is not null) SplitStackedExperts(weights, config);
+        if (config.Moe is not null) SplitStackedExperts(weights, config, cpuStacks);
         return (weights, config);
     }
 
     /// <summary>The loader stage every GGUF decoder shares: relabels each rank-2 tensor from GGUF's <c>[in, out]</c> to <c>[out, in]</c> (a metadata swap over the mmap, no data moves) and widens the quantized formats the device cannot read — every quantized and half tensor when <paramref name="dequantizeToF32"/> asks for the F32-only CPU path, except the <paramref name="keepQuantized"/> formats a backend reads packed.</summary>
     internal static Dictionary<string, Tensor> RelabelAndWidenWeights(GgufModelLoader.LoadedGgufModel handle, bool dequantizeToF32,
-        IReadOnlySet<DType>? keepQuantized = null)
+        IReadOnlySet<DType>? keepQuantized, HashSet<Tensor>? converted)
     {
-        Dictionary<string, Tensor> weights = new(StringComparer.Ordinal);
+        // Reserve tracking space before acquiring any private storage. Relabels and mapped tensors
+        // remain borrowed. At most one owned conversion can be created per input.
+        converted?.EnsureCapacity(handle.Weights.Count);
+        Dictionary<string, Tensor> weights = new(handle.Weights.Count, StringComparer.Ordinal);
         foreach (KeyValuePair<string, Tensor> kv in handle.Weights)
         {
             Tensor t = kv.Value;
@@ -306,6 +351,7 @@ public sealed class GgufLanguageModel : IDisposable
             // mix) are dequantized to F32 up front; the supported formats stay quantized for the
             // dequant-to-F16 / fused-GEMV path. The CPU backend is F32-only, so dequantizeToF32 widens
             // everything (quantized and half-float) to F32 instead.
+            Tensor source = t;
             if (t.DType.IsQuantized && keepQuantized?.Contains(t.DType) == true)
             {
                 // Kept packed: the backend reads this block format directly.
@@ -314,6 +360,7 @@ public sealed class GgufLanguageModel : IDisposable
                 t = GgufDequantizer.Dequantize(t, DType.F32);
             else if (dequantizeToF32 && t.DType.IsFloatingPoint && t.DType != DType.F32)
                 t = t.CastTo(DType.F32);
+            if (!ReferenceEquals(source, t)) converted?.Add(t);
             weights[kv.Key] = t;
         }
         return weights;
@@ -387,7 +434,8 @@ public sealed class GgufLanguageModel : IDisposable
 
     /// <summary>Splits each MoE layer's stacked expert tensors (<c>gate_exps</c>/<c>up_exps</c>/<c>down_exps</c>, shape <c>[E, ·, ·]</c>) into the per-expert 2D <c>experts.{i}.{gate,up,down}_proj</c> weights the MoE block loads via a flatten-to-2D + per-expert row-byte copy (no dequant needed).</summary>
     /// <remarks>Internal (not private) so <c>HartsyInference.LLM.Tests</c> can regression-test the fused-vs-separate expert tensor split directly, without constructing a full synthetic GGUF file.</remarks>
-    internal static void SplitStackedExperts(Dictionary<string, Tensor> w, TransformerConfig cfg)
+    internal static void SplitStackedExperts(Dictionary<string, Tensor> w, TransformerConfig cfg,
+        List<StackedExperts.CpuStack>? cpuStacks = null)
     {
         int e = cfg.Moe!.NumExperts;
         int hidden = cfg.Moe.ExpertWidth(cfg.HiddenSize);
@@ -402,10 +450,10 @@ public sealed class GgufLanguageModel : IDisposable
                 SplitFusedGateUpExperts(w, $"{p}.gate_up_exps.weight", $"{p}.experts.{{0}}.gate_proj.weight", $"{p}.experts.{{0}}.up_proj.weight", e, inter, hidden);
             else
             {
-                SplitExperts(w, $"{p}.gate_exps.weight", $"{p}.experts.{{0}}.gate_proj.weight", e, inter, hidden);
-                SplitExperts(w, $"{p}.up_exps.weight", $"{p}.experts.{{0}}.up_proj.weight", e, inter, hidden);
+                SplitExperts(w, $"{p}.gate_exps.weight", $"{p}.experts.{{0}}.gate_proj.weight", e, inter, hidden, cpuStacks);
+                SplitExperts(w, $"{p}.up_exps.weight", $"{p}.experts.{{0}}.up_proj.weight", e, inter, hidden, cpuStacks);
             }
-            SplitExperts(w, $"{p}.down_exps.weight", $"{p}.experts.{{0}}.down_proj.weight", e, hidden, inter);
+            SplitExperts(w, $"{p}.down_exps.weight", $"{p}.experts.{{0}}.down_proj.weight", e, hidden, inter, cpuStacks);
         }
     }
 
@@ -419,10 +467,14 @@ public sealed class GgufLanguageModel : IDisposable
 
     /// <summary>Splits one stacked expert tensor into per-expert <c>[outDim, inDim]</c> views (<see cref="StackedExperts.Split"/>), then removes the stacked source.</summary>
     private static void SplitExperts(Dictionary<string, Tensor> w, string stackedKey, string targetFormat,
-        int e, int outDim, int inDim)
+        int e, int outDim, int inDim, List<StackedExperts.CpuStack>? cpuStacks)
     {
         if (!w.Remove(stackedKey, out Tensor? stacked)) return;
-        StackedExperts.Split(w, stacked, targetFormat, e, outDim, inDim);
+        // RelabelAndWidenWeights leaves F32 file tensors mapped. Only a widened, private rank-3
+        // allocation can back an owned expert stack. Record it before the split hides its identity.
+        bool converted = cpuStacks is not null && stacked.Shape.Rank == 3 && stacked.OwnsMemory
+            && stacked.Device.IsCpu && stacked.DType == DType.F32;
+        StackedExperts.SplitCore(w, stacked, targetFormat, e, outDim, inDim, converted ? cpuStacks : null);
     }
 
     /// <summary>Views rows <c>[startRow, startRow+numRows)</c> of a rank-2 tensor as a new tensor of the same dtype, rooting the source; a row is contiguous in both float and block-quantized layouts (quant blocks run along the column dim), so this is a plain byte-range copy that works on quantized weights.</summary>
@@ -439,8 +491,56 @@ public sealed class GgufLanguageModel : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        Transformer.Dispose();
-        _handle?.Dispose();
-        _owner?.Dispose();
+        try
+        {
+            if (_conversions is not null) _conversions.Release(Transformer);
+            else Transformer.Dispose();
+        }
+        finally
+        {
+            _conversions = null;
+            CpuExpertStacks = [];
+            _handle?.Dispose();
+            _owner?.Dispose();
+        }
+    }
+
+    /// <summary>On a successful load the decoder borrows the checkpoint's conversions. Some are only
+    /// used during construction (e.g. a scale folded into a norm), so tracking must not make those
+    /// permanent. A live row view already roots its parent, including through a flattened MoE stack.</summary>
+    internal sealed class ConversionLifetime
+    {
+        private readonly (WeakReference<Tensor> Copy, Tensor? Live)[] _copies;
+        private readonly WeakReference<Tensor>[] _views;
+
+        /// <summary>Records loader-owned allocations and any published aliases without extending their lifetime.</summary>
+        internal ConversionLifetime(HashSet<Tensor> converted, IEnumerable<Tensor>? weights = null)
+        {
+            _copies = new (WeakReference<Tensor>, Tensor?)[converted.Count];
+            int i = 0;
+            foreach (Tensor copy in converted) _copies[i++].Copy = new(copy);
+            // Replacing an expert stack must also release its old views and the parents they root.
+            _views = weights is null ? [] : [.. weights.Where(static t => !t.OwnsMemory).Select(static t => new WeakReference<Tensor>(t))];
+        }
+
+        /// <summary>Retires the borrower before invalidating its live views and freeing private storage.</summary>
+        internal void Release(IDisposable transformer)
+        {
+            // Hold the live copies through alias invalidation, without allocating during teardown.
+            for (int i = 0; i < _copies.Length; i++) _copies[i].Copy.TryGetTarget(out _copies[i].Live);
+            Exception? first = null;
+            ReleaseOne(transformer);
+            foreach (WeakReference<Tensor> view in _views)
+                if (view.TryGetTarget(out Tensor? alias)) ReleaseOne(alias);
+            foreach ((WeakReference<Tensor> Copy, Tensor? Live) entry in _copies)
+                if (entry.Live is not null) ReleaseOne(entry.Live);
+            if (first is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(first);
+
+            void ReleaseOne(IDisposable item)
+            {
+                try { item.Dispose(); }
+                catch (Exception ex) { first ??= ex; }
+            }
+        }
     }
 }

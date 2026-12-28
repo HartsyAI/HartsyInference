@@ -35,7 +35,7 @@ public sealed class DenseLayerTests(ITestOutputHelper log)
         float[] x = [.. Enumerable.Range(0, 40).Select(i => MathF.Sin(i))];
         float[] output = Run(layer, x, 5);
         Assert.NotEqual(x, output);
-        Compare(output, Run(layer, x, 1), "tiny decode");
+        Compare(log, output, Run(layer, x, 1), "tiny decode");
     }
 
     [Theory]
@@ -63,9 +63,9 @@ public sealed class DenseLayerTests(ITestOutputHelper log)
         Assert.Equal(5 * 4096, input.Length);
         Assert.Equal(input.Length, expected.Length);
         for (int run = 1; run <= 3; run++)
-            Compare(expected, Run(layer, input, 5), $"prefill {run}");
+            Compare(log, expected, Run(layer, input, 5), $"prefill {run}");
         float[] decoded = Run(layer, input, 4);
-        Compare(expected, decoded, "4 + 1 decode");
+        Compare(log, expected, decoded, "4 + 1 decode");
         if (Environment.GetEnvironmentVariable("LING33_ARTIFACTS") is { Length: > 0 } directory)
         {
             string output = Path.Combine(directory, $"ling33-layer0-{Guid.NewGuid():N}.f32");
@@ -94,8 +94,9 @@ public sealed class DenseLayerTests(ITestOutputHelper log)
         return output;
     }
 
-    private void Compare(float[] expected, float[] actual, string name)
+    internal static void Compare(ITestOutputHelper log, float[] expected, float[] actual, string name)
     {
+        Assert.Equal(expected.Length, actual.Length);
         double aa = 0, bb = 0, ab = 0, max = 0;
         for (int i = 0; i < expected.Length; i++)
         {

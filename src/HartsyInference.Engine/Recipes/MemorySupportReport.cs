@@ -88,6 +88,11 @@ public static class MemorySupportReport
         {
             Warn(recipeName, "Component placement", "the text encoder and VAE run on the primary backend anyway");
         }
+        else if (declared.HasFlag(MemoryCapabilities.TextEncoderOnly) && context.VaeBackend is not null
+            && !ReferenceEquals(context.VaeBackend, context.Backend))
+        {
+            Warn(recipeName, "VAE placement", "only the text encoder supports component placement. The VAE stays on the primary backend");
+        }
     }
 
     /// <summary>VRAM levers the resolved policy asks for that this family cannot act on.</summary>

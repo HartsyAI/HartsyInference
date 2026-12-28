@@ -30,7 +30,7 @@ internal sealed unsafe class MimiSplitRvq
         _p = prefix; _numSemantic = numSemantic; _numTotal = numTotal; _codebookDim = codebookDim; _latentDim = latentDim;
     }
 
-    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
+    public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, int? expectedCodebookSize = null)
     {
         _embed = new Tensor?[_numTotal];
         for (int i = 0; i < _numTotal; i++)
@@ -38,9 +38,14 @@ internal sealed unsafe class MimiSplitRvq
             bool sem = i < _numSemantic;
             string rvq = sem ? "semantic_residual_vector_quantizer" : "acoustic_residual_vector_quantizer";
             int li = sem ? i : i - _numSemantic;
-            Tensor embedSum = WhisperOps.EnsureF32(w[$"{_p}.{rvq}.layers.{li}.codebook.embed_sum"]);   // [vocab, dim]
-            Tensor usage = WhisperOps.EnsureF32(w[$"{_p}.{rvq}.layers.{li}.codebook.cluster_usage"]);   // [vocab]
-            _embed[i] = ReconstructEmbed(embedSum, usage);
+            Tensor embedSum = w[$"{_p}.{rvq}.layers.{li}.codebook.embed_sum"];   // [vocab, dim]
+            Tensor usage = w[$"{_p}.{rvq}.layers.{li}.codebook.cluster_usage"];   // [vocab]
+            if (embedSum.Shape.Rank != 2 || usage.ElementCount != embedSum.Shape[0] || embedSum.Shape[1] != _codebookDim ||
+                expectedCodebookSize is int rows && embedSum.Shape[0] != rows)
+                throw new InvalidDataException($"Invalid Mimi codebook dimensions for {rvq} layer {li}.");
+            using Tensor? widenedSum = embedSum.DType == DType.F32 ? null : embedSum.CastTo(DType.F32);
+            using Tensor? widenedUsage = usage.DType == DType.F32 ? null : usage.CastTo(DType.F32);
+            _embed[i] = ReconstructEmbed(widenedSum ?? embedSum, widenedUsage ?? usage);
         }
         _semOutW = WhisperOps.EnsureF32(w[$"{_p}.semantic_residual_vector_quantizer.output_proj.weight"]);
         _semOutB = TryGet(w, $"{_p}.semantic_residual_vector_quantizer.output_proj.bias");
@@ -58,8 +63,8 @@ internal sealed unsafe class MimiSplitRvq
 
     private Tensor ReconstructEmbed(Tensor embedSum, Tensor usage)
     {
-        int vocab = (int)embedSum.Shape[0];
-        int dim = (int)embedSum.Shape[1];
+        int vocab = checked((int)embedSum.Shape[0]);
+        int dim = checked((int)embedSum.Shape[1]);
         Tensor outp = new(new TensorShape(vocab, dim), DType.F32);
         float* es = (float*)embedSum.DataPointer;
         float* cu = (float*)usage.DataPointer;

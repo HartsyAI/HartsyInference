@@ -11,20 +11,39 @@ public sealed unsafe partial class Qwen35Model
 
     /// <summary>The Loop plan a <c>sensenova_loop</c> GGUF declares. <c>block_count</c> counts execution slots (56) plus the MTP block; the
     /// physical layer count follows from the plan.</summary>
-    private static SenseNovaLoopConfig ReadSenseNovaLoop(GgufMetadata m, string arch, int slots)
+    internal static SenseNovaLoopConfig ReadSenseNovaLoop(GgufMetadata m, string arch, int slots)
     {
         int start = (int)m.GetUInt32($"{arch}.loop.start"), end = (int)m.GetUInt32($"{arch}.loop.end"), count = (int)m.GetUInt32($"{arch}.loop.count");
-        if (count < 1 || end <= start)
+        if (start < 0 || count < 1 || end <= start || slots is <= 0 or > 65536)
         {
             throw new InvalidDataException($"The GGUF declares an invalid Loop interval [{start}, {end}) x {count}.");
         }
-        int physical = slots - (count - 1) * (end - start);
+        long physical = slots - (long)(count - 1) * (end - start);
+        if (physical < end)
+            throw new InvalidDataException($"The Loop interval [{start}, {end}) x {count} cannot fit in {slots} slots.");
         if (m.GetBool($"{arch}.mhc.fixed_identity"))
         {
             throw new NotSupportedException("A SenseNova-Loop GGUF with a fixed-identity mHC mix is not supported.");
         }
-        return new SenseNovaLoopConfig(start, end, count, physical, (int)m.GetUInt32($"{arch}.mhc.start"), (int)m.GetUInt32($"{arch}.mhc.end"),
+        return new SenseNovaLoopConfig(start, end, count, (int)physical, (int)m.GetUInt32($"{arch}.mhc.start"), (int)m.GetUInt32($"{arch}.mhc.end"),
             (int)m.GetUInt32($"{arch}.mhc.streams"), (int)m.GetUInt32($"{arch}.mhc.iterations"), m.GetFloat32($"{arch}.mhc.pre_scale", 1f));
+    }
+
+    /// <summary>The GGUF mask indexes execution slots. The interval fallback indexes physical layers.
+    /// A later visit must execute the same kind of layer as the first, since both alias one set of weights.</summary>
+    internal static bool[] SenseNovaLinearLayers(SenseNovaLoopConfig loop, bool[]? mask, int interval)
+    {
+        if (interval <= 0 || mask is { Length: > 0 } && mask.Length < loop.Slots)
+            throw new InvalidDataException("Invalid attention interval or recurrent mask for the Loop plan.");
+        bool[] linear = new bool[loop.Slots];
+        for (int slot = 0; slot < loop.Slots; slot++)
+        {
+            int physical = loop.Plan[slot];
+            linear[slot] = mask is { Length: > 0 } ? mask[slot] : (physical + 1) % interval != 0;
+            if (linear[slot] != linear[loop.FirstSlot(physical)])
+                throw new InvalidDataException($"Conflicting recurrent mask for Loop layer {physical} at slot {slot}.");
+        }
+        return linear;
     }
 
     /// <summary>The RoPE scaling a GGUF declares: YaRN as <c>rope.scaling.*</c>, or none. HF's YaRN truncates the correction range unless a config
@@ -178,7 +197,7 @@ public sealed unsafe partial class Qwen35Model
     }
 
     /// <summary>True for <c>blk.N.*</c> keys with N at or past <paramref name="slots"/>.</summary>
-    private static bool IsSlotBeyondPlan(string key, int slots)
+    internal static bool IsSlotBeyondPlan(string key, int slots)
     {
         const string prefix = "blk.";
         if (!key.StartsWith(prefix, StringComparison.Ordinal)) return false;
@@ -231,17 +250,17 @@ public sealed unsafe partial class Qwen35Model
     {
         if (repeat == 1) return src;   // equal head counts: the permutation is the identity, so no copy
         long cols = rowElements > 0 ? rowElements : src.Shape.Rank == 2 ? src.Shape[1] : 1;
+        if (cols <= 0 || src.ElementCount % cols != 0 || firstRow < 0 || keyHeads <= 0 || repeat <= 0 || rowsPerHead <= 0)
+            throw new InvalidDataException("Invalid row dimensions for the value-head permutation.");
         long rows = src.ElementCount / cols;
+        int heads = checked(keyHeads * repeat);
+        if (rows - firstRow != (long)heads * rowsPerHead)
+            throw new InvalidDataException($"{rows - firstRow} value rows do not divide into {heads} heads of {rowsPerHead}.");
         long rowBytes = src.DType.ComputeByteCount(cols);
         Tensor dst = new(src.Shape, src.DType);
         owned.Add(dst);
         byte* from = (byte*)src.DataPointer, to = (byte*)dst.DataPointer;
         Buffer.MemoryCopy(from, to, rows * rowBytes, firstRow * rowBytes);
-        int heads = keyHeads * repeat;
-        if (rows - firstRow != (long)heads * rowsPerHead)
-        {
-            throw new InvalidDataException($"{rows - firstRow} value rows do not divide into {heads} heads of {rowsPerHead}.");
-        }
         for (int g = 0; g < heads; g++)
         {
             long srcRow = firstRow + (long)TiledIndex(g, keyHeads, repeat) * rowsPerHead, dstRow = firstRow + (long)g * rowsPerHead;
@@ -265,12 +284,15 @@ public sealed unsafe partial class Qwen35Model
             throw new InvalidDataException($"{cols} columns do not divide into {heads} heads of {headCols}.");
         }
         bool wholeBlocks = keepWholeBlocks && src.DType.IsQuantized && headCols % src.DType.BlockElementCount == 0;
-        Tensor source = src.DType.IsQuantized && !wholeBlocks ? GgufDequantizer.Dequantize(src, DType.F32) : src;
+        using Tensor? widened = src.DType.IsQuantized && !wholeBlocks ? GgufDequantizer.Dequantize(src, DType.F32) : null;
+        Tensor source = widened ?? src;
         // The unit a head is made of: one element of a plain tensor, one block of a block-quantized tensor whose width divides the head.
         long unitElements = wholeBlocks ? src.DType.BlockElementCount : 1;
         long unitBytes = wholeBlocks ? src.DType.BlockByteSize : source.DType.ComputeByteCount(1);
         long headUnits = headCols / unitElements, rowUnits = cols / unitElements;
         Tensor dst = new(source.Shape, source.DType);
+        using Tensor? temporary = widened is null ? null : dst;
+        if (widened is null) owned.Add(dst);
         byte* from = (byte*)source.DataPointer, to = (byte*)dst.DataPointer;
         for (long r = 0; r < rows; r++)
         {
@@ -281,14 +303,8 @@ public sealed unsafe partial class Qwen35Model
                 Buffer.MemoryCopy(from + srcOffset, to + dstOffset, headUnits * unitBytes, headUnits * unitBytes);
             }
         }
-        if (!src.DType.IsQuantized || wholeBlocks)
-        {
-            owned.Add(dst);
-            return dst;
-        }
+        if (widened is null) return dst;
         Tensor narrow = dst.CastTo(DType.F16);
-        dst.Dispose();
-        source.Dispose();
         owned.Add(narrow);
         return narrow;
     }

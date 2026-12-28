@@ -17,6 +17,23 @@ public sealed unsafe class RecordingHostTransfer : IHostRowTransfer
     private readonly List<(long Sequence, Action Land)> _aheads = [];
     private BackendHostRowTransfer? _copies;
     private long _sequence = 1;
+    private int _allocations, _aheadUploads;
+
+    /// <summary>Inject a failure before the numbered allocation succeeds. Zero disables injection.</summary>
+    internal int FailAllocation { get; init; }
+
+    /// <summary>Inject a failure before the numbered asynchronous upload is submitted.</summary>
+    internal int FailAheadUpload { get; init; }
+
+    internal int HostWaitFailures { get; set; }
+
+    internal int DeviceWaitFailures { get; set; }
+
+    internal int FenceFailures { get; set; }
+
+    internal int FreeFailures { get; set; }
+
+    internal Tensor? LastAheadTarget { get; private set; }
 
     /// <summary>Whether <see cref="TryAllocatePinned"/> grants memory.</summary>
     public bool Pins { get; init; } = true;
@@ -54,6 +71,8 @@ public sealed unsafe class RecordingHostTransfer : IHostRowTransfer
     {
         if (!Pins)
             return 0;
+        if (++_allocations == FailAllocation)
+            throw new InvalidOperationException("Injected pinned allocation failure.");
         nint block = (nint)NativeMemory.AlignedAlloc((nuint)bytes, 64);
         _pinned[block] = bytes;
         return block;
@@ -62,6 +81,11 @@ public sealed unsafe class RecordingHostTransfer : IHostRowTransfer
     /// <inheritdoc/>
     public void FreePinned(nint host)
     {
+        if (FreeFailures > 0)
+        {
+            FreeFailures--;
+            throw new InvalidOperationException("Injected pinned free failure.");
+        }
         if (!_pinned.Remove(host))
             throw new InvalidOperationException("Freed memory this transfer did not page-lock, or freed it twice.");
         NativeMemory.AlignedFree((void*)host);
@@ -87,6 +111,9 @@ public sealed unsafe class RecordingHostTransfer : IHostRowTransfer
     /// <inheritdoc/>
     public HostTransferToken Upload(nint host, Tensor target, long firstRow, long rowCount, bool ahead)
     {
+        if (ahead && ++_aheadUploads == FailAheadUpload)
+            throw new InvalidOperationException("Injected ahead upload failure.");
+        if (ahead) LastAheadTarget = target;
         Uploads.Add((rowCount, ahead));
         if (!Late || !ahead)
         {
@@ -105,11 +132,24 @@ public sealed unsafe class RecordingHostTransfer : IHostRowTransfer
     }
 
     /// <inheritdoc/>
-    public HostTransferToken Fence() => NewToken();
+    public HostTransferToken Fence()
+    {
+        if (FenceFailures > 0)
+        {
+            FenceFailures--;
+            throw new InvalidOperationException("Injected fence failure.");
+        }
+        return NewToken();
+    }
 
     /// <inheritdoc/>
     public void AwaitOnDevice(HostTransferToken token)
     {
+        if (!token.IsNone && DeviceWaitFailures > 0)
+        {
+            DeviceWaitFailures--;
+            throw new InvalidOperationException("Injected device wait failure.");
+        }
         Consume(token);
         LandAheads(token.Handle);
     }
@@ -118,6 +158,11 @@ public sealed unsafe class RecordingHostTransfer : IHostRowTransfer
     public void WaitOnHost(HostTransferToken token)
     {
         HostWaits++;
+        if (!token.IsNone && HostWaitFailures > 0)
+        {
+            HostWaitFailures--;
+            throw new InvalidOperationException("Injected host wait failure.");
+        }
         Consume(token);
         LandAheads(token.Handle);
         LandDownloads(token.Handle);

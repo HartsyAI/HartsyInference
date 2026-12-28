@@ -359,12 +359,14 @@ public sealed unsafe class CausalConv3d : IVaeModule
         if (!_causal)
             throw new InvalidOperationException("Only a causal convolution can run a stream a chunk at a time.");
         FrameTailCache tail = cache.NextTail(_padTLeft);
-        using Tensor? replicated = _replicateFirstPad ? tail.ReplicatePadded(_padTLeft) : null;
+        // The complete tail is already in convolution order. Forward only reads it and
+        // finishes using it before AdvanceTail can retire it. Only a short tail needs a copy.
+        using Tensor? replicated = _replicateFirstPad && tail.HeldFrames < _padTLeft ? tail.ReplicatePadded(_padTLeft) : null;
         // Forward zero-fills whatever a short context leaves of the left pad.
-        Tensor output = Forward(backend, input, _replicateFirstPad ? replicated : tail.Current);
+        Tensor output = Forward(backend, input, replicated ?? tail.Current);
         try
         {
-            tail.Stage(input);
+            cache.AdvanceTail(tail, input);
             return output;
         }
         catch

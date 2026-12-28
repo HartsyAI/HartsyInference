@@ -11,7 +11,11 @@ namespace HartsyInference.Cuda;
 /// <param name="CcMinor">Compute capability minor.</param>
 /// <param name="SmCount">Streaming-multiprocessor count — the per-device compute-throughput proxy.</param>
 public readonly record struct GpuTopologyInfo(int Ordinal, string Name, long TotalMemoryBytes, long FreeMemoryBytes,
-    int CcMajor, int CcMinor, int SmCount);
+    int CcMajor, int CcMinor, int SmCount)
+{
+    /// <summary>Windows physical framebuffer headroom by GPU UUID, when reported by the driver.</summary>
+    public long? PhysicalFreeBytes { get; init; }
+}
 
 /// <summary>One DIRECTED device pair's peer-access facts, as probed by <see cref="CudaTopology.ProbeLinks"/>.</summary>
 /// <param name="From">Accessing device ordinal.</param>
@@ -56,14 +60,15 @@ public static class CudaTopology
         {
             using CudaContext context = new CudaContext(ordinal);
             (nuint free, nuint total) = context.GetMemoryInfo();
+            long? physical = WindowsGpuMemory.PhysicalFree(context);
             return new GpuTopologyInfo(
                 ordinal,
                 context.DeviceName,
                 (long)total,
-                (long)free,
+                Math.Min((long)free, physical ?? long.MaxValue),
                 context.ComputeCapabilityMajor,
                 context.ComputeCapabilityMinor,
-                context.MultiprocessorCount);
+                context.MultiprocessorCount) { PhysicalFreeBytes = physical };
         }
         catch (Exception ex)
         {

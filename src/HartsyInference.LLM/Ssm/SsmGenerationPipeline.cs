@@ -22,12 +22,19 @@ public sealed class SsmGenerationPipeline
     private bool _graphTablesRefused;   // the device would not keep the graph-decode tables resident: this pipeline decodes eagerly
 
     public SsmGenerationPipeline(ISsmModel model, ILlmTokenizer tokenizer, IBackend backend, IChatTemplate? template = null)
+        : this(model, tokenizer, backend, template, preload: true)
+    {
+    }
+
+    /// <summary>Skips opportunistic preloading when the placement already owns device residency.</summary>
+    public SsmGenerationPipeline(ISsmModel model, ILlmTokenizer tokenizer, IBackend backend, IChatTemplate? template, bool preload)
     {
         _model = model;
         _tokenizer = tokenizer;
         _backend = backend;
         _template = template ?? new ChatMlTemplate();
         _stopIds = [.. tokenizer.StopIds];
+        if (!preload) return;
         // Headroom-guarded weight preload (same as TextGenerationPipeline): the SSM decode loop otherwise
         // re-uploads weights every step — 10.4 s of PCIe churn in a 32-token qwen3.5 run.
         try
@@ -110,7 +117,7 @@ public sealed class SsmGenerationPipeline
         useGraph &= !_graphTablesRefused;
         // The KV cache is sized by the prompt and the decode grows it as the reply needs. Graph decode captures fixed device buffers and cannot grow them (and its kernels skip a write past
         // the end without an error), so it runs only when the whole request fits the capacity the model was built with; anything longer decodes eagerly.
-        // Qwen4 sizes its attention caches for the prompt and max_tokens; Qwen3.5 reads a nonzero reply as a reason for an F16 cache, so it keeps 0.
+        // Only Qwen4 reserves the reply budget up front.
         if (reuse is null) _model.ReserveContext(promptIds.Length, _model is Qwen4.Qwen4SsmModel ? maxTokens : 0, _backend);
         // Prefill ends when the first token is sampled.
         Stopwatch clock = Stopwatch.StartNew();

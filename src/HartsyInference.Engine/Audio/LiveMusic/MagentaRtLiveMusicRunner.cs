@@ -3,6 +3,8 @@ using HartsyInference.Audio.Models.MagentaRt;
 using HartsyInference.Audio.Models.MusicCoca;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Logging;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 
@@ -21,10 +23,12 @@ internal sealed class MagentaRtLiveMusicRunner : ILiveMusicRunner
     private readonly MagentaDepthformer _model;
     private readonly SpectroStreamDecoder _decoder;
     private readonly string? _musicCocaDirectory;
-    private readonly MagentaRtSessionOptions _baseline;
+    private readonly MagentaRtSessionOptions? _baseline;
     private readonly object _styleLock = new();
     private CpuBackend? _textBackend;
     private MusicCocaTextModel? _text;
+    private IBackend? _backend;
+    private Tensor[]? _weights;
     private bool _disposed;
 
     /// <summary>Takes ownership of <paramref name="model"/> and <paramref name="decoder"/>. Without <paramref name="musicCocaDirectory"/>
@@ -36,8 +40,18 @@ internal sealed class MagentaRtLiveMusicRunner : ILiveMusicRunner
         _model = model;
         _decoder = decoder;
         _musicCocaDirectory = musicCocaDirectory;
-        baseline ??= new MagentaRtSessionOptions();
-        _baseline = baseline with { StyleLevels = Math.Min(baseline.StyleLevels, model.Config.StyleLevels) };
+        _baseline = baseline;
+    }
+
+    /// <summary>A backend can retain a prefix even when the upload fails. Register the full set
+    /// before the first upload so rollback also works beside another pinned audio runner.</summary>
+    internal void Preload(IBackend backend, LiveMusicDeviceWindow? device)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_backend is not null) throw new InvalidOperationException("Magenta weights have already been preloaded.");
+        _weights = [.. _model.EnumerateWeights(), .. _decoder.EnumerateWeights()];
+        _backend = backend;
+        backend.PreloadWeights(device?.Preload(_weights) ?? _weights);
     }
 
     /// <inheritdoc/>
@@ -46,20 +60,27 @@ internal sealed class MagentaRtLiveMusicRunner : ILiveMusicRunner
         ArgumentNullException.ThrowIfNull(request);
         IReadOnlyList<int>? style = request.StyleTokens
             ?? (string.IsNullOrWhiteSpace(request.Prompt) ? null : StyleTokens(request.Prompt));
-        MagentaRtSessionOptions defaults = _baseline;
-        MagentaRtSessionOptions options = defaults with
-        {
-            Seed = request.Seed,
-            Temperature = request.Temperature ?? defaults.Temperature,
-            TopK = request.TopK ?? defaults.TopK,
-            Style = style,
-            Guidance = request.StyleGuidance is float g ? defaults.Guidance with { Style = g } : defaults.Guidance,
-        };
+        MagentaRtSessionOptions options = Options(_model.Config, _baseline, request, style);
         lock (_styleLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             return new MagentaRtLiveMusicSession(this, new MagentaRtSession(backend, _model, _decoder, options));
         }
+    }
+
+    internal static MagentaRtSessionOptions Options(MagentaDepthformerConfig config, MagentaRtSessionOptions? defaults,
+        LiveMusicRequest request, IReadOnlyList<int>? style)
+    {
+        defaults ??= new MagentaRtSessionOptions();
+        return defaults with
+        {
+            Seed = request.Seed,
+            Temperature = request.Temperature ?? defaults.Temperature,
+            TopK = request.TopK ?? defaults.TopK,
+            Style = style,
+            StyleLevels = Math.Min(defaults.StyleLevels, config.StyleLevels),
+            Guidance = request.StyleGuidance is float g ? defaults.Guidance with { Style = g } : defaults.Guidance,
+        };
     }
 
     /// <summary>The style tokens of <paramref name="prompt"/>.</summary>
@@ -90,6 +111,13 @@ internal sealed class MagentaRtLiveMusicRunner : ILiveMusicRunner
                 return;
             }
             _disposed = true;
+            if (_backend is not null && _weights is not null)
+            {
+                try { _backend.FreeWeights(_weights); }
+                catch (Exception error) { Logs.Warning($"[LiveMusic] Weight cleanup failed ({error.GetType().Name})."); }
+                _backend = null;
+                _weights = null;
+            }
             _text?.Dispose();
             _textBackend?.Dispose();
             _decoder.Dispose();

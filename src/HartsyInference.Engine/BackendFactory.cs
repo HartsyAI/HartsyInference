@@ -135,6 +135,14 @@ public static class BackendFactory
     /// backend, so it does not see unbound modules: <see cref="ProbeCuda"/> does, through <see cref="RequireBoundKernels"/>.</summary>
     private static bool CudaMeetsKernelBaseline(int ordinal)
     {
+        if (CudaKernelRefusal(ordinal) is not string reason) return true;
+        Volatile.Write(ref _cudaBelowBaselineReason, reason);
+        return false;
+    }
+
+    /// <summary>Check a candidate without changing the global reason for Auto backend resolution.</summary>
+    internal static string? CudaKernelRefusal(int ordinal)
+    {
         int sm;
         try
         {
@@ -142,14 +150,17 @@ public static class BackendFactory
         }
         catch (Exception)
         {
-            return true;
+            return null;
         }
-        if (sm >= CudaKernels.MinimumSm)
-            return true;
-        Volatile.Write(ref _cudaBelowBaselineReason, $"CUDA device {ordinal} is SM {sm / 10}.{sm % 10}; the CUDA kernels need SM "
-            + $"{CudaKernels.MinimumSm / 10}.{CudaKernels.MinimumSm % 10} or newer.");
-        return false;
+        return CudaKernelRefusal(ordinal, sm);
     }
+
+    /// <summary>Only a known, below-baseline capability rules out a device before backend construction.</summary>
+    internal static string? CudaKernelRefusal(int ordinal, int? sm) =>
+        sm is int value && value < CudaKernels.MinimumSm
+            ? $"CUDA device {ordinal} is SM {value / 10}.{value % 10}; the CUDA kernels need SM "
+                + $"{CudaKernels.MinimumSm / 10}.{CudaKernels.MinimumSm % 10} or newer."
+            : null;
 
     /// <summary>Why <see cref="Resolve"/> last passed over Vulkan; <c>null</c> when a Vulkan GPU was found.
     /// Only meaningful after a Resolve/IsAvailable call.</summary>

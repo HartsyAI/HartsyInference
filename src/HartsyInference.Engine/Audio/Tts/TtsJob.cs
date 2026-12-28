@@ -8,6 +8,25 @@ internal sealed record TtsJob
     /// <summary>The text to speak.</summary>
     internal required string Text { get; init; }
 
+    /// <summary>Admit a Kyutai cache miss at the voice's actual length before transposing the embedding.</summary>
+    internal Action<int>? BeforeKyutaiVoice { get; init; }
+
+    /// <summary>Admit the actual voice length and scheduled frame capacity before Kyutai conditioning and KV allocation.</summary>
+    internal Action<int, int>? BeforeKyutaiGenerate { get; init; }
+
+    /// <summary>Retire the overlapping conditioning, cross-attention and self-attention claims as each phase completes.</summary>
+    internal Action<int>? KyutaiCrossReady { get; init; }
+    internal Action<int>? KyutaiSelfReady { get; init; }
+
+    /// <summary>Retire decoder scratch before the output waits for a listener. Zero frames means generation ended.</summary>
+    internal Action<int>? KyutaiDecoded { get; init; }
+
+    /// <summary>Admit the generated frame count before bulk Mimi decoding. Streaming uses bounded chunks instead.</summary>
+    internal Action<int>? BeforeKyutaiDecode { get; init; }
+
+    /// <summary>Readmit a streamed Mimi chunk using the actual number of cached transformer rows.</summary>
+    internal Action<int, int>? BeforeKyutaiChunk { get; init; }
+
     /// <summary>Transcript of the reference clip, for models that align against it (e.g. F5).</summary>
     internal string RefText { get; init; } = "";
 

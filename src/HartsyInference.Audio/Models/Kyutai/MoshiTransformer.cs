@@ -2,7 +2,9 @@ using HartsyInference.Audio.Models.Whisper;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Layers.Attention;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Rope;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 
@@ -19,8 +21,7 @@ namespace HartsyInference.Audio.Models.Kyutai;
 /// <para>Validated numerically against the real <c>kyutai/tts-1.6b-en_fr</c> backbone (see
 /// <c>KyutaiBackboneParityTests</c>). Generation uses <see cref="StepForward"/> (one token at a time through a
 /// <c>FixedKvCache</c>); cross K/V are precomputed once via <see cref="PrecomputeCrossKv"/>. The remaining
-/// host-pointer helpers are not residency hot spots: <c>SliceRows</c>/<c>FlattenAlpha</c> run once at load time
-/// on host weights, and <c>SplitQkv</c>/<c>FlattenHeads</c> are single-row copies at the <c>t=1</c> step (the
+/// host-pointer helpers are not residency hot spots: <c>SplitQkv</c>/<c>FlattenHeads</c> are single-row copies at the <c>t=1</c> step (the
 /// data is already contiguous in the right layout).</para></summary>
 public sealed unsafe class MoshiTransformer : IDisposable
 {
@@ -34,6 +35,7 @@ public sealed unsafe class MoshiTransformer : IDisposable
     private readonly Tensor?[] _selfIn, _selfOut, _crossQ, _crossKV, _crossOut, _gateIn, _gateOut;
     private readonly Tensor?[] _norm1, _norm2, _normCrossW, _normCrossB;
     private Tensor? _outNorm;
+    private readonly MoshiWeights _weights = new();
     private int _disposed;
 
     public MoshiTransformer(int layers = 16)
@@ -51,20 +53,20 @@ public sealed unsafe class MoshiTransformer : IDisposable
         for (int i = 0; i < _layers; i++)
         {
             string p = $"{prefix}.layers.{i}";
-            _selfIn[i] = WhisperOps.EnsureF32(w[$"{p}.self_attn.in_proj_weight"]);     // [3·dim, dim]
-            _selfOut[i] = WhisperOps.EnsureF32(w[$"{p}.self_attn.out_proj.weight"]);   // [dim, dim]
-            Tensor crossIn = WhisperOps.EnsureF32(w[$"{p}.cross_attention.in_proj_weight"]); // [3·dim, dim]
-            _crossQ[i] = SliceRows(crossIn, 0, Dim);          // Q rows → [dim, dim]
-            _crossKV[i] = SliceRows(crossIn, Dim, 3 * Dim);   // K,V rows → [2·dim, dim]
-            _crossOut[i] = WhisperOps.EnsureF32(w[$"{p}.cross_attention.out_proj.weight"]);
-            _norm1[i] = FlattenAlpha(WhisperOps.EnsureF32(w[$"{p}.norm1.alpha"]));
-            _norm2[i] = FlattenAlpha(WhisperOps.EnsureF32(w[$"{p}.norm2.alpha"]));
-            _normCrossW[i] = WhisperOps.EnsureF32(w[$"{p}.norm_cross.weight"]);
-            _normCrossB[i] = WhisperOps.EnsureF32(w[$"{p}.norm_cross.bias"]);
-            _gateIn[i] = WhisperOps.EnsureF32(w[$"{p}.gating.linear_in.weight"]);      // [2·inner, dim]
-            _gateOut[i] = WhisperOps.EnsureF32(w[$"{p}.gating.linear_out.weight"]);    // [dim, inner]
+            _selfIn[i] = _weights.Take(w[$"{p}.self_attn.in_proj_weight"]);     // [3·dim, dim]
+            _selfOut[i] = _weights.Take(w[$"{p}.self_attn.out_proj.weight"]);   // [dim, dim]
+            Tensor crossIn = w[$"{p}.cross_attention.in_proj_weight"]; // [3·dim, dim]
+            _crossQ[i] = _weights.Rows(crossIn, 0, Dim, Dim);          // Q rows → [dim, dim]
+            _crossKV[i] = _weights.Rows(crossIn, Dim, 2 * Dim, Dim);   // K,V rows → [2·dim, dim]
+            _crossOut[i] = _weights.Take(w[$"{p}.cross_attention.out_proj.weight"]);
+            _norm1[i] = _weights.Flatten(w[$"{p}.norm1.alpha"], Dim);
+            _norm2[i] = _weights.Flatten(w[$"{p}.norm2.alpha"], Dim);
+            _normCrossW[i] = _weights.Take(w[$"{p}.norm_cross.weight"]);
+            _normCrossB[i] = _weights.Take(w[$"{p}.norm_cross.bias"]);
+            _gateIn[i] = _weights.Take(w[$"{p}.gating.linear_in.weight"]);      // [2·inner, dim]
+            _gateOut[i] = _weights.Take(w[$"{p}.gating.linear_out.weight"]);    // [dim, inner]
         }
-        _outNorm = FlattenAlpha(WhisperOps.EnsureF32(w[$"out_norm.alpha"]));
+        _outNorm = _weights.Flatten(w[$"out_norm.alpha"], Dim);
     }
 
     /// <summary>Per-layer cross-attention K/V, precomputed once per generation from the constant conditioning
@@ -76,7 +78,7 @@ public sealed unsafe class MoshiTransformer : IDisposable
         public readonly Tensor[] V;
         public readonly int S;
         public CrossKvCache(int layers, int s) { K = new Tensor[layers]; V = new Tensor[layers]; S = s; }
-        public void Dispose() { foreach (Tensor? t in K) t?.Dispose(); foreach (Tensor? t in V) t?.Dispose(); }
+        public void Dispose() => new CompositeDisposable([.. K, .. V]).Dispose();
     }
 
     /// <summary>Projects + head-permutes the cross conditioning <paramref name="cross"/> <c>[1,S,dim]</c> into
@@ -86,18 +88,32 @@ public sealed unsafe class MoshiTransformer : IDisposable
     {
         int s = (int)cross.Shape[1];
         CrossKvCache c = new(_layers, s);
-        for (int i = 0; i < _layers; i++)
+        try
         {
-            Tensor kvFlat = WhisperOps.ProjectLinear(backend, cross, _crossKV[i]!, null, 1, s, Dim, 2 * Dim);
-            (Tensor k, Tensor v) = SplitKv(kvFlat, s); kvFlat.Dispose();   // each [1,s,H,D]
-            Tensor kMh = new(new TensorShape(1, Heads, s, HeadDim), DType.F32);
-            Tensor vMh = new(new TensorShape(1, Heads, s, HeadDim), DType.F32);
-            backend.Permute0213(kMh, k, s, Heads, HeadDim);
-            backend.Permute0213(vMh, v, s, Heads, HeadDim);
-            k.Dispose(); v.Dispose();
-            c.K[i] = kMh; c.V[i] = vMh;
+            for (int i = 0; i < _layers; i++)
+            {
+                using Tensor k = new(new TensorShape(1, s, Heads, HeadDim), DType.F32);
+                using Tensor v = new(k.Shape, DType.F32);
+                using (Tensor flat = new(new TensorShape(1, s, 2 * Dim), DType.F32))
+                {
+                    backend.Linear(flat, cross, _crossKV[i]!, null);
+                    CopyColumns(flat, k, s, 0);
+                    CopyColumns(flat, v, s, Dim);
+                }
+                // Register each destination before allocating the next one or invoking a backend.
+                c.K[i] = new Tensor(new TensorShape(1, Heads, s, HeadDim), DType.F32);
+                c.V[i] = new Tensor(c.K[i].Shape, DType.F32);
+                backend.Permute0213(c.K[i], k, s, Heads, HeadDim);
+                backend.Permute0213(c.V[i], v, s, Heads, HeadDim);
+            }
+            return c;
         }
-        return c;
+        catch
+        {
+            try { c.Dispose(); }
+            catch (Exception error) { Logs.Warning($"[Audio][Kyutai-TTS] Cross-cache cleanup also failed: {error.Message}"); }
+            throw;
+        }
     }
 
     /// <summary>Runs the full backbone on a precomputed input embedding <paramref name="input"/> <c>[1,T,dim]</c>
@@ -311,40 +327,23 @@ public sealed unsafe class MoshiTransformer : IDisposable
         return (q, k, v);
     }
 
-    // [1,S,2·dim] → k,v each [1,S,H,D].
-    private static (Tensor, Tensor) SplitKv(Tensor kv, int s)
-        => (ColumnSlice(kv, s, 0), ColumnSlice(kv, s, Dim));
-
     // [1,T,dim] → [1,T,H,D] (contiguous, just a reshape via copy).
     private static Tensor ToHeads(Tensor flat, int t) => ColumnSlice(flat, t, 0);
 
     // Copies `Dim` columns starting at `colOff` of a [1,rows,stride] tensor into a fresh [1,rows,H,D] tensor.
     private static Tensor ColumnSlice(Tensor src, int rows, int colOff)
     {
-        int stride = (int)src.Shape[src.Shape.Rank - 1];
         Tensor outT = new(new TensorShape(1, rows, Heads, HeadDim), DType.F32);
+        CopyColumns(src, outT, rows, colOff);
+        return outT;
+    }
+
+    private static void CopyColumns(Tensor src, Tensor outT, int rows, int colOff)
+    {
+        int stride = (int)src.Shape[src.Shape.Rank - 1];
         float* sp = (float*)src.DataPointer; float* op = (float*)outT.DataPointer;
         for (int r = 0; r < rows; r++)
             Buffer.MemoryCopy(sp + (long)r * stride + colOff, op + (long)r * Dim, Dim * 4, Dim * 4);
-        return outT;
-    }
-
-    // Copy rows [r0,r1) of a [outDim, inDim] weight into a fresh [r1-r0, inDim] weight.
-    private static Tensor SliceRows(Tensor w, int r0, int r1)
-    {
-        int inDim = (int)w.Shape[1];
-        Tensor outT = new(new TensorShape(r1 - r0, inDim), DType.F32);
-        Buffer.MemoryCopy((float*)w.DataPointer + (long)r0 * inDim, (void*)outT.DataPointer,
-            (long)(r1 - r0) * inDim * 4, (long)(r1 - r0) * inDim * 4);
-        return outT;
-    }
-
-    // [1,1,dim] alpha → [dim] (contiguous reinterpret via copy) for RmsNorm.
-    private static Tensor FlattenAlpha(Tensor alpha)
-    {
-        Tensor outT = new(new TensorShape(Dim), DType.F32);
-        Buffer.MemoryCopy((void*)alpha.DataPointer, (void*)outT.DataPointer, (long)Dim * 4, (long)Dim * 4);
-        return outT;
     }
 
     /// <summary>Single-position RoPE: the one cos/sin row <c>[1,1,HeadDim]</c> that <see cref="BuildRope"/> would
@@ -387,6 +386,7 @@ public sealed unsafe class MoshiTransformer : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _weights.Dispose();
         GC.SuppressFinalize(this);
     }
 }

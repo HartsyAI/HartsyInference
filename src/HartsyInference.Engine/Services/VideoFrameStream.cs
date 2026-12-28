@@ -15,10 +15,10 @@ internal static class VideoFrameStream
     /// not pinned for the denoise duration.</summary>
     public static async IAsyncEnumerable<VideoFrame> Produce(IVideoRecipePipeline pipeline, VideoRequest request,
         VideoEffectiveSettings settings, IProgress<StepPreview>? progress, IDisposable lease,
-        [EnumeratorCancellation] CancellationToken cancel = default)
+        Func<CancellationToken, IDisposable> enterGeneration, [EnumeratorCancellation] CancellationToken cancel = default)
     {
         // Stops the producer when this stream ends early, so a consumer that walks away cannot leave the producer blocked on a full
-        // channel with the lease held. Not disposed: the producer may still observe it after the stream ends.
+        // channel with the lease held. The producer can outlive its caller, so dispose the source after both have exited.
         CancellationTokenSource producerStop = CancellationTokenSource.CreateLinkedTokenSource(cancel);
         Channel<VideoFrame> channel;
         Task producer;
@@ -32,6 +32,7 @@ internal static class VideoFrameStream
             {
                 try
                 {
+                    using IDisposable generation = enterGeneration(producerStop.Token);
                     await foreach (VideoFrame frame in pipeline.GenerateFramesAsync(request, settings, progress, producerStop.Token)
                         .WithCancellation(producerStop.Token).ConfigureAwait(false))
                     {
@@ -51,6 +52,7 @@ internal static class VideoFrameStream
         }
         catch
         {
+            producerStop.Dispose();
             lease.Dispose();
             throw;
         }
@@ -66,6 +68,8 @@ internal static class VideoFrameStream
         {
             // Ends the producer when this stream stops early or is cancelled. After a normal finish the producer has already exited.
             producerStop.Cancel();
+            _ = producer.ContinueWith(static (_, state) => ((CancellationTokenSource)state!).Dispose(), producerStop,
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
         // Observes the producer's result: rethrows what it captured after the channel completed.
         await producer.ConfigureAwait(false);

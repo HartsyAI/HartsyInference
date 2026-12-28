@@ -54,8 +54,13 @@ public static class AdminEndpoints
             try
             {
                 ModelSpec spec = ModelResolver.Resolve(req.Model, modelPathArg: null, Modality.Text);
-                DeploymentStatus status = await engine.Text.DeployAsync(
-                    new DeploymentRequest { DeploymentId = req.DeploymentId, Model = spec, Device = req.Device?.Trim().ToLowerInvariant() }, ct);
+                DeploymentStatus status = await engine.Text.DeployAsync(new DeploymentRequest
+                {
+                    DeploymentId = req.DeploymentId,
+                    Model = spec,
+                    Device = req.Device?.Trim().ToLowerInvariant(),
+                    Memory = req.Memory,
+                }, ct);
                 return Results.Ok(DeploymentDto.From(status));
             }
             catch (Exception ex)
@@ -98,12 +103,15 @@ public static class AdminEndpoints
         }));
 
         // The host memory now, and the residency plan each loaded text model was admitted under: its verdict, the ledger reservations and each component's placement.
-        app.MapGet("/admin/memory", (IInferenceEngine engine) => Results.Ok(new MemoryStatsResponse
+        static IResult Models(IInferenceEngine engine) => Results.Ok(new MemoryStatsResponse
         {
             HostAvailableBytes = HostMemoryInfo.AvailableBytes(),
             Models = [.. engine.Text.LoadedResidency.Select(LoadedModelMemoryDto.For)],
             Placements = [.. engine.Text.LoadedPlacements.Select(LoadedModelPlacementDto.For)],
-        }));
+            LoadedPipelineKeys = engine.LoadedPipelineKeys,
+        });
+        app.MapGet("/admin/memory", Models);
+        app.MapGet("/admin/memory/models", Models);
 
         // The text model packages under a directory in the models root, discovered from disk; `root` defaults to its llm folder. Nothing is loaded.
         app.MapGet("/admin/packages", (string? root) => PackageListing.Respond(root));
@@ -303,6 +311,10 @@ public static class AdminEndpoints
                     engine.SetBackend(selector);
                     return Task.FromResult(true);
                 }, ct), ct);
+            }
+            catch (ArgumentException ex)
+            {
+                return GenerationErrors.Map(ex);
             }
             catch (QueueFullException ex)
             {

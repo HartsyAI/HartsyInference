@@ -58,16 +58,21 @@ internal sealed class ClefGgufHead : IDisposable
         int feedforward = (int)Dim(t, "dec.blk.0.ffn_up.weight", 0);
         ClefJointHeadConfig config = new() { HiddenSize = hidden, Width = width, RoutingLayers = routing, Layers = layers, Heads = heads, Feedforward = feedforward };
 
-        float[] scales = Host(t, "decision.scales");
-        if (scales.Length != 3)
-        {
-            throw new InvalidDataException($"decision.scales has {scales.Length} values; the head needs 3 (prior scale, joint scale, residual gate).");
-        }
         Dictionary<string, Tensor> weights = new(StringComparer.Ordinal);
-        ClefGgufHead head = new(config, weights, scales[0], scales[1], scales[2]);
+        ClefGgufHead head;
+        using (Tensor factors = Wide(t, "decision.scales"))
+        {
+            ReadOnlySpan<float> scales = factors.AsReadOnlySpan<float>();
+            if (scales.Length != 3)
+            {
+                throw new InvalidDataException($"decision.scales has {scales.Length} values; the head needs 3 (prior scale, joint scale, residual gate).");
+            }
+            head = new(config, weights, scales[0], scales[1], scales[2]);
+        }
         try
         {
-            head.Fill(t, weights, routing, layers);
+            Visit(routing, layers, (from, to) => head.Copy(t, weights, from, to),
+                (to, q, k, v) => head.Join(t, weights, to, q, k, v));
             return head;
         }
         catch
@@ -87,31 +92,44 @@ internal sealed class ClefGgufHead : IDisposable
         _owned.Clear();
     }
 
-    private void Fill(Dictionary<string, Tensor> t, Dictionary<string, Tensor> w, int routing, int layers)
+    /// <summary>Walks the consumed projections in load order. Admission uses the same source names and joining order.</summary>
+    internal static void Visit(int routing, int layers, Action<string, string> copy, Action<string, string, string, string> join)
     {
+        void Plain(string from, string to)
+        {
+            copy(from + "weight", to + "weight");
+            copy(from + "bias", to + "bias");
+        }
+
+        void Qkv(string from, string to)
+        {
+            foreach (string kind in new[] { "weight", "bias" })
+                join(to + kind, from + "q." + kind, from + "k." + kind, from + "v." + kind);
+        }
+
         for (int i = 0; i < routing; i++)
         {
             string b = $"dec.blk.{i}.", e = $"evidence_layers.{i}.";
-            Qkv(t, w, b + "cross_attn_", e + "attention.in_proj_");
-            Plain(t, w, b + "cross_attn_o.", e + "attention.out_proj.");
-            Plain(t, w, b + "ffn_up.", e + "feedforward.0.");
-            Plain(t, w, b + "ffn_down.", e + "feedforward.3.");
-            Plain(t, w, b + "ffn_norm.", e + "feedforward_norm.");
-            Plain(t, w, b + "cross_attn_norm_kv.", e + "memory_norm.");
-            Plain(t, w, b + "cross_attn_norm.", e + "query_norm.");
+            Qkv(b + "cross_attn_", e + "attention.in_proj_");
+            Plain(b + "cross_attn_o.", e + "attention.out_proj.");
+            Plain(b + "ffn_up.", e + "feedforward.0.");
+            Plain(b + "ffn_down.", e + "feedforward.3.");
+            Plain(b + "ffn_norm.", e + "feedforward_norm.");
+            Plain(b + "cross_attn_norm_kv.", e + "memory_norm.");
+            Plain(b + "cross_attn_norm.", e + "query_norm.");
         }
         for (int j = 0; j < layers; j++)
         {
             string b = $"dec.blk.{routing + j}.", l = $"layers.{j}.";
-            Qkv(t, w, b + "attn_", l + "self_attn.in_proj_");
-            Plain(t, w, b + "attn_o.", l + "self_attn.out_proj.");
-            Qkv(t, w, b + "cross_attn_", l + "multihead_attn.in_proj_");
-            Plain(t, w, b + "cross_attn_o.", l + "multihead_attn.out_proj.");
-            Plain(t, w, b + "ffn_up.", l + "linear1.");
-            Plain(t, w, b + "ffn_down.", l + "linear2.");
-            Plain(t, w, b + "attn_norm.", l + "norm1.");
-            Plain(t, w, b + "cross_attn_norm.", l + "norm2.");
-            Plain(t, w, b + "ffn_norm.", l + "norm3.");
+            Qkv(b + "attn_", l + "self_attn.in_proj_");
+            Plain(b + "attn_o.", l + "self_attn.out_proj.");
+            Qkv(b + "cross_attn_", l + "multihead_attn.in_proj_");
+            Plain(b + "cross_attn_o.", l + "multihead_attn.out_proj.");
+            Plain(b + "ffn_up.", l + "linear1.");
+            Plain(b + "ffn_down.", l + "linear2.");
+            Plain(b + "attn_norm.", l + "norm1.");
+            Plain(b + "cross_attn_norm.", l + "norm2.");
+            Plain(b + "ffn_norm.", l + "norm3.");
         }
         foreach ((string from, string to) in new[]
         {
@@ -119,7 +137,7 @@ internal sealed class ClefGgufHead : IDisposable
             ("decision.option_summary_norm.", "option_summary_norm."), ("decision.scorer.", "residual_scorer.0."),
         })
         {
-            Plain(t, w, from, to);
+            Plain(from, to);
         }
         foreach ((string from, string to) in new[]
         {
@@ -129,36 +147,47 @@ internal sealed class ClefGgufHead : IDisposable
             ("token_types.weight", "type_embedding.weight"),
         })
         {
-            Add(w, to, Wide(t, from));
+            copy(from, to);
         }
-        // The last scorer layer is a [1, width] matrix and a one-value bias; the file stores the matrix as a vector.
-        float[] outWeight = Host(t, "decision.scorer_out.weight");
-        Add(w, "residual_scorer.3.weight", HostMath.Tensor(outWeight, 1, outWeight.Length));
-        Add(w, "residual_scorer.3.bias", Wide(t, "decision.scorer_out.bias"));
+        Plain("decision.scorer_out.", "residual_scorer.3.");
     }
 
-    /// <summary>The q, k and v projections of one attention, joined row-wise as the release's single <c>in_proj</c> weight and bias.</summary>
-    private void Qkv(Dictionary<string, Tensor> t, Dictionary<string, Tensor> w, string from, string to)
+    private void Copy(Dictionary<string, Tensor> t, Dictionary<string, Tensor> w, string from, string to)
     {
-        foreach (string kind in new[] { "weight", "bias" })
+        Tensor weight = Wide(t, from);
+        try
         {
-            List<float> joined = [];
-            long[]? shape = null;
-            foreach (string part in new[] { "q", "k", "v" })
-            {
-                using Tensor piece = Wide(t, $"{from}{part}.{kind}");
-                joined.AddRange(piece.AsReadOnlySpan<float>().ToArray());
-                shape ??= [.. Enumerable.Range(0, piece.Shape.Rank).Select(i => piece.Shape[i])];
-            }
-            shape![0] *= 3;
-            Add(w, to + kind, HostMath.Tensor(joined.ToArray(), shape));
+            // The file stores the final [1, width] projection as a vector.
+            if (from == "decision.scorer_out.weight")
+                weight = weight.IntoShape(new TensorShape(1, weight.Shape.ElementCount));
+            Add(w, to, weight);
+        }
+        catch
+        {
+            weight.Dispose();
+            throw;
         }
     }
 
-    private void Plain(Dictionary<string, Tensor> t, Dictionary<string, Tensor> w, string from, string to)
+    /// <summary>Only the destination and a single widened piece are live at once. Register the destination before filling
+    /// it so the head's normal rollback releases even a partially joined projection.</summary>
+    private void Join(Dictionary<string, Tensor> t, Dictionary<string, Tensor> w, string to, string q, string k, string v)
     {
-        Add(w, to + "weight", Wide(t, from + "weight"));
-        Add(w, to + "bias", Wide(t, from + "bias"));
+        TensorShape source = Require(t, q).Shape;
+        if (source != Require(t, k).Shape || source != Require(t, v).Shape)
+            throw new InvalidDataException($"The clef2 QKV projections for '{to}' have different shapes.");
+        long[] shape = [.. Enumerable.Range(0, source.Rank).Select(i => source[i])];
+        shape[0] = checked(shape[0] * 3);
+        Tensor joined = new(new TensorShape(shape), DType.F32);
+        Add(w, to, joined);
+        Span<float> remaining = joined.AsSpan<float>();
+        foreach (string name in new[] { q, k, v })
+        {
+            using Tensor piece = Wide(t, name);
+            ReadOnlySpan<float> values = piece.AsReadOnlySpan<float>();
+            values.CopyTo(remaining);
+            remaining = remaining[values.Length..];
+        }
     }
 
     private void Add(Dictionary<string, Tensor> w, string name, Tensor tensor)
@@ -176,12 +205,6 @@ internal sealed class ClefGgufHead : IDisposable
             return HostMath.Tensor(source.AsReadOnlySpan<float>(), [.. Enumerable.Range(0, source.Shape.Rank).Select(i => source.Shape[i])]);
         }
         return source.DType.IsQuantized ? GgufDequantizer.Dequantize(source, DType.F32) : source.CastTo(DType.F32);
-    }
-
-    private static float[] Host(Dictionary<string, Tensor> t, string name)
-    {
-        using Tensor wide = Wide(t, name);
-        return wide.AsReadOnlySpan<float>().ToArray();
     }
 
     private static Tensor Require(Dictionary<string, Tensor> t, string name) =>

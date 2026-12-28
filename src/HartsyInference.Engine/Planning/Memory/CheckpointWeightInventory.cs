@@ -123,6 +123,13 @@ internal sealed class CheckpointWeightInventory
             ? byDtype.Values.Sum(bucket => bucket.StoredBytes)
             : 0;
 
+    /// <summary>A full copy into a new tensor for each descriptor, even when the original dtype matches.</summary>
+    internal long StagedBytes(MemoryComponent component, DType target)
+    {
+        if (!_buckets.TryGetValue(component, out Dictionary<DType, DTypeBucket>? byDtype)) return 0;
+        return target.ComputeByteCount(byDtype.Values.Sum(static bucket => checked(bucket.MatrixElements + bucket.NonMatrixElements)));
+    }
+
     /// <summary>Bytes <paramref name="component"/> occupies once loaded onto a device: quantized weights the device
     /// cannot hold packed — and every non-matrix quantized tensor, which no GEMM reads — are widened to F16.</summary>
     /// <param name="supportsResidentQuant">The target backend's <c>SupportsResidentQuant</c>; always-true sizes the
