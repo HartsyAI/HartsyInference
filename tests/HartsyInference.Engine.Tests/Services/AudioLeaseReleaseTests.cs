@@ -1,5 +1,7 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Engine.Audio;
+using HartsyInference.Engine.Audio.LiveMusic;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 
@@ -11,6 +13,46 @@ public sealed class AudioLeaseReleaseTests
     private const string Key = "blocking-tts";
     private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(10);
     private static readonly SpeechRequest Request = new() { Text = "Test." };
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public async Task CancelledLiveMusicOpenReleasesOnlyTheUnpublishedSession(bool duringLoad, bool failCleanup)
+    {
+        const string key = "live";
+        using CpuBackend cpu = new();
+        AudioRuntime runtime = new();
+        using CancellationTokenSource source = new();
+        LiveRunner runner = new(source, failCleanup);
+        int loads = 0;
+        Task<LiveMusicLease> OpenAsync(CancellationToken cancel) =>
+            runtime.OpenLeaseAsync<ILiveMusicRunner, LiveMusicLease>(cpu, runtime.LiveMusic, key, async _ =>
+            {
+                loads++;
+                await Task.Yield();
+                if (duringLoad) source.Cancel();
+                return runner;
+            }, loaded => new LiveMusicLease(runtime, key, loaded.Open(cpu, new LiveMusicRequest()), cpu), cancel);
+
+        OperationCanceledException error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => OpenAsync(source.Token));
+        Assert.Equal(source.Token, error.CancellationToken);
+        Assert.Equal(duringLoad ? 0 : 1, runner.Opens);
+        Assert.Equal(runner.Opens, runner.Closed);
+        Assert.False(runtime.LiveMusic.IsPinned(key));
+        Assert.Same(runner, runtime.LiveMusic.Resident(key));
+        Assert.Equal(0, runner.Disposals);
+
+        using (await OpenAsync(CancellationToken.None).WaitAsync(Timeout))
+        {
+            Assert.True(runtime.LiveMusic.IsPinned(key));
+            Assert.Equal(1, loads);
+        }
+        Assert.False(runtime.LiveMusic.IsPinned(key));
+        runtime.UnloadAll();
+        Assert.Equal(runner.Opens, runner.Closed);
+        Assert.Equal(1, runner.Disposals);
+    }
 
     [Theory]
     [InlineData(false)]
@@ -113,6 +155,45 @@ public sealed class AudioLeaseReleaseTests
     private static Task<SynthesizerLease> OpenAsync(AudioRuntime runtime, CpuBackend cpu, ITtsRunner runner) =>
         runtime.OpenLeaseAsync(cpu, runtime.Tts, Key, _ => Task.FromResult(runner),
             loaded => new SynthesizerLease(runtime, Key, loaded, cpu, weightsVoice: null), CancellationToken.None);
+
+    private sealed class LiveRunner(CancellationTokenSource source, bool failCleanup) : ILiveMusicRunner
+    {
+        public int Opens { get; private set; }
+        public int Closed { get; private set; }
+        public int Disposals { get; private set; }
+
+        public ILiveMusicSession Open(IBackend backend, LiveMusicRequest request)
+        {
+            Opens++;
+            bool rejected = !source.IsCancellationRequested;
+            if (rejected) source.Cancel();
+            return new Session(() =>
+            {
+                Closed++;
+                if (rejected && failCleanup) throw new InvalidOperationException("Session cleanup failed.");
+            });
+        }
+
+        public void Dispose() => Disposals++;
+    }
+
+    private sealed class Session(Action closed) : ILiveMusicSession
+    {
+        public int SampleRate => 48000;
+        public int Channels => 2;
+        public int FrameSamples => 1920;
+        public long FramesGenerated => 0;
+
+        public IReadOnlyList<int> SetStyle(string prompt) => throw new NotSupportedException();
+
+        public void SetStyleTokens(IReadOnlyList<int>? tokens) => throw new NotSupportedException();
+
+        public void SetSampling(float temperature, int topK) => throw new NotSupportedException();
+
+        public void Generate(int frames, Span<float> audio) => throw new NotSupportedException();
+
+        public void Dispose() => closed();
+    }
 
     private sealed class Weights : IDisposable
     {

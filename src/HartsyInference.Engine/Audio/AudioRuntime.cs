@@ -335,8 +335,9 @@ internal sealed partial class AudioRuntime
             TRunner runner = await cache.GetOrLoadAsync(key, load, ct).ConfigureAwait(false);
             loaded();
             sessionDevice?.BeforeOpen();
+            ct.ThrowIfCancellationRequested();
             TLease lease = create(runner);
-            Register(lease, epoch);
+            Register(lease, epoch, ct);
             return lease;
         }, cancel, stageBackends);
     }
@@ -442,20 +443,27 @@ internal sealed partial class AudioRuntime
         return drained;
     }
 
-    /// <summary>Tracks <paramref name="lease"/> for revocation, or disposes it and throws when a release ran after its open began.</summary>
-    private void Register(AudioRunnerLease lease, int epoch)
+    /// <summary>Publish a new lease only if neither cancellation nor a release overtook its construction.</summary>
+    private void Register(AudioRunnerLease lease, int epoch, CancellationToken cancel)
     {
-        lock (_leaseLock)
+        try
         {
-            if (_releaseEpoch == epoch)
+            lock (_leaseLock)
             {
+                cancel.ThrowIfCancellationRequested();
+                if (_releaseEpoch != epoch)
+                    throw new ObjectDisposedException(lease.GetType().Name,
+                        $"The engine released its audio models while the lease on '{lease.ModelKey}' was opening.");
                 _leases.Add(lease);
-                return;
             }
         }
-        lease.Dispose();
-        throw new ObjectDisposedException(lease.GetType().Name,
-            $"The engine released its audio models while the lease on '{lease.ModelKey}' was opening.");
+        catch
+        {
+            // Closing unregisters under the same lock and may call into the model.
+            try { lease.Dispose(); }
+            catch (Exception error) { Logs.Warning($"[Audio] Rejected lease cleanup failed ({error.GetType().Name})."); }
+            throw;
+        }
     }
 
     private async ValueTask<IDisposable> AcquireTurnAsync(IBackend backend, IReadOnlyList<IBackend>? stages, CancellationToken cancel)
