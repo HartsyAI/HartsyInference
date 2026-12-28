@@ -8,6 +8,100 @@ namespace HartsyInference.ModelAssets.Tests;
 
 public sealed class SafeTensorHeaderReaderTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MalformedReplacementReleasesBothFilesAndAllowsAnotherLoad(bool owned)
+    {
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("safetensors-replace-");
+        try
+        {
+            string valid = Path.Combine(directory.FullName, ".", "good.safetensors");
+            string invalid = Path.Combine(directory.FullName, "bad.safetensors");
+            WriteWeight(valid);
+            File.WriteAllBytes(invalid, [2, 0, 0, 0, 0, 0, 0, 0, (byte)'{', (byte)'!']);
+
+            using SafeTensorsLoader loader = new();
+            loader.Load(valid);
+            Assert.Equal(valid, loader.FilePath);
+            Assert.Equal("before", loader.Metadata!["stage"]);
+            Assert.Single(loader.Descriptors);
+            if (owned)
+            {
+                using FileStream source = File.OpenRead(invalid);
+                Assert.Throws<HartsyInferenceException>(() => loader.LoadOwned(source));
+                Assert.False(source.CanRead);
+            }
+            else
+            {
+                Assert.Throws<HartsyInferenceException>(() => loader.Load(invalid));
+            }
+            AssertEmpty(loader);
+
+            string moved = Path.Combine(directory.FullName, "moved.safetensors");
+            File.Move(invalid, moved);
+            using (FileStream reopened = File.Open(moved, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Assert.Equal(10L, reopened.Length);
+            }
+            File.Delete(moved);
+            File.Move(valid, moved);
+            loader.Load(moved);
+            Assert.Equal(moved, loader.FilePath);
+            using Tensor restored = loader.GetTensor("weight");
+            Assert.Equal(7f, restored.AsReadOnlySpan<float>()[0]);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void FailedOpenOrMappingLeavesNoOldViewsAndDisposedLoaderClosesIncomingStream()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            WriteWeight(path);
+            using SafeTensorsLoader loader = new();
+            using FileStream previous = File.OpenRead(path);
+            loader.LoadOwned(previous);
+            Assert.Throws<FileNotFoundException>(() => loader.Load(path + ".missing"));
+            Assert.False(previous.CanRead);
+            AssertEmpty(loader);
+
+            loader.Load(path);
+            Assert.Throws<ObjectDisposedException>(() => loader.LoadOwned(previous));
+            AssertEmpty(loader);
+            using FileStream incoming = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.None);
+            loader.Dispose();
+            Assert.Throws<ObjectDisposedException>(() => loader.LoadOwned(incoming));
+            Assert.False(incoming.CanRead);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    private static void WriteWeight(string path)
+    {
+        using Tensor weight = new(new TensorShape(1), DType.F32);
+        weight.AsSpan<float>()[0] = 7f;
+        SafeTensorsWriter.Save(path, new Dictionary<string, Tensor> { ["weight"] = weight },
+            new Dictionary<string, string> { ["stage"] = "before" });
+    }
+
+    private static void AssertEmpty(SafeTensorsLoader loader)
+    {
+        Assert.Empty(loader.Descriptors);
+        Assert.Null(loader.Metadata);
+        Assert.Empty(loader.FilePath);
+        Assert.Empty(loader.GetAllTensors());
+        Assert.Throws<InvalidOperationException>(() => loader.GetTensor("weight"));
+    }
+
     [Fact]
     public void InspectionBorrowsTheOriginalFileAndMappingTakesOwnershipAfterReplacement()
     {

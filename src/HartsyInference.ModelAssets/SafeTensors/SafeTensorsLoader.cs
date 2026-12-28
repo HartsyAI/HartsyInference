@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 
@@ -6,11 +7,13 @@ namespace HartsyInference.ModelAssets.SafeTensors;
 /// <summary>Loads tensors from safetensors files via memory-mapping. The file format is: 8-byte LE uint64 header length, then JSON header, then contiguous tensor data.</summary>
 public sealed class SafeTensorsLoader : IDisposable
 {
+    private readonly object _gate = new();
     private MmapHandle? _handle;
     private int _disposed;
 
     /// <summary>Tensor name → descriptor mapping from the parsed header.</summary>
-    public IReadOnlyDictionary<string, SafeTensorDescriptor> Descriptors { get; private set; } = new Dictionary<string, SafeTensorDescriptor>();
+    public IReadOnlyDictionary<string, SafeTensorDescriptor> Descriptors { get; private set; } =
+        ReadOnlyDictionary<string, SafeTensorDescriptor>.Empty;
 
     /// <summary>String entries of the header's <c>__metadata__</c> object, or null when the file has none. Values that are themselves JSON (e.g. LTX's <c>config</c>) are returned verbatim for the caller to parse.</summary>
     public IReadOnlyDictionary<string, string>? Metadata { get; private set; }
@@ -18,41 +21,64 @@ public sealed class SafeTensorsLoader : IDisposable
     /// <summary>File path of the loaded safetensors file.</summary>
     public string FilePath { get; private set; } = string.Empty;
 
-    /// <summary>Loads a safetensors file, parsing the header and memory-mapping the data region.</summary>
-    public void Load(string filePath)
-    {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-        _handle?.Dispose();
-        _handle = MmapHandle.OpenRead(filePath);
-        ReadHeader(_handle, filePath);
-    }
+    /// <summary>Releases the previous mapping before loading a safetensors file. A failed load leaves the loader empty.</summary>
+    public void Load(string filePath) => Replace(filePath, null);
 
     /// <summary>Map the verified stream without reopening its path. The loader takes ownership of
     /// the stream and closes it if parsing fails or when the mapping is released.</summary>
     internal void LoadOwned(FileStream source)
     {
         ArgumentNullException.ThrowIfNull(source);
-        MmapHandle mapping = MmapHandle.OpenReadOwned(source, source.Name);
-        try
+        Replace(null, source);
+    }
+
+    private void Replace(string? filePath, FileStream? source)
+    {
+        lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            _handle?.Dispose();
-            _handle = null;
-            ReadHeader(mapping, mapping.FilePath);
-            _handle = mapping;
-        }
-        catch
-        {
-            mapping.Dispose();
-            throw;
+            MmapHandle? pending = null;
+            try
+            {
+                ObjectDisposedException.ThrowIf(_disposed != 0, this);
+                ReleaseMapping();
+                if (source is null)
+                {
+                    pending = MmapHandle.OpenRead(filePath!);
+                }
+                else
+                {
+                    string path = source.Name;
+                    FileStream transfer = source;
+                    source = null; // OpenReadOwned closes the stream even if mapping fails.
+                    pending = MmapHandle.OpenReadOwned(transfer, path);
+                }
+                SafeTensorHeader header = ReadHeader(pending);
+                FilePath = pending.FilePath;
+                Descriptors = header.Tensors;
+                Metadata = header.Metadata;
+                _handle = pending;
+                pending = null;
+            }
+            finally
+            {
+                pending?.Dispose();
+                source?.Dispose();
+            }
         }
     }
 
-    private unsafe void ReadHeader(MmapHandle mapping, string filePath)
+    private void ReleaseMapping()
     {
-        FilePath = filePath;
+        MmapHandle? previous = _handle;
+        _handle = null;
+        FilePath = string.Empty;
+        Descriptors = ReadOnlyDictionary<string, SafeTensorDescriptor>.Empty;
+        Metadata = null;
+        previous?.Dispose();
+    }
 
+    private static unsafe SafeTensorHeader ReadHeader(MmapHandle mapping)
+    {
         byte* basePtr = mapping.BasePointer;
         long fileLength = mapping.ByteLength;
 
@@ -60,20 +86,24 @@ public sealed class SafeTensorsLoader : IDisposable
             throw new HartsyInference.Core.Exceptions.HartsyInferenceException($"Safetensors file too small: {fileLength} bytes.");
 
         long headerLength = SafeTensorHeaderReader.CheckHeaderLength(
-            *(ulong*)basePtr, fileLength, SafeTensorHeaderReader.DefaultMaxHeaderBytes, filePath);
+            *(ulong*)basePtr, fileLength, SafeTensorHeaderReader.DefaultMaxHeaderBytes, mapping.FilePath);
         byte[] headerJson = new ReadOnlySpan<byte>(basePtr + 8, (int)headerLength).ToArray();
         // Loading stays lenient on span-vs-shape: converters and planners open data-less header stubs.
-        SafeTensorHeader header = SafeTensorHeaderReader.Parse(
-            headerJson, headerLength, fileLength, filePath, verifyByteLength: false);
-        Descriptors = header.Tensors;
-        Metadata = header.Metadata;
+        return SafeTensorHeaderReader.Parse(headerJson, headerLength, fileLength, mapping.FilePath, verifyByteLength: false);
     }
 
-    /// <summary>Returns a tensor backed by memory-mapped data for the given tensor name. The returned tensor borrows memory from the mmap — do not dispose the loader while using it.</summary>
-    public unsafe Tensor GetTensor(string name)
+    /// <summary>Returns a borrowed tensor. Finish using it before reloading or disposing the loader.</summary>
+    public Tensor GetTensor(string name)
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            return BorrowTensor(name);
+        }
+    }
 
+    private unsafe Tensor BorrowTensor(string name)
+    {
         if (_handle is null)
             throw new InvalidOperationException("No safetensors file loaded. Call Load() first.");
 
@@ -91,26 +121,28 @@ public sealed class SafeTensorsLoader : IDisposable
         return tensor;
     }
 
-    /// <summary>Returns all tensors as a dictionary of name → Tensor. All tensors borrow mmap memory.</summary>
+    /// <summary>Returns all tensors. Finish using these borrowed tensors before reloading or disposing the loader.</summary>
     public Dictionary<string, Tensor> GetAllTensors()
     {
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-        Dictionary<string, Tensor> tensors = new(Descriptors.Count);
-        foreach (KeyValuePair<string, SafeTensorDescriptor> kvp in Descriptors)
+        lock (_gate)
         {
-            tensors[kvp.Key] = GetTensor(kvp.Key);
+            ObjectDisposedException.ThrowIf(_disposed != 0, this);
+            Dictionary<string, Tensor> tensors = new(Descriptors.Count);
+            foreach (string name in Descriptors.Keys)
+            {
+                tensors[name] = BorrowTensor(name);
+            }
+            return tensors;
         }
-        return tensors;
     }
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
-
-        _handle?.Dispose();
-        _handle = null;
+        lock (_gate)
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                ReleaseMapping();
+        }
     }
 }
 
