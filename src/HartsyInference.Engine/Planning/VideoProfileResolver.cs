@@ -1007,7 +1007,8 @@ internal static class VideoProfileResolver
         }
         try
         {
-            FfmpegProcessDecoder.Result decoded = await new FfmpegProcessDecoder()
+            FfmpegProcessDecoder decoder = await FfmpegRuntime.DecoderAsync(cancel).ConfigureAwait(false);
+            FfmpegProcessDecoder.Result decoded = await decoder
                 .DecodeAsync(clip.Data, clip.Format, cancel).ConfigureAwait(false);
             bool allWhite = decoded.Frames.Count > 0
                 && decoded.Frames.All(frame => frame.Length > 0 && frame.All(value => value == byte.MaxValue));

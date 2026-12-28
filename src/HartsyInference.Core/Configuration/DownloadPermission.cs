@@ -59,6 +59,16 @@ public static class DownloadPermission
             throw new DownloadRefusedException($"'{what}' is not on disk and was not downloaded: {why}.");
     }
 
+    /// <summary>Executable downloads must honor a refusal even with a permissive model setting.</summary>
+    internal static void DemandToolDownload(string name)
+    {
+        lock (_gate)
+        {
+            if (IsLocalOnly || _refusal != null || !EngineKnobs.AllowDownloads.HostValue || !EngineKnobs.AllowDownloads.Value)
+                throw new DownloadRefusedException($"{name} download disabled by host policy. Set paths.ffmpegDir for offline use.");
+        }
+    }
+
     /// <summary>Refuses downloads until the result is disposed. <paramref name="why"/> completes "was not downloaded: ".</summary>
     public static IDisposable Refuse(string why) => new Scope(why);
 

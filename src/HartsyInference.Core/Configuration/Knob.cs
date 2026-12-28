@@ -83,5 +83,8 @@ public sealed class Knob<T>
     /// <summary>Resolved value: explicit override first, then the legacy environment name, then <see cref="Default"/>.</summary>
     public T Value => KnobStore.Resolve(this);
 
+    /// <summary>The host setting before applying any per-request profile.</summary>
+    public T HostValue => KnobStore.Resolve(this, hostOnly: true);
+
     public override string ToString() => Id;
 }

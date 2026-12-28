@@ -142,3 +142,25 @@ claimed away.
 Declare it in the `EngineKnobs.*.cs` partial for its domain and read it through `Knob.Value` at the point of
 use. Do not cache a `Runtime` knob in a `static readonly` field — that is the freeze above, and
 `KnobScopeIsEnforcedTests` will say so.
+
+## Video tools
+
+Set `paths.ffmpegDir` to a folder containing `ffmpeg` and `ffprobe` or put them on the service account's PATH.
+An explicit executable takes precedence. Engine checks sibling tools, the configured folder, absolute PATH entries,
+an optional host hint and the verified cache. A probe needs only ffprobe and an encode needs only ffmpeg.
+Use `await FfmpegRuntime.ResolveAsync()` for a local diagnostic. It returns paths, sources and versions without
+loading a model or downloading anything. Keep paths in host diagnostics.
+
+Windows x64 hosts can set `paths.installFfmpeg` to `true` in the settings file or with
+`KnobStore.Set(EngineKnobs.InstallFfmpeg, true)`. The default is off. Request profiles cannot grant consent,
+choose executables or relocate the tool cache. Local-only scopes, CLI refusals and `paths.allowDownloads=false`
+block installation. Enabling model downloads alone never enables tool downloads.
+
+On a media operation, `FfmpegRuntime.EnsureAsync` can fetch the pinned
+[Gyan Essentials 9.1 archive](https://github.com/GyanD/codexffmpeg/releases/tag/9.1) directly from its publisher.
+The Windows build enables GPL version 3, libx264 and libx265. See the bundled LICENSE and
+[FFmpeg licensing guidance](https://ffmpeg.org/legal.html). HartsyInference packages contain no FFmpeg binaries.
+Engine checks the archive and file hashes and installs the two executables and LICENSE under
+`paths.modelCacheRoot/tools/ffmpeg/9.1/win-x64` (default root `~/.cache/hartsyinference`).
+Use a cache writable only by the trusted host. A verified installation works offline. Synchronous operations
+and other platforms use local tools. When optional MP4 output fails, the PNG sequence and any WAV remain available.

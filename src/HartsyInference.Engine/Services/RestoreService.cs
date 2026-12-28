@@ -141,7 +141,7 @@ public sealed class RestoreService : IRestoreService
     {
         if (request.Video is not null)
         {
-            FfmpegProcessDecoder decoder = new();
+            FfmpegProcessDecoder decoder = await FfmpegRuntime.DecoderAsync(cancel).ConfigureAwait(false);
             FfmpegProcessDecoder.Result decoded =
                 await decoder.DecodeAsync(request.Video.Data, request.Video.Format, cancel).ConfigureAwait(false);
             return (decoded.Frames, decoded.Width, decoded.Height);

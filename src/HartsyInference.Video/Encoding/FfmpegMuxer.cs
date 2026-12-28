@@ -1,4 +1,4 @@
-using System.Diagnostics;
+using System.Globalization;
 using HartsyInference.Core.Logging;
 
 namespace HartsyInference.Video.Encoding;
@@ -11,39 +11,28 @@ public static class FfmpegMuxer
     /// <summary>Writes <paramref name="outputPath"/> from <c>frame_%04d.png</c> in <paramref name="frameDir"/>.
     /// Returns false (having logged) when ffmpeg is absent or fails — the frames on disk remain the source of
     /// truth, so a missing container is a degraded result, never a failed generation.</summary>
-    public static bool TryMux(string frameDir, int fps, string? audioWavPath, string outputPath, string ffmpegPath = "ffmpeg")
-    {
-        string args = $"-y -framerate {fps} -i \"{Path.Combine(frameDir, "frame_%04d.png")}\"";
-        bool hasAudio = !string.IsNullOrEmpty(audioWavPath) && File.Exists(audioWavPath);
-        if (hasAudio)
-            args += $" -i \"{audioWavPath}\"";
-        args += " -c:v libx264 -pix_fmt yuv420p -crf 18";
-        if (hasAudio)
-            args += " -c:a aac -b:a 192k -shortest";
-        args += $" \"{outputPath}\"";
+    public static bool TryMux(string frameDir, int fps, string? audioWavPath, string outputPath, string ffmpegPath = "ffmpeg") =>
+        TryMuxAsync(frameDir, fps, audioWavPath, outputPath, ffmpegPath, default).GetAwaiter().GetResult();
 
-        ProcessStartInfo psi = new()
-        {
-            FileName = ffmpegPath,
-            Arguments = args,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        };
+    /// <summary>Mux a numbered PNG sequence with optional audio and cancellable process cleanup.</summary>
+    public static async Task<bool> TryMuxAsync(string frameDir, int fps, string? audioWavPath, string outputPath,
+        string ffmpegPath, CancellationToken cancel)
+    {
+        List<string> args = ["-nostdin", "-v", "error", "-y", "-framerate", fps.ToString(CultureInfo.InvariantCulture),
+            "-i", Path.Combine(frameDir, "frame_%04d.png")];
+        bool hasAudio = !string.IsNullOrEmpty(audioWavPath) && File.Exists(audioWavPath);
+        if (hasAudio) args.AddRange(["-i", audioWavPath!]);
+        args.AddRange(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"]);
+        if (hasAudio) args.AddRange(["-c:a", "aac", "-b:a", "192k", "-af", "apad", "-shortest"]);
+        args.Add(outputPath);
         try
         {
-            using Process proc = Process.Start(psi) ?? throw new InvalidOperationException("Process.Start returned null.");
-            string stderr = proc.StandardError.ReadToEnd();
-            proc.WaitForExit();
-            if (proc.ExitCode != 0)
-            {
-                Logs.Warning($"ffmpeg exited {proc.ExitCode} muxing {outputPath}; PNG frames were written. {stderr}");
-                return false;
-            }
+            string binary = ffmpegPath == "ffmpeg" ? FfmpegLocator.Resolve("ffmpeg") : ffmpegPath;
+            await FfmpegProcess.RunAsync(binary, args, cancel).ConfigureAwait(false);
             Logs.Info($"Muxed {outputPath}{(hasAudio ? " (with audio)" : "")}");
             return true;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or InvalidDataException or ArgumentException)
         {
             Logs.Warning($"MP4 mux skipped (ffmpeg unavailable?) — PNG frames were written. {ex.Message}");
             return false;

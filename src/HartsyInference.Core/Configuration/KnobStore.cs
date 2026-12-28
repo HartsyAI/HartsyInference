@@ -101,12 +101,12 @@ public static class KnobStore
 
     public static bool HasOverride<T>(Knob<T> knob) => _overrides.ContainsKey(knob.Id);
 
-    internal static T Resolve<T>(Knob<T> knob)
+    internal static T Resolve<T>(Knob<T> knob, bool hostOnly = false)
     {
         // The settings file is discovered rather than injected, because the SwarmUI extension is loaded as a
         // library and never gets a Main to call a loader from.
         KnobFile.EnsureLoaded();
-        if (KnobProfileScope.Current is { } profile
+        if (!hostOnly && KnobProfileScope.Current is { } profile
             && profile.Values.TryGetValue(knob.Id, out object? scoped))
         {
             // A pinned null means retain the caller's contextual default, not inherit a machine override.

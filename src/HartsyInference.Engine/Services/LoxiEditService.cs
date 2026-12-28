@@ -19,7 +19,7 @@ public sealed class LoxiEditService
     private readonly IBackend _backend;
     private readonly string _directory;
     private readonly string _scratch;
-    private readonly FfmpegProcessDecoder _decoder;
+    private readonly FfmpegProcessDecoder? _decoder;
     private int _busy;
 
     /// <summary>Configure a pinned local snapshot and the FFmpeg tools used for probing and streaming RGB input.</summary>
@@ -30,7 +30,7 @@ public sealed class LoxiEditService
         _backend = backend ?? throw new ArgumentNullException(nameof(backend));
         _directory = Path.GetFullPath(directory);
         _scratch = Path.GetFullPath(scratch);
-        _decoder = decoder ?? new FfmpegProcessDecoder();
+        _decoder = decoder;
     }
 
     /// <summary>Stream silent RGB frames to a synchronous consumer in order. Supply one RGB image and a constant-rate
@@ -51,14 +51,15 @@ public sealed class LoxiEditService
             try
             {
                 await File.WriteAllBytesAsync(source, data, cancel).ConfigureAwait(false);
-                await _decoder.ProbeEditSourceAsync(source, cancel).ConfigureAwait(false);
-                FfmpegProcessDecoder.StreamInfo info = await _decoder.ProbeStreamAsync(source, cancel).ConfigureAwait(false);
+                FfmpegProcessDecoder decoder = _decoder ?? await FfmpegRuntime.DecoderAsync(cancel).ConfigureAwait(false);
+                await decoder.ProbeEditSourceAsync(source, cancel).ConfigureAwait(false);
+                FfmpegProcessDecoder.StreamInfo info = await decoder.ProbeStreamAsync(source, cancel).ConfigureAwait(false);
                 using LoxiEditFiles files = new(_directory);
                 LoxiEditHashes hashes = await files.InspectAsync(cancel).ConfigureAwait(false);
                 (LoxiEditPlan? plan, VideoPlanIssue? error) = LoxiEditPlan.Resolve(request, info, hashes);
                 if (plan is null) throw new InvalidDataException($"{error!.Code}: {error.Message}");
                 int seed = RecipeRequestMapper.MapSeed(request.Seed) ?? RandomNumberGenerator.GetInt32(int.MaxValue);
-                await using IAsyncEnumerator<ReadOnlyMemory<byte>> frames = _decoder
+                await using IAsyncEnumerator<ReadOnlyMemory<byte>> frames = decoder
                     .StreamFramesAsync(source, info.Width, info.Height, cancel).GetAsyncEnumerator(cancel);
                 // Keep the synchronous denoiser and consumer on one worker. No producer runs ahead of the current group.
                 await Task.Run(() => Render(plan, files, seed, image, info, frames, write, cancel), cancel).ConfigureAwait(false);

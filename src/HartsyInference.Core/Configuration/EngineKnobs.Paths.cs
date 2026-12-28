@@ -12,6 +12,11 @@ public static partial class EngineKnobs
     public static readonly Knob<string?> FfmpegDir =
         Str("paths.ffmpegDir", null, KnobScope.Runtime, KnobDomain.Paths, "Directory holding the ffmpeg and ffprobe binaries used for video input and output. Unset (or a folder without them) uses the ones on PATH.");
 
+    /// <summary>Separate host consent for the pinned media executables.</summary>
+    public static readonly Knob<bool> InstallFfmpeg =
+        Bool("paths.installFfmpeg", false, KnobScope.Runtime, KnobDomain.Paths,
+            "Allow on-demand installation of verified FFmpeg tools on Windows x64. Host only. Download refusals still apply.");
+
     /// <summary>Lets a model load fetch a missing side model (text encoder, VAE, CLIP) from its catalog entry; off makes a missing one an error naming the repo.</summary>
     public static readonly Knob<bool> SideModelAutofetch =
         Bool("paths.sideModelAutofetch", true, KnobScope.Runtime, KnobDomain.Paths, "Lets a model load fetch a missing side model (text encoder, VAE, CLIP) from its catalog entry; off makes a missing one an error.");

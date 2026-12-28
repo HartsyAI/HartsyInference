@@ -145,7 +145,7 @@ public sealed class LongCatVideoRecipePipeline : IVideoRecipePipeline
     /// <summary>Decodes the continuation clip at its own size and frame rate, then prepares its source (see <see cref="LongCatContinuation"/>).</summary>
     private static LongCatContinuation.Source PrepareContinuation(VideoClip clip, CancellationToken cancel)
     {
-        FfmpegProcessDecoder.Result decoded = new FfmpegProcessDecoder()
+        FfmpegProcessDecoder.Result decoded = FfmpegRuntime.Decoder(cancel)
             .DecodeAsync(clip.Data, clip.Format, maxFrames: null, scaleWidth: null, scaleHeight: null, cancel: cancel)
             .GetAwaiter().GetResult();
         return LongCatContinuation.Prepare(decoded.Frames.ToArray(), decoded.Width, decoded.Height, decoded.Fps, ContinuationFrames);

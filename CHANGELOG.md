@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.565
+
+- Video tools now resolve together, with optional verified FFmpeg installation on Windows x64 and shared output formats.
+
 ## alpha.564
 
 - PixRenderer accepts a single streaming checkpoint with both encoders, the transformer and readout. The original directory layout still works.

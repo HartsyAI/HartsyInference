@@ -1,5 +1,5 @@
-using System.Diagnostics;
 using System.Globalization;
+using System.Text.Json;
 
 namespace HartsyInference.Video.Encoding;
 
@@ -25,9 +25,9 @@ public sealed partial class FfmpegProcessDecoder(string? ffmpegPath = null, stri
         int? scaleHeight, CancellationToken cancel = default, bool letterbox = false, double? maxSeconds = null)
     {
         string temp = Path.Combine(Path.GetTempPath(), $"hartsy-dec-{Guid.NewGuid():N}.{SafeExtension(formatHint)}");
-        await File.WriteAllBytesAsync(temp, container, cancel).ConfigureAwait(false);
         try
         {
+            await File.WriteAllBytesAsync(temp, container, cancel).ConfigureAwait(false);
             return await DecodeFileAsync(temp, maxFrames, scaleWidth, scaleHeight, cancel, letterbox, maxSeconds).ConfigureAwait(false);
         }
         finally
@@ -39,17 +39,23 @@ public sealed partial class FfmpegProcessDecoder(string? ffmpegPath = null, stri
     /// <summary>Decodes only the frames <paramref name="select"/> picks, at source size. It gets the clip's frame count and rate and
     /// returns ascending indices, which may repeat. When the clip holds fewer frames than its header says, the last decoded frame
     /// stands in for the missing ones.</summary>
-    public static async Task<(List<byte[]> Frames, int Width, int Height)> DecodeSelectedAsync(byte[] container, string? formatHint,
+    public static Task<(List<byte[]> Frames, int Width, int Height)> DecodeSelectedAsync(byte[] container, string? formatHint,
+        Func<int, double, int[]> select, CancellationToken cancel = default)
+    {
+        return new FfmpegProcessDecoder().SelectFramesAsync(container, formatHint, select, cancel);
+    }
+
+    /// <summary>Selects frames with this decoder's resolved tools.</summary>
+    public async Task<(List<byte[]> Frames, int Width, int Height)> SelectFramesAsync(byte[] container, string? formatHint,
         Func<int, double, int[]> select, CancellationToken cancel = default)
     {
         ArgumentNullException.ThrowIfNull(container);
         ArgumentNullException.ThrowIfNull(select);
-        FfmpegProcessDecoder decoder = new();
         string temp = Path.Combine(Path.GetTempPath(), $"hartsy-dec-{Guid.NewGuid():N}.{SafeExtension(formatHint)}");
         try
         {
             await File.WriteAllBytesAsync(temp, container, cancel).ConfigureAwait(false);
-            StreamInfo info = await decoder.ProbeStreamAsync(temp, cancel).ConfigureAwait(false);
+            StreamInfo info = await ProbeStreamAsync(temp, cancel).ConfigureAwait(false);
             int[] indices = select(info.FrameCount, info.Fps);
             for (int i = 1; i < indices.Length; i++)
                 if (indices[i] < indices[i - 1])
@@ -57,7 +63,7 @@ public sealed partial class FfmpegProcessDecoder(string? ffmpegPath = null, stri
             List<byte[]> picked = new(indices.Length);
             int index = 0;
             byte[]? last = null;
-            await foreach (ReadOnlyMemory<byte> frame in decoder.StreamFramesAsync(temp, info.Width, info.Height, cancel).ConfigureAwait(false))
+            await foreach (ReadOnlyMemory<byte> frame in StreamFramesAsync(temp, info.Width, info.Height, cancel).ConfigureAwait(false))
             {
                 if (picked.Count == indices.Length) break;
                 last = frame.ToArray();
@@ -90,7 +96,8 @@ public sealed partial class FfmpegProcessDecoder(string? ffmpegPath = null, stri
             throw new ArgumentOutOfRangeException(nameof(maxSeconds), $"maxSeconds must be positive; got {maxSeconds}.");
         if (scaleWidth is <= 0 || scaleHeight is <= 0)
             throw new ArgumentOutOfRangeException(nameof(scaleWidth), $"Scale dimensions must be positive; got {scaleWidth}x{scaleHeight}.");
-        (int width, int height, double fps) = await ProbeAsync(path, cancel).ConfigureAwait(false);
+        StreamInfo info = await ReadInfoAsync(path, cancel).ConfigureAwait(false);
+        int width = info.Width, height = info.Height;
         int outWidth = scaleWidth ?? width;
         int outHeight = scaleHeight ?? height;
         // A bare scale=W:H shears the source when the aspects differ. Letterboxing (fit inside, centre on black) is
@@ -99,45 +106,17 @@ public sealed partial class FfmpegProcessDecoder(string? ffmpegPath = null, stri
             ? $"scale={outWidth}:{outHeight}:force_original_aspect_ratio=decrease,"
                 + $"pad={outWidth}:{outHeight}:(ow-iw)/2:(oh-ih)/2:black"
             : $"scale={outWidth}:{outHeight}";
-        string scaleArg = scaleWidth is null && scaleHeight is null ? "" : $" -vf \"{filter}\"";
-        string capArg = maxFrames is null ? "" : $" -frames:v {maxFrames.Value}";
-        string durationArg = maxSeconds is null ? "" : string.Create(CultureInfo.InvariantCulture, $"-t {maxSeconds.Value} ");
-
-        ProcessStartInfo psi = new()
-        {
-            FileName = _ffmpegPath,
-            Arguments = $"-v error {durationArg}-i \"{path}\"{scaleArg}{capArg} -f rawvideo -pix_fmt rgb24 -",
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        using Process proc = Start(psi, _ffmpegPath);
-
-        int frameBytes = outWidth * outHeight * 3;
-        List<byte[]> frames = new();
-        byte[] buffer = new byte[frameBytes];
-        int filled = 0;
-        Stream stdout = proc.StandardOutput.BaseStream;
-        Task<string> stderrTask = proc.StandardError.ReadToEndAsync(cancel);
-        while (true)
-        {
-            int read = await stdout.ReadAsync(buffer.AsMemory(filled, frameBytes - filled), cancel).ConfigureAwait(false);
-            if (read == 0)
-                break;
-            filled += read;
-            if (filled == frameBytes)
-            {
-                frames.Add(buffer);
-                buffer = new byte[frameBytes];
-                filled = 0;
-            }
-        }
-        await proc.WaitForExitAsync(cancel).ConfigureAwait(false);
-        if (proc.ExitCode != 0)
-            throw new InvalidOperationException($"ffmpeg decode exited {proc.ExitCode}: {await stderrTask.ConfigureAwait(false)}");
+        List<string> args = ["-nostdin", "-v", "error"];
+        if (maxSeconds.HasValue) args.AddRange(["-t", maxSeconds.Value.ToString(CultureInfo.InvariantCulture)]);
+        args.AddRange(["-i", path, "-map", "0:v:0"]);
+        if (scaleWidth != null || scaleHeight != null) args.AddRange(["-vf", filter]);
+        if (maxFrames.HasValue) args.AddRange(["-frames:v", maxFrames.Value.ToString(CultureInfo.InvariantCulture)]);
+        List<byte[]> frames = [];
+        await foreach (ReadOnlyMemory<byte> frame in ReadFramesAsync(args, outWidth, outHeight, cancel).ConfigureAwait(false))
+            frames.Add(frame.ToArray());
         if (frames.Count == 0)
-            throw new InvalidOperationException($"ffmpeg produced no frames for '{path}' ({outWidth}x{outHeight}).");
-        return new Result(frames, outWidth, outHeight, fps);
+            throw new InvalidOperationException($"ffmpeg produced no frames ({outWidth}x{outHeight}).");
+        return new Result(frames, outWidth, outHeight, info.Fps > 0 ? info.Fps : 25);
     }
 
     /// <summary>A video stream's size, frame rate and frame count.</summary>
@@ -147,23 +126,46 @@ public sealed partial class FfmpegProcessDecoder(string? ffmpegPath = null, stri
     /// <summary>Reads the first video stream's size, frame rate and frame count without decoding it.</summary>
     public async Task<StreamInfo> ProbeStreamAsync(string path, CancellationToken cancel = default)
     {
-        (int width, int height, double fps) = await ProbeAsync(path, cancel).ConfigureAwait(false);
-        string counts = await RunProbeAsync(
-            ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames:format=duration", "-of", "default=nw=1", path],
+        StreamInfo info = await ReadInfoAsync(path, cancel).ConfigureAwait(false);
+        if (info.Fps <= 0) throw new InvalidOperationException("The video has no usable frame rate.");
+        if (info.FrameCount <= 0) throw new InvalidOperationException("The video has neither a frame count nor a usable duration.");
+        return info;
+    }
+
+    /// <summary>Reads still or video dimensions without requiring a duration or frame rate.</summary>
+    public async Task<(int Width, int Height)> DimensionsAsync(string path, CancellationToken cancel = default)
+    {
+        StreamInfo info = await ReadInfoAsync(path, cancel).ConfigureAwait(false);
+        return (info.Width, info.Height);
+    }
+
+    private async Task<StreamInfo> ReadInfoAsync(string path, CancellationToken cancel)
+    {
+        string output = await FfmpegProcess.RunAsync(_ffprobePath, ["-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,r_frame_rate,nb_frames:format=duration", "-of", "json", "-i", path],
             cancel).ConfigureAwait(false);
-        int frames = 0;
-        double duration = 0;
-        foreach (string line in counts.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            if (line.StartsWith("nb_frames=", StringComparison.Ordinal))
-                int.TryParse(line.AsSpan(10), NumberStyles.Integer, CultureInfo.InvariantCulture, out frames);
-            else if (line.StartsWith("duration=", StringComparison.Ordinal))
-                double.TryParse(line.AsSpan(9), NumberStyles.Float, CultureInfo.InvariantCulture, out duration);
-        }
-        if (frames <= 0) frames = (int)Math.Round(duration * fps);
-        if (frames <= 0)
-            throw new InvalidOperationException($"ffprobe reported neither a frame count nor a duration for '{path}'.");
-        return new StreamInfo(width, height, fps, frames);
+        using JsonDocument json = JsonDocument.Parse(output);
+        JsonElement root = json.RootElement;
+        if (!root.TryGetProperty("streams", out JsonElement streams) || streams.GetArrayLength() == 0)
+            throw new InvalidDataException("The input contains no video stream.");
+        JsonElement stream = streams[0];
+        int width = Integer(stream, "width"), height = Integer(stream, "height");
+        if (width <= 0 || height <= 0) throw new InvalidDataException("Invalid video dimensions.");
+        double fps = 0;
+        if (stream.TryGetProperty("r_frame_rate", out JsonElement rate) &&
+            rate.ToString().Split('/') is [string numerator, string denominator] &&
+            int.TryParse(numerator, out int n) && int.TryParse(denominator, out int d) && n > 0 && d > 0)
+            fps = (double)n / d;
+        int count = Integer(stream, "nb_frames");
+        if (count <= 0 && root.TryGetProperty("format", out JsonElement format) &&
+            format.TryGetProperty("duration", out JsonElement duration) &&
+            double.TryParse(duration.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds) &&
+            seconds * fps is > 0 and <= int.MaxValue)
+            count = (int)Math.Round(seconds * fps);
+        return new(width, height, fps, count);
+
+        static int Integer(JsonElement element, string key) =>
+            element.TryGetProperty(key, out JsonElement value) && int.TryParse(value.ToString(), out int number) ? number : 0;
     }
 
     /// <summary>Streams the first video stream's frames at source size as RGB24, in decode order, without holding the clip.
@@ -171,75 +173,27 @@ public sealed partial class FfmpegProcessDecoder(string? ffmpegPath = null, stri
     /// decoded (<c>-map 0:v:0</c>, matching the probe) and rotation metadata is ignored (<c>-noautorotate</c>), so every frame
     /// has the probed <paramref name="width"/>×<paramref name="height"/>.</summary>
     /// <exception cref="InvalidOperationException">ffmpeg exits non-zero, or its output ends inside a frame.</exception>
-    public async IAsyncEnumerable<ReadOnlyMemory<byte>> StreamFramesAsync(string path, int width, int height,
-        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancel = default)
-    {
-        ProcessStartInfo psi = NewStartInfo(_ffmpegPath,
-            ["-v", "error", "-noautorotate", "-i", path, "-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
-        using Process proc = Start(psi, _ffmpegPath);
-        Task<string> stderrTask = proc.StandardError.ReadToEndAsync(cancel);
-        int frameBytes = checked(width * height * 3);
-        byte[] buffer = new byte[frameBytes];
-        Stream stdout = proc.StandardOutput.BaseStream;
-        bool completed = false;
-        try
-        {
-            while (true)
-            {
-                int filled = 0;
-                while (filled < frameBytes)
-                {
-                    int read = await stdout.ReadAsync(buffer.AsMemory(filled, frameBytes - filled), cancel).ConfigureAwait(false);
-                    if (read == 0) break;
-                    filled += read;
-                }
-                if (filled == 0) break;
-                if (filled < frameBytes)
-                    throw new InvalidOperationException(
-                        $"ffmpeg output for '{path}' ended inside a frame ({filled} of {frameBytes} bytes); the stream size changed mid-clip?");
-                yield return buffer;
-            }
-            await proc.WaitForExitAsync(cancel).ConfigureAwait(false);
-            string stderr = await stderrTask.ConfigureAwait(false);
-            if (proc.ExitCode != 0)
-                throw new InvalidOperationException($"ffmpeg decode exited {proc.ExitCode}: {stderr}");
-            completed = true;
-        }
-        finally
-        {
-            // The consumer may stop early (it has every frame it planned); do not leave ffmpeg blocked on a full pipe.
-            if (!completed) KillQuietly(proc);
-            // Observe the stderr reader so an early exit does not leave an unobserved faulted task behind.
-            _ = stderrTask.ContinueWith(static t => _ = t.Exception, TaskScheduler.Default);
-        }
-    }
+    public IAsyncEnumerable<ReadOnlyMemory<byte>> StreamFramesAsync(string path, int width, int height,
+        CancellationToken cancel = default) =>
+        ReadFramesAsync(["-nostdin", "-v", "error", "-noautorotate", "-i", path, "-map", "0:v:0"], width, height, cancel);
 
-    private static void KillQuietly(Process proc)
+    private async IAsyncEnumerable<ReadOnlyMemory<byte>> ReadFramesAsync(List<string> args, int width, int height,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancel)
     {
-        try
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
+        byte[] buffer = new byte[checked(width * height * 3)];
+        args.AddRange(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]);
+        using FfmpegProcess child = new(_ffmpegPath, args, cancel);
+        Stream stdout = child.Output;
+        while (true)
         {
-            if (proc.HasExited) return;
-            proc.Kill(entireProcessTree: true);
-            proc.WaitForExit(1000);
+            int read = await stdout.ReadAtLeastAsync(buffer, buffer.Length, false, cancel).ConfigureAwait(false);
+            if (read == 0) break;
+            if (read != buffer.Length) throw new InvalidOperationException("FFmpeg output ended inside a frame.");
+            yield return buffer;
         }
-        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException)
-        {
-            // Already gone, or not ours to kill: nothing left to clean up.
-        }
-    }
-
-    private static ProcessStartInfo NewStartInfo(string binary, IEnumerable<string> arguments)
-    {
-        ProcessStartInfo psi = new()
-        {
-            FileName = binary,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        // ArgumentList quotes each entry for the platform, so a path holding quotes or spaces stays one argument.
-        foreach (string argument in arguments) psi.ArgumentList.Add(argument);
-        return psi;
+        await child.CompleteAsync().ConfigureAwait(false);
     }
 
     /// <summary>A container extension safe to put in a temp file name: ASCII letters and digits only, else <c>bin</c>.</summary>
@@ -249,54 +203,5 @@ public sealed partial class FfmpegProcessDecoder(string? ffmpegPath = null, stri
         foreach (char c in formatHint)
             if (!char.IsAsciiLetterOrDigit(c)) return "bin";
         return formatHint;
-    }
-
-    private async Task<string> RunProbeAsync(IEnumerable<string> arguments, CancellationToken cancel)
-    {
-        ProcessStartInfo psi = NewStartInfo(_ffprobePath, arguments);
-        using Process proc = Start(psi, _ffprobePath);
-        string output = await proc.StandardOutput.ReadToEndAsync(cancel).ConfigureAwait(false);
-        await proc.StandardError.ReadToEndAsync(cancel).ConfigureAwait(false);
-        await proc.WaitForExitAsync(cancel).ConfigureAwait(false);
-        return output;
-    }
-
-    private async Task<(int Width, int Height, double Fps)> ProbeAsync(string path, CancellationToken cancel)
-    {
-        ProcessStartInfo psi = NewStartInfo(_ffprobePath,
-            ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height,r_frame_rate", "-of", "csv=p=0", path]);
-        using Process proc = Start(psi, _ffprobePath);
-        string output = (await proc.StandardOutput.ReadToEndAsync(cancel).ConfigureAwait(false)).Trim();
-        string stderr = await proc.StandardError.ReadToEndAsync(cancel).ConfigureAwait(false);
-        await proc.WaitForExitAsync(cancel).ConfigureAwait(false);
-        if (proc.ExitCode != 0 || output.Length == 0)
-            throw new InvalidOperationException($"ffprobe failed for '{path}': {stderr}");
-
-        string[] parts = output.Split(',');
-        int width = int.Parse(parts[0], CultureInfo.InvariantCulture);
-        int height = int.Parse(parts[1], CultureInfo.InvariantCulture);
-        double fps = 25.0;
-        if (parts.Length > 2 && parts[2].Contains('/'))
-        {
-            string[] ratio = parts[2].Split('/');
-            double num = double.Parse(ratio[0], CultureInfo.InvariantCulture);
-            double den = double.Parse(ratio[1], CultureInfo.InvariantCulture);
-            if (den > 0 && num > 0)
-                fps = num / den;
-        }
-        return (width, height, fps);
-    }
-
-    private static Process Start(ProcessStartInfo psi, string binary)
-    {
-        try
-        {
-            return Process.Start(psi) ?? throw new InvalidOperationException($"'{binary}' failed to start.");
-        }
-        catch (Exception ex) when (ex is not InvalidOperationException)
-        {
-            throw new InvalidOperationException(
-                $"Failed to launch '{binary}'. Video input requires ffmpeg. {FfmpegLocator.InstallHint} {ex.Message}", ex);
-        }
     }
 }

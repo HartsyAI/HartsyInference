@@ -290,7 +290,7 @@ internal static class ControlFoleyMusicModel
     private static ControlFoleyRawVideo DecodeVideo(VideoClip clip, double duration, CancellationToken cancel)
     {
         // One extra second keeps the frame at the duration boundary; the preprocessor drops frames past the duration.
-        FfmpegProcessDecoder.Result decoded = new FfmpegProcessDecoder()
+        FfmpegProcessDecoder.Result decoded = FfmpegRuntime.Decoder(cancel)
             .DecodeAsync(clip.Data, clip.Format, maxFrames: null, scaleWidth: null, scaleHeight: null, cancel, maxSeconds: duration + 1.0)
             .GetAwaiter().GetResult();
         return ControlFoleyRawVideo.FromConstantRate(decoded.Frames, decoded.Width, decoded.Height, decoded.Fps);
