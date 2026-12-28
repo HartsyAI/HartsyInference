@@ -2,6 +2,7 @@ using System.Reflection;
 using HartsyInference.Audio.Models.Codecs.SpectroStream;
 using HartsyInference.Audio.Models.MagentaRt;
 using HartsyInference.Audio.Tests.SpectroStream;
+using HartsyInference.Audio.Tests.VoiceIsolator;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Host;
@@ -16,12 +17,65 @@ using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace HartsyInference.Audio.Tests.MagentaRt;
 
 [Collection(nameof(SpectroStreamCounters))]
-public sealed class LiveMusicMemoryTests
+public sealed class LiveMusicMemoryTests(ITestOutputHelper log)
 {
+    [Fact]
+    public async Task TinyColdAndConcurrentOpenOwnExactlyOneTrunkAndTwoHistories()
+    {
+        using MagentaTinyDepthformer fixture = new();
+        string folder = Directory.CreateTempSubdirectory("magenta-counters-").FullName;
+        try { await CheckOpenAndRelease(Install(fixture, folder), folder); }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    /// <summary>Open and release the installed base checkpoint on CPU without requesting audio or style assets.</summary>
+    [RealWeightsFact("MAGENTA_RT3_DIR")]
+    [Trait("Category", "Integration")]
+    public async Task InstalledColdAndConcurrentOpenOwnExactlyOneTrunkAndTwoHistories() =>
+        await CheckOpenAndRelease(new MagentaRtLiveMusicFamily(), RealWeightsFactAttribute.Resource("MAGENTA_RT3_DIR"));
+
+    private async Task CheckOpenAndRelease(MagentaRtLiveMusicFamily family, string folder)
+    {
+        ModelSpec spec = new() { Requested = "magenta-rt3", Modality = Modality.LiveMusic, LocalPath = folder };
+        long mapped = new FileInfo(Path.Combine(folder, "checkpoints", "mrt3_base.safetensors")).Length;
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        long baseline = NativeBuffer.LiveBytes, mappings = MmapHandle.LiveMappedBytes;
+        (long Host, long Commit) pending = MemoryReservation.PendingHost();
+        using (InferenceEngine engine = new("cpu"))
+        {
+            LiveMusicService service = new(engine, family);
+            MemoryFit cold = service.PreviewMemory(spec, null, VramTier.Auto);
+            Assert.True(cold.Audio is { Cached: false } && cold.Verdict == MemoryFitVerdict.Unknown, cold.Reason);
+            long weights = cold.Audio!.MaterializedBytes;
+            long history = cold.Audio.ForwardWorkspaceBytes;
+            Assert.Equal(mappings, MmapHandle.LiveMappedBytes);
+            using (ILiveMusicSession first = await service.OpenAsync(spec, new()))
+            {
+                log.WriteLine($"Cold predicted weights {weights}, stream {history}, measured native {NativeBuffer.LiveBytes - baseline}, mapped {MmapHandle.LiveMappedBytes - mappings}.");
+                Assert.Equal(baseline + weights + history, NativeBuffer.LiveBytes);
+                Assert.Equal(mappings + mapped, MmapHandle.LiveMappedBytes);
+                MemoryFit warm = service.PreviewMemory(spec, null, VramTier.Auto);
+                Assert.True(warm.Audio!.Cached);
+                Assert.Equal(history, warm.Audio.RequiredHostBytes);
+                using ILiveMusicSession second = await service.OpenAsync(spec, new());
+                log.WriteLine($"Two streams measured native {NativeBuffer.LiveBytes - baseline}, mapped {MmapHandle.LiveMappedBytes - mappings}.");
+                Assert.Equal(baseline + weights + 2 * history, NativeBuffer.LiveBytes);
+                Assert.Equal(mappings + mapped, MmapHandle.LiveMappedBytes);
+                Assert.Equal(pending, MemoryReservation.PendingHost());
+            }
+            Assert.Equal(baseline + weights, NativeBuffer.LiveBytes);
+        }
+        Assert.Equal(baseline, NativeBuffer.LiveBytes);
+        Assert.Equal(mappings, MmapHandle.LiveMappedBytes);
+        Assert.Equal(pending, MemoryReservation.PendingHost());
+    }
+
     [Theory]
     [InlineData(false, 8930746368L, 8933182296L)]
     [InlineData(true, 4760693592L, 4467809112L)]
@@ -83,11 +137,11 @@ public sealed class LiveMusicMemoryTests
             ModelSpec spec = new() { Modality = Modality.LiveMusic, Requested = "magenta-rt3", LocalPath = folder };
             using InferenceEngine engine = new("cpu");
             LiveMusicService service = new(engine, family);
-            AudioLoadProfile inventory = family.ReadProfile(folder);
-            AudioLoadProfile weights = inventory.SessionHost(gpu: false);
+            AudioLoadProfile weights = family.ReadProfile(folder);
             long gates = MagentaDepthformerSession.GateBytes(fixture.Config);
             long history = SpectroStreamDecoder.HistoryBytes(config) + gates;
-            Assert.Equal(gates, inventory.SessionHost(gpu: true).RequiredHostBytes(true));
+            Assert.Equal(history, weights.RequiredHostBytes(true));
+            Assert.Equal(history - gates, weights.DeviceHistoryReserveBytes);
             Assert.True(history > 0);
             long required = weights.RequiredHostBytes(false);
             Assert.Equal(checked(weights.MaterializedBytes + Math.Max(history, weights.LoadScratchBytes)), required);
@@ -121,6 +175,30 @@ public sealed class LiveMusicMemoryTests
             using ILiveMusicSession second = await service.OpenAsync(directory, new());
             Assert.Equal(first.FrameSamples, second.FrameSamples);
             Assert.Equal(pending, MemoryReservation.PendingHost());
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData("cuda:6")]
+    [InlineData("vulkan:6")]
+    public void DeviceOpeningStillNeedsHostStorageForEveryFilledHistoryAndTail(string selector)
+    {
+        using MagentaTinyDepthformer fixture = new();
+        string folder = Directory.CreateTempSubdirectory("magenta-device-host-").FullName;
+        try
+        {
+            MagentaRtLiveMusicFamily family = Install(fixture, folder);
+            AudioLoadProfile weights = family.ReadProfile(folder);
+            long required = weights.RequiredHostBytes(false);
+            using InferenceEngine engine = new(selector) { HostMemoryProbe = () => new(2 * required, required - 1, 2 * required) };
+            LiveMusicService service = new(engine, family);
+            ModelSpec spec = new() { Modality = Modality.LiveMusic, Requested = "magenta-rt3", LocalPath = folder };
+            MemoryFit denied = service.PreviewMemory(spec, null, VramTier.Auto);
+            Assert.Equal(MemoryFitVerdict.Infeasible, denied.Verdict);
+            Assert.Equal(required, denied.Audio!.RequiredHostBytes);
+            Assert.Equal(MagentaDepthformerSession.GateBytes(fixture.Config) + weights.DeviceHistoryReserveBytes,
+                denied.Audio.ForwardWorkspaceBytes);
         }
         finally { Directory.Delete(folder, recursive: true); }
     }
@@ -170,7 +248,7 @@ public sealed class LiveMusicMemoryTests
             proxy.Resident.Add(pinned);
             using CancellationTokenSource source = new();
             long before = NativeBuffer.LiveBytes;
-            using AudioHostWindow window = new(() => new(1L << 30, 1L << 30, 1L << 30), p => p.SessionHost(true), supportsGpu: true);
+            using AudioHostWindow window = new(() => new(1L << 30, 1L << 30, 1L << 30), static profile => profile, supportsGpu: true);
             window.Begin(family.ReadProfile(folder), false, null, source.Token);
             if (duringUpload)
                 Assert.Throws<OutOfMemoryException>(() => family.Load(folder, backend, window));

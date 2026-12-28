@@ -71,11 +71,12 @@ internal sealed class MagentaRtLiveMusicFamily(MagentaDepthformerConfig trunkCon
         long codecLength, IReadOnlyDictionary<string, SafeTensorDescriptor> codec)
     {
         (long decoder, long uploads) = SpectroStreamDecoder.WeightBytes(decoderConfig, codec, out long peak);
+        long history = SpectroStreamDecoder.HistoryBytes(decoderConfig);
         return new AudioLoadProfile(checked(trunkLength + codecLength), checked(owned + decoder), checked(preload + uploads), 0)
         {
             LoadScratchBytes = checked(peak - decoder),
-            ForwardWorkspaceBytes = MagentaDepthformerSession.GateBytes(trunkConfig),
-            BackendHistoryBytes = SpectroStreamDecoder.HistoryBytes(decoderConfig),
+            ForwardWorkspaceBytes = checked(MagentaDepthformerSession.GateBytes(trunkConfig) + history),
+            DeviceHistoryReserveBytes = history,
         };
     }
 

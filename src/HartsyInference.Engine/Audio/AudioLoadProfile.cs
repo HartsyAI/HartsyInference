@@ -16,15 +16,13 @@ internal sealed record AudioLoadProfile(long MappedBytes, long MaterializedBytes
     /// <summary>CPU working storage held during inference, projected anew for each request.</summary>
     internal long ForwardWorkspaceBytes { get; init; }
 
-    /// <summary>Decoder histories allocated by the executing backend on every stream open.</summary>
-    internal long BackendHistoryBytes { get; init; }
-
-    internal AudioLoadProfile SessionHost(bool gpu) => gpu ? this
-        : this with { ForwardWorkspaceBytes = checked(ForwardWorkspaceBytes + BackendHistoryBytes) };
+    /// <summary>Headroom for histories when device operations begin. Fill already materializes their host
+    /// storage at open on CPU, CUDA and Vulkan, so the host workspace includes it independently.</summary>
+    internal long DeviceHistoryReserveBytes { get; init; }
 
     internal long ColdPrivateBytes => checked(SourceBufferBytes + MaterializedBytes);
 
-    internal long DevicePeakBytes => checked(DeviceWeightBytes + DecodeCacheBytes + BackendHistoryBytes);
+    internal long DevicePeakBytes => checked(DeviceWeightBytes + DecodeCacheBytes + DeviceHistoryReserveBytes);
 
     /// <summary>Whisper uses resident CUDA caches. Their full size stays in DevicePeakBytes on the
     /// original profile, while the host still needs cold conversions. Keep other backends conservative.</summary>

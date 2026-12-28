@@ -23,7 +23,7 @@ internal sealed class LiveMusicDeviceWindow(IBackend backend, CancellationToken 
     {
         if (cached) return 0;
         if (headroom <= 0 || room is null) return profile.DeviceWeightBytes;
-        return Math.Min(profile.DeviceWeightBytes, Math.Max(0, room.Value - Math.Max(headroom, profile.BackendHistoryBytes)));
+        return Math.Min(profile.DeviceWeightBytes, Math.Max(0, room.Value - Math.Max(headroom, profile.DeviceHistoryReserveBytes)));
     }
 
     internal static MemoryFit Preview(MemoryFit host, AudioLoadProfile profile, long? available, long headroom)
@@ -31,12 +31,13 @@ internal sealed class LiveMusicDeviceWindow(IBackend backend, CancellationToken 
         if (host.Audio is not { } plan || host.Verdict == MemoryFitVerdict.Infeasible) return host;
         long? room = MemoryReservation.Available(plan.Device, available);
         long upload = UploadBytes(profile, plan.Cached, room, headroom);
-        long required = checked(upload + profile.BackendHistoryBytes);
+        long required = checked(upload + profile.DeviceHistoryReserveBytes);
         plan = plan with
         {
             AvailableDeviceBytes = room,
             RequiredDeviceBytes = required,
             DeviceWeightBytes = profile.DeviceWeightBytes,
+            ReservedDeviceBytes = profile.DeviceHistoryReserveBytes,
         };
         string reason = host.Reason;
         if (room is long free && required > free)
@@ -69,7 +70,7 @@ internal sealed class LiveMusicDeviceWindow(IBackend backend, CancellationToken 
         if (!cached && _upload < profile.DeviceWeightBytes)
             Logs.Warning($"[LiveMusic] Limited free memory on {backend.DeviceKey}. Preloading up to {MemoryReservation.Size(_upload)}."
                 + " Remaining weights transfer on use, which can slow each frame.");
-        _reservation = MemoryReservation.Acquire([new MemoryClaim(backend.DeviceKey, checked(_upload + profile.BackendHistoryBytes), free)], cancel);
+        _reservation = MemoryReservation.Acquire([new MemoryClaim(backend.DeviceKey, checked(_upload + profile.DeviceHistoryReserveBytes), free)], cancel);
         return _reservation;
     }
 

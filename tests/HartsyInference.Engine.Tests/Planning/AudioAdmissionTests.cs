@@ -278,11 +278,12 @@ public sealed class AudioAdmissionTests
         IBackend backend = DispatchProxy.Create<IBackend, AudioDevice>();
         AudioDevice device = (AudioDevice)backend;
         device.Free = free;
-        AudioLoadProfile profile = new(64, 48, 64, 0) { BackendHistoryBytes = 16 };
+        AudioLoadProfile profile = new(64, 48, 64, 0) { DeviceHistoryReserveBytes = 16 };
         MemoryFit host = AudioHostPreview.Assess("live-music", profile, cached, 0, new(1024, 1024, 1024), VramTier.Auto,
             "Minimum", device: backend.DeviceKey);
         MemoryFit plan = LiveMusicDeviceWindow.Preview(host, profile, free, headroom);
         Assert.Equal(expected, plan.Audio!.RequiredDeviceBytes);
+        Assert.Equal(16, plan.Audio.ReservedDeviceBytes);
         Assert.True(plan.Audio.DevicePeakUnknown);
         LiveMusicDeviceWindow window = new(backend, default);
         if (expected > free)
@@ -317,7 +318,7 @@ public sealed class AudioAdmissionTests
     {
         IBackend backend = DispatchProxy.Create<IBackend, AudioDevice>();
         AudioDevice device = (AudioDevice)backend;
-        AudioLoadProfile profile = new(64, 48, 64, 0) { BackendHistoryBytes = 16 };
+        AudioLoadProfile profile = new(64, 48, 64, 0) { DeviceHistoryReserveBytes = 16 };
         using MemoryReservation other = MemoryReservation.Acquire([new MemoryClaim(backend.DeviceKey, 20, 100)]);
         LiveMusicDeviceWindow window = new(backend, default);
         device.Free = device.Total = 0;

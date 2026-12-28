@@ -49,9 +49,8 @@ public sealed class LiveMusicService : ILiveMusicService
         return (family, memory);
     }
 
-    // The decoder opens its causal histories on the executing backend. Device state is outside the host minimum.
-    private AudioHostWindow Window(bool gpu) => new(_engine.HostMemoryProbe,
-        profile => profile.SessionHost(gpu), supportsGpu: true);
+    // All three Fill implementations write F32 histories through the host pointer before any frames run.
+    private AudioHostWindow Window() => new(_engine.HostMemoryProbe, static profile => profile, supportsGpu: true);
 
     internal MemoryFit PreviewMemory(ModelSpec spec, MemoryPolicy? requested, VramTier tier)
     {
@@ -62,7 +61,7 @@ public sealed class LiveMusicService : ILiveMusicService
             string folder = family.ResolveFolder(spec);
             bool gpu = _engine.PrimaryIsGpu;
             string device = gpu ? BackendFactory.CanonicalDeviceKey(_engine.PlacementSelector) : "cpu";
-            using AudioHostWindow window = Window(gpu);
+            using AudioHostWindow window = Window();
             AudioRuntime runtime = _engine.AudioRuntime;
             AudioJob job = new(runtime.LiveMusic, folder)
             {
@@ -106,7 +105,7 @@ public sealed class LiveMusicService : ILiveMusicService
         string folder = family.ResolveFolder(spec);
         AudioRuntime runtime = _engine.AudioRuntime;
         IBackend backend = _engine.Backend;
-        AudioHostWindow window = Window(backend.Device.IsGpu);
+        AudioHostWindow window = Window();
         LiveMusicDeviceWindow? device = backend.Device.IsGpu ? new(backend, cancel) : null;
         return await runtime.OpenLeaseAsync(backend, runtime.LiveMusic, folder,
             ct => Task.Run(() => window.BeforePublish(family.Load(folder, backend, window, device)), ct),

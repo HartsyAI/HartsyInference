@@ -253,7 +253,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         if (audio.DecodeCacheBytes > 0) yield return $"One decode window uses {Size(audio.DecodeCacheBytes)}.";
         if (audio.DevicePeakUnknown && audio.RequiredDeviceBytes > 0)
             yield return $"Opening on {audio.Device} targets {Size(audio.RequiredDeviceBytes)} of {Size(audio.AvailableDeviceBytes)} available. "
-                + "The full device peak is unknown.";
+                + $"This includes {Size(audio.ReservedDeviceBytes)} of history headroom. The full device peak is unknown.";
         else if (audio.DevicePeakUnknown)
             yield return $"Device weights and workspace on {audio.Device} are unknown.";
         else if (audio.Device != "cpu")
