@@ -236,6 +236,9 @@ public static class CudnnRuntime
             LibraryPatterns: [win ? "cudnn*.dll" : "libcudnn*.so*"],
             Sentinel: win ? "cudnn64_9.dll" : "libcudnn.so.9",
             ApproxSize: "about 1 GB",
-            KnobHint: "paths.cudnnAutofetch"));
+            KnobHint: "paths.cudnnAutofetch")
+        {
+            AllowWheelFallback = string.IsNullOrEmpty(EngineKnobs.CudnnUrl.Value) && EngineKnobs.CudnnVersion.Value is null
+        });
     }
 }

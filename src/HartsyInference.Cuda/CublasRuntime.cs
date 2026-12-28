@@ -224,7 +224,10 @@ public static class CublasRuntime
             LibraryPatterns: [win ? "cublas*.dll" : "libcublas*.so*"],
             Sentinel: Soname(major, windows: win),
             ApproxSize: win ? "about 0.4 GB" : "about 0.9 GB",
-            KnobHint: "paths.cublasAutofetch");
+            KnobHint: "paths.cublasAutofetch")
+        {
+            AllowWheelFallback = string.IsNullOrEmpty(EngineKnobs.CublasUrl.Value) && string.IsNullOrEmpty(versionOverride)
+        };
     }
 
     /// <summary>Finds and loads the newest allowed cuBLAS. Arms the fetch when none exists and the driver can use a public build.</summary>

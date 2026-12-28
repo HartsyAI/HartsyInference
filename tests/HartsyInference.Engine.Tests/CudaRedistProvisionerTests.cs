@@ -1,4 +1,5 @@
 using System.Formats.Tar;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using HartsyInference.Core.Configuration;
@@ -172,6 +173,43 @@ public sealed class CudaRedistProvisionerTests : IDisposable
         Assert.True(File.Exists(Path.Combine(libDir!, CublasRuntime.Soname(13, lt: true))));
         Assert.False(File.Exists(Path.Combine(libDir!, "README.txt")));   // only the library patterns are kept
         Assert.False(Directory.Exists(Path.Combine(Path.GetDirectoryName(libDir)!, "download")));
+    }
+
+    [Fact]
+    public void WheelUsesManagedExtractionAndChecksHash()
+    {
+        string wheel = Path.Combine(_root, "test.whl");
+        using (ZipArchive zip = ZipFile.Open(wheel, ZipArchiveMode.Create))
+        {
+            using StreamWriter writer = new(zip.CreateEntry("nvidia/cublas/lib/" + CublasRuntime.Soname(13)).Open());
+            writer.Write("native");
+        }
+        Assert.Null(CudaRedistProvisioner.FetchInto(Spec(wheel, new string('0', 64))));
+        string sha = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(wheel)));
+        string? dir = CudaRedistProvisioner.FetchInto(Spec(wheel, sha));
+        Assert.NotNull(dir);
+        Assert.Equal("native", File.ReadAllText(Path.Combine(dir, CublasRuntime.Soname(13))));
+    }
+
+    [Theory]
+    [InlineData("cudnn", 12, "9.21.0.82")]
+    [InlineData("cudnn", 13, "9.21.0.82")]
+    [InlineData("cublas", 12, "12.9.2.10")]
+    [InlineData("cublas", 13, "13.10.0.20")]
+    public void LinuxWheelsArePinnedToOneVersionAndMajor(string component, int major, string version)
+    {
+        string file = component == "cublas" ? $"cuda/redist/libcublas/linux-x86_64/libcublas-linux-x86_64-{version}"
+            : $"cudnn/redist/cudnn/linux-x86_64/cudnn-linux-x86_64-{version}_cuda{major}";
+        string url = $"https://developer.download.nvidia.com/compute/{file}-archive.tar.xz";
+        CudaRedistSpec spec = Spec(url, null) with { Component = component, CudaMajor = major };
+        CudaRedistSpec? wheel = CudaRedistProvisioner.LinuxWheel(spec);
+        Assert.NotNull(wheel);
+        Assert.Contains(version, wheel.Url);
+        Assert.EndsWith(".whl", wheel.Url);
+        Assert.Equal(64, wheel.ExpectedSha256!.Length);
+        Assert.True(wheel.ExpectedBytes > 0);
+        Assert.Null(CudaRedistProvisioner.LinuxWheel(spec with { Url = url.Replace(version, "other") }));
+        Assert.Null(CudaRedistProvisioner.LinuxWheel(spec with { CudaMajor = 11 }));
     }
 
     [Fact]
