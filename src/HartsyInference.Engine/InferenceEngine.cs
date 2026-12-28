@@ -860,6 +860,28 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
+    /// <summary>Only a default MovieRoll request has a previewable cache key. A hit is advisory:
+    /// execution still leases the pipeline and rechecks both files before using it.</summary>
+    internal string? CachedMovieRollKey(ModelSpec spec, MemoryEstimateRequest request, MemoryPolicy memory)
+    {
+        if (spec.Modality != Modality.Video || request.Components is not null || request.VideoSwapModel is not null) return null;
+        lock (_pipelineCacheLock)
+        {
+            if (_videoRecipePipelines.Count == 0) return null;
+        }
+        (IVideoRecipe? recipe, ResolvedModelVariant? variant) = RecipeResolution.ResolveVideo(spec);
+        if (recipe is not MovieRollRecipe) return null;
+        VideoProfileResolver.MovieRollSidecars files = VideoProfileResolver.MovieRollSidecars.Capture();
+        if (files.Vae is null || files.Text is null) return null;
+        string profile = VideoProfileResolver.GenericCacheIdentity(RecipeResolution.VideoFamilyIdFor(spec));
+        VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request.Memory, request.Vram);
+        string key = VideoRecipeKey(spec, profile, variant, null, overrides, memory.Retention) + files.Suffix;
+        lock (_pipelineCacheLock)
+        {
+            return _videoRecipePipelines.ContainsKey(key) ? key : null;
+        }
+    }
+
     /// <summary>Resolves the video recipe for <paramref name="spec"/> and constructs (or returns a cached) pipeline.
     /// Throws when no video recipe is registered for the family yet.</summary>
     internal IVideoRecipePipeline GetOrConstructVideoRecipe(ModelSpec spec, VideoRequest? request = null,
@@ -932,7 +954,10 @@ public sealed class InferenceEngine : IInferenceEngine
             VideoInput = recipe is WanVideoRecipe && (variant is null || WanVideoRecipe.IsPlainBackbone(variant))
                 ? VideoInputGeometry.From(request) : null,
         };
-        string key = VideoRecipeKey(spec, planKey, variant, request, overrides, memory.Retention);
+        string baseKey = VideoRecipeKey(spec, planKey, variant, request, overrides, memory.Retention);
+        VideoProfileResolver.MovieRollSidecars? sidecars = recipe is MovieRollRecipe ? VideoProfileResolver.MovieRollSidecars.Capture() : null;
+        string key = baseKey + sidecars?.Suffix;
+
         IBackend backend = EnsureBackend();
         VramPolicy vram = VramPolicyRegistry.Resolve(backend, overrides);
         // A swapped Wan pair bypasses the block streaming scope even when the base model can stream.
@@ -950,6 +975,7 @@ public sealed class InferenceEngine : IInferenceEngine
             {
                 if (request?.Memory is not null || MemoryPolicy is not null)
                     ReserveRecipe(spec, backend, admission, geometry, memory, cached: true, cancel, videoPlacement)?.Dispose();
+                sidecars?.Refresh(requireBoth: true);
                 return warm;
             }
             catch
@@ -980,13 +1006,26 @@ public sealed class InferenceEngine : IInferenceEngine
         };
         if (recipe.RefusesUnhonouredPlacements) UnhonouredBackends.Refuse(context, recipe.Name);
         MemorySupportReport.Report(recipe.Name, context, capabilities, recipe.RefusesUnhonouredPlacements);
+        // A missing sidecar has no header to price. Resolve it on the cold load only, before
+        // admission or eviction. The same two files must survive the wait and construction.
+        if (sidecars is { } initial)
+        {
+            cancel.ThrowIfCancellationRequested();
+            if (initial.Vae is null)
+                ModelDownloader.EnsureSideModelAsync(SideModels.MovieRollVae, null, cancel).GetAwaiter().GetResult();
+            if (initial.Text is null)
+                ModelDownloader.EnsureSideModelAsync(SideModels.Qwen25Vl7BHunyuan, null, cancel).GetAwaiter().GetResult();
+            sidecars = initial.Refresh(requireBoth: true);
+            key = baseKey + sidecars.Value.Suffix;
+        }
         using MemoryReservation? reservation = ReserveRecipe(spec, backend, admission, geometry, memory, cached: false, cancel, videoPlacement);
+        sidecars?.Refresh(requireBoth: true);
         using IDisposable constructionTurn = TakeConstructionTurn(spec.LocalPath, alsoKeepPath: null, cancel,
             () => _videoRecipePipelines.ContainsKey(key), out EvictedPipelines victims);
         lock (_pipelineCacheLock)
         {
-            // Another request may have built this key while this one waited for its turn.
-            if (_videoRecipePipelines.TryGetValue(key, out IVideoRecipePipeline? built))
+            // MovieRoll must re-check its file identities after the wait, outside the lock.
+            if (sidecars is null && _videoRecipePipelines.TryGetValue(key, out IVideoRecipePipeline? built))
             {
                 return new LeasedVideoRecipe(built, AcquireLeaseUnderLock(key, memory.Retention), videoPlacement) { WanExperts = experts };
             }
@@ -1000,6 +1039,7 @@ public sealed class InferenceEngine : IInferenceEngine
             {
                 victimsReleased = true;
                 ReleaseEvicted(victims);
+                sidecars?.Refresh(requireBoth: true);
                 lock (_pipelineCacheLock)
                 {
                     if (_videoRecipePipelines.TryGetValue(key, out IVideoRecipePipeline? raced))
@@ -1010,8 +1050,17 @@ public sealed class InferenceEngine : IInferenceEngine
                 long freeBeforeBuild = FreeAfterTrim(backend);
                 RecheckRecipe(reservation, backend, freeBeforeBuild, memory, cancel);
                 IVideoRecipePipeline constructed = recipe.Construct(context);
-                residentBytes = Math.Max(0, freeBeforeBuild - FreeAfterTrim(backend));
-                return constructed;
+                try
+                {
+                    sidecars?.Refresh(requireBoth: true);
+                    residentBytes = Math.Max(0, freeBeforeBuild - FreeAfterTrim(backend));
+                    return constructed;
+                }
+                catch
+                {
+                    constructed.Dispose();
+                    throw;
+                }
             });
         }
         finally

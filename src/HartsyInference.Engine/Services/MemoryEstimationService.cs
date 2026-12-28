@@ -277,6 +277,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 return Task.FromResult(new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier, Reason = unsupportedPolicy });
             request = request with { Frames = frames };
         }
+        // Require the same warm identity on both sides of header reads and live host probing.
+        string? movieRollKey = _engine.CachedMovieRollKey(spec, request, memory);
         if (backend.Device.IsCpu && spec.Modality is Modality.Image or Modality.Video)
         {
             if (CheckpointMemoryProfile.ForCpu(spec) is not { } cpuProfile)
@@ -297,7 +299,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 return Task.FromResult(minimum.Preview(_engine.HostMemoryProbe(), memory, policy.Tier));
             if (cpuProfile.StagesAllWeights)
                 return Task.FromResult(AssessStagedCpu(cpuProfile, request, backend, policy, memory, placement));
-            return Task.FromResult(AssessCpuLoad(spec, cpuProfile, request, backend, policy, memory, placement));
+            return Task.FromResult(AssessCpuLoad(spec, cpuProfile, request, backend, policy, memory, placement, movieRollKey));
         }
         long totalBytes = TotalBytes(backend);
         if (totalBytes <= 0)
@@ -390,8 +392,9 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             {
                 IEnumerable<MemoryClaim> secondary = plan.SecondaryClaims(policy,
                     selector => (selector, RecipeDevicePlan.ProbeRoom(selector, CudaTopology.ProbeDevice)), activationsOnly: false);
+                bool cached = movieRollKey is not null && movieRollKey == _engine.CachedMovieRollKey(spec, request, memory);
                 RecipeMemoryAdmission.Preview(machine, target, backend, memory, host, plan.ForAdmission(sharding), streamed, room, secondary,
-                    profile.UsesPixVidEncoder);
+                    profile.UsesPixVidEncoder, cached);
             }
             catch (Exception failure) when (failure is OutOfHostMemoryException or OutOfVramException or NotSupportedException)
             {
@@ -553,7 +556,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     /// <summary>CPU recipes without a generation profile can still reject the same host load as construction.
     /// An accepted load alone says nothing about the peak of the subsequent forward pass.</summary>
     private MemoryFit AssessCpuLoad(ModelSpec spec, CheckpointMemoryProfile profile, MemoryEstimateRequest request,
-        IBackend backend, VramPolicy policy, MemoryPolicy memory, PlacementConfig placement)
+        IBackend backend, VramPolicy policy, MemoryPolicy memory, PlacementConfig placement, string? movieRollKey)
     {
         if (profile.MissingStagedComponent is string missing)
             return new MemoryFit { Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier, Reason = RecipeMemoryAdmission.MissingComponent(missing) };
@@ -582,7 +585,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (profile.UsesPixVidEncoder)
             reason = $"{unknown.Reason} {reading} The host minimum includes umT5 through the first prompt."
                 + (RecipeMemoryAdmission.HostBound(memory) ? " The requested host memory policy cannot be guaranteed." : "");
-        MemoryFit result = RecipeMemoryAdmission.PreviewHostLoad(machine, memory, policy.Tier, host.Estimate, reason);
+        bool cached = movieRollKey is not null && movieRollKey == _engine.CachedMovieRollKey(spec, request, memory);
+        MemoryFit result = RecipeMemoryAdmission.PreviewHostLoad(machine, memory, policy.Tier, host.Estimate, reason, cached);
         if (!profile.UsesPixVidEncoder || placement.IsSingle || result.Verdict == MemoryFitVerdict.Infeasible
             || RecipeMemoryAdmission.HostBound(memory)) return result;
         RecipeDevicePlan plan = RecipeDevicePlan.Create(profile.Estimate(request, backend.SupportsResidentQuant, policy),

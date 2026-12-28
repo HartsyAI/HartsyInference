@@ -273,9 +273,9 @@ internal static class RecipeMemoryAdmission
     /// <summary>Validates the same construction claims as a live admission, without reserving anything.</summary>
     internal static void Preview(HostMemoryReading machine, HostMemoryDevice device, IBackend backend, MemoryPolicy memory,
         HostMemoryFit host, MemoryEstimate estimate, bool streamed, long? rawRoom, IEnumerable<MemoryClaim>? secondary = null,
-        bool pixVid = false)
+        bool pixVid = false, bool cached = false)
     {
-        List<MemoryClaim> claims = Claims(machine, device, backend, memory, false, host, estimate, streamed, rawRoom, pixVid);
+        List<MemoryClaim> claims = Claims(machine, device, backend, memory, cached, host, estimate, streamed, rawRoom, pixVid);
         if (secondary is not null) claims.AddRange(secondary);
         ValidateClaims(claims);
     }
@@ -456,10 +456,7 @@ internal static class RecipeMemoryAdmission
         if (plan.Secondary.Count > 0)
             claims.AddRange(plan.SecondaryClaims(VramPolicyRegistry.Resolve(backend, request.Vram),
                 selector => SecondaryRoom(resolve(selector)), activationsOnly: true));
-        long activation = RecipeDevicePlan.WorkingBytes(plan.Primary);
-        // SwapToExpert uploads during denoising, after construction's reservation is gone.
-        if (request.WanExperts is { Missing: null })
-            activation = Math.Max(activation, plan.Primary.Phases.Single(static p => p.Component == MemoryComponent.Denoiser).ResidentBytes);
+        long activation = GenerationDeviceBytes(plan.Primary, request.WanExperts is { Missing: null });
         if (activation > 0 && backend.Device.IsGpu)
         {
             long? available = DeviceRoom(backend, memory, 0);
@@ -480,6 +477,18 @@ internal static class RecipeMemoryAdmission
                 throw new NotSupportedException("Free VRAM is unknown during generation.");
         }
         return claims.Count == 0 ? null : MemoryReservation.Acquire(claims, cancel);
+    }
+
+    /// <summary>Incremental work after construction. MovieRoll releases Qwen after each prompt and
+    /// Wan swaps experts during denoising. Each upload overlaps its own phase's activations only.</summary>
+    internal static long GenerationDeviceBytes(MemoryEstimate primary, bool swapExpert)
+    {
+        long bytes = RecipeDevicePlan.WorkingBytes(primary);
+        if (swapExpert)
+            bytes = Math.Max(bytes, primary.Phases.Single(static p => p.Component == MemoryComponent.Denoiser).ResidentBytes);
+        if (primary.FamilyId.Equals("movieroll", StringComparison.OrdinalIgnoreCase))
+            bytes = Math.Max(bytes, primary.Phases.SingleOrDefault(static p => p.Component == MemoryComponent.TextEncoder).ResidentBytes);
+        return bytes;
     }
 
     /// <summary>BlockStreamingScope sizes its resident prefix against physical free memory. Its minimum window
