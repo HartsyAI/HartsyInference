@@ -505,6 +505,8 @@ The local 3,450,062,241-byte `sam3.pt` matched the catalog SHA-256. Two fresh Wi
 
 The smaller test retained all 200 queries using a score floor of −1. The default run used the normal threshold of 0.5. Free memory stayed above 15,404,288 KiB of physical RAM and 33,702,148 KiB of commit. These earlier pipeline checks predate the standalone CLI route and stay outside the CLI totals. One synthetic shape does not establish general accuracy or upstream parity.
 
+The standalone CPU CLI at `7521d93b1` then ran the installed checkpoint with the same square, confidence 0.5 and unload retention. It took 279.806 s. Peak working set was 4,258,594,816 bytes and sampled private memory reached 4,222,685,184 bytes. The single RGB mask was binary. Exactly the 1,024 pixels at x = 24–55 and y = 16–47 were white. The intersection over union of 1.0 matched the direct default result. SHA-256 of the decoded RGB bytes was `2a4807ed0cbe82473ec46f8e4362844d6f6cf818e85cec5322684e2c6150fd2a`.
+
 An earlier preprocessing-only preview priced 12,254,208 bytes and omitted the resize buffer. On December 27,
 `99249412e` read the same local ZIP tensor table with the .NET 10 CLI in offline mode. For the 80 × 64 input,
 `--confidence 0.5 --retention unload` priced 3,449,659,104 bytes of private source tensors, 5,308,416 bytes of RoPE
@@ -628,13 +630,13 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 214 recorded attempts. Of those, 109 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, four timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 51 distinct catalog keys, including 34 without a completed CLI run in the original snapshot. Combined coverage is 68 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 217 recorded attempts. Of those, 112 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, four timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 52 distinct catalog keys, including 35 without a completed CLI run in the original snapshot. Combined coverage is 69 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
-The full Cohere Transcribe 2 checkpoint and Nano both ran via the same CLI family. The two [saved rows](FOLLOWUP.csv#L108-L109) show different local selectors, 73,371 and 16,094 ms elapsed, and 5,382,221,824 and 1,224,216,576 bytes of peak working set. A separate count substitutes the Nano catalog entry for the reviewed Nano case using its full fingerprint. That count reaches 69 of 324 checkpoint equivalents. The table retains 68 distinct CLI keys. To inspect a subset without replacing any history, use `python tools/MemoryCampaign/followup.py --dry-run` followed by the batch directories.
+The full Cohere Transcribe 2 checkpoint and Nano both ran via the same CLI family. The two [saved rows](FOLLOWUP.csv#L108-L109) show different local selectors, 73,371 and 16,094 ms elapsed, and 5,382,221,824 and 1,224,216,576 bytes of peak working set. A separate count substitutes the Nano catalog entry for the reviewed Nano case using its full fingerprint. That count reaches 70 of 324 checkpoint equivalents. The table retains 69 distinct CLI keys. To inspect a subset without replacing any history, use `python tools/MemoryCampaign/followup.py --dry-run` followed by the batch directories.
 
 Two more physical installations ran with the CPU CLI at `7521d93b1`. The DINOv3 ViT-L/16 copy completed in 17,204 ms with a 1,280,012,288-byte peak working set. Its reported dimension and first eight values rounded to four decimals matched the earlier installation. The CLI prints only that prefix, so this comparison cannot certify the complete vector. The second RMBG installation completed in 24,847 ms with a 1,535,569,920-byte peak working set. The shapes fixture produced the same PNG SHA-256 as the earlier branch run, `a2a88de3853fbadd6d5ecc806ea3dbbf57acfeebdd21910d1b5220c0d7bd1c86`. Neither run adds a new catalog selector.
 
-The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 241 untried keys, the original scanner found 37 catalog paths, 11 explicit candidates needing identity checks, five incomplete sets and 188 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
+The combined table counts a key once if any tracked CLI attempt produced an output. Otherwise a failed, interrupted or timed-out worker takes priority over a preflight stop. Of the 240 untried keys, the original scanner found 37 catalog paths, 10 explicit candidates needing identity checks, five incomplete sets and 188 unresolved entries. A catalog path alone does not prove the presence of every input or sidecar. Direct component tests and separate GPU runs are outside this table. Rebuild it with `python tools/MemoryCampaign/followup.py` using the original result directories.
 
 | Modality | Output | Unsuccessful | Preflight only | Untried | Total |
 |---|---:|---:|---:|---:|---:|
@@ -651,10 +653,10 @@ The combined table counts a key once if any tracked CLI attempt produced an outp
 | Text | 5 | 0 | 2 | 71 | 78 |
 | Transcribe | 7 | 0 | 0 | 2 | 9 |
 | Video | 1 | 0 | 1 | 28 | 30 |
-| Vision | 24 | 1 | 0 | 27 | 52 |
+| Vision | 25 | 1 | 0 | 26 | 52 |
 | VoiceConvert | 2 | 0 | 0 | 0 | 2 |
 | World | 0 | 0 | 0 | 7 | 7 |
-| Total | 68 | 2 | 13 | 241 | 324 |
+| Total | 69 | 2 | 13 | 240 | 324 |
 
 Distil-Whisper large-v3 completed a CPU transcription of the neutral speech fixture in 111.640 s with a peak working set of 4,708,134,912 bytes. The transcript contained five words. This run checked completion only. Chatterbox and Kyutai STT 1B initially did not reach their host launch thresholds. After confirming two weight names pointed to one physical file, a Kyutai STT 1B retry used a 14 GiB launch floor and a 6 GiB stop floor. It completed in 165.631 s with peak working set of 4,087,267,328 bytes and sampled peak private memory of 2,085,789,696 bytes. Its output matched the Whisper Small transcript on this clip. Chatterbox later completed in 210.476 s with a peak working set of 4,205,105,152 bytes. Its mono PCM16 WAV contained 15,360 samples at 24 kHz with values from -14,904 to 14,983.
 
@@ -743,6 +745,8 @@ Both unversioned catalog keys were unresolved in the frozen snapshot. The Window
 The PCM payload hashes were `38331dd38135a94224751c094b84a70f854713b1e0abdde441d283fe2a9ac3c8` and `00d31b0e3be77d340c04daad6841c0729155135b16387184131dea8a9df03de5` respectively. The separate launch readings are in [FOLLOWUP.csv](FOLLOWUP.csv). The large difference between working set and private memory shows why mapped checkpoint size alone cannot predict commit.
 
 A later MusicGen small replay at `988eaa1d6` added `--retention unload --multi-gpu off`. It timed out during loading after 300.157 s, with no waveform. The worker peaked at 607,727,616 bytes of working set and 132,808,704 sampled private bytes. At the stop 17,792,454,656 bytes of RAM and 37,026,185,216 bytes of commit remained available. The deadline fired before the host guard. This attempt establishes neither an allocation failure nor output parity with the earlier successful Auto call. Compare both policies under the same storage load before attributing the timeout.
+
+Two fresh CPU processes at `7521d93b1` repeated the same MusicGen request on a quieter host. Auto completed in 38.690 s and the unload configuration in 8.702 s. Peak working sets were 2,353,168,384 and 2,351,513,600 bytes. Sampled private peaks were 165,629,952 and 170,631,168 bytes. Both produced the original 32,000 mono PCM16 samples byte for byte. The second worker could reuse the OS page cache, so the timings cannot establish a policy speedup. These runs predate the cancellation changes.
 
 #### AudioGen Medium CPU minimum on December 27
 
@@ -861,6 +865,17 @@ Before clip accounting, with the existing `framewise-2step.pt`, local sidecars a
 | CPU Wan patch copy | 393,216 | 393,216 | Tiny fixture only |
 | Scaled FP8 umT5 F32 copies | 4,201,594,880 | 4,201,594,880 | 4,201,594,880 |
 | umT5 first prompt bias | 1,610,612,736 | — | Tiny fixture only |
+
+#### Installed FastFrames headers after decoder history accounting
+
+With `82bdbc925` both installed CPU variants included 57,507,840 bytes of decoder history at 832 × 480. The L estimate increased by precisely that amount at both lengths and its mapped bytes stayed unchanged.
+
+| Checkpoint | Mapped bytes | Minimum owned bytes at 5 frames | Minimum owned bytes at 81 frames |
+|---|---:|---:|---:|
+| L | 37,380,299,049 | 72,032,747,264 | 120,685,977,344 |
+| S | 7,683,820,289 | 14,384,893,696 | 25,402,437,376 |
+
+On this host both L cases and the longer S case exceeded available RAM. The five-frame S forecast returned Unknown because the full peak is unmeasured. Under a 1 GiB host limit both five-frame commands refused before generation with the same text as their respective previews. Neither produced frames.
 
 #### FastFrames clip accounting on December 27
 

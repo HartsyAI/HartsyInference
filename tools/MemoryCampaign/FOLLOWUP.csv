@@ -27,6 +27,8 @@ part13p,case-52784056B4654730,Mesh,hunyuan3d-part,,,unexecuted,timeout,1800162,3
 part16p,case-EB49B94E471E457B,Mesh,hunyuan3d-part,,,unexecuted,completed,3641164,4044324864,21055836160,40319131648
 additional,case-FD9EB05CA41D10BE,Mesh,hunyuan3d-turbo,,,unexecuted,host-unavailable,,,7709921280,31034900480
 idle,case-C4DD72EDED0FCCBD,Mesh,hunyuan3d-turbo,,,unexecuted,host-unavailable,,,12904681472,32264425472
+d28-sound190,case-9F8F7B197C86A539,Music,musicgen,,,unexecuted,completed,38690,2353168384,22239629312,43030523904
+d28-sound191,case-3C608E877F826623,Music,musicgen,,,unexecuted,completed,8702,2351513600,21948067840,42738749440
 sound180,case-E17760573C9305EE,Music,musicgen,,,unexecuted,completed,38806,2350657536,19152072704,45414891520
 sound183,case-D6F15141E0747AC8,Music,musicgen,,,unexecuted,timeout,300157,607727616,17757949952,36853637120
 sound181,case-B2272FC93F9A4729,Music,stableaudio,,,unexecuted,completed,208505,3834503168,18766188544,45002080256
@@ -201,6 +203,7 @@ idle,case-4CA98C726D1A1291,Vision,dinov2,,,unexecuted,host-unavailable,,,1300045
 day27y-dinov3copy,case-9D4764B10D342801,Vision,dinov3-vitl16,,,failed,completed,17204,1280012288,22024077312,42990247936
 dinov3,case-871C9A984CC0F27E,Vision,dinov3-vitl16,,,failed,completed,21010,1275502592,6848258048,17508954112
 day27y-rmbgcopy,case-FB16A8D97A69B5DD,Vision,rmbg,,,completed,completed,24847,1535569920,22332895232,43474092032
+d28-sam19,case-C8397BCEFB9FCF1A,Vision,sam3,,,unexecuted,completed,279806,4258594816,21742075904,42449526784
 ab9u-branch1,case-20FDD238FC23A5FA,Vision,yolo11,,,completed,completed,3105,103129088,14751068160,32745017344
 ab9u-branch2,case-20FDD238FC23A5FA,Vision,yolo11,,,completed,completed,1311,2789376,14788014080,33195458560
 rvc10z,case-0284AA1B0B538C40,VoiceConvert,rvc,,withheld,completed,completed,18721,1207771136,11007766528,28602306560
