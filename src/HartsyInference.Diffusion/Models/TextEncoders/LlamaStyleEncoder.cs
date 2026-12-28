@@ -13,7 +13,8 @@ namespace HartsyInference.Diffusion.Models.TextEncoders;
 public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
 {
     private readonly LlamaStyleEncoderConfig _config;
-    private readonly LlamaBlock[] _blocks;
+    private LlamaBlock[] _blocks = [];
+    private readonly HashSet<Tensor> _ownedWeights = new(ReferenceEqualityComparer.Instance);
 
     // Token embedding [vocab, hidden]
     private Tensor? _embedWeight;
@@ -92,9 +93,6 @@ public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
         if (!(config.AttentionLogitSoftcap >= 0f))
             throw new ArgumentOutOfRangeException(nameof(config), config.AttentionLogitSoftcap, "Attention soft-cap must be zero or positive.");
         _config = config;
-        _blocks = new LlamaBlock[config.NumLayers];
-        for (int i = 0; i < config.NumLayers; i++)
-            _blocks[i] = new LlamaBlock(config, IsSlidingLayer(i) ? config.SlidingWindow : 0);
     }
 
     /// <summary>Number of transformer blocks. Useful for callers that want to request a specific HF-indexed hidden state via <see cref="EncodeMultiLayer"/> (e.g., Z-Image needs <c>NumLayers - 1</c> for diffusers' <c>hidden_states[-2]</c>).</summary>
@@ -116,36 +114,79 @@ public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
     /// <summary>Loads all weights from a HuggingFace-style key dict (keys like
     /// <c>model.layers.{i}.self_attn.q_proj.weight</c>). Embeddings and norm scales are materialized as F32 to
     /// match the backend gather/RMSNorm contracts; projection matrices retain their checkpoint dtype.</summary>
+    /// <remarks>The caller keeps its tensors alive until replacement or disposal. Loading a replacement
+    /// releases the old copies first. A failed load leaves the encoder empty and ready for another load.</remarks>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights)
     {
+        ThrowIfDisposed();
+        // Release the old widened table before allocating its replacement. An encoder-owned
+        // tensor explicitly passed back by the caller still belongs to this encoder.
+        HashSet<Tensor> inputs = new(weights.Values, ReferenceEqualityComparer.Instance);
+        ReleaseWeights(inputs);
+        try
+        {
+            LoadCore(weights, inputs);
+        }
+        catch
+        {
+            ReleaseWeights();
+            throw;
+        }
+    }
+
+    private void LoadCore(IReadOnlyDictionary<string, Tensor> weights, HashSet<Tensor> inputs)
+    {
+        // Register copies without growing the owner set after a large allocation. At most
+        // one unpack per input, six scales per block, the final scale and the embedding.
+        _ownedWeights.EnsureCapacity(checked(_ownedWeights.Count + weights.Count + 6 * _config.NumLayers + 2));
         // Normalize any ComfyUI quantization companions (fold fp8 weight_scale into Fp8ScaleFactor, drop
         // comfy_quant blobs, fail clearly on still-unsupported U8 quants). No-op for plain BF16/F16/F32
         // checkpoints. Without this, fp8_scaled encoders silently dropped their per-tensor scale and
         // U8-packed quants died deep in a GEMM with an opaque "GPU cast from U8 to F32" error.
         weights = TextEncoderQuantNormalizer.Normalize(weights);
+        // The normalizer may unpack a projection or embedding. Compare by identity across
+        // all input keys, since a normalized dictionary can also reuse borrowed tensors.
+        foreach (Tensor weight in weights.Values)
+            if (!inputs.Contains(weight)) _ownedWeights.Add(weight);
 
         // Some checkpoints ship the decoder under a `model.` wrapper (full Causal-LM exports), others ship it
         // bare (e.g. Qwen3-Embedding-0.6B: `embed_tokens.weight`, `layers.N.*`, `norm.weight`). Auto-detect.
         string prefix = weights.ContainsKey("model.embed_tokens.weight") ? "model." : "";
 
-        _embedWeight = MaterializeEmbedding(weights[$"{prefix}embed_tokens.weight"]);
+        Tensor embedding = weights[$"{prefix}embed_tokens.weight"];
+        _embedWeight = MaterializeEmbedding(embedding);
+        if (!ReferenceEquals(embedding, _embedWeight)) _ownedWeights.Add(_embedWeight);
 
-        if (_config.HasFinalNorm)
+        Dictionary<Tensor, Tensor> norms = new(ReferenceEqualityComparer.Instance);
+        Tensor Norm(Tensor source)
         {
-            Tensor rawFinalNorm = weights[$"{prefix}norm.weight"];
-            _finalNormWeight = TensorCasts.EnsureF32(rawFinalNorm);
-            if (_config.RmsNormScalePlusOne) AddOneInPlace(_finalNormWeight);
+            if (norms.TryGetValue(source, out Tensor? existing)) return existing;
+            // Gemma folds +1 once, on a private copy even for a read-only F32 mapping.
+            Tensor scale = _config.RmsNormScalePlusOne ? source.CastTo(DType.F32) : TensorCasts.EnsureF32(source);
+            if (!ReferenceEquals(scale, source)) _ownedWeights.Add(scale);
+            if (_config.RmsNormScalePlusOne) AddOneInPlace(scale);
+            norms.Add(source, scale);
+            return scale;
         }
 
+        if (_config.HasFinalNorm) _finalNormWeight = Norm(weights[$"{prefix}norm.weight"]);
+        _blocks = new LlamaBlock[_config.NumLayers];
         for (int i = 0; i < _config.NumLayers; i++)
-            _blocks[i].LoadWeights(weights, $"{prefix}layers.{i}");
-        TextEncoderTensorHelpers.KeepOffNativeFp8Gemm(EnumerateWeights());
+        {
+            _blocks[i] = new LlamaBlock(_config, IsSlidingLayer(i) ? _config.SlidingWindow : 0);
+            _blocks[i].LoadWeights(weights, $"{prefix}layers.{i}", Norm);
+        }
+        HashSet<Tensor> retained = new(EnumerateWeights(), ReferenceEqualityComparer.Instance);
+        TextEncoderTensorHelpers.KeepOffNativeFp8Gemm(retained);
+        // A normalized embedding used only to widen to F32 need not stay resident.
+        ReleaseCopiesExcept(retained);
 
         Logs.Verbose($"LlamaStyleEncoder loaded: {_config.NumLayers} layers, hidden={_config.HiddenSize}, " +
                   $"q_heads={_config.NumQueryHeads}, kv_heads={_config.NumKvHeads}, head_dim={_config.HeadDim}");
     }
 
-    /// <summary>Enumerates all weight tensors, used by GPU-preload paths.</summary>
+    /// <summary>Enumerates all weight tensors for GPU preload. References and views are borrowed until
+    /// the next load or disposal.</summary>
     public IEnumerable<Tensor> EnumerateWeights()
     {
         if (_embedWeight is not null) yield return _embedWeight;
@@ -841,11 +882,23 @@ public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) == 0)
-        {
-            _embedWeight = null;
-            _finalNormWeight = null;
-        }
+        if (Interlocked.Exchange(ref _disposed, 1) == 0) ReleaseWeights();
+    }
+
+    private void ReleaseWeights(HashSet<Tensor>? keep = null)
+    {
+        _embedWeight = null;
+        _finalNormWeight = null;
+        _blocks = [];
+        ReleaseCopiesExcept(keep);
+    }
+
+    private void ReleaseCopiesExcept(HashSet<Tensor>? keep)
+    {
+        foreach (Tensor weight in _ownedWeights)
+            if (keep?.Contains(weight) != true) TextEncoderTensorHelpers.DisposeBestEffort(weight, "weight copy");
+        if (keep is null) _ownedWeights.Clear();
+        else _ownedWeights.IntersectWith(keep);
     }
 
     // ──────────────────────────────────────────────────────────────────────
@@ -900,24 +953,14 @@ public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
             _slidingWindow = slidingWindow;
         }
 
-        public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix)
+        public void LoadWeights(IReadOnlyDictionary<string, Tensor> weights, string prefix, Func<Tensor, Tensor> norm)
         {
-            _inputNorm = TensorCasts.EnsureF32(weights[$"{prefix}.input_layernorm.weight"]);
-            _postAttnNorm = TensorCasts.EnsureF32(weights[$"{prefix}.post_attention_layernorm.weight"]);
-            if (_config.RmsNormScalePlusOne)
-            {
-                AddOneInPlace(_inputNorm);
-                AddOneInPlace(_postAttnNorm);
-            }
+            _inputNorm = norm(weights[$"{prefix}.input_layernorm.weight"]);
+            _postAttnNorm = norm(weights[$"{prefix}.post_attention_layernorm.weight"]);
             if (_config.HasFfnSandwichNorms)
             {
-                _preFfnNorm = TensorCasts.EnsureF32(weights[$"{prefix}.pre_feedforward_layernorm.weight"]);
-                _postFfnNorm = TensorCasts.EnsureF32(weights[$"{prefix}.post_feedforward_layernorm.weight"]);
-                if (_config.RmsNormScalePlusOne)
-                {
-                    AddOneInPlace(_preFfnNorm);
-                    AddOneInPlace(_postFfnNorm);
-                }
+                _preFfnNorm = norm(weights[$"{prefix}.pre_feedforward_layernorm.weight"]);
+                _postFfnNorm = norm(weights[$"{prefix}.post_feedforward_layernorm.weight"]);
             }
 
             _qProj = weights[$"{prefix}.self_attn.q_proj.weight"];
@@ -935,15 +978,8 @@ public sealed unsafe class LlamaStyleEncoder : ILtx2TextTower
 
             if (_config.QkHeadNorm)
             {
-                _qHeadNorm = TensorCasts.EnsureF32(weights[$"{prefix}.self_attn.q_norm.weight"]);
-                _kHeadNorm = TensorCasts.EnsureF32(weights[$"{prefix}.self_attn.k_norm.weight"]);
-                // Gemma 3's per-head q/k norms are Gemma RMSNorms (scale stored as offset from 1). Qwen3
-                // (RmsNormScalePlusOne=false) stores them directly, so this only fires for the Gemma path.
-                if (_config.RmsNormScalePlusOne)
-                {
-                    AddOneInPlace(_qHeadNorm);
-                    AddOneInPlace(_kHeadNorm);
-                }
+                _qHeadNorm = norm(weights[$"{prefix}.self_attn.q_norm.weight"]);
+                _kHeadNorm = norm(weights[$"{prefix}.self_attn.k_norm.weight"]);
             }
 
             _gateProj = weights[$"{prefix}.mlp.gate_proj.weight"];
