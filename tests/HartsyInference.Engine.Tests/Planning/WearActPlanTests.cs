@@ -1,3 +1,4 @@
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Video.Encoding;
@@ -40,5 +41,32 @@ public sealed class WearActPlanTests
         Assert.Throws<ArgumentException>(() => WearActPlan.Resolve(
             Request with { ReferenceImages = [Garment with { Rgb = [42] }], Frames = 5 }, Source));
         Assert.Throws<InvalidDataException>(() => WearActPlan.Resolve(Request, Source with { Fps = double.NaN }));
+    }
+
+    [Fact]
+    public void GarmentUsesBlackPaddingAndDriverUsesFractionalCoverCrop()
+    {
+        byte[] rgb = new byte[45];
+        for (int i = 0; i < 15; i++)
+        {
+            rgb[3 * i] = (byte)(17 * i % 256);
+            rgb[3 * i + 1] = (byte)(31 * i % 256);
+            rgb[3 * i + 2] = (byte)(43 * i % 256);
+        }
+        ImageData image = new() { Rgb = rgb, Width = 5, Height = 3 };
+        Assert.Equal(new byte[]
+        {
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+            39, 71, 58, 66, 120, 71, 93, 114, 139,
+            145, 105, 167, 172, 154, 55, 199, 148, 87,
+            0, 0, 0, 0, 0, 0, 0, 0, 0,
+        }, WearActImagePreprocessing.PadGarment(image, 3, 4));
+        Assert.Equal(new byte[]
+        {
+            21, 39, 54, 34, 62, 86, 47, 85, 118,
+            74, 136, 28, 87, 159, 60, 100, 182, 92,
+            138, 156, 70, 151, 179, 30, 164, 202, 62,
+            191, 93, 164, 204, 116, 4, 217, 139, 36,
+        }, WearActImagePreprocessing.FitDriver(image, 3, 4));
     }
 }

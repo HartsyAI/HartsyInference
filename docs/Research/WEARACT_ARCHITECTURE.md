@@ -15,6 +15,9 @@ The output is silent RGB24 at the detected source frame rate.
 
 ## Frame mapping
 
+[Reference preprocessing](https://github.com/TaobaoTmall-AlgorithmProducts/WearAct/blob/a66095ecdbc322cd8526295cbc9ad4a220c0ad63/inference/pipeline_wan.py)
+uses Pillow bilinear with a fractional center crop for the driver and centered black padding for garment images.
+
 [Preparation](https://github.com/TaobaoTmall-AlgorithmProducts/WearAct/blob/a66095ecdbc322cd8526295cbc9ad4a220c0ad63/inference/pipeline_wan.py#L542-L585)
 rounds up the latent count after temporal compression. One image stays one latent.
 For video, the first five RGB frames yield two latent frames. Each subsequent block takes eight RGB frames

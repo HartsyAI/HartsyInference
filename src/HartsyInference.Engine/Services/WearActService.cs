@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Video;
@@ -90,7 +91,7 @@ public sealed class WearActService
             .ConfigureAwait(false))
         {
             ImageData image = new() { Width = info.Width, Height = info.Height, Rgb = frame.ToArray() };
-            frames[written++] = LoxiEditService.Fit(image, plan.Width, plan.Height, pad: false);
+            frames[written++] = WearActImagePreprocessing.FitDriver(image, plan.Width, plan.Height);
             if (written == plan.Frames) break;
         }
 

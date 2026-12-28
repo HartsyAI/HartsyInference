@@ -8,6 +8,7 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Models.TextEncoders;
 using HartsyInference.Diffusion.Models.Vae;
+using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
@@ -113,7 +114,7 @@ internal sealed class WearActModels(IBackend backend, string checkpoint, string 
             foreach (ImageData image in images)
             {
                 cancel.ThrowIfCancellationRequested();
-                byte[] rgb = LoxiEditService.Fit(image, plan.Width, plan.Height, pad: true);
+                byte[] rgb = WearActImagePreprocessing.PadGarment(image, plan.Width, plan.Height);
                 parts.Add(encoder.EncodeRgbFrame(backend, rgb, plan.Width, plan.Height));
             }
             return Vae3dLayout.ConcatFrames(backend, parts);
