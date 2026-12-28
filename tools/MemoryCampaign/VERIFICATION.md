@@ -807,6 +807,18 @@ The local 1.3B 480p PixVid checkpoint and scaled FP8 umT5-XXL sidecar were read 
 
 A separate Windows CPU component run used the local 1.3B transformer and convolutional pixel head with zero text features, seed 42, one step and CFG 1. At `063bb0e69` the sampler decoded two distinct, nonuniform 128 by 96 RGB frames. All 73,728 OKLab values were finite. The first step finished in 54,208 ms. Peak working set was 3,668,303,872 bytes with 17,649,172,480 bytes of RAM and 36,655,165,440 bytes of commit available at launch. The native buffer counter rose from zero to 191,961,124 bytes at the step and read 3,428,352 bytes immediately after disposal. This test excludes umT5 and does not certify the complete CLI request or a GPU fit.
 
+The residual matched three owned Wan caches exactly. The 512 by 1,536 F32 text projection held 3,145,728 bytes, the two 96 by 128 RoPE tables held 98,304 bytes, and 30 broadcast rows held 184,320 bytes. The CPU test now hashes each RGB frame and checks the native byte counter directly after disposal. Using the same test logic with the older Diffusion assembly reproduced the 3,428,352-byte failure. At `d94d48d0d` teardown releases these tensors and leaves borrowed inputs intact. All 76 focused offline tests passed.
+
+| Diffusion build | Available RAM / commit (bytes) | Step 1 (ms) | Peak working set (bytes) | Native bytes at step / after disposal |
+|---|---:|---:|---:|---:|
+| `2f3c7d649` | 19,303,677,952 / 41,465,266,176 | 19,117 | 3,670,982,656 | 191,961,124 / 3,428,352 |
+| `d94d48d0d` | 19,527,622,656 / 41,627,398,144 | 22,135 | 3,667,791,872 | 191,961,124 / 0 |
+
+Both runs produced the same raw RGB frame hashes in order. These are lifecycle checks on the fixed input. They do not measure throughput.
+
+1. `8961946319b7497d627fff5aa37269d184d1c99646672fde4ca96dda351c09f4`
+2. `f1c7186e44135bf8e564a343bd25a9496e4ca9fa7d8e9a65e96057c33a93cf60`
+
 Code review found that cold Auto could skip the GPU claim when the denoiser projection came from headers alone. At `e4d92b519` the loader also checks the encoder phase on its assigned GPU. Every prompt checks current room before preloading and reserves the missing weights plus any activation allowance not already held. A missing free reading yields an unverified warning on Auto and prevents verification of a forced budget. The 20 focused checks passed, including the installed 1.3B header, simulated primary and secondary devices at exact fit and one byte short, unknown telemetry, warm reuse and reservation release.
 
 A subsequent review found two warm-run gaps. At `ef6629929` a refused reservation on one card preserves other caches. A concurrent driver failure still triggers cleanup. At `988eaa1d6` a capped PixVid request includes already-resident encoder weights when checking the cap and charges only missing uploads against physical free memory. A retained denoiser must fit beside the encoder when explicitly kept. Automatic retention can release that pipeline's denoiser before preload. The expanded 71-case check passed with the same local header and simulated GPU budgets. Hard per-device limits on a multi-device recipe remain unsupported.
