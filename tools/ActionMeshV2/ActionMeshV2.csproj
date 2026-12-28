@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <RootNamespace>HartsyInference.Research.ActionMeshV2</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/HartsyInference.ModelAssets/HartsyInference.ModelAssets.csproj" />
+    <InternalsVisibleTo Include="HartsyInference.ActionMeshV2.Tests" />
+  </ItemGroup>
+</Project>
