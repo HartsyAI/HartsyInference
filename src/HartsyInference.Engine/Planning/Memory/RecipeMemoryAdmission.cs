@@ -20,7 +20,7 @@ internal static class RecipeMemoryAdmission
 
     /// <summary>Only the executing recipe receives the resolved policy. The caller's request stays unchanged.</summary>
     internal static ImageRequest GenerationRequest(IRecipePipeline pipeline, ImageRequest request, MemoryPolicy? server) =>
-        pipeline is AuraFlowRecipePipeline && (server is not null || request.Memory is not null)
+        pipeline is AuraFlowRecipePipeline or MingImageRecipePipeline && (server is not null || request.Memory is not null)
             ? request with { Memory = GenerationMemory(server, request.Memory) } : request;
 
     /// <summary>A pinned policy or explicit keep-models setting takes precedence over automatic phase eviction.</summary>

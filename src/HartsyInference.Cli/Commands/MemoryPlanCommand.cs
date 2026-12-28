@@ -28,6 +28,14 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         [Description("Checkpoint file or folder on this machine.")]
         public string? ModelPath { get; init; }
 
+        [CommandOption("--text-encoder")]
+        [Description("Ling text encoder file for a Ming-Image preview, as in the image command.")]
+        public string? TextEncoder { get; init; }
+
+        [CommandOption("--vae")]
+        [Description("Ming-Image VAE path used with --text-encoder to match a cached pipeline. The VAE peak is unknown.")]
+        public string? Vae { get; init; }
+
         [CommandOption("-b|--backend")]
         public string Backend { get; init; } = "auto";
 
@@ -142,6 +150,10 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
                 throw new ArgumentException("Transcription uses a catalog selector such as whisper:tiny. Omit the checkpoint path.");
             if (Modality is Modality.Image or Modality.Video or Modality.Vision && (Width is null || Height is null))
                 throw new ArgumentException("Image, video and vision previews require --width and --height.");
+            if (TextEncoder is not null && (Modality != Modality.Image || string.IsNullOrWhiteSpace(TextEncoder)))
+                throw new ArgumentException("--text-encoder requires a Ming-Image preview and a Ling text encoder path.");
+            if (Vae is not null && (TextEncoder is null || string.IsNullOrWhiteSpace(Vae)))
+                throw new ArgumentException("--vae requires --text-encoder and a Ming-Image VAE path.");
             if (SwapModel is not null && (Modality != Modality.Video || string.IsNullOrWhiteSpace(SwapModel)))
                 throw new ArgumentException("--swap-model requires a video preview and a low-noise model path.");
             if (Grid is not null && (Modality != Modality.Mesh || Grid < 0))
@@ -179,6 +191,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             return new MemoryEstimateRequest(Width ?? 1, Height ?? 1, Frames, Batch)
             {
                 Text = text,
+                Components = TextEncoder is null ? null : new ComponentOverrides { Ling = TextEncoder, Vae = Vae },
                 Memory = policy,
                 Voice = Voice,
                 SpeechText = Modality == Modality.Speech ? Prompt : null,

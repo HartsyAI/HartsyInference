@@ -438,11 +438,11 @@ public sealed class InferenceEngine : IInferenceEngine
         VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request?.Memory, request?.Vram);
         ImageDefaults defaults = recipe.DefaultsFor(variant);
         MemoryEstimateRequest geometry = new(request?.Width ?? defaults.Width, request?.Height ?? defaults.Height,
-            Batch: request?.Batch ?? 1, Vram: overrides) { Memory = memory };
-        string key = $"recipe:{spec.LocalPath}|{variant?.CacheToken}{RecipeCacheKey.Describe(request)}{referenceKey}{imagePlacement.CacheKey()}";
-        key += RecipeMemoryAdmission.CacheSuffix(overrides, memory.Retention);
+            Batch: request?.Batch ?? 1, Vram: overrides) { Memory = memory, Components = request?.Components };
+        string key = ImageRecipeKey(spec, variant, request, referenceKey, imagePlacement, overrides, memory.Retention);
         IBackend backend = EnsureBackend();
         VramPolicy vram = VramPolicyRegistry.Resolve(backend, overrides);
+        bool UsesGpu() => backend.Device.IsGpu || !RecipeDevicePlan.RunsOnCpu(imagePlacement.TextEncoderDevice, backend.Device.IsCpu);
         LeasedRecipe? hit = null;
         lock (_pipelineCacheLock)
         {
@@ -454,7 +454,11 @@ public sealed class InferenceEngine : IInferenceEngine
             try
             {
                 if (request?.Memory is not null || MemoryPolicy is not null)
+                {
+                    if (warm.Pipeline is Recipes.Image.MingImageRecipePipeline ming)
+                        MingEncoderMemory.Preflight(geometry, ming.LoadedEncoderMemory, HostMemoryProbe, UsesGpu(), cancel);
                     ReserveRecipe(spec, backend, vram, geometry, memory, cached: true, cancel, imagePlacement)?.Dispose();
+                }
                 return warm;
             }
             catch
@@ -478,6 +482,7 @@ public sealed class InferenceEngine : IInferenceEngine
             CpBackends = imagePlacement.ContextParallelDevices.Count == 2 ? EnsureCpBackends() : null,
             Cancel = cancel,
             Components = request?.Components,
+            HostMemoryProbe = () => HostMemoryProbe(),
             Loras = request?.Loras,
             ReferenceAdapter = referenceAdapter,
             VramPolicy = RecipeMemoryAdmission.ConstructionPolicy(vram, memory.Retention),
@@ -487,6 +492,8 @@ public sealed class InferenceEngine : IInferenceEngine
         if (recipe.RefusesUnhonouredPlacements) UnhonouredBackends.Refuse(context, recipe.Name);
         MemorySupportReport.Report(recipe.Name, context, recipe.MemorySupportsFor(variant), recipe.RefusesUnhonouredPlacements);
         // Before the construction turn, so a refused request evicts no cached pipeline and loads no weight.
+        if (recipe is Recipes.Image.MingImageRecipe)
+            MingEncoderMemory.Preflight(geometry, null, HostMemoryProbe, UsesGpu(), cancel);
         using MemoryReservation? reservation = ReserveRecipe(spec, backend, vram, geometry, memory, cached: false, cancel, imagePlacement);
         DitStageProfile? ditProfile = recipe is Recipes.Image.QwenImageRecipe && context.DitShardBackends is { Count: > 0 }
             && request?.Loras?.Entries is not { Count: > 0 } ? RecipeDitAdmission.TryProfile(spec) : null;
@@ -800,6 +807,27 @@ public sealed class InferenceEngine : IInferenceEngine
         string familyId = ResolveFamilyId(spec);
         return RecipeRegistry.Resolve(familyId)
             ?? throw new RecipeNotRegisteredException(Modality.Image, familyId, RecipeRegistry.RegisteredNames);
+    }
+
+    private static string ImageRecipeKey(ModelSpec spec, ResolvedModelVariant? variant, ImageRequest? request,
+        string referenceKey, PlacementConfig placement, VramOverrides? overrides, string? retention) =>
+        $"recipe:{spec.LocalPath}|{variant?.CacheToken}{RecipeCacheKey.Describe(request)}{referenceKey}{placement.CacheKey()}"
+        + RecipeMemoryAdmission.CacheSuffix(overrides, retention);
+
+    /// <summary>A pipeline may exist before it has opened Ling. Only credit retained copies for the
+    /// same variant, components, placement and policy as the requested generation.</summary>
+    internal PartialHostAdmission? LoadedMingEncoder(ModelSpec spec, MemoryEstimateRequest request, MemoryPolicy memory)
+    {
+        ImageRequest image = new() { Prompt = string.Empty, Components = request.Components };
+        IArchitectureRecipe recipe = ResolveRecipe(spec);
+        ResolvedModelVariant? variant = RecipeResolution.ResolveVariant(recipe.Variants, spec);
+        VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request.Memory, request.Vram);
+        string key = ImageRecipeKey(spec, variant, image, "", RecipePlacement, overrides, memory.Retention);
+        lock (_pipelineCacheLock)
+        {
+            return _recipePipelines.TryGetValue(key, out IRecipePipeline? cached)
+                && cached is Recipes.Image.MingImageRecipePipeline ming ? ming.LoadedEncoderMemory : null;
+        }
     }
 
     private string VideoRecipeKey(ModelSpec spec, string planKey, ResolvedModelVariant? variant, VideoRequest? request,

@@ -53,6 +53,22 @@ The CPU embedding service ran the local `granite-3.0-1b-a400m-instruct-Q4_K_M.gg
 
 A separate CPU service forecast for the same file gave 5,536,493,568 owned bytes and 821,845,024 mapped bytes. The native and mapped counters matched those figures after each call and returned to zero on engine disposal. The process started with 19,527 MiB of free RAM and 35,466 MiB of commit room. Peak working set was 6,488,244,224 bytes, including mapped pages. The largest private reading was 5,604,261,888 bytes across 38 samples, with up to 750 ms between samples. This exceeded the owned weight inventory by 64.6 MiB. The forecast covers weights alone. The private readings also include runtime and inference allocations and can miss short peaks. The worker stayed below its 7 GiB process guard.
 
+## Ming-Image encoder admission on December 28
+
+All three files in an alternate local layout matched the SHA-256 entries in `MingImageManifest`. They are the 0.2 Design INT8 ConvRot DiT (6,175,239,953 bytes), 0.2 Ling-mini-2.0 W4A8 encoder (12,813,574,339 bytes) and BF16 VAE (253,816,696 bytes). The default catalog lookup had missed these paths. Use the same three explicit paths for preview and generation, as in the [client guide](../../docs/MULTI_GPU.md).
+
+The physical and commit checks share the following lower bound. The loader measures the actual mapped source again and reserves the conversion before the first expert is decoded.
+
+| Ling storage | Bytes | Lifetime |
+|---|---:|---|
+| Mapped tensor payload | 12,813,366,091 | Borrowed for the encoder lifetime. Excludes container overhead. |
+| Decoded weight grids | 15,300,820,992 | 38 grouped matrices from 7,650,410,496 packed bytes. The expert slices share the grids. |
+| F32 transformer copies | 1,368,317,952 | Includes the embedding table, norms, named routers and connector biases. |
+| Projectors and query tokens | 126,934,016 | Includes both the BF16 conversion and the retained managed query array. |
+| **Private minimum** | **16,796,072,960** | Remains after device weights are freed. A matching warm encoder needs no second conversion. |
+
+On Windows, CPU selection, 1280×720, an offline CLI preview and a one-step image request both refused a 16,796,072,959-byte cap. Both named the Ling conversion, the same private minimum and the one-byte deficit. With both component overrides, the request skipped the default asset prompts. The worker exited in 0.485 s with a sampled private peak of 34,152,448 bytes at 50 ms polling. This exercises refusal only. It does not measure the complete peak or assert that CPU execution supports these quants. The table excludes tokenizer internals, optional fusion buffers, prompt work, device allocations, the DiT and VAE. At the minimum the fixture still reports unknown. See [earlier RTX 4090 renders](ARCHITECTURES.md#local-candidates-with-previous-real-outputs) for independent architecture evidence.
+
 ## Retained output checks on December 27
 
 After the FastFrames changes, a separate check reopened all 276 outputs from the 227 completed observations in the local `raid-runs` directory. These are earlier runs across multiple builds, including repeats and controls. They are not 227 distinct models. Long Windows paths required the extended path prefix. None of the listed files was missing.

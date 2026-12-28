@@ -1,9 +1,13 @@
 using System.Text.Json;
+using HartsyInference.Cli.Commands;
 using HartsyInference.Cli.Dispatch;
 using HartsyInference.Cli.Infra;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Requests;
+using Spectre.Console.Cli;
 using Xunit;
 
 namespace HartsyInference.Cli.Tests;
@@ -12,6 +16,93 @@ namespace HartsyInference.Cli.Tests;
 public sealed class MingTextEncoderMappingTests
 {
     private const string MingConfig = "{\"transformer\": {\"image_model\": \"ming_image\"}}";
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void AcquisitionKeepsTheDitAndOnlyTheUnreplacedMingDefaults(bool ling, bool vae)
+    {
+        CatalogEntry catalog = Assert.IsType<CatalogEntry>(ModelCatalog.Find("ming-image"));
+        ModelSpec spec = Spec("ming-image", "local-dit.safetensors") with { Catalog = catalog };
+        ParamState parameters = new(Modality.Image);
+        if (ling) parameters.Put("text-encoder", "ling-w4a8.safetensors");
+        if (vae) parameters.Put("vae", "local-vae.safetensors");
+
+        CatalogEntry required = Assert.IsType<CatalogEntry>(ModelAcquisition.AcquisitionCatalog(spec, parameters));
+
+        List<ModelAsset> expected = [SideModels.MingImageDit02DesignInt8];
+        if (!ling) expected.Add(SideModels.MingImageTextEncoder02Int8ConvRot);
+        if (!vae) expected.Add(SideModels.MingImageVae);
+        Assert.Equal(expected, required.Assets);
+        Assert.Same(catalog, spec.Catalog);
+        Assert.Equal(3, catalog.Assets.Count);
+        Assert.Equal("local-dit.safetensors", spec.LocalPath);
+    }
+
+    [Fact]
+    public void AcquisitionLeavesOtherFamiliesAndUnrelatedComponentsAlone()
+    {
+        ModelSpec other = Spec("zimage");
+        ParamState parameters = WithTextEncoder("qwen.safetensors");
+        parameters.Put("vae", "local-vae.safetensors");
+        Assert.Same(other.Catalog, ModelAcquisition.AcquisitionCatalog(other, parameters));
+
+        ModelSpec ming = Spec("ming-image");
+        ParamState vision = new(Modality.Image);
+        vision.Put("vision-encoder", "vision.safetensors");
+        Assert.Same(ming.Catalog, ModelAcquisition.AcquisitionCatalog(ming, vision));
+        Assert.Same(ming.Catalog, ModelAcquisition.AcquisitionCatalog(ming, null));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("vae/ming image.safetensors")]
+    public void MemoryPlanForwardsTheSameLingOverrideAsGeneration(string? vae)
+    {
+        MemoryPlanCommand.Settings? parsed = null;
+        CommandApp app = new();
+        app.Configure(config =>
+        {
+            config.Settings.StrictParsing = true;
+            config.AddDelegate<MemoryPlanCommand.Settings>("plan", (_, settings) =>
+            {
+                parsed = settings;
+                return 0;
+            });
+        });
+        const string encoder = "text encoders/ling-w4a8.safetensors";
+        string[] vaeArgs = vae is null ? [] : ["--vae", vae];
+        Assert.Equal(0, app.Run(["plan", "--modality", "image", "--model", "ming-image", "--width", "1024",
+            "--height", "768", "--text-encoder", encoder, "--ram-limit", "8GiB", .. vaeArgs]));
+        Assert.NotNull(parsed);
+        MemoryEstimateRequest estimate = parsed.Estimate();
+        ParamState generation = WithTextEncoder(encoder);
+        if (vae is not null) generation.Put("vae", vae);
+        Assert.Equal(GenerationDispatch.BuildImageComponents(generation, Spec("ming-image")), estimate.Components);
+        Assert.Equal("8GiB", estimate.Memory!.RamLimit);
+        Assert.Null(estimate.Text);
+    }
+
+    [Fact]
+    public void MemoryPlanPreservesDefaultsAndRejectsInvalidEncoderArguments()
+    {
+        Assert.Null(new MemoryPlanCommand.Settings { Modality = Modality.Image, Width = 16, Height = 16 }.Estimate().Components);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings { TextEncoder = "ling.safetensors" }.Estimate());
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings
+        {
+            Modality = Modality.Image, Width = 16, Height = 16, TextEncoder = " ",
+        }.Estimate());
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings
+        {
+            Modality = Modality.Image, Width = 16, Height = 16, Vae = "vae.safetensors",
+        }.Estimate());
+        Assert.Throws<ArgumentException>(() => new MemoryPlanCommand.Settings
+        {
+            Modality = Modality.Image, Width = 16, Height = 16, TextEncoder = "ling.safetensors", Vae = " ",
+        }.Estimate());
+    }
 
     [Fact]
     public void TextEncoderMapsToLingForTheMingCatalogEntry()

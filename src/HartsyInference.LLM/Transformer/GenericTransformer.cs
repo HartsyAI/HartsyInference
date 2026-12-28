@@ -30,6 +30,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     // sliding window in some layer (the per-layer test is the one every call site uses), and an attention logit soft-cap.
     private readonly bool _usesLocalWindow;
     private readonly bool _usesWindowOrSoftcap;
+    private HashSet<Tensor>? _ownedHeadlessCopies;
     private Tensor? _embed;
     private Tensor? _posEmbed;   // GPT-2/StarCoder absolute position table [maxPos, hidden] (host gather); null otherwise
     private Tensor? _embedNorm, _embedNormBias;   // BLOOM word-embedding LayerNorm (applied before the first block)
@@ -130,7 +131,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     /// <see cref="ProjectionOps.Fusable"/>.</summary>
     private static bool Fusable(params Tensor?[] parts) => ProjectionOps.Fusable(parts);
 
-    /// <summary>Record only new storage for failed GGUF loads. No layer retains the set once loading returns.
+    /// <summary>Record only new storage for GGUF rollback or an owned headless load.
     /// A mapped input, a row view or a previously converted weight keeps its original owner.</summary>
     private readonly struct WeightLoad(HashSet<Tensor>? rollback)
     {
@@ -265,22 +266,36 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
 
     /// <summary>Loads a headless transformer body — decoder layers + final RMSNorm only, no <c>embed_tokens</c>/<c>lm_head</c> — used when an outer model owns the embedding table(s) and output head(s) and drives the body via <see cref="ForwardEmbeds"/> (e.g. Sesame CSM, Kyutai, Qwen3-TTS). Do not call <see cref="Forward"/> or <see cref="ProjectLogits"/> on a headless instance.</summary>
     public void LoadWeightsHeadless(IReadOnlyDictionary<string, Tensor> w, string prefix)
-    {
-        ThrowIfDisposed();
-        _finalNorm = LoadNorm(w[$"{prefix}.norm.weight"], _cfg.RmsNormAddOne);
-        if (_cfg.UseLayerNorm) _finalNormBias = LoadBiasOrZero(w, $"{prefix}.norm.bias", _cfg.HiddenSize);
-        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(w, $"{prefix}.layers.{i}", i);
-    }
+        => LoadHeadlessCore(w, prefix, includeEmbedding: false, default);
 
     /// <summary>Loads <c>embed_tokens</c> + decoder layers + final norm — no <c>lm_head</c>. For a sub-stack whose output is consumed by something other than a vocabulary projection (VibeVoice-Realtime's 20-layer TTS backbone: its last hidden state feeds a diffusion head and a binary EOS classifier, never a <c>lm_head</c>). Same idea as <see cref="LoadWeightsNoFinalNorm"/> one tensor over.</summary>
     public void LoadWeightsNoLmHead(IReadOnlyDictionary<string, Tensor> w, string prefix)
+        => LoadHeadlessCore(w, prefix, includeEmbedding: true, default);
+
+    /// <summary>Builds a headless stack that owns its casts and fusion buffers. The caller retains all input tensors.</summary>
+    internal static GenericTransformer LoadOwnedHeadless(TransformerConfig config, IReadOnlyDictionary<string, Tensor> weights,
+        string prefix, bool includeEmbedding)
+    {
+        GenericTransformer model = new(config) { _ownedHeadlessCopies = new(ReferenceEqualityComparer.Instance) };
+        try
+        {
+            model.LoadHeadlessCore(weights, prefix, includeEmbedding, new WeightLoad(model._ownedHeadlessCopies));
+            return model;
+        }
+        catch
+        {
+            model.Dispose();
+            throw;
+        }
+    }
+
+    private void LoadHeadlessCore(IReadOnlyDictionary<string, Tensor> w, string prefix, bool includeEmbedding, WeightLoad load)
     {
         ThrowIfDisposed();
-        Tensor embedRaw = w[$"{prefix}.embed_tokens.weight"];
-        _embed = EnsureF32(embedRaw);
-        _finalNorm = LoadNorm(w[$"{prefix}.norm.weight"], _cfg.RmsNormAddOne);
-        if (_cfg.UseLayerNorm) _finalNormBias = LoadBiasOrZero(w, $"{prefix}.norm.bias", _cfg.HiddenSize);
-        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(w, $"{prefix}.layers.{i}", i);
+        if (includeEmbedding) _embed = load.F32(w[$"{prefix}.embed_tokens.weight"]);
+        _finalNorm = load.Norm(w[$"{prefix}.norm.weight"], _cfg.RmsNormAddOne);
+        if (_cfg.UseLayerNorm) _finalNormBias = LoadBiasOrZero(w, $"{prefix}.norm.bias", _cfg.HiddenSize, load);
+        for (int i = 0; i < _layers.Length; i++) _layers[i].LoadWeights(w, $"{prefix}.layers.{i}", i, load);
     }
 
     /// <summary>Loads <c>embed_tokens</c> + decoder layers only — no final norm, no <c>lm_head</c>. For a sub-stack genuinely trained without a final norm (VibeVoice-Realtime's 4-layer text encoder, whose checkpoint has no <c>norm.weight</c> key at all — its reference implementation runs it through <c>nn.Identity()</c>). Always call <see cref="ForwardEmbeds"/> with <c>applyFinalNorm: false</c> on an instance loaded this way, since <see cref="_finalNorm"/> stays null.</summary>
@@ -1428,6 +1443,11 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         _perLayerTokEmbd = null; _perLayerModelProj = null; _perLayerProjNorm = null;
         _graphDecodeEmbedScaled?.Dispose(); _graphDecodeEmbedScaled = null;
         foreach (Layer layer in _layers) layer.ReleaseMoeCopies();
+        if (_ownedHeadlessCopies is not null)
+        {
+            foreach (Tensor copy in _ownedHeadlessCopies) copy.Dispose();
+            _ownedHeadlessCopies = null;
+        }
         if (_embedRowScratch is not null) { NativeMemory.AlignedFree(_embedRowScratch); _embedRowScratch = null; }
     }
 

@@ -21,6 +21,55 @@ namespace HartsyInference.API.Tests;
 public sealed class MemoryEndpointTests
 {
     [Fact]
+    public void MingImagePreviewForwardsLingWithTheImageBudget()
+    {
+        JsonSerializerOptions options = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
+        MemoryPlanRequest input = JsonSerializer.Deserialize<MemoryPlanRequest>(
+            """
+            {"modality":"image","model":"ming-image","modelPath":"dit.safetensors","width":1024,"height":768,
+             "components":{"ling":"text encoders/ling-w4a8.safetensors"},"memory":{"ramLimit":"8GiB"}}
+            """, options)!;
+        MemoryEstimateRequest estimate = input.ToEstimate();
+        Assert.Equal(new ComponentOverrides { Ling = "text encoders/ling-w4a8.safetensors" }, estimate.Components);
+        Assert.Equal("8GiB", estimate.Memory!.RamLimit);
+        Assert.Null(estimate.Text);
+        Assert.Null(new MemoryPlanRequest
+        {
+            Model = "ming-image", Modality = Modality.Image, Width = 1024, Height = 768,
+        }.ToEstimate().Components);
+    }
+
+    [Fact]
+    public void MingImagePreviewPreservesTheVaePathForCachedLing()
+    {
+        JsonSerializerOptions options = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
+        MemoryPlanRequest input = JsonSerializer.Deserialize<MemoryPlanRequest>(
+            """
+            {"modality":"image","model":"ming-image","width":1280,"height":720,
+             "components":{"ling":"ling-w4a8.safetensors","vae":"local/vae file.safetensors"}}
+            """, options)!;
+        ComponentOverrides expected = new() { Ling = "ling-w4a8.safetensors", Vae = "local/vae file.safetensors" };
+        Assert.Equal(expected, input.ToEstimate().Components);
+    }
+
+    [Fact]
+    public void MingImagePreviewRejectsUnsupportedComponentsAndModalities()
+    {
+        ComponentOverrides encoder = new() { Ling = "ling.safetensors" };
+        Assert.Throws<ArgumentException>(() => new MemoryPlanRequest { Model = "text", Components = encoder }.ToEstimate());
+        ComponentOverrides[] invalid =
+        [
+            encoder with { Ling = " " }, encoder with { Vae = " " }, new() { Vae = "vae.safetensors" },
+            encoder with { Vae = "vae.safetensors", Qwen = "qwen.safetensors" },
+        ];
+        foreach (ComponentOverrides components in invalid)
+            Assert.Throws<ArgumentException>(() => new MemoryPlanRequest
+            {
+                Model = "ming-image", Modality = Modality.Image, Width = 1024, Height = 768, Components = components,
+            }.ToEstimate());
+    }
+
+    [Fact]
     public void LiveMusicPreviewUsesTheModelAndPolicyWithoutAStyleOrDuration()
     {
         JsonSerializerOptions options = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };

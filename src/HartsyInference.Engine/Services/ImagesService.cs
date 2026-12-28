@@ -105,6 +105,7 @@ public sealed class ImagesService : IImagesService
                 MemoryEstimateRequest work = new(settings.Width, settings.Height, Batch: cropped.Batch, Vram: cropped.Vram)
                 {
                     Memory = cropped.Memory,
+                    Components = cropped.Components,
                     EffectivePlacement = RecipeMemoryAdmission.ForImage(_engine.RecipePlacement, _engine.RecipeFor(spec), cropped),
                 };
                 ImageRequest run = RecipeMemoryAdmission.GenerationRequest(pipeline, cropped, _engine.MemoryPolicy);

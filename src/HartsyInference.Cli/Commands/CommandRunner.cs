@@ -35,7 +35,7 @@ public static class CommandRunner
             using InferenceEngine engine = CreateEngine(backendSelector, gpuOrdinal, engineOptions);
             // Before the fetch: a request the model cannot run must not cost a download.
             GenerationDispatch.Validate(engine, spec, prompt, parameters, out SpeechRequest? speech);
-            using AcquiredModel acquired = ModelAcquisition.EnsurePresent(spec);
+            using AcquiredModel acquired = ModelAcquisition.EnsureForGeneration(spec, parameters);
             spec = acquired.Spec;
 
             if (!quiet)

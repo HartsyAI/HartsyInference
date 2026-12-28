@@ -47,6 +47,9 @@ public sealed class MemoryPlanRequest
     /// <summary>Image and video generation overrides.</summary>
     public VramOverrides? Vram { get; init; }
 
+    /// <summary>Ming-Image Ling encoder and optional VAE path. The VAE path only identifies the cached pipeline.</summary>
+    public ComponentOverrides? Components { get; init; }
+
     /// <summary>Generated width for image and video requests.</summary>
     public int? Width { get; init; }
 
@@ -101,6 +104,10 @@ public sealed class MemoryPlanRequest
             throw new ArgumentException("Transcription uses a catalog selector such as whisper:tiny. Omit the checkpoint path.");
         if (Modality is Modality.Image or Modality.Video or Modality.Vision && (Width is null || Height is null))
             throw new ArgumentException("Image, video and vision previews require width and height.");
+        if (Components is { } components && (Modality != Modality.Image || string.IsNullOrWhiteSpace(components.Ling)
+            || (components.Vae is not null && string.IsNullOrWhiteSpace(components.Vae))
+            || components != new ComponentOverrides { Ling = components.Ling, Vae = components.Vae }))
+            throw new ArgumentException("Ming-Image previews accept only a components.ling path and an optional components.vae path.");
         if (VideoSwapModel is not null && (Modality != Modality.Video || string.IsNullOrWhiteSpace(VideoSwapModel)))
             throw new ArgumentException("videoSwapModel requires a video preview and a low-noise model path.");
         if (GridResolution is not null && (Modality != Modality.Mesh || GridResolution < 0))
@@ -111,6 +118,7 @@ public sealed class MemoryPlanRequest
         return new MemoryEstimateRequest(Width ?? 1, Height ?? 1, Frames, Batch, text?.Vram ?? Vram)
         {
             Text = text,
+            Components = Components,
             Memory = text?.Memory ?? Memory,
             Voice = Voice,
             SpeechText = SpeechText,

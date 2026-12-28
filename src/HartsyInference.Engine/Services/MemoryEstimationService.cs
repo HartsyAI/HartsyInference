@@ -85,11 +85,20 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             ?? _engine.VisionInternal.AssessDino(spec, request, cancel);
     }
 
+    private static void ValidateEncoder(ModelSpec spec, MemoryEstimateRequest request)
+    {
+        if (request.Components?.Ling is not string ling) return;
+        if (string.IsNullOrWhiteSpace(ling) || spec.Modality != Modality.Image
+            || !InferenceEngine.FamilyIdFor(spec).Equals("ming-image", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("Components.Ling requires a Ming-Image model and a text encoder path.");
+    }
+
     /// <inheritdoc/>
     public Task<MemoryEstimate> EstimateAsync(ModelSpec spec, MemoryEstimateRequest request,
         CancellationToken cancel = default)
     {
         cancel.ThrowIfCancellationRequested();
+        ValidateEncoder(spec, request);
         (spec, request) = ResolveVision(spec, request);
         if (StandalonePreview(spec, request) is { } standalone)
             return Task.FromResult(standalone.Estimate ?? throw new NotSupportedException(standalone.Reason));
@@ -144,6 +153,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     public Task<MemoryFit> AssessAsync(ModelSpec spec, MemoryEstimateRequest request, CancellationToken cancel = default)
     {
         cancel.ThrowIfCancellationRequested();
+        ValidateEncoder(spec, request);
         (spec, request) = ResolveVision(spec, request);
         if (StandalonePreview(spec, request) is { } standalone) return Task.FromResult(standalone);
         if (spec.Modality == Modality.Transcribe) return Task.FromResult(AssessTranscription(spec, request));
@@ -228,6 +238,14 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                     Verdict = MemoryFitVerdict.Unknown, EffectiveTier = policy.Tier,
                     Reason = $"A CPU memory profile could not be read for {spec.Requested}. Check the local checkpoint and its components.",
                 });
+            if (cpuProfile.FamilyId.Equals("ming-image", StringComparison.OrdinalIgnoreCase))
+            {
+                if (memory.Mode == "split" || memory.SplitMode is not null)
+                    RecipeMemoryAdmission.ValidateSplit(memory, _engine.PlacementSelector, placement, cpuProfile.Capabilities, nWay: false);
+                return Task.FromResult(MingEncoderMemory.Preview(request, _engine.LoadedMingEncoder(spec, request, memory),
+                    _engine.HostMemoryProbe(), memory, policy.Tier,
+                    usesGpu: !RecipeDevicePlan.RunsOnCpu(placement.TextEncoderDevice, primaryCpu: true)));
+            }
             if (placement.IsSingle && cpuProfile.Sd15Cpu is { } minimum)
                 return Task.FromResult(minimum.Preview(_engine.HostMemoryProbe(), memory, policy.Tier));
             if (cpuProfile.StagesAllWeights)
@@ -292,6 +310,19 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             onDevice = RecipeDitAdmission.WithStages(onDevice, RecipeDitAdmission.Preview(stages, placement, backend));
         HostMemoryDevice target = HostMemoryDevice.Of(backend, primary, policy) with { Placement = placement, Primary = primarySelector };
         HostMemoryReading machine = _engine.HostMemoryProbe();
+        if (profile.FamilyId.Equals("ming-image", StringComparison.OrdinalIgnoreCase))
+        {
+            MemoryFit encoder = MingEncoderMemory.Preview(request, _engine.LoadedMingEncoder(spec, request, memory),
+                machine, memory, policy.Tier, usesGpu: true);
+            // The DiT header alone cannot establish a resident fit for the encoder or its prompt workspace.
+            bool deviceShortfall = onDevice.Verdict == MemoryFitVerdict.Infeasible && encoder.Verdict != MemoryFitVerdict.Infeasible;
+            return Task.FromResult(onDevice with
+            {
+                Host = encoder.Host,
+                Reason = deviceShortfall ? onDevice.Reason : encoder.Reason,
+                Verdict = deviceShortfall ? onDevice.Verdict : encoder.Verdict,
+            });
+        }
         HostMemoryFit? host = HostFit(profile, target, machine, request);
         if (host is null && RecipeMemoryAdmission.RequiresProfile(memory))
             return Task.FromResult(onDevice with

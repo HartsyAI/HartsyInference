@@ -20,6 +20,9 @@ public sealed record RecipeContext
     /// <see cref="CancellationToken.None"/> for the construction paths that have no request behind them.</summary>
     public CancellationToken Cancel { get; init; }
 
+    /// <summary>Fresh process and machine readings for a side model loaded during generation.</summary>
+    internal Func<HostMemoryReading> HostMemoryProbe { get; init; } = HostMemoryReading.Read;
+
     /// <summary>Compute backend the constructed pipeline runs on.</summary>
     public required IBackend Backend { get; init; }
 

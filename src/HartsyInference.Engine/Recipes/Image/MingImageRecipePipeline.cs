@@ -10,6 +10,7 @@ using HartsyInference.Diffusion.Models.Vae;
 using HartsyInference.Diffusion.Models.Vae.QwenImage;
 using HartsyInference.Diffusion.Pipelines;
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.CheckpointConverters;
@@ -44,6 +45,11 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
     private bool _denoiserResident;
     private int _disposed;
 
+    internal Func<HostMemoryReading> HostMemoryProbe { get; init; } = HostMemoryReading.Read;
+
+    /// <summary>Only a successfully loaded encoder can be credited on the next prompt.</summary>
+    internal PartialHostAdmission? LoadedEncoderMemory => _encoder?.Admission;
+
     /// <summary>Holds the DiT path, the variant, the Ling and VAE overrides and the backends. Nothing is fetched or loaded here.</summary>
     /// <param name="vaeOverride">The caller's VAE file, refused on the first generation unless it is the pinned build; null takes the pinned VAE from the models root.</param>
     public MingImageRecipePipeline(string ditPath, string? variantName, string? textEncoderOverride, IBackend backend, IBackend textBackend,
@@ -69,12 +75,14 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
         // Every refusal runs before anything is downloaded or loaded.
         string? acceptedVae = MingImageRecipe.RefuseUnsupported(request, cancel: cancel);
         MingImageSizing.Plan plan = MingImageSizing.PlanFor(settings.Width, settings.Height);
+        MemoryPolicy budget = MingEncoderMemory.Budget(request.Memory ?? new(), _backend.Device.IsGpu || _textBackend.Device.IsGpu);
         MingImagePackage package = EnsurePackage(acceptedVae, cancel);
 
         int seed = RecipeRequestMapper.MapSeed(request.Seed) ?? Random.Shared.Next(int.MaxValue);
-        (Tensor connector, Tensor directvlm) = ConditioningFor(request.Prompt, package);
+        (Tensor connector, Tensor directvlm) = ConditioningFor(request.Prompt, package, budget, cancel);
         try
         {
+            cancel.ThrowIfCancellationRequested();
             EnsureDenoiserLoaded(package);
             if (!_denoiserResident)
             {
@@ -152,9 +160,11 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
 
     /// <summary>The two conditioning streams of <paramref name="prompt"/>, owned by the caller. A cached prompt skips the encoder and
     /// the device hand-off; a new one stages the encoder, encodes, and frees its device weights again, whatever happens in between.</summary>
-    private (Tensor Connector, Tensor Directvlm) ConditioningFor(string prompt, MingImagePackage package)
+    private (Tensor Connector, Tensor Directvlm) ConditioningFor(string prompt, MingImagePackage package, MemoryPolicy memory,
+        CancellationToken cancel)
     {
-        EnsureEncoderLoaded(package);
+        EnsureEncoderLoaded(package, memory, cancel);
+        cancel.ThrowIfCancellationRequested();
         MingTextEncoder encoder = _encoder!;
         if (encoder.IsCached(prompt))
             return MingImagePipeline.EncodePrompt(encoder, _textBackend, prompt);
@@ -243,12 +253,17 @@ public sealed class MingImageRecipePipeline : IRecipePipeline
         throw new InvalidOperationException("Ming-Image could not free its text encoder's device weights.", cleanupError);
     }
 
-    private void EnsureEncoderLoaded(MingImagePackage package)
+    private void EnsureEncoderLoaded(MingImagePackage package, MemoryPolicy memory, CancellationToken cancel)
     {
-        if (_encoder is not null) return;
+        if (_encoder is not null)
+        {
+            // A different prompt still reuses the same host copies. Check stricter caps even on prompt-cache hits.
+            using MemoryReservation? warm = MingTextEncoder.ReserveHost(_encoder.Admission, memory, HostMemoryProbe, cached: true, cancel);
+            return;
+        }
         string encoderPath = package.TextEncoder?.Path
             ?? throw new InvalidOperationException("The Ming-Image package has no text encoder.");
-        _encoder = MingTextEncoder.Load(encoderPath);
+        _encoder = MingTextEncoder.LoadAdmitted(encoderPath, memory, HostMemoryProbe, cancel);
         Logs.Info("[MingImageRecipe] Text encoder loaded; it stays resident on the host between requests.");
     }
 
