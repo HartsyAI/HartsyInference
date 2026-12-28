@@ -121,7 +121,9 @@ public sealed partial class TextService
         if (slot.HostReference is Mistral5TextModel mistral)
         {
             MemoryPolicy limits = request.Memory ?? MemoryPolicy.Resolve(_engine.MemoryPolicy, null);
-            return ReserveMistral5Host(mistral.ScratchBytes, limits, cancel);
+            ImageData? image = Mistral5Image(request);
+            long media = image is null ? 0 : mistral.EstimateVisionBytes(image.Width, image.Height);
+            return ReserveMistral5Host(checked(mistral.ScratchBytes + media), limits, cancel);
         }
         if (slot.HostReference is GlmLoopTextModel glm)
         {

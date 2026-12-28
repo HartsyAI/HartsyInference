@@ -12,11 +12,13 @@ public sealed class Mistral5Checkpoint : IDisposable
 {
     private const string IndexFile = "consolidated.safetensors.index.json";
     private readonly ShardedSafeTensorSet _weights;
+    private readonly JsonElement _vision;
 
-    private Mistral5Checkpoint(Mistral5Config config, ShardedSafeTensorSet weights)
+    private Mistral5Checkpoint(Mistral5Config config, ShardedSafeTensorSet weights, JsonElement vision)
     {
         Config = config;
         _weights = weights;
+        _vision = vision;
     }
 
     /// <summary>The architecture read from the params file beside the weights.</summary>
@@ -54,12 +56,25 @@ public sealed class Mistral5Checkpoint : IDisposable
         string fullPath = Path.GetFullPath(path);
         bool directory = Directory.Exists(fullPath);
         string root = directory ? fullPath : Path.GetDirectoryName(fullPath)!;
-        Mistral5Config config = Mistral5Config.Parse(File.ReadAllText(Path.Combine(root, "params.json")));
+        string parameters = File.ReadAllText(Path.Combine(root, "params.json"));
+        Mistral5Config config = Mistral5Config.Parse(parameters);
+        using JsonDocument document = JsonDocument.Parse(parameters);
+        JsonElement vision = document.RootElement.TryGetProperty("vision_encoder", out JsonElement media) ? media.Clone() : default;
         ShardedSafeTensorSet weights = directory
             ? ShardedSafeTensorSet.OpenIndex(root, options: null, indexFileName: IndexFile)
             : ShardedSafeTensorSet.OpenFiles([fullPath]);
-        return new(config, weights);
+        return new(config, weights, vision);
     }
+
+    internal Mistral5VisionTower VisionTower() => _vision.ValueKind == JsonValueKind.Object
+        ? new Mistral5VisionTower(_vision, Config.HiddenSize, GetTensor)
+        : throw new NotSupportedException("This Mistral 5 checkpoint has no vision encoder.");
+
+    internal long EstimateVisionBytes(int width, int height) => checked(VisionTower().WorkspaceBytes(width, height)
+        + _weights.Inventory.Where(static pair => pair.Key.StartsWith("vision_encoder.", StringComparison.Ordinal)
+            || pair.Key.StartsWith("vision_language_adapter.", StringComparison.Ordinal)
+            || pair.Key.StartsWith("pre_mm_projector_norm.", StringComparison.Ordinal)
+            || pair.Key.StartsWith("patch_merger.", StringComparison.Ordinal)).Sum(static pair => pair.Value.ByteLength));
 
     internal (long Dense, long Experts) EstimateMappedBytes()
     {

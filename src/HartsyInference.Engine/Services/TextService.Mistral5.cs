@@ -1,7 +1,9 @@
+using System.Diagnostics;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
@@ -26,17 +28,20 @@ public sealed partial class TextService
 
         RequireNoVideo(request);
         if (request.Tools is { Count: > 0 } || request.Messages.Any(static message =>
-            message.Images is { Count: > 0 } || message.Role == TextRole.Tool || message.ToolCalls is { Count: > 0 }))
+            message.Role == TextRole.Tool || message.ToolCalls is { Count: > 0 }))
         {
-            throw new NotSupportedException("Mistral 5 preview accepts text turns without images or tools.");
+            throw new NotSupportedException("Mistral 5 preview accepts chat turns without tools.");
         }
+        ImageData? image = Mistral5Image(request);
 
         if (KeepsLoadedModel(slot, path, hfDirectory: Directory.Exists(path)) && slot.HostReference is Mistral5TextModel loaded)
         {
-            int needed = Mistral5Positions(request, loaded.Tokenizer, loaded.Template);
+            Mistral5VisionTower? vision = image is null ? null : loaded.VisionTower();
+            int needed = Mistral5Positions(request, loaded.Tokenizer, loaded.Template, image, vision);
             if (needed <= loaded.MaxTokens)
             {
-                ValidateMistral5Budget(loaded.WorkingBytes, policy);
+                long media = image is null ? 0 : loaded.EstimateVisionBytes(image.Width, image.Height);
+                ValidateMistral5Budget(checked(loaded.WorkingBytes + media), policy);
                 return;
             }
         }
@@ -52,13 +57,14 @@ public sealed partial class TextService
             ILlmTokenizer tokenizer = Mistral5TextModel.LoadTokenizer(path, checkpoint.Config.VocabularySize);
             Mistral5ChatTemplate template = new();
             int window = checkpoint.Config.ContextLength;
-            int positions = Mistral5Positions(request, tokenizer, template);
+            int positions = Mistral5Positions(request, tokenizer, template, image, image is null ? null : checkpoint.VisionTower());
             if (positions > window && !request.IsLoadOnly)
                 throw new NotSupportedException($"Mistral 5 needs {positions} positions. The checkpoint supports {window}.");
             int capacity = Math.Min(window, Math.Max(positions, TextRequest.DefaultMaxTokens + 1));
             int maxChunk = Math.Min(32, capacity);
-            long required = checkpoint.EstimateHostBytes(capacity, maxChunk);
-            long scratch = checkpoint.EstimateScratchBytes(capacity, maxChunk);
+            long media = image is null ? 0 : checkpoint.EstimateVisionBytes(image.Width, image.Height);
+            long required = checked(checkpoint.EstimateHostBytes(capacity, maxChunk) + media);
+            long scratch = checked(checkpoint.EstimateScratchBytes(capacity, maxChunk) + media);
             ValidateMistral5Budget(required, policy);
             long free = MemoryReservation.SampleHost(_engine.HostMemoryProbe, cancel).Available.LoadRoom(allowStorage: true)
                 ?? throw new NotSupportedException("Mistral 5 preview needs a physical RAM reading for CPU admission.");
@@ -96,16 +102,51 @@ public sealed partial class TextService
         Logs.Info($"[TextService] Mistral 5 preview loaded on CPU with {model.MaxTokens} positions.");
     }
 
-    private static int Mistral5Positions(TextRequest request, ILlmTokenizer tokenizer, IChatTemplate template)
+    private static int Mistral5Positions(TextRequest request, ILlmTokenizer tokenizer, IChatTemplate template,
+        ImageData? image, Mistral5VisionTower? vision)
     {
         if (request.IsLoadOnly)
             return TextRequest.DefaultMaxTokens + 1;
 
         bool raw = NeedsRawCompletion(template, tokenizer);
         GenerationRequest generation = BuildRequest(request, raw, tokenizer);
-        int prompt = PromptBuilder.BuildPromptIds(generation, tokenizer, template).Length;
+        int prompt = image is null ? PromptBuilder.BuildPromptIds(generation, tokenizer, template).Length
+            : Mistral5ImageTokens(generation, tokenizer, (Mistral5ChatTemplate)template, vision!, image).Tokens.Length;
         int output = generation.ForcedTokenIds?.Count ?? generation.MaxTokens;
         return Math.Max(checked(prompt + output), generation.PrefixCacheCapacityHint ?? 0);
+    }
+
+    private static ImageData? Mistral5Image(TextRequest request)
+    {
+        int count = request.Messages.Sum(static message => message.Images?.Count ?? 0);
+        if (count == 0) return null;
+        TextMessage? last = request.Messages.LastOrDefault(static message => message.Role == TextRole.User);
+        if (count != 1 || last?.Images is not { Count: 1 } || request.RawTokenIds is not null)
+            throw new NotSupportedException("Mistral 5 image input requires one image on the last user turn and a chat prompt.");
+        return last.Images[0];
+    }
+
+    private static (int[] Tokens, int[] Positions) Mistral5ImageTokens(GenerationRequest request, ILlmTokenizer tokenizer,
+        Mistral5ChatTemplate template, Mistral5VisionTower vision, ImageData image)
+    {
+        (int rows, int columns) = vision.ImageGrid(image.Width, image.Height);
+        return template.EncodeImage(tokenizer, request.EffectiveMessages()!, request.EnableThinking, request.ReasoningEffort, rows, columns);
+    }
+
+    private GenOutcome RunMistral5Image(TextDeviceSlot slot, Mistral5TextModel model, TextRequest request, ImageData image,
+        Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel)
+    {
+        Mistral5VisionTower vision = model.VisionTower();
+        GenerationRequest generation = BuildRequest(request, false, model.Tokenizer);
+        (int[] tokens, int[] positions) = Mistral5ImageTokens(generation, model.Tokenizer,
+            (Mistral5ChatTemplate)model.Template, vision, image);
+        long started = Stopwatch.GetTimestamp();
+        using Tensor pixels = vision.PreprocessRgb(image.Rgb, image.Width, image.Height);
+        using Tensor features = vision.Encode(slot.Backend!, pixels, cancel);
+        double encodeMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        GenOutcome result = model.WithImage(new Mistral5ImageRows(positions, features),
+            () => RunText(slot, request, sink, diagnosticId, cancel, tokens));
+        return result with { PrefillMilliseconds = encodeMs + result.PrefillMilliseconds };
     }
 
     private static void ValidateMistral5Budget(long workingBytes, MemoryPolicy policy)

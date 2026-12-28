@@ -25,6 +25,21 @@ internal sealed class Mistral5ChatTemplate : IChatTemplate
 
     public int[] Encode(ILlmTokenizer tokenizer, IReadOnlyList<ChatMessage> messages, bool addGenerationPrompt, bool? enableThinking,
         IReadOnlyList<ToolSpec>? tools, int? reasoningEffort)
+        => EncodeCore(tokenizer, messages, enableThinking, tools, reasoningEffort, 0, 0, null);
+
+    internal (int[] Tokens, int[] Positions) EncodeImage(ILlmTokenizer tokenizer, IReadOnlyList<ChatMessage> messages,
+        bool? enableThinking, int? reasoningEffort, int rows, int columns)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rows);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(columns);
+        List<int> positions = new(checked(rows * columns));
+        int[] tokens = EncodeCore(tokenizer, messages, enableThinking, null, reasoningEffort, rows, columns, positions);
+        if (positions.Count == 0) throw new InvalidDataException("Mistral 5 requires a user turn for its image.");
+        return (tokens, positions.ToArray());
+    }
+
+    private static int[] EncodeCore(ILlmTokenizer tokenizer, IReadOnlyList<ChatMessage> messages, bool? enableThinking,
+        IReadOnlyList<ToolSpec>? tools, int? reasoningEffort, int rows, int columns, List<int>? imagePositions)
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
         ArgumentNullException.ThrowIfNull(messages);
@@ -32,6 +47,7 @@ internal sealed class Mistral5ChatTemplate : IChatTemplate
             throw new NotSupportedException("Mistral 5 text chat currently uses default model settings without tools.");
 
         List<int> tokens = [Control("<s>")];
+        ChatMessage? imageTurn = imagePositions is null ? null : messages.LastOrDefault(static m => m.Role == "user");
         foreach (ChatMessage message in messages)
         {
             if (message.Blocks is { Count: > 0 } || message.Tools is { Count: > 0 }
@@ -46,7 +62,22 @@ internal sealed class Mistral5ChatTemplate : IChatTemplate
                     AddDelimited("[SYSTEM_PROMPT]", message.Content, "[/SYSTEM_PROMPT]");
                     break;
                 case "user":
-                    AddDelimited("[INST]", message.Content, "[/INST]");
+                    tokens.Add(Control("[INST]"));
+                    if (imagePositions is not null && ReferenceEquals(message, imageTurn))
+                    {
+                        int image = Control("[IMG]"), rowBreak = Control("[IMG_BREAK]"), end = Control("[IMG_END]");
+                        for (int row = 0; row < rows; row++)
+                        {
+                            for (int column = 0; column < columns; column++)
+                            {
+                                imagePositions.Add(tokens.Count);
+                                tokens.Add(image);
+                            }
+                            tokens.Add(row + 1 == rows ? end : rowBreak);
+                        }
+                    }
+                    tokens.AddRange(tokenizer.EncodeOrdinary(message.Content));
+                    tokens.Add(Control("[/INST]"));
                     break;
                 case "assistant":
                     if (!string.IsNullOrEmpty(message.ReasoningContent))

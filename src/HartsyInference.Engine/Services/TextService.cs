@@ -607,6 +607,8 @@ public sealed partial class TextService : ITextService, IDisposable
                     : slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
                     : image is not null && slot.HostReference is KimiK31TextModel kimi ? RunKimiVision(kimi, request, sink, cancel)
                     : image is not null && slot.HostReference is Hy4FlashTextModel hy4 ? RunHy4Vision(hy4, request, sink, cancel)
+                    : image is not null && slot.HostReference is Mistral5TextModel mistral
+                    ? RunMistral5Image(slot, mistral, request, image, sink, diagnosticId, cancel)
                     : image is not null && (slot.SpliceVision is not null || slot.MllamaVision is not null || slot.Qwen4Tower is not null)
                     ? RunVision(slot, request, image, sink, cancel)
                     : RunText(slot, request, sink, diagnosticId, cancel);
@@ -989,9 +991,10 @@ public sealed partial class TextService : ITextService, IDisposable
             + $"{cfg.KvCacheMode} KV cache) on {deviceKey}.");
     }
 
-    private GenOutcome RunText(TextDeviceSlot slot, TextRequest request, Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel)
+    private GenOutcome RunText(TextDeviceSlot slot, TextRequest request, Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel,
+        int[]? encodedPrompt = null)
     {
-        using GenerationRequestWiring run = BeginText(slot, request, sink, diagnosticId, cancel, scheduled: false);
+        using GenerationRequestWiring run = BeginText(slot, request, sink, diagnosticId, cancel, scheduled: false, encodedPrompt);
         // Opt-in (null key = today's behavior, unchanged): checked OUT of the slot's store so a second concurrent
         // request on the same busy key finds nothing and falls back to this same uncached path, and checked back
         // IN from `finally` below whatever the outcome; success, a filter stop, or a genuine exception all leave
@@ -1042,7 +1045,8 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>The wiring both routes share for one text request: the request the engine sees, the callback that feeds token ids to the parser and out as chunks, and the filter that can stop generation early.</summary>
-    private GenerationRequestWiring BeginText(TextDeviceSlot slot, TextRequest request, Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel, bool scheduled)
+    private GenerationRequestWiring BeginText(TextDeviceSlot slot, TextRequest request, Action<TextChunk>? sink, long diagnosticId,
+        CancellationToken cancel, bool scheduled, int[]? encodedPrompt = null)
     {
         ILlmTokenizer tokenizer = slot.SsmModel is not null ? slot.SsmModel.Tokenizer
             : slot.Looped is not null ? slot.Looped.Tokenizer
@@ -1055,6 +1059,8 @@ public sealed partial class TextService : ITextService, IDisposable
         bool rawCompletion = NeedsRawCompletion(template, tokenizer);
         bool injectToolPrompt = ShouldInjectToolPrompt(request, rawCompletion, template);
         GenerationRequest genRequest = BuildRequest(request, rawCompletion, tokenizer, injectToolPrompt, TextSamplingDefaults.ArchitectureOf(slot));
+        if (encodedPrompt is not null)
+            genRequest = genRequest with { RawTokenIds = encodedPrompt, SpeculativeDecode = false };
         Logs.Info($"[TextService] Sampling: {DescribeSampling(genRequest.Sampling)}");
         if (request.Loops is { } loops && slot.Looped is null)
             Logs.Debug($"[TextService] Loops={loops} requested, but '{Path.GetFileName(slot.LoadedPath)}' is not a looped model; the field is ignored.");
