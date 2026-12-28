@@ -103,7 +103,7 @@ public sealed class GgufLanguageModel : IDisposable
         // A wrong split gives wrong token ids, so the pre-tokenizer name fixes both the split and ignore_merges.
         string pre = meta.GetString("tokenizer.ggml.pre") ?? "default";
         return new GgufTokenizer(tokens, merges, tokenType, bos, eos, extraStops, PreTokenRegexFor(pre),
-            ignoreMerges: PreTokenizerFamilyFor(pre) is PreTokenizerFamily.Llama3 or PreTokenizerFamily.Tekken,
+            ignoreMerges: pre == "inkling2" || PreTokenizerFamilyFor(pre) is PreTokenizerFamily.Llama3 or PreTokenizerFamily.Tekken,
             preTokenizer: PreTokenizerPipelineFor(pre), normalizeNfc: PreTokenizerFamilyFor(pre) is PreTokenizerFamily.Qwen35);
     }
 
@@ -127,7 +127,7 @@ public sealed class GgufLanguageModel : IDisposable
     internal static PreTokenizerFamily PreTokenizerFamilyFor(string pre) => pre switch
     {
         "llama-bpe" or "llama3" or "smaug-bpe" => PreTokenizerFamily.Llama3,
-        "gpt-4o" or "o200k" => PreTokenizerFamily.Gpt4o,
+        "gpt-4o" or "o200k" or "inkling2" => PreTokenizerFamily.Gpt4o,
         // Qwen3.5-family GGUFs (SenseNova-Loop-9B among them) write pre = qwen35. Unmapped it fell to the GPT-2 default, which splits a paragraph break
         // after a full stop into two newline tokens (ids 198, 198) where the reference has one (271).
         "qwen2" or "kolibri1" => PreTokenizerFamily.Qwen2,
