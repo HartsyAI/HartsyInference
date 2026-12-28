@@ -60,6 +60,7 @@ idle,case-2B243FEA1D84ECB7,Speech,fishspeech,,1.5,unexecuted,completed,262101,53
 additional,case-39E13E5A0B3DE139,Speech,gptsovits,,,unexecuted,completed,27054,1499287552,25240666112,45264306176
 additional,case-2FFCF879533D6BC5,Speech,indextts,,v1_5,unexecuted,host-unavailable,,,5734559744,29102051328
 idle,case-D07E45BF58E4E9DC,Speech,indextts,,v1_5,unexecuted,completed,319531,7559462912,16867135488,35597651968
+day30-index25,case-3492EB93A6D6CF78,Speech,indextts2,,,unexecuted,completed,262702,10380529664,20601413632,37949206528
 ab9u-branch1,case-3FE6E5840314C688,Speech,kokoro,,,completed,completed,6392,801492992,14761619456,32859824128
 ab9u-branch2,case-3FE6E5840314C688,Speech,kokoro,,,completed,completed,6974,796659712,14679089152,33008537600
 retry,case-25069B23DD15F88B,Speech,kokoro,,,completed,completed,12379,790147072,6386245632,16334213120
