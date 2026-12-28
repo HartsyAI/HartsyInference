@@ -259,3 +259,17 @@ On worker 2, `NCCL_P2P_DISABLE=1` in a fresh process kept NCCL and selected shar
 Worker 3 ran Core and CUDA at `314f6e247` with the Kimi test at `db3ed0ff2`. The test set `vram.p2pDisable=true` **without** the NCCL environment override. It asserted Hartsy's host-staged communicator, logged the throughput warning and matched CPU logits. The independent AllToAll test used `NCCL_P2P_DISABLE=1` with Hartsy's normal policy and verified every chunk over NCCL shared memory. Host staging moves collective data across RAM and performs reductions on CPU. It leaves the sharded model on both GPUs. The switch applies at communicator creation. After changing it on a running engine, preview and execution both refuse to reuse an existing NCCL communicator for that checkpoint. Unload the model and retry. Other models and existing host-staged communicators are unaffected. An already running NCCL collective cannot be rescued by changing the setting.
 
 Reproduction filters for the isolated checks are `KimiK31ShardedCudaTests.TwoRanks_PeerAccessDisabled_UsesHostStagingAndMatchesTheCpuLogits`, `KimiK31ShardedCudaTests.TwoRanks_CudaShardedCheckpoint_MatchesTheCpuLogits` and `NcclAllToAllTests.TwoGpus_AllToAll_DeliversEveryChunk`. Each trial checked the transport log and required actual execution. Hardware skips and early returns do not count as successful runs.
+
+### Active stream cleanup and Kimi rank loading
+
+At `381b50e6a`, a fourth Linux worker had two 46,068 MiB A40s, 45,490 MiB free on each at entry, PXB, driver 595.112.13 and cuBLAS 12.8.4.1. Hartsy declined the CUDA 12 cuDNN library on the CUDA 13 driver. Three isolated test processes executed one case each without a skip. The binary and tiny fixture bundle had SHA-256 `c28bff07b2e73ed63faa41328198d2f03e2f95f02a2ee019d45431f10d0e939c`.
+
+| Case | Compared with CPU | Peak sampled card use in MiB, GPU 0 / GPU 1 | Samples per GPU |
+|---|---|---:|---:|
+| Magenta RT3 tiny, eight one-frame calls on GPU 0 | Greedy codes identical and maximum absolute sample difference zero after activation sweeps following frames 1 and 4 | 325 / 3 | 166 |
+| Kimi synthetic two-rank loader, Hartsy `vram.p2pDisable=true` | Host-staged collectives, logits within 0.001 | 325 / 217 | 30 |
+| Same Kimi fixture, process-local `NCCL_P2P_DISABLE=1` | NCCL 2.27.3 reported shared memory in both directions, logits within 0.001 | 553 / 553 | 35 |
+
+The 200 ms whole-card samples include discovery and initialization. Each interval starts at the test command's UTC start second and excludes its end second. Short peaks can be missed. The xUnit test bodies took 560 ms, 937 ms and about one second respectively. There was no host sampler. The Magenta test used `MagentaRtSessionGpuTests.Cuda_GreedySessionMatchesTheCpu`. It verifies a tiny numeric fixture, leaving full-weight LiveMusic execution and the Vulkan sweep unverified.
+
+The default NCCL stall above remains open. The existing single-process implementation uses blocking initialization. NVIDIA's [fault tolerance guidance](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/communicators.html) requires nonblocking communicators and coordination across ranks for safe abort. [Grouped operations](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/groups.html) can return before work is ready on those streams. No in-process timeout or automatic retry was introduced here.

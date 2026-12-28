@@ -134,6 +134,14 @@ The CUDA and Vulkan implementations of `Fill` write the new histories through th
 
 A simulated device with 60 bytes free, 28 bytes of preload headroom, 64 bytes of weights and 16 bytes of required histories admits 32 bytes of preload. The second stream reserves another 16 bytes on the device. A reading of 15 then rejects it. Separate tests distinguish missing telemetry from zero and recheck competing claims before uploading. These checks cover opening a stream. Full-size CPU and GPU openings, individual frames, text conditioning, output buffers and first-frame latency remain unverified.
 
+### Load and cancellation failures on December 28 UTC
+
+With the `e538ebda8` runtime, failing the second Q4_1 conversion left 32,896 native bytes in the synthetic Phi-3 load on both the ordinary CPU and tensor-parallel paths. A short fused QKV left 36,992 or 41,088 bytes after a failed split. A successful tensor-parallel load and dispose left the 12,288-byte parent after releasing its three views. At `381b50e6a`, [the five tests](../../tests/HartsyInference.Engine.Tests/Placement/GgufConversionLifetimeTests.cs) retained strong references and measured zero remaining bytes for those conversions without waiting for collection.
+
+The [partition tests](../../tests/HartsyInference.Engine.Tests/Placement/TensorParallelLoadTests.cs) also cover malformed slice geometry, rank copies, temporary F32 weights and failed residual or final normalization writes. Failed forwards discard the caches because individual layers can have appended data. Five [Kimi load cases](../../tests/HartsyInference.LLM.Tests/Kimi/KimiK31ShardedLoadTests.cs) reproduced unreleased rank slices or fused projections. The revised CPU tests exercise two and four virtual ranks.
+
+Three lease cases caught cancellation during load or stream construction before publication. In the tiny Magenta fixture, rejecting the second codebook or cancelling its picker previously left 160 native bytes after session disposal. Both deltas fell to zero. A simulated device checked state retention across another stream's sweep, host paging and partial pin failure. See the [physical CUDA comparison](CUDA.md#active-stream-cleanup-and-kimi-rank-loading). All 244 focused checks passed at `381b50e6a` across Engine, LLM and Audio.
+
 ### DeFormer host admission
 
 With the Windows .NET 10 CLI at `9c27a40bc` and `8f3b9cb8d`, two unsigned synthetic safetensors headers with the expected tensor count, embedding width and file length reached the CPU preview. These were sparse files with no real payload. Both returned `Unknown` (exit 3). A malformed original-format file also returned `Unknown`, with no inventory and no local path in the reason.
