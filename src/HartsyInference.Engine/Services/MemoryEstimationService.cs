@@ -16,6 +16,7 @@ using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.DeepSeekV41;
+using HartsyInference.LLM.Maxwell;
 using HartsyInference.ModelAssets.Checkpoints;
 
 namespace HartsyInference.Engine.Services;
@@ -191,6 +192,15 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                     Verdict = MemoryFitVerdict.Unknown, EffectiveTier = tier,
                     Reason = $"The {directory.ModelType} directory runs on CPU and has no host memory forecast.",
                 });
+            }
+            if (directory.ModelType == MaxwellConfig.ModelType && selector == "cpu")
+            {
+                MaxwellTextModel? loaded = current is not null && TextDeviceSlot.SameModelPath(current.LoadedPath, spec.LocalPath)
+                    ? current.HostReference as MaxwellTextModel : null;
+                MaxwellCpuMemory? maxwell = loaded is null ? MaxwellCpuMemory.Read(directory)
+                    : new MaxwellCpuMemory(loaded.Model.CpuHead.ProjectionBytes, loaded.Model.CpuHead.HeadBytes);
+                if (maxwell is not null)
+                    return Task.FromResult(maxwell.Preview(_engine.HostMemoryProbe(), limits, tier, loaded is not null));
             }
             return Task.FromResult(new MemoryFit
             {

@@ -1416,6 +1416,11 @@ public sealed partial class TextService : ITextService, IDisposable
         bool deepSeek = checkpoint.ModelType == DeepSeekV41Config.ModelType;
         if (KeepsLoadedModel(slot, path, hfDirectory: true))
         {
+            if (deviceKey == "cpu" && slot.HostReference is MaxwellTextModel warmMaxwell)
+            {
+                using MemoryReservation check = MaxwellCpuMemory.Reserve(_engine.HostMemoryProbe,
+                    warmMaxwell.Model.CpuHead.ProjectionBytes, "projection", cancel);
+            }
             if (deepSeek && slot.ResidencyPlan is null && (limits.RamLimitBytes.HasValue || limits.RamReserveBytes.HasValue || !limits.AllowsStorage))
                 throw new NotSupportedException("The loaded DeepSeek-V4.1 host plan is unknown. Unload it before imposing RAM or storage limits.");
             if (deepSeek && slot.ResidencyPlan is { } warm)
@@ -1439,11 +1444,11 @@ public sealed partial class TextService : ITextService, IDisposable
         if (ernie)
             RequireRunnableErnie5Placement(ResolveShardDevices(deviceKey), _engine.Placement.TensorParallelDegree);
         bool maxwell = string.Equals(checkpoint.ModelType, MaxwellConfig.ModelType, StringComparison.Ordinal);
-        if (maxwell && ResolveShardDevices(deviceKey).Length >= 2)
-            throw new NotSupportedException("Maxwell has no split placement yet: load it on one device.");
-        // Refused here, before UnloadSlot: a refused request leaves the model the slot holds in place.
-        if (maxwell)
-            RequireMaxwellPlacement(deviceKey);
+        if (maxwell && deviceKey == "cpu" && MaxwellCpuMemory.Read(checkpoint) is { } minimum)
+        {
+            // Check before replacement. The projection itself takes a fresh lease after prefill.
+            using MemoryReservation check = MaxwellCpuMemory.Reserve(_engine.HostMemoryProbe, minimum.ProjectionBytes, "projection", cancel);
+        }
         if (HfTextDirectoryLoader.IsGlm5Next(checkpoint))
             RequireRunnableGlm5NextPlacement(ResolveShardDevices(deviceKey), _engine.Placement.TensorParallelDegree);
         // Planned from the checkpoint's bytes and each device's free memory, and refused by name when it does not fit. An empty slot is planned before anything changes; a slot that holds a model is
@@ -1894,7 +1899,9 @@ public sealed partial class TextService : ITextService, IDisposable
         DisposeSlotBackends(slot);
         IBackend backend = CreateBackendFor(deviceKey);
         // Logged before the load, so it still shows when the load runs out of memory.
-        Logs.Warning("[TextService] Maxwell has no memory guard yet; host RAM and VRAM are not checked before the load.");
+        Logs.Warning(backend.Device.IsCpu
+            ? "[TextService] Maxwell CPU rereads mapped layers on each forward. Generation can be slow and the full RAM peak is unknown."
+            : "[TextService] Maxwell GPU placement has no host or device peak forecast.");
         LoadHostReferenceInto(slot, checkpoint, path, backend, [.. GateOrdinalsFor(slot, deviceKey)], plan: null);
         string name = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar));
         if (backend.Device.IsGpu)
@@ -1916,6 +1923,17 @@ public sealed partial class TextService : ITextService, IDisposable
             Logs.Info($"[TextService] Loaded Maxwell-V1.0-Flash '{name}' on {deviceKey} with dense weights resident and a device expert cache.");
             return;
         }
+        MaxwellModel cpu = ((MaxwellTextModel)slot.HostReference!).Model;
+        cpu.ReserveCpuForward = bytes =>
+        {
+            MemoryReservation lease = MaxwellCpuMemory.Reserve(_engine.HostMemoryProbe, bytes, "decoder forward", CancellationToken.None);
+            return (lease, written =>
+            {
+                lease.Materialized("host", written);
+                lease.Materialized("commit", written);
+            });
+        };
+        cpu.ReserveCpuProjection = bytes => MaxwellCpuMemory.Reserve(_engine.HostMemoryProbe, bytes, "projection", CancellationToken.None);
         Logs.Info($"[TextService] Loaded Maxwell-V1.0-Flash '{name}' on {deviceKey}.");
     }
 

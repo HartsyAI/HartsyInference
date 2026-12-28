@@ -44,6 +44,12 @@ internal static class HfTextDirectoryLoader
         if (limits.PrimaryDevice is string primary && keys[0] != primary)
             throw new ArgumentException($"The first directory stage must run on {primary}.");
         if (ValidateHostRoute(info, limits, device, placement)) return true;
+        if (info.ModelType == MaxwellConfig.ModelType)
+        {
+            if (split || tensorParallelDegree > 1)
+                throw new NotSupportedException("Maxwell has no split placement yet. Load it on one device.");
+            TextService.RequireMaxwellPlacement(device);
+        }
         // These loaders have no rank executor. The engine's layer hints are best effort only.
         if (split && (IsSingleDeviceVision(info.ModelType) || IsStatefulFamily(info) || IsNanbeige(info)))
         {

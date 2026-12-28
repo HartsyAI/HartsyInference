@@ -1,16 +1,20 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.Checkpoints;
+using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests.Services;
 
 /// <summary>The Maxwell directory is refused by <see cref="HfTextDirectoryLoader.RequireSupported"/> before TextService unloads the model it
 /// replaces: a folder without chat_template.jinja, or a config the engine does not run, is named there.</summary>
+[Collection(HostMemoryCountersCollection.Name)]
 public sealed class MaxwellTextDirectoryTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "hartsy-maxwell-dir-" + Guid.NewGuid().ToString("N"));
@@ -47,6 +51,56 @@ public sealed class MaxwellTextDirectoryTests : IDisposable
           "block_sparse_gqa_layer_freq": [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
         }
         """;
+
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public async Task CpuProjectionIsCheckedBeforeReplacementAndRemainsAPartialForecast(bool indexed, bool commit)
+    {
+        HfCheckpointInfo info = Info(withTemplate: true);
+        File.WriteAllText(info.ConfigPath, ReleaseConfig.Replace("200704", "8", StringComparison.Ordinal));
+        string file = indexed ? "output.safetensors" : "model.safetensors";
+        using Tensor head = new(new TensorShape(8, 2048), DType.BF16);
+        SafeTensorsWriter.Save(Path.Combine(_root, file), new Dictionary<string, Tensor> { ["lm_head.weight"] = head });
+        if (indexed)
+            File.WriteAllText(Path.Combine(_root, HfCheckpointDirectory.IndexFileName),
+                """{"weight_map":{"lm_head.weight":"output.safetensors"}}""");
+
+        const long minimum = (2048 + 2 * 8 + 8 * 2048) * sizeof(float);
+        long free = minimum - 1;
+        using InferenceEngine engine = new("cpu");
+        engine.HostMemoryProbe = () => new HostMemoryReading(1L << 30, commit ? minimum : free, commit ? free : minimum);
+        TextDeviceSlot slot = ((TextService)engine.Text).EnsureSlot("cpu");
+        CpuBackend previous = new();
+        slot.Backend = previous;
+        slot.LoadedPath = "previous-model-directory";
+        ModelSpec spec = new() { Requested = _root, Modality = Modality.Text, LocalPath = _root };
+        TextRequest request = new()
+        {
+            Messages = [new TextMessage { Role = TextRole.User, Content = "Hello" }],
+            Device = "cpu", Temperature = 0, MaxTokens = 1,
+        };
+        MemoryEstimateRequest work = new(1, 1) { Text = request };
+        MemoryFit blocked = await engine.MemoryEstimation.AssessAsync(spec, work);
+        Assert.Equal(MemoryFitVerdict.Infeasible, blocked.Verdict);
+        Assert.Equal(minimum, blocked.Host!.Load!.RequiredBytes);
+        Assert.Equal(minimum, blocked.Host.Load.CommitBytes);
+        Assert.Equal(8L * 2048 * 2, blocked.Host.Estimate.MappedBytes);
+        OutOfHostMemoryException error = await Assert.ThrowsAsync<OutOfHostMemoryException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Equal(minimum, error.RequiredBytes);
+        Assert.Contains("Maxwell CPU projection", error.Message, StringComparison.Ordinal);
+        Assert.Same(previous, slot.Backend);
+        Assert.Equal("previous-model-directory", slot.LoadedPath);
+
+        free = minimum;
+        Assert.Equal(MemoryFitVerdict.Unknown, (await engine.MemoryEstimation.AssessAsync(spec, work)).Verdict);
+        using (MaxwellCpuMemory.Reserve(engine.HostMemoryProbe, 1, "projection", default))
+        {
+            MemoryFit competing = await engine.MemoryEstimation.AssessAsync(spec, work);
+            Assert.True(competing.Host!.Load!.BlockedByReservation);
+        }
+        Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+    }
 
     [Fact]
     public void Directory_WithoutChatTemplate_IsRefusedBeforeAnyLoad()
@@ -103,7 +157,10 @@ public sealed class MaxwellTextDirectoryTests : IDisposable
             Temperature = 0,
             MaxTokens = 1,
         };
+        NotSupportedException preview = await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request }));
         NotSupportedException error = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Equal(preview.Message, error.Message);
 
         Assert.Contains("CUDA", error.Message, StringComparison.Ordinal);
         Assert.Same(previous, slot.Backend);

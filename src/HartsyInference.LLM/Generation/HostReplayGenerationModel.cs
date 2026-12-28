@@ -107,6 +107,7 @@ public abstract class HostReplayGenerationModel : IGenerationModel
         ArgumentNullException.ThrowIfNull(hidden);
         if (hidden.DType != DType.F32 || hidden.ElementCount < (long)rows * _hidden)
             throw new ArgumentException($"hidden must be F32 with at least {rows} x {_hidden} values.", nameof(hidden));
+        using IDisposable? lease = ReserveProjection(rows);
         Tensor logits = new(new TensorShape(1, rows, _vocab), DType.F32);
         try
         {
@@ -138,6 +139,9 @@ public abstract class HostReplayGenerationModel : IGenerationModel
 
     /// <summary>A fresh sequence of up to <paramref name="capacity"/> tokens; its forward writes one hidden row per token id.</summary>
     protected abstract HostReplaySequenceState CreateReplayState(int capacity);
+
+    /// <summary>Lease the outer destination and any projection scratch together, before allocating either.</summary>
+    private protected virtual IDisposable? ReserveProjection(int rows) => null;
 
     /// <summary>Writes the logits of <paramref name="rows"/> hidden rows into <paramref name="logits"/>, one vocabulary-wide row each.</summary>
     protected abstract void ProjectRows(ReadOnlySpan<float> hidden, int rows, Span<float> logits);
