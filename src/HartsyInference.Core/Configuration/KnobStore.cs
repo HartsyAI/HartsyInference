@@ -115,6 +115,13 @@ public static class KnobStore
             if (scoped is T scopedTyped)
                 return Coerce(knob, scopedTyped);
         }
+        return ResolveHost(knob);
+    }
+
+    /// <summary>Resolve host policy without any per-request overrides.</summary>
+    internal static T ResolveHost<T>(Knob<T> knob)
+    {
+        KnobFile.EnsureLoaded();
         if (_runProfile is { } run && run.Values.TryGetValue(knob.Id, out object? whole) && whole is T wholeTyped)
         {
             return Coerce(knob, wholeTyped);

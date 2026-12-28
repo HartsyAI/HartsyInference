@@ -137,7 +137,7 @@ public static class VideoEndpoints
                 writer.TryWrite(SseHelpers.Event("complete", new NativeVideoCompleteEvent
                 {
                     Frames = result.Frames.Count,
-                    SavedPath = Persist(req, result),
+                    SavedPath = await PersistAsync(req, result, ct).ConfigureAwait(false),
                     Execution = result.Execution,
                 }, jsonOptions));
             }, ct);
@@ -268,7 +268,7 @@ public static class VideoEndpoints
     }
 
     /// <summary>Writes the frame sequence (and the soundtrack beside it) into a numbered directory under the output root, the same layout the CLI produces. Null when the request opted out or the write failed.</summary>
-    private static string? Persist(NativeVideoRequest req, VideoGenerationResult result)
+    private static async Task<string?> PersistAsync(NativeVideoRequest req, VideoGenerationResult result, CancellationToken cancel)
     {
         if (req.Save == false || result.Frames.Count == 0)
             return null;
@@ -278,8 +278,8 @@ public static class VideoEndpoints
             byte[][] rgb = new byte[result.Frames.Count][];
             for (int i = 0; i < result.Frames.Count; i++)
                 rgb[i] = result.Frames[i].Rgb;
-            return VideoOutputWriter.Write(rgb, first.Width, first.Height, OutputWriter.ResolveDir(req.OutputDir),
-                req.Request.Prompt, result.Audio, result.Fps ?? 24).Directory;
+            return (await VideoOutputWriter.WriteAsync(rgb, first.Width, first.Height, OutputWriter.ResolveDir(req.OutputDir),
+                req.Request.Prompt, result.Audio, result.Fps ?? 24, cancel).ConfigureAwait(false)).Directory;
         }
         catch (Exception ex)
         {

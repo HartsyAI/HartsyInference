@@ -26,27 +26,36 @@ public static class FfmpegRuntime
     /// <summary>Checks installed tools without downloading or initializing a backend. Overrides are authoritative.</summary>
     public static Task<Tools> ResolveAsync(Operation operation = Operation.Decode, string? ffmpeg = null,
         string? ffprobe = null, Func<string?>? hostHint = null, string? encoder = null, CancellationToken cancel = default) =>
-        ResolveLocalAsync(EngineKnobs.FfmpegDir.Value, Environment.GetEnvironmentVariable("PATH"), ffmpeg, ffprobe,
-            hostHint, encoder, cancel, operation);
+        ResolveLocalAsync(EngineKnobs.FfmpegDir.HostValue, Environment.GetEnvironmentVariable("PATH"), ffmpeg, ffprobe,
+            hostHint, encoder, cancel, operation, cache: true);
+
+    /// <summary>Resolve for a media operation, allowing a pinned install only with explicit host consent.</summary>
+    public static Task<Tools> EnsureAsync(Operation operation = Operation.Decode, string? ffmpeg = null,
+        string? ffprobe = null, Func<string?>? hostHint = null, string? encoder = null, CancellationToken cancel = default) =>
+        ResolveLocalAsync(EngineKnobs.FfmpegDir.HostValue, Environment.GetEnvironmentVariable("PATH"), ffmpeg, ffprobe,
+            hostHint, encoder, cancel, operation, cache: true, install: EngineKnobs.InstallFfmpeg.HostValue);
 
     /// <summary>Creates a decoder for the current host settings.</summary>
     public static async Task<FfmpegProcessDecoder> DecoderAsync(CancellationToken cancel = default) =>
-        (await ResolveAsync(cancel: cancel).ConfigureAwait(false)).CreateDecoder();
+        (await EnsureAsync(cancel: cancel).ConfigureAwait(false)).CreateDecoder();
 
     /// <summary>Local-only adapter for synchronous pipelines.</summary>
-    internal static FfmpegProcessDecoder Decoder(CancellationToken cancel) => DecoderAsync(cancel).GetAwaiter().GetResult();
+    internal static FfmpegProcessDecoder Decoder(CancellationToken cancel) =>
+        ResolveAsync(cancel: cancel).GetAwaiter().GetResult().CreateDecoder();
 
     internal static async Task<Tools> ResolveLocalAsync(string? directory, string? path, string? ffmpeg, string? ffprobe,
-        Func<string?>? hostHint, string? encoder, CancellationToken cancel, Operation operation = Operation.Decode)
+        Func<string?>? hostHint, string? encoder, CancellationToken cancel, Operation operation = Operation.Decode,
+        bool cache = false, bool install = false)
     {
         cancel.ThrowIfCancellationRequested();
+        if (!Enum.IsDefined(operation)) throw new ArgumentOutOfRangeException(nameof(operation));
         bool encode = operation != Operation.Probe;
         bool probe = operation != Operation.Encode;
         Tool? video = encode ? await OverrideAsync("ffmpeg", ffmpeg, encoder).ConfigureAwait(false) : null;
         Tool? metadata = probe ? await OverrideAsync("ffprobe", ffprobe, null).ConfigureAwait(false) : null;
         if ((!encode || video != null) && (!probe || metadata != null)) return new(video, metadata);
         HashSet<string> seen = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
-        foreach ((string folder, string source, string? hint) in Candidates())
+        await foreach ((string folder, string source, string? hint) in Candidates().ConfigureAwait(false))
         {
             cancel.ThrowIfCancellationRequested();
             if (!seen.Add(hint ?? folder)) continue;
@@ -57,13 +66,17 @@ public static class FfmpegRuntime
             if ((!encode || localVideo != null) && (!probe || localProbe != null)) return new(localVideo, localProbe);
             video ??= localVideo;
             metadata ??= localProbe;
-            if ((!encode || video != null) && (!probe || metadata != null) && (ffmpeg != null || ffprobe != null))
-                return new(video, metadata);
         }
         if ((!encode || video != null) && (!probe || metadata != null)) return new(video, metadata);
-        string missing = encode && video == null ? probe && metadata == null ? "ffmpeg and ffprobe" : "ffmpeg" : "ffprobe";
+        string missing = (encode && video == null, probe && metadata == null) switch
+        {
+            (true, true) => "ffmpeg and ffprobe",
+            (true, false) => "ffmpeg",
+            _ => "ffprobe",
+        };
+        string policy = install && FfmpegInstaller.Supported ? "Pinned build unavailable." : "Local search only.";
         string codec = encoder != null && video == null ? $" with encoder {encoder}" : "";
-        throw new InvalidOperationException($"No working {missing}{codec}. Local search only. {FfmpegLocator.InstallHint}");
+        throw new InvalidOperationException($"No working {missing}{codec}. {policy} {FfmpegLocator.InstallHint}");
 
         async Task<Tool?> OverrideAsync(string name, string? command, string? codec)
         {
@@ -75,18 +88,24 @@ public static class FfmpegRuntime
                 ?? throw new InvalidOperationException($"Invalid {name} override '{command}' or missing encoder '{codec}'.");
         }
 
-        IEnumerable<(string, string, string?)> Candidates()
+        async IAsyncEnumerable<(string, string, string?)> Candidates()
         {
             if (video != null) yield return (Path.GetDirectoryName(video.Path)!, "sibling", null);
             if (metadata != null) yield return (Path.GetDirectoryName(metadata.Path)!, "sibling", null);
             if (!string.IsNullOrWhiteSpace(directory)) yield return (Path.GetFullPath(directory.Trim()), "paths.ffmpegDir", null);
-            foreach (string entry in (path ?? "").Split(Path.PathSeparator))
-            {
-                string folder = entry.Trim().Trim('"');
-                if (Path.IsPathFullyQualified(folder)) yield return (folder, "PATH", null);
-            }
+            foreach (string folder in FfmpegLocator.Directories(path)) yield return (folder, "PATH", null);
+            if (video != null && metadata != null) yield break;
             if (hostHint?.Invoke() is { Length: > 0 } hint && Path.IsPathFullyQualified(hint))
                 yield return (Path.GetDirectoryName(hint)!, "host", hint);
+            if (!cache || !FfmpegInstaller.Supported || (video != null && metadata != null)) yield break;
+            string target = FfmpegInstaller.Target;
+            if (!await FfmpegInstaller.VerifiedAsync(target, cancel).ConfigureAwait(false))
+            {
+                if (!install) yield break;
+                using HttpClient http = new();
+                await FfmpegInstaller.InstallAsync(target, http, cancel).ConfigureAwait(false);
+            }
+            yield return (target, "cache", null);
         }
     }
 
@@ -112,7 +131,11 @@ public static class FfmpegRuntime
                 if (!check.Encoders.Split('\n').Any(line => line.Split(' ', StringSplitOptions.RemoveEmptyEntries)
                     is [_, string codec, ..] && codec == encoder)) return null;
             }
-            lock (_checks) _checks[(file, name)] = check;
+            lock (_checks)
+            {
+                if (_checks.Count >= 64) _checks.Clear();
+                _checks[(file, name)] = check;
+            }
             return new(file, source, check.Version);
         }
         catch (OperationCanceledException) when (!cancel.IsCancellationRequested) { return null; }

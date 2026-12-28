@@ -8,7 +8,7 @@ public static class FfmpegLocator
 {
     /// <summary>The command to launch for <paramref name="tool"/> (<c>ffmpeg</c> or <c>ffprobe</c>): the full path inside
     /// <c>paths.ffmpegDir</c> when the tool is there, otherwise <paramref name="tool"/> itself, which the OS resolves on <c>PATH</c>.</summary>
-    public static string Resolve(string tool) => Resolve(tool, EngineKnobs.FfmpegDir.Value);
+    public static string Resolve(string tool) => Resolve(tool, EngineKnobs.FfmpegDir.HostValue);
 
     /// <summary>As <see cref="Resolve(string)"/> with the directory given (null or empty means <c>PATH</c> only).</summary>
     public static string Resolve(string tool, string? directory)
@@ -25,12 +25,19 @@ public static class FfmpegLocator
     }
 
     /// <summary>Only search fully qualified PATH entries, never the process working directory implicitly.</summary>
-    internal static IEnumerable<string> SearchPath(string tool, string? path)
+    internal static IEnumerable<string> Directories(string? path)
     {
         foreach (string entry in (path ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
         {
             string directory = entry.Trim().Trim('"');
-            if (!Path.IsPathFullyQualified(directory)) continue;
+            if (Path.IsPathFullyQualified(directory)) yield return directory;
+        }
+    }
+
+    internal static IEnumerable<string> SearchPath(string tool, string? path)
+    {
+        foreach (string directory in Directories(path))
+        {
             string candidate = Resolve(tool, directory);
             if (candidate != tool) yield return Path.GetFullPath(candidate);
         }

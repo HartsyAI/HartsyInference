@@ -122,11 +122,20 @@ public sealed class StreamingFrameWriter : IDisposable
     /// <exception cref="InvalidOperationException">No frame was added, or a frame could not be written.</exception>
     public VideoOutputWriter.Written Complete(AudioBuffer? audio, int fps)
     {
+        return VideoOutputWriter.Finish(FinalizeFrames(), audio, fps);
+    }
+
+    /// <summary>Completes queued writes and optionally provisions a host-approved muxer.</summary>
+    public Task<VideoOutputWriter.Written> CompleteAsync(AudioBuffer? audio, int fps, CancellationToken cancel = default) =>
+        VideoOutputWriter.FinishAsync(FinalizeFrames(), audio, fps, cancel);
+
+    private string FinalizeFrames()
+    {
         if (_outputDirectory is null)
             throw new InvalidOperationException("No frames were written.");
         CloseWriters();
         ThrowIfFailed();
-        return VideoOutputWriter.Finish(_outputDirectory, audio, fps);
+        return _outputDirectory;
     }
 
     /// <summary>Stops accepting frames and waits for the queued ones to reach disk. Safe to call after <see cref="Complete"/>.</summary>

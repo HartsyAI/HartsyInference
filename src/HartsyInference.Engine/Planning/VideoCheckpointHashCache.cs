@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Security;
 using System.Security.Cryptography;
 using System.Text;
-using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Vram;
 
@@ -255,18 +254,7 @@ internal static class VideoCheckpointHashCache
         string identity = VideoArtifactPath.Identity(canonicalPath);
         byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(identity));
         string fileName = Convert.ToHexString(digest).ToLowerInvariant() + ".sha256";
-        return Path.Combine(PersistentRoot(), "video-checkpoint-hashes", fileName);
-    }
-
-    private static string PersistentRoot()
-    {
-        string? configured = EngineKnobs.ModelCacheRoot.Value;
-        if (!string.IsNullOrWhiteSpace(configured))
-        {
-            return Path.GetFullPath(configured);
-        }
-        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        return Path.Combine(home, ".cache", "hartsyinference");
+        return Path.Combine(EngineCache.Resolve(Core.Configuration.EngineKnobs.ModelCacheRoot.Value), "video-checkpoint-hashes", fileName);
     }
 
     private static Lazy<Task<string>> Completed(string sha256) => new(

@@ -135,7 +135,7 @@ Image and video recipes provide model-specific defaults. The API exposes them th
 | **CPU** | No GPU dependency. |
 | **CUDA** | An NVIDIA GPU, compatible driver and CUDA userspace libraries. The shipped baseline targets sm_80; use Ampere or newer for CUDA runs. The CUDA Toolkit is not required. |
 | **Vulkan** | A compatible runtime and the features queried by the backend. AMD and Intel hardware validation remains open. |
-| **Video** | ffmpeg and ffprobe for video input and output. |
+| **Video** | [FFmpeg tools](docs/SETTINGS.md#video-tools) for video input and output. Windows x64 hosts can opt in to automatic installation. |
 
 The CUDA backend can download cuBLAS and cuDNN redistributables when needed. Configure their locations and automatic downloads in [settings](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md). For multiple devices, see [multi-GPU configuration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/MULTI_GPU.md).
 

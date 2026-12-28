@@ -1155,7 +1155,7 @@ public static class GenerationDispatch
             }
             frames = restored;
         }
-        GeneratedArtifact artifact = FrameArtifact(frames, outputDir, prompt, "video", soundtrack, generated.Fps ?? 24);
+        GeneratedArtifact artifact = await FrameArtifactAsync(frames, outputDir, prompt, "video", soundtrack, generated.Fps ?? 24, cancel).ConfigureAwait(false);
         if (generated.Execution is { } execution)
         {
             artifact.Meta["model_profile"] = execution.ProfileId;
@@ -1207,8 +1207,8 @@ public static class GenerationDispatch
         }
         // The RGB frames, the video and the orbit files go to disk before matting, so a matte failure keeps the orbit. The
         // soundtrack H3 generates with the frames is left out, as the upstream workflow leaves it out.
-        VideoOutputWriter.Written written = VideoOutputWriter.Write([.. frames.Select(f => f.Rgb)], frames[0].Width, frames[0].Height,
-            outputDir ?? RepoPaths.OutputRoot(), H3SplatOrbit.PresetId, audio: null, result.Generated.Fps ?? H3SplatOrbit.Fps);
+        VideoOutputWriter.Written written = await VideoOutputWriter.WriteAsync([.. frames.Select(f => f.Rgb)], frames[0].Width, frames[0].Height,
+            outputDir ?? RepoPaths.OutputRoot(), H3SplatOrbit.PresetId, audio: null, result.Generated.Fps ?? H3SplatOrbit.Fps, cancel).ConfigureAwait(false);
         H3SplatOrbit.WriteOrbitFiles(result, written.Directory);
         ConsoleStepProgress? matteProgress = quiet ? null : new ConsoleStepProgress("matte");
         try
@@ -1529,13 +1529,13 @@ public static class GenerationDispatch
                     throw new InvalidOperationException("The world pipeline produced no frames.");
                 }
                 long muxStart = WorldStageTimings.Start();
-                VideoOutputWriter.Written written = spool.Complete(null, plan.Fps);
+                VideoOutputWriter.Written written = await spool.CompleteAsync(null, plan.Fps, cancel).ConfigureAwait(false);
                 WorldStageTimings.Record(WorldStage.Mux, muxStart);
                 artifact = DescribeFrames(spool.Count, spool.Width, spool.Height, spool.FirstFrame!, written, null);
             }
             else
             {
-                artifact = FrameArtifact(frames, outputDir, slug, "world", null, plan.Fps);
+                artifact = await FrameArtifactAsync(frames, outputDir, slug, "world", null, plan.Fps, cancel).ConfigureAwait(false);
             }
             // The files are written; a window still playing its buffer stays open until it is closed. A Ctrl+C here keeps the files
             // and closes the window rather than reporting the run as cancelled.
@@ -1700,14 +1700,14 @@ public static class GenerationDispatch
         }
 
         string slug = Path.GetFileNameWithoutExtension(inputPath);
-        GeneratedArtifact artifact = FrameArtifact(frames, outputDir, slug, "restore", null,
-            (int)Math.Round(request.Fps ?? sourceFps));
+        GeneratedArtifact artifact = await FrameArtifactAsync(frames, outputDir, slug, "restore", null,
+            (int)Math.Round(request.Fps ?? sourceFps), cancel).ConfigureAwait(false);
         return artifact;
     }
 
     /// <summary>Writes a frame sequence to disk and describes it, previewing the first frame inline.</summary>
-    private static GeneratedArtifact FrameArtifact(IReadOnlyList<VideoFrame> frames, string? outputDir, string slug, string label,
-        AudioBuffer? audio = null, int fps = 24)
+    private static async Task<GeneratedArtifact> FrameArtifactAsync(IReadOnlyList<VideoFrame> frames, string? outputDir, string slug, string label,
+        AudioBuffer? audio, int fps, CancellationToken cancel)
     {
         if (frames.Count == 0)
         {
@@ -1720,8 +1720,8 @@ public static class GenerationDispatch
         {
             pixels[i] = frames[i].Rgb;
         }
-        VideoOutputWriter.Written written = VideoOutputWriter.Write(
-            pixels, width, height, outputDir ?? RepoPaths.OutputRoot(), slug, audio, fps);
+        VideoOutputWriter.Written written = await VideoOutputWriter.WriteAsync(
+            pixels, width, height, outputDir ?? RepoPaths.OutputRoot(), slug, audio, fps, cancel).ConfigureAwait(false);
         return DescribeFrames(frames.Count, width, height, frames[0].Rgb, written, audio);
     }
 

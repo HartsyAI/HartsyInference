@@ -11,7 +11,12 @@ public static class FfmpegMuxer
     /// <summary>Writes <paramref name="outputPath"/> from <c>frame_%04d.png</c> in <paramref name="frameDir"/>.
     /// Returns false (having logged) when ffmpeg is absent or fails — the frames on disk remain the source of
     /// truth, so a missing container is a degraded result, never a failed generation.</summary>
-    public static bool TryMux(string frameDir, int fps, string? audioWavPath, string outputPath, string ffmpegPath = "ffmpeg")
+    public static bool TryMux(string frameDir, int fps, string? audioWavPath, string outputPath, string ffmpegPath = "ffmpeg") =>
+        TryMuxAsync(frameDir, fps, audioWavPath, outputPath, ffmpegPath, default).GetAwaiter().GetResult();
+
+    /// <summary>Mux a numbered PNG sequence with optional audio and cancellable process cleanup.</summary>
+    public static async Task<bool> TryMuxAsync(string frameDir, int fps, string? audioWavPath, string outputPath,
+        string ffmpegPath, CancellationToken cancel)
     {
         List<string> args = ["-nostdin", "-v", "error", "-y", "-framerate", fps.ToString(CultureInfo.InvariantCulture),
             "-i", Path.Combine(frameDir, "frame_%04d.png")];
@@ -23,11 +28,11 @@ public static class FfmpegMuxer
         try
         {
             string binary = ffmpegPath == "ffmpeg" ? FfmpegLocator.Resolve("ffmpeg") : ffmpegPath;
-            FfmpegProcess.RunAsync(binary, args, default).GetAwaiter().GetResult();
+            await FfmpegProcess.RunAsync(binary, args, cancel).ConfigureAwait(false);
             Logs.Info($"Muxed {outputPath}{(hasAudio ? " (with audio)" : "")}");
             return true;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or InvalidDataException or ArgumentException)
         {
             Logs.Warning($"MP4 mux skipped (ffmpeg unavailable?) — PNG frames were written. {ex.Message}");
             return false;

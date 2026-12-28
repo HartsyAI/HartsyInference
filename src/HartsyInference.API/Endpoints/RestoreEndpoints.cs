@@ -40,7 +40,7 @@ public static class RestoreEndpoints
                 writer.TryWrite(SseHelpers.Event("complete", new
                 {
                     frames = frameCount,
-                    savedPath = PersistFrames(req, collected),
+                    savedPath = await PersistFramesAsync(req, collected, ct).ConfigureAwait(false),
                 }, jsonOptions));
             }, ct);
         });
@@ -69,7 +69,7 @@ public static class RestoreEndpoints
                     }
                     return collected;
                 }, ct);
-                return Results.Ok(new { frames, savedPath = PersistFrames(req, raw) });
+                return Results.Ok(new { frames, savedPath = await PersistFramesAsync(req, raw, ct).ConfigureAwait(false) });
             }
             catch (Exception ex)
             {
@@ -79,7 +79,7 @@ public static class RestoreEndpoints
     }
 
     /// <summary>Writes a restored frame sequence into a numbered directory under the output root, matching the CLI's layout. Null when the request opted out, nothing was produced, or the write failed.</summary>
-    private static string? PersistFrames(NativeRestoreRequest req, IReadOnlyList<VideoFrame> frames)
+    private static async Task<string?> PersistFramesAsync(NativeRestoreRequest req, IReadOnlyList<VideoFrame> frames, CancellationToken cancel)
     {
         if (req.Save == false || frames.Count == 0)
             return null;
@@ -88,9 +88,9 @@ public static class RestoreEndpoints
             byte[][] rgb = new byte[frames.Count][];
             for (int i = 0; i < frames.Count; i++)
                 rgb[i] = frames[i].Rgb;
-            return VideoOutputWriter.Write(rgb, frames[0].Width, frames[0].Height,
+            return (await VideoOutputWriter.WriteAsync(rgb, frames[0].Width, frames[0].Height,
                 OutputWriter.ResolveDir(req.OutputDir), "restored", audio: null,
-                req.Request.Fps is { } f ? (int)Math.Round(f) : 24).Directory;
+                req.Request.Fps is { } f ? (int)Math.Round(f) : 24, cancel).ConfigureAwait(false)).Directory;
         }
         catch (Exception ex)
         {
