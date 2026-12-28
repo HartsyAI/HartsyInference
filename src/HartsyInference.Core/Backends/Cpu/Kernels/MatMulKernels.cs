@@ -12,6 +12,7 @@ public static class MatMulKernels
     // static method-group conversion, but the language permits that rather than requiring it.
     // VoiceFrontendAllocationTests is what checks the whole path allocates nothing.
     private static readonly unsafe Action<int, LinearTiles> LinearTileBody = LinearTile;
+    private static readonly unsafe Action<int, LinearTiles> LinearPairBody = LinearRowPairs;
 
     /// <summary>Performs 2D general matrix multiplication: output[M,N] = a[M,K] @ b[K,N]. Uses a tiled approach with AVX2 vectorization for the inner accumulation loop. Both input matrices are expected in row-major layout.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -162,8 +163,9 @@ public static class MatMulKernels
             // projection running on a single core.
             int iTiles = (M + TileSize - 1) / TileSize;
             int jTiles = (N + TileSize - 1) / TileSize;
+            bool pairs = Avx2.IsSupported && M >= 2 && K % TileSize == 0 && N % 4 == 0;
             CpuParallel.For(iTiles * jTiles, (long)M * N * K, new LinearTiles(pIn, pW, pOut, M, N, K, jTiles),
-                LinearTileBody);
+                pairs ? LinearPairBody : LinearTileBody);
 
             if (b is not null)
             {
@@ -198,14 +200,6 @@ public static class MatMulKernels
         int iEnd = Math.Min(ii + TileSize, M);
         int jj = tile % jTiles * TileSize;
         int jEnd = Math.Min(jj + TileSize, N);
-
-        if (Avx2.IsSupported && K % TileSize == 0 && (jEnd - jj) % 4 == 0 && iEnd - ii >= 2)
-        {
-            int pairedEnd = iEnd - ((iEnd - ii) & 1);
-            LinearRowPairs(s, ii, pairedEnd, jj, jEnd);
-            if (pairedEnd == iEnd) return;
-            ii = pairedEnd;
-        }
 
         for (int kk = 0; kk < K; kk += TileSize)
         {
@@ -289,9 +283,13 @@ public static class MatMulKernels
 
     // Share four weight vectors between two input rows. Keep the same 32-term partial sums as LinearTile.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static unsafe void LinearRowPairs(LinearTiles tile, int firstRow, int endRow, int firstColumn, int endColumn)
+    private static unsafe void LinearRowPairs(int index, LinearTiles tile)
     {
         const int GroupSize = 8 * TileSize;
+        int firstRow = index / tile.JTiles * TileSize;
+        int endRow = Math.Min(firstRow + TileSize, tile.M);
+        int firstColumn = index % tile.JTiles * TileSize;
+        int endColumn = Math.Min(firstColumn + TileSize, tile.N);
         int width = tile.K;
         for (int start = 0; start < width;)
         {
@@ -305,9 +303,11 @@ public static class MatMulKernels
                 for (int i = firstRow; i < endRow; i += 2)
                 {
                     float* row0 = tile.Input + (long)i * width;
-                    float* row1 = row0 + width;
+                    // An unpaired final row occupies both lanes and is stored once.
+                    bool paired = i + 1 < endRow;
+                    float* row1 = paired ? row0 + width : row0;
                     float* output0 = tile.Output + (long)i * tile.N + j;
-                    float* output1 = output0 + tile.N;
+                    float* output1 = paired ? output0 + tile.N : output0;
                     Vector128<float> sum0 = Sse.LoadVector128(output0);
                     Vector128<float> sum1 = Sse.LoadVector128(output1);
                     for (int k = start; k < stop; k += TileSize)
@@ -335,7 +335,7 @@ public static class MatMulKernels
                         sum1 = Sse.Add(sum1, HorizontalSums(b0, b1, b2, b3));
                     }
                     Sse.Store(output0, sum0);
-                    Sse.Store(output1, sum1);
+                    if (paired) Sse.Store(output1, sum1);
                 }
             }
             start = stop;
