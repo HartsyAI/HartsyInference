@@ -47,29 +47,31 @@ public sealed class LoopedLanguageModel : IDisposable
     /// <summary>Loads the GGUF at <paramref name="path"/>; the dtype options mean what they mean for <see cref="GgufLanguageModel.Load"/>.</summary>
     public static LoopedLanguageModel Load(string path, bool lowVramQuant = false, bool dequantizeToF32 = false, IReadOnlySet<DType>? keepQuantized = null)
     {
+        HashSet<Tensor> converted = new(ReferenceEqualityComparer.Instance);
         GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(path);
         try
         {
             if (!IsLoopedArchitecture(handle.Architecture))
                 throw new NotSupportedException($"'{handle.Architecture}' is not a looped architecture; load it via GgufLanguageModel.");
-            Dictionary<string, Tensor> weights = GgufLanguageModel.RelabelAndWidenWeights(handle, dequantizeToF32, keepQuantized);
+            Dictionary<string, Tensor> weights = GgufLanguageModel.RelabelAndWidenWeights(handle, dequantizeToF32, keepQuantized, converted);
             LoopedTransformerConfig config = LoopedConfigFactory.FromGguf(handle.Metadata, weights, lowVramQuant);
             LoopedTransformer transformer = new(config);
             try
             {
                 transformer.LoadWeights(weights, "model");
+                ILlmTokenizer tokenizer = GgufLanguageModel.BuildTokenizer(handle.Metadata);
+                IChatTemplate template = GgufLanguageModel.BuildTemplate(handle.Metadata, tokenizer);
+                return new LoopedLanguageModel(handle, config, transformer, tokenizer, template);
             }
             catch
             {
                 transformer.Dispose();
                 throw;
             }
-            ILlmTokenizer tokenizer = GgufLanguageModel.BuildTokenizer(handle.Metadata);
-            IChatTemplate template = GgufLanguageModel.BuildTemplate(handle.Metadata, tokenizer);
-            return new LoopedLanguageModel(handle, config, transformer, tokenizer, template);
         }
         catch
         {
+            foreach (Tensor tensor in converted) tensor.Dispose();
             handle.Dispose();
             throw;
         }
