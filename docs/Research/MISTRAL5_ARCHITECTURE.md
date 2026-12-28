@@ -71,7 +71,7 @@ Nano slot 5's original NoPE MQA and sparse-indexer projection weights ran on CPU
 The fixture reduces top-k to two so the last token excludes itself. PyTorch picked [0], [0,1], [0,1].
 The maximum error over 9,216 C# output values was 2.682e-7. A dense-causal negative control differed by
 0.12027. Three incremental calls and a three-token call produced the same output bits. The reference uses
-the 128-wide FP8 indexer round trip and a contiguous F32 main K/V cache. The official FP8 main cache is still open.
+the 128-wide FP8 indexer round trip. This baseline used contiguous F32 for the main K/V cache.
 C# first inference was 180.38 ms with 151.23/313.79 ms warm median/p95. PyTorch first was 71.15 ms and warm
 38.74/66.00 ms with pre-expanded weights. Process peak was 179.7 MiB.
 
@@ -93,6 +93,17 @@ checkpoint. It chose token 232 with an absolute log-probability error of 7.90e-7
 The 101-call test used two-token prefill chunks and checked that every request produced the same token.
 First request took 99.73 ms and warm median/p95 took 0.56/0.71 ms.
 
-The engine text-service entry point, image tower, native FP8 main cache and the embedded MTP drafter
-remain open. The trained Flash GDP mixer still needs parity on Flash weights. Neither release is
-advertised as runnable.
+Both checkpoint configurations request the same packed FP8 main K/V layout. Each row holds 512 E4M3
+codes and four F32 power-of-two scales. The Nano slot 5 subset above also ran with native 528-byte rows.
+It matched all 9,216 reference outputs to 1.937e-7, kept the same top-k choices and was bit-identical
+across batch and incremental calls. C# first call was 175.35 ms with 94.81/133.15 ms median/p95. The
+PyTorch F32 reference projected with pre-expanded weights, then narrowed K/V to BF16 before FP8 cache
+conversion. It took 27.30 ms first and 13.25/15.14 ms warm. These are CPU component timings.
+
+Flash's original slot 0 GDP mixer matched all 16,896 C# outputs to the PyTorch F32 reference within
+9.78e-9 (4.04e-7 relative L2). Prefill and incremental output were bit-identical. The input triggered
+four instances of Flash's -20 log-decay floor. First call took 109.17 ms and warm repeats took
+39.92/50.33 ms median/p95. PyTorch took 89.66 ms first and 89.39/94.74 ms warm.
+
+The engine text-service entry point, image tower and embedded MTP drafter remain open. Neither full
+release is advertised as runnable.

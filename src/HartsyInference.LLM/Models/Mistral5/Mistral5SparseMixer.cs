@@ -6,14 +6,16 @@ using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.LLM.Models.Mistral5;
 
-/// <summary>CPU reference for NoPE indexed MQA with a bounded contiguous F32 key and value cache.</summary>
+/// <summary>CPU reference for NoPE indexed MQA with bounded native FP8 or F32 key and value storage.</summary>
 public sealed class Mistral5SparseMixer : IDisposable
 {
     private readonly IBackend _backend;
     private readonly Mistral5Config _config;
     private readonly List<IDisposable> _owned = [];
     private readonly Mistral5Projection _q, _k, _v, _out, _indexQ, _indexK, _indexWeight;
-    private readonly Tensor _queryNorm, _queryBias, _keyNorm, _keyBias, _keyCache, _valueCache, _indexCache;
+    private readonly Tensor _queryNorm, _queryBias, _keyNorm, _keyBias, _indexCache;
+    private readonly Tensor? _keyCache, _valueCache;
+    private readonly Mistral5Fp8KvCache? _fp8Cache;
     private readonly int _capacity;
     private int _position;
     private bool _disposed;
@@ -37,6 +39,9 @@ public sealed class Mistral5SparseMixer : IDisposable
         if (_config.IndexUsesFp8 && _config.IndexHeadSize % 128 != 0)
             throw new InvalidDataException("Mistral 5 indexer FP8 requires one scale per 128 elements.");
 
+        if (_config.KeyValueUsesFp8 && (_config.KvHeads != 1 || _config.AttentionHeadSize != Mistral5Fp8KvCache.HeadSize))
+            throw new InvalidDataException("Mistral 5 FP8 cache requires a single 256-wide key/value head.");
+
         _capacity = capacity;
         int model = _config.HiddenSize, head = _config.AttentionHeadSize;
         int qColumns = checked(_config.AttentionHeads * head), kvColumns = checked(_config.KvHeads * head);
@@ -55,8 +60,15 @@ public sealed class Mistral5SparseMixer : IDisposable
             _queryBias = LoadNorm(checkpoint, p + "indexer.q_input_norm.bias", model);
             _keyNorm = LoadNorm(checkpoint, p + "indexer.k_norm.weight", id);
             _keyBias = LoadNorm(checkpoint, p + "indexer.k_norm.bias", id);
-            _keyCache = Own(new Tensor(new TensorShape(capacity, kvColumns), DType.F32));
-            _valueCache = Own(new Tensor(new TensorShape(capacity, kvColumns), DType.F32));
+            if (_config.KeyValueUsesFp8)
+            {
+                _fp8Cache = Own(new Mistral5Fp8KvCache(capacity));
+            }
+            else
+            {
+                _keyCache = Own(new Tensor(new TensorShape(capacity, kvColumns), DType.F32));
+                _valueCache = Own(new Tensor(new TensorShape(capacity, kvColumns), DType.F32));
+            }
             _indexCache = Own(new Tensor(new TensorShape(capacity, id), DType.F32));
         }
         catch
@@ -90,12 +102,9 @@ public sealed class Mistral5SparseMixer : IDisposable
         using Tensor indexQ = new(new TensorShape(tokens, indexHeads * indexDim), DType.F32);
         using Tensor headWeights = new(new TensorShape(tokens, indexHeads), DType.F32);
         using Tensor result = new(q.Shape, DType.F32);
-        using Tensor keyDest = _keyCache.SliceRows(_position, tokens);
-        using Tensor valueDest = _valueCache.SliceRows(_position, tokens);
         using Tensor indexDest = _indexCache.SliceRows(_position, tokens);
         _q.Forward(_backend, q, input);
-        _k.Forward(_backend, keyDest, input);
-        _v.Forward(_backend, valueDest, input);
+        AppendKeyValues(input, tokens, dim * _config.KvHeads);
         _backend.LayerNorm(scoresInput, input, _queryNorm, _queryBias, _config.IndexNormEpsilon);
         _indexQ.Forward(_backend, indexQ, scoresInput);
         _indexWeight.Forward(_backend, headWeights, input);
@@ -125,10 +134,7 @@ public sealed class Mistral5SparseMixer : IDisposable
         using Tensor values = new(keys.Shape, DType.F32);
         if (top == keyCount)
         {
-            using Tensor keyPrefix = _keyCache.SliceRows(0, keyCount);
-            using Tensor valuePrefix = _valueCache.SliceRows(0, keyCount);
-            _backend.CopyTo(keys, keyPrefix);
-            _backend.CopyTo(values, valuePrefix);
+            GatherKeyValues(keys, values, indices: null, keyCount);
         }
         else
         {
@@ -141,8 +147,7 @@ public sealed class Mistral5SparseMixer : IDisposable
             LatentSource index = new(LatentEncoding.F32, _indexCache, null, keyCount, id);
             _backend.IndexerScores(scores, q, index, headWeights, limits, null, 1f / MathF.Sqrt(ih * id));
             _backend.SparseTopK(indices, scores, limits, top, 0);
-            _backend.GatherRows(keys, _keyCache, indices);
-            _backend.GatherRows(values, _valueCache, indices);
+            GatherKeyValues(keys, values, indices, keyCount);
         }
 
         int heads = _config.AttentionHeads;
@@ -154,6 +159,36 @@ public sealed class Mistral5SparseMixer : IDisposable
             Value = AttentionOperand.TokenMajor(values, kvHeads, dim),
             Scale = 1f / MathF.Sqrt(dim),
         });
+    }
+
+    private void AppendKeyValues(Tensor input, int tokens, int columns)
+    {
+        TensorShape shape = new(tokens, columns);
+        using Tensor keys = _fp8Cache is null ? _keyCache!.SliceRows(_position, tokens) : new(shape, DType.F32);
+        using Tensor values = _fp8Cache is null ? _valueCache!.SliceRows(_position, tokens) : new(shape, DType.F32);
+        _k.Forward(_backend, keys, input);
+        _v.Forward(_backend, values, input);
+        _fp8Cache?.Append(_position, keys, values);
+    }
+
+    private void GatherKeyValues(Tensor keys, Tensor values, Tensor? indices, int keyCount)
+    {
+        if (_fp8Cache is not null)
+        {
+            _fp8Cache.Gather(keys, values, indices is null ? [] : indices.AsReadOnlySpan<int>());
+        }
+        else if (indices is not null)
+        {
+            _backend.GatherRows(keys, _keyCache!, indices);
+            _backend.GatherRows(values, _valueCache!, indices);
+        }
+        else
+        {
+            using Tensor keyPrefix = _keyCache!.SliceRows(0, keyCount);
+            using Tensor valuePrefix = _valueCache!.SliceRows(0, keyCount);
+            _backend.CopyTo(keys, keyPrefix);
+            _backend.CopyTo(values, valuePrefix);
+        }
     }
 
     private static void RoundTripIndexer(Span<float> values)

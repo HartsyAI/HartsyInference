@@ -32,6 +32,8 @@ public sealed record Mistral5Config
     public required float IndexNormEpsilon { get; init; }
     /// <summary>Whether the sparse indexer round-trips Q and K through FP8.</summary>
     public required bool IndexUsesFp8 { get; init; }
+    /// <summary>Whether sparse attention stores the main key and value cache as packed FP8 rows.</summary>
+    public bool KeyValueUsesFp8 { get; init; }
     /// <summary>Query heads in the gated DeltaProduct mixer.</summary>
     public required int DeltaQueryHeads { get; init; }
     /// <summary>Value heads in the gated DeltaProduct mixer.</summary>
@@ -129,6 +131,7 @@ public sealed record Mistral5Config
             IndexTopK = Positive(sparse, "topk"),
             IndexNormEpsilon = sparse.TryGetProperty("norm_eps", out JsonElement indexEps) ? Finite(indexEps, "norm_eps") : 1e-6f,
             IndexUsesFp8 = !sparse.TryGetProperty("fp8_indexer", out JsonElement indexFp8) || indexFp8.GetBoolean(),
+            KeyValueUsesFp8 = sparse.TryGetProperty("fp8_kv_cache", out JsonElement cacheFp8) && cacheFp8.GetBoolean(),
             DeltaQueryHeads = Positive(delta, "n_qk_heads"),
             DeltaValueHeads = Positive(delta, "n_v_heads"),
             DeltaQueryHeadSize = Positive(delta, "qk_head_dim"),

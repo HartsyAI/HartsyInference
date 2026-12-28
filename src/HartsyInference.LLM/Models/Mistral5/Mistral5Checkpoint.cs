@@ -76,15 +76,16 @@ public sealed class Mistral5Checkpoint : IDisposable
                     long history = (Config.DeltaConvolutionSize - 1L)
                         * ((long)Config.DeltaQueryHeads * Config.DeltaQueryHeadSize * (1 + Config.DeltaUpdates)
                             + (long)Config.DeltaValueHeads * Config.DeltaValueHeadSize * Config.DeltaUpdates);
-                    cache += recurrence + history;
+                    cache += (recurrence + history) * sizeof(float);
                 }
                 else
                 {
-                    cache += capacity * (2L * Config.KvHeads * Config.AttentionHeadSize + Config.IndexHeadSize);
+                    long kvRowBytes = Config.KeyValueUsesFp8 ? Mistral5Fp8KvCache.RowBytes : 2L * Config.KvHeads * Config.AttentionHeadSize * sizeof(float);
+                    cache += capacity * (kvRowBytes + (long)Config.IndexHeadSize * sizeof(float));
                 }
             }
 
-            return cache * sizeof(float);
+            return cache;
         }
     }
 
