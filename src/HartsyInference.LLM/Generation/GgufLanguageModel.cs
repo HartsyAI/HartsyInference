@@ -277,7 +277,7 @@ public sealed class GgufLanguageModel : IDisposable
                 stacks = [];
             (Dictionary<string, Tensor> weights, TransformerConfig config) = PrepareWeights(handle, lowVramQuant, dequantizeToF32, keepQuantized, stacks, converted);
             transformer = new(config, skipProjectionFusion);
-            transformer.LoadWeights(weights, "model");
+            transformer.LoadWeightsCore(weights, "model", lmHeadKey: null, rollback: converted);
 
             ILlmTokenizer tokenizer = BuildTokenizer(handle.Metadata);
             IChatTemplate template = BuildTemplate(handle.Metadata, tokenizer);

@@ -465,7 +465,7 @@ public sealed class CpuReplacementTests
         public TextDeviceSlot Slot { get; } = new();
 
         public Fixture(bool separateHead, bool allFloat, string extension = ".gguf", bool granite = false, bool tools = false,
-            bool checkpointOnly = false)
+            bool checkpointOnly = false, bool omitTokenizer = false)
         {
             Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"hartsy-{Guid.NewGuid():N}{extension}");
             Slot.Lock.Wait();
@@ -492,7 +492,7 @@ public sealed class CpuReplacementTests
                     if (tools)
                         writer.SetMetadata("tokenizer.chat_template", "{% for tool in tools %}{{ tool.function.description }}{% endfor %}");
                     writer.SetMetadata("tokenizer.ggml.model", "gpt2");
-                    writer.SetMetadata("tokenizer.ggml.tokens", tokens);
+                    if (!omitTokenizer) writer.SetMetadata("tokenizer.ggml.tokens", tokens);
                     writer.SetMetadata("tokenizer.ggml.merges", new[] { "h i" });
                     void Add(string key, DType type, params long[] shape)
                     {

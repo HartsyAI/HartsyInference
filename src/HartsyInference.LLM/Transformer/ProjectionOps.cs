@@ -57,27 +57,50 @@ internal static class ProjectionOps
         return true;
     }
 
+    /// <summary>Check both the element count and byte count before tensor construction or native row offsets.</summary>
+    internal static long CheckedStorageBytes(DType dtype, long rows, long columns)
+    {
+        long elements = checked(rows * columns);
+        return checked(elements / dtype.BlockElementCount * (dtype.IsQuantized ? dtype.BlockByteSize : dtype.SizeInBytes));
+    }
+
     /// <summary>Concatenates weight (<c>[N,K]</c>) or bias (<c>[N]</c>) tensors along dim 0 (output rows) via a plain byte-level copy — correct for any dtype, including block-quantized formats, since a GGUF/our quant block never spans two output rows. Load-time only, used to fuse separate Q/K/V or gate/up projections into a single larger GEMV dispatch. All parts must share dtype and (for 2D) K.</summary>
     public static unsafe Tensor ConcatRows(params Tensor[] parts)
     {
+        if (parts.Length == 0) throw new ArgumentException("Expected at least one projection.", nameof(parts));
         DType dt = parts[0].DType;
-        long elementsPerRow = parts[0].ElementCount / parts[0].Shape[0];
+        int rank = parts[0].Shape.Rank;
+        long columns = rank == 2 ? parts[0].Shape[1] : 1;
         long totalRows = 0;
-        foreach (Tensor p in parts) totalRows += p.Shape[0];
-        TensorShape outShape = parts[0].Shape.Rank == 1 ? new TensorShape(totalRows)
-            : new TensorShape(totalRows, parts[0].Shape[1]);
-        Tensor result = new(outShape, dt);
-        long rowBytes = dt.ComputeByteCount(elementsPerRow);
-        byte* dst = (byte*)result.DataPointer;
-        long offset = 0;
         foreach (Tensor p in parts)
         {
-            byte* src = (byte*)p.DataPointer;
-            long bytes = p.Shape[0] * rowBytes;
-            Buffer.MemoryCopy(src, dst + offset, bytes, bytes);
-            offset += bytes;
+            if (rank is not (1 or 2) || p.Shape.Rank != rank || p.Shape[0] <= 0 || columns <= 0
+                || (rank == 2 && p.Shape[1] != columns) || p.DType != dt)
+                throw new ArgumentException($"Cannot fuse {p.DType} {p.Shape} with {dt} {parts[0].Shape}.", nameof(parts));
+            totalRows = checked(totalRows + p.Shape[0]);
         }
-        return result;
+        long totalBytes = CheckedStorageBytes(dt, totalRows, columns);
+        long rowBytes = dt.ComputeByteCount(columns); // Each quantized row must hold whole blocks.
+        TensorShape outShape = rank == 1 ? new TensorShape(totalRows) : new TensorShape(totalRows, columns);
+        Tensor result = new(outShape, dt);
+        try
+        {
+            byte* dst = (byte*)result.DataPointer;
+            long offset = 0;
+            foreach (Tensor p in parts)
+            {
+                byte* src = (byte*)p.DataPointer;
+                long bytes = p.Shape[0] * rowBytes;
+                Buffer.MemoryCopy(src, dst + offset, totalBytes - offset, bytes);
+                offset += bytes;
+            }
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Uploads <paramref name="source"/> once via a cheap, backend-agnostic <c>Scale(_, _, 1f)</c> identity op and returns the resident

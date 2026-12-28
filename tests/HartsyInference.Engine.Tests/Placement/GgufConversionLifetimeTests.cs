@@ -2,6 +2,7 @@ using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Tests.PlacementChecks;
 using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 
 namespace HartsyInference.Engine.Tests.Placement;
@@ -56,13 +57,73 @@ public sealed class GgufConversionLifetimeTests
         probe.AssertReleased();
     }
 
+    [Fact]
+    public void MissingFinalNormReleasesEmbeddingWidenedAfterCheckpointPreparation()
+    {
+        using Fixture fixture = new(96, packedEmbedding: true);
+        using Conversions probe = new();
+        KeyNotFoundException error = Assert.Throws<KeyNotFoundException>(() => GgufLanguageModel.Load(fixture.Path));
+        Assert.Contains("model.norm.weight", error.Message);
+        probe.AssertReleased(); // The split parent and the host-only F32 embedding.
+    }
+
+    [Fact]
+    public void TokenizerFailureReleasesBothFusedProjections()
+    {
+        using CpuReplacementTests.Fixture fixture = new(false, true, checkpointOnly: true, omitTokenizer: true);
+        using Conversions probe = new();
+        NotSupportedException error = Assert.Throws<NotSupportedException>(() => GgufLanguageModel.Load(fixture.Path));
+        Assert.Contains("tokenizer.ggml.tokens", error.Message);
+        probe.AssertReleased();
+    }
+
+    [Fact]
+    public void GateUpFailureReleasesFusedQkv()
+    {
+        using CpuReplacementTests.Fixture fixture = new(false, true, checkpointOnly: true);
+        using Conversions probe = new(failAt: 2);
+        OutOfMemoryException error = Assert.Throws<OutOfMemoryException>(() => GgufLanguageModel.Load(fixture.Path));
+        Assert.Same(probe.Failure, error);
+        probe.AssertReleased();
+    }
+
+    [Fact]
+    public void FailedSourceReadReleasesHalfCopiedProjectionAndPreservesInputs()
+    {
+        using Tensor first = new(new TensorShape(2, 32), DType.F32);
+        using Tensor second = new(new TensorShape(2, 32), DType.F32);
+        first.AsSpan<float>()[0] = 17f;
+        using Conversions probe = new(failAt: 2);
+        OutOfMemoryException error = Assert.Throws<OutOfMemoryException>(() => ProjectionOps.ConcatRows(first, second));
+        Assert.Same(probe.Failure, error);
+        probe.AssertReleased();
+        Assert.Equal(17f, first.AsReadOnlySpan<float>()[0]);
+        Assert.Equal(64, second.AsSpan<float>().Length);
+    }
+
+    [Fact]
+    public void IncompatibleProjectionsFailBeforeMaterialization()
+    {
+        using Tensor weight = new(new TensorShape(2, 32), DType.F32);
+        using Tensor narrow = new(new TensorShape(2, 16), DType.F32);
+        using Tensor bias = new(new TensorShape(2), DType.F32);
+        using Tensor half = new(weight.Shape, DType.F16);
+        using Tensor huge = new(new TensorShape(long.MaxValue / 128, 32), DType.F32);
+        using Conversions probe = new(failAt: 1);
+        Assert.Throws<ArgumentException>(() => ProjectionOps.ConcatRows(weight, narrow));
+        Assert.Throws<ArgumentException>(() => ProjectionOps.ConcatRows(weight, bias));
+        Assert.Throws<ArgumentException>(() => ProjectionOps.ConcatRows(weight, half));
+        Assert.Throws<OverflowException>(() => ProjectionOps.ConcatRows(weight, huge));
+        probe.AssertReleased(0);
+    }
+
     private sealed class Fixture : IDisposable
     {
         internal string Path { get; } = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"{Guid.NewGuid():N}.gguf");
 
-        internal Fixture(int rows)
+        internal Fixture(int rows, bool packedEmbedding = false)
         {
-            using Tensor embed = new(new TensorShape(257, 32), DType.Q4_1);
+            using Tensor embed = new(new TensorShape(257, 32), packedEmbedding ? DType.Q8_0 : DType.Q4_1);
             using Tensor projection = new(new TensorShape(rows, 32), DType.Q4_1);
             using GgufWriter writer = new(Path);
             writer.SetMetadata("general.architecture", "phi3");
@@ -107,9 +168,9 @@ public sealed class GgufConversionLifetimeTests
 
         public override void OnDisposed(Tensor tensor, bool alreadyDisposed) { }
 
-        internal void AssertReleased()
+        internal void AssertReleased(int expectedAttempts = 2)
         {
-            Assert.Equal(2, _attempts.Count);
+            Assert.Equal(expectedAttempts, _attempts.Count);
             Assert.Equal(0, LiveBytes);
         }
 

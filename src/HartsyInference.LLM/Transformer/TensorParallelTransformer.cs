@@ -520,8 +520,7 @@ public sealed unsafe class TensorParallelTransformer : IDisposable
         if ((w.Shape.Rank != 2 && !(allowVector && w.Shape.Rank == 1)) || w.Shape[0] <= 0 || columns <= 0)
             throw new ArgumentException($"{name}: unsupported tensor-parallel slice shape {w.Shape}.", nameof(w));
         // TensorShape's product is unchecked. Bound the whole source before computing native offsets.
-        long elements = checked(w.Shape[0] * columns);
-        _ = checked(elements / w.DType.BlockElementCount * (w.DType.IsQuantized ? w.DType.BlockByteSize : w.DType.SizeInBytes));
+        _ = ProjectionOps.CheckedStorageBytes(w.DType, w.Shape[0], columns);
     }
 
     /// <summary>Rank's F32 slice of a per-output-row bias vector (Q/K/V bias rows split with their heads).</summary>
