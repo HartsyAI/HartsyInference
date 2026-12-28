@@ -13,7 +13,9 @@ public sealed class Ling33FlashDenseLayer : IDisposable
 {
     private readonly List<Tensor> _owned = [];
     private readonly KdaWeights _attention;
-    private readonly Tensor _inputNorm, _postNorm, _gate, _up, _down;
+    private readonly Tensor _inputNorm, _postNorm;
+    private readonly Tensor? _gate, _up, _down;
+    private readonly Ling33FlashExperts? _experts;
     private readonly int _intermediate;
     private readonly float _epsilon;
     private bool _disposed;
@@ -24,6 +26,12 @@ public sealed class Ling33FlashDenseLayer : IDisposable
     /// <summary>Materializes a single dense layer from the original model root config and native HF tensor names.
     /// The checkpoint may be disposed after construction. Sparse FFNs and MLA are rejected before reading any weights.</summary>
     public Ling33FlashDenseLayer(HfQuantCheckpoint checkpoint, JsonElement config, int layerIndex)
+        : this(checkpoint, config, layerIndex, allowExperts: false)
+    {
+    }
+
+    /// <summary>All KDA layers use the same attention. The text decoder supplies a streamed FFN after the dense prefix.</summary>
+    internal Ling33FlashDenseLayer(HfQuantCheckpoint checkpoint, JsonElement config, int layerIndex, bool allowExperts)
     {
         ArgumentNullException.ThrowIfNull(checkpoint);
         HfConfigFields root = new(config, "config", "Ling-3.3-flash");
@@ -35,7 +43,8 @@ public sealed class Ling33FlashDenseLayer : IDisposable
             throw new InvalidDataException("Ling-3.3-flash requires one KDA or MLA marker per layer.");
         if ((uint)layerIndex >= kinds.Length)
             throw new ArgumentOutOfRangeException(nameof(layerIndex));
-        if (kinds[layerIndex] != 1 || layerIndex >= text.Int("first_k_dense_replace"))
+        bool sparse = layerIndex >= text.Int("first_k_dense_replace");
+        if (kinds[layerIndex] != 1 || (sparse && !allowExperts))
             throw new NotSupportedException($"Ling-3.3-flash layer {layerIndex} is not a dense KDA layer.");
         if (!text.Bool("no_kda_lora", false) || !text.Bool("kda_safe_gate", false)
             || text.Bool("use_attention_residual", false) || text.Bool("use_power_adaptive_activation", false)
@@ -58,9 +67,16 @@ public sealed class Ling33FlashDenseLayer : IDisposable
             _inputNorm = Own(Read("input_layernorm.weight", new(hidden)));
             _postNorm = Own(Read("post_attention_layernorm.weight", new(hidden)));
             _attention = LoadAttention();
-            _gate = Own(Read("mlp.gate_proj.weight", new(_intermediate, hidden)));
-            _up = Own(Read("mlp.up_proj.weight", new(_intermediate, hidden)));
-            _down = Own(Read("mlp.down_proj.weight", new(hidden, _intermediate)));
+            if (sparse)
+            {
+                _experts = new Ling33FlashExperts(checkpoint, config, layerIndex);
+            }
+            else
+            {
+                _gate = Own(Read("mlp.gate_proj.weight", new(_intermediate, hidden)));
+                _up = Own(Read("mlp.up_proj.weight", new(_intermediate, hidden)));
+                _down = Own(Read("mlp.down_proj.weight", new(hidden, _intermediate)));
+            }
         }
         catch
         {
@@ -139,8 +155,15 @@ public sealed class Ling33FlashDenseLayer : IDisposable
 
         TensorShape batched = new(1, input.Shape[0], Settings.Hidden);
         using Tensor rows = normalized.Reshape(batched);
+        if (_experts is not null)
+        {
+            using Tensor mixed = _experts.Forward(backend, rows);
+            using Tensor unbatched = mixed.Reshape(input.Shape);
+            backend.Add(output, residual, unbatched);
+            return;
+        }
         using Tensor result = delta.Reshape(batched);
-        DenseGluFfn.Apply(backend, rows, _gate, _up, _down, result, _intermediate, ActivationKind.Silu, 0f, 0f);
+        DenseGluFfn.Apply(backend, rows, _gate!, _up!, _down!, result, _intermediate, ActivationKind.Silu, 0f, 0f);
         backend.Add(output, residual, delta);
     }
 
@@ -155,6 +178,7 @@ public sealed class Ling33FlashDenseLayer : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _experts?.Dispose();
         foreach (Tensor tensor in _owned) tensor.Dispose();
         _owned.Clear();
     }
