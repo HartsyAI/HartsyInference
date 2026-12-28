@@ -58,14 +58,23 @@ public static class TextPlacementProbe
         CudaRefusal(gpu) is string reason
             ? new TextPlacement(mode, false, [$"cuda:{gpu.Ordinal}"], 0, 0, gpu.FreeMemoryBytes, reason) : null;
 
-    /// <summary>Only Auto's candidate search may move on when a GPU cannot be probed. A selected primary must be visible.</summary>
-    internal static TextPlacement UnavailablePrimary(string key, TextPlacementMode mode, bool autoCandidate, string? detail, string? cpuRejection = null)
+    /// <summary>Forcing the executor leaves the primary automatic only within an explicit choice of CUDA devices.
+    /// Each candidate uses one device, even when multi-GPU execution is disabled.</summary>
+    internal static bool SearchesAllowedGpus(TextPlacementMode mode, MemoryPolicy? policy) =>
+        mode is TextPlacementMode.Gpu or TextPlacementMode.Offload
+        && policy is { AllowFallback: not false, PrimaryDevice: null, SplitMode: null, SplitRatios: null, Devices: { Count: > 1 } allowed }
+        && allowed.Count(static key => BackendFactory.Kind(key) == "cuda") > 1;
+
+    /// <summary>Only a device search may move on when a GPU cannot be probed. A selected primary must be visible.</summary>
+    internal static TextPlacement UnavailablePrimary(string key, TextPlacementMode mode, bool autoCandidate, string? detail,
+        string? cpuRejection = null, MemoryPolicy? policy = null)
     {
         string reason = $"CUDA device '{key}' was not found; no placement can be planned." +
             (detail is null ? string.Empty : $" {detail}");
         TextPlacement failed = IncludeCpuRejection(new TextPlacement(mode, false, [key], 0, 0, 0, reason)
             { TelemetryMissing = true }, cpuRejection);
-        if (!autoCandidate || mode != TextPlacementMode.Auto) throw new HartsyInferenceException(failed.Reason);
+        if (!autoCandidate || mode != TextPlacementMode.Auto && !SearchesAllowedGpus(mode, policy))
+            throw new HartsyInferenceException(failed.Reason);
         return failed;
     }
 
@@ -279,7 +288,7 @@ public static class TextPlacementProbe
         CudaContext.EnsureProvisioned();
         if (CudaTopology.ProbeDevice(primary) is not GpuTopologyInfo first)
             return UnavailablePrimary(deviceKey, mode, autoCandidate && !requireAllDevices && policy.PrimaryDevice is null,
-                CudaContext.LastUnavailableReason, request?.CpuRejection);
+                CudaContext.LastUnavailableReason, request?.CpuRejection, policy);
         if (UnsupportedPrimary(first, mode) is { } unsupported)
             return IncludeCpuRejection(unsupported, request?.CpuRejection);
         List<TextPlacementDevice> devices = [Read(first)];

@@ -13,7 +13,8 @@ namespace HartsyInference.Engine.Services;
 public sealed partial class TextService
 {
     /// <summary>Choose a slot before acquiring its lock. The lock holder rechecks the choice against live budgets before upload.</summary>
-    internal TextRequest ResolveAuto(string? path, TextRequest input, bool preview)
+    internal TextRequest ResolveAuto(string? path, TextRequest input, bool preview,
+        Func<string, TextRequest, TextPlacement>? forecast = null)
     {
         // A bare Auto requests the same search as an omitted selector. Keep auto:N pinned,
         // and preserve the original intent for the CPU fallback check on CPU-only machines.
@@ -34,16 +35,18 @@ public sealed partial class TextService
             throw new NotSupportedException(ExpertOffloadSetup.PrefetchRequirement);
         if (input.Device is not null || policy.PrimaryDevice is not null || device.Contains('+')
             || BackendFactory.HasExplicitOrdinal(_engine.RequestedBackend) || BackendFactory.Kind(device) != "cuda"
-            || _engine.Placement.TensorParallelDegree > 1
-            || TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value) != TextPlacementMode.Auto
-            || path is null)
+            || _engine.Placement.TensorParallelDegree > 1)
             return request;
+        TextPlacementMode mode = TextPlacementModes.Parse(request.Placement ?? EngineKnobs.TextPlacement.Value);
+        if (path is null || mode != TextPlacementMode.Auto && (_engine.Placement.ShardDevices.Count > 0
+            || !TextPlacementProbe.SearchesAllowedGpus(mode, policy))) return request;
         if (_engine.Placement.ShardDevices.Count > 1)
             return ResolveVisionShard(path, request, device, policy, preview);
         if (!IsGgufCheckpoint(path)) return request;
         string architecture = PeekArchitecture(path);
         bool hybrid = HybridMemoryProfile.Handles(architecture);
-        bool cpu = BackendFactory.Kind(_engine.RequestedBackend) == "auto" && policy.AllowsCpuCompute && policy.AllowsCpuFallback
+        bool cpu = mode == TextPlacementMode.Auto && BackendFactory.Kind(_engine.RequestedBackend) == "auto"
+            && policy.AllowsCpuCompute && policy.AllowsCpuFallback
             && policy.Prefetch != "on"
             && (HybridMemoryProfile.Handles(architecture, cpu: true) || CpuTransformerAdmission.Supports(architecture, path, request));
         if (!hybrid && SingleDeviceOnly(architecture))
@@ -79,13 +82,13 @@ public sealed partial class TextService
                 .OrderByDescending(static gpu => gpu.FreeMemoryBytes)
                 .ThenBy(static gpu => gpu.Ordinal).Select(static gpu => $"cuda:{gpu.Ordinal}");
         }
-        (string selected, TextPlacement best) = SelectAutoGpu(device, warm, Eligible,
-            key => AutoCandidate(key, path, request, policy));
+        TextPlacement Forecast(string key) => forecast?.Invoke(key, request) ?? AutoCandidate(key, path, request, policy);
+        (string selected, TextPlacement best) = SelectAutoGpu(device, warm, Eligible, Forecast);
         request = request with { AutoCandidates = best.AutoCandidates };
         if (best.Feasible || !cpu) return selected == device ? request : request with { Device = selected };
         try
         {
-            TextPlacement fallback = AutoCandidate("cpu", path, request, policy);
+            TextPlacement fallback = Forecast("cpu");
             if (!fallback.Feasible) return request with { CpuRejection = fallback.Reason };
         }
         catch (NotSupportedException unsupported)

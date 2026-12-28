@@ -28,7 +28,7 @@ For FastFrames-L on CPU, use `memory plan --modality video -m fastframes-l --mod
 
 Use `memory plan --verbose` to see the CUDA primaries checked by text Auto, including warm choices. In JSON these appear under `placement.autoCandidates`. The search can stop at a resident fit. The final plan uses fresh readings under the slot lock. Loaded model statistics expose the original probes as `auto_candidates` and the retry reason as `upload_retry_reason` if a recoverable upload failed before generation.
 
-Omit the controls to let the engine choose. A list of two GPUs permits selection from that pair. To require a layer split on a supported text model, add `--split-mode layer`. To keep a GPU free for another process, exclude it. A reserve leaves headroom at planning time and cannot guarantee exclusive access.
+Omit the controls to let the engine choose. A list of two GPUs permits selection from that pair. With GGUF text on CUDA, you can require GPU residency or expert offload and still let the engine choose one of several allowed CUDA devices. Leave the primary unspecified and keep fallback enabled. The execution mode stays fixed, including when multi-GPU execution is off. Pinning a device, configuring shards or choosing a split disables this search. To require a layer split on a supported text model, add `--split-mode layer`. To keep a GPU free for another process, exclude it. A reserve leaves headroom at planning time and cannot guarantee exclusive access.
 
 ```sh
 hartsy memory plan -m ./model.gguf "Describe the aurora" --max-tokens 256 --devices cuda:0,cuda:1 --multi-gpu on --json
