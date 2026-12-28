@@ -36,6 +36,32 @@ before projecting to 3072 channels. The offline renderer, training checkpoints a
 * The pixel decoder reads the last hidden features directly. Retain the previous encoded frame across blocks
   for gated motion correction, then upsample twice with bilinear interpolation. There is no Wan VAE stage.
 
+## Engine service
+
+Pass an exclusively reserved CUDA backend to `PixRendererService` with the checkpoint directory and a
+separate path to the BF16 Wan umT5 repack. To produce the latter, use `StreamingPickleRepack.Repack` on
+`models_t5_umt5-xxl-enc-bf16.pth` from Wan revision 921dbaf3f1674a56f47e83fb80a34bac8a8f203e.
+The original file's SHA-256 is `7cace0da2b446bbbbc57d031ab6cf163a3d59b366da94e5afe36745b746fd81d`.
+Preserve the original tensor names. No Python installation is required.
+
+```csharp
+PixRendererService renderer = new(backend, checkpointDirectory, textEncoderPath);
+PixRendererRequest request = new()
+{
+    Prompt = "An orange ball rolling across a studio floor",
+    Structure = drivingRgbFrames,
+    Seed = 42,
+};
+renderer.Render(request, frame => SaveRgb(frame.Index, frame.Rgb), cancellationToken);
+```
+
+The synchronous callback receives one RGB24 frame at a time in presentation order. Supply one to 161
+frames at 1280 × 704, all with the same geometry. The clip length is bounded to the checkpoint's 41-latent
+training window. The service uses the supplied card's launch geometry for noise. It streams the text
+encoder and keeps attention history in host memory at half precision. Full blocks retain up to 31 frame
+slots, around 9.36 GiB across all 30 layers. Allow additional RAM for the checkpoint file cache and input.
+Offline weights, longer streams, video transport and the 4K refiner are outside this service.
+
 ## Comparison protocol
 
 Use the same prompt, input pixels, noise and schedule. Compare the projected reference, encoded structure,
