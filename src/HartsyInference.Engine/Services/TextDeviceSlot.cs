@@ -109,8 +109,12 @@ internal sealed class TextDeviceSlot
     /// <summary>An explicit keep on any successful load or reuse prevents opportunistic eviction until this model leaves the slot.</summary>
     internal bool KeepUntilUnload { get; set; }
 
-    /// <summary>Record retention under the slot lock once the selected route admits the request.</summary>
-    internal void RecordRetention(TextRequest request) => KeepUntilUnload |= request.Memory?.Retention == "keep";
+    /// <summary>Caller holds the slot lock or a scheduler lease. Concurrent completions can
+    /// only set the flag. Unload clears it under the slot lock after all leases drain.</summary>
+    internal void RecordRetention(TextRequest request)
+    {
+        if (request.Memory?.Retention == "keep") KeepUntilUnload = true;
+    }
 
     /// <summary>Compare checkpoint paths consistently before preview, reuse, lease waits and replacement.
     /// Keep case and link spelling significant. A different path can select different adjacent sidecars.</summary>

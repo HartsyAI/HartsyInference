@@ -36,7 +36,7 @@ public sealed partial class TextService
         if (!reload.Feasible)
             return warm with { Reason = $"{warm.Reason} Reloading with separate projections also fails. {reload.Reason}" };
         if (request.AlwaysFreeMemory == false || request.Memory is { Retention: "keep" } or { AllowFallback: false }
-            || slot.KeepUntilUnload || warm.AdmissionPolicy?.Retention == "keep")
+            || slot.KeepUntilUnload)
             return warm with { Reason = $"{warm.Reason} After an explicit unload the request fits with separate F32 projections." };
         return reload with { Reason = $"Reloading the idle CPU model. {reload.Reason}" };
     }

@@ -472,15 +472,18 @@ public sealed partial class TextService : ITextService, IDisposable
         DynamicBatchScheduler? scheduler;
         try
         {
-            // Loads the model under the lock and, for a request the scheduler takes, leases the scheduler before the lock is released.
+            // Pick a route under the slot lock. Finish request setup before taking a scheduler lease.
             scheduler = await Task.Run(() => PrepareSlot(slot, deviceKey, spec, request, diagnosticId, cancel), cancel).ConfigureAwait(false);
             // The loaded model decides what an unset thinking switch means; the text and image routes both render the request filled in here.
             request = TextSamplingDefaults.WithDefaultThinking(request, TextSamplingDefaults.ArchitectureOf(slot));
             if (scheduler is null)
             {
                 // The pipeline route generates under the lock, as it always has.
-                return LogStats(await Task.Run(() => RunPipeline(slot, deviceKey, spec, request, sink, diagnosticId, cancel), cancel).ConfigureAwait(false));
+                GenOutcome outcome = await Task.Run(() => RunPipeline(slot, deviceKey, spec, request, sink, diagnosticId, cancel), cancel).ConfigureAwait(false);
+                slot.RecordRetention(request);
+                return LogStats(outcome);
             }
+            slot.EnterLease();
         }
         finally
         {
@@ -489,7 +492,9 @@ public sealed partial class TextService : ITextService, IDisposable
         // The scheduled route runs without the slot lock, so concurrent requests join the same batch.
         try
         {
-            return LogStats(await RunScheduledAsync(scheduler, slot, request, sink, diagnosticId, cancel).ConfigureAwait(false));
+            GenOutcome outcome = await RunScheduledAsync(scheduler, slot, request, sink, diagnosticId, cancel).ConfigureAwait(false);
+            slot.RecordRetention(request);
+            return LogStats(outcome);
         }
         finally
         {
@@ -516,7 +521,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// otherwise.</summary>
     internal static string TruncatedNote(TextUsage usage) => usage.ToolCallTruncated ? ", tool_call_truncated" : "";
 
-    /// <summary>Loads the request's model onto <paramref name="slot"/>. Returns the scheduler when the request takes the scheduled route, with a lease on it already taken; null when it takes the pipeline route. Caller holds <see cref="TextDeviceSlot.Lock"/>.</summary>
+    /// <summary>Loads the request's model onto <paramref name="slot"/>. Returns the scheduler when the request takes the scheduled route; null when it takes the pipeline route. Caller holds <see cref="TextDeviceSlot.Lock"/>.</summary>
     private DynamicBatchScheduler? PrepareSlot(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, long diagnosticId, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
@@ -541,8 +546,6 @@ public sealed partial class TextService : ITextService, IDisposable
         // Explicit prefetch choices use the pipeline. Restore the default before the next
         // scheduler cohort, never while any of its sequences can be running.
         if (!slot.HasLeases) ApplyExpertPrefetch(slot, request.Memory);
-        slot.EnterLease();
-        slot.RecordRetention(request);
         return slot.Scheduler;
     }
 
@@ -579,9 +582,6 @@ public sealed partial class TextService : ITextService, IDisposable
                 if (slot.MossVl is null) RequireNoVideo(request);
                 using MemoryReservation? running = ReserveTextRun(slot, spec, request, cancel);
                 ApplyExpertPrefetch(slot, request.Memory);
-                // Reuse can still fail its run reservation after LoadInto returns. A rejected
-                // keep request must leave the previous model's eviction policy unchanged.
-                slot.RecordRetention(request);
                 started = true;
                 outcome = slot.DeepseekOcr is not null ? RunDeepseekOcr(slot, request, sink, cancel)
                     : slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)

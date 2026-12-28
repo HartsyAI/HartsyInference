@@ -107,6 +107,46 @@ public sealed class CpuReplacementTests
         Assert.Same(model, AssertLoadedWeights(engine, separate));
     }
 
+    [Fact]
+    public async Task OnlyAnAdmittedSchedulerRequestCanKeepTheWarmModel()
+    {
+        using IDisposable knobs = KnobProfile.Create("cpu-scheduled-retention").With(EngineKnobs.ContinuousBatching, true)
+            .With(EngineKnobs.AllowDownloads, false).Push();
+        using Fixture fixture = new(false, true);
+        using InferenceEngine engine = new("cpu", new EngineOptions { KvPageSize = 16, KvPoolBytesBudget = 16 * 1024 });
+        ModelSpec spec = new() { Requested = fixture.Path, LocalPath = fixture.Path, Modality = Modality.Text };
+        TextRequest work = new() { Messages = [], RawTokenIds = [65, 66], MaxTokens = 1, Temperature = 0 };
+        await engine.Text.GenerateAsync(spec, work);
+        TextDeviceSlot slot = ((TextService)engine.Text).SlotFor("cpu")!;
+        DynamicBatchScheduler scheduler = Assert.IsType<DynamicBatchScheduler>(slot.Scheduler);
+        Assert.False(slot.KeepUntilUnload);
+
+        TextRequest keep = work with { Memory = new MemoryPolicy { Retention = "keep" } };
+        scheduler.CancelQueued();
+        try
+        {
+            await Assert.ThrowsAsync<SchedulerStoppedException>(() => engine.Text.GenerateAsync(spec, keep));
+            Assert.False(slot.HasLeases);
+            Assert.False(slot.KeepUntilUnload);
+        }
+        finally
+        {
+            scheduler.ResumeAdmission();
+        }
+
+        // A submission that reaches the queue can still fail admission to the eight-page pool.
+        ArgumentException error = await Assert.ThrowsAsync<ArgumentException>(
+            () => engine.Text.GenerateAsync(spec, keep with { MaxTokens = 160 }));
+        Assert.Contains("KV pages", error.Message);
+        Assert.False(slot.HasLeases);
+        Assert.False(slot.KeepUntilUnload);
+
+        await engine.Text.GenerateAsync(spec, keep);
+        Assert.Same(scheduler, slot.Scheduler);
+        Assert.False(slot.HasLeases);
+        Assert.True(slot.KeepUntilUnload);
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

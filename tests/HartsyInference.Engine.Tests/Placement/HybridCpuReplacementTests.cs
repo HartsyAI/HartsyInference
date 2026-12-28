@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Placement;
@@ -331,6 +332,30 @@ public sealed class HybridCpuReplacementTests
             Assert.All(trunk.EnumerateExpertWeights(), t => Assert.Equal(packed ? DType.Q8_0 : DType.F32, t.DType));
         }
         foreach (Tensor tensor in owned) Assert.Throws<ObjectDisposedException>(() => Read(tensor));
+    }
+
+    [Fact]
+    public async Task RejectedColdKeepDoesNotPreventIdleReclamation()
+    {
+        using IDisposable settings = Settings();
+        using Fixture fixture = new(moe: false, untile: true, loopStreams: 2);
+        using InferenceEngine engine = new("cpu");
+        TextRequest work = new()
+        {
+            Messages = [], RawTokenIds = [65, 66], ForcedTokenIds = [67], MaxTokens = 1, Memory = Policy,
+        };
+        HartsyInferenceException error = await Assert.ThrowsAsync<HartsyInferenceException>(
+            () => engine.Text.GenerateAsync(fixture.Request.Model, work));
+        Assert.Contains("Teacher forcing", error.Message);
+        TextDeviceSlot slot = ((TextService)engine.Text).SlotFor("cpu")!;
+        Assert.NotNull(slot.SsmModel);
+        Assert.NotNull(slot.PlannedPlacement?.Hybrid);
+        Assert.False(slot.KeepUntilUnload);
+
+        engine.HostMemoryProbe = () => new(4096, 0, null);
+        Assert.Equal(1, engine.Text.ReleaseIdleModels(1024));
+        Assert.Null(slot.SsmModel);
+        Assert.Null(slot.Backend);
     }
 
     [Fact]

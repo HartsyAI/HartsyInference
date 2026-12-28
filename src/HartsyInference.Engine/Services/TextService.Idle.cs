@@ -24,7 +24,7 @@ public sealed partial class TextService
                 {
                     // Even a drained scheduler can be cleaning up a sequence outside this lock and need the device gate.
                     if (slot.LoadedPath is null || slot.HasLeases || slot.Scheduler is not null || slot.SchedulerPool is not null
-                        || slot.KeepUntilUnload || slot.PlannedPlacement?.AdmissionPolicy?.Retention == "keep"
+                        || slot.KeepUntilUnload
                         || TextDeviceSlot.SameModelPath(slot.LoadedPath, preserveModelPath) || DeploymentUses(key)) continue;
 
                     if (_engine.HostMemoryProbe().AvailableBytes is not long free || free >= minimumAvailableBytes) break;
