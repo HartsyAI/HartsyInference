@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Decision;
 
@@ -25,6 +26,19 @@ public sealed class DecisionServiceMemoryTests : IDisposable
         }
 
         public void Dispose() => log.Add("dispose");
+    }
+
+    [Fact]
+    public void ClefMissCopiesCannotSpendOtherLoadsCommitOrReclaimableFilePages()
+    {
+        const long gib = 1L << 30;
+        HostMemoryReading room = new(64 * gib, 12 * gib, 3 * gib) { AnonymousRoomBytes = 24 * gib };
+        Assert.Equal(3 * gib, DecisionService.ExpertHostLimit(room, null));
+        Assert.Equal(4 * gib, DecisionService.ExpertHostLimit(room with { AvailableCommitBytes = null }, null));
+        Assert.Equal(gib, DecisionService.ExpertHostLimit(room, new MemoryPolicy { ExpertCacheRam = "1GiB" }));
+        Assert.Equal(0, DecisionService.ExpertHostLimit(room with { AvailableBytes = null }, null));
+        Assert.Equal(0, DecisionService.ExpertHostLimit(room with { AvailableCommitBytes = 0 }, null));
+        Assert.Equal(0, DecisionService.ExpertHostLimit(room with { AvailableBytes = 8 * gib }, null));
     }
 
     private ModelSpec Spec() => new() { Requested = "x", Modality = Modality.Decision, LocalPath = _directory };

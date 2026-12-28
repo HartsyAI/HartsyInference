@@ -14,7 +14,7 @@ The following counts cover **campaign executions** across revisions only. The [i
 
 | Modality | Campaign representatives with output | Campaign gaps and limits |
 |---|---|---|
-| Decision | — | Clef, Clef-2 and Nemotron fixtures. No new full Nemotron run on this branch. |
+| Decision | — | Clef, Clef-2 and Nemotron fixtures. The [production Clef-2 GGUF head and tokenizer](#clef-2-gguf-opening-on-december-28) ran separately. No new full trunk run here. |
 | Embedding | [Granite via the CPU service](#decoder-embeddings-on-december-28-utc) | Same decoder as Text. The Qwen3-Embedding HF component ran separately. A trained GGUF embedding checkpoint remains unverified. |
 | Fx | `demucs`, `kim-vocal-2`, `resemble-enhance`, `voice-isolator`, `voice-isolator-realtime` | The realtime isolator is causal. DeFormer S timed out. |
 | Image | `sd15`, `sdxl` | SDXL failed on the 3060. Klein has prior output only. |
@@ -68,6 +68,12 @@ The physical and commit checks share the following lower bound. The loader measu
 | **Private minimum** | **16,796,072,960** | Remains after device weights are freed. A matching warm encoder needs no second conversion. |
 
 On Windows, CPU selection, 1280×720, an offline CLI preview and a one-step image request both refused a 16,796,072,959-byte cap. Both named the Ling conversion, the same private minimum and the one-byte deficit. With both component overrides, the request skipped the default asset prompts. The worker exited in 0.485 s with a sampled private peak of 34,152,448 bytes at 50 ms polling. This exercises refusal only. It does not measure the complete peak or assert that CPU execution supports these quants. The table excludes tokenizer internals, optional fusion buffers, prompt work, device allocations, the DiT and VAE. At the minimum the fixture still reports unknown. See [earlier RTX 4090 renders](ARCHITECTURES.md#local-candidates-with-previous-real-outputs) for independent architecture evidence.
+
+## Clef-2 GGUF opening on December 28
+
+The local `Clef-2-Q4_K_M.gguf` header declares `clef2`, 1,042 tensors and a 33,014,210,912-byte file. The CUDA-format forecast uses the checkpoint's own SSM dimensions. Its decision head retains 436,703,236 bytes of F32 tensors. QKV assembly now needs only the destination and one temporary piece alongside previously joined tensors. The largest private phase including trunk preparation is projected at 4,516,140,036 bytes. The conservative mapped-weight admission rule raises the physical RAM requirement to 42,469,814,167 bytes. The file mapping does not consume that much commit. These are planning values. The mapped working set, CUDA workspace, pinned cache growth and full decision peak remain unmeasured.
+
+The production GGUF head on saved hidden rows matched the previous worst absolute logit difference of 0.00648 against the reference (455 tokens, three questions). All 454 tokenizer cases matched. Neither test ran the trunk. The tiny GGUF suite compares the native allocations with the profile, injects a failed K projection, checks packed CPU refusal and loses one byte of commit between admission and opening twice. Earlier [full GPU runs](https://github.com/HartsyAI/HartsyInference/pull/1884) used a different revision.
 
 ## Retained output checks on December 27
 

@@ -162,8 +162,9 @@ public sealed class DecisionService : IDecisionService, IDisposable
     /// with that cache until the service is disposed. The caller holds the device gate.</summary>
     private IDecisionPipeline LoadGguf(string path, IBackend backend)
     {
-        ClefDecisionPipeline.CheckGguf(path, backend);
-        TextService.EnsureRamHeadroomForQwen4Load(path, backend);
+        Clef2LoadProfile profile = Clef2LoadProfile.Read(path, backend);
+        using MemoryReservation admission = profile.Reserve(_engine.HostMemoryProbe());
+        admission.RecheckHost(_engine.HostMemoryProbe, default);
         if (backend is not CudaBackend)
         {
             return ClefDecisionPipeline.OpenGguf(path, backend);
@@ -182,8 +183,12 @@ public sealed class DecisionService : IDecisionService, IDisposable
                     trunk.EnumerateStageDenseGroups(0, trunk.Config.NumLayers, last: true), budget, "[Decision]");
                 try
                 {
-                    if (policy?.ExpertCacheRamBytes is long cap)
-                        ((CudaExpertCache)offload.CacheBase).LimitHostCopies(cap);
+                    // The F32 head and trunk are complete and the device groups have been seeded.
+                    // From this point the fresh free readings already exclude their allocations.
+                    admission.Dispose();
+                    HostMemoryReading room = MemoryReservation.SampleHost(_engine.HostMemoryProbe, default).Available;
+                    CudaExpertCache cache = (CudaExpertCache)offload.CacheBase;
+                    cache.LimitHostCopies(ExpertHostLimit(room, policy));
                     return offload;
                 }
                 catch
@@ -193,6 +198,14 @@ public sealed class DecisionService : IDecisionService, IDisposable
                 }
             });
         });
+    }
+
+    /// <summary>Optional pinned miss copies must leave room for work that cannot be evicted.
+    /// Use physical free memory here, without assuming mapped file pages can be reclaimed.</summary>
+    internal static long ExpertHostLimit(HostMemoryReading room, MemoryPolicy? policy)
+    {
+        long spare = Math.Max(0, (room.AvailableBytes ?? 0) - CudaMoeOffload.HostCopyReserveBytes);
+        return Math.Min(spare, Math.Min(room.AvailableCommitBytes ?? long.MaxValue, policy?.ExpertCacheRamBytes ?? long.MaxValue));
     }
 
     internal static bool IsolateTransient(DeviceKind device, bool gguf) => device.IsGpu && !(device.IsCuda && gguf);

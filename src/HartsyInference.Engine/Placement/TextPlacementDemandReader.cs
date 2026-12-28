@@ -412,8 +412,12 @@ internal readonly record struct Qwen4TensorLayout(long Hidden, long Inner, long 
         new(value("embedding_length") ?? 0, value("ssm.inner_size") ?? 0, value("ssm.group_count") ?? 0,
             value("ssm.time_step_rank") ?? 0, EngineKnobs.Qwen4SsmOutQ8.Value);
 
-    internal static Qwen4TensorLayout FromMetadata(GgufMetadata? metadata) => metadata is null ? default
-        : FromHeader(key => metadata.GetInteger($"{SsmLanguageModel.Qwen4GgufArchitecture}.{key}"));
+    internal static Qwen4TensorLayout FromMetadata(GgufMetadata? metadata)
+    {
+        if (metadata is null) return default;
+        string prefix = Qwen4GgufArchitecture.Of(metadata);
+        return FromHeader(key => metadata.GetInteger($"{prefix}.{key}"));
+    }
 
     internal Qwen4TensorStorage Measure(GgufTensorDescriptor tensor) =>
         Measure(new TextTensorInfo(tensor.Name, tensor.DType, tensor.Shape.ElementCount));
