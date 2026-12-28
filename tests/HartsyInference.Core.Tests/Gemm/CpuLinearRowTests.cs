@@ -5,11 +5,13 @@ using Xunit;
 
 namespace HartsyInference.Core.Tests.Gemm;
 
-/// <summary>Batched CPU projections keep the same reduction order as independent one-row calls.</summary>
+/// <summary>Batched CPU projections keep the same reduction order as independent single-column calls.</summary>
 public sealed class CpuLinearRowTests
 {
     [Theory]
     [InlineData(1, 32, 4, false)]
+    [InlineData(1, 768, 64, true)]
+    [InlineData(1, 255, 35, false)]
     [InlineData(2, 32, 4, true)]
     [InlineData(7, 96, 12, true)]
     [InlineData(31, 224, 28, false)]
@@ -21,7 +23,7 @@ public sealed class CpuLinearRowTests
     [InlineData(50, 255, 36, true)]
     [InlineData(32, 257, 32, true)]
     [InlineData(39, 256, 35, true)]
-    public void BatchedProjectionMatchesOneRowAtATime(int rows, int inputs, int outputs, bool withBias)
+    public void ProjectionMatchesOneOutputColumnAtATime(int rows, int inputs, int outputs, bool withBias)
     {
         using CpuBackend backend = new();
         using Tensor data = new(new TensorShape(rows, inputs), DType.F32);
@@ -34,11 +36,20 @@ public sealed class CpuLinearRowTests
         Fill(weight);
         if (bias is not null) Fill(bias);
         actual.AsSpan<float>().Fill(float.NaN);
-        for (int row = 0; row < rows; row++)
+        // Width one always uses the original dot product, independent of both four-column reductions.
+        using Tensor column = new(new TensorShape(rows, 1), DType.F32);
+        using Tensor? offset = withBias ? new Tensor(new TensorShape(1), DType.F32) : null;
+        Span<float> target = expected.AsSpan<float>();
+        for (int j = 0; j < outputs; j++)
         {
-            using Tensor input = data.SliceRows(row, 1);
-            using Tensor output = expected.SliceRows(row, 1);
-            backend.Linear(output, input, weight, bias);
+            using Tensor weightRow = weight.SliceRows(j, 1);
+            if (offset is not null) offset.AsSpan<float>()[0] = bias!.AsReadOnlySpan<float>()[j];
+            backend.Linear(column, data, weightRow, offset);
+            ReadOnlySpan<float> values = column.AsReadOnlySpan<float>();
+            for (int i = 0; i < rows; i++)
+            {
+                target[i * outputs + j] = values[i];
+            }
         }
 
         backend.Linear(actual, data, weight, bias);

@@ -12,7 +12,6 @@ public static class MatMulKernels
     // static method-group conversion, but the language permits that rather than requiring it.
     // VoiceFrontendAllocationTests is what checks the whole path allocates nothing.
     private static readonly unsafe Action<int, LinearTiles> LinearTileBody = LinearTile;
-    private static readonly unsafe Action<int, LinearTiles> LinearPairBody = LinearRowPairs;
 
     /// <summary>Performs 2D general matrix multiplication: output[M,N] = a[M,K] @ b[K,N]. Uses a tiled approach with AVX2 vectorization for the inner accumulation loop. Both input matrices are expected in row-major layout.</summary>
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -163,9 +162,8 @@ public static class MatMulKernels
             // projection running on a single core.
             int iTiles = (M + TileSize - 1) / TileSize;
             int jTiles = (N + TileSize - 1) / TileSize;
-            bool pairs = Avx2.IsSupported && M >= 2 && K % TileSize == 0 && N % 4 == 0;
             CpuParallel.For(iTiles * jTiles, (long)M * N * K, new LinearTiles(pIn, pW, pOut, M, N, K, jTiles),
-                pairs ? LinearPairBody : LinearTileBody);
+                LinearTileBody);
 
             if (b is not null)
             {
@@ -190,8 +188,15 @@ public static class MatMulKernels
     /// <summary>One (row tile, column tile) of <see cref="LinearTransB"/>. A static method over passed-in state
     /// rather than a capturing lambda, so its delegate is built once, in a static field, and an inline call allocates
     /// nothing.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static unsafe void LinearTile(int tile, LinearTiles s)
     {
+        if (Avx2.IsSupported && s.M >= 2 && s.K % TileSize == 0 && s.N % 4 == 0)
+        {
+            LinearRowPairs(tile, s);
+            return;
+        }
+
         float* pIn = s.Input;
         float* pW = s.Weight;
         float* pOut = s.Output;
@@ -233,6 +238,12 @@ public static class MatMulKernels
                             s1 = MultiplyAccumulate(vA, Avx.LoadVector256(w1 + k), s1);
                             s2 = MultiplyAccumulate(vA, Avx.LoadVector256(w2 + k), s2);
                             s3 = MultiplyAccumulate(vA, Avx.LoadVector256(w3 + k), s3);
+                        }
+                        if (k == kEnd)
+                        {
+                            Vector128<float> sums = HorizontalSums(s0, s1, s2, s3);
+                            Sse.Store(rowOut + j, Sse.Add(Sse.LoadVector128(rowOut + j), sums));
+                            continue;
                         }
                         float sum0 = HorizontalSum(s0), sum1 = HorizontalSum(s1);
                         float sum2 = HorizontalSum(s2), sum3 = HorizontalSum(s3);
