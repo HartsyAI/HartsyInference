@@ -148,6 +148,6 @@ public sealed record VisionFrameResult
     public int? SourceIndex { get; init; }
 
     /// <summary>The frame's result: <see cref="VisionResult.Image"/> for interpolation,
-    /// <see cref="VisionResult.Tracks"/> for tracking.</summary>
+    /// <see cref="VisionResult.Tracks"/> or <see cref="VisionResult.PointTracks"/> for tracking.</summary>
     public required VisionResult Result { get; init; }
 }

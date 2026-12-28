@@ -17,7 +17,7 @@ internal static class VisionWire
     {
         cameraFrame = "opencv: x right, y down, z forward",
         pixelCenter = 0.5,
-        units = "metres for metric depth, points and camera translation; pixels for boxes, keypoints and intrinsics",
+        units = "metres for metric depth, point maps and camera translation; pixels for boxes, keypoints, point tracks and intrinsics",
         arrays = "float32, little-endian, row-major, last dimension fastest",
     };
 
@@ -39,8 +39,9 @@ internal static class VisionWire
         faces = result.Faces,
         intrinsicMaps = result.IntrinsicMaps?.ToDictionary(kv => kv.Key, kv => Array(kv.Value)),
         tracks = result.Tracks?.Select(t => new { objectId = t.ObjectId, score = t.Score, box = t.Box, mask = Array(t.Mask) }).ToList(),
+        pointTracks = result.PointTracks,
         views = result.Views?.Select(Result).ToList(),
-        conventions = IsStructured(result) ? Conventions : null,
+        conventions = result.HasStructuredOutput() ? Conventions : null,
     };
 
     /// <summary>One float array: dtype, shape and base64 little-endian data.</summary>
@@ -52,10 +53,6 @@ internal static class VisionWire
     };
 
     private static object? Optional(VisionArray? array) => array is null ? null : Array(array);
-
-    private static bool IsStructured(VisionResult r) =>
-        r.DepthMap is not null || r.PointMap is not null || r.Normals is not null || r.Matte is not null || r.Camera is not null
-        || r.Poses is not null || r.Faces is not null || r.IntrinsicMaps is not null || r.Tracks is not null || r.Views is not null;
 
     private static string EncodePng(NativeImageData image) => Convert.ToBase64String(PngEncoder.Encode(image));
 }

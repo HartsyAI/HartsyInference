@@ -20,12 +20,6 @@ internal static class VisionOutputWriter
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
     };
 
-    /// <summary>True when <paramref name="result"/> has a field only files can carry.</summary>
-    public static bool HasStructured(VisionResult result) =>
-        result.DepthMap is not null || result.PointMap is not null || result.Normals is not null || result.Matte is not null
-        || result.Camera is not null || result.Poses is not null || result.Faces is not null || result.IntrinsicMaps is not null
-        || result.Tracks is not null || result.Views is not null;
-
     /// <summary>A fresh directory <c>&lt;stem&gt;-vision-NNN</c> under <paramref name="baseDir"/>.</summary>
     public static string NewRunDirectory(string baseDir, string inputPath)
     {
@@ -73,7 +67,7 @@ internal static class VisionOutputWriter
         for (int i = 0; i < (result.Views?.Count ?? 0); i++)
             files.AddRange(WriteResult(result.Views![i], dir, $"{prefix}view-{i:D2}."));
 
-        if (HasStructured(result))
+        if (result.HasStructuredOutput())
         {
             var sidecar = new
             {
@@ -82,12 +76,13 @@ internal static class VisionOutputWriter
                 poses = result.Poses,
                 faces = result.Faces,
                 tracks = result.Tracks?.Select(t => new { t.ObjectId, t.Score, t.Box }).ToList(),
+                pointTracks = result.PointTracks,
                 files = files.Select(Path.GetFileName).ToList(),
                 conventions = new
                 {
                     cameraFrame = "opencv: x right, y down, z forward",
                     pixelCenter = 0.5,
-                    units = "metres for metric depth, points and camera translation; pixels for boxes, keypoints and intrinsics",
+                    units = "metres for metric depth, point maps and camera translation; pixels for boxes, keypoints, point tracks and intrinsics",
                     arrays = "float32 .npy, little-endian, C order",
                 },
             };
