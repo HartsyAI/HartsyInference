@@ -91,7 +91,7 @@ using Ling33FlashTextDecoder decoder = new(cpu, checkpoint, config.RootElement, 
 float[] logits = decoder.Forward([678, 7706, 300, 11406, 341]);
 int first = Array.IndexOf(logits, logits.Max());
 Console.WriteLine(first);
-if (first != 156895)
+if (first is not (156892 or 156895))
 {
     logits = decoder.Forward([first]);
     Console.WriteLine(Array.IndexOf(logits, logits.Max()));
@@ -104,8 +104,8 @@ the causal and latent caches. This limits resident weights but repeats weight re
 The BF16 vocabulary head is projected in chunks of 2,048 rows. Keep the checkpoint open throughout decoding.
 
 The three-layer fixture exercises a dense KDA layer, routed KDA layer, routed MLA layer, BF16 embeddings and
-vocabulary projection across the chunk boundary, comparing prefill with incremental decoding. We have not run
-the complete 72-layer release or measured its token throughput. The direct decoder consumes text IDs.
+vocabulary projection across the chunk boundary, comparing prefill with incremental decoding. The [BOS check](#reproducing-the-bos-check)
+uses all 72 text layers with a routed subset. The direct decoder consumes text IDs.
 Image/video inputs, padded batches, tools, GPU execution and Swarm integration are unsupported.
 Million-token context and long-run numerical stability are unverified.
 
@@ -144,7 +144,7 @@ must open before the old model is evicted. Nothing is downloaded by this route.
 
 The official tokenizer and template matched Python's token IDs for the user message “Hello” with thinking
 enabled and disabled. The test also checks NFC and Chinese. The generation adapter is tested on a tiny
-hybrid checkpoint. No release-scale generated response or throughput measurement is available. Loading a
+hybrid checkpoint. No full-release chat response or sustained throughput measurement is available. Loading a
 single response can read tens of gigabytes for each generated token. Use this CPU path for validation.
 
 ## Reproducing sparse tests
@@ -170,3 +170,61 @@ The attention and gate slice was 97,542,768 bytes. The FFN slice was 141,599,128
 All 104 expert IDs matched after sorting within each row, with maximum absolute weight error 5.97e-8.
 The first row's combined routed and shared expert output differed by at most 4.08e-10. Both attention budgets
 matched within 4.77e-6 across all 53,248 values in single and split calls (5 + 5 + 3).
+
+## Reproducing the BOS check
+
+This test checks one next-token prediction from the [official BOS ID](https://huggingface.co/inclusionAI/Ling-3.3-flash/blob/dc830a57e4d00d675978946b7a48f33115a6af6c/generation_config.json)
+156891. The PyTorch reference chooses eight experts per routed FFN. Only
+the weights used by this prediction are needed, plus the full embedding matrix to retain its original shape.
+The C# decoder must choose those same experts on its own. Selecting a missing expert fails the test.
+Compare all 157,184 logits at the same tolerances as layer 0 and require an identical greedy next token.
+
+Use the same source directory with the release `config.json` added. For each local safetensors file below, keep
+the original names, dtypes, shapes and all associated inverse scales.
+
+| File in `$tensors` | Contents |
+| --- | --- |
+| `input.safetensors` | `model.word_embeddings.weight` |
+| `layer-00.safetensors` through `layer-71.safetensors` | `model.layers.<i>.*` except `mlp.experts.*` |
+| `routed-04.safetensors` through `routed-71.safetensors` | The [eight selected IDs](../../tests/python-reference/ling33_flash/bos-routes.json) in `model.layers.<i>.mlp.experts.<id>.*` per layer |
+| `output.safetensors` | `model.norm.weight` and `lm_head.weight` |
+
+Supply an empty output directory. The reference writes raw little-endian F32 logits and the expert IDs per
+layer. The C# run reads only local files, and writes raw logits when `LING33_ARTIFACTS` is set.
+
+```powershell
+python tests/python-reference/ling33_flash/bos.py --sources $sources --tensors $tensors --out $bosOut
+$env:LING33_CONFIG = Join-Path $sources config.json
+$env:LING33_BOS_INPUT = Join-Path $tensors input.safetensors
+$env:LING33_BOS_REFERENCE = Join-Path $bosOut bos.f32
+$env:LING33_ARTIFACTS = $bosOut
+dotnet test tests/HartsyInference.LLM.Tests -c Release --filter FullyQualifiedName~Ling33Flash.BosTests --logger 'console;verbosity=detailed'
+```
+
+The partial directory is suitable only for the direct decoder test. It cannot stand in for the full checkpoint
+in the engine service.
+
+The measured subset contained 5,356 native tensors from all 53 shards. This covered 63 KDA layers, 9 MLA
+layers, every shared expert and 544 of the 34,816 routed experts. Local safetensors files occupied
+26,568,499,896 bytes. The pinned byte ranges were checked against the release revision, shard LFS digests
+reported by the server, lengths and offsets. SHA-256 hashes were recorded for each extracted tensor.
+Whole-shard digests cannot be independently verified from a subset.
+
+Both paths selected token 2 (`#`) with no chat role, prompt text or sampling seed. The ten highest token IDs
+were identical in order. Over the vocabulary the maximum absolute difference was 1.24e-5, mean absolute
+difference 1.76e-6 or less, and cosine similarity 0.999999999999.
+
+| CPU path | Top logit | Two-thread elapsed, same local subset |
+| --- | ---: | --- |
+| Hartsy F32 | 12.7432699 | 3.808 s to open and 508.095 s to run one token |
+| PyTorch F32 | 12.7432728 | 397.465 s to open and run one token |
+
+The .NET test host peaked at 25,142,358,016 bytes including mapped pages. The logical weight reads for this
+one token totaled 25,280,196,224 bytes, including just one row of the embedding matrix. Host storage was
+shared with other transfers. Filesystem cache, competing I/O and cold starts were uncontrolled. This check
+does not establish full-checkpoint loading, conversational quality, sustained decode speed, vision support
+or memory use with longer sequences.
+
+Raw F32 logits had SHA-256 digests
+`e5fdc0fd88167433d01ba92f2267330da730eb38df850fabc68c0d61bf08fbb5` (Hartsy) and
+`86c6abc2dd0c112e27fcec72a12447cc219623c19156c7f7cc04c11ff5d46b5a` (PyTorch).

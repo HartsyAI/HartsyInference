@@ -60,7 +60,8 @@ Qwen-MoE shared-expert path is unit-test-verified against an HF reference (no 14
 
 [Token IDs to logits](../Research/LING_33_FLASH_ARCHITECTURE.md#running-a-local-text-checkpoint) with streamed layers,
 direct-gate KDA, compressed sparse MLA and grouped expert routing. Real-weight checks cover dense layer 0,
-the layer-4 expert FFN and layer-7 attention. [Local engine chat](../Research/LING_33_FLASH_ARCHITECTURE.md#opting-in-through-the-engine)
+the layer-4 expert FFN, layer-7 attention and [one 72-layer BOS prediction](../Research/LING_33_FLASH_ARCHITECTURE.md#reproducing-the-bos-check)
+using a routed subset. [Local engine chat](../Research/LING_33_FLASH_ARCHITECTURE.md#opting-in-through-the-engine)
 requires an explicit host budget and the complete release. No full release generation, GPU or vision validation yet.
 
 ## LLM — build-defer (🔧, wired but >12 GB)

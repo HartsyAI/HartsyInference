@@ -9,28 +9,22 @@ import torch
 import torch.nn.functional as F
 from safetensors import safe_open
 
-from dense_layer import LING, upstream
+from dense_layer import LING, projections, upstream
 
 
-@torch.no_grad()
-def main(args):
-    torch.set_num_threads(2)
-    projection = "model.layers.7.attention."
-    routing = "model.layers.4.mlp.gate."
-    weights = {}
-    with safe_open(args.shard, framework="pt", device="cpu") as model:
-        keys = set(model.keys())
-        for key in keys:
-            if not key.startswith((projection, routing)) or key.endswith("_scale_inv"):
-                continue
-            matrix = model.get_tensor(key).float()
-            if key + "_scale_inv" in keys:
-                scale = model.get_tensor(key + "_scale_inv").float()
-                matrix *= scale.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)[:matrix.size(0), :matrix.size(1)]
-            weights[key.removeprefix(projection)] = matrix
+def make_router(sources, weights, routing):
+    class Router:
+        group_limited_topk = upstream(sources, LING, "group_limited_topk", "BailingMoeV3Gate")
+        __call__ = upstream(sources, LING, "forward", "BailingMoeV3Gate")
+        n_group, topk_group, num_experts, top_k, routed_scaling_factor = 8, 4, 512, 8, 2.5
+        weight, expert_bias = weights[routing + "weight"], weights[routing + "expert_bias"]
 
+    return Router()
+
+
+def make_sparse(sources, weights):
     def function(name, cls=None):
-        result = upstream(args.sources, LING, name, cls)
+        result = upstream(sources, LING, name, cls)
         if cls:
             result.__globals__["apply_rotary_pos_emb_interleave"] = function("apply_rotary_pos_emb_interleave")
         return result
@@ -64,12 +58,18 @@ def main(args):
     )
     forward = function("forward", "BailingMoeV3MultiLatentAttention")
 
-    class Router:
-        group_limited_topk = function("group_limited_topk", "BailingMoeV3Gate")
-        __call__ = function("forward", "BailingMoeV3Gate")
-        n_group, topk_group, num_experts, top_k, routed_scaling_factor = 8, 4, 512, 8, 2.5
-        weight, expert_bias = weights[routing + "weight"], weights[routing + "expert_bias"]
+    return index, forward, layer, function
 
+
+@torch.no_grad()
+def main(args):
+    torch.set_num_threads(2)
+    projection = "model.layers.7.attention."
+    routing = "model.layers.4.mlp.gate."
+    weights = projections(args.shard, projection)
+    weights.update({routing + key: value for key, value in projections(args.shard, routing).items()})
+    index, forward, layer, function = make_sparse(args.sources, weights)
+    route = make_router(args.sources, weights, routing)
     data = torch.frombuffer(bytearray(args.inputs.read_bytes()), dtype=torch.float32).view(1, 5, 4096)
     x = data.repeat(1, 3, 1)[:, :13]
     phase = torch.arange(13).float().view(-1, 1) * (20000000.0 ** (-torch.arange(0, 64, 2).float() / 64))
@@ -88,7 +88,7 @@ def main(args):
         print(f"MLA, budget {budget} blocks, {(time.perf_counter() - start) * 1000:.2f} ms", result[0, -1, :5])
         save(f"attention-{budget}.f32", result)
     start = time.perf_counter()
-    ids, probs, _ = Router()(x)
+    ids, probs, _ = route(x)
     print(f"Routing {(time.perf_counter() - start) * 1000:.2f} ms", ids[0], probs[0])
     sorted_ids, order = ids.sort(dim=-1)
     save("ids.i32", sorted_ids.int())

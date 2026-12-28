@@ -7,6 +7,7 @@ and an empty output directory. This reference does not import the model's GPU ke
 import __future__
 import argparse
 import ast
+from functools import lru_cache
 import hashlib
 import time
 from pathlib import Path
@@ -26,6 +27,7 @@ PINS = {
 IDS = [678, 7706, 300, 11406, 341]
 
 
+@lru_cache(maxsize=32)
 def upstream(folder, filename, function, owner=None):
     """Load only the reviewed function definitions, skipping optional Triton and CUDA imports."""
     source = (folder / filename).read_bytes().replace(b"\r\n", b"\n")
@@ -42,34 +44,41 @@ def upstream(folder, filename, function, owner=None):
     return scope[function]
 
 
+def projections(path, prefix):
+    values = {}
+    with safe_open(path, framework="pt", device="cpu") as model:
+        keys = set(model.keys())
+        for key in sorted(keys):
+            if not key.startswith(prefix) or key.endswith("_scale_inv"):
+                continue
+            matrix = model.get_tensor(key).float()
+            if key + "_scale_inv" in keys:
+                scale = model.get_tensor(key + "_scale_inv").float()
+                if not matrix.size(0) % 128 and not matrix.size(1) % 128:
+                    matrix.view(scale.size(0), 128, scale.size(1), 128).mul_(scale[:, None, :, None])
+                else:
+                    blocks = scale.repeat_interleave(128, dim=0).repeat_interleave(128, dim=1)
+                    matrix.mul_(blocks[:matrix.size(0), :matrix.size(1)])
+            values[key.removeprefix(prefix)] = matrix
+    return values
+
+
 def load(shard, embedding_rows):
     prefix = "model.layers.0."
-    weights = {}
     with safe_open(shard, framework="pt", device="cpu") as model:
         if embedding_rows:
             rows = torch.frombuffer(bytearray(embedding_rows.read_bytes()), dtype=torch.bfloat16)
         else:
             rows = torch.stack([model.get_slice("model.word_embeddings.weight")[i] for i in IDS])
-        keys = set(model.keys())
-        for key in sorted(keys):
-            if not key.startswith(prefix) or key.endswith("_scale_inv"):
-                continue
-            tensor = model.get_tensor(key).float()
-            if key + "_scale_inv" in keys:
-                scale = model.get_tensor(key + "_scale_inv").float()
-                tensor.view(scale.size(0), 128, scale.size(1), 128).mul_(scale[:, None, :, None])
-            weights[key.removeprefix(prefix)] = tensor
+    weights = projections(shard, prefix)
     return rows.float().view(1, len(IDS), 4096), weights
 
 
-@torch.no_grad()
-def main(args):
-    torch.set_num_threads(2)
-    rms = upstream(args.sources, LING, "forward", "BailingMoeV3RMSNorm")
-    mlp = upstream(args.sources, LING, "forward", "BailingMoeV3MLP")
-    gate = upstream(args.sources, "gate.py", "naive_kda_lowerbound_gate")
-    recurrent = upstream(args.sources, "naive.py", "naive_recurrent_kda")
-    inputs, weights = load(args.shard, args.embedding_rows)
+def make_block(sources, weights, tokens):
+    rms = upstream(sources, LING, "forward", "BailingMoeV3RMSNorm")
+    mlp = upstream(sources, LING, "forward", "BailingMoeV3MLP")
+    gate = upstream(sources, "gate.py", "naive_kda_lowerbound_gate")
+    recurrent = upstream(sources, "naive.py", "naive_recurrent_kda")
 
     def linear(key):
         return lambda x: F.linear(x, weights[key + ".weight"])
@@ -84,22 +93,33 @@ def main(args):
         def qkv(key):
             taps = weights["attention." + key + "_conv1d.weight"]
             conv = F.conv1d(project(key).transpose(1, 2), taps, padding=3, groups=8192)
-            y = F.silu(conv[:, :, :len(IDS)].transpose(1, 2)).reshape(1, len(IDS), 64, 128)
+            y = F.silu(conv[:, :, :tokens].transpose(1, 2)).reshape(1, tokens, 64, 128)
             return y if key == "v" else y * torch.rsqrt(y.square().sum(-1, keepdim=True) + 1e-6)
 
-        decay = gate(project("f").view(1, len(IDS), 64, 128), weights["attention.A_log"], weights["attention.dt_bias"])
+        decay = gate(project("f").view(1, tokens, 64, 128), weights["attention.A_log"], weights["attention.dt_bias"])
         out, _ = recurrent(qkv("q"), qkv("k"), qkv("v"), decay, project("b").sigmoid())
         out = norm("attention.o_norm", out) * project("g").view_as(out).sigmoid()
-        return linear("attention.o_proj")(out.view(1, len(IDS), 8192))
+        return linear("attention.o_proj")(out.view(1, tokens, 8192))
 
-    dense = SimpleNamespace(
-        act_fn=F.silu, swiglu_limit=None, config=SimpleNamespace(use_power_adaptive_activation=False),
-        gate_proj=linear("mlp.gate_proj"), up_proj=linear("mlp.up_proj"), down_proj=linear("mlp.down_proj"),
-    )
+    def dense(x):
+        op = SimpleNamespace(
+            act_fn=F.silu, swiglu_limit=None, config=SimpleNamespace(use_power_adaptive_activation=False),
+            gate_proj=linear("mlp.gate_proj"), up_proj=linear("mlp.up_proj"), down_proj=linear("mlp.down_proj"),
+        )
+        return mlp(op, x)
+
+    return norm, attention, dense
+
+
+@torch.no_grad()
+def main(args):
+    torch.set_num_threads(2)
+    inputs, weights = load(args.shard, args.embedding_rows)
+    norm, attention, dense = make_block(args.sources, weights, len(IDS))
     for _ in range(3):
         start = time.perf_counter()
         hidden = inputs + attention(norm("input_layernorm", inputs))
-        outputs = hidden + mlp(dense, norm("post_attention_layernorm", hidden))
+        outputs = hidden + dense(norm("post_attention_layernorm", hidden))
         print(f"Layer 0 CPU {(time.perf_counter() - start) * 1000:.2f} ms")
 
     args.out.mkdir(parents=True, exist_ok=True)
