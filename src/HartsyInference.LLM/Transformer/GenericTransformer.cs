@@ -13,6 +13,7 @@ using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer.Compression;
 using HartsyInference.LLM.Transformer.Quant;
+using HartsyInference.ModelAssets.Gguf.Codecs;
 
 namespace HartsyInference.LLM.Transformer;
 
@@ -80,7 +81,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     /// <summary>Creates the transformer for the given architecture (weights loaded separately).</summary>
     public GenericTransformer(TransformerConfig cfg) : this(cfg, skipProjectionFusion: false) { }
 
-    /// <summary>The profiled CPU loader can keep the original F32 projections without also
+    /// <summary>The profiled CPU loader can keep the original projections without also
     /// allocating concatenated copies. A checkpoint's own fused weights remain intact.</summary>
     internal GenericTransformer(TransformerConfig cfg, bool skipProjectionFusion)
     {
@@ -213,12 +214,13 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix, string? lmHeadKey = null)
         => LoadWeightsCore(w, prefix, lmHeadKey, rollback: null);
 
-    internal void LoadWeightsCore(IReadOnlyDictionary<string, Tensor> w, string prefix, string? lmHeadKey, HashSet<Tensor>? rollback)
+    internal void LoadWeightsCore(IReadOnlyDictionary<string, Tensor> w, string prefix, string? lmHeadKey, HashSet<Tensor>? rollback,
+        bool keepPackedEmbedding = false)
     {
         ThrowIfDisposed();
         WeightLoad load = new(rollback);
         Tensor embedRaw = w[$"{prefix}.embed_tokens.weight"];
-        _embed = load.F32(embedRaw);
+        _embed = keepPackedEmbedding ? embedRaw : load.F32(embedRaw);
         // Keep the raw (quantized OR 16-bit-float) tied embed for the lm_head so the decode projection runs the
         // fused GEMV over the native weight instead of a full-size F32 GEMM. For a large vocab this is the decode
         // bottleneck: Orpheus's 156,940×3072 head was 221 ms/token (~90% of decode) as an F32 GEMM vs ~a few ms
@@ -228,7 +230,7 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         if (embedRaw.DType == DType.Q8_0 || embedRaw.DType == DType.Q5_0 || embedRaw.DType == DType.Q4_K || embedRaw.DType == DType.Q6_K)
             _embedGatherQuant = embedRaw;
         // An untied quantized table is staged from the host row instead of uploaded for the gather (the Qwen2.5 Q5_0 table is 89 MiB).
-        _embedRowsStaged = !_cfg.TieWordEmbeddings && embedRaw.DType.IsQuantized;
+        _embedRowsStaged = !keepPackedEmbedding && !_cfg.TieWordEmbeddings && embedRaw.DType.IsQuantized;
         if (_cfg.AbsolutePositionEmbeddings) _posEmbed = load.F32(w[$"{prefix}.embed_positions.weight"]);
         if (_cfg.EmbeddingLayerNorm)
         {
@@ -1359,14 +1361,20 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         ThrowIfDisposed();
         int h = _cfg.HiddenSize;
         float* op = (float*)output.DataPointer;
-        float* ep = (float*)_embed!.DataPointer;
+        Tensor table = _embed!;
+        byte* ep = (byte*)table.DataPointer;
+        long rowBytes = table.DType.ComputeByteCount(h);
+        IGgufCodec? codec = table.DType.IsQuantized ? GgufCodecRegistry.Get(table.DType) : null;
         int rows = EmbedRows;
         for (int s = 0; s < tokenIds.Length; s++)
         {
             int id = tokenIds[s];
             if ((uint)id >= (uint)rows)
                 throw new ArgumentException($"token id {id} out of range [0, {rows}).");
-            Buffer.MemoryCopy(ep + (long)id * h, op + (long)s * h, h * 4, h * 4);
+            byte* source = ep + id * rowBytes;
+            float* destination = op + (long)s * h;
+            if (codec is null) Buffer.MemoryCopy(source, destination, rowBytes, rowBytes);
+            else codec.DequantizeToF32(source, destination, h);
         }
         // Gemma scales token embeddings by sqrt(hidden) (the embedding normalizer); 1.0 for Qwen/Llama.
         if (_cfg.EmbeddingScale != 1f)
@@ -1379,6 +1387,20 @@ public sealed unsafe class GenericTransformer : IDisposable, HartsyInference.LLM
         {
             for (int s = 0; s < tokenIds.Length; s++) RmsNormRowInPlace(new Span<float>(op + (long)s * h, h), _cfg.RmsNormEps);
         }
+    }
+
+    /// <summary>Applies the model's input RMSNorm to external embedding rows before the decoder consumes them.</summary>
+    internal void NormalizeEmbeddingRows(Tensor embeddings)
+    {
+        ThrowIfDisposed();
+        if (!_cfg.EmbeddingRmsNorm) return;
+        int width = _cfg.HiddenSize;
+        if (embeddings.DType != DType.F32 || embeddings.Shape[embeddings.Shape.Rank - 1] != width)
+            throw new ArgumentException("External embeddings must end in the model's F32 hidden width.", nameof(embeddings));
+        float* features = (float*)embeddings.DataPointer;
+        long rows = embeddings.ElementCount / width;
+        for (long row = 0; row < rows; row++)
+            RmsNormRowInPlace(new Span<float>(features + row * width, width), _cfg.RmsNormEps);
     }
 
     /// <summary>Weightless RMSNorm of one host row in place, accumulated in double so the row's scale matches the F32 reference to rounding.</summary>

@@ -42,7 +42,7 @@ public sealed partial class MuseSparkOutputParser : IOutputParser
     private readonly StringBuilder _toolBody = new();
     private readonly List<ChatToolCall> _calls = [];
     private OutputParserSection _section = OutputParserSection.Content;
-    private bool _inHeader = true;
+    private bool _inHeader;
     private bool _betweenMessages;
     private Channel _channel;
     private string _pending = "";
@@ -53,8 +53,13 @@ public sealed partial class MuseSparkOutputParser : IOutputParser
     /// functions that prompt offered, whose schemas decide which argument values are raw text and which are JSON.</summary>
     /// <exception cref="InvalidOperationException">The tokenizer lacks the Muse Spark control tokens.</exception>
     public MuseSparkOutputParser(ILlmTokenizer tokenizer, IReadOnlyList<ToolSpec>? tools = null)
+        : this(tokenizer, tools, startsInContent: false) { }
+
+    internal MuseSparkOutputParser(ILlmTokenizer tokenizer, IReadOnlyList<ToolSpec>? tools, bool startsInContent)
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
+        _inHeader = !startsInContent;
+        _channel = Channel.Content;
         _detok = new IncrementalDetokenizer(tokenizer, includeSpecial: false);
         _stringParameters = ToolSchema.StringParameters(tools);
         foreach (string literal in Literals)

@@ -15,6 +15,7 @@ public sealed partial class WanVideoTransformer
         private readonly WanVideoTransformer _model;
         private readonly WearActHistory[] _layers;
         private readonly Tensor _context;
+        private readonly Action? _afterForward;
         private readonly int _height, _width, _frames, _references;
         private int _index;
         private bool _busy;
@@ -22,7 +23,7 @@ public sealed partial class WanVideoTransformer
 
         /// <summary>Prime the clip once. Borrow the loaded Wan model for the session and the input tensors for this call.</summary>
         internal WearActSession(IBackend backend, WanVideoTransformer model, Tensor context,
-            Tensor garments, int frames, CancellationToken cancel = default)
+            Tensor garments, int frames, Action? afterForward = null, CancellationToken cancel = default)
         {
             cancel.ThrowIfCancellationRequested();
             ArgumentNullException.ThrowIfNull(backend);
@@ -55,6 +56,7 @@ public sealed partial class WanVideoTransformer
 
             _backend = backend;
             _model = model;
+            _afterForward = afterForward;
             _layers = new WearActHistory[c.NumLayers];
             _context = WanDitOps.TextEmbed(backend, context, c.InnerDim, model._textW1!, model._textB1, model._textW2!, model._textB2);
             try
@@ -137,24 +139,24 @@ public sealed partial class WanVideoTransformer
                         hidden = next;
                     }
                     cancel.ThrowIfCancellationRequested();
-                    if (velocity is null)
-                        return;
-
-                    // Drop the source tokens and their time embedding before the velocity head.
-                    using Tensor noisy = new(new TensorShape(rows, c.InnerDim), DType.F32);
-                    using Tensor timeRow = new(new TensorShape(1, c.InnerDim), DType.F32);
-                    _backend.SliceRows(noisy, hidden, 0);
-                    _backend.SliceRows(timeRow, embedding, 0);
-                    using Tensor projected = WanDitOps.FinalLayer(_backend, noisy, timeRow, _model._finalScaleShift!,
-                        _model._projOutW!, _model._projOutB, rows, c.InnerDim, c.Eps, rows);
-                    using Tensor output = WanDitOps.Unpatchify(projected, c.OutChannels, frames, _height, _width, c.PatchSize);
-                    output.AsReadOnlySpan<float>().CopyTo(velocity.AsSpan<float>());
+                    if (velocity is not null)
+                    {
+                        using Tensor noisy = new(new TensorShape(rows, c.InnerDim), DType.F32);
+                        using Tensor timeRow = new(new TensorShape(1, c.InnerDim), DType.F32);
+                        _backend.SliceRows(noisy, hidden, 0);
+                        _backend.SliceRows(timeRow, embedding, 0);
+                        using Tensor projected = WanDitOps.FinalLayer(_backend, noisy, timeRow, _model._finalScaleShift!,
+                            _model._projOutW!, _model._projOutB, rows, c.InnerDim, c.Eps, rows);
+                        using Tensor output = WanDitOps.Unpatchify(projected, c.OutChannels, frames, _height, _width, c.PatchSize);
+                        output.AsReadOnlySpan<float>().CopyTo(velocity.AsSpan<float>());
+                    }
                 }
                 finally
                 {
                     hidden.Dispose();
                 }
             }
+            _afterForward?.Invoke();
         }
 
         private Tensor Tokens(Tensor input, Tensor? source, int rows)

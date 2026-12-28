@@ -103,7 +103,7 @@ public sealed class GgufLanguageModel : IDisposable
         // A wrong split gives wrong token ids, so the pre-tokenizer name fixes both the split and ignore_merges.
         string pre = meta.GetString("tokenizer.ggml.pre") ?? "default";
         return new GgufTokenizer(tokens, merges, tokenType, bos, eos, extraStops, PreTokenRegexFor(pre),
-            ignoreMerges: PreTokenizerFamilyFor(pre) is PreTokenizerFamily.Llama3 or PreTokenizerFamily.Tekken,
+            ignoreMerges: pre == "inkling2" || PreTokenizerFamilyFor(pre) is PreTokenizerFamily.Llama3 or PreTokenizerFamily.Tekken,
             preTokenizer: PreTokenizerPipelineFor(pre), normalizeNfc: PreTokenizerFamilyFor(pre) is PreTokenizerFamily.Qwen35);
     }
 
@@ -127,7 +127,7 @@ public sealed class GgufLanguageModel : IDisposable
     internal static PreTokenizerFamily PreTokenizerFamilyFor(string pre) => pre switch
     {
         "llama-bpe" or "llama3" or "smaug-bpe" => PreTokenizerFamily.Llama3,
-        "gpt-4o" or "o200k" => PreTokenizerFamily.Gpt4o,
+        "gpt-4o" or "o200k" or "inkling2" => PreTokenizerFamily.Gpt4o,
         // Qwen3.5-family GGUFs (SenseNova-Loop-9B among them) write pre = qwen35. Unmapped it fell to the GPT-2 default, which splits a paragraph break
         // after a full stop into two newline tokens (ids 198, 198) where the reference has one (271).
         "qwen2" or "kolibri1" => PreTokenizerFamily.Qwen2,
@@ -264,7 +264,8 @@ public sealed class GgufLanguageModel : IDisposable
         => LoadCore(path, lowVramQuant, dequantizeToF32, keepQuantized, trackCpuExpertStacks: false);
 
     internal static GgufLanguageModel LoadCore(string path, bool lowVramQuant, bool dequantizeToF32,
-        IReadOnlySet<DType>? keepQuantized, bool trackCpuExpertStacks, bool skipProjectionFusion = false)
+        IReadOnlySet<DType>? keepQuantized, bool trackCpuExpertStacks, bool skipProjectionFusion = false,
+        bool mappedCpuQ4K = false)
     {
         if (skipProjectionFusion && (!dequantizeToF32 || keepQuantized is { Count: > 0 }))
             throw new ArgumentException("Separate CPU projections require fully widened F32 weights.", nameof(skipProjectionFusion));
@@ -276,9 +277,13 @@ public sealed class GgufLanguageModel : IDisposable
         {
             if (trackCpuExpertStacks && dequantizeToF32 && keepQuantized is not { Count: > 0 } && handle.Architecture == "granitemoe")
                 stacks = [];
+            if (mappedCpuQ4K && (handle.Architecture != "muse-glimmer" || !dequantizeToF32 || keepQuantized is not null))
+                throw new ArgumentException("The mapped CPU route requires a Muse Glimmer checkpoint and CPU weights.", nameof(mappedCpuQ4K));
+            if (mappedCpuQ4K) keepQuantized = new HashSet<DType> { DType.Q4_K };
             (Dictionary<string, Tensor> weights, TransformerConfig config) = PrepareWeights(handle, lowVramQuant, dequantizeToF32, keepQuantized, stacks, converted);
-            transformer = new(config, skipProjectionFusion);
-            transformer.LoadWeightsCore(weights, "model", lmHeadKey: null, rollback: converted);
+            transformer = new(config, skipProjectionFusion || mappedCpuQ4K);
+            transformer.LoadWeightsCore(weights, "model", lmHeadKey: null, rollback: converted,
+                keepPackedEmbedding: mappedCpuQ4K);
 
             ILlmTokenizer tokenizer = BuildTokenizer(handle.Metadata);
             IChatTemplate template = BuildTemplate(handle.Metadata, tokenizer);

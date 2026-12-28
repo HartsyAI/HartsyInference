@@ -33,17 +33,21 @@ public sealed class WearActSessionTests : IDisposable
     public void RollingClipsPrimeOnceAndCommitEveryBlockAtBoundedCost()
     {
         int calls = 0;
+        int forwards = 0;
         _model.BeforeBlockForward = i => Assert.Equal(calls++ % 2, i);
-        using Session clip = new(_backend, _model, _context, _garment, 37);
+        using Session clip = new(_backend, _model, _context, _garment, 37, afterForward: () => forwards++);
         const int bytesPerFrame = 2 * 256 * 2 * sizeof(float) * 2;
         Assert.Equal(bytesPerFrame, clip.HistoryBytes);
         Assert.Equal(2, calls);
+        Assert.Equal(1, forwards);
         using Tensor first = clip.Sample(_source, Draw, Draw);
         Assert.Equal(12, calls);
+        Assert.Equal(6, forwards);
         for (int i = 1; i < 5; i++)
         {
             using Tensor output = clip.Sample(_source, Draw, Draw);
             Assert.Equal(12 + 6 * i, calls);
+            Assert.Equal(6 + 3 * i, forwards);
             Assert.Equal((1 + Math.Min(6, 2 * (i + 1))) * bytesPerFrame, clip.HistoryBytes);
             Assert.All(output.AsReadOnlySpan<float>().ToArray(), value => Assert.True(float.IsFinite(value)));
         }

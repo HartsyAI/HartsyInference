@@ -701,7 +701,8 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         // A pressure fallback was admitted with one request's KV rows and activation scratch.
         // Keep using the serialized pipeline instead of starting a second paged pool.
-        if (!SchedulerEnabled || slot.PlannedPlacement?.SkipProjectionFusion == true) return null;
+        if (!SchedulerEnabled || slot.PlannedPlacement?.SkipProjectionFusion == true
+            || slot.PlannedPlacement?.CpuTransformer?.MappedQ4K == true) return null;
         TransformerConfig cfg = model.Config;
         // A looped stack needs a pool sized for every visit, and its decode is not batched: it runs on the sequential pipeline.
         if (cfg.LoopCount > 1) return null;
@@ -1385,10 +1386,20 @@ public sealed partial class TextService : ITextService, IDisposable
             // LLaVA-NeXT's unpad merge step needs the ORIGINAL image aspect ratio, which the shared fixed-square
             // VlmImagePreprocessor would destroy — it gets the raw native-resolution tensor instead and does its
             // own resize/pad/tile internally (see LlavaNextEncoder.Encode).
-            using Tensor px = vision is LlavaNextEncoder
-                ? LlavaNextImagePreprocessor.RawToNativeTensor(image.Rgb, image.Width, image.Height)
-                : VlmImagePreprocessor.Preprocess(image.Rgb, image.Width, image.Height, vision.ImageSize, vision.ImageMean, vision.ImageStd);
-            gen = new MultimodalGenerator(slot.Model!, vision, slot.Backend!, slot.Placement).Generate(px, question, maxTokens, sampling);
+            using Tensor px = vision switch
+            {
+                MuseGlimmerVisionEncoder muse => muse.PreprocessImage(image.Rgb, image.Width, image.Height),
+                LlavaNextEncoder => LlavaNextImagePreprocessor.RawToNativeTensor(image.Rgb, image.Width, image.Height),
+                _ => VlmImagePreprocessor.Preprocess(image.Rgb, image.Width, image.Height, vision.ImageSize, vision.ImageMean, vision.ImageStd),
+            };
+            gen = new MultimodalGenerator(slot.Model!, vision, slot.Backend!, slot.Placement)
+                .Generate(px, question, maxTokens, sampling, cancel, noThinking: request.EnableThinking == false);
+            if (vision is MuseGlimmerVisionEncoder)
+            {
+                if (gen.Reasoning is { Length: > 0 } reasoning)
+                    sink?.Invoke(new TextChunk { Kind = TextChunkKind.Reasoning, Text = reasoning });
+                if (gen.Text.Length > 0) sink?.Invoke(new TextChunk { Kind = TextChunkKind.Chunk, Text = gen.Text });
+            }
         }
         return VisionOutcome(gen, reasoningOpen, sink);
     }
@@ -2347,7 +2358,7 @@ public sealed partial class TextService : ITextService, IDisposable
         // Warm hybrid and fixed text requests reprice KV, scratch, casts and headroom under the slot
         // lock before generation. Keep cold limits for deployment-only calls and unprofiled routes.
         bool fixedCache = loaded.Transformer is not null && (loaded.CpuTransformer is not null || loaded.DeviceBudgets?.Count == loaded.Devices.Count)
-            && LastImage(request) is null;
+            && (LastImage(request) is null || loaded.CpuTransformer?.MappedQ4K == true);
         bool reforecast = HasTransformerWork(request) && (loaded.Hybrid is not null || fixedCache);
         bool profiled = loaded.Hybrid is not null || reforecast;
         long fixedReserve = loaded.Qwen4Stages is null ? TextPlacementPlanner.ReserveBytes : Qwen4PlanSlackBytes;
@@ -2733,7 +2744,8 @@ public sealed partial class TextService : ITextService, IDisposable
             throw new InvalidOperationException("Separate F32 projections require a profiled CPU placement.");
         slot.Model = GgufLanguageModel.LoadCore(path, lowVram, dequantize, keepQuantized,
             trackCpuExpertStacks: backend.Device.IsCpu && placement is { Mode: TextPlacementMode.Cpu, CpuTransformer: not null },
-            skipProjectionFusion: placement?.SkipProjectionFusion == true);
+            skipProjectionFusion: placement?.SkipProjectionFusion == true,
+            mappedCpuQ4K: backend.Device.IsCpu && placement?.CpuTransformer?.MappedQ4K == true);
         // Unconditional: PreloadWeights is a no-op on a backend with no device memory, and a backend that HAS
         // device memory wants its weights resident — gating on the class meant Vulkan re-uploaded every weight
         // over PCIe on every op.
@@ -3275,6 +3287,8 @@ public sealed partial class TextService : ITextService, IDisposable
             bool isMllama = slot.Model?.Architecture == "mllama" || (slot.Model?.Config.CrossAttnLayers.Count ?? 0) > 0;
             if (isMllama)
                 slot.MllamaVision = MllamaVisionEncoder.Load(mmproj);
+            else if (slot.Model?.Architecture == "muse-glimmer")
+                slot.SpliceVision = MuseGlimmerVisionEncoder.Load(mmproj);
             else if (IsQwen3Vl(mmproj))   // must precede IsQwen25Vl (which greedily matches any "qwen" projector).
                 slot.SpliceVision = Qwen3VlEncoder.Load(mmproj);
             else if (ssmBackbone)
@@ -4143,7 +4157,7 @@ public sealed partial class TextService : ITextService, IDisposable
         return text + string.Create(c, $" seed={s.Seed}");
     }
 
-    private static SamplingOptions VisionSampling(TextRequest request) => SamplingOptions.Default with
+    internal static SamplingOptions VisionSampling(TextRequest request) => SamplingOptions.Default with
     {
         Temperature = request.Temperature <= 0 ? 0f : (float)Math.Max(0.4, request.Temperature ?? TextSamplingDefaults.GenericTemperature),
         TopP = (float)((request.TopP ?? TextSamplingDefaults.GenericTopP) > 0 ? request.TopP ?? TextSamplingDefaults.GenericTopP : 0.9),
@@ -4222,7 +4236,7 @@ public sealed partial class TextService : ITextService, IDisposable
         return messages;
     }
 
-    private static string VisionQuestion(TextRequest request)
+    internal static string VisionQuestion(TextRequest request)
     {
         string q = LastUserText(request);
         return string.IsNullOrWhiteSpace(q) ? "Describe this image in detail." : q;
