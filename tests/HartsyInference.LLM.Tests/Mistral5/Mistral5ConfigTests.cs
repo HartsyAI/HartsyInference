@@ -2,6 +2,8 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Models.Mistral5;
+using HartsyInference.ModelAssets.BlockScale;
+using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.Mistral5;
@@ -80,6 +82,54 @@ public sealed class Mistral5ConfigTests
         float secondRaw = 1f / (1f + MathF.Exp(-raw[second]));
         Assert.Equal(config.RouterScale * firstRaw / (firstRaw + secondRaw), weights.AsReadOnlySpan<float>()[0], 6);
         Assert.Equal(config.RouterScale * secondRaw / (firstRaw + secondRaw), weights.AsReadOnlySpan<float>()[1], 6);
+    }
+
+    [Fact]
+    public void ResidentFp8ProjectionMatchesRepeatedBlockWidening()
+    {
+        const string prefix = "layers.0.attention.wq";
+        const string quantization = """
+            "quantization": {"qformat_weight": "fp8_e4m3", "qscheme_weight": "BLOCK", "block_size_in": 32, "block_size_out": 1},
+            """;
+        DirectoryInfo folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            string path = Path.Combine(folder.FullName, "model.safetensors");
+            File.WriteAllText(Path.Combine(folder.FullName, "params.json"), Params.Replace("BIAS", "score", StringComparison.Ordinal)
+                .Replace("DECAY", "null", StringComparison.Ordinal).Insert(1, quantization));
+            using Tensor original = new(new TensorShape(4, 64), DType.F32);
+            Span<float> values = original.AsSpan<float>();
+            for (int i = 0; i < values.Length; i++)
+                values[i] = (i % 43 - 21) / 32f;
+            using Tensor weight = original.CastTo(DType.BF16);
+            using Tensor scale = new(new TensorShape(4, 2), DType.F32);
+            for (int i = 0; i < 8; i++)
+                scale.AsSpan<float>()[i] = i % 2 == 0 ? 0.125f : 0.0625f;
+            SafeTensorsMerger.Write(path, [new(prefix + ".weight", weight), new(prefix + ".qscale_weight", scale)]);
+
+            using Mistral5Checkpoint checkpoint = Mistral5Checkpoint.Open(path);
+            using Mistral5Projection projection = Mistral5Projection.Load(checkpoint, prefix, 4, 64);
+            using Tensor packed = new(weight.Shape, DType.F8E4M3);
+            using Tensor exponents = new(scale.Shape, DType.U8);
+            Fp8BlockE8M0Codec.QuantizeBf16Rows(packed, exponents, weight, scale);
+            using CpuBackend backend = new();
+            using Tensor input = new(new TensorShape(2, 64), DType.F32);
+            using Tensor reference = new(new TensorShape(2, 4), DType.F32);
+            using Tensor actual = new(reference.Shape, DType.F32);
+            for (int trial = 0; trial < 2; trial++)
+            {
+                Span<float> inputs = input.AsSpan<float>();
+                for (int i = 0; i < inputs.Length; i++)
+                    inputs[i] = (i % 17 - 8 + trial) / 16f;
+                backend.Fp8BlockLinear(reference, input, packed, scale, null, blockRows: 1, blockCols: 32);
+                projection.Forward(backend, actual, input);
+                Assert.Equal(reference.AsReadOnlySpan<float>().ToArray(), actual.AsReadOnlySpan<float>().ToArray());
+            }
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
     }
 
     private static Mistral5Config Parse(string bias, string decay)
