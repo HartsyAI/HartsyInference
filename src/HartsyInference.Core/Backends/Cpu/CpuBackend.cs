@@ -1,6 +1,7 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.Core.Backends.Contracts;
 using HartsyInference.Core.Backends.Cpu.Kernels;
+using HartsyInference.Core.Backends.Cpu.Moe;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Backends.Attention;
 
@@ -17,7 +18,8 @@ public sealed partial class CpuBackend : IBackend
     /// <summary>Gets the device kind for this backend, which is always <see cref="DeviceKind.Cpu"/>.</summary>
     public DeviceKind Device { get; } = DeviceKind.Cpu;
 
-    /// <summary>F32, F16, Conv2D, SDPA, and FFT are supported; nothing else is.</summary>
+    /// <summary>General backend capabilities. The mapped Q4_K linear path is selected separately
+    /// because it does not support every quantized operation.</summary>
     public BackendCapabilities Capabilities { get; } = new BackendCapabilities
     {
         SupportsF32 = true,
@@ -51,7 +53,12 @@ public sealed partial class CpuBackend : IBackend
     {
         ThrowIfDisposed();
         if (Fp8BlockDispatch.TryLinear(this, output, input, weight, bias)) return;
-        MatMulKernels.LinearTransB(output, input, weight, bias);
+        if (weight.DType == DType.Q4_K)
+        {
+            using Tensor? convertedBias = bias is not null && bias.DType != DType.F32 ? bias.CastTo(DType.F32) : null;
+            CpuExpertKernels.ProjectQ4K(output, input, weight, convertedBias ?? bias);
+        }
+        else MatMulKernels.LinearTransB(output, input, weight, bias);
         if (weight.LowRankAdjunct is { IsActive: true } adjunct)
         {
             LowRankAdjunctGemm.Accumulate(this, output, input, adjunct, weight.OutputDamp);
