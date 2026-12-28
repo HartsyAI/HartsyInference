@@ -67,6 +67,7 @@ streaming,case-4A5203A6719A07FC,Speech,kokoro,,,completed,host-unavailable,,,338
 additional,case-75562069DE0013C9,Speech,kyutaitts,,1.6b-en-fr,unexecuted,host-unavailable,,,7555219456,30889377792
 idle,case-A9314D5C3F737D74,Speech,kyutaitts,,1.6b-en-fr,unexecuted,host-unavailable,,,8698355712,30315671552
 offline-cpu7,case-C667247FEAAFF2CA,Speech,neutts,,air,unexecuted,completed,142664,3358408704,17270607872,35093934080
+day27t-piper,case-29B2F0BB971E7ABE,Speech,piper,,withheld,completed,completed,4217,145907712,19813945344,41666584576
 retry,case-30AE82FD8007E3F3,Speech,piper,,withheld,completed,completed,2309,200142848,4229914624,15551426560
 streaming,case-40CFE47B85C98591,Speech,piper,,withheld,completed,completed,3115,145281024,5252943872,17835671552
 retry,case-3213E6BC023DE445,Speech,pockettts,,,completed,completed,14215,685129728,5415972864,16734801920

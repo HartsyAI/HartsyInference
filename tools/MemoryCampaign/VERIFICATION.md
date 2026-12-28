@@ -57,6 +57,12 @@ mapped storage. Its zero private weight minimum excludes page residency, phonemi
 scratch. Both previews returned `Unknown` (exit 3). These are checkpoint inventories, with no synthesis or measured
 peak in this comparison. They do not increase the executed model count.
 
+A separate seeded CPU synthesis with the converted package at `0d6550b75` used `--retention unload --multi-gpu off`.
+It started with 19,813,945,344 bytes of RAM and 41,666,584,576 bytes of commit available. The worker took 4,217 ms
+and peaked at 145,907,712 bytes of working set. The 15,872 mono PCM16 samples at 22,050 Hz matched both earlier
+seeded runs byte for byte (PCM SHA-256 `3adb52bca5bb89be1dd6411291ce345eba583c38ab17fdf037d2f5b192a14cc0`).
+The worker exited after synthesis, so this run does not measure warm reuse or prove immediate release in a persistent server.
+
 ### Hybrid and audio memory fixtures on December 27
 
 The CPU Qwen35 dense and MoE fixtures each contain one recurrent layer and one attention layer. The KV descriptors held zero host bytes before the first call. Two tokens materialized 4,096 bytes for 32 rows of K and V on the attention layer. The recurrent layer did not allocate K or V. Its state tensors appeared alongside the original state arrays. Mixed F16 and F32 projector fixtures measured the bytes held by owned tensors during splitting and after teardown. The eager projector follows the trunk upload. Its split scratch is gone before the first token.
@@ -64,6 +70,8 @@ The CPU Qwen35 dense and MoE fixtures each contain one recurrent layer and one a
 With a 9,000-token prompt, a simulated CUDA device that supports F16 KV accepts exactly 9,216 rows at 32,768 bytes each. The F32 variant requires another 288 MiB per copy and fails on that same budget. The Vulkan case stays F32. A small CPU generation separately checks the projected cache precision against the actual dtype and capacity reported for the loaded model. No physical GPU or full-size Qwen3.6 execution is implied.
 
 The opt-in text RAM sweep skips the selected path, named deployments, scheduler slots, outstanding leases and explicit keep requests. Tests exercise lock contention, cancellation while acquiring secondary device gates, a free reading rising to the exact threshold, and a warm keep request followed by explicit unload. The CPU loader releases an idle mixed-attention model and can reuse its slot.
+
+A refused warm keep request blocked a later 99,572-byte CPU plan by preserving 24,576 bytes of fused copies. The first fix at `c546d4a18` covered that sequence. Two further cases failed on that build. A cold hybrid refusal left the requested policy on the load plan and a scheduler refusal pinned an existing slot. At `b1a233b23` the slot records a generation's retention after successful completion while it still owns the lock or lease. Both regressions passed in a 47-test focused run. The tests also verify that a successful keep survives a later refusal.
 
 Model-free Vulkan cases exercise the heap ceiling, the combined physical limit, Windows commit, optional cast retention and reuse. A one-byte deficit in the shared pool refuses the plan even if each component alone would fit. These cases use simulated devices. They provide no hardware peak or throughput measurement.
 
@@ -620,7 +628,7 @@ The 122B Haru preview used a sparse two-shard qwen35moe header fixture with zero
 
 ## Guarded CPU follow-up on December 27
 
-The [case report](FOLLOWUP.csv) covers 211 recorded attempts. Of those, 106 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, four timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 50 distinct catalog keys, including 34 without a completed CLI run in the original snapshot. Combined coverage is 68 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
+The [case report](FOLLOWUP.csv) covers 212 recorded attempts. Of those, 107 finished with an output, 95 could not start under host pressure, five stopped when available RAM dropped during a run, four timed out and one hit a CPU dtype error. One interrupted DINOv3 directory has no report and is excluded. The completed rows cover 50 distinct catalog keys, including 34 without a completed CLI run in the original snapshot. Combined coverage is 68 of 324. A key can represent several physical checkpoints. A test harness preflight stop does not establish that the model is infeasible in the engine.
 
 The full Cohere Transcribe 2 checkpoint and Nano both ran via the same CLI family. The two [saved rows](FOLLOWUP.csv#L108-L109) show different local selectors, 73,371 and 16,094 ms elapsed, and 5,382,221,824 and 1,224,216,576 bytes of peak working set. A separate count substitutes the Nano catalog entry for the reviewed Nano case using its full fingerprint. That count reaches 69 of 324 checkpoint equivalents. The table retains 68 distinct CLI keys. To inspect a subset without replacing any history, use `python tools/MemoryCampaign/followup.py --dry-run` followed by the batch directories.
 
@@ -795,7 +803,9 @@ The five-second SilentCipher run reached the 135 s timeout with 822,353,920 byte
 
 ### PixVid text encoder and AuraFlow lifetime
 
-The local 1.3B 480p PixVid checkpoint and scaled FP8 umT5-XXL sidecar were read offline. The earlier 512 by 512, 21-frame header estimate was 4,388,514,594 bytes. Including the encoder preload of 8,832,106,496 bytes and the existing 1 GiB activation allowance raises the estimated resident device peak to 9,905,848,320 bytes. The text phase follows the selected encoder device. Its activation allowance remains heuristic. This is a preview, with no PixVid frame generation or GPU measurement.
+The local 1.3B 480p PixVid checkpoint and scaled FP8 umT5-XXL sidecar were read offline. The earlier 512 by 512, 21-frame header estimate was 4,388,514,594 bytes. Including the encoder preload of 8,832,106,496 bytes and the existing 1 GiB activation allowance raises the estimated resident device peak to 9,905,848,320 bytes. The text phase follows the selected encoder device. Its activation allowance remains heuristic. This preview did not run the transformer.
+
+A separate Windows CPU component run used the local 1.3B transformer and convolutional pixel head with zero text features, seed 42, one step and CFG 1. At `063bb0e69` the sampler decoded two distinct, nonuniform 128 by 96 RGB frames. All 73,728 OKLab values were finite. The first step finished in 54,208 ms. Peak working set was 3,668,303,872 bytes with 17,649,172,480 bytes of RAM and 36,655,165,440 bytes of commit available at launch. The native buffer counter rose from zero to 191,961,124 bytes at the step and read 3,428,352 bytes immediately after disposal. This test excludes umT5 and does not certify the complete CLI request or a GPU fit.
 
 Code review found that cold Auto could skip the GPU claim when the denoiser projection came from headers alone. At `e4d92b519` the loader also checks the encoder phase on its assigned GPU. Every prompt checks current room before preloading and reserves the missing weights plus any activation allowance not already held. A missing free reading yields an unverified warning on Auto and prevents verification of a forced budget. The 20 focused checks passed, including the installed 1.3B header, simulated primary and secondary devices at exact fit and one byte short, unknown telemetry, warm reuse and reservation release.
 
