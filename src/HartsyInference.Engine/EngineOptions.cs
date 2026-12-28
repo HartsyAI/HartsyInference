@@ -31,6 +31,11 @@ public sealed class EngineOptions
     /// Can also be changed later via <c>InferenceEngine.SetPlacement</c>.</summary>
     public PlacementConfig? Placement { get; set; }
 
+    /// <summary>Opt in to streaming Hy4 Flash text on the CPU, reading a decoder layer at a time from local storage.
+    /// Budget in bytes including 4 GiB of free RAM headroom. Null keeps the resident 1 GiB checkpoint limit.
+    /// Set before loading the engine. The streaming path does not load the vision tower.</summary>
+    public long? Hy4FlashStreamingBudgetBytes { get; set; }
+
     /// <summary>Opt in to the GLM-5.4 CPU text reference with this host memory budget in bytes, including headroom.
     /// Null disables the route. This is a load admission estimate. It does not cap mapped file pages.</summary>
     public long? Glm54StreamingBudgetBytes { get; set; }

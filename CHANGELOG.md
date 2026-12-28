@@ -3,6 +3,14 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.559
+
+- Added opt-in Hy4.1 Flash text generation on CPU with layer streaming and a host memory budget.
+
+## alpha.558
+
+- Added PixRenderer streaming video rendering from RGB structure frames and text on CUDA.
+
 ## alpha.557
 
 - Added Hy4.1 Flash BF16 and INT4 checkpoint support. The host reference reads selected INT4 experts on demand and still limits models to 1 GiB.

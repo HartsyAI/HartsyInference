@@ -104,10 +104,6 @@ public sealed unsafe partial class WanVideoTransformer : IDisposable, IStreamabl
 
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w)
     {
-        // patch_embedding.weight [inner, in, pt, ph, pw] → [inner, patchVec] (contiguous).
-        Tensor pw = w["patch_embedding.weight"];
-        _patchW2d = WanDitOps.Reshape2d(pw, _config.InnerDim, _patchVec);
-        w.TryGetValue("patch_embedding.bias", out _patchB);
         if (OutputHead is null)
         {
             if (!w.ContainsKey("proj_out.weight") && w.ContainsKey(ConvPixelHeadWeights.BottleneckKey))
@@ -115,6 +111,17 @@ public sealed unsafe partial class WanVideoTransformer : IDisposable, IStreamabl
             _projOutW = w["proj_out.weight"]; w.TryGetValue("proj_out.bias", out _projOutB);
             _finalScaleShift = TensorCasts.LoadF32(w, "scale_shift_table");
         }
+        LoadBackbone(w);
+    }
+
+    /// <summary>Load shared projections and blocks for a renderer with a separate interval head.</summary>
+    internal void LoadBackbone(IReadOnlyDictionary<string, Tensor> w)
+    {
+        Tensor pw = w["patch_embedding.weight"];
+        if (pw.ElementCount != (long)_config.InnerDim * _patchVec)
+            throw new ArgumentException("Patch projection does not match the configured patch size.", nameof(w));
+        _patchW2d = WanDitOps.Reshape2d(pw, _config.InnerDim, _patchVec);
+        w.TryGetValue("patch_embedding.bias", out _patchB);
         _timeEmb1W = w["condition_embedder.time_embedder.linear_1.weight"]; w.TryGetValue("condition_embedder.time_embedder.linear_1.bias", out _timeEmb1B);
         _timeEmb2W = w["condition_embedder.time_embedder.linear_2.weight"]; w.TryGetValue("condition_embedder.time_embedder.linear_2.bias", out _timeEmb2B);
         _timeProjW = w["condition_embedder.time_proj.weight"]; w.TryGetValue("condition_embedder.time_proj.bias", out _timeProjB);
