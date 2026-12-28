@@ -233,6 +233,10 @@ public sealed class MagentaRtSession : IDisposable
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
+    /// <summary>Check the same conditioning and sampling controls before a service acquires weights.</summary>
+    internal static void ValidateControls(MagentaDepthformerConfig config, MagentaRtSessionOptions options) =>
+        _ = Control.Create(config, options.Style, options.StyleLevels, options.Role, options.Guidance, options.Temperature, options.TopK);
+
     /// <summary>One immutable conditioning and sampling snapshot; a frame reads exactly one.</summary>
     private sealed record Control(int[] InputIds, IReadOnlyList<int>? Style, int StyleLevels, int? Role,
         MagentaRtGuidance Guidance, float Temperature, int TopK)

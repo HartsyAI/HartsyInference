@@ -3,6 +3,7 @@ using HartsyInference.Audio.Models.MagentaRt;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Requests;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Audio.LiveMusic;
@@ -24,6 +25,13 @@ internal sealed class MagentaRtLiveMusicFamily(MagentaDepthformerConfig trunkCon
         spec.Catalog is null || string.Equals(spec.Catalog.Id, Registry.MagentaRtCatalog.Id, StringComparison.OrdinalIgnoreCase);
 
     /// <inheritdoc/>
+    public void ValidateControls(LiveMusicRequest request)
+    {
+        MagentaRtSessionOptions options = MagentaRtLiveMusicRunner.Options(trunkConfig, sessionDefaults, request, request.StyleTokens);
+        MagentaRtSession.ValidateControls(trunkConfig, options);
+    }
+
+    /// <inheritdoc/>
     public string ResolveFolder(ModelSpec spec)
     {
         ArgumentNullException.ThrowIfNull(spec);
@@ -43,7 +51,7 @@ internal sealed class MagentaRtLiveMusicFamily(MagentaDepthformerConfig trunkCon
                 throw new HartsyInferenceException($"'{full}' does not exist. The model folder needs the layout of google/magenta-realtime-3.");
             }
         }
-        return folder;
+        return Path.TrimEndingDirectorySeparator(folder);
     }
 
     /// <inheritdoc/>

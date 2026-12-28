@@ -31,7 +31,7 @@ public sealed class LiveMusicService : ILiveMusicService
     public void Validate(ModelSpec spec, LiveMusicRequest request)
     {
         ArgumentNullException.ThrowIfNull(request);
-        _ = Resolve(spec, request.Memory);
+        Resolve(spec, request.Memory).Family.ValidateControls(request);
     }
 
     private (ILiveMusicModelFamily Family, MemoryPolicy Memory) Resolve(ModelSpec spec, MemoryPolicy? requested)
@@ -40,6 +40,9 @@ public sealed class LiveMusicService : ILiveMusicService
         ILiveMusicModelFamily family = _families.FirstOrDefault(f => f.Handles(spec))
             ?? throw new NotSupportedException($"'{spec.Requested}' is not a live music model.");
         MemoryPolicy memory = _engine.ResolvePrimaryMemory(requested);
+        // Even a token-only opening can switch to a text style on this same lease.
+        if (!memory.AllowsCpuCompute)
+            throw new NotSupportedException("Live music requires CPU computation for text style changes and codec processing. Allow CPU computation to open a session.");
         AudioPlacement.Validate(_engine, memory, supportsLayerSharding: false);
         if (memory.Retention == "unload")
             throw new NotSupportedException("A live music session pins its runner. Use automatic retention or keep.");
@@ -99,6 +102,7 @@ public sealed class LiveMusicService : ILiveMusicService
         ArgumentNullException.ThrowIfNull(request);
         cancel.ThrowIfCancellationRequested();
         (ILiveMusicModelFamily family, MemoryPolicy memory) = Resolve(spec, request.Memory);
+        family.ValidateControls(request);
         string folder = family.ResolveFolder(spec);
         AudioRuntime runtime = _engine.AudioRuntime;
         IBackend backend = _engine.Backend;

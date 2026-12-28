@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Audio.LiveMusic;
 
@@ -9,6 +10,9 @@ internal interface ILiveMusicModelFamily
 {
     /// <summary>Whether this family serves <paramref name="spec"/>: its catalogue row, or a bare path.</summary>
     bool Handles(ModelSpec spec);
+
+    /// <summary>Check sampling and any supplied style tokens without loading a checkpoint or text encoder.</summary>
+    void ValidateControls(LiveMusicRequest request) { }
 
     /// <summary>The model folder <paramref name="spec"/> names; it is also the runner's cache key.</summary>
     string ResolveFolder(ModelSpec spec);

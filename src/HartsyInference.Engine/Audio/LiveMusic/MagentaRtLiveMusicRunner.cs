@@ -23,7 +23,7 @@ internal sealed class MagentaRtLiveMusicRunner : ILiveMusicRunner
     private readonly MagentaDepthformer _model;
     private readonly SpectroStreamDecoder _decoder;
     private readonly string? _musicCocaDirectory;
-    private readonly MagentaRtSessionOptions _baseline;
+    private readonly MagentaRtSessionOptions? _baseline;
     private readonly object _styleLock = new();
     private CpuBackend? _textBackend;
     private MusicCocaTextModel? _text;
@@ -40,8 +40,7 @@ internal sealed class MagentaRtLiveMusicRunner : ILiveMusicRunner
         _model = model;
         _decoder = decoder;
         _musicCocaDirectory = musicCocaDirectory;
-        baseline ??= new MagentaRtSessionOptions();
-        _baseline = baseline with { StyleLevels = Math.Min(baseline.StyleLevels, model.Config.StyleLevels) };
+        _baseline = baseline;
     }
 
     /// <summary>A backend can retain a prefix even when the upload fails. Register the full set
@@ -61,20 +60,27 @@ internal sealed class MagentaRtLiveMusicRunner : ILiveMusicRunner
         ArgumentNullException.ThrowIfNull(request);
         IReadOnlyList<int>? style = request.StyleTokens
             ?? (string.IsNullOrWhiteSpace(request.Prompt) ? null : StyleTokens(request.Prompt));
-        MagentaRtSessionOptions defaults = _baseline;
-        MagentaRtSessionOptions options = defaults with
-        {
-            Seed = request.Seed,
-            Temperature = request.Temperature ?? defaults.Temperature,
-            TopK = request.TopK ?? defaults.TopK,
-            Style = style,
-            Guidance = request.StyleGuidance is float g ? defaults.Guidance with { Style = g } : defaults.Guidance,
-        };
+        MagentaRtSessionOptions options = Options(_model.Config, _baseline, request, style);
         lock (_styleLock)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             return new MagentaRtLiveMusicSession(this, new MagentaRtSession(backend, _model, _decoder, options));
         }
+    }
+
+    internal static MagentaRtSessionOptions Options(MagentaDepthformerConfig config, MagentaRtSessionOptions? defaults,
+        LiveMusicRequest request, IReadOnlyList<int>? style)
+    {
+        defaults ??= new MagentaRtSessionOptions();
+        return defaults with
+        {
+            Seed = request.Seed,
+            Temperature = request.Temperature ?? defaults.Temperature,
+            TopK = request.TopK ?? defaults.TopK,
+            Style = style,
+            StyleLevels = Math.Min(defaults.StyleLevels, config.StyleLevels),
+            Guidance = request.StyleGuidance is float g ? defaults.Guidance with { Style = g } : defaults.Guidance,
+        };
     }
 
     /// <summary>The style tokens of <paramref name="prompt"/>.</summary>

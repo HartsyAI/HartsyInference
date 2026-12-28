@@ -115,7 +115,10 @@ public sealed class LiveMusicMemoryTests
             await Assert.ThrowsAsync<OutOfHostMemoryException>(() => service.OpenAsync(spec, new()));
             Assert.Equal(pending, MemoryReservation.PendingHost());
             room = history;
-            using ILiveMusicSession second = await service.OpenAsync(spec, new());
+            ModelSpec directory = spec with { LocalPath = folder + Path.DirectorySeparatorChar };
+            ModelSpec catalog = spec with { LocalPath = Path.Combine(folder, "checkpoints", "mrt3_base.safetensors") };
+            Assert.True(service.PreviewMemory(catalog, null, VramTier.Auto).Audio!.Cached);
+            using ILiveMusicSession second = await service.OpenAsync(directory, new());
             Assert.Equal(first.FrameSamples, second.FrameSamples);
             Assert.Equal(pending, MemoryReservation.PendingHost());
         }
@@ -183,6 +186,40 @@ public sealed class LiveMusicMemoryTests
             Assert.Equal(before, NativeBuffer.LiveBytes);
         }
         finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GpuLeaseCannotPromiseNoCpuComputationEvenWithoutAnInitialPrompt(bool server)
+    {
+        MemoryPolicy deny = new() { CpuCompute = "off" };
+        using InferenceEngine engine = new("cuda:6", server ? new EngineOptions { Memory = deny } : null);
+        ModelSpec spec = new() { Requested = "magenta-rt3", Modality = Modality.LiveMusic };
+        LiveMusicRequest request = new() { Memory = server ? null : deny, Prompt = server ? "test" : null };
+        NotSupportedException refused = Assert.Throws<NotSupportedException>(() => engine.LiveMusic.Validate(spec, request));
+        Assert.Contains("CPU computation", refused.Message);
+        Assert.Equal(refused.Message, (await Assert.ThrowsAsync<NotSupportedException>(() =>
+            engine.LiveMusic.OpenAsync(spec, request))).Message);
+        MemoryFit preview = await engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Memory = request.Memory });
+        Assert.Equal(MemoryFitVerdict.Unknown, preview.Verdict);
+        Assert.Equal(refused.Message, preview.Reason);
+    }
+
+    [Fact]
+    public async Task InvalidControlsFailBeforeEvenResolvingTheCheckpoint()
+    {
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = "magenta-rt3", Modality = Modality.LiveMusic };
+        foreach (LiveMusicRequest request in new LiveMusicRequest[]
+        {
+            new() { Temperature = -1 }, new() { TopK = 0 }, new() { StyleTokens = [int.MaxValue] },
+        })
+        {
+            ArgumentOutOfRangeException error = Assert.Throws<ArgumentOutOfRangeException>(() => engine.LiveMusic.Validate(spec, request));
+            Assert.Equal(error.ParamName, (await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+                engine.LiveMusic.OpenAsync(spec, request))).ParamName);
+        }
     }
 
     [Theory]
