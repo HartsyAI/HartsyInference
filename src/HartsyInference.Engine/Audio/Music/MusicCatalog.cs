@@ -252,14 +252,13 @@ internal static class MusicCatalog
                 tokens[i] = rawIds[i];
             }
             tokens[rawIds.Count] = T5Tokenizer.EosTokenId;
-            Tensor textStates = textEncoder.Encode(backend, [tokens], [T5Tokenizer.CreateAttentionMask(tokens)]);
+            Tensor textStates = EncodeMusicGenText(backend, textEncoder.EnumerateWeights(),
+                () => textEncoder.Encode(backend, [tokens], [T5Tokenizer.CreateAttentionMask(tokens)]));
             try
             {
-                backend.Sync();
-                backend.FreeWeights(textEncoder.EnumerateWeights());
                 // MusicGen/AudioGen are trained on windows of at most 30 s. Sampling knobs ride the request
                 // (null = the model's own defaults: cfg_coef 3.0, temperature 1.0, top-k 250, top-p off).
-                float[] samples = pipeline.Synthesize(backend, textStates,
+                float[] samples = pipeline.Synthesize(backend, textStates, ct,
                     seconds: Seconds(request, audioGen), seed: request.Seed ?? 0,
                     guidance: Guidance(request),
                     temperature: request.Temperature is > 0 ? (float)request.Temperature.Value : null,
@@ -280,6 +279,37 @@ internal static class MusicCatalog
         };
         scope.Commit();
         return runner;
+    }
+
+    /// <summary>T5 can promote weights partway through encoding. Release those device copies on every exit,
+    /// transferring the states to the decoder only when both synchronization and release succeeded.</summary>
+    internal static Tensor EncodeMusicGenText(IBackend backend, IEnumerable<Tensor> weights, Func<Tensor> encode)
+    {
+        Tensor? states = null;
+        bool ready = false;
+        try
+        {
+            states = encode();
+            backend.Sync();
+            ready = true;
+            return states;
+        }
+        finally
+        {
+            MusicGenCleanup cleanup = new();
+            bool released = false;
+            try
+            {
+                backend.FreeWeights(weights);
+                released = true;
+            }
+            catch (Exception error)
+            {
+                cleanup.Record(error);
+            }
+            if (!ready || !released) cleanup.Dispose(states);
+            cleanup.Finish(ready);
+        }
     }
 
     /// <summary>The MusicGen combined checkpoint: small ships model.safetensors; medium ships pytorch_model.bin.</summary>

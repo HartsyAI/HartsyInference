@@ -20,6 +20,8 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
     private readonly MusicGenConfig _cfg = cfg;
     private readonly MusicGenDecoder _decoder = decoder;
     private readonly EnCodec _codec = codec;
+    // A warm runner keeps its device weights across calls. Pre-existing copies belong to the caller.
+    private readonly Dictionary<IBackend, Tensor[]> _deviceWeights = new(ReferenceEqualityComparer.Instance);
     private int _disposed;
 
     /// <summary>Self-attention cache geometry including the codebook delay and the optional guidance row.</summary>
@@ -37,9 +39,16 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
     /// false = greedy argmax). <paramref name="onStep"/> gets (steps done, steps total).</para></summary>
     public float[] Synthesize(IBackend backend, Tensor t5States, float seconds = 8f, int seed = 0,
         float? guidance = null, float? temperature = null, int? topK = null, float? topP = null, bool useSampling = true,
+        Action<int, int>? onStep = null) =>
+        Synthesize(backend, t5States, CancellationToken.None, seconds, seed, guidance, temperature, topK, topP, useSampling, onStep);
+
+    /// <summary>Engine entry point. Check cancellation between complete launches, outside every graph capture.</summary>
+    internal float[] Synthesize(IBackend backend, Tensor t5States, CancellationToken cancel, float seconds = 8f, int seed = 0,
+        float? guidance = null, float? temperature = null, int? topK = null, float? topP = null, bool useSampling = true,
         Action<int, int>? onStep = null)
     {
         ThrowIfDisposed();
+        cancel.ThrowIfCancellationRequested();
         Stopwatch sw = Stopwatch.StartNew();
         int k = _cfg.NumCodebooks;
         float temp = temperature ?? _cfg.Temperature;
@@ -55,10 +64,18 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
         // CFG cond+uncond are decoded as ONE batch=B pass (B=2 with CFG, else 1): batch row 0 cross-attends the
         // T5 text, row 1 the null (zeros) branch. Halves the per-step kernel count and widens every GEMM vs two
         // sequential passes. Build the batched, once-projected cross states [B, T, hidden].
+        bool graphOn = backend.StepGraphSupported && backend.GraphDecodeSupported && EngineKnobs.MusicgenGraphOff.Value is null;
+        // Text projection and cross-attention can promote weights even before the explicit preload.
+        if ((graphOn || backend.Device.IsGpu) && !_deviceWeights.ContainsKey(backend))
+        {
+            _deviceWeights.Add(backend, [.. _decoder.EnumerateWeights().Concat(_codec.EnumerateWeights())
+                .Distinct().Where(weight => !backend.IsWeightResident(weight))]);
+        }
         MusicGenKvCache cache = CreateCache(backend, t5States, B, tTotal);
-        bool graphOn = false, graphDead = false, completed = false;
+        bool graphDead = false, completed = false, preloading = false;
         try
         {
+            cancel.ThrowIfCancellationRequested();
             _decoder.EnsureGraphBuffers(B);
 
             // Standard causal-LM AR loop (HF `_sample`): feed the previous delay-masked frame — starting with the
@@ -71,17 +88,21 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
             // 0..GraphCaptureStep-1 run eagerly THROUGH the fixed buffers (warming resident weights/cross-K/V so nothing
             // inside capture does a sync upload); the capture step records + launches; later steps replay. Any
             // capture-illegal op falls back to eager for the rest of the generation.
-            graphOn = backend.StepGraphSupported && backend.GraphDecodeSupported
-                && EngineKnobs.MusicgenGraphOff.Value is null;
             const int GraphCaptureStep = 3;
             if (graphOn)
             {
+                // The backend has one graph slot. Even a previous run of this decoder captured
+                // different KV and logits addresses, so it cannot be replayed for this request.
+                if (backend.StepGraphReady || backend.StepGraphOwner is not null) backend.StepGraphReset();
                 backend.StepGraphOwner = this;
+                preloading = true;
                 backend.PreloadWeights(_decoder.EnumerateWeights());   // pin so no pageable upload invalidates capture
+                preloading = false;
             }
 
             for (int step = 0; step < tTotal; step++)
             {
+                cancel.ThrowIfCancellationRequested();
                 int pos = cache.Length;
                 // Per-step-varying inputs, refreshed OUTSIDE any capture region.
                 _decoder.PrepareEmbed(backend, prev, pos, B);
@@ -99,27 +120,19 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
                     try
                     {
                         _decoder.RunBatchedIntoFixed(backend, cache);
+                        if (capture) backend.StepGraphEndAndLaunch();   // capture records without executing
                     }
-                    catch (Exception ex) when (capture)
+                    catch (Exception ex) when (capture && ex is IGraphCaptureError { CanRetryEagerly: true })
                     {
-                        backend.StepGraphReset(); graphDead = true;
-                        Logs.Warning($"[MusicGen graph] capture invalidated — eager fallback: {ex.Message}");
+                        backend.StepGraphReset();
+                        graphDead = true;
+                        cancel.ThrowIfCancellationRequested();
+                        Logs.Warning($"[MusicGen graph] capture failed — eager fallback: {ex.Message}");
+                        // Both cache.Length and the device position still name the same slot. Retry it
+                        // once before advancing, without trying to finish the aborted capture.
                         _decoder.RunBatchedIntoFixed(backend, cache);
                     }
-                    if (capture)
-                    {
-                        try
-                        {
-                            backend.StepGraphEndAndLaunch();   // capture records without executing — this runs the step
-                            Logs.Info("[MusicGen graph] batched decode step captured; replaying via cuGraphLaunch.");
-                        }
-                        catch (Exception ex)
-                        {
-                            backend.StepGraphReset(); graphDead = true;
-                            Logs.Warning($"[MusicGen graph] capture failed — eager fallback: {ex.Message}");
-                            _decoder.RunBatchedIntoFixed(backend, cache);
-                        }
-                    }
+                    if (capture && !graphDead) Logs.Info("[MusicGen graph] batched decode step captured; replaying via cuGraphLaunch.");
                 }
                 cache.Length = pos + 1;   // device KV was appended at slot=pos by the launch
                 float[][][] batched = _decoder.ReadBatchedLogits(backend, B);
@@ -147,8 +160,11 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
 
                 // The delay-masked frame just produced becomes the next step's input.
                 for (int c = 0; c < k; c++) prev[c] = delayed[step, c];
+                cancel.ThrowIfCancellationRequested();
                 onStep?.Invoke(step + 1, tTotal);
             }
+            // The last progress callback may cancel before the codec starts.
+            cancel.ThrowIfCancellationRequested();
             completed = true;
         }
         finally
@@ -171,25 +187,26 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
             try { _decoder.ReleaseGraphBuffers(); }
             catch (Exception error) { cleanup.Record(error); }
             cleanup.Dispose(cache);
+            if (preloading) ReleaseDeviceWeights(backend);
             cleanup.Finish(completed);
         }
 
         int[,] real = MusicGenDelay.Revert(delayed, _cfg.DelayPattern, tReal);
 
         // Pack into EnCodec's [nQ, batch=1, T] Int32 grid and decode.
-        Tensor codes = new(new TensorShape(k, 1, tReal), DType.I32);
+        using Tensor codes = new(new TensorShape(k, 1, tReal), DType.I32);
         int* cp = (int*)codes.DataPointer;
         for (int c = 0; c < k; c++)
             for (int j = 0; j < tReal; j++)
                 cp[(long)c * tReal + j] = Math.Clamp(real[j, c], 0, _cfg.CodebookSize - 1);
 
-        Tensor audioT = _codec.Decode(backend, codes, batch: 1, tFrames: tReal);
-        codes.Dispose();
+        cancel.ThrowIfCancellationRequested();
+        using Tensor audioT = _codec.Decode(backend, codes, batch: 1, tFrames: tReal);
+        cancel.ThrowIfCancellationRequested();
 
         int n = (int)audioT.Shape[audioT.Shape.Rank - 1];
         float[] audio = new float[n];
         Buffer.MemoryCopy((void*)audioT.DataPointer, System.Runtime.CompilerServices.Unsafe.AsPointer(ref audio[0]), n * 4, n * 4);
-        audioT.Dispose();
         sw.Stop();
         Logs.Info($"MusicGen: {tReal} frames → {audio.Length} samples ({audio.Length / (double)_cfg.CodecSampleRate:F1}s) in {sw.ElapsedMilliseconds}ms (batch={B}, graph={(graphOn && !graphDead)}).");
         return audio;
@@ -228,8 +245,20 @@ public sealed unsafe class MusicGenPipeline(MusicGenConfig cfg, MusicGenDecoder 
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        foreach (IBackend backend in _deviceWeights.Keys.ToArray()) ReleaseDeviceWeights(backend);
         _decoder.Dispose();
         GC.SuppressFinalize(this);
+    }
+
+    private void ReleaseDeviceWeights(IBackend backend)
+    {
+        if (!_deviceWeights.Remove(backend, out Tensor[]? owned) || owned.Length == 0) return;
+        try { backend.FreeWeights(owned); }
+        catch (Exception error)
+        {
+            // Never replace the preload failure or prevent the runner from releasing its mappings.
+            Logs.Warning($"[MusicGen] Weight cleanup failed ({error.GetType().Name}).");
+        }
     }
 
     private void ThrowIfDisposed()
