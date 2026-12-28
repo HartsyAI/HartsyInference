@@ -58,6 +58,8 @@ Both builds returned the same tokens within each placement. The resident reply d
 
 Nanbeige 4.3 3B Q4_K_M and Q8_0 each processed 36 input tokens and eight generated tokens. Neither produced visible answer text in that budget. First token times were 467 and 49,309 ms respectively. These measurements preceded the Windows physical-memory change and do not isolate the cause of the long Q8_0 prefill.
 
+On December 28 a separate guarded Q4_K_M attempt on the 3060 requested 128 tokens with thinking disabled. The CLI reported an unknown CUDA forecast. The campaign stopped the worker after 28.106 s at its 6,656 MiB process limit. Sampled private memory reached 7,056,240,640 bytes and peak working set reached 6,428,139,520 bytes. This produced no completion. The stop was a harness limit, with 6,854,520,832 bytes of system RAM still available. Keep the [earlier CPU result](ARCHITECTURES.md#prior-executions-outside-the-candidate-list) separate.
+
 During a separate Qwen3.5 4B Q8_0 test the CUDA allocation budget reported 10.99 GiB. The 8.80 GiB forecast admitted the model and the prefill recheck refused it with 1.44 GiB left for a 2.05 GiB requirement. On this shared host the new optional NVML reading reported 4,088 MiB, compared with 4,181 MiB from nvidia-smi after the probe exited. Subsequent forced CUDA preview refused before loading with 3.81 GiB available. In another snapshot Auto reported both deficits for 17 input tokens, eight output tokens and context 8,192. It needed 8.80 GiB on the GPU with 2.59 GiB available or 26.20 GiB RAM with 23.80 GiB available for expanded CPU execution.
 
 ## Two-card reference on Linux

@@ -8,26 +8,30 @@ used CLI builds from `639a1ceb6` and the Auto memory worktree. Other jobs were a
 
 Pick one complete local checkpoint per architecture across all modalities. Prefer the smallest supported package with its required sidecars. Identify the architecture from GGUF metadata or the package configuration and confirm the engine route. Count copies, sizes, fine-tunes and quantizations once when they run the same graph. Keep distinct graphs separate even if they share a catalog name. Repeat a covered architecture only for a specific regression, placement or hardware check.
 
-These are historical **execution** results across revisions. The [initial CLI records](COVERAGE.csv) and [follow-ups](FOLLOWUP.csv) give 70 keys with a completed observation. Grouping the keys as described below leaves 54 representatives with output. [SDXL on the 4090](CUDA.md#sdxl-and-depth-on-the-linux-gpu-host) adds one outside those CSV successes. The 55 representatives span 11 modalities in these records. A direct call to the Embedding service exercised a twelfth modality with the same Granite decoder already counted under Text. Output alone establishes neither numerical parity nor coverage on every device. The 324 catalog keys include missing packages and can also hide multiple architectures, so there is no reliable percentage yet.
+The [earlier runs by architecture](ARCHITECTURES.md) add production evidence from other releases. Together the two records have real outputs in **all 16 modalities**. This does not mean every architecture is covered or that this branch ran every modality. Check [missing results and unverified paths](ARCHITECTURES.md#unresolved-outputs-or-execution-choices) before scheduling another job.
 
-| Modality | Representative catalog IDs with output | Open checks and limits |
+The following counts cover **campaign executions** across revisions only. The [initial CLI records](COVERAGE.csv) and [follow-ups](FOLLOWUP.csv) give 70 keys with a completed observation. Grouping the keys as described below leaves 54 representatives with output. [SDXL on the 4090](CUDA.md#sdxl-and-depth-on-the-linux-gpu-host) adds one outside those CSV successes. The 55 representatives span 11 modalities in these records. A direct call to the Embedding service exercised a twelfth modality with the same Granite decoder already counted under Text. The separate recorded JiT-World run below covers sampling and decode from saved conditioning. Output alone establishes neither numerical parity nor coverage on every device. The 324 catalog keys include missing packages and can also hide multiple architectures, so there is no reliable percentage yet.
+
+| Modality | Campaign representatives with output | Campaign gaps and limits |
 |---|---|---|
-| Decision | — | Clef, Clef-2 and Nemotron fixtures. The installed Nemotron NVFP4 package still needs a full run. |
+| Decision | — | Clef, Clef-2 and Nemotron fixtures. No new full Nemotron run on this branch. |
 | Embedding | [Granite via the CPU service](#decoder-embeddings-on-december-28-utc) | Same decoder as Text. The Qwen3-Embedding HF component ran separately. A trained GGUF embedding checkpoint remains unverified. |
 | Fx | `demucs`, `kim-vocal-2`, `resemble-enhance`, `voice-isolator`, `voice-isolator-realtime` | The realtime isolator is causal. DeFormer S timed out. |
-| Image | `sd15`, `sdxl` | SDXL failed on the 3060. Check the Flux2 Klein package separately. |
-| LiveMusic | — | Magenta RT3 needs a full run through the first audible frame. A one-frame stream returns lookahead silence. |
-| Mesh | `budget3d-idol`, `hunyuan3d-mini`, `hunyuan3d-part` | Idol, shape and P3-SAM are separate. Check the YAML before grouping other Hunyuan3D builds. |
+| Image | `sd15`, `sdxl` | SDXL failed on the 3060. Klein has prior output only. |
+| LiveMusic | — | The installed Magenta RT3 still needs a new memory measurement through the first audible frame. A one-frame stream returns lookahead silence. |
+| Mesh | `budget3d-idol`, `hunyuan3d-mini`, `hunyuan3d-part` | Idol, shape and P3-SAM are separate. See the historical mesh outputs for the other configurations. |
 | Music | `musicgen`, `stableaudio` | MusicGen Small and Stable Audio Open Small ran. AudioGen shares a decoder but its loader remains untested end to end. |
 | Restore | — | SeedVR2 conversion, host profile and phase fixtures. No complete checkpoint located. |
 | Signal | `universal-brain-base` | Base case only. |
-| Speech | `bark`, `chatterbox`, `cosyvoice`, `csm`, `f5`, `fishspeech`, `gptsovits`, `indextts`, `indextts2`, `kokoro`, `melotts`, `neutts`, `piper`, `pockettts`, `qwen3tts`, `sparktts`, `styletts2`, `zipvoice` | IndexTTS 2.5 ran. The 2.0 conditioner, Kyutai TTS and Haru need separate checks. Each speaker pack uses its parent architecture. |
+| Speech | `bark`, `chatterbox`, `cosyvoice`, `csm`, `f5`, `fishspeech`, `gptsovits`, `indextts`, `indextts2`, `kokoro`, `melotts`, `neutts`, `piper`, `pockettts`, `qwen3tts`, `sparktts`, `styletts2`, `zipvoice` | IndexTTS 2.5 ran. IndexTTS 2.0, Kyutai TTS and Haru have earlier results. Each speaker pack uses its parent architecture. |
 | Text | `granite-moe`, `llama3`, `qwen35` | Both Nanbeige 3B quants generated tokens without visible text. Dense Qwen3.5 cannot verify [the reported MoE path](AUTO_PLACEMENT.md#qwen-regression). |
 | Transcribe | `coheretranscribe`, `kyutaistt`, `moonshine`, `moonshinestreaming`, `whisper` | Moonshine's sliding-window encoder is separate. Kyutai recognition cannot verify synthesis. |
-| Video | `bernini-r-1.3b` | Five PNG frames matched. FastFrames and PixVid still need full runs. |
+| Video | `bernini-r-1.3b` | Five PNG frames matched. FastFrames and PixVid have earlier full runs. |
 | Vision | `birefnet`, `birefnet-v2-dis5k`, `da3-s`, `da3-mono-l`, `depth-anything`, `depthpro2-s`, `dinov2`, `dinov3-vitl16`, `grounding-dino`, `real-esrgan-x4plus`, `rmbg`, `sam3`, `yolo11` | BiRefNet general passed the shapes control after a zero portrait mask. YOLO used an explicit detector. |
 | VoiceConvert | `openvoice`, `rvc` | Non-silent audio. Voice quality remains unchecked. |
-| World | — | Tiny SANA-WM components and scripted clips. No full checkpoint execution recorded. |
+| World | — | See the separate recording below and the [earlier SANA-WM CLI runs](ARCHITECTURES.md#prior-executions-outside-the-candidate-list). Cold SDK startup on this branch remains unverified. |
+
+[JiT-World recording comparison](https://github.com/HartsyAI/HartsyInference/pull/2060) ran seven blocks at 832 × 480 on an RTX 3060, starting with saved text and controls. The baseline and host-cache candidate matched all seven final latents and 119 RGB frames. Sampling, decoding and writing RGB took 8,492.000 and 6,737.325 seconds respectively. Sampled GPU peaks reached 10,072 and 10,210 MiB. This is prior architecture output from a separate PR. It excludes setup, text encoding and MP4 encoding. It supplies no cold host peak for the Auto branch. The local SDK input inventory includes 13 merged model shards, 14 text shards, both VAEs and the tokenizer files. These files alone do not establish end-to-end execution.
 
 The [Silero VAD check](../../tests/HartsyInference.Audio.Tests/Wake/SileroVadRealWeightsTests.cs) ran the installed 16 kHz speech detector on CPU. Set `HARTSY_SILERO_WAKE_ROOT` to the directory containing `vad/silero_vad_16k.safetensors`. On eight synthetic 512-sample windows the probabilities ranged from 0.0016697817 to 0.0082909195. Reset reproduced all eight values exactly. Native buffers above baseline held 1,239,556 bytes after opening and 1,274,988 after scoring. Both mapped and native counters returned to baseline on disposal. These are snapshots of the detector, excluding the rest of the wake-word pipeline. This auxiliary check does not change the CLI totals.
 
@@ -151,6 +155,20 @@ A Windows CPU run of the tiny service fixture at `2f3c7d649` compared the foreca
 The CUDA and Vulkan implementations of `Fill` write the new histories through the host pointer. Every backend therefore charges those host bytes, including on a second opening. GPU plans also reserve space for the histories when processing starts. That reserve is separate from the observed native allocations. Set `MAGENTA_RT3_DIR` to the local base directory and run the opt-in `InstalledColdAndConcurrentOpenOwnExactlyOneTrunkAndTwoHistories` integration test to compare the same counters on the installed model.
 
 A simulated device with 60 bytes free, 28 bytes of preload headroom, 64 bytes of weights and 16 bytes of required histories admits 32 bytes of preload. The second stream reserves another 16 bytes on the device. A reading of 15 then rejects it. Separate tests distinguish missing telemetry from zero and recheck competing claims before uploading. These checks cover opening a stream. Full-size CPU and GPU openings, individual frames, text conditioning, output buffers and first-frame latency remain unverified.
+
+### Magenta RT3 first frame
+
+The installed checkpoint's CPU CLI forecast has 9,682,857,328 bytes of source files, 9,086,067,464 private weight bytes and 4,878,176 more bytes per open stream. The first frame separately requires 38,191,104 bytes for retained F32 keys and values across the encoder, temporal, cross and depth windows. The CLI returned `Unknown` because transient workspace, text style and waveform memory remain unbounded by this check. This is header evidence only.
+
+On the tiny CPU fixture the additional 5,632 bytes predicted per stream matched the increase in live native bytes on each of two streams. The previous lease started generating even with a one-byte shortfall. The new check refused the same call, preserving the output sentinel, frame count and pending claims. At the exact budget a two-frame call matched two one-frame calls. The next frame reused the windows without probing again. Injected Vulkan commit pressure and cancellation released the combined host, commit and device claims. Simulated CUDA device pressure refused activation without asking for a second host copy.
+
+Seven of eight initial failure cases failed against the prior runtime. The interrupted logit projection alone retained 200 bytes after the call. Tests now interrupt encoder, cross and depth writes, prefill, projection, normalization, both residual writes and pin refresh. A corrected argument or an admission refusal can be retried. A failure after generation starts requires a new stream. Direct rotary allocation failure remains untested.
+
+On the RTX 3060, driver 610.88, the tiny service test generated four frames in two calls with an activation sweep between calls. The first-frame plan charged 18,944 device bytes on both CUDA and Vulkan, with 0 and 5,632 additional host bytes respectively. The Vulkan session refused with zero host room and then resumed with the exact host budget. The maximum PCM difference from CPU was zero on CUDA and 3.05 × 10⁻⁵ on Vulkan. A separate eight-frame direct session matched every greedy code with the same maximum differences. These numbers are output checks and projected storage. No device peak was measured by these tests. All six Vulkan cast ownership checks passed, including three on the physical device.
+
+### Zero recipe reserves
+
+Three regressions reproduced the refusal of an explicit zero memory reserve on an SD 1.5 CPU header, an unprofiled GPU and a component placement. With the corrected interpretation, the 16 mandatory CPU bytes still require physical RAM and commit. A zero limit, a positive server reserve or a prohibition on CPU or storage use still constrains admission. The GPU telemetry checks distinguish zero available bytes from a missing reading.
 
 ### Load and cancellation failures on December 28 UTC
 
