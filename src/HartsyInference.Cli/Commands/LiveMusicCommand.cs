@@ -10,7 +10,7 @@ namespace HartsyInference.Cli.Commands;
 public sealed class LiveMusicCommand : Command<LiveMusicCommand.Settings>
 {
     /// <summary>Options for <c>hartsy live-music</c>.</summary>
-    public sealed class Settings : CommandSettings
+    public sealed class Settings : MemoryPlacementCliSettings
     {
         /// <summary>The first style as text.</summary>
         [CommandArgument(0, "[style]")]
@@ -77,9 +77,12 @@ public sealed class LiveMusicCommand : Command<LiveMusicCommand.Settings>
     public override int Execute(CommandContext context, Settings settings)
     {
         ParamState parameters;
+        int? gpu;
+        EngineOptions? options;
         try
         {
             parameters = Parameters(settings);
+            (gpu, options) = PlacementCli.Build(settings, settings.Backend);
         }
         catch (ArgumentException ex)
         {
@@ -89,13 +92,20 @@ public sealed class LiveMusicCommand : Command<LiveMusicCommand.Settings>
         ModelSpec spec = ModelResolver.Resolve(settings.Model, settings.ModelPath, Modality.LiveMusic);
         string label = CommandRunner.ResolveLabel(spec, settings.Model);
         return CommandRunner.Run(Modality.LiveMusic, spec, settings.Style, parameters, settings.Backend, settings.Quiet,
-            settings.Output, label, showResponseRule: false);
+            settings.Output, label, showResponseRule: false, gpu, options);
     }
 
     /// <summary>The parameter bag of <paramref name="settings"/>; a malformed style change is refused here, before any load.</summary>
     internal static ParamState Parameters(Settings settings)
     {
-        ParamState parameters = new(Modality.LiveMusic) { Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output };
+        if (settings.TextEncoderGpu is not null || settings.VaeGpu is not null || settings.CfgParallelGpu is not null
+            || settings.DitShardGpu is not null || settings.LmShardGpu is not null || settings.ContextParallelGpus is { Length: > 0 }
+            || settings.Parallel is not null)
+            throw new ArgumentException("Live music uses one primary device. Omit parallel and secondary GPU options.");
+        ParamState parameters = new(Modality.LiveMusic)
+        {
+            Backend = settings.Backend, Model = settings.Model, OutputDir = settings.Output, Memory = settings.Policy(),
+        };
         if (settings.Seconds is double seconds)
         {
             LiveMusicDispatch.CheckSeconds(seconds);

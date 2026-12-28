@@ -47,6 +47,10 @@ public static class GenerationDispatch
         {
             engine.Music.Validate(spec, BuildMusicRequest(prompt, parameters), parameters.GetBool("score-only", false));
         }
+        if (spec.Modality == Modality.LiveMusic)
+        {
+            engine.LiveMusic.Validate(spec, LiveMusicDispatch.Request(prompt, parameters));
+        }
         if (spec.Modality == Modality.Speech && !parameters.GetBool("duplex", false))
         {
             speech = BuildSpeechRequest(prompt, parameters);

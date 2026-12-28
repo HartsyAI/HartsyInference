@@ -21,6 +21,25 @@ namespace HartsyInference.API.Tests;
 public sealed class MemoryEndpointTests
 {
     [Fact]
+    public void LiveMusicPreviewUsesTheModelAndPolicyWithoutAStyleOrDuration()
+    {
+        JsonSerializerOptions options = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
+        MemoryPlanRequest input = JsonSerializer.Deserialize<MemoryPlanRequest>(
+            """{"modality":"liveMusic","model":"magenta-rt3","modelPath":"local","memory":{"multiGpu":"off","retention":"keep"}}""", options)!;
+        Assert.Equal(Modality.LiveMusic, input.Modality);
+        Assert.Equal("local", input.ModelPath);
+        MemoryEstimateRequest request = input.ToEstimate();
+        Assert.Equal("off", request.Memory!.MultiGpu);
+        Assert.Equal("keep", request.Memory.Retention);
+        Assert.Null(request.Duration);
+        Assert.Null(request.Text);
+        Assert.Throws<ArgumentException>(() => new MemoryPlanRequest
+        {
+            Model = "magenta-rt3", Modality = Modality.LiveMusic, SpeechText = "unexpected",
+        }.ToEstimate());
+    }
+
+    [Fact]
     public void SeparatorPreviewCarriesTheLocalCheckpointAndCpuWorkingSet()
     {
         JsonSerializerOptions options = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };

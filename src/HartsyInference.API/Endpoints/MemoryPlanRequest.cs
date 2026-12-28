@@ -77,7 +77,8 @@ public sealed class MemoryPlanRequest
     /// <summary>Convert the HTTP envelope to the engine's estimate input without guessing missing geometry.</summary>
     internal MemoryEstimateRequest ToEstimate()
     {
-        if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe or Modality.Music or Modality.Speech or Modality.Fx))
+        if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision
+            or Modality.Embedding or Modality.Transcribe or Modality.Music or Modality.LiveMusic or Modality.Speech or Modality.Fx))
             throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
         if (Voice is not null && Modality != Modality.Speech)
             throw new ArgumentException("Voice requires a speech preview.");

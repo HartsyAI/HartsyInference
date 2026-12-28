@@ -32,7 +32,7 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         public string Backend { get; init; } = "auto";
 
         [CommandOption("--modality")]
-        [Description("Text (default), image, video, mesh, vision, embedding, transcribe, speech, music or fx.")]
+        [Description("Text (default), image, video, mesh, vision, embedding, transcribe, speech, music, livemusic or fx.")]
         public Modality Modality { get; init; } = Modality.Text;
 
         [CommandOption("--voice")]
@@ -127,7 +127,8 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         /// <summary>Build the same request shape used by generation, preserving unknown context when no prompt is supplied.</summary>
         internal MemoryEstimateRequest Estimate(bool returnsSvg = false)
         {
-            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision or Modality.Embedding or Modality.Transcribe or Modality.Music or Modality.Speech or Modality.Fx))
+            if (Modality is not (Modality.Text or Modality.Image or Modality.Video or Modality.Mesh or Modality.Vision
+                or Modality.Embedding or Modality.Transcribe or Modality.Music or Modality.LiveMusic or Modality.Speech or Modality.Fx))
                 throw new ArgumentException($"Memory previews are unavailable for {Modality}.");
             if (Voice is not null && Modality != Modality.Speech)
                 throw new ArgumentException("--voice requires a speech preview.");
