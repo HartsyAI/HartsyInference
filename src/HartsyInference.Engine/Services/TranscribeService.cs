@@ -49,6 +49,12 @@ public sealed class TranscribeService : ITranscribeService
         AudioJob job = BatchJob(spec, repo, backend.Device.IsCpu) with { Memory = request.Memory };
         if (job.HostWindow is { } window)
             request = request with { PendingDecodeBytes = window.Claim };
+        else if (backend.Device.IsCuda && job.ReadProfile is not null)
+        {
+            WhisperDeviceWindow device = new(backend, cancel);
+            job = job with { DecodeWindow = device };
+            request = request with { PendingDecodeBytes = device.Claim };
+        }
         return _engine.AudioRuntime.RunWithLoadAsync(backend, job, async (ct, weightsLoaded) =>
         {
             // Decode straight to the rate the pipeline wants (it would resample otherwise).

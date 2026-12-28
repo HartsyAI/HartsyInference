@@ -185,16 +185,22 @@ internal sealed class MemoryReservation : IDisposable
     }
 
     /// <summary>Recheck the pending claim and return room net of competing leases, from the same reading and lock.</summary>
-    internal long RecheckRoom(string resource, long available)
+    /// <param name="resource">Key of the original claim.</param>
+    /// <param name="available">Current free bytes before subtracting competing leases.</param>
+    /// <param name="requiredNow">During a partial upload, check the remaining phase without
+    /// releasing the rest of the original promise until the allocation is confirmed.</param>
+    internal long RecheckRoom(string resource, long available, long? requiredNow = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(available);
+        if (requiredNow.HasValue) ArgumentOutOfRangeException.ThrowIfNegative(requiredNow.Value);
         lock (Sync)
         {
             if (!_claims.TryGetValue(resource, out MemoryClaim claim))
                 return Math.Max(0, available - Pending.GetValueOrDefault(resource));
             long pending = Pending[resource] - claim.RequiredBytes;
-            if (claim.RequiredBytes > available - pending)
-                throw Refusal(claim with { AvailableBytes = available }, Math.Max(0, available - pending), pending);
+            long required = requiredNow ?? claim.RequiredBytes;
+            if (required > available - pending)
+                throw Refusal(claim with { AvailableBytes = available, RequiredBytes = required }, Math.Max(0, available - pending), pending);
             return available - pending;
         }
     }

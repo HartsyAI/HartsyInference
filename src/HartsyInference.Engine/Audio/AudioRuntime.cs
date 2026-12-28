@@ -165,6 +165,7 @@ internal sealed partial class AudioRuntime
         // A layer-split job passes its stage backends so EVERY stage device is gated, not just the primary.
         using IDisposable turn = await AcquireTurnAsync(backend, stageBackends, cancel).ConfigureAwait(false);
         using AudioHostWindow? window = job.HostWindow;
+        using WhisperDeviceWindow? decode = job.DecodeWindow;
         using MemoryReservation? workspace = reserveResident is not null && job.Cache.IsResident(job.Key) ? reserveResident(cancel) : null;
         using MemoryReservation? reservation = PrepareLoad(backend, job, stageBackends, cancel, out long conversions);
         LoadProbe probe = default;
@@ -726,7 +727,10 @@ internal sealed partial class AudioRuntime
         if (total <= 0) return Reserve();
         long available = Math.Clamp(free, 0, total);
         if (!capped && required > available) return Reserve();
-        return Reserve(new MemoryClaim(backend.DeviceKey, required, available));
+        MemoryReservation? claim = Reserve(new MemoryClaim(backend.DeviceKey, required, available));
+        if (claim is not null)
+            job.DecodeWindow?.Attach(claim, required - reserve, profile?.DecodeCacheBytes ?? 0, reserve, capped);
+        return claim;
     }
 
     /// <summary>When switching to a different model, drops every other resident pipeline if free host RAM is under its floor or free VRAM is under <see cref="SwitchThresholdBytes"/> for the incoming model's estimated need, keeping the incoming runner (asked for by ITS cache's bare key) and every pinned runner. Same-model repeat requests never evict, so warm generation stays warm. The keep decision has to go through <see cref="AudioJob.Cache"/>: the caches store bare keys, and handing them the prefixed <see cref="AudioJob.ModelKey"/> used to match nothing, so under pressure every switch evicted the model about to run and reloaded it.</summary>

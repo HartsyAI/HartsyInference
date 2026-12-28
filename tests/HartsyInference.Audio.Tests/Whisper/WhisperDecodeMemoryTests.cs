@@ -126,11 +126,13 @@ public sealed class WhisperDecodeMemoryTests : IDisposable
         Assert.Equal(before, NativeBuffer.LiveBytes);
     }
 
-    [Fact]
-    public void FailedCrossProjectionNeverCreditsPartialState()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FailedCrossProjectionNeverCreditsPartialState(bool cuda)
     {
         int projections = 0;
-        IBackend backend = ForwardingBackend.Create(_cpu, (_, _, _, _) =>
+        IBackend backend = ForwardingBackend.Create(cuda ? EagerDevice() : _cpu, (_, _, _, _) =>
         {
             if (++projections == 4) throw new OutOfMemoryException("injected value projection failure");
             return false;
@@ -158,23 +160,76 @@ public sealed class WhisperDecodeMemoryTests : IDisposable
     }
 
     [Fact]
-    public void DeviceDecodeDoesNotReportHostCacheBytes()
+    public void VulkanDecodeDoesNotRetireAPendingClaim()
     {
-        IBackend backend = ForwardingBackend.Create(_cpu, intercept: DispatchProxy.Create<IBackend, CacheProbe>(),
-            intercepted: new HashSet<string> { "get_Device" });
+        IBackend backend = EagerDevice(vulkan: true);
         List<long> pending = [];
         using WhisperDecoder.DecodeState state = _decoder.StartDecodeWithBudget(backend, _encoded, pending.Add);
         _decoder.DecodeStep(backend, [1], state).Dispose();
         Assert.Empty(pending);
     }
 
+    [Fact]
+    public void CudaClaimsEachPassAndRetiresBothCachesBeforeTheFirstStep()
+    {
+        IBackend backend = EagerDevice();
+        List<long> pending = [];
+        long before = Baseline();
+        void Check(long bytes)
+        {
+            Assert.Equal(before + (bytes == 0 ? SelfBytes + CrossBytes : 0), NativeBuffer.LiveBytes);
+            pending.Add(bytes);
+        }
+        void Pass(WhisperAttentionProbe? probe)
+        {
+            using WhisperDecoder.DecodeState state = _decoder.StartDecodeWithBudget(backend, _encoded, Check);
+            Assert.Equal(0L, pending[^1]);
+            _decoder.DecodeStep(backend, [1, 2], state, probe).Dispose();
+            if (probe is null) _decoder.DecodeStep(backend, [3], state).Dispose();
+        }
+        Pass(null);
+        Pass(new WhisperAttentionProbe([new WhisperAlignmentHead(1, 0)], Rows));
+        Assert.Equal(new[] { SelfBytes + CrossBytes, 0L, SelfBytes + CrossBytes, 0L }, pending);
+        Assert.Equal(before, NativeBuffer.LiveBytes);
+    }
+
+    [Fact]
+    public void CudaCancellationAfterPublicationDisposesBothCaches()
+    {
+        IBackend backend = EagerDevice();
+        OperationCanceledException stop = new("cancel after allocation");
+        long before = Baseline();
+        Assert.Same(stop, Assert.Throws<OperationCanceledException>(() =>
+            _decoder.StartDecodeWithBudget(backend, _encoded, bytes =>
+            {
+                if (bytes == 0) throw stop;
+            })));
+        Assert.Equal(before, NativeBuffer.LiveBytes);
+    }
+
+    // Back each simulated CUDA allocation with a native CPU buffer so the callbacks can check its lifetime.
+    private IBackend EagerDevice(bool vulkan = false)
+    {
+        IBackend proxy = DispatchProxy.Create<IBackend, CacheProbe>();
+        ((CacheProbe)proxy).Device = vulkan ? DeviceKind.Vulkan() : DeviceKind.Cuda();
+        HashSet<string> intercepted = ["get_Device"];
+        if (!vulkan) intercepted.Add(nameof(IBackend.ResidentAllocateKv));
+        return ForwardingBackend.Create(_cpu, intercept: proxy, intercepted: intercepted);
+    }
+
     public class CacheProbe : DispatchProxy
     {
         private int _appends;
+        internal DeviceKind Device { get; set; }
 
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
-            if (method?.Name == "get_Device") return DeviceKind.Cuda();
+            if (method?.Name == "get_Device") return Device;
+            if (method?.Name == nameof(IBackend.ResidentAllocateKv))
+            {
+                ((Tensor)args![0]!).AsSpan<float>().Clear();
+                return null;
+            }
             if (method?.Name != nameof(IBackend.KvCacheAppend)) throw new NotSupportedException();
             if (++_appends == 2) throw new OutOfMemoryException("injected self value failure");
             ((Tensor)args![0]!).AsSpan<float>().Clear();

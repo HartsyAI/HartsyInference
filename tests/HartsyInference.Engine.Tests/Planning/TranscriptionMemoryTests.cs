@@ -307,13 +307,33 @@ public sealed class TranscriptionMemoryTests
         Assert.Equal(0L, Profile.TranscriptionHost(cuda: true).RequiredHostBytes(cached: true));
         Assert.Equal(40L, Profile.TranscriptionHost(cuda: false).RequiredHostBytes(cached: false));
 
-        SttRunner runner = new((_, _, input) =>
+        void Decode(AudioRequest input)
         {
-            Assert.Null(input.PendingDecodeBytes);
+            Action<long> pending = Assert.IsType<Action<long>>(input.PendingDecodeBytes);
             Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
             Assert.Equal(0L, MemoryReservation.Available(device.DeviceKey, 10));
+            for (int pass = 0; pass < 2; pass++)
+            {
+                pending(10);
+                Assert.Equal(0L, MemoryReservation.Available(device.DeviceKey, 10));
+                pending(0);
+                Assert.Equal(10L, MemoryReservation.Available(device.DeviceKey, 10));
+                using MemoryReservation other = MemoryReservation.Acquire([new MemoryClaim(device.DeviceKey, 1, 10)]);
+                Assert.Throws<OutOfVramException>(() => pending(10));
+            }
+        }
+        SttRunner runner = new((_, _, input) =>
+        {
+            Decode(input);
             return "ok";
-        });
+        })
+        {
+            Timed = (_, _, input) =>
+            {
+                Decode(input);
+                return [new SttSegment { Text = "ok", IsWord = true, Start = 0, End = 0.1 }];
+            },
+        };
         using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(15));
         await runtime.RunAsync(device, job, ct =>
         {
@@ -329,9 +349,76 @@ public sealed class TranscriptionMemoryTests
             Assert.Throws<OutOfVramException>(() => lease.Transcribe(new float[1600], 16_000, request));
             gpu.Free = 10;
             Assert.Equal("ok", lease.Transcribe(new float[1600], 16_000, request));
+            Assert.Equal("ok", Assert.Single(lease.TranscribeWords(new float[1600], 16_000, request)).Word);
+            Assert.Null(request.PendingDecodeBytes);
             Assert.Equal(10L, MemoryReservation.Available(device.DeviceKey, 10));
         }
         Assert.True(runtime.Stt.Unload(job.Key));
+    }
+
+    [Fact]
+    public async Task CudaBatchBorrowsColdClaimAndKeepsOnlyReserveBetweenPasses()
+    {
+        using IBackend device = DispatchProxy.Create<IBackend, AudioAdmissionTests.AudioDevice>();
+        AudioAdmissionTests.AudioDevice gpu = (AudioAdmissionTests.AudioDevice)device;
+        AudioRuntime runtime = new(new MemoryPolicy { VramLimit = "70", VramReserve = "5" }) { HostRoomProbe = static () => 30 };
+        using CancellationTokenSource stop = new(TimeSpan.FromSeconds(15));
+        WhisperDeviceWindow window = new(device, stop.Token);
+        AudioJob job = new(runtime.Stt, "whisper-test")
+        {
+            ReadProfile = static () => Profile,
+            DecodeWindow = window,
+        };
+        gpu.Free = 75;
+        await runtime.RunWithLoadAsync(device, job, (_, loaded) =>
+        {
+            loaded();
+            Assert.Equal((0L, 0L), MemoryReservation.PendingHost());
+            gpu.Free = 14;
+            Assert.Throws<OutOfVramException>(() => window.Claim(10));
+            gpu.Free = 15;
+            window.Claim(10);
+            Assert.Equal(0L, MemoryReservation.Available(device.DeviceKey, 75));
+            gpu.Free = 5;
+            window.Claim(0);
+            Assert.Equal(0L, MemoryReservation.Available(device.DeviceKey, 5));
+            Assert.Equal(10L, MemoryReservation.Available(device.DeviceKey, 15));
+
+            gpu.Total = 0;
+            Assert.Throws<NotSupportedException>(() => window.Claim(10));
+            gpu.Total = 100;
+            gpu.Free = 14;
+            Assert.Throws<OutOfVramException>(() => window.Claim(10));
+            gpu.OnTrim = () => { gpu.Free = 15; return null; };
+            window.Claim(10);
+            Assert.Equal(0L, MemoryReservation.Available(device.DeviceKey, 15));
+            window.Claim(0);
+            Assert.Equal(10L, MemoryReservation.Available(device.DeviceKey, 15));
+            return Task.FromResult(0);
+        }, stop.Token);
+        Assert.Equal(15L, MemoryReservation.Available(device.DeviceKey, 15));
+    }
+
+    [Fact]
+    public void CudaDecodeRechecksBeforeAllocationAndCleansUpCancelledPass()
+    {
+        using IBackend device = DispatchProxy.Create<IBackend, AudioAdmissionTests.AudioDevice>();
+        AudioAdmissionTests.AudioDevice gpu = (AudioAdmissionTests.AudioDevice)device;
+        using CancellationTokenSource stop = new();
+        using (WhisperDeviceWindow window = new(device, stop.Token))
+        {
+            gpu.Free = 10;
+            window.Claim(10);
+            gpu.Free = 9;
+            gpu.OnTrim = () => { gpu.Total = 0; return null; };
+            Assert.Throws<OutOfVramException>(() => window.Claim(10));
+            gpu.Total = 100;
+            gpu.Free = 10;
+            window.Claim(10);
+            stop.Cancel();
+            Assert.Throws<OperationCanceledException>(() => window.Claim(0));
+        }
+        Assert.Equal(10L, MemoryReservation.Available(device.DeviceKey, 10));
     }
 
     [Fact]

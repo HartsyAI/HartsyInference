@@ -35,15 +35,25 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     /// <summary>Long-form decoding reuses one window at a time. Calls are serialized by BeginCall.</summary>
     private IDisposable? ReserveDecode(ref AudioRequest request)
     {
-        // A first install may have no local inventory at open. The CPU decoder can still
-        // claim its actual cache sizes when the encoder and text dimensions are known.
-        if (_probe is null || (_decodeBytes == 0 && !_backend.Device.IsCpu)) return null;
+        // First installs may lack an inventory at open. CPU and CUDA can still claim the
+        // actual size once the encoder and text dimensions are known.
+        if (_probe is null) return null;
         if (_backend.Device.IsCuda)
         {
-            (long free, long total) = AudioRuntime.SafeVramInfo(_backend);
-            if (total <= 0) return null;
-            return MemoryReservation.Acquire([new MemoryClaim(_backend.DeviceKey, _decodeBytes, Math.Clamp(free, 0, total))], Closing);
+            WhisperDeviceWindow device = new(_backend, Closing);
+            try
+            {
+                if (_decodeBytes > 0) device.Claim(_decodeBytes);
+                request = request with { PendingDecodeBytes = device.Claim };
+                return device;
+            }
+            catch
+            {
+                device.Dispose();
+                throw;
+            }
         }
+        if (_decodeBytes == 0 && !_backend.Device.IsCpu) return null;
         AudioHostWindow window = AudioHostWindow.ForDecode(_probe, Closing);
         try
         {

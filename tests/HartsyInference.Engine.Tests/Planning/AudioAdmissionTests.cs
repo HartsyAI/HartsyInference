@@ -270,13 +270,15 @@ public sealed class AudioAdmissionTests
     {
         internal long Total { get; set; } = 100;
         internal long Free { get; set; } = 100;
+        internal Func<object?>? OnTrim { get; set; }
 
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
         {
             "get_Device" => DeviceKind.Cuda(61027),
             "get_DeviceKey" => "cuda:61027",
             "GetVramInfo" => (Free, Total),
-            "FreeActivations" or "FreeAllDeviceMemory" or "TrimMemoryPool" or "Dispose" => null,
+            "TrimMemoryPool" => OnTrim?.Invoke(),
+            "FreeActivations" or "FreeAllDeviceMemory" or "Dispose" => null,
             _ => throw new NotSupportedException(targetMethod?.Name),
         };
     }

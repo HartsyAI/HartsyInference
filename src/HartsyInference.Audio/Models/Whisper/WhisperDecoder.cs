@@ -160,7 +160,8 @@ public sealed unsafe class WhisperDecoder : IDisposable
         if (batch != 1) throw new NotSupportedException("WhisperDecoder currently supports batch=1 only.");
         int encSeq = (int)encoderHidden.Shape[1];
         long selfBytes = 0;
-        if (pendingDecodeBytes is not null && backend.Device.IsCpu)
+        bool cuda = pendingDecodeBytes is not null && backend.Device.IsCuda;
+        if (pendingDecodeBytes is not null && (cuda || backend.Device.IsCpu))
         {
             long bytesPerRow = checked(2L * sizeof(float) * _cfg.DecoderLayers * _cfg.NumHeads * _cfg.HeadDim);
             selfBytes = checked(bytesPerRow * _cfg.MaxTextPositions);
@@ -181,9 +182,10 @@ public sealed unsafe class WhisperDecoder : IDisposable
                 backend.ResidentAllocateKv(state.SelfValue[i]);
                 _layers[i].PrecomputeCrossKv(backend, encoderHidden, state.CrossKey[i], state.CrossValue[i], encSeq);
             }
-            // ResidentAllocateKv does nothing on CPU. The first KvCacheAppend touches the entire self buffer.
-            pendingDecodeBytes?.Invoke(selfBytes);
-            state.PendingDecodeBytes = pendingDecodeBytes;
+            // CUDA allocates self K/V up front and Permute0213 publishes cross K/V above.
+            // On CPU only the cross buffers exist until the first KvCacheAppend.
+            pendingDecodeBytes?.Invoke(cuda ? 0 : selfBytes);
+            if (!cuda) state.PendingDecodeBytes = pendingDecodeBytes;
         }
         catch
         {
