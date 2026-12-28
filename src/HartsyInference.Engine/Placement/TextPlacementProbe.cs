@@ -189,7 +189,7 @@ public static class TextPlacementProbe
             CpuTransformerAdmission.VisionDemand? vision = null;
             if (weights.MappedQ4K && TextService.FindMmproj(path) is string sidecar)
             {
-                weights = weights with { SidecarMapped = new FileInfo(sidecar).Length };
+                weights = weights with { SidecarMapped = LinkedFileLength.Of(sidecar) };
                 if (request is not null && TextService.LastImage(request) is { } museImage)
                 {
                     using MuseGlimmerVisionEncoder encoder = MuseGlimmerVisionEncoder.Load(sidecar);
