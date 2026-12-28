@@ -1,0 +1,62 @@
+using System.Globalization;
+using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Transformer.Quant;
+using HartsyInference.ModelAssets.SafeTensors;
+
+namespace HartsyInference.LLM.Models.Mistral5;
+
+/// <summary>Owns the local checkpoint mappings and returns borrowed views of the published MXFP4 experts.</summary>
+public sealed class Mistral5Checkpoint : IDisposable
+{
+    private const string IndexFile = "consolidated.safetensors.index.json";
+    private readonly ShardedSafeTensorSet _weights;
+
+    private Mistral5Checkpoint(Mistral5Config config, ShardedSafeTensorSet weights)
+    {
+        Config = config;
+        _weights = weights;
+    }
+
+    /// <summary>The architecture read from the params file beside the weights.</summary>
+    public Mistral5Config Config { get; }
+
+    /// <summary>Opens an original indexed checkpoint directory or an explicit consolidated safetensors file.</summary>
+    public static Mistral5Checkpoint Open(string path)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        string fullPath = Path.GetFullPath(path);
+        bool directory = Directory.Exists(fullPath);
+        string root = directory ? fullPath : Path.GetDirectoryName(fullPath)!;
+        Mistral5Config config = Mistral5Config.Parse(File.ReadAllText(Path.Combine(root, "params.json")));
+        ShardedSafeTensorSet weights = directory
+            ? ShardedSafeTensorSet.OpenIndex(root, options: null, indexFileName: IndexFile)
+            : ShardedSafeTensorSet.OpenFiles([fullPath]);
+        return new(config, weights);
+    }
+
+    /// <summary>Returns a borrowed local weight. The caller must keep this checkpoint alive.</summary>
+    public Tensor GetTensor(string name) => _weights.GetTensor(name);
+
+    /// <summary>Maps the two ungated projections of a selected expert without widening them or touching unselected experts.</summary>
+    public PackedMxfp4Expert GetExpert(int blockIndex, int expertIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(blockIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(blockIndex, Config.Blocks.Count);
+        ArgumentOutOfRangeException.ThrowIfNegative(expertIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(expertIndex, Config.Experts);
+        Mistral5Block block = Config.Blocks[blockIndex];
+        if (!block.UsesExperts)
+            throw new ArgumentException("The selected Mistral 5 block has no routed experts.", nameof(blockIndex));
+
+        string prefix = string.Create(CultureInfo.InvariantCulture, $"layers.{block.MixerSlot}.experts.{expertIndex}.");
+        PackedMxfp4Projection up = Projection(prefix + "w1", Config.ExpertIntermediateSize, Config.ExpertLatentSize);
+        PackedMxfp4Projection down = Projection(prefix + "w2", Config.ExpertLatentSize, Config.ExpertIntermediateSize);
+        return new(null, up, down);
+    }
+
+    private PackedMxfp4Projection Projection(string key, int rows, int columns)
+        => PackedMxfp4Projection.Create(GetTensor(key + ".weight"), GetTensor(key + ".weight_scale"), rows, columns, key);
+
+    /// <inheritdoc/>
+    public void Dispose() => _weights.Dispose();
+}

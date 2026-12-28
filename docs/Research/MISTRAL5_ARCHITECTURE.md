@@ -1,0 +1,51 @@
+# Mistral 5 Nano and Flash preview
+
+The [Mistral reference fork](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3)
+implements both models. The checkpoint revisions are
+[Nano](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/001e8a39c5a0559a4da5683056bcc5547f0a2a18)
+and [Flash](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview/tree/5941d164b2d55751022d52304750b9878eafac29).
+The publisher supplies four Nano shards (63,283,851,710 bytes) and thirteen Flash shards (258,257,436,246 bytes),
+plus Tekken metadata. Both use the Mistral 5 Ecosystem Open-Weight License. The license has conditions for model-as-a-service
+use and a separate exception for temporary internal evaluation. The local checkpoints and source excerpts do not ship with NuGet.
+
+| Decoder contract | Nano | Flash |
+|---|---:|---:|
+| Hidden width | 3,072 | 5,632 |
+| Checkpoint pattern slots | 72 | 92 |
+| Decoder blocks | 40 | 52 |
+| Gated DeltaProduct mixers | 32 | 40 |
+| Sparse NoPE MQA mixers | 8 | 12 |
+| Shortcut MoE feed-forwards | 28 | 36 |
+| Dense feed-forwards | 4 | 4 |
+| Routed expert bias space | Score | Logit |
+| Delta log-decay floor | Unbounded | −20 |
+| Latent expert input width | 768 | 1,536 |
+| Routed expert intermediate width | 4,096 | 7,168 |
+
+Each mixer opens a block. A following dense slot owns its own weights. A following MoE slot contributes a shortcut in
+the same block, with its weights under the preceding mixer slot's key. Both select 10 of 512 experts. The reference adds
+the learned correction before selection in the variant's specified space. The gathered sigmoid scores stay unbiased,
+are normalized over the selected experts, and are multiplied by 3.16. Expert projections have low-nibble-first E2M1
+weights and linear E8M0 scales in separate U8 tensors. The two ungated projections enclose a tanh-clamped squared ReLU.
+Nano also includes BF16 projection values paired with F32 1-by-32 FP8 scale grids. The reference quantizes those
+weights for the projected path. Flash lacks those projection scale companions in its published config.
+
+The decoder requires separate DeltaProduct state and sparse MQA state. DeltaProduct applies decay once per token,
+updates the same state three times, and reads it after the third update. Its key and value widths differ. The shortcut
+router reads the pre-mixer wide residual. The shared expert reads after the mixer. Existing packed expert and
+attention primitives can be reused, while these state and residual schedules require model-specific composition.
+
+## Component evidence
+
+On the i7-9700K, the F32 host path mapped both original expert-0 projections and their scale tensors from
+checkpoint slot 12. Only the recorded byte ranges were downloaded. The input at column i was
+((i modulo 31) minus 15) divided by 1024. An independent NumPy F64 implementation expanded both matrices first.
+The maximum absolute output error was 2.713e-10 for Nano and 1.110e-10 for Flash. This verifies one selected expert
+with real bytes and synthetic activations. It does not measure the reference FP8 CUDA model.
+
+The first C# expert calls took 60.11 and 35.94 ms for Nano and Flash respectively. Over 100 repeats, the
+corresponding median/p95 values were 9.72/21.58 and 32.61/34.70 ms. NumPy warm medians were 6.04 and 9.85 ms
+with pre-expanded matrices. These are component timings. The models did not generate text.
+
+The model entry points, text decoding, Tekken integration, image tower, DSA and DeltaProduct execution, wide-residual
+updates, and the embedded MTP drafter remain open. Neither release is advertised as runnable.
