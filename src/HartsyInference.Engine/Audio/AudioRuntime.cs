@@ -637,7 +637,8 @@ internal sealed partial class AudioRuntime
         MemoryReservation? Reserve(MemoryClaim? device = null)
         {
             List<MemoryClaim> claims = [];
-            if (profile is not null)
+            // A phase window already owns the host claim, including when a GPU runs the kernels.
+            if (profile is not null && job.HostWindow is null)
             {
                 if (AdmissionProbe is null)
                     profile.AddHostClaims(claims, resident, HostRoomProbe(), HostMemoryInfo.AvailableCommitBytes());
@@ -652,11 +653,15 @@ internal sealed partial class AudioRuntime
         }
         if (job.HostWindow is { } window)
         {
-            if (!backend.Device.IsCpu) throw new InvalidOperationException("CPU audio phases require the CPU backend.");
+            if (!backend.Device.IsCpu && !window.SupportsGpu)
+                throw new InvalidOperationException("CPU audio phases require the CPU backend.");
             BeginHostWindow(window, job, profile, resident, cancel);
-            if (profile is null) EvictOthersUnderMemoryPressure(backend, job, 0);
-            else _lastKey = job.ModelKey;
-            return null;
+            if (backend.Device.IsCpu)
+            {
+                if (profile is null) EvictOthersUnderMemoryPressure(backend, job, 0);
+                else _lastKey = job.ModelKey;
+                return null;
+            }
         }
         if (!backend.Device.IsGpu)
         {
@@ -667,6 +672,10 @@ internal sealed partial class AudioRuntime
         bool capped = DeviceBudgeted(job);
         (bool cached, long forecast, long? held) = WeightsFor(job, profile);
         (long peak, long required) = PlanDeviceWeights(forecast, held ?? 0, reserve);
+        // A host-only inventory knows nothing about device promotion. Preserve the measured switch
+        // heuristic for Auto, but never store a sample as the runner forecast used by a later hard cap.
+        if (!cached && !capped && profile is { DevicePeakBytes: 0 })
+            required = Math.Max(required, _learnedBytes.GetValueOrDefault(job.ModelKey));
         if (capped)
         {
             if (forecast == 0 || SafeVramInfo(backend).TotalBytes <= 0)
@@ -729,7 +738,7 @@ internal sealed partial class AudioRuntime
         return Math.Max(learned, onDisk);
     }
 
-    /// <summary>Drops every resident runner but the job's own and the pinned ones, then forces their device memory back:
+    /// <summary>Drops idle runners except the incoming, retained and pinned ones, then forces their device memory back:
     /// disposal only drops host references, and the finalizers that free the promoted GPU copies otherwise drain lazily
     /// on the compute thread, leaving the card full for the model about to load. Returns the prefixed keys dropped.</summary>
     private List<string> UnloadOthers(IBackend backend, AudioJob job, bool retry = false)
@@ -737,9 +746,14 @@ internal sealed partial class AudioRuntime
         List<string> evicted = [];
         foreach (IAudioRunnerCache cache in _caches)
         {
-            foreach (string key in cache.UnloadAllExcept(ReferenceEquals(cache, job.Cache) ? job.Key : null))
+            foreach (string key in cache.ResidentKeys)
             {
-                evicted.Add($"{cache.Category}:{key}");
+                if (ReferenceEquals(cache, job.Cache) && key == job.Key) continue;
+                string modelKey = new AudioJob(cache, key).ModelKey;
+                if (_retained.Contains(modelKey) || !cache.UnloadIfUnpinned(key)) continue;
+                _residentWeights.Remove(modelKey);
+                _residentProfiles.Remove(modelKey);
+                evicted.Add(modelKey);
             }
         }
         // The one place the collect is load-bearing: see the summary.
@@ -807,7 +821,7 @@ internal sealed partial class AudioRuntime
     internal static bool IsUncancelledOutOfVram(Exception error, CancellationToken cancel) =>
         !cancel.IsCancellationRequested && OutOfVramException.FindIn(error) is not null;
 
-    /// <summary>Clears the device for the retry after <paramref name="error"/>: every other unpinned runner goes, whether
+    /// <summary>Clears the device for the retry after <paramref name="error"/>: every other evictable runner goes, whether
     /// or not this run was a switch. False when the retry is pointless: the stage that failed was already at its smallest
     /// memory plan (<see cref="OutOfVramException.RetryCannotHelp"/>) and no other runner was there to make room.</summary>
     private bool EvictForRetry(IBackend backend, AudioJob job, Exception error)
@@ -816,7 +830,7 @@ internal sealed partial class AudioRuntime
         IReadOnlyList<string> evicted = UnloadOthers(backend, job, retry: true);
         if (evicted.Count == 0 && OutOfVramException.FindIn(error) is { RetryCannotHelp: true })
         {
-            Logs.Warning($"[Audio] '{job.ModelKey}' ran out of VRAM at its smallest memory plan and no other unpinned model was resident; not retrying.");
+            Logs.Warning($"[Audio] '{job.ModelKey}' ran out of VRAM at its smallest memory plan and no other model could be evicted; not retrying.");
             return false;
         }
         (long freeBytes, _) = SafeVramInfo(backend);
@@ -884,7 +898,7 @@ internal sealed partial class AudioRuntime
 
     /// <summary>The keys a sweep dropped, for its log line.</summary>
     private static string Describe(IReadOnlyList<string> evicted) =>
-        evicted.Count == 0 ? "nothing (no other unpinned model was resident)" : string.Join(", ", evicted);
+        evicted.Count == 0 ? "nothing (no other model could be evicted)" : string.Join(", ", evicted);
 
     /// <summary>Host room in KiB after competing loads, or -1 for unknown. Zero is a known, exhausted budget.</summary>
     private long ReadAvailableMemoryKb()

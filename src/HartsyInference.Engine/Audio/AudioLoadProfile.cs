@@ -13,13 +13,16 @@ internal sealed record AudioLoadProfile(long MappedBytes, long MaterializedBytes
     internal long LoadScratchBytes { get; init; }
     internal long VoiceBytes { get; init; }
 
+    /// <summary>CPU working storage held during inference, projected anew for each request.</summary>
+    internal long ForwardWorkspaceBytes { get; init; }
+
     internal long ColdPrivateBytes => checked(SourceBufferBytes + MaterializedBytes);
 
     internal long DevicePeakBytes => checked(DeviceWeightBytes + DecodeCacheBytes);
 
     internal long RequiredHostBytes(bool cached)
     {
-        long run = checked(VoiceBytes + DecodeCacheBytes);
+        long run = checked(VoiceBytes + DecodeCacheBytes + ForwardWorkspaceBytes);
         return cached ? run : checked(ColdPrivateBytes + Math.Max(LoadScratchBytes, run));
     }
 

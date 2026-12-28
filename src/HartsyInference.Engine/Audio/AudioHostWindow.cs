@@ -3,11 +3,15 @@ using HartsyInference.Engine.Planning.Memory;
 
 namespace HartsyInference.Engine.Audio;
 
-/// <summary>CPU audio admission under the runtime generation lock, or a single pinned call.
+/// <summary>Host audio admission under the runtime generation lock, or a single pinned call.
 /// Keep immutable runner weights separate from the current speaker and utterance. Only unmaterialized
 /// private allocations remain in the process ledger. Each later phase uses fresh free readings.</summary>
-internal sealed class AudioHostWindow(Func<HostMemoryReading> probe, Func<AudioLoadProfile, AudioLoadProfile> project) : IDisposable
+internal sealed class AudioHostWindow(Func<HostMemoryReading> probe, Func<AudioLoadProfile, AudioLoadProfile> project,
+    bool supportsGpu = false) : IDisposable
 {
+    /// <summary>Only runners with a known host projection on GPU may use the same window on both backends.</summary>
+    internal bool SupportsGpu => supportsGpu;
+
     private MemoryReservation? _reservation;
     private Action<AudioLoadProfile>? _publish;
     private CancellationToken _cancel;
