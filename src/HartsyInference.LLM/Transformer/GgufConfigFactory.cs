@@ -123,6 +123,8 @@ public static class GgufConfigFactory
         // made every layer read back as "global" and corrupted per-layer head-dim sizing).
         bool[]? swaArray = isGemma4 || isKolibri1 || isMuseSpark || isMuseGlimmer || arch == "flint"
             ? metadata.GetBoolArray($"{arch}.attention.sliding_window_pattern") : null;
+        if (isMuseGlimmer && swaArray is not null && swaArray.Length != decoderLayers)
+            throw new InvalidDataException($"Muse Glimmer has {swaArray.Length} window settings for {decoderLayers} layers.");
         bool[]? globalLayers = swaArray is { Length: > 0 } ? new bool[decoderLayers] : null;
         if (globalLayers is not null)
             for (int i = 0; i < decoderLayers; i++) globalLayers[i] = !swaArray![i];   // is_swa=true -> local -> NOT global
@@ -144,7 +146,7 @@ public static class GgufConfigFactory
         // ships this key explicitly (its hybrid design is central to the architecture) so no arch-specific default
         // is needed for it here.
         int swPattern = (int)metadata.GetUInt32($"{arch}.attention.sliding_window_pattern",
-            isGemma3 ? 6u : isGemma2 ? 2u : arch == "cohere2" ? 4u : arch is "gpt-oss" or "gptoss" ? 2u : 0u);
+            isGemma3 ? 6u : isGemma2 ? 2u : isMuseGlimmer || arch == "cohere2" ? 4u : arch is "gpt-oss" or "gptoss" ? 2u : 0u);
         float attnCap = isGemma2 ? metadata.GetFloat32($"{arch}.attn_logit_softcapping", 0f) : 0f;
         float finalCap = isGemma2 || isGemma4 || isMuseSpark || isMuseGlimmer ? metadata.GetFloat32($"{arch}.final_logit_softcapping", 0f) : 0f;
         // Muse Spark's post-attention, post-FFN and per-expert norms use their own epsilon (1e-8 on the released checkpoint).

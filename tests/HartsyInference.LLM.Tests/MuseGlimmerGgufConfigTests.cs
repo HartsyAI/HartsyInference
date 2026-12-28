@@ -8,8 +8,10 @@ namespace HartsyInference.LLM.Tests;
 
 public sealed class MuseGlimmerGgufConfigTests
 {
-    [Fact]
-    public void MuseGlimmerKeepsTheExplicitWindowPatternAndDistinctNorms()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MuseGlimmerKeepsTheWindowPatternAndDistinctNorms(bool explicitPattern)
     {
         GgufMetadata metadata = new();
         metadata.Add("general.architecture", "muse-glimmer");
@@ -18,7 +20,7 @@ public sealed class MuseGlimmerGgufConfigTests
         metadata.Add("muse-glimmer.attention.head_count", 2u);
         metadata.Add("muse-glimmer.feed_forward_length", 16u);
         metadata.Add("muse-glimmer.attention.sliding_window", 2048u);
-        metadata.Add("muse-glimmer.attention.sliding_window_pattern", new[] { true, false, true });
+        if (explicitPattern) metadata.Add("muse-glimmer.attention.sliding_window_pattern", new[] { true, false, true });
         metadata.Add("muse-glimmer.final_logit_softcapping", 20f);
         metadata.Add("muse-glimmer.logit_scale", 0.2f);
         using Tensor embedding = new(new TensorShape(32, 8), DType.F32);
@@ -35,7 +37,7 @@ public sealed class MuseGlimmerGgufConfigTests
 
         TransformerConfig config = GgufConfigFactory.FromGguf(metadata, weights);
 
-        Assert.Equal(new[] { false, true, false }, config.GlobalLayers);
+        Assert.Equal(new[] { false, explicitPattern, false }, Enumerable.Range(0, 3).Select(config.IsGlobalLayer));
         Assert.Equal(2048, config.SlidingWindow);
         Assert.True(config.NoRopeOnGlobalLayers);
         Assert.True(config.EmbeddingRmsNorm);
