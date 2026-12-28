@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer.Quant;
 using HartsyInference.ModelAssets.BlockScale;
@@ -21,6 +22,31 @@ public sealed class Mistral5Checkpoint : IDisposable
     /// <summary>The architecture read from the params file beside the weights.</summary>
     public Mistral5Config Config { get; }
 
+    internal static bool Recognizes(string path)
+    {
+        bool directory = Directory.Exists(path);
+        if (!directory && (!path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)))
+            return false;
+        string root = directory ? path : Path.GetDirectoryName(Path.GetFullPath(path))!;
+        if (!File.Exists(Path.Combine(root, "params.json")) || !File.Exists(Path.Combine(root, "tekken.json"))
+            || (directory && !File.Exists(Path.Combine(root, IndexFile))))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "params.json")));
+            JsonElement config = document.RootElement;
+            return config.ValueKind == JsonValueKind.Object && config.TryGetProperty("hybrid_layer_pattern", out _)
+                && config.TryGetProperty("gdp", out _) && config.TryGetProperty("dsa", out _);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>Opens an original indexed checkpoint directory or an explicit consolidated safetensors file.</summary>
     public static Mistral5Checkpoint Open(string path)
     {
@@ -33,6 +59,19 @@ public sealed class Mistral5Checkpoint : IDisposable
             ? ShardedSafeTensorSet.OpenIndex(root, options: null, indexFileName: IndexFile)
             : ShardedSafeTensorSet.OpenFiles([fullPath]);
         return new(config, weights);
+    }
+
+    internal (long Dense, long Experts) EstimateMappedBytes()
+    {
+        long dense = 0, experts = 0;
+        foreach ((string name, TensorLocation location) in _weights.Inventory)
+        {
+            if (name.StartsWith("layers.", StringComparison.Ordinal) && name.Contains(".experts.", StringComparison.Ordinal))
+                experts = checked(experts + location.ByteLength);
+            else
+                dense = checked(dense + location.ByteLength);
+        }
+        return (dense, experts);
     }
 
     /// <summary>Estimates memory for widened non-expert weights, mapped vocabulary matrices, caches and peak decoder scratch.</summary>
@@ -53,12 +92,14 @@ public sealed class Mistral5Checkpoint : IDisposable
                     weights += location.ByteLength;
             }
 
-            long scratch = (long)Config.HiddenSize * Math.Max(Config.DenseIntermediateSize, 4096)
-                + (long)maxChunk * (Config.VocabularySize + Config.DenseIntermediateSize + 12L * Config.HiddenSize)
-                + capacity * (2L * Config.KvHeads * Config.AttentionHeadSize + Config.IndexHeadSize + 1);
-            return weights + EstimateSequenceBytes(capacity) + scratch * sizeof(float);
+            return weights + EstimateSequenceBytes(capacity) + EstimateScratchBytes(capacity, maxChunk);
         }
     }
+
+    internal long EstimateScratchBytes(int capacity, int maxChunk) => checked(
+        ((long)Config.HiddenSize * Math.Max(Config.DenseIntermediateSize, 4096)
+            + (long)maxChunk * (2L * Config.VocabularySize + Config.DenseIntermediateSize + 12L * Config.HiddenSize)
+            + capacity * (2L * Config.KvHeads * Config.AttentionHeadSize + Config.IndexHeadSize + 1)) * sizeof(float));
 
     /// <summary>Estimates recurrent and sparse attention state bytes for one sequence.</summary>
     internal long EstimateSequenceBytes(int capacity)

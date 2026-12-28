@@ -23,7 +23,7 @@ public sealed class Mistral5TextModel : HostReplayGenerationModel, IHostReferenc
 
     IGenerationModel IHostReferenceTextModel.Generation => this;
 
-    private Mistral5TextModel(IBackend backend, Mistral5Checkpoint checkpoint, ILlmTokenizer tokenizer, int capacity,
+    internal Mistral5TextModel(IBackend backend, Mistral5Checkpoint checkpoint, ILlmTokenizer tokenizer, int capacity,
         int maxChunk, long hostBudgetBytes, CancellationToken cancel)
         : base("Mistral 5 NemoChonk", checkpoint.Config.VocabularySize, checkpoint.Config.HiddenSize, checkpoint.Config.Blocks.Count, backend,
             capacity, "Mistral 5", "Mistral 5 CPU generation accepts text token IDs only.", batchDecode: false)
@@ -32,7 +32,19 @@ public sealed class Mistral5TextModel : HostReplayGenerationModel, IHostReferenc
         _decoder = new Mistral5TextDecoder(backend, checkpoint, capacity, maxChunk, hostBudgetBytes, cancel);
         Tokenizer = tokenizer;
         Template = new Mistral5ChatTemplate();
+        ScratchBytes = checkpoint.EstimateScratchBytes(capacity, maxChunk);
+        WorkingBytes = checkpoint.EstimateHostBytes(capacity, maxChunk);
         Capabilities = Capabilities with { MaxPrefillChunk = maxChunk, CanSkipFinalForward = true };
+    }
+
+    internal long ScratchBytes { get; }
+    internal long WorkingBytes { get; }
+
+    internal static ILlmTokenizer LoadTokenizer(string path, int vocabulary)
+    {
+        string fullPath = Path.GetFullPath(path);
+        string root = Directory.Exists(fullPath) ? fullPath : Path.GetDirectoryName(fullPath)!;
+        return TekkenTokenizer.Load(Path.Combine(root, "tekken.json"), vocabulary);
     }
 
     /// <summary>Opens caller-provided indexed or consolidated weights and their adjacent native tokenizer.</summary>
@@ -44,12 +56,10 @@ public sealed class Mistral5TextModel : HostReplayGenerationModel, IHostReferenc
         if (backend.Device != DeviceKind.Cpu)
             throw new NotSupportedException("Mistral 5 reference generation currently requires a CPU backend.");
         cancel.ThrowIfCancellationRequested();
-        string fullPath = Path.GetFullPath(path);
-        string root = Directory.Exists(fullPath) ? fullPath : Path.GetDirectoryName(fullPath)!;
-        Mistral5Checkpoint checkpoint = Mistral5Checkpoint.Open(fullPath);
+        Mistral5Checkpoint checkpoint = Mistral5Checkpoint.Open(path);
         try
         {
-            ILlmTokenizer tokenizer = TekkenTokenizer.Load(Path.Combine(root, "tekken.json"), checkpoint.Config.VocabularySize);
+            ILlmTokenizer tokenizer = LoadTokenizer(path, checkpoint.Config.VocabularySize);
             cancel.ThrowIfCancellationRequested();
             return new Mistral5TextModel(backend, checkpoint, tokenizer, capacity, maxChunk, hostBudgetBytes, cancel);
         }

@@ -105,5 +105,10 @@ Flash's original slot 0 GDP mixer matched all 16,896 C# outputs to the PyTorch F
 four instances of Flash's -20 log-decay floor. First call took 109.17 ms and warm repeats took
 39.92/50.33 ms median/p95. PyTorch took 89.66 ms first and 89.39/94.74 ms warm.
 
-The engine text-service entry point, image tower and embedded MTP drafter remain open. Neither full
-release is advertised as runnable.
+The Engine text service resolves the native indexed directory or an explicit consolidated safetensors
+file on CPU. The synthetic checkpoint produced token 232 through both paths. Cold Engine request time
+was 565.79 ms including load, with 1.13/1.31 ms warm median/p95. The fixture generated a single byte
+that the tokenizer rendered as a replacement character. This tests token selection and the public
+service path, while the trained releases still need a full generation run.
+
+The image tower and embedded MTP drafter remain open. Neither full release is advertised as runnable.

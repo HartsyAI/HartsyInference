@@ -3,6 +3,7 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.IO;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.LLM.Models.Mistral5;
 using HartsyInference.ModelAssets.Checkpoints;
 
 namespace HartsyInference.Engine.Registry;
@@ -157,10 +158,11 @@ public static class ModelResolver
     {
         List<string> ggufs = GgufModelEntries(directory);
         HfCheckpointInfo? hf = HfCheckpointDirectory.TryProbe(directory);
-        if (hf is not null && ggufs.Count > 0)
+        bool nativeMistral = Mistral5Checkpoint.Recognizes(directory);
+        if ((hf is not null || nativeMistral) && ggufs.Count > 0)
         {
             throw new HartsyInferenceException(
-                $"'{directory}' holds both a Hugging Face safetensors checkpoint and GGUF model files; "
+                $"'{directory}' holds both a safetensors checkpoint and GGUF model files; "
                 + "pass --model-path with the .gguf file or with a directory containing only the safetensors checkpoint.");
         }
         if (ggufs.Count > 1)
@@ -173,7 +175,7 @@ public static class ModelResolver
         }
         if (ggufs.Count == 1)
             return Path.GetFullPath(ggufs[0]);
-        return hf is not null ? Path.GetFullPath(directory) : null;
+        return hf is not null || nativeMistral ? Path.GetFullPath(directory) : null;
     }
 
     /// <summary>Top-level GGUF model entry points from the same discovery that lists text packages: loose files and llama.cpp split sets, without mmproj sidecars.</summary>

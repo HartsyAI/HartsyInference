@@ -26,6 +26,7 @@ using HartsyInference.LLM.GlmLoop;
 using HartsyInference.LLM.Maxwell;
 using HartsyInference.LLM.Looped;
 using HartsyInference.LLM.Ling33Flash;
+using HartsyInference.LLM.Models.Mistral5;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Kimi;
 using HartsyInference.LLM.Kimi.Vision;
@@ -2431,6 +2432,11 @@ public sealed partial class TextService : ITextService, IDisposable
             throw new HartsyInferenceException(
                 $"No checkpoint found for model '{spec.Requested}'. Pass a .gguf file via the model spec " +
                 $"(looked under '{RepoPaths.ModelsRoot()}').");
+        if (Mistral5Checkpoint.Recognizes(path))
+        {
+            LoadMistral5(slot, deviceKey, path, policy, request, cancel);
+            return;
+        }
         if (ProbeHfDirectory(path) is { } hfCheckpoint)
         {
             long? hy4Budget = HfTextDirectoryLoader.IsHy4Flash(hfCheckpoint) ? _engine.Options.Hy4FlashStreamingBudgetBytes : null;
