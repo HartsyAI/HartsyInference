@@ -71,9 +71,31 @@ public sealed unsafe partial class MiniMaxH3Transformer
                 && CanStage(_backend.GetDeviceMemoryUsage(), _model.Config, (int)stream.Shape[0], route);
             if (preload && !_planned)
                 PlanCopies(_backend.StreamingCache!);
+            // These host tensors belong to this prediction. Each Q and KV tile slices the
+            // same full RoPE tables. Upload once across all layers, even with promotion off.
+            Tensor[] shared = preload && route.Tiled ? [cos, sin, indices] : [];
+            try
+            {
+                if (shared.Length != 0)
+                    _backend.PreloadWeights(shared);
+                RunLayers(ref stream, time, indices, cos, sin, route, attention, step, preload, cancel);
+            }
+            finally
+            {
+                if (shared.Length != 0)
+                    _backend.FreeWeights(shared);
+            }
+        }
+
+        private void RunLayers(ref Tensor stream, Tensor time, Tensor indices, Tensor cos, Tensor sin, DuoRoute route,
+            BlockAttention attention, int step, bool preload, CancellationToken cancel)
+        {
             for (int i = 0; i < _layers.Length; i++)
             {
                 cancel.ThrowIfCancellationRequested();
+                // Release the streamed prefix's pool pages before the remaining cold projections.
+                if (i == _cachedLayers && i > 0 && !route.Tiled && !_layers[i].Ready)
+                    _backend.TrimMemoryPool();
                 Layer layer = _layers[i];
                 if (!layer.Ready)
                     Build(layer, preload, cancel);
