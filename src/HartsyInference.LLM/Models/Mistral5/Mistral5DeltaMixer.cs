@@ -63,6 +63,11 @@ public sealed class Mistral5DeltaMixer : IDisposable
             _kHistory = Own(new(new TensorShape(taps - 1, kColumns), DType.F32));
             _vHistory = Own(new(new TensorShape(taps - 1, vColumns), DType.F32));
             _state = Own(new(new TensorShape(heads, _config.DeltaValueHeadSize, _config.DeltaQueryHeadSize), DType.F32));
+            // Materialize the zeroed cache storage before the caller releases the loading reservation.
+            _ = _qHistory.AsRef();
+            _ = _kHistory.AsRef();
+            _ = _vHistory.AsRef();
+            _ = _state.AsRef();
         }
         catch
         {

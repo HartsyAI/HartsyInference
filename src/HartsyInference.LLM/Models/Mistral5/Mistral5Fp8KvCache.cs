@@ -14,7 +14,19 @@ internal sealed class Mistral5Fp8KvCache : IDisposable
     internal const int RowBytes = 2 * HeadSize + ScaleCount * sizeof(float);
     private readonly Tensor _rows;
 
-    internal Mistral5Fp8KvCache(int capacity) => _rows = new(new TensorShape(capacity, RowBytes), DType.U8);
+    internal Mistral5Fp8KvCache(int capacity)
+    {
+        _rows = new(new TensorShape(capacity, RowBytes), DType.U8);
+        try
+        {
+            _ = _rows.AsRef();
+        }
+        catch
+        {
+            _rows.Dispose();
+            throw;
+        }
+    }
 
     internal void Append(int position, Tensor keys, Tensor values)
     {

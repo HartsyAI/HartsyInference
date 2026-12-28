@@ -68,8 +68,11 @@ public sealed class Mistral5SparseMixer : IDisposable
             {
                 _keyCache = Own(new Tensor(new TensorShape(capacity, kvColumns), DType.F32));
                 _valueCache = Own(new Tensor(new TensorShape(capacity, kvColumns), DType.F32));
+                _ = _keyCache.AsRef();
+                _ = _valueCache.AsRef();
             }
             _indexCache = Own(new Tensor(new TensorShape(capacity, id), DType.F32));
+            _ = _indexCache.AsRef();
         }
         catch
         {
