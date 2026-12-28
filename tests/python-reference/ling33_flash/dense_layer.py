@@ -4,6 +4,7 @@ Provide a local first shard (or its complete layer 0 plus --embedding-rows), ups
 and an empty output directory. This reference does not import the model's GPU kernels.
 """
 
+import __future__
 import argparse
 import ast
 import hashlib
@@ -34,8 +35,10 @@ def upstream(folder, filename, function, owner=None):
     if owner:
         root = next(node for node in root.body if isinstance(node, ast.ClassDef) and node.name == owner)
     node = next(node for node in root.body if isinstance(node, ast.FunctionDef) and node.name == function)
+    node.decorator_list = []  # No GPU or transformers wrappers in a CPU reference.
     scope = {"torch": torch, "F": F}
-    exec(compile(ast.Module([node], type_ignores=[]), filename, "exec"), scope)
+    code = compile(ast.Module([node], type_ignores=[]), filename, "exec", flags=__future__.annotations.compiler_flag)
+    exec(code, scope)
     return scope[function]
 
 

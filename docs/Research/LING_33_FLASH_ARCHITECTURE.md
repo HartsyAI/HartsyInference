@@ -9,9 +9,9 @@ The router and small parameters retain floating-point storage.
 | Component | Reuse and scope |
 | --- | --- |
 | 63 Kimi Delta Attention (KDA) layers | Shared causal convolution and channel-decay recurrence. Both forget and output gates use a direct projection. |
-| First four layers | KDA plus dense 10240-wide SwiGLU. The initial decoder work targets these layers. |
-| Remaining FFNs | Grouped sigmoid routing with a selection-only expert bias and 8 of 512 routed experts. Check the per-layer clamp before sharing BailingV2 routing. |
-| Every eighth layer | MLA with a compressed sparse indexer, four-token weighted pooling and interleaved rotary encoding. Requires a separate attention path. |
+| First four layers | KDA plus dense 10240-wide SwiGLU. The first layer is checked against the release. |
+| Remaining FFNs | Grouped sigmoid routing with a selection-only expert bias and 8 of 512 routed experts. The last eight layers cap the SiLU result and clamp the up projection. |
+| Every eighth layer | MLA with a compressed sparse indexer, four-token weighted pooling and interleaved rotary encoding. The selector keeps incomplete trailing blocks. |
 | Image and video | The release includes Qwen3-VL-style vision blocks, a multimodal processor and its own chat format. |
 
 ## First-layer reference
@@ -69,3 +69,66 @@ four-token budget over thirteen rows so a complete block must be dropped. The sm
 Compare all attention output values with cosine similarity ≥ 0.99999 and maximum absolute error ≤ 0.001,
 require identical selected expert IDs for the 8-of-512 route and expert weights within 0.00001.
 Neither check is an end-to-end generation test.
+
+## Running a local text checkpoint
+
+The independent CPU reference accepts token IDs and returns the last row of vocabulary logits. Point it at a
+**complete** release directory with `config.json`, `model.safetensors.index.json` and all 53 original shards.
+The published index totals 566,654,500,960 bytes of tensor data. The test subsets alone cannot generate text.
+This example requests two greedy predictions from the same five-token prompt used in the layer test.
+
+```csharp
+using System.Text.Json;
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.LLM.Ling33Flash;
+using HartsyInference.ModelAssets.Checkpoints;
+
+string root = args[0];
+using JsonDocument config = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(root, "config.json")));
+using HfQuantCheckpoint checkpoint = HfQuantCheckpoint.Open(root);
+using CpuBackend cpu = new();
+using Ling33FlashTextDecoder decoder = new(cpu, checkpoint, config.RootElement, capacity: 32);
+float[] logits = decoder.Forward([678, 7706, 300, 11406, 341]);
+int first = Array.IndexOf(logits, logits.Max());
+Console.WriteLine(first);
+if (first != 156895)
+{
+    logits = decoder.Forward([first]);
+    Console.WriteLine(Array.IndexOf(logits, logits.Max()));
+}
+```
+
+Each instance serves one unpadded sequence. Call `Reset()` before a new prompt. The decoder expands each layer
+to F32 on demand, reads the selected experts and the shared expert, then releases the projections. It keeps
+the causal and latent caches. This limits resident weights but repeats weight reads for each decode step.
+The BF16 vocabulary head is projected in chunks of 2,048 rows. Keep the checkpoint open throughout decoding.
+
+The three-layer fixture exercises a dense KDA layer, routed KDA layer, routed MLA layer, BF16 embeddings and
+vocabulary projection across the chunk boundary, comparing prefill with incremental decoding. We have not run
+the complete 72-layer release or measured its token throughput. This reference has no tokenizer or prompt
+formatter, image/video inputs, padded batches, GPU support, chat API or Swarm integration. Use the release
+tokenizer and chat format separately. Million-token context and long-run numerical stability are unverified.
+
+## Reproducing sparse tests
+
+The same source directory and Python environment used for layer 0 can produce the sparse fixtures offline.
+Supply shard 1 or a local file containing all `model.layers.7.attention.*` and `model.layers.4.mlp.gate.*` tensors.
+For `$expertSlice`, use a safetensors file containing `model.layers.4.mlp.shared_experts.*` and
+`model.layers.4.mlp.experts.<id>.*` for IDs 40, 43, 109, 211, 335, 341, 358 and 378. Include inverse scales.
+The release stores those projections across the first three shards. The fixture repeats the five real
+embedding rows to produce thirteen inputs, so these tests isolate the sublayers rather than reconstructing
+earlier layers' activations.
+
+```powershell
+python tests/python-reference/ling33_flash/sparse.py --sources $sources --shard $sparseSlice --experts $expertSlice --inputs $env:LING33_INPUT_F32 --out $sparseOut
+$env:LING33_CONFIG = $configPath
+$env:LING33_SPARSE = $sparseSlice
+$env:LING33_EXPERTS = $expertSlice
+$env:LING33_SPARSE_INPUT = Join-Path $sparseOut sparse-input.f32
+dotnet test tests/HartsyInference.LLM.Tests -c Release --filter FullyQualifiedName~Ling33Flash.SparseLayerTests --logger 'console;verbosity=detailed'
+```
+
+The attention and gate slice was 97,542,768 bytes. The FFN slice was 141,599,128 bytes.
+All 104 expert IDs matched after sorting within each row, with maximum absolute weight error 5.97e-8.
+The first row's combined routed and shared expert output differed by at most 4.08e-10. Both attention budgets
+matched within 4.77e-6 across all 53,248 values in single and split calls (5 + 5 + 3).

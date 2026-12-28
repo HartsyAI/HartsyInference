@@ -32,7 +32,7 @@ public sealed record DsaAttentionWeights
     /// <summary><c>wo_b</c>: <c>Heads * VDim</c> to the hidden width.</summary>
     public required Tensor WoB { get; init; }
 
-    /// <summary><c>o_gate</c>: query latent to <c>Heads * VDim</c> sigmoid gate logits; null means no gate.</summary>
+    /// <summary><c>o_gate</c>: projection to sigmoid gate logits, one per channel or head. Null disables gating.</summary>
     public Tensor? OGate { get; init; }
 
     /// <summary>Per-head sink logits joining the softmax denominator, F32 <c>[Heads]</c> (ERNIE <c>softmax_offset</c>); null means none.</summary>
