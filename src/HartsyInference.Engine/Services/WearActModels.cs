@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Vram.Streaming;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Core.Tensors;
@@ -136,7 +137,9 @@ internal sealed class WearActModels(IBackend backend, string checkpoint, string 
         List<Tensor> parts = new(plan.Blocks);
         try
         {
-            using WanVideoTransformer.WearActSession session = new(backend, model, context, garments, plan.Frames, cancel);
+            using BlockStreamingScope placement = PlaceDenoiser(plan, (int)garments.Shape[2], model);
+            using WanVideoTransformer.WearActSession session = new(backend, model, context, garments, plan.Frames,
+                placement.EndStep, cancel);
             int blockLatents = plan.Frames == 1 ? 1 : 2;
             for (int block = 0; block < plan.Blocks; block++)
             {
@@ -163,6 +166,26 @@ internal sealed class WearActModels(IBackend backend, string checkpoint, string 
             token.ThrowIfCancellationRequested();
             intermediate.FillStandardNormal(target.AsSpan<float>());
         }
+    }
+
+    private BlockStreamingScope PlaceDenoiser(WearActPlan plan, int references, WanVideoTransformer model)
+    {
+        long positions = (long)(plan.Width / 32) * (plan.Height / 32);
+        int retained = references + (plan.Frames == 1 ? 1 : Math.Min(plan.Blocks * 2, 6));
+        long kv = positions * retained * Config.InnerDim * Config.NumLayers * 2 * sizeof(float);
+        long rowBytes = (long)(Config.InnerDim * 8 + Config.FfnDim * 2) * sizeof(float);
+        long activationBytes = positions * Math.Max(references, 4) * rowBytes;
+        long windowBytes = 0;
+        for (int layer = 0; layer < model.BlockCount; layer++)
+        {
+            windowBytes = Math.Max(windowBytes, model.GetBlock(layer).EstimatedWeightBytes);
+        }
+        return BlockStreamingScope.Open(new BlockStreamingOptions
+        {
+            Backend = backend, Denoiser = model, ModelName = "WearAct",
+            HeadroomBytes = kv + activationBytes + (512L << 20),
+            StreamingWindowBytes = 2 * windowBytes, PrefetchAhead = 1,
+        });
     }
 
     private Dictionary<string, Tensor> LoadCodecWeights(string stage, string projection, List<IDisposable> owners)
@@ -237,5 +260,6 @@ internal sealed class WearActModels(IBackend backend, string checkpoint, string 
     {
         backend.Sync();
         backend.FreeWeights(weights);
+        backend.TrimMemoryPool();
     }
 }

@@ -8,7 +8,8 @@ is CC BY-NC-ND 4.0. Keep it out of packages and use the original checkpoint for 
 
 The engine verifies the exact original file hash, plans the target grid, and runs text encoding, VAE encoding,
 denoising and VAE decoding with independent model lifetimes. The VAE reads and widens only the tensors for the
-active half. The existing whole-clip Wan encoder bounds admission by the product of padded source frames and
+active half. The shared denoiser placement scope reserves space for the rolling attention cache and streams any
+remaining blocks on supported GPUs. The existing whole-clip Wan encoder bounds admission by the product of padded source frames and
 pixel area. Use shorter prefixes or smaller dimensions within the 480p grid when that buffer would be too large.
 The output is silent RGB24 at the detected source frame rate.
 
