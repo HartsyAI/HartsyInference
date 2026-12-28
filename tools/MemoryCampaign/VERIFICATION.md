@@ -13,7 +13,7 @@ These are historical **execution** results across revisions. The [initial CLI re
 | Modality | Representative catalog IDs with output | Open checks and limits |
 |---|---|---|
 | Decision | — | Clef, Clef-2 and Nemotron fixtures. The installed Nemotron NVFP4 package still needs a full run. |
-| Embedding | — | Qwen3-Embedding HF component ran. The service needs a complete GGUF. |
+| Embedding | — | Qwen3-Embedding HF component ran. Decoder GGUF service fixtures now exercise CPU cold and warm calls. A trained GGUF checkpoint remains unverified. |
 | Fx | `demucs`, `kim-vocal-2`, `resemble-enhance`, `voice-isolator`, `voice-isolator-realtime` | The realtime isolator is causal. DeFormer S timed out. |
 | Image | `sd15`, `sdxl` | SDXL failed on the 3060. Check the Flux2 Klein package separately. |
 | LiveMusic | — | Magenta RT3 needs a full run through the first audible frame. A one-frame stream returns lookahead silence. |
@@ -30,6 +30,8 @@ These are historical **execution** results across revisions. The [initial CLI re
 | World | — | Tiny SANA-WM components and scripted clips. No full checkpoint execution recorded. |
 
 The December 28 offline follow-up on the pre-transport build ran 174 checks across the five rows with no full run. Decision contributed 37, Embedding 5 injected service checks, World 103, Restore 22 and LiveMusic 7. These tests do not change the table counts. The [Magenta case](README.md) uses two 40 ms frames. It checks for exact lookahead silence followed by nonconstant PCM on each channel. The installed Magenta and Nemotron packages require more RAM than was available during a concurrent disk benchmark.
+
+At `aa6b3d254`, `DecoderEmbeddingMemoryTests` covers the CPU decoder route. Before the change, synthetic Llama and Granite MoE inputs failed at the QKV projection because the CPU matmul received Q8_0. Both completed after loading the profiled CPU representation. Live owned tensor bytes matched the header inventory for tied Llama, separate-head Llama and stacked Granite. Unloading released the tracked copies. A warm call needs no new weight allocation. Each string still needs its own KV and prefill check after tokenization. Preview gives a weight minimum and cannot certify a hard full-request limit. GPU and unprofiled decoder loaders are unchanged. The focused Windows run passed 64 tests with one opt-in DINOv3 case skipped.
 
 To reproduce the grouping for this snapshot, start with one completed result per CLI key and exclude the two Nanbeige cases pending visible output. Count Whisper, Distil-Whisper and the LocalAgreement wrapper together. Both Cohere sizes already use one CLI key. Among the 25 Vision keys, count nine BiRefNet results as two generations, four DA3 results as any-view and single-view, and four DepthPro2 sizes as one. See the [BiRefNet](../../src/HartsyInference.Engine/Registry/BiRefNetCatalog.cs) and [DA3](../../src/HartsyInference.Engine/Registry/Da3Catalog.cs) definitions. Preserve the original device, variant, failure and timing records for diagnosis. The open checks above are examples. Reconcile new local packages against the inventory before scheduling another run.
 
