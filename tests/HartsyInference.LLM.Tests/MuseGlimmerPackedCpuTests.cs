@@ -11,13 +11,13 @@ public sealed class MuseGlimmerPackedCpuTests
     [Fact]
     public void PackedProjectionCoversThePrefillTailAndAppliesBias()
     {
-        const int width = 512, outputs = 37, rows = 11;
+        const int width = 512, heads = 3, headWidth = 12, outputs = heads * headWidth, rows = 11;
         using CpuBackend cpu = new();
         using Tensor packed = PackWeights(outputs, width);
         using Tensor wide = GgufDequantizer.Dequantize(packed, DType.F32);
         using Tensor inputs = new(new TensorShape(1, rows, width), DType.F32);
         using Tensor bias = new(new TensorShape(outputs), DType.F32);
-        using Tensor actual = new(new TensorShape(1, rows, outputs), DType.F32);
+        using Tensor actual = new(new TensorShape(1, rows, heads, headWidth), DType.F32);
         using Tensor expected = new(actual.Shape, DType.F32);
         Span<float> x = inputs.AsSpan<float>();
         for (int i = 0; i < x.Length; i++) x[i] = MathF.Sin(i * 0.23f) * 0.5f;

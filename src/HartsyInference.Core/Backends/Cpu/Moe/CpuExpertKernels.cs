@@ -142,14 +142,14 @@ public static unsafe partial class CpuExpertKernels
     internal static void ProjectQ4K(Tensor output, Tensor input, Tensor weight, Tensor? bias)
     {
         if (weight.Shape.Rank != 2 || weight.Shape[1] <= 0 || weight.Shape[1] % DType.Q4_K.BlockElementCount != 0
-            || input.Shape.Rank == 0 || output.Shape.Rank == 0 || input.DType != DType.F32 || output.DType != DType.F32)
+            || input.DType != DType.F32 || output.DType != DType.F32)
             throw new ArgumentException("Packed Q4_K linear requires F32 activations and whole blocks per weight row.");
 
         int columns = checked((int)weight.Shape[1]);
         int outputs = checked((int)weight.Shape[0]);
         long rows = input.ElementCount / columns;
-        if (outputs <= 0 || input.Shape[input.Shape.Rank - 1] != columns || output.Shape[output.Shape.Rank - 1] != outputs
-            || output.ElementCount != checked(rows * outputs)
+        // Attention can write the contiguous output directly into token, head and head-channel axes.
+        if (outputs <= 0 || input.ElementCount % columns != 0 || output.ElementCount != checked(rows * outputs)
             || bias is not null && (bias.DType != DType.F32 || bias.ElementCount != outputs))
             throw new ArgumentException("Packed Q4_K linear activation, weight or bias dimensions differ.");
 
