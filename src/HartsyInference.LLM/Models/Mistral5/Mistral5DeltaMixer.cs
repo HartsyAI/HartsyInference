@@ -1,0 +1,183 @@
+using System.Globalization;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Host;
+using HartsyInference.Core.Tensors;
+
+namespace HartsyInference.LLM.Models.Mistral5;
+
+/// <summary>CPU reference for one trained GDP mixer, including causal projection history and recurrent state.</summary>
+public sealed class Mistral5DeltaMixer : IDisposable
+{
+    private readonly IBackend _backend;
+    private readonly Mistral5Config _config;
+    private readonly List<Tensor> _owned = [];
+    private readonly Tensor _q, _k, _v, _gate, _decay, _beta, _output;
+    private readonly Tensor _qTaps, _kTaps, _vTaps, _dtBias, _negativeExpA, _norm, _ones;
+    private readonly Tensor _qHistory, _kHistory, _vHistory, _state;
+    private readonly int _outputColumns;
+    private bool _disposed;
+
+    /// <summary>Loads only the selected GDP mixer from the checkpoint and initializes one sequence.</summary>
+    public Mistral5DeltaMixer(IBackend backend, Mistral5Checkpoint checkpoint, int blockIndex)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        if (backend.Device != DeviceKind.Cpu)
+            throw new NotSupportedException("The Mistral 5 GDP reference currently requires a CPU backend.");
+        _backend = backend;
+        _config = checkpoint.Config;
+        ArgumentOutOfRangeException.ThrowIfNegative(blockIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(blockIndex, _config.Blocks.Count);
+        Mistral5Block block = _config.Blocks[blockIndex];
+        if (!block.UsesDeltaProduct)
+            throw new ArgumentException("The selected block does not use gated DeltaProduct.", nameof(blockIndex));
+
+        int model = _config.HiddenSize, heads = _config.DeltaValueHeads;
+        int taps = _config.DeltaConvolutionSize, updates = _config.DeltaUpdates;
+        int qColumns = checked(_config.DeltaQueryHeads * _config.DeltaQueryHeadSize);
+        int kColumns = checked(qColumns * updates);
+        _outputColumns = checked(heads * _config.DeltaValueHeadSize);
+        int vColumns = checked(_outputColumns * updates);
+        string prefix = string.Create(CultureInfo.InvariantCulture, $"layers.{block.MixerSlot}.attention.");
+        try
+        {
+            _q = Load(checkpoint, prefix + "wq.weight", new TensorShape(qColumns, model));
+            _k = Load(checkpoint, prefix + "wk.weight", new TensorShape(kColumns, model));
+            _v = Load(checkpoint, prefix + "wv.weight", new TensorShape(vColumns, model));
+            _gate = Load(checkpoint, prefix + "wo_gate.weight", new TensorShape(_outputColumns, model));
+            _output = Load(checkpoint, prefix + "wo.weight", new TensorShape(model, _outputColumns));
+            _decay = Load(checkpoint, prefix + "w_decay.weight", new TensorShape(heads, model));
+            _beta = Load(checkpoint, prefix + "w_beta.weight", new TensorShape(heads * updates, model));
+            _qTaps = Load(checkpoint, prefix + "q_conv1d.weight", new TensorShape(qColumns, taps));
+            _kTaps = Load(checkpoint, prefix + "k_conv1d.weight", new TensorShape(kColumns, taps));
+            _vTaps = Load(checkpoint, prefix + "v_conv1d.weight", new TensorShape(vColumns, taps));
+            _norm = Load(checkpoint, prefix + "o_norm.weight", new TensorShape(_outputColumns));
+            _dtBias = Load(checkpoint, prefix + "decay.dt_bias", new TensorShape(heads));
+            _negativeExpA = Load(checkpoint, prefix + "decay.A_log", new TensorShape(heads));
+            _ones = Own(new(new TensorShape(heads), DType.F32));
+            _ones.AsSpan<float>().Fill(1f);
+            Span<float> negativeExp = _negativeExpA.AsSpan<float>();
+            for (int i = 0; i < heads; i++)
+                negativeExp[i] = -MathF.Exp(negativeExp[i]);
+            _qHistory = Own(new(new TensorShape(taps - 1, qColumns), DType.F32));
+            _kHistory = Own(new(new TensorShape(taps - 1, kColumns), DType.F32));
+            _vHistory = Own(new(new TensorShape(taps - 1, vColumns), DType.F32));
+            _state = Own(new(new TensorShape(heads, _config.DeltaValueHeadSize, _config.DeltaQueryHeadSize), DType.F32));
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>Clears the histories and recurrent state before the start of a new sequence.</summary>
+    public void Reset()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        _qHistory.AsSpan<float>().Clear();
+        _kHistory.AsSpan<float>().Clear();
+        _vHistory.AsSpan<float>().Clear();
+        _state.AsSpan<float>().Clear();
+    }
+
+    /// <summary>Projects normalized input [tokens, hidden] and appends to the carried sequence.</summary>
+    public void Forward(Tensor output, Tensor input)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (input.Shape.Rank != 2 || input.Shape[1] != _config.HiddenSize || output.Shape != input.Shape
+            || input.Device != _backend.Device || output.Device != _backend.Device || input.DType != DType.F32
+            || output.DType != DType.F32 || input.Shape[0] <= 0)
+        {
+            throw new ArgumentException("A Mistral 5 GDP mixer takes matching F32 CPU [tokens, hidden] tensors.");
+        }
+
+        int tokens = checked((int)input.Shape[0]), heads = _config.DeltaValueHeads, updates = _config.DeltaUpdates;
+        int valueSize = _config.DeltaValueHeadSize, keySize = _config.DeltaQueryHeadSize;
+        using Tensor q = Convolve(input, _q, _qTaps, _qHistory, tokens);
+        using Tensor k = Convolve(input, _k, _kTaps, _kHistory, tokens);
+        using Tensor v = Convolve(input, _v, _vTaps, _vHistory, tokens);
+        using Tensor qView = q.Reshape(new TensorShape(tokens, _config.DeltaQueryHeads, keySize));
+        using Tensor kView = k.Reshape(new TensorShape(tokens, _config.DeltaQueryHeads, updates, keySize));
+        using Tensor vView = v.Reshape(new TensorShape(tokens, heads, updates, valueSize));
+        using Tensor decay = new(new TensorShape(tokens, heads), DType.F32);
+        using Tensor beta = new(new TensorShape(tokens, heads * updates), DType.F32);
+        using Tensor intermediate = new(new TensorShape(tokens, heads, valueSize), DType.F32);
+        _backend.Linear(decay, input, _decay, null);
+        _backend.Linear(beta, input, _beta, null);
+        _backend.AffineBroadcastLastDim(decay, decay, _ones, _dtBias);
+        _backend.Softplus(decay, decay);
+        _backend.AffineBroadcastLastDim(decay, decay, _negativeExpA, null);
+        if (_config.DeltaDecayFloor is float floor)
+            _backend.Clamp(decay, decay, floor, 0f);
+        _backend.Sigmoid(beta, beta);
+        using Tensor betaView = beta.Reshape(new TensorShape(tokens, heads, updates));
+        GatedDeltaProductReference.Apply(intermediate, _state, qView, kView, vView, decay, betaView);
+
+        using Tensor outputFlat = intermediate.Reshape(new TensorShape(tokens, _outputColumns));
+        using Tensor gate = new(outputFlat.Shape, DType.F32);
+        _backend.Linear(gate, input, _gate, null);
+        _backend.Silu(gate, gate);
+        _backend.Mul(outputFlat, outputFlat, gate);
+        using Tensor groups = intermediate.Reshape(new TensorShape(tokens * heads, valueSize));
+        using Tensor norm = _norm.Reshape(new TensorShape(heads, valueSize));
+        for (int t = 0; t < tokens; t++)
+        {
+            for (int h = 0; h < heads; h++)
+            {
+                using Tensor row = groups.SliceRows(t * heads + h, 1);
+                using Tensor gamma = norm.SliceRows(h, 1);
+                using Tensor gammaVector = gamma.Reshape(new TensorShape(valueSize));
+                _backend.RmsNorm(row, row, gammaVector, _config.NormEpsilon);
+            }
+        }
+        _backend.Linear(output, outputFlat, _output, null);
+    }
+
+    private Tensor Convolve(Tensor input, Tensor weight, Tensor taps, Tensor history, int tokens)
+    {
+        int historyRows = _config.DeltaConvolutionSize - 1, columns = checked((int)weight.Shape[0]);
+        using Tensor combined = new(new TensorShape(historyRows + tokens, columns), DType.F32);
+        if (historyRows > 0)
+        {
+            using Tensor prefix = combined.SliceRows(0, historyRows);
+            _backend.CopyTo(prefix, history);
+        }
+        using Tensor projected = combined.SliceRows(historyRows, tokens);
+        _backend.Linear(projected, input, weight, null);
+        using Tensor convolved = new(combined.Shape, DType.F32);
+        _backend.DepthwiseConvFrames(convolved, combined, taps, historyRows + tokens, 1, columns,
+            _config.DeltaConvolutionSize, historyRows);
+        if (historyRows > 0)
+        {
+            using Tensor tail = combined.SliceRows(tokens, historyRows);
+            _backend.CopyTo(history, tail);
+        }
+        using Tensor current = convolved.SliceRows(historyRows, tokens);
+        _backend.Silu(current, current);
+        return current.To(DeviceKind.Cpu);
+    }
+
+    private Tensor Load(Mistral5Checkpoint checkpoint, string key, TensorShape shape)
+    {
+        using Tensor mapped = checkpoint.GetTensor(key);
+        if (mapped.Shape != shape || (mapped.DType != DType.BF16 && mapped.DType != DType.F32))
+            throw new InvalidDataException($"Mistral 5 weight '{key}' must be BF16 or F32 {shape}, got {mapped.DType} {mapped.Shape}.");
+        return Own(mapped.CastTo(DType.F32));
+    }
+
+    private Tensor Own(Tensor tensor)
+    {
+        _owned.Add(tensor);
+        return tensor;
+    }
+
+    /// <inheritdoc/>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        foreach (Tensor tensor in _owned)
+            tensor.Dispose();
+    }
+}

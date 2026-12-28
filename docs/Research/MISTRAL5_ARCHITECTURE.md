@@ -53,6 +53,13 @@ The per-token host recurrence test checks three updates with decay only on the f
 third. It matches an F64 reference on synthetic inputs. The routing test selects different expert pairs for
 the same logits and scores while preserving the unbiased combination weights.
 
-The model entry points, text decoding, Tekken integration, image tower, DSA, the DeltaProduct projection and
-convolution front end, wide-residual
-updates, and the embedded MTP drafter remain open. Neither release is advertised as runnable.
+The first trained Nano GDP mixer matches an independent PyTorch F32 layer. A three-token, 3,072-wide
+input produced 9,216 output values with maximum absolute error 4.657e-9 and relative L2 4.108e-7. Prefill
+and three sequential one-token calls were bit-identical through the carried histories and state. On the
+i7-9700K, mapping and conversion took 847.18 ms. First mixer inference took 69.47 ms and 20 repeats took
+29.19/51.96 ms median/p95. PyTorch used the same F32 model math and took 104.83 ms on its first call and
+35.65/46.93 ms median/p95 thereafter. This run evaluated one trained mixer with deterministic input activations.
+
+The model entry points, text decoding, Tekken integration, image tower, DSA, residual scheduling and the embedded
+MTP drafter remain open. The trained Flash GDP mixer still needs parity on Flash weights. Neither release is
+advertised as runnable.
