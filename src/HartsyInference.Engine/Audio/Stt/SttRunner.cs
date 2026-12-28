@@ -10,6 +10,9 @@ internal sealed class SttRunner(Func<IBackend, float[], AudioRequest, string> tr
     /// <inheritdoc/>
     public double? MaxInputSeconds { get; init; }
 
+    /// <inheritdoc/>
+    public double? LongFormChunkSeconds { get; init; }
+
     /// <summary>Optional decode delegate that watches a cancellation token; null for a model that cannot stop mid-decode.</summary>
     internal Func<IBackend, float[], AudioRequest, CancellationToken, string>? TranscribeCancellable { get; init; }
 

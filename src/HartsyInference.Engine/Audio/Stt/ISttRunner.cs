@@ -30,6 +30,9 @@ internal interface ISttRunner : IDisposable
     /// <summary>Longest audio one call decodes whole, in seconds; null means the model handles any length itself.</summary>
     double? MaxInputSeconds { get; }
 
+    /// <summary>Preferred chunk length for recordings exceeding the single-decode limit, or null to use that limit.</summary>
+    double? LongFormChunkSeconds => null;
+
     /// <summary>Transcribes music into a symbolic score, or returns null for the speech models, which have no
     /// notion of one. Only SheetSage2 implements this. It stops at the next safe point when <paramref name="cancel"/> fires and reports
     /// (done, total) ticks to <paramref name="progress"/>.</summary>
