@@ -190,7 +190,6 @@ public static class MatMulKernels
     /// <summary>One (row tile, column tile) of <see cref="LinearTransB"/>. A static method over passed-in state
     /// rather than a capturing lambda, so its delegate is built once, in a static field, and an inline call allocates
     /// nothing.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private static unsafe void LinearTile(int tile, LinearTiles s)
     {
         float* pIn = s.Input;
