@@ -22,6 +22,7 @@ using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.LLM.DeepSeekV41;
 using HartsyInference.LLM.Ernie5;
+using HartsyInference.LLM.GlmLoop;
 using HartsyInference.LLM.Maxwell;
 using HartsyInference.LLM.Looped;
 using HartsyInference.LLM.Ling33Flash;
@@ -1575,6 +1576,7 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             Admission = slot.HostReference switch
             {
+                GlmLoopTextModel => GlmLoopHostPlanner.Refusal,
                 Ling33FlashTextModel => Ling33FlashHostPlanner.Context.Refusal,
                 Hy4FlashTextModel { Streaming: true } => Hy4FlashHostPlanner.Context.Refusal,
                 _ => null,
@@ -2439,6 +2441,11 @@ public sealed partial class TextService : ITextService, IDisposable
                 }
                 UnloadSlot(slot, reclaim: true);
                 LoadMossVl(slot, deviceKey, path, request);
+                return;
+            }
+            if (hfCheckpoint.ModelType == GlmLoopTextModel.ModelType)
+            {
+                LoadGlmLoop(slot, deviceKey, hfCheckpoint, path, request);
                 return;
             }
             LoadHfDirectory(slot, deviceKey, hfCheckpoint, path, policy, hy4Budget, request, cancel);
