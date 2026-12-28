@@ -62,7 +62,7 @@ public abstract class HostReplayGenerationModel : IGenerationModel
     /// <inheritdoc />
     public Tensor Prefill(in PrefillChunk chunk, ISequenceState state) => Prefill(chunk, state, CancellationToken.None);
 
-    /// <summary>Checks <paramref name="cancel"/> before running; a prefill is one forward pass and is not interruptible once started.</summary>
+    /// <summary>Checks <paramref name="cancel"/> before running. A streamed forward can also stop between layers.</summary>
     public Tensor Prefill(in PrefillChunk chunk, ISequenceState state, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
@@ -77,7 +77,7 @@ public abstract class HostReplayGenerationModel : IGenerationModel
             if ((uint)id >= (uint)_vocab) throw new ArgumentOutOfRangeException(nameof(chunk), id, "Token id is outside the vocabulary.");
 
         float[] hidden = new float[ids.Length * _hidden];
-        sequence.Append(ids, hidden);
+        sequence.Append(ids, hidden, cancel);
         int rows = chunk.LastRowOnly ? 1 : ids.Length;
         return Hidden(hidden.AsSpan((ids.Length - rows) * _hidden, rows * _hidden), rows);
     }
@@ -102,8 +102,14 @@ public abstract class HostReplayGenerationModel : IGenerationModel
     }
 
     /// <inheritdoc />
-    public Tensor ProjectLogits(Tensor hidden, int rows)
+    public Tensor ProjectLogits(Tensor hidden, int rows) => ProjectLogits(hidden, rows, CancellationToken.None);
+
+    /// <summary>Opt in when a single decode step can take many streamed reads.</summary>
+    internal virtual bool InterruptibleDecode => false;
+
+    internal Tensor ProjectLogits(Tensor hidden, int rows, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(hidden);
         if (hidden.DType != DType.F32 || hidden.ElementCount < (long)rows * _hidden)
             throw new ArgumentException($"hidden must be F32 with at least {rows} x {_hidden} values.", nameof(hidden));
@@ -111,7 +117,7 @@ public abstract class HostReplayGenerationModel : IGenerationModel
         Tensor logits = new(new TensorShape(1, rows, _vocab), DType.F32);
         try
         {
-            ProjectRows(hidden.AsReadOnlySpan<float>().Slice(0, rows * _hidden), rows, logits.AsSpan<float>());
+            ProjectRows(hidden.AsReadOnlySpan<float>().Slice(0, rows * _hidden), rows, logits.AsSpan<float>(), cancel);
             return logits;
         }
         catch
@@ -145,6 +151,9 @@ public abstract class HostReplayGenerationModel : IGenerationModel
 
     /// <summary>Writes the logits of <paramref name="rows"/> hidden rows into <paramref name="logits"/>, one vocabulary-wide row each.</summary>
     protected abstract void ProjectRows(ReadOnlySpan<float> hidden, int rows, Span<float> logits);
+
+    private protected virtual void ProjectRows(ReadOnlySpan<float> hidden, int rows, Span<float> logits, CancellationToken cancel) =>
+        ProjectRows(hidden, rows, logits);
 
     /// <summary>Releases the loaded model this adapter owns.</summary>
     protected abstract void DisposeModel();

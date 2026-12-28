@@ -6,12 +6,14 @@ namespace HartsyInference.LLM.Generation;
 public delegate void HostReplayForward(ReadOnlySpan<int> tokenIds, Span<float> hidden);
 
 /// <summary>A host reference sequence whose keys live in the model's own caches. It records the committed token ids and the size of each
-/// append, so <see cref="Truncate"/> resets the caches and replays the kept prefix with the same chunking the history was built with.</summary>
+/// append, so <see cref="Truncate(int)"/> resets the caches and replays the kept prefix with the same chunking the history was built with.</summary>
 /// <remarks>Replay costs one forward pass per recorded append, not one per token, so a rollback does not re-read the weights once per token.
 /// A rollback into the middle of an append replays the kept part of it as one chunk. Not thread-safe: run one sequence at a time.</remarks>
 public sealed class HostReplaySequenceState : ISequenceState
 {
-    private readonly HostReplayForward _forward;
+    internal delegate void InterruptibleForward(ReadOnlySpan<int> ids, Span<float> hidden, CancellationToken cancel);
+    private readonly HostReplayForward? _forward;
+    private readonly InterruptibleForward? _interruptible;
     private readonly Action _reset;
     private readonly Action? _dispose;
     private readonly List<int> _tokens = [];
@@ -27,14 +29,24 @@ public sealed class HostReplaySequenceState : ISequenceState
     /// <param name="reset">Empties the model's caches.</param>
     /// <param name="dispose">Releases the model's caches, or null when the owner releases them.</param>
     public HostReplaySequenceState(int capacity, int dim, HostReplayForward forward, Action reset, Action? dispose = null)
+        : this(capacity, dim, reset, dispose)
+    {
+        _forward = forward ?? throw new ArgumentNullException(nameof(forward));
+    }
+
+    internal HostReplaySequenceState(int capacity, int dim, InterruptibleForward forward, Action reset, Action? dispose)
+        : this(capacity, dim, reset, dispose)
+    {
+        _interruptible = forward ?? throw new ArgumentNullException(nameof(forward));
+    }
+
+    private HostReplaySequenceState(int capacity, int dim, Action reset, Action? dispose)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(capacity, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(dim, 1);
-        ArgumentNullException.ThrowIfNull(forward);
         ArgumentNullException.ThrowIfNull(reset);
         Capacity = capacity;
         _dim = dim;
-        _forward = forward;
         _reset = reset;
         _dispose = dispose;
         _lastHidden = new float[dim];
@@ -56,7 +68,9 @@ public sealed class HostReplaySequenceState : ISequenceState
     public ReadOnlySpan<float> LastHidden => _lastHidden;
 
     /// <summary>Runs <paramref name="ids"/> at the end of the sequence and writes every position's hidden row to <paramref name="hidden"/>.</summary>
-    public void Append(ReadOnlySpan<int> ids, Span<float> hidden)
+    public void Append(ReadOnlySpan<int> ids, Span<float> hidden) => Append(ids, hidden, CancellationToken.None);
+
+    internal void Append(ReadOnlySpan<int> ids, Span<float> hidden, CancellationToken cancel)
     {
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         if (ids.IsEmpty) throw new ArgumentException("Append needs at least one token.", nameof(ids));
@@ -65,7 +79,8 @@ public sealed class HostReplaySequenceState : ISequenceState
         if (hidden.Length != ids.Length * _dim) throw new ArgumentException($"hidden must hold {ids.Length} rows of {_dim} values.", nameof(hidden));
         try
         {
-            _forward(ids, hidden);
+            if (_interruptible is not null) _interruptible(ids, hidden, cancel);
+            else _forward!(ids, hidden);
         }
         catch
         {
@@ -78,7 +93,9 @@ public sealed class HostReplaySequenceState : ISequenceState
     }
 
     /// <inheritdoc />
-    public void Truncate(int newLength)
+    public void Truncate(int newLength) => Truncate(newLength, CancellationToken.None);
+
+    internal void Truncate(int newLength, CancellationToken cancel)
     {
         if ((uint)newLength > (uint)Length) throw new ArgumentOutOfRangeException(nameof(newLength), newLength, $"The sequence holds {Length} tokens.");
         if (newLength == Length) return;
@@ -96,7 +113,7 @@ public sealed class HostReplaySequenceState : ISequenceState
         int start = 0;
         foreach (int chunk in chunks)
         {
-            Append(kept.AsSpan(start, chunk), new float[chunk * _dim]);
+            Append(kept.AsSpan(start, chunk), new float[chunk * _dim], cancel);
             start += chunk;
         }
     }
