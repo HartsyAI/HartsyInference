@@ -10,6 +10,7 @@ namespace HartsyInference.LLM.Embeddings;
 public sealed unsafe class DecoderEmbeddingModel : IDisposable
 {
     private readonly GgufLanguageModel _lm;
+    private readonly bool _ownsCpuCopies;
     private int _disposed;
 
     /// <summary>0 = none, 1 = mean, 3 = last-token (llama.cpp pooling type). Decoder embedders default to last-token.</summary>
@@ -17,10 +18,24 @@ public sealed unsafe class DecoderEmbeddingModel : IDisposable
     public int Hidden => _lm.Config.HiddenSize;
     public ILlmTokenizer Tokenizer => _lm.Tokenizer;
 
-    private DecoderEmbeddingModel(GgufLanguageModel lm, int pooling) { _lm = lm; PoolingType = pooling; }
+    private DecoderEmbeddingModel(GgufLanguageModel lm, int pooling, bool ownsCpuCopies = false)
+    {
+        _lm = lm;
+        PoolingType = pooling;
+        _ownsCpuCopies = ownsCpuCopies;
+    }
 
     public static DecoderEmbeddingModel Load(string path, int poolingType = 3)
         => new(GgufLanguageModel.Load(path), poolingType);
+
+    /// <summary>For an admitted CPU checkpoint on a backend without packed projections.
+    /// The engine has budgeted every widened weight, including stacked expert roots.</summary>
+    internal static DecoderEmbeddingModel LoadProfiledCpu(string path)
+    {
+        GgufLanguageModel lm = GgufLanguageModel.LoadCore(path, lowVramQuant: false, dequantizeToF32: true,
+            keepQuantized: null, trackCpuExpertStacks: true);
+        return new DecoderEmbeddingModel(lm, pooling: 3, ownsCpuCopies: true);
+    }
 
     /// <summary>Encodes token ids into a pooled, L2-normalized embedding of length <see cref="Hidden"/>.</summary>
     public float[] Encode(IBackend backend, IReadOnlyList<int> ids)
@@ -56,6 +71,19 @@ public sealed unsafe class DecoderEmbeddingModel : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _lm.Dispose();
+        try
+        {
+            // The GGUF handle owns mappings, not CPU conversions or fusions. This private
+            // decoder cannot share its weights with a generation slot or a scheduler.
+            if (_ownsCpuCopies)
+            {
+                Tensor? embedding = _lm.Transformer.EmbeddingTable;
+                foreach (Tensor tensor in _lm.Transformer.EnumerateWeights(includeRedundantSplits: true))
+                    if (tensor.OwnsMemory && !ReferenceEquals(embedding, tensor)) tensor.Dispose();
+                if (embedding?.OwnsMemory == true) embedding.Dispose();
+                foreach (StackedExperts.CpuStack stack in _lm.CpuExpertStacks) stack.Release();
+            }
+        }
+        finally { _lm.Dispose(); }
     }
 }

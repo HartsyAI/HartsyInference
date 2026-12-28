@@ -73,8 +73,10 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
     }
 
     /// <summary>Use the same checkpoint selection, request geometry and cache state for both preview calls.</summary>
-    private MemoryFit? VisionPreview(ModelSpec spec, MemoryEstimateRequest request, CancellationToken cancel)
+    private MemoryFit? PrimaryPreview(ModelSpec spec, MemoryEstimateRequest request, CancellationToken cancel)
     {
+        if (spec.Modality == Modality.Embedding && _engine.Embeddings is EmbeddingService embeddings)
+            return embeddings.PreviewMemory(spec, request, cancel);
         if (spec.Modality != Modality.Vision) return null;
         if (VisionService.IsSam3(spec))
             return _engine.VisionInternal.AssessSam3(spec, request, PreviewTier(request.Vram));
@@ -103,8 +105,8 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
                 Phases = [new MemoryPhase(MemoryComponent.Stage, weights.DeviceWeightBytes, weights.DecodeCacheBytes, 0, false)],
             });
         }
-        if (VisionPreview(spec, request, cancel) is { } vision)
-            return Task.FromResult(vision.Estimate ?? throw new NotSupportedException(vision.Reason));
+        if (PrimaryPreview(spec, request, cancel) is { } primary)
+            return Task.FromResult(primary.Estimate ?? throw new NotSupportedException(primary.Reason));
         if (spec.Modality is Modality.Vision or Modality.Embedding)
             throw new NotSupportedException(PrimaryModelAdmission.MissingProfile(spec.Modality));
         if (spec.Modality == Modality.Mesh)
@@ -147,13 +149,14 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
         if (spec.Modality == Modality.Transcribe) return Task.FromResult(AssessTranscription(spec, request));
         if (spec.Modality is Modality.Vision or Modality.Embedding)
         {
-            if (VisionPreview(spec, request, cancel) is { } vision)
-                return Task.FromResult(vision);
-            PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true, vram: request.Vram);
+            if (PrimaryPreview(spec, request, cancel) is { } primaryFit)
+                return Task.FromResult(primaryFit);
+            bool embedding = spec.Modality == Modality.Embedding;
+            PrimaryModelAdmission.Validate(_engine, spec.Modality, request.Memory, preview: true, deferBackend: embedding, vram: request.Vram);
             return Task.FromResult(new MemoryFit
             {
                 Verdict = MemoryFitVerdict.Unknown, Reason = PrimaryModelAdmission.MissingProfile(spec.Modality),
-                EffectiveTier = VramPolicyRegistry.Resolve(_engine.Backend, request.Vram).Tier,
+                EffectiveTier = embedding ? PreviewTier(request.Vram) : VramPolicyRegistry.Resolve(_engine.Backend, request.Vram).Tier,
             });
         }
         if (spec.Modality == Modality.Text && Directory.Exists(spec.LocalPath)

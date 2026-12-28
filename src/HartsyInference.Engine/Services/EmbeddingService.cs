@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.Embeddings;
@@ -8,21 +9,16 @@ using HartsyInference.LLM.Embeddings;
 namespace HartsyInference.Engine.Services;
 
 /// <summary>Decoder-LLM-backed text embeddings (Qwen3-Embedding, gte-Qwen2, e5-mistral, LLM2Vec, …) — reuses the same GGUF-loading + tokenizer pipeline chat models use, via <see cref="DecoderEmbeddingModel"/>. BERT-family encoders (bge/gte/nomic) are NOT wired here: they need a WordPiece tokenizer this service doesn't have (<see cref="HartsyInference.LLM.Embeddings.BertEmbeddingModel"/> exists but isn't reachable from any service yet) — a separate, later scope.</summary>
-public sealed class EmbeddingService : IEmbeddingService, IDisposable
+public sealed partial class EmbeddingService : IEmbeddingService, IDisposable
 {
     private readonly InferenceEngine _engine;
-    private readonly Func<string, IDecoder> _load;
-    private readonly Dictionary<string, IDecoder> _models = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Func<string, IDecoder>? _load;
+    private readonly Dictionary<string, IDecoder> _models = new(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
     // One primary backend per engine. Keep the model alive and the backend exclusive across the entire batch.
     private readonly SemaphoreSlim _execution = new(1, 1);
 
     /// <summary>Creates the service bound to its owning engine.</summary>
-    internal EmbeddingService(InferenceEngine engine)
-        : this(engine, static path => new Decoder(DecoderEmbeddingModel.Load(path)))
-    {
-    }
-
-    internal EmbeddingService(InferenceEngine engine, Func<string, IDecoder> load)
+    internal EmbeddingService(InferenceEngine engine, Func<string, IDecoder>? load = null)
     {
         _engine = engine;
         _load = load;
@@ -41,7 +37,9 @@ public sealed class EmbeddingService : IEmbeddingService, IDisposable
         try
         {
             cancel.ThrowIfCancellationRequested();
-            PrimaryModelAdmission.Validate(_engine, Modality.Embedding, memory);
+            bool candidate = _load is null && spec.LocalPath is { Length: > 0 }
+                && BackendFactory.Kind(_engine.BackendSelector) is "cpu" or "auto";
+            PrimaryModelAdmission.Validate(_engine, Modality.Embedding, memory, profiledCpu: candidate);
             if (VisionService.DinoEmbedding(spec) is string dino)
                 throw new ArgumentException($"{dino} embeds images only. Use hartsy vision with --mode embed or /v1/native/vision with mode Embed.");
             string? path = spec.LocalPath;
@@ -56,18 +54,29 @@ public sealed class EmbeddingService : IEmbeddingService, IDisposable
             // The engine drains this service before taking its teardown gate. Acquire the device last, as in restore.
             using IDisposable device = await DeviceGate.AcquireAsync(backend, cancel).ConfigureAwait(false);
             cancel.ThrowIfCancellationRequested();
-            IDecoder model = GetOrLoad(path, cancel);
-            float[][] vectors = new float[request.Input.Count][];
-            int totalTokens = 0;
-            for (int i = 0; i < request.Input.Count; i++)
+            MemoryPolicy policy = ResolvePolicy(memory);
+            IDecoder model = GetOrLoad(path, backend, memory, policy, cancel);
+            try
             {
+                float[][] vectors = new float[request.Input.Count][];
+                int totalTokens = 0;
+                for (int i = 0; i < request.Input.Count; i++)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    (float[] vector, int tokens) = model is Decoder decoder
+                        ? decoder.Encode(backend, request.Input[i], cancel)
+                        : model.Encode(backend, request.Input[i]);
+                    vectors[i] = vector;
+                    totalTokens = checked(totalTokens + tokens);
+                }
                 cancel.ThrowIfCancellationRequested();
-                (float[] vector, int tokens) = model.Encode(backend, request.Input[i]);
-                vectors[i] = vector;
-                totalTokens += tokens;
+                return new EmbeddingResult { Vectors = vectors, Dimensions = model.Hidden, TotalTokens = totalTokens };
             }
-            cancel.ThrowIfCancellationRequested();
-            return new EmbeddingResult { Vectors = vectors, Dimensions = model.Hidden, TotalTokens = totalTokens };
+            finally
+            {
+                if (policy.Retention == "unload" && _models.Remove(path))
+                    model.Dispose();
+            }
         }
         finally
         {
@@ -75,10 +84,20 @@ public sealed class EmbeddingService : IEmbeddingService, IDisposable
         }
     }
 
-    private IDecoder GetOrLoad(string path, CancellationToken cancel)
+    private IDecoder GetOrLoad(string path, IBackend backend, MemoryPolicy? memory, MemoryPolicy policy, CancellationToken cancel)
     {
-        if (_models.TryGetValue(path, out IDecoder? cached)) return cached;
-        IDecoder model = _load(path);
+        IDecoder? cached = _models.GetValueOrDefault(path);
+        CpuTransformerProfile? profile = cached is Decoder loaded ? loaded.Profile
+            : _load is null ? ReadProfile(path, backend) : null;
+        if (profile is null || policy.PinnedRamLimitBytes.HasValue)
+            PrimaryModelAdmission.Validate(_engine, Modality.Embedding, memory);
+        using MemoryReservation? load = profile is { } weights
+            ? ReserveWeights(weights, policy, cached is not null, cancel) : null;
+        cancel.ThrowIfCancellationRequested();
+        if (cached is not null) return cached;
+        IDecoder model = _load is not null ? _load(path)
+            : new Decoder(profile.HasValue ? DecoderEmbeddingModel.LoadProfiledCpu(path) : DecoderEmbeddingModel.Load(path),
+                profile, _engine);
         try
         {
             cancel.ThrowIfCancellationRequested();
@@ -119,11 +138,14 @@ public sealed class EmbeddingService : IEmbeddingService, IDisposable
         (float[] Vector, int Tokens) Encode(IBackend backend, string input);
     }
 
-    private sealed class Decoder(DecoderEmbeddingModel model) : IDecoder
+    private sealed class Decoder(DecoderEmbeddingModel model, CpuTransformerProfile? profile, InferenceEngine engine) : IDecoder
     {
+        internal CpuTransformerProfile? Profile { get; } = profile;
         public int Hidden => model.Hidden;
 
-        public (float[] Vector, int Tokens) Encode(IBackend backend, string input)
+        public (float[] Vector, int Tokens) Encode(IBackend backend, string input) => Encode(backend, input, default);
+
+        internal (float[] Vector, int Tokens) Encode(IBackend backend, string input, CancellationToken cancel)
         {
             int[] ids = model.Tokenizer.EncodeOrdinary(input);
             // The model pools whichever token is literally LAST in ids -- append EOS (when the tokenizer has
@@ -137,6 +159,9 @@ public sealed class EmbeddingService : IEmbeddingService, IDisposable
                 withEos[ids.Length] = eos;
                 ids = withEos;
             }
+            using MemoryReservation? window = Profile is { } weights
+                ? MemoryReservation.AcquireHost(engine.HostMemoryProbe, ForwardBytes(weights, ids.Length), cancel) : null;
+            cancel.ThrowIfCancellationRequested();
             return (model.Encode(backend, ids), ids.Length);
         }
 
