@@ -272,4 +272,30 @@ At `381b50e6a`, a fourth Linux worker had two 46,068 MiB A40s, 45,490 MiB free o
 
 The 200 ms whole-card samples include discovery and initialization. Each interval starts at the test command's UTC start second and excludes its end second. Short peaks can be missed. The xUnit test bodies took 560 ms, 937 ms and about one second respectively. There was no host sampler. The Magenta test used `MagentaRtSessionGpuTests.Cuda_GreedySessionMatchesTheCpu`. It verifies a tiny numeric fixture, leaving full-weight LiveMusic execution and the Vulkan sweep unverified.
 
-The default NCCL stall above remains open. The existing single-process implementation uses blocking initialization. NVIDIA's [fault tolerance guidance](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/communicators.html) requires nonblocking communicators and coordination across ranks for safe abort. [Grouped operations](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/groups.html) can return before work is ready on those streams. No in-process timeout or automatic retry was introduced here.
+### Single-process NCCL transport check
+
+The original blocking setup completed on all ranks even when the first exchange never finished. [NVIDIA's communicator guidance](https://docs.nvidia.com/deeplearning/nccl/archives/nccl_2273/user-guide/docs/usage/communicators.html) describes nonblocking operation and abort. [Group completion](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/groups.html) can precede submission to CUDA. The binding uses the [2.18.3 config prefix](https://github.com/NVIDIA/nccl/blob/v2.18.3-1/src/nccl.h.in) and the size and version fields expected by [2.27.3](https://github.com/NVIDIA/nccl/blob/v2.27.3-1/src/init.cc).
+
+The factory now initializes nonblocking communicators on each rank's device, then sums one float per rank and checks every result. It polls every rank's asynchronous status before checking streams. The probe allows 10 seconds of polling. Initialization and each later collective allow 120 seconds each. These limits cover progress polling. They cannot interrupt a native call that fails to return.
+
+When the probe stalls, Hartsy aborts the group and checks that every stream is usable before selecting host staging. The model stays sharded. The warning names the operation and pending rank. A device failure, failed cleanup or failure to drain streams stops the request. A failed collective after setup also stops the request without replay. With NCCL older than 2.18.3 or an explicit `NCCL_COMM_BLOCKING=1`, the factory starts with host staging. The separate process-per-rank transport has no new guarantees here. Hartsy changes no NCCL environment settings.
+
+Three isolated Linux runs used .NET SDK 10.0.403, NCCL 2.27.3 and A40s with 45,490 MiB free per card at entry. Each individual xUnit test had to execute, without a hardware skip. The Core tests check gather, reduction and variable-size all-to-all contents. Kimi checks a synthetic BF16 decoder with MXFP4 experts against CPU logits within 0.001.
+
+| Topology and setting | Check | Final transport | Test body | Sampled peak per GPU, MiB |
+|---|---|---|---:|---|
+| SYS, default | Two-rank Core | NCCL shared memory | 1 s | 489 / 489 |
+| SYS, default | Kimi | NCCL shared memory | 2 s | 553 / 553 |
+| SYS, peer disabled in NCCL | Two-rank Core | NCCL shared memory | 1 s | 457 / 453 |
+| SYS, test process set `NCCL_P2P_LEVEL=SYS` | Two-rank Core | Host after direct probe timeout | 11 s | 481 / 481 |
+| SYS, same injected condition | Kimi | Host after direct probe timeout | 11 s | 481 / 481 |
+| SYS, peer disabled in NCCL | Two-rank Core | NCCL shared memory | 1 s | 505 / 505 |
+| SYS, PXB and PIX, default | Four-rank Core | Host after probe timeout | 12 s | 457 / 461 / 481 / 477 |
+| PXB on cards 1 and 2, default | Kimi | Host after direct probe timeout | 11 s | 425 / 517 / 517 / 383 |
+| Same PXB pair, peer disabled in NCCL | Two-rank Core | NCCL shared memory | 1 s | 1 / 517 / 517 / 0 |
+
+All nine passed. On the last machine, driver 595.112.13 and PXB reproduced the original conditions. NCCL logged direct pointers in both directions for Kimi. The timeout occurred before model loading. Each affected group logged `Abort COMPLETE` for every rank, then Hartsy selected host staging without changing the sharding or environment. This resolves the engine hang on these workers. It does not restore native peer communication on these links. The shared-memory controls used `NCCL_P2P_DISABLE=1` only in their own processes. The first two machines used driver 595.112.07.
+
+The final worker used the changes in `2bb807c13`, including the four-rank check. Test filters were `NcclAllToAllTests.FourGpus_AutoTransport_ExecutesAllCollectives`, `KimiK31ShardedCudaTests.TwoRanks_CudaShardedCheckpoint_MatchesTheCpuLogits` and `NcclAllToAllTests.TwoGpus_AllToAll_DeliversEveryChunk`. The two earlier workers used interim builds and the corresponding two-rank Auto test. SHA-256 digests of their binary bundles in run order were `1e04635b17b23cc10dd6c867573fd9ffeb3abb04bac37091a63eddc934e46a5f`, `08559fcc1d8bd8df4684cf2cd669941b0198d051805168deadf5fbdd3726b3fd` and `9712d3690249ce2bc86e07590bf3b60e266cc5940a2926a632311d2266bbe877`.
+
+The same 200 ms sampling and UTC boundaries as above produced 164, 35 and 15 samples per card on the first worker, 224, 80 and 20 on the second, and 234, 84 and 20 on the last. Entries cover every physical card, including residual usage around process boundaries. Timings are rounded test-body durations. These are synthetic checks without host peak or model throughput measurements. A healthy native direct link, eight ranks and production checkpoint sizes remain unverified.
