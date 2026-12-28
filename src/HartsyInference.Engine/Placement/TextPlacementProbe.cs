@@ -9,10 +9,12 @@ using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Generation;
-using HartsyInference.LLM.Ssm;
+using HartsyInference.LLM.Multimodal;
 using HartsyInference.LLM.Qwen4;
+using HartsyInference.LLM.Ssm;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.Tokenizers;
 using HartsyInference.Vulkan;
 
 namespace HartsyInference.Engine.Placement;
@@ -184,8 +186,22 @@ public static class TextPlacementProbe
                 throw new NotSupportedException("CPU admission has no profile for this GGUF architecture or vision sidecar.");
             // Use the same widths validated against the CPU loader's tensors for cold and warm requests.
             CpuTransformerProfile weights = CpuTransformerProfile.Read(probe);
+            CpuTransformerAdmission.VisionDemand? vision = null;
             if (weights.MappedQ4K && TextService.FindMmproj(path) is string sidecar)
-                weights = weights with { Mapped = checked(weights.Mapped + new FileInfo(sidecar).Length) };
+            {
+                weights = weights with { SidecarMapped = new FileInfo(sidecar).Length };
+                if (request is not null && TextService.LastImage(request) is { } museImage)
+                {
+                    using MuseGlimmerVisionEncoder encoder = MuseGlimmerVisionEncoder.Load(sidecar);
+                    ILlmTokenizer tokenizer = GgufLanguageModel.BuildTokenizer(probe.Metadata);
+                    vision = CpuTransformerAdmission.MeasureVision(encoder, museImage, request, tokenizer,
+                        GgufLanguageModel.BuildTemplate(probe.Metadata, tokenizer), limit);
+                    prompt = vision.Value.PromptTokens;
+                    contextTokens = vision.Value.CacheRows;
+                    reply = request.MaxTokens;
+                    assumed = false;
+                }
+            }
             // The default preview should not price a sequence longer than the model supports.
             // Fixed caches keep one spare row. Never shorten a request or a configured context.
             if (assumed && limit > 0 && contextTokens == TextPlacementPlanner.MinContextTokens
@@ -193,10 +209,10 @@ public static class TextPlacementProbe
                 contextTokens = (int)Math.Min(contextTokens, limit + 1);
             long scratch = checked(weights.PrefillPerToken * (assumed ? contextTokens : Math.Max(1, prompt)));
             TransformerContext cpuContext = new(limit, weights.Layers, contextTokens, weights.KvPerRow, weights.PrefillPerToken, scratch);
-            long retention = RetentionCopy(cpuContext);
+            long retention = vision is null ? RetentionCopy(cpuContext) : 0;
             (long? cpuRam, long? cpuCommit) = HostRoom();
             return CpuTransformerAdmission.Plan(weights, cpuContext with { PlannedRetentionCopyBytes = retention }, policy,
-                cpuRam, cpuCommit, assumed ? null : prompt, reply, request?.AutoFallbackReason, retention, request);
+                cpuRam, cpuCommit, assumed ? null : prompt, reply, request?.AutoFallbackReason, retention, request, vision);
         }
         TextPlacementDemand demand = TextPlacementDemandReader.FromProbe(probe, contextTokens,
             includeRedundantSplits, !cpu && KvCaches.F16ForCudaPlacement) with

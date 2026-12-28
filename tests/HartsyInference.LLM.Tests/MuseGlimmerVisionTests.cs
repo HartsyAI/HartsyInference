@@ -1,5 +1,7 @@
+using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Multimodal;
+using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
 using Xunit;
 
@@ -14,6 +16,48 @@ public sealed class MuseGlimmerVisionTests
     public void ResizeKeepsTheBestLegalAspect(int width, int height, int expectedWidth, int expectedHeight)
     {
         Assert.Equal((expectedWidth, expectedHeight), MuseGlimmerVisionEncoder.ResizeTarget(width, height, 28, 1024));
+    }
+
+    [Fact]
+    public void CpuImageWorkspacePricesTheFullPatchGridAndWindowMask()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.gguf");
+        try
+        {
+            using (Tensor matrix = new(new TensorShape(16, 4), DType.F16))
+            using (GgufWriter writer = new(path))
+            {
+                writer.SetMetadata("clip.vision.projector_type", "muse-glimmer-1.5");
+                writer.SetMetadata("clip.vision.embedding_length", 16u);
+                writer.SetMetadata("clip.vision.attention.head_count", 2u);
+                writer.SetMetadata("clip.vision.feed_forward_length", 32u);
+                writer.SetMetadata("clip.vision.block_count", 2u);
+                writer.SetMetadata("clip.vision.patch_size", 14u);
+                writer.SetMetadata("clip.vision.spatial_merge_size", 2u);
+                writer.SetMetadata("clip.vision.projection_dim", 32u);
+                writer.SetMetadata("clip.vision.image_size", 56u);
+                writer.SetMetadata("clip.vision.image_mean", new[] { 0.5f, 0.5f, 0.5f });
+                writer.SetMetadata("clip.vision.image_std", new[] { 0.5f, 0.5f, 0.5f });
+                writer.SetMetadata("clip.vision.attention.layer_norm_epsilon", 1e-5f);
+                writer.AddTensor("v.position_embd.weight", matrix);
+                writer.AddTensor("v.blk.0.attn_q.weight", matrix);
+                writer.AddTensor("mm.0.weight", matrix);
+                writer.AddTensor("mm.1.weight", matrix);
+                writer.Flush();
+            }
+
+            using MuseGlimmerVisionEncoder encoder = MuseGlimmerVisionEncoder.Load(path);
+            (int tokens, long small) = encoder.CpuImageWorkspace(56, 28);
+            (int wideTokens, long wide) = encoder.CpuImageWorkspace(476, 28);
+            Assert.Equal(2, tokens);
+            Assert.Equal(17, wideTokens);
+            Assert.True(wide > small + 68 * 68 * sizeof(float));
+            Assert.Equal(2, encoder.CpuImageWorkspace(56, 28).Tokens);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
     }
 
     [Fact]

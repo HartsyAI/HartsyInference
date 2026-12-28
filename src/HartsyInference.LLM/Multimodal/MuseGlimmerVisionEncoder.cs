@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Imaging;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Gguf;
@@ -179,6 +180,55 @@ public sealed class MuseGlimmerVisionEncoder : IVlmImageEncoder
             Tensor result = Project(backend, output, rows, cols, tokens);
             TokensPerImage = tokens;
             return result;
+        }
+    }
+
+    /// <summary>Bounds live CPU projector storage for the same resized grid used by the encoder.</summary>
+    internal (int Tokens, long ScratchBytes) CpuImageWorkspace(int width, int height)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
+        int unit = checked(_patch * _merge);
+        (int outWidth, int outHeight) = ResizeTarget(width, height, unit, DefaultImageTokenLimit);
+        checked
+        {
+            int rows = outHeight / _patch, columns = outWidth / _patch;
+            long patches = (long)rows * columns;
+            int tokens = (int)(patches / (_merge * _merge));
+            long hiddenPixels = patches * _hidden;
+            long pixels = (long)outWidth * outHeight * 3;
+            // PIL may use either pass order. Only the resized RGB data survives into F32 normalization.
+            long resize = 2 * pixels + 3L * Math.Max((long)outWidth * height, (long)width * outHeight)
+                + ResizeTaps(width, outWidth) + ResizeTaps(height, outHeight);
+            long preprocess = Math.Max(resize, 5 * pixels);
+            long embed = (6 * hiddenPixels + (long)_posGrid * _posGrid * _hidden + pixels
+                + 3L * (rows + columns)) * sizeof(float)
+                + Converted("v.patch_embd.") + Converted("v.position_embd.") + Converted("v.pre_ln.");
+            long mask = rows > _posGrid || columns > _posGrid ? patches * patches : 0;
+            long ropeAndMask = (mask + patches * (2 + 2L * (_hidden / _heads))) * sizeof(float);
+            long blockWeights = 0;
+            for (int block = 0; block < _layers; block++)
+                blockWeights = Math.Max(blockWeights, Converted($"v.blk.{block}."));
+            long blockWork = Math.Max(9 * hiddenPixels + patches * Math.Max(1, CpuParallel.MaxThreads),
+                5 * hiddenPixels + 2 * patches * _intermediate);
+            long tower = ropeAndMask + Math.Max(blockWeights + blockWork * sizeof(float),
+                Converted("v.post_ln.") + 2 * hiddenPixels * sizeof(float));
+            int adapter = ProjectionRows("mm.0.weight"), second = ProjectionRows("mm.1.weight");
+            long projectWeights = Math.Max(Converted("mm.0."), Math.Max(Converted("mm.1."), Converted("mm.2.")));
+            long project = ropeAndMask + projectWeights
+                + (4 * hiddenPixels + tokens * (2L * adapter + 2L * second + _projection)) * sizeof(float);
+            return (tokens, Math.Max(preprocess, pixels * sizeof(float) + Math.Max(embed, Math.Max(tower, project))));
+        }
+
+        long Converted(string prefix) => _weights.Descriptors.Values
+            .Where(weight => weight.DType != DType.F32 && weight.Name.StartsWith(prefix, StringComparison.Ordinal))
+            .Sum(weight => checked(weight.Shape.ElementCount * sizeof(float)));
+
+        static long ResizeTaps(int source, int target)
+        {
+            // Radius three, widened on downscale, with two int index arrays and a double tap buffer.
+            long taps = checked(2 * (3L * Math.Max(source, target) + target - 1) / target + 3);
+            return checked((target * (2 + taps)) * sizeof(int) + taps * sizeof(double));
         }
     }
 

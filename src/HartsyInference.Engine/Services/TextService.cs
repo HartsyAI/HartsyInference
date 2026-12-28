@@ -2357,7 +2357,7 @@ public sealed partial class TextService : ITextService, IDisposable
         // Warm hybrid and fixed text requests reprice KV, scratch, casts and headroom under the slot
         // lock before generation. Keep cold limits for deployment-only calls and unprofiled routes.
         bool fixedCache = loaded.Transformer is not null && (loaded.CpuTransformer is not null || loaded.DeviceBudgets?.Count == loaded.Devices.Count)
-            && LastImage(request) is null;
+            && (LastImage(request) is null || loaded.CpuTransformer?.MappedQ4K == true);
         bool reforecast = HasTransformerWork(request) && (loaded.Hybrid is not null || fixedCache);
         bool profiled = loaded.Hybrid is not null || reforecast;
         long fixedReserve = loaded.Qwen4Stages is null ? TextPlacementPlanner.ReserveBytes : Qwen4PlanSlackBytes;
@@ -4151,7 +4151,7 @@ public sealed partial class TextService : ITextService, IDisposable
         return text + string.Create(c, $" seed={s.Seed}");
     }
 
-    private static SamplingOptions VisionSampling(TextRequest request) => SamplingOptions.Default with
+    internal static SamplingOptions VisionSampling(TextRequest request) => SamplingOptions.Default with
     {
         Temperature = request.Temperature <= 0 ? 0f : (float)Math.Max(0.4, request.Temperature ?? TextSamplingDefaults.GenericTemperature),
         TopP = (float)((request.TopP ?? TextSamplingDefaults.GenericTopP) > 0 ? request.TopP ?? TextSamplingDefaults.GenericTopP : 0.9),
@@ -4230,7 +4230,7 @@ public sealed partial class TextService : ITextService, IDisposable
         return messages;
     }
 
-    private static string VisionQuestion(TextRequest request)
+    internal static string VisionQuestion(TextRequest request)
     {
         string q = LastUserText(request);
         return string.IsNullOrWhiteSpace(q) ? "Describe this image in detail." : q;

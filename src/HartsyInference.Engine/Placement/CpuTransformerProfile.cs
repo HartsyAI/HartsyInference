@@ -26,6 +26,7 @@ internal readonly record struct CpuTransformerProfile(long Mapped, long Conversi
     internal bool Looped => Architecture == "nanbeige";
     internal bool MappedQ4K => Architecture == "muse-glimmer";
     internal long PackedWorkspace { get; init; }
+    internal long SidecarMapped { get; init; }
 
     /// <summary>The CPU path in MoeFeedForward.ForwardRouted scores every expert, then gathers
     /// one expert at a time. A wide router can peak above even the full top-k FFN allowance.</summary>

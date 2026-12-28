@@ -3,8 +3,11 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Multimodal;
 using HartsyInference.LLM.Sampling;
+using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.Engine.Placement;
 
@@ -12,9 +15,27 @@ namespace HartsyInference.Engine.Placement;
 /// Only owned allocations require Windows commit. The retained GGUF mapping does not.</summary>
 internal static class CpuTransformerAdmission
 {
-    internal static bool Supports(string architecture, string path, TextRequest? request) =>
-        CpuTransformerProfile.Handles(architecture) && (request is null || TextService.LastImage(request) is null)
-        && (architecture == "muse-glimmer" || TextService.FindMmproj(path) is null);
+    internal static bool Supports(string architecture, string path, TextRequest? request)
+    {
+        if (!CpuTransformerProfile.Handles(architecture)) return false;
+        bool image = request is not null && TextService.LastImage(request) is not null;
+        string? sidecar = TextService.FindMmproj(path);
+        return architecture == "muse-glimmer" ? !image || sidecar is not null : !image && sidecar is null;
+    }
+
+    internal readonly record struct VisionDemand(int PromptTokens, int CacheRows, long Workspace);
+
+    internal static VisionDemand MeasureVision(MuseGlimmerVisionEncoder encoder, ImageData image,
+        TextRequest request, ILlmTokenizer tokenizer, IChatTemplate template, long limit)
+    {
+        (int tokens, long workspace) = encoder.CpuImageWorkspace(image.Width, image.Height);
+        (int[] pre, int[] post) = MultimodalGenerator.BuildMusePrompt(template, tokenizer, TextService.VisionQuestion(request));
+        int prompt = checked(pre.Length + tokens + post.Length);
+        // Image generation uses its own fresh cache and never uses prefix-retention hints.
+        int rows = TransformerContext.Capacity(request with { ForcedTokenIds = null, PrefixCacheCapacityHint = null },
+            prompt, limit, EngineKnobs.TextContextTokens.Value);
+        return new VisionDemand(prompt, rows, workspace);
+    }
 
     /// <summary>Check forced settings even on legacy routes that retain the previous host guard.</summary>
     internal static void Validate(MemoryPolicy policy, TextPlacementMode mode, bool profiled)
@@ -28,7 +49,8 @@ internal static class CpuTransformerAdmission
     }
 
     internal static TextPlacement Plan(CpuTransformerProfile weights, TransformerContext context, MemoryPolicy policy,
-        long? host, long? commit, int? prompt, int? reply, string? fallback, long retentionCopyBytes = 0, TextRequest? request = null)
+        long? host, long? commit, int? prompt, int? reply, string? fallback, long retentionCopyBytes = 0, TextRequest? request = null,
+        VisionDemand? vision = null)
     {
         if (weights.Looped)
         {
@@ -44,12 +66,12 @@ internal static class CpuTransformerAdmission
         (long work, string phase) = ExecutionPeak(weights, context, request ?? new TextRequest
         {
             Messages = [], MaxTokens = reply ?? TextRequest.DefaultMaxTokens,
-        }, context.PlannedPrefill, retentionCopyBytes, prompt);
+        }, context.PlannedPrefill, retentionCopyBytes, prompt, vision);
         long run = checked(context.KvPerRow * context.PlannedRows + work);
         long execution = checked(weights.Execution + run);
         if (weights.Conversion > execution) phase = "conversion";
         long owned = checked(Math.Max(weights.Conversion, execution) + (policy.RamReserveBytes ?? (512L << 20)));
-        long needed = checked(owned + weights.Mapped);
+        long needed = checked(owned + weights.Mapped + weights.SidecarMapped);
         long? room = host is long available ? Math.Min(available, policy.RamLimitBytes ?? long.MaxValue) : null;
         string? refusal = Check(phase, needed, owned, host, commit, policy.RamLimitBytes);
         long avoided = 0;
@@ -89,18 +111,21 @@ internal static class CpuTransformerAdmission
 
     /// <summary>The old cache and all mapped or converted weights already reduce free RAM. Charge them once against the cap.</summary>
     internal static TextPlacement Forecast(TextPlacement loaded, TextRequest request, int prompt, int configured,
-        long? host, long? commit, long retained, bool assumed, int headroom = 0, long maxBytes = long.MaxValue)
+        long? host, long? commit, long retained, bool assumed, int headroom = 0, long maxBytes = long.MaxValue,
+        VisionDemand? vision = null)
     {
         TransformerContext context = loaded.Transformer!.Value;
         CpuTransformerProfile weights = loaded.CpuTransformer!.Value;
         MemoryPolicy policy = request.Memory ?? new MemoryPolicy();
-        int rows = assumed ? context.PlannedRows : TransformerContext.Capacity(request, prompt, context.Limit, configured);
+        int rows = vision?.CacheRows ?? (assumed ? context.PlannedRows : TransformerContext.Capacity(request, prompt, context.Limit, configured));
         long scratch = assumed ? context.PlannedPrefill : checked(context.PrefillPerToken * Math.Max(1, prompt));
-        long retention = context.RetentionCopyBytes(request, rows, prompt, headroom, maxBytes, retained);
-        (long work, string phase) = ExecutionPeak(weights, context, request, scratch, retention, assumed ? null : prompt);
+        long retention = vision is null ? context.RetentionCopyBytes(request, rows, prompt, headroom, maxBytes, retained) : 0;
+        (long work, string phase) = ExecutionPeak(weights, context, request, scratch, retention, assumed ? null : prompt, vision);
         long incremental = checked(rows * context.KvPerRow + work);
-        long needed = checked(incremental + (policy.RamReserveBytes ?? (512L << 20)));
-        long resident = checked(weights.Execution + weights.Mapped + retained);
+        // A request may be the first image on a warm text slot. Its mapped sidecar pages can still be cold.
+        long sidecar = vision is not null ? weights.SidecarMapped : 0;
+        long needed = checked(incremental + sidecar + (policy.RamReserveBytes ?? (512L << 20)));
+        long resident = checked(weights.Execution + weights.Mapped + weights.SidecarMapped - sidecar + retained);
         string? refusal = Check(phase, needed, incremental, host, commit, policy.RamLimitBytes, resident);
         return loaded with
         {
@@ -117,7 +142,7 @@ internal static class CpuTransformerAdmission
     /// <summary>Prefill releases its layer scratch before projecting the last hidden row. Sampler arrays
     /// persist into subsequent decode steps. Teacher forcing reads raw logits without sampling.</summary>
     private static (long Bytes, string Phase) ExecutionPeak(CpuTransformerProfile weights, TransformerContext context,
-        TextRequest request, long prefill, long retention, int? prompt)
+        TextRequest request, long prefill, long retention, int? prompt, VisionDemand? vision)
     {
         request = TextSamplingDefaults.WithDefaultThinking(request, weights.Architecture);
         bool forced = request.ForcedTokenIds is not null;
@@ -125,9 +150,9 @@ internal static class CpuTransformerAdmission
         long output = (long)count * sizeof(int);
         if (forced || request.ReturnTokenScores)
             output += ((long)count + (forced ? 0 : 1)) * Unsafe.SizeOf<TokenScore>();
-        SamplingOptions options = TextService.BuildSampling(request, weights.Architecture);
+        SamplingOptions options = vision is null ? TextService.BuildSampling(request, weights.Architecture) : TextService.VisionSampling(request);
         long sampler = forced ? 0 : SamplerChain.NumericWorkspaceBytes(options, weights.VocabSize);
-        bool speculative = !weights.Looped && !forced && !request.ReturnTokenScores && options.Greedy
+        bool speculative = vision is null && !weights.Looped && !forced && !request.ReturnTokenScores && options.Greedy
             && (request.SpeculativeDecode ?? EngineKnobs.SpecDecode.Value);
         int rows = speculative ? TextGenerationPipeline.MaximumVerificationRows(count) : 1;
         long vocab = (long)weights.VocabSize * sizeof(float);
@@ -145,6 +170,12 @@ internal static class CpuTransformerAdmission
             retention = checked(retention + ((long)(prompt ?? context.PlannedRows) + count) * sizeof(int));
         if (retention > 0 && checked(retention + sampler) > bytes)
             (bytes, phase) = (retention + sampler, "prefix retention");
+        if (vision is { } image)
+        {
+            // The preprocessed pixels and projected image remain referenced while text is generated.
+            bytes = checked(bytes + image.Workspace);
+            phase = "vision and text";
+        }
         return (checked(bytes + output + weights.PackedWorkspace), phase);
     }
 

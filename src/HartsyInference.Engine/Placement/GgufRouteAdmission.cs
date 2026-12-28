@@ -77,13 +77,12 @@ internal static class GgufRouteAdmission
         if (cpu)
         {
             if (policy.Prefetch == "on") throw new NotSupportedException(ExpertOffloadSetup.PrefetchRequirement);
-            if (image && architecture == "muse-glimmer")
-                throw new NotSupportedException("CPU admission for Muse Glimmer currently covers text. No CPU memory forecast for the vision tower and image prompt.");
             if (image && CpuTransformerProfile.Handles(architecture)
                 && (warm is null ? TextService.FindMmproj(path) : warm.VisionPath) is null)
                 throw new NotSupportedException($"This {architecture} GGUF has no image projector. Use a vision checkpoint with its matching mmproj sidecar.");
             bool profiled = warm is null ? hybrid || CpuTransformerAdmission.Supports(architecture, path, request)
-                : warm.PlannedPlacement?.Hybrid is not null || (!image && warm.PlannedPlacement?.CpuTransformer is not null);
+                : warm.PlannedPlacement?.Hybrid is not null
+                    || warm.PlannedPlacement?.CpuTransformer is { } profile && (!image || profile.MappedQ4K);
             // Cold MOSS-VL checks the mandatory decoder copies before refusing an unverified
             // hard budget. A warm decoder must never be charged for those allocations again.
             CpuTransformerAdmission.Validate(policy, mode, profiled || (moss && warm is null));
