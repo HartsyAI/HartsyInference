@@ -266,6 +266,7 @@ public sealed class GlmLoopTextDecoderTests
     private static void CheckGeneration(string path, CpuBackend cpu)
     {
         using GlmLoopTextModel model = GlmLoopTextModel.Load(cpu, path, 64);
+        StreamedDecodeChecks.CheckUnretainedAndRetainedGeneration(model);
         int[] ids = model.Template.Encode(model.Tokenizer, [new("user", "2195")], addGenerationPrompt: true);
         Assert.Equal(new[] { 2, 1, 9, 5 }, ids);
         TextGenerationPipeline pipeline = new(model, model.Tokenizer, model.Template);

@@ -46,7 +46,7 @@ public abstract class HostReplayGenerationModel : IGenerationModel
     public GenerationModelInfo Info { get; }
 
     /// <inheritdoc />
-    public GenerationCapabilities Capabilities { get; }
+    public GenerationCapabilities Capabilities { get; private protected init; }
 
     /// <inheritdoc />
     public IBackend OutputBackend { get; }

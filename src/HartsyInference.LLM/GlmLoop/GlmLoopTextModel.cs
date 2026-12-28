@@ -33,6 +33,7 @@ public sealed class GlmLoopTextModel : HostReplayGenerationModel, IHostReference
         : base("GLM-5.4", config.Vocabulary, config.Attention.Dim, config.Schedule.Plan.Slots, backend, capacity,
             "GLM-5.4", "GLM-5.4 accepts text token IDs only.", batchDecode: false)
     {
+        Capabilities = Capabilities with { CanSkipFinalForward = true };
         Tokenizer = tokenizer;
         Template = template;
         _source = source;

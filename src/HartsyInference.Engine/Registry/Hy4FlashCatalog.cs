@@ -37,7 +37,7 @@ internal static class Hy4FlashCatalog
     internal static CatalogEntry Int4() =>
         Row("hy4.1-flash-int4", "Hy4.1 Flash INT4", "tencent/Hy4.1-flash-INT4", "511b3709fccd1889fbc2f5abb8b957fbdbaf1872", "official",
             "Official (INT4 experts, FP8 attention)", 215_391_813_524, "Default resident limit 1 GiB. Opt-in CPU text streaming. "
-            + "F32 activation math. Full checkpoint generation unverified.", 132);
+            + "F32 activation math. Short CPU generation tested on the complete INT4 release.", 132);
 
     private static CatalogEntry Row(string id, string displayName, string repo, string revision, string variantId, string variantName, long bytes,
         string notes, int shards = 148) => new()

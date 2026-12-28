@@ -19,6 +19,7 @@ public sealed class Hy4FlashGenerationModel : HostReplayGenerationModel
             batchDecode: !model.Streaming)
     {
         _model = model;
+        if (model.Streaming) Capabilities = Capabilities with { CanSkipFinalForward = true };
     }
 
     /// <summary>The per-position state every layer keeps (latent row and indexer key), for <paramref name="contextTokens"/> positions. The Engram token history (one int per position) is not counted.</summary>
