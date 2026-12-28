@@ -144,6 +144,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     {
                         using IDisposable gate = DeviceGate.AcquireAllOrdinals(LoadGateOrdinalsFor(slot, deviceKey, request.Model.LocalPath, loadRequest.Memory), cancel);
                         LoadInto(slot, deviceKey, request.Model, loadRequest, cancel);
+                        slot.RecordRetention(loadRequest);
                     }, cancel).ConfigureAwait(false);
                 }
                 finally
@@ -541,6 +542,7 @@ public sealed partial class TextService : ITextService, IDisposable
         // scheduler cohort, never while any of its sequences can be running.
         if (!slot.HasLeases) ApplyExpertPrefetch(slot, request.Memory);
         slot.EnterLease();
+        slot.RecordRetention(request);
         return slot.Scheduler;
     }
 
@@ -577,6 +579,9 @@ public sealed partial class TextService : ITextService, IDisposable
                 if (slot.MossVl is null) RequireNoVideo(request);
                 using MemoryReservation? running = ReserveTextRun(slot, spec, request, cancel);
                 ApplyExpertPrefetch(slot, request.Memory);
+                // Reuse can still fail its run reservation after LoadInto returns. A rejected
+                // keep request must leave the previous model's eviction policy unchanged.
+                slot.RecordRetention(request);
                 started = true;
                 outcome = slot.DeepseekOcr is not null ? RunDeepseekOcr(slot, request, sink, cancel)
                     : slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
@@ -2172,7 +2177,6 @@ public sealed partial class TextService : ITextService, IDisposable
             {
                 cancel.ThrowIfCancellationRequested();
                 LoadCore(slot, deviceKey, spec, request, policy, cancel, ref attempted);
-                slot.KeepUntilUnload |= policy.Retention == "keep";
                 if (retryReason is not null && slot.PlannedPlacement is { } actual)
                     slot.PlannedPlacement = actual with { UploadRetryReason = retryReason };
                 return;

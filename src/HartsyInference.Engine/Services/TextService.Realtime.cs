@@ -68,6 +68,7 @@ public sealed partial class TextService
             cancel.ThrowIfCancellationRequested();
             session.Start(request.SystemPrompt, request.InitialPrompt);
             cancel.ThrowIfCancellationRequested();
+            slot.RecordRetention(load);
             Logs.Info($"[TextService] Opened a live MOSS-VL session on {deviceKey}.");
             return new LiveVlmSession(session, this, slot, load, ordinals);
         }

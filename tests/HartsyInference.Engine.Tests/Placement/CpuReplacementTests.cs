@@ -108,9 +108,10 @@ public sealed class CpuReplacementTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task TighterCapCanReloadOnlyAnIdleUnpinnedCpuModel(bool keep)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task TighterCapCanReloadOnlyAnIdleUnpinnedCpuModel(bool keep, bool pinOnReuse)
     {
         using IDisposable knobs = KnobProfile.Create("cpu-reload").With(EngineKnobs.ContinuousBatching, false)
             .With(EngineKnobs.AllowDownloads, false).Push();
@@ -120,12 +121,20 @@ public sealed class CpuReplacementTests
         TextRequest work = new()
         {
             Messages = [], RawTokenIds = [65, 66], ForcedTokenIds = [67], MaxTokens = 1,
-            Memory = new MemoryPolicy { Retention = keep ? "keep" : null, RamReserve = "0", RamLimit = "32MiB" },
+            Memory = new MemoryPolicy { Retention = keep && !pinOnReuse ? "keep" : null, RamReserve = "0", RamLimit = "32MiB" },
         };
         Task<MemoryFit> Preview(TextRequest request) => engine.MemoryEstimation.AssessAsync(spec, new(1, 1) { Text = request });
         TextResult baseline = await engine.Text.GenerateAsync(spec, work);
         TextPlacement fused = Assert.Single(engine.Text.LoadedPlacements).Placement;
         GgufLanguageModel original = AssertLoadedWeights(engine, fused);
+        TextDeviceSlot slot = ((TextService)engine.Text).SlotFor("cpu")!;
+        Assert.Equal(keep && !pinOnReuse, slot.KeepUntilUnload);
+        if (pinOnReuse)
+        {
+            await engine.Text.GenerateAsync(spec, work with { Memory = work.Memory! with { Retention = "keep" } });
+            Assert.Same(original, AssertLoadedWeights(engine, fused));
+            Assert.True(slot.KeepUntilUnload);
+        }
         // Preview and execution must agree about reuse even if a later request spells the same path differently.
         spec = spec with { LocalPath = Path.Combine(Path.GetDirectoryName(fixture.Path)!, ".", Path.GetFileName(fixture.Path)) };
         CpuTransformerProfile profile = fused.CpuTransformer!.Value;
@@ -147,6 +156,7 @@ public sealed class CpuReplacementTests
         await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, pinned));
         Assert.Same(original, AssertLoadedWeights(engine, fused));
 
+        Assert.Equal(keep, slot.KeepUntilUnload);
         TextRequest tight = Capped(minimum);
         MemoryFit exact = await Preview(tight);
         Assert.Same(original, AssertLoadedWeights(engine, fused));
