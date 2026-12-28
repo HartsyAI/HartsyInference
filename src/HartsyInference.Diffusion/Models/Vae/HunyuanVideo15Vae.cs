@@ -273,6 +273,8 @@ public sealed class HunyuanVideo15Vae : IDisposable
 
     private Tensor DecodeCore(IBackend backend, Tensor latent, CausalStreamCache? cache, HunyuanVideo15VaeShuffle.AttentionHistory? history)
     {
+        // Preserve F32 mantissas across the decoder's repeated per-tap Conv2D projections.
+        using F32ProjectionScope projections = new(backend);
         int c0 = _config.BlockOutChannels[^1];
         Tensor conv = _decConvIn!.ForwardStreaming(backend, latent, cache);
         Tensor repeat = HunyuanVideo15VaeShuffle.RepeatToChannels(backend, latent, c0);
