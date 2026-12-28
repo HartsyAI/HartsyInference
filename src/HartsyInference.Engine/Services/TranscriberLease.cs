@@ -130,6 +130,6 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
         LongFormTranscription.RequireWithinLimit(_runner.MaxInputSeconds, pcm.Length / (double)sampleRate, nameof(pcm));
         float[] audio = sampleRate == _inputSampleRate ? pcm.ToArray()
             : Resampler.Create(sampleRate, _inputSampleRate).Resample(pcm);
-        return (audio, LongFormTranscription.Plan(audio, _inputSampleRate, _runner.MaxInputSeconds));
+        return (audio, LongFormTranscription.Plan(audio, _inputSampleRate, _runner));
     }
 }

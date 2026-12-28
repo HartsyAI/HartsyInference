@@ -40,7 +40,7 @@ public sealed class TranscribeService : ITranscribeService
                 .GetOrLoadAsync(repo, token => descriptor.LoadAsync(repo, token), ct).ConfigureAwait(false);
             double seconds = AudioClipCodec.Seconds(audio.Length, descriptor.InputSampleRate);
             LongFormTranscription.RequireWithinLimit(runner.MaxInputSeconds, seconds, nameof(request));
-            IReadOnlyList<SpeechWindow> windows = LongFormTranscription.Plan(audio, descriptor.InputSampleRate, runner.MaxInputSeconds);
+            IReadOnlyList<SpeechWindow> windows = LongFormTranscription.Plan(audio, descriptor.InputSampleRate, runner);
             long started = Environment.TickCount64;
             bool timed = request.WordTimestamps || request.Diarization;
             if (request.WordTimestamps && !string.IsNullOrWhiteSpace(request.AlignText) && windows.Count > 1)

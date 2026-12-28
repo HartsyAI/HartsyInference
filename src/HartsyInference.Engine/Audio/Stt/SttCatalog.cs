@@ -363,9 +363,14 @@ internal static class SttCatalog
         pipeline.TranscribeAudio(backend, audio, 16_000, ToWhisperOptions(request, pipeline.IsMultilingual)), pipeline)
     {
         MaxInputSeconds = WhisperPipeline.WindowSeconds,
+        LongFormChunkSeconds = WhisperLongFormChunkSeconds(pipeline.ModelName),
         Timed = (backend, audio, request) => TimedWhisper(pipeline, backend, audio, request),
         WeightSource = pipeline.EnumerateWeights,
     };
+
+    /// <summary>Distil-Small.en recommends 15 s chunks for long audio while retaining a 30 s single-decode context.</summary>
+    internal static double? WhisperLongFormChunkSeconds(string modelName)
+        => modelName.Equals("distil-whisper/distil-small.en", StringComparison.OrdinalIgnoreCase) ? 15 : null;
 
     /// <summary>Whether <paramref name="id"/> is the Whisper or distil-whisper family, the one a Duo conversation can hear through its own Whisper loader
     /// (Cohere Transcribe also times words but loads another way).</summary>

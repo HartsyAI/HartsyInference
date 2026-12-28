@@ -23,13 +23,14 @@ internal static class LongFormTranscription
     }
 
     /// <summary>Plans <paramref name="audio"/> against a model's window; a model with no window, or a clip that fits it, gets one window.</summary>
-    internal static IReadOnlyList<SpeechWindow> Plan(float[] audio, int sampleRate, double? maxInputSeconds)
+    internal static IReadOnlyList<SpeechWindow> Plan(float[] audio, int sampleRate, ISttRunner runner)
     {
-        if (maxInputSeconds is not double seconds || audio.Length <= (int)(seconds * sampleRate))
+        if (runner.MaxInputSeconds is not double seconds || audio.Length <= (int)(seconds * sampleRate))
         {
             return [new SpeechWindow(0, audio.Length, Silent: false, HardCut: false)];
         }
-        return SpeechWindowPlanner.Plan(audio, sampleRate, (int)(seconds * sampleRate));
+        double chunkSeconds = Math.Min(seconds, runner.LongFormChunkSeconds ?? seconds);
+        return SpeechWindowPlanner.Plan(audio, sampleRate, (int)(chunkSeconds * sampleRate));
     }
 
     /// <summary>Decodes each non-silent window and joins the results. Timed segments are offset onto the clip timeline,
