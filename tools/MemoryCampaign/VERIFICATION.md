@@ -758,6 +758,10 @@ Through the first prompt, the CPU path charges 5,979,979,776 bytes of private me
 
 Two model-free AuraFlow tests exercised release after success and a missing layer after T5 conversion. The recipe frees owned casts, including widened embeddings, while borrowed originals stay readable. Neither test ran a real denoiser or measured a GPU cache.
 
+### FastFrames safetensors on CPU
+
+In the mixed F16, BF16 and F32 fixture, both the conventional filename and a renamed container produced the same CPU plan. The real generator loader owned one F32 copy of each half tensor, borrowed F32 inputs and created a separate F32 patch matrix. The owned tensor totals matched the projection. The generator mapping was counted separately. A synthetic L header with 40 blocks, width 5,120 and one full-sized attention matrix per block projected 5,111,808,000 bytes for frame K/V at five frames and 53,673,984,000 bytes at 81. The preview and admission checks both rejected a one-byte commit deficit. With sufficient room the full peak stayed unknown. These fixtures do not establish a GPU estimate or a completed L clip.
+
 ### FastFrames-S training archive
 
 Before clip accounting, with the existing `framewise-2step.pt`, local sidecars and scaled FP8 umT5, the CPU preview for 832 × 480 and five frames reported at least 13,296,676,608 bytes through the first prompt plus 7,683,820,289 bytes of mapped files. Preview and a real generation request with a 1 GiB RAM limit both reported an 11.38 GiB shortfall. The worker exited in 566 ms. With no cap and 12.07 GiB of RAM available, the same forecast was short by 321.87 MiB. That measurement stopped at the prompt. The clip estimate below supersedes it for generation.

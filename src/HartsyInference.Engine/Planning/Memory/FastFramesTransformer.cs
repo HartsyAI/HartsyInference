@@ -2,19 +2,37 @@ using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.PyTorch;
+using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Planning.Memory;
 
-/// <summary>Host copies made by WanVideoTransformer.LoadWeights after the entire EMA generator is resident.
+/// <summary>Host copies made by WanVideoTransformer.LoadWeights after preparing the generator.
 /// Both byte counts are additional to the generator. The text encoder and the frame caches load separately.</summary>
 internal sealed record FastFramesTransformer(long Retained, long Peak)
 {
     internal int Width { get; init; }
     internal int Layers { get; init; }
 
-    internal static FastFramesTransformer Read(IReadOnlyList<PytorchTensorDescriptor> descriptors, bool cpu)
+    internal static FastFramesTransformer Read(IReadOnlyList<PytorchTensorDescriptor> descriptors, bool cpu) =>
+        Project(ConvertedShapes(descriptors.Select(t => (t.Name, t.Shape, t.DType)), FastFramesRecipe.GeneratorKeyPrefix), cpu);
+
+    /// <summary>CastCopies widens every half tensor before Wan conversion. F32 inputs remain borrowed.</summary>
+    internal static (FastFramesTransformer Transformer, long Copies) ReadCpu(SafeTensorHeader header)
     {
-        Dictionary<string, TensorShape> shapes = ConvertedShapes(descriptors);
+        Dictionary<string, TensorShape> shapes = ConvertedShapes(header.Tensors.Values.Select(t => (t.Name, t.Shape, t.DType)), "");
+        long copies = 0;
+        foreach (SafeTensorDescriptor tensor in header.Tensors.Values)
+        {
+            if (tensor.ByteLength != Tensor.ComputeByteSize(tensor.Shape, tensor.DType))
+                throw new InvalidDataException($"Invalid FastFrames tensor length for '{tensor.Name}'.");
+            if (tensor.DType != DType.F32)
+                copies = checked(copies + Tensor.ComputeByteSize(tensor.Shape, DType.F32));
+        }
+        return (Project(shapes, cpu: true), copies);
+    }
+
+    private static FastFramesTransformer Project(Dictionary<string, TensorShape> shapes, bool cpu)
+    {
         if (!shapes.TryGetValue("patch_embedding.weight", out TensorShape patch) || patch.Rank != 5)
             throw new InvalidDataException("FastFrames needs a rank-five patch_embedding.weight.");
         int width = checked((int)patch[0]);
@@ -24,7 +42,7 @@ internal sealed record FastFramesTransformer(long Retained, long Peak)
             throw new NotSupportedException("The FastFrames memory profile requires the Wan text-to-video patch and output head.");
 
         // Reshape2d always copies to a new F32 matrix. Its intermediate cast is freed before the first LoadF32.
-        // All tensors have the archive reader's target dtype by now, irrespective of their source precision.
+        // Both CPU readers supply F32. The archive GPU reader supplies F16.
         bool widen = FastFramesRecipe.GeneratorType(cpu) != DType.F32;
         long retained = checked(patch.ElementCount * sizeof(float));
         long patchPeak = widen ? checked(2 * retained) : retained;
@@ -56,35 +74,34 @@ internal sealed record FastFramesTransformer(long Retained, long Peak)
         }
     }
 
-    private static Dictionary<string, TensorShape> ConvertedShapes(IReadOnlyList<PytorchTensorDescriptor> descriptors)
+    private static Dictionary<string, TensorShape> ConvertedShapes(
+        IEnumerable<(string Name, TensorShape Shape, DType DType)> descriptors, string prefix)
     {
-        // Inspect returns archive names. Read strips the envelope and wrapper before the converter decides
-        // whether to rename original Wan keys (including the norm3 -> norm2 swap) in insertion order.
-        const string prefix = FastFramesRecipe.GeneratorKeyPrefix;
-        string[] names = new string[descriptors.Count];
-        for (int i = 0; i < descriptors.Count; i++)
+        // Only the archive reader strips the envelope and wrapper before Wan conversion.
+        Dictionary<string, TensorShape> source = new(StringComparer.Ordinal);
+        foreach ((string name, TensorShape shape, DType dtype) in descriptors)
         {
-            PytorchTensorDescriptor tensor = descriptors[i];
-            if (!tensor.Name.StartsWith(prefix, StringComparison.Ordinal))
-                throw new InvalidDataException($"Unexpected FastFrames generator key '{tensor.Name}'.");
-            if (tensor.DType != DType.F32 && tensor.DType != DType.F16 && tensor.DType != DType.BF16)
-                throw new NotSupportedException($"Unsupported FastFrames generator precision for '{tensor.Name}'.");
-            names[i] = tensor.Name[prefix.Length..];
+            if (!name.StartsWith(prefix, StringComparison.Ordinal))
+                throw new InvalidDataException($"Unexpected FastFrames generator key '{name}'.");
+            if (dtype != DType.F32 && dtype != DType.F16 && dtype != DType.BF16)
+                throw new NotSupportedException($"Unsupported FastFrames generator precision for '{name}'.");
+            if (!source.TryAdd(name[prefix.Length..], shape))
+                throw new NotSupportedException($"Duplicate FastFrames generator tensor '{name}'.");
         }
-        if (PixVidKeyNames.Matches(names))
+        if (PixVidKeyNames.Matches(source.Keys))
             throw new NotSupportedException("FastFrames does not use the PixVid pixel head.");
-        bool original = WanVideoCheckpointConverter.IsOriginalNaming(names);
+        bool original = WanVideoCheckpointConverter.IsOriginalNaming(source.Keys);
         Dictionary<string, TensorShape> shapes = new(StringComparer.Ordinal);
-        for (int i = 0; i < names.Length; i++)
+        foreach ((string name, TensorShape shape) in source)
         {
-            string? key = WanVideoCheckpointConverter.MapKey(names[i], original);
+            string? key = WanVideoCheckpointConverter.MapKey(name, original);
             if (key is null || key.Contains("image_embedder.", StringComparison.Ordinal)
                 || key.Contains(".add_k_proj.", StringComparison.Ordinal)
                 || key.EndsWith(".weight_scale", StringComparison.Ordinal)
                 || key.EndsWith(".scale_weight", StringComparison.Ordinal)
                 || key.EndsWith(".comfy_quant", StringComparison.Ordinal)
-                || !shapes.TryAdd(key, descriptors[i].Shape))
-                throw new NotSupportedException($"Unsupported or duplicate FastFrames generator tensor '{names[i]}'.");
+                || !shapes.TryAdd(key, shape))
+                throw new NotSupportedException($"Unsupported or duplicate FastFrames generator tensor '{name}'.");
         }
         return shapes;
     }

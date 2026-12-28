@@ -1,16 +1,18 @@
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
+using HartsyInference.Core.Models;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.PyTorch;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Planning.Memory;
 
-/// <summary>Mandatory host allocations for the training archive route. A generator is owned even on a GPU.
-/// The refiner and pixel decoder mappings open after the last generator conversion.</summary>
+/// <summary>Mandatory host allocations for the archive or CPU safetensors route. The refiner and pixel
+/// decoder mappings open after the last generator conversion.</summary>
 internal sealed record FastFramesLoadProfile(HostMemoryEstimate Estimate, bool IncludesEncoder)
 {
     /// <summary>Both the training archive and the released safetensors generator run the same recipe.
@@ -32,9 +34,19 @@ internal sealed record FastFramesLoadProfile(HostMemoryEstimate Estimate, bool I
         return null;
     }
 
+    internal static bool Supports(string path, bool cpu) => FastFramesRecipe.IsTrainingCheckpoint(path)
+        || cpu && CheckpointSource.TrySniff(path, out ModelFormat format) && format == ModelFormat.SafeTensors;
+
     internal static FastFramesLoadProfile Read(string path, bool cpu, bool cpuText, int frames)
     {
         (string refiner, string decoder) = FastFramesRecipe.Companions(path);
+        if (cpu && !FastFramesRecipe.IsTrainingCheckpoint(path))
+        {
+            SafeTensorHeader generator = SafeTensorHeaderReader.Read(path);
+            return FromCpuHeader(generator, FastFramesCompanion.Refiner(SafeTensorHeaderReader.Read(refiner)),
+                FastFramesCompanion.Decoder(SafeTensorHeaderReader.Read(decoder)), FastFramesEncoder.ReadLocal(), cpuText,
+                frames, EngineKnobs.FrameCacheOffload.Value == true);
+        }
         IReadOnlyList<PytorchTensorDescriptor> tensors = FastFramesRecipe.InspectGenerator(path);
         return FromDescriptors(tensors, cpu, FastFramesCompanion.Refiner(SafeTensorHeaderReader.Read(refiner)),
             FastFramesCompanion.Decoder(SafeTensorHeaderReader.Read(decoder)), FastFramesTransformer.Read(tensors, cpu),
@@ -49,11 +61,28 @@ internal sealed record FastFramesLoadProfile(HostMemoryEstimate Estimate, bool I
     {
         DType target = FastFramesRecipe.GeneratorType(cpu);
         (long retained, long peak) = ArchiveLoadPeak.Calculate(tensors, target);
+        return Combine(new HostMemoryPart("generator_ema " + target.Name, retained, 0, true), peak, cpu, refiner, decoder,
+            transformer, encoder, cpuText ?? cpu, frames, offload);
+    }
+
+    internal static FastFramesLoadProfile FromCpuHeader(SafeTensorHeader header, FastFramesCompanion refiner,
+        FastFramesCompanion decoder, FastFramesEncoder? encoder, bool cpuText, int frames, bool offload)
+    {
+        (FastFramesTransformer transformer, long copies) = FastFramesTransformer.ReadCpu(header);
+        HostMemoryPart generator = new("generator F32 copies", copies, header.FileLength, true);
+        return Combine(generator, copies, true, refiner, decoder, transformer, encoder, cpuText, frames, offload);
+    }
+
+    private static FastFramesLoadProfile Combine(HostMemoryPart generator, long peak, bool cpu, FastFramesCompanion refiner,
+        FastFramesCompanion decoder, FastFramesTransformer? transformer, FastFramesEncoder? encoder, bool cpuText,
+        int? frames, bool offload)
+    {
         checked
         {
-            List<HostMemoryPart> parts = [new("generator_ema " + target.Name, retained, 0, true)];
-            long mapped = 0;
-            long combined = peak;
+            List<HostMemoryPart> parts = [generator];
+            long retained = generator.OwnedBytes;
+            long mapped = generator.MappedBytes;
+            long combined = peak + mapped;
             void Stage(string name, long mapping, long owned, long stagePeak)
             {
                 mapped = checked(mapped + mapping);
@@ -76,7 +105,7 @@ internal sealed record FastFramesLoadProfile(HostMemoryEstimate Estimate, bool I
 
             // Only one of the prompt cast and the later rollout is live. Use the higher requirement,
             // including on a warm clip where both operations recur without a new weight conversion.
-            long cast = (cpuText ?? cpu) ? encoder?.CpuProjectionBytes ?? 0 : 0;
+            long cast = cpuText ? encoder?.CpuProjectionBytes ?? 0 : 0;
             HostVideoBudget? clip = frames is int pixels && transformer is not null
                 ? FastFramesClip.Estimate(pixels, cpu, transformer, offload) : null;
             if (clip is not null && clip.RequiredBytes >= cast)

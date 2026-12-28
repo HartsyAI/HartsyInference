@@ -204,7 +204,7 @@ internal sealed class MemoryEstimationService : IMemoryEstimationService
             if (memory.Mode == "split" || memory.SplitMode is not null)
                 RecipeMemoryAdmission.ValidateSplit(memory, _engine.PlacementSelector, placement, fastFrames.MemorySupports, nWay: false);
             int frames = fastFrames.ResolveFrames(request);
-            if (FastFramesRecipe.IsTrainingCheckpoint(spec.LocalPath!))
+            if (FastFramesLoadProfile.Supports(spec.LocalPath!, backend.Device.IsCpu))
             {
                 FastFramesLoadProfile generator = FastFramesLoadProfile.Read(spec.LocalPath!, backend.Device.IsCpu,
                     RecipeDevicePlan.RunsOnCpu(placement.TextEncoderDevice, backend.Device.IsCpu), frames);

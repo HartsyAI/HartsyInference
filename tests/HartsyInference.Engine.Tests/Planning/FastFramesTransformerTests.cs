@@ -1,9 +1,12 @@
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.ModelAssets.CheckpointConverters;
 using HartsyInference.ModelAssets.PyTorch;
+using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
 
@@ -44,6 +47,91 @@ public sealed class FastFramesTransformerTests
         {
             foreach (Tensor tensor in staged.Values) tensor.Dispose();
         }
+    }
+
+    [Theory]
+    [InlineData(".safetensors")]
+    [InlineData(".bin")]
+    public void CpuSafetensorsChargeOnlyWidenedCopiesAndTheWanPatch(string extension)
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}{extension}");
+        Dictionary<string, Tensor> original = Generator(1, true).ToDictionary(t => t.Name[Prefix.Length..],
+            t => new Tensor(t.Shape, t.Name.EndsWith("modulation", StringComparison.Ordinal) ? DType.F16 : t.DType));
+        List<IDisposable> loaders = [];
+        try
+        {
+            SafeTensorsWriter.Save(path, original);
+            SafeTensorHeader header = SafeTensorHeaderReader.Read(path);
+            (FastFramesTransformer plan, long copies) = FastFramesTransformer.ReadCpu(header);
+            Assert.True(FastFramesLoadProfile.Supports(path, cpu: true));
+            Assert.False(FastFramesLoadProfile.Supports(path, cpu: false));
+            Assert.Equal(original.Values.Where(t => t.DType != DType.F32).Sum(t => t.ElementCount * sizeof(float)), copies);
+            Dictionary<string, Tensor> weights = FastFramesRecipe.LoadTransformer(path, DType.F32, castForCpu: true, loaders);
+            Assert.All(weights.Values, t => Assert.Equal(DType.F32, t.DType));
+            Assert.Equal(copies, weights.Values.Sum(t => t.OwnedHostBytes));
+            using WanVideoTransformer transformer = new(WanConfigDetector.Detect(weights));
+            transformer.LoadWeights(weights);
+            Tensor patch = Assert.Single(transformer.EnumerateWeights().Except(weights.Values));
+            Assert.Equal(plan.Retained, patch.OwnedHostBytes);
+            Assert.Equal(plan.Retained, plan.Peak);
+        }
+        finally
+        {
+            foreach (IDisposable loader in loaders) loader.Dispose();
+            foreach (Tensor tensor in original.Values) tensor.Dispose();
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(5, 2)]
+    [InlineData(81, 21)]
+    public void LargeCpuProfileSeparatesMappedBf16FromF32CommitAndRollout(int frames, int latents)
+    {
+        const int width = 5120;
+        const int layers = 40;
+        Dictionary<string, SafeTensorDescriptor> descriptors = new(StringComparer.Ordinal);
+        long copies = 0;
+        long fileLength = 4096;
+        foreach (PytorchTensorDescriptor t in Generator(layers, true, width))
+        {
+            string name = t.Name[Prefix.Length..];
+            // Preserve the cheap synthetic fixture but include a real attention matrix in every layer.
+            TensorShape shape = name.EndsWith("self_attn.q.weight", StringComparison.Ordinal)
+                ? new TensorShape(width, width) : t.Shape;
+            long bytes = Tensor.ComputeByteSize(shape, t.DType);
+            descriptors.Add(name, new SafeTensorDescriptor
+            {
+                Name = name, Shape = shape, DType = t.DType, ByteLength = bytes, DataOffset = fileLength - 4096,
+            });
+            fileLength += bytes;
+            if (t.DType == DType.BF16) copies += 2 * bytes;
+        }
+        SafeTensorHeader header = new()
+        {
+            Tensors = descriptors, FileLength = fileLength, Metadata = null, HeaderLength = 4088, DataStart = 4096,
+        };
+        FastFramesLoadProfile profile = FastFramesLoadProfile.FromCpuHeader(header, new(600, 100, 120), new(800, 200, 220),
+            new(1000, 300, 320, 40, 60), cpuText: true, frames, offload: false);
+        HostMemoryEstimate estimate = profile.Estimate;
+        HostVideoBudget video = Assert.IsType<HostVideoBudget>(estimate.Video);
+        Assert.Equal(2L * layers * latents * 1560 * width * sizeof(float), video.FrameCacheBytes);
+        long peak = copies + width * 64 * sizeof(float) + 100 + 200 + 300 + 40 + video.RequiredBytes;
+        Assert.Equal(peak, estimate.OwnedBytes);
+        Assert.Equal(fileLength + 2400, estimate.MappedBytes);
+        Assert.Equal(peak + estimate.MappedBytes, estimate.LoadPeakWithMappings);
+        HostMemoryReading machine = new(128L << 30, peak, peak - 1);
+        MemoryFit fit = profile.Preview(machine, new(), VramTier.Auto);
+        Assert.Equal(MemoryFitVerdict.Infeasible, fit.Verdict);
+        Assert.Equal(peak, fit.Host!.Load!.CommitBytes);
+        OutOfHostMemoryException refused = Assert.Throws<OutOfHostMemoryException>(() =>
+            profile.Admit(machine, new(), cached: false, default));
+        Assert.Equal(peak, refused.RequiredBytes);
+        Assert.Equal(peak - 1, refused.AvailableBytes);
+        Assert.Equal(MemoryFitVerdict.Unknown,
+            profile.Preview(machine with { AvailableCommitBytes = peak }, new(), VramTier.Auto).Verdict);
+        MemoryFit warm = profile.Preview(machine, new(), VramTier.Auto, missingBias: 0);
+        Assert.Equal(video.RequiredBytes, warm.Host!.Load!.RequiredBytes);
     }
 
     [Fact]
@@ -90,26 +178,26 @@ public sealed class FastFramesTransformerTests
 
     // Only the patch, head and widened tensors need full shapes for this load-only check.
     // The other projections are borrowed and never multiplied.
-    private static List<PytorchTensorDescriptor> Generator(int layers, bool normBias)
+    private static List<PytorchTensorDescriptor> Generator(int layers, bool normBias, int width = Width)
     {
         List<PytorchTensorDescriptor> tensors =
         [
-            Descriptor("patch_embedding.weight", Width, 16, 1, 2, 2),
-            Descriptor("head.modulation", 1, 2, Width),
-            Descriptor("head.head.weight", 64, Width),
+            Descriptor("patch_embedding.weight", width, 16, 1, 2, 2),
+            Descriptor("head.modulation", 1, 2, width),
+            Descriptor("head.head.weight", 64, width),
         ];
         foreach (string projection in new[] { "time_embedding.0", "time_embedding.2", "time_projection.1", "text_embedding.0", "text_embedding.2" })
             tensors.Add(Descriptor(projection + ".weight", 1, 1));
         for (int i = 0; i < layers; i++)
         {
             string block = $"blocks.{i}.";
-            tensors.Add(Descriptor(block + "modulation", 1, 6, Width));
-            tensors.Add(Descriptor(block + "norm3.weight", Width));
-            if (normBias) tensors.Add(Descriptor(block + "norm3.bias", Width));
+            tensors.Add(Descriptor(block + "modulation", 1, 6, width));
+            tensors.Add(Descriptor(block + "norm3.weight", width));
+            if (normBias) tensors.Add(Descriptor(block + "norm3.bias", width));
             foreach (string attention in new[] { "self_attn.", "cross_attn." })
             {
-                tensors.Add(Descriptor(block + attention + "norm_q.weight", Width));
-                tensors.Add(Descriptor(block + attention + "norm_k.weight", Width));
+                tensors.Add(Descriptor(block + attention + "norm_q.weight", width));
+                tensors.Add(Descriptor(block + attention + "norm_k.weight", width));
                 foreach (string projection in new[] { "q", "k", "v", "o" })
                     tensors.Add(Descriptor(block + attention + projection + ".weight", 1, 1));
             }

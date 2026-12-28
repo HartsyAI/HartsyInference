@@ -330,7 +330,7 @@ internal static class RecipeMemoryAdmission
         {
             int frames = fastFrames.ResolveFrames(request);
             if (cached && !limits) return null;
-            if (FastFramesRecipe.IsTrainingCheckpoint(spec.LocalPath!))
+            if (FastFramesLoadProfile.Supports(spec.LocalPath!, backend.Device.IsCpu))
                 return FastFramesLoadProfile.Read(spec.LocalPath!, backend.Device.IsCpu,
                     RecipeDevicePlan.RunsOnCpu(placement.TextEncoderDevice, backend.Device.IsCpu), frames)
                     .Admit(machine, memory, cached, cancel);
