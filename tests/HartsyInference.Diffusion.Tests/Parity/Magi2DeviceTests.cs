@@ -1,0 +1,55 @@
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Moe;
+using HartsyInference.Core.Tensors;
+using HartsyInference.Cuda;
+using HartsyInference.Diffusion.Models.Magi2;
+using HartsyInference.Diffusion.Streaming;
+using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests.Shared;
+using Xunit;
+using Xunit.Abstractions;
+
+namespace HartsyInference.Diffusion.Tests.Parity;
+
+/// <summary>Exercise a real device hit, a host-resident hit and uncached SSD reads on the same routing head.</summary>
+public sealed class Magi2DeviceTests(ITestOutputHelper log)
+{
+    [Magi2Fact]
+    [Trait("Category", "GpuIntegration")]
+    public void ThreeTiersMatchReference()
+    {
+        string path = Environment.GetEnvironmentVariable("MAGI2_W4A8")!;
+        string reference = Environment.GetEnvironmentVariable("MAGI2_REFERENCE")!;
+        using ShardedSafeTensorSet source = ShardedSafeTensorSet.OpenFiles([path],
+            new ShardSetOptions { PreadOnlyShards = [Path.GetFileName(path)] });
+        using ShardedSafeTensorSet expected = ShardedSafeTensorSet.OpenFiles([reference]);
+        using CpuBackend host = new();
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        const long bytes = Magi2Residency.ExpertBytes;
+        MoeExpertOffload device = CudaMoeOffload.CreateDeviceOnly(cuda, bytes, []);
+        using Magi2Residency residency = new(host, 2 * bytes, device);
+        using TensorReadAhead<Magi2ExpertRead> reader = new(static request => request.Load());
+        using Tensor inputs = expected.ReadTensor("input");
+        using Tensor rows = inputs.SliceRows(0, 2);
+        using Tensor target = expected.ReadTensor("combined");
+        using Tensor baseline = target.CastTo(DType.F32);
+        Magi2RoutedHead head = new(source, 2, 15, packed: true);
+        for (int pass = 0; pass < 2; pass++)
+        {
+            using Tensor result = new(rows.Shape, DType.BF16);
+            head.Forward(cuda, result, rows, reader: reader, residency: residency);
+            cuda.OffloadActivation(result);
+            using Tensor actual = result.CastTo(DType.F32);
+            Magi2Parity.Check(log, $"pass {pass}", actual, baseline, 0.01, 0.025);
+            log.WriteLine($"Device {device.Cache.Stats}, host {residency.Stats}, routes {device.Stats}");
+            Assert.Equal(bytes, device.Cache.Stats.ResidentBytes);
+            Assert.Equal(2 * bytes, residency.Stats.ResidentBytes);
+            Assert.Equal(0, device.Cache.Stats.PinnedExperts);
+            Assert.Equal(0, residency.Stats.PinnedExperts);
+            Assert.False(reader.Pending);
+        }
+        Assert.True(device.Stats.ResidentRows > 0);
+        Assert.Equal(32, device.Stats.HostRows + device.Stats.ResidentRows);
+        Assert.Equal(0, source.MappedShardCount);
+    }
+}
