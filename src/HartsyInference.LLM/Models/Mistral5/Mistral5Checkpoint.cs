@@ -70,6 +70,18 @@ public sealed class Mistral5Checkpoint : IDisposable
         ? new Mistral5VisionTower(_vision, Config.HiddenSize, GetTensor)
         : throw new NotSupportedException("This Mistral 5 checkpoint has no vision encoder.");
 
+    /// <summary>Checks the complete vision inventory without mapping any shard or reading tensor data.</summary>
+    internal bool HasVisionWeights()
+    {
+        TensorShape vocabulary = new(Config.VocabularySize, Config.HiddenSize);
+        return _vision.ValueKind == JsonValueKind.Object
+            && (Has("tok_embeddings.weight", vocabulary) || Has("mm_embeddings.tok_embeddings.weight", vocabulary))
+            && Has("output.weight", vocabulary) && VisionTower().HasWeights(Has);
+
+        bool Has(string name, TensorShape shape) => _weights.Inventory.TryGetValue(name, out TensorLocation? entry)
+            && entry.Shape == shape && (entry.DType == DType.BF16 || entry.DType == DType.F32);
+    }
+
     internal long EstimateVisionBytes(int width, int height) => checked(VisionTower().WorkspaceBytes(width, height)
         + _weights.Inventory.Where(static pair => pair.Key.StartsWith("vision_encoder.", StringComparison.Ordinal)
             || pair.Key.StartsWith("vision_language_adapter.", StringComparison.Ordinal)

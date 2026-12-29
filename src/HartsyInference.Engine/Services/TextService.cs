@@ -3845,7 +3845,8 @@ public sealed partial class TextService : ITextService, IDisposable
     /// no device is touched). A GGUF is read by its header; a Hugging Face checkpoint folder by its <c>config.json</c>. A MOSS-VL
     /// model (<c>moss_vl</c>) takes images, video and live sessions with no sidecar; any other GGUF takes images when a sidecar
     /// <c>mmproj</c> sits beside it (<see cref="FindMmproj"/>), a Qwen3-VL one for an SSM backbone. A Kimi K3.1 folder takes images when its vision tower checks out from its files
-    /// (<see cref="KimiVisionInput.RefusalFromFiles"/>). A missing, unreadable or unknown path is
+    /// (<see cref="KimiVisionInput.RefusalFromFiles"/>). Native Mistral 5 uses its params and validated weight headers.
+    /// A missing, unreadable or unknown path is
     /// <see cref="TextInputCapabilities.None"/>; this never throws.</summary>
     public static TextInputCapabilities InputCapabilities(string? localPath)
     {
@@ -3853,6 +3854,11 @@ public sealed partial class TextService : ITextService, IDisposable
             return TextInputCapabilities.None;
         try
         {
+            if (Mistral5Checkpoint.Recognizes(localPath))
+            {
+                using Mistral5Checkpoint checkpoint = Mistral5Checkpoint.Open(localPath);
+                return new TextInputCapabilities(Images: checkpoint.HasVisionWeights(), Video: false, RealtimeSession: false);
+            }
             if (Directory.Exists(localPath))
             {
                 HfCheckpointInfo? folder = HfCheckpointDirectory.TryProbe(localPath);

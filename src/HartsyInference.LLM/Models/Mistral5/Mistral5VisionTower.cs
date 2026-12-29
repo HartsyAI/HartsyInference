@@ -66,6 +66,31 @@ internal sealed class Mistral5VisionTower
             + tokens * (12L * _width + 2L * _inner + 2L * _textWidth + Environment.ProcessorCount)));
     }
 
+    internal bool HasWeights(Func<string, TensorShape, bool> has)
+    {
+        if (!has("vision_encoder.patch_conv.weight", new TensorShape(_width, 3, _patch, _patch))
+            || !has("vision_encoder.ln_pre.weight", new TensorShape(_width))
+            || !has("pre_mm_projector_norm.weight", new TensorShape(_width))
+            || !has("patch_merger.merging_layer.weight", new TensorShape(_width, checked(_width * _merge * _merge)))
+            || !has("vision_language_adapter.w_in.weight", new TensorShape(_textWidth, _width))
+            || !has("vision_language_adapter.w_out.weight", new TensorShape(_textWidth, _textWidth)))
+            return false;
+        for (int layer = 0; layer < _layers; layer++)
+        {
+            string prefix = $"vision_encoder.transformer.layers.{layer}.";
+            foreach (string projection in new[] { "wq", "wk", "wv", "wo" })
+                if (!has(prefix + "attention." + projection + ".weight", new TensorShape(_width, _width)))
+                    return false;
+            if (!has(prefix + "attention_norm.weight", new TensorShape(_width))
+                || !has(prefix + "ffn_norm.weight", new TensorShape(_width))
+                || !has(prefix + "feed_forward.w1.weight", new TensorShape(_inner, _width))
+                || !has(prefix + "feed_forward.w2.weight", new TensorShape(_width, _inner))
+                || !has(prefix + "feed_forward.w3.weight", new TensorShape(_inner, _width)))
+                return false;
+        }
+        return true;
+    }
+
     internal Tensor PreprocessRgb(ReadOnlySpan<byte> rgb, int width, int height)
     {
         (int rows, int columns) = ImageGrid(width, height);
