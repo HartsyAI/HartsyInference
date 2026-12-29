@@ -1,3 +1,4 @@
+using HartsyInference.Core.Logging;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 
@@ -5,6 +6,31 @@ namespace HartsyInference.Engine.Services;
 
 public sealed partial class TextService
 {
+    /// <summary>The slot lock prevents cache refills between measurement and admission. Keep the old ceiling if
+    /// another claim wins that race, so the next request can refill the evicted experts.</summary>
+    internal static MemoryReservation ReserveQwen4Run(TextDeviceSlot slot, TextPlacement loaded, TextPlacement run,
+        IReadOnlyList<MemoryClaim> claims, CancellationToken cancel)
+    {
+        MemoryReservation lease = MemoryReservation.Acquire(claims, cancel);
+        try
+        {
+            if (run.Qwen4MappedRun.HasValue && run.ExpertBudgetBytes < loaded.ExpertBudgetBytes)
+            {
+                TextPlacement smaller = RepriceQwen4Cache(loaded, run.ExpertBudgetBytes);
+                cancel.ThrowIfCancellationRequested();
+                slot.ExpertOffloads[0].CacheBase.SetBudget(Math.Max(HostOnlyExpertCacheBytes, run.ExpertBudgetBytes));
+                slot.PlannedPlacement = smaller;
+                Logs.Warning($"[TextService] {run.Reason}");
+            }
+            return lease;
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Only an idle, automatically sized mapped cache can give its budget to a prefill.
     /// The same bytes cover both device and graphics commit pressure.</summary>
     internal static long? Qwen4TrimBudget(TextPlacement failed, MemoryPolicy? policy, int fixedMb, long budget, long pinned)

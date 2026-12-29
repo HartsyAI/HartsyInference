@@ -1,3 +1,7 @@
+using HartsyInference.Core.Backends.Experts;
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Core.Moe;
+using HartsyInference.Core.Moe.Residency;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Services;
@@ -145,6 +149,71 @@ public sealed class Qwen4CacheReclaimTests
         Assert.Equal(0L, Trim(Run(Device - Budget)));
         Assert.Null(Trim(Run(Device - Budget - 1)));
         Assert.Null(Trim(Run(0)));
+    }
+
+    [Fact]
+    public void CacheCeilingChangesOnlyAfterAtomicAdmission()
+    {
+        TextPlacement loaded = Loaded with { DeviceBudgets = [new("cuda:0", 10 * GiB, 12 * GiB, TextPlacementPlanner.ReserveBytes)] };
+        TextPlacement run = TextService.ForecastQwen4Trim(loaded, Stage, 0, Free, Commit, Budget, Target);
+        Assert.True(run.Feasible);
+        using MoeExpertOffload offload = new(new HostExpertCache(Budget), null, new DecayedLfuHysteresisPolicy(0.99996, 0.25));
+        TextDeviceSlot slot = new() { PlannedPlacement = loaded };
+        slot.ExpertOffloads.Add(offload);
+        MemoryClaim[] claims = [new("host", Window, Window), new("cuda:0", Device, Device), new("commit", Commit, Commit)];
+        MemoryReservation Admit(CancellationToken cancel = default) => TextService.ReserveQwen4Run(slot, loaded, run, claims, cancel);
+
+        using (MemoryReservation competing = MemoryReservation.Acquire([new("cuda:0", 1, Device)]))
+            Assert.Throws<OutOfVramException>(() => Admit());
+        Assert.Throws<OperationCanceledException>(() => Admit(new CancellationToken(canceled: true)));
+        Assert.Same(loaded, slot.PlannedPlacement);
+        Assert.Equal(Budget, offload.CacheBase.BudgetBytes);
+        using (MemoryReservation lease = Admit())
+        {
+            Assert.Equal(0L, MemoryReservation.Available("cuda:0", Device));
+            Assert.Equal(Target, offload.CacheBase.BudgetBytes);
+            Assert.Equal(Target, slot.PlannedPlacement!.ExpertBudgetBytes);
+        }
+        Assert.Equal(Device, MemoryReservation.Available("cuda:0", Device));
+    }
+
+    [Fact]
+    public void FailedBudgetPublicationReleasesAllClaims()
+    {
+        TextPlacement loaded = Loaded with { DeviceBudgets = [new("cuda:0", 10 * GiB, 12 * GiB, TextPlacementPlanner.ReserveBytes)] };
+        TextPlacement run = TextService.ForecastQwen4Trim(loaded, Stage, 0, Free, Commit, Budget, Target);
+        TextDeviceSlot slot = new() { PlannedPlacement = loaded };
+        using MoeExpertOffload offload = new(new HostExpertCache(Budget), null, new DecayedLfuHysteresisPolicy(0.99996, 0.25));
+        slot.ExpertOffloads.Add(offload);
+        offload.Dispose();
+        MemoryClaim[] claims = [new("host", Window, Window), new("cuda:0", Device, Device), new("commit", Commit, Commit)];
+        Assert.Throws<ObjectDisposedException>(() => TextService.ReserveQwen4Run(slot, loaded, run, claims, CancellationToken.None));
+        Assert.Same(loaded, slot.PlannedPlacement);
+        using MemoryReservation next = MemoryReservation.Acquire(claims);
+    }
+
+    [Fact]
+    public void AutomaticUploadRetryDoesNotLockTheWarmCache()
+    {
+        MemoryPolicy automatic = new() { RamReserve = "512MiB" };
+        TextPlacement cold = Loaded with { ExpertBudgetBytes = 3 * GiB, AdmissionPolicy = automatic };
+        long free = cold.RequiredBytes - MiB;
+        Exception shortage = MemoryReservation.Refusal(new("cuda:0", cold.RequiredBytes, free), free, 0);
+        MemoryPolicy retry = Assert.IsType<MemoryPolicy>(TextService.SmallerExpertCache(cold, automatic, shortage));
+        Assert.Equal(Budget, retry.ExpertCacheVramBytes);
+        TextPlacement actual = Loaded with { AdmissionPolicy = retry };
+        TextPlacement published = TextService.PublishUploadRetry(actual, automatic, "replanned");
+        Assert.Equal(Budget, published.ExpertBudgetBytes);
+        Assert.Equal("replanned", published.UploadRetryReason);
+        Assert.Equal(automatic, published.AdmissionPolicy);
+        TextPlacement warm = TextService.ForecastQwen4Run(published, [Stage], 0, Commit);
+        Assert.Equal(212 * MiB, warm.RequiredBytes - warm.AvailableBytes);
+        Assert.Equal(Target, Trim(warm));
+
+        MemoryPolicy forced = automatic with { ExpertCacheVram = "2816MiB" };
+        Assert.Null(TextService.SmallerExpertCache(cold, forced, shortage));
+        TextPlacement capped = TextService.PublishUploadRetry(actual with { AdmissionPolicy = forced }, forced, "resident retry");
+        Assert.Null(Trim(TextService.ForecastQwen4Run(capped, [Stage], 0, Commit)));
     }
 
     [Fact]

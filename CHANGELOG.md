@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.572
+
+- Added automatic GPU expert cache reduction so longer Qwen4 prompts can fit while the mapped model stays loaded.
+
 ## alpha.571
 
 - Added local CPU text generation for Mistral 5 Flash with bounded memory-mapped projections.

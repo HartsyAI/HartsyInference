@@ -1,7 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Experts;
 using HartsyInference.Core.Configuration;
-using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
@@ -327,12 +326,7 @@ public sealed partial class TextService
             host = HostMemoryInfo.LoadRoomBytes();
             result = Assess();
             if (result.Feasible && trim is not null)
-            {
-                cancel.ThrowIfCancellationRequested();
-                trim.SetBudget(Math.Max(HostOnlyExpertCacheBytes, result.ExpertBudgetBytes));
-                slot.PlannedPlacement = RepriceQwen4Cache(loaded, result.ExpertBudgetBytes);
-                Logs.Warning($"[TextService] {result.Reason} Evicted {MemoryReservation.Size(released)} of resident experts.");
-            }
+                result = result with { Reason = $"{result.Reason} Evicted {MemoryReservation.Size(released)} of resident experts." };
         }
         if (result.Feasible)
         {

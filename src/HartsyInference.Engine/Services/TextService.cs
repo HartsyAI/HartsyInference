@@ -2259,6 +2259,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 }
             }
         }
+        MemoryPolicy originalPolicy = policy;
         string? retryReason = null;
         for (int attempt = 0; ; attempt++)
         {
@@ -2268,7 +2269,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 cancel.ThrowIfCancellationRequested();
                 LoadCore(slot, deviceKey, spec, request, policy, cancel, ref attempted);
                 if (retryReason is not null && slot.PlannedPlacement is { } actual)
-                    slot.PlannedPlacement = actual with { UploadRetryReason = retryReason };
+                    slot.PlannedPlacement = PublishUploadRetry(actual, originalPolicy, retryReason);
                 return;
             }
             catch (Exception error)
@@ -2307,6 +2308,14 @@ public sealed partial class TextService : ITextService, IDisposable
             }
         }
     }
+
+    /// <summary>The retry ceiling sizes the actual cache. Only the original user or deployment policy
+    /// can lock a mapped cache against later reclamation.</summary>
+    internal static TextPlacement PublishUploadRetry(TextPlacement actual, MemoryPolicy originalPolicy, string reason) => actual with
+    {
+        UploadRetryReason = reason,
+        AdmissionPolicy = actual.Qwen4MappedRun.HasValue ? originalPolicy : actual.AdmissionPolicy,
+    };
 
     /// <summary>Resolve before choosing a slot, and use the same selection for request-aware previews.</summary>
     internal static TextRequest ResolveMemory(TextRequest request, MemoryPolicy? server, string primary)
