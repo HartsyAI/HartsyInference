@@ -341,12 +341,18 @@ internal static unsafe class GpuTransferHelper
         /// keeps that, now that one method serves both.</remarks>
         internal bool SynchronousFrees;
 
-        protected override void FreeDevice(ulong buffer, long bytes)
+        /// <summary>Retires this address from the cache and selects the synchronous free for a weight or a full sweep.</summary>
+        internal bool RetireForSynchronousFree(ulong buffer)
         {
             CaptureGraphAllocations?.Remove(buffer);
             // Retire the tag even during a synchronous sweep. A later pool allocation can reuse this address.
             bool persistent = PersistentBuffers.Remove(buffer);
-            if (SynchronousFrees || persistent)
+            return SynchronousFrees || persistent;
+        }
+
+        protected override void FreeDevice(ulong buffer, long bytes)
+        {
+            if (RetireForSynchronousFree(buffer))
             {
                 CudaMemory.Free(buffer);
                 return;

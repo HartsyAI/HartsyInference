@@ -12,20 +12,19 @@ public sealed class CudaPersistentBufferTests(ITestOutputHelper output)
     [Fact]
     public void Sweep_ForgetsReleasedAddressOnlyOnItsOwner()
     {
-        // Free(0) is a no-op, so this exercises the real sweep without loading a CUDA driver.
-        const ulong address = 0;
-        using GpuTransferHelper.State owner = new();
-        using GpuTransferHelper.State sibling = new();
-        owner.CachedPointers.Add(address);
+        // Model two registrations without opening or disposing native resources on a driverless host.
+        const ulong address = 0x1000;
+        GpuTransferHelper.State owner = new() { SynchronousFrees = true };
+        GpuTransferHelper.State sibling = new();
         owner.PersistentBuffers.Add(address);
-        sibling.CachedPointers.Add(address);
         sibling.PersistentBuffers.Add(address);
 
-        owner.FreeAllCached();
-
+        Assert.True(owner.RetireForSynchronousFree(address));
         Assert.Empty(owner.PersistentBuffers);
+        owner.SynchronousFrees = false;
+        Assert.False(owner.RetireForSynchronousFree(address));
         Assert.Contains(address, sibling.PersistentBuffers);
-        sibling.FreeAllCached();
+        Assert.True(sibling.RetireForSynchronousFree(address));
         Assert.Empty(sibling.PersistentBuffers);
     }
 
