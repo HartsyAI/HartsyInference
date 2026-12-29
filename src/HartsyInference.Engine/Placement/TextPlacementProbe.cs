@@ -366,7 +366,11 @@ public static class TextPlacementProbe
                     int count = probe.Metadata.GetInteger($"{arch}.expert_count");
                     result = Qwen4StagePlacement.WithPrefetchCapacity(result, qwen4ExpertLayers, count);
                 }
-                result = result with { Qwen4PrefillBytes = demand.PrefillBytes };
+                result = result with
+                {
+                    Qwen4PrefillBytes = demand.PrefillBytes,
+                    Qwen4PrefillBytesPerToken = demand.PrefillBytesPerToken,
+                };
                 if (probe.Descriptors.ContainsKey("output.weight") && probe.Descriptors.TryGetValue("token_embd.weight", out GgufTensorDescriptor? table)
                     && CudaBackend.SupportsEmbedRowLayout(table.DType, probe.Metadata.GetInteger($"{arch}.embedding_length")))
                     result = Qwen4StagePlacement.WithDeviceEmbedding(result, Tensor.ComputeByteSize(table.Shape, table.DType),

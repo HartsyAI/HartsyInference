@@ -229,6 +229,14 @@ public sealed partial class TextService
         TextPlacement run = Qwen4ReuseContextForAdmission(loaded, request, ssm.Tokenizer, ssm.Template,
             model.ContextWindow, model.Trunk.ReservedContextTokens, preview, out IReadOnlyList<int>? prompt);
         if (!run.Feasible || prompt is null) return run;
+        if (run.Qwen4MappedRun.HasValue && !model.Trunk.HostSelection)
+        {
+            Qwen4Config cfg = model.Trunk.Config;
+            int pending = Qwen4Config.PendingRowsBound(cfg.IndexerBudget, cfg.IndexerCompressRatio);
+            long scratch = Qwen4MappedProfile.RunScratch(run, cfg.NumHeads, pending, (long)cfg.HiddenSize * cfg.HcCount,
+                cfg.PleEmbedDim, (long)(cfg.PleConvKernel - 1) * cfg.NgramSize);
+            run = run with { Qwen4PrefillBytes = scratch };
+        }
         if (!preview)
         {
             model.ReleaseExpandedContext();
