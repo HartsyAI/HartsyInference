@@ -157,8 +157,9 @@ internal static class CpuTransformerAdmission
             && (request.SpeculativeDecode ?? EngineKnobs.SpecDecode.Value);
         int rows = speculative ? TextGenerationPipeline.MaximumVerificationRows(count) : 1;
         long vocab = (long)weights.VocabSize * sizeof(float);
+        // Sampled scores keep their raw logit row from the first projection through decode.
+        if (!forced && request.ReturnTokenScores) sampler = checked(sampler + vocab);
         long logits = checked(((long)weights.HiddenSize * sizeof(float) + vocab) * rows + sampler);
-        if (!forced && request.ReturnTokenScores) logits = checked(logits + vocab);
         (long bytes, string phase) = (prefill, "prefill");
         long routed = weights.RoutedPeakBytes(Math.Max(1, prompt ?? context.PlannedRows));
         if (routed > bytes) (bytes, phase) = (routed, "MoE prefill");
