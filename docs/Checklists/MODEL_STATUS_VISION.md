@@ -1,112 +1,42 @@
-# Vision Models — status
+# Vision
 
-Concise status for vision models: CLIP embeddings, object detection, and segmentation / face. Open work
-is in the [Remaining work](#remaining-work) section below; bring-up debugging notes live in
-[TROUBLESHOOTING.md](TROUBLESHOOTING.md). Vision-tower parity for VLM use is tracked in
-[MODEL_STATUS_LLM.md](MODEL_STATUS_LLM.md) and [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md). Legend:
-[MODEL_STATUS.md](MODEL_STATUS.md).
+[Legend](MODEL_STATUS.md) · [Catalog](../SUPPORTED_MODELS.md) · [Evidence](Parity/Vision.md)
 
-## Verified end-to-end (✅)
+For generative segmentation, normals and inverse depth, see
+[Open Vision Banana](MODEL_STATUS_IMAGE.md#open-vision-banana).
+[VLM tower comparisons](MODEL_STATUS_LLM.md) cover a separate path.
+
+## Detection and embeddings
+
+The 2026-07-22 CLI download pass covered CLIP, SigLIP, DINOv2, RT-DETR, Grounding DINO,
+ClipSeg, SAM 2, Depth-Anything-V2, HED, Lineart, NormalBAE, UperNet and RMBG-1.4.
+`yolo8`, `yolo11` and `yolov8-face` still need folded safetensors for this path.
+The safe pickle reader cannot load the Ultralytics module graph.
+ArcFace uses offline `convert_arcface_onnx.py` despite raw ONNX support elsewhere.
 
 | Model | Status | Notes |
 |---|---|---|
 | **CLIP** (ViT-L/14, H/14, bigG/14) | ✅ | Real `openai/clip-vit-large-patch14` loads; L2 norm == 1.0, self-sim == 1.0, semantic ranking matches published OpenAI numbers. Bit-exact HF diff is the one remaining diagnostic. |
 | **YOLOv8** (n/s/m/l/x) | 🔧 (catalog: validation pending) | End-to-end on real `yolov8n-folded.safetensors`; bus.png detects 4 persons + 1 bus, matching Ultralytics one-for-one. Output shape `[1,84,8400]`. |
 | **YOLO11** (n/s/m/l/x) | 🔧 (catalog: validation pending) | End-to-end on real `yolo11n.pt` → safetensors; bus.png output exactly matches Ultralytics YOLO11n (bus 0.940 + 4 persons). |
-| **Depth-Anything-V2** (ViT-S / ViT-L, relative depth) | ✅ | Real-weight parity vs the OFFICIAL DepthAnything/Depth-Anything-V2 implementation on a fixed 280×378 input (non-square → exercises pos-embed interpolation), CPU backend (2026-07-16): **ViT-S depth avg err 2.1e-6, ViT-L 4.5e-5 (rel 2.9e-7)**; all 17 tapped stages ≤ 4.5e-5 (test `DepthAnythingParityTests`, oracle `dump_depth_anything.py` + `diff_depth_anything.py`). ([details](#depth-anything-v2)) |
-| **HED / SoftEdge** (ControlNetHED, softedge_hed + scribble_hed) | ✅ | Real-weight parity vs controlnet_aux `HEDdetector` on a fixed 320×256 image, CPU backend (2026-07-16): **fused edge avg err 3.9e-8**, all 5 side logits ≤ 1.1e-5; e2e uint8 forms code-exact (softedge mismatch 1.2e-5, safe 0, scribble 5.9e-4 — the scribble path re-implements cv2 GaussianBlur (auto-ksize 25/19, reflect-101) + 4-direction line NMS + binarize in C#). ([details](#hed--softedge)) |
-| **Lineart** (sk_model realistic + sk_model2 coarse) | ✅ | Real-weight parity vs controlnet_aux `LineartDetector` on a fixed 320×256 image, CPU backend (2026-07-16): **line avg err 1.6e-8 (realistic) / 3.8e-8 (coarse)**, all stages ≤ 2.1e-6; e2e inverted uint8 conditioning map **bit-exact** (mismatch 0). ([details](#lineart)) |
-| **NormalBAE** (surface normals, scannet NNET) | ✅ | Real-weight parity vs controlnet_aux `NormalBaeDetector` on a fixed 320×256 image, CPU backend (2026-07-16): **out_res1 avg err 7.9e-6**, all 14 stages ≤ 8.9e-6, e2e uint8 normal-RGB mismatch 1.5e-4. Test `NormalBaeParityTests`, oracle `dump_normalbae.py` + `diff_normalbae.py`. ([details](#normalbae)) |
-| **UperNet-Seg** (semantic segmentation, ADE20K 150-class, ConvNeXt-Small) | ✅ | Real-weight parity vs transformers `UperNetForSemanticSegmentation` (`openmmlab/upernet-convnext-small` — the diffusers-documented annotator for `control_v11p_sd15_seg`) on a real 512² image (bus.png), CPU backend (2026-07-16): all 7 tapped stages at float noise (**feat_0..3 ≤ 6.8e-7, psp_out 7.0e-7, fpn_out 1.3e-6, logits_q 5.7e-6** vs ref mean abs 15.3), **per-pixel argmax class agreement 100.000%** (0/262144; ≥99% is the documented interpolation-boundary tolerance), ADE20K palette **byte-exact** vs controlnet_aux `ade_palette()`. ([details](#upernet-seg)) |
-| **RMBG-1.4** (BriaRMBG / ISNet — background removal) | ✅ | Real-weight `briaai/RMBG-1.4` foreground mask on the RTX 4090 (2026-07-01). ([details](#rmbg-14)) |
-| **BiRefNet v1** (16 checkpoints: `birefnet`, `birefnet-matting`, `birefnet-lucida`, portrait, COD, DIS5K, HRSOD, legacy, 512, HR, dynamic and the lite ones; Swin-L or Swin-T; foreground matte and cutout; `hartsy vision -m birefnet`, `--mode matting` (default) or `removebg`; MIT on every card) | ✅ 8 checkpoints on CPU and CUDA, `birefnet` also on Vulkan; 🔬 the other 8 by header only. `birefnet` on CUDA with the default knobs (TF32) is faster than PyTorch at its defaults, 7% slower with the same precision on both sides (RTX 3060) | The eight, one per distinct backbone and input size among them, match the upstream PyTorch code stage by stage on real weights; the table in the details says which. ([details](#birefnet)) |
-| **BiRefNet-v2** (`birefnet-v2-dis5k`, `birefnet-v2-lite-dis5k`, `birefnet-v2-cod`, `birefnet-v2-hrsod`; DINOv3 ViT-L/16, or ViT-S+/16 for lite, and a new decoder; same modes and commands as v1; DINOv3 License beside the MIT of the upstream cards) | ✅ dis5k and lite on CPU, CUDA and Vulkan; 🔬 cod and hrsod by header only | dis5k and lite match the upstream PyTorch code stage by stage on real weights. On CUDA the default is 25% (dis5k) and about 10% (lite) slower than upstream's own bf16 autocast, with 13 to 29 times fewer pixels off the exact matte (RTX 3060). ([details](#birefnet-v2)) |
-| **ArcFace IR-50** (InsightFace w600k_r50, face embedding) + **FaceAlignment** | 🔧 (catalog: validation pending) | Real-weight parity vs onnxruntime on buffalo_l `w600k_r50.onnx` (2026-07-16): **512-d embedding cosine 1.000000, maxAbs ≤ 6.4e-6** on random + 2 real portrait crops; per-stage stem/layer1–4/emb all corr 1.0 (`ArcFaceParityTests` in `tests/HartsyInference.Vision.Tests/Parity/`, env `ARCFACE_WEIGHTS`/`ARCFACE_REF`; the per-stage debug test was removed 2026-08-06). ([details](#arcface-ir-50)) |
-| **Open Vision Banana 4B** (FunAILab, FLUX.2 Klein Base 4B fine-tune, zero-shot averaged checkpoint, segmentation / depth / normals by editing) | 🔧 (3060; catalog: validation pending) | Real weights, fp32 shards narrowed to F16, 3060. Segmentation of 40 COCO val2017 images, five object classes, one legend, 28 steps, CFG 3.5: **mIoU 0.803** (person 0.865, car 0.829, bus 0.765, bicycle 0.702, dog 0.855; background 0.956; 2026-12-02, engine `73dfae50a`, ground truth rebuilt with `tools/ovb/build_coco_sample.py`; the earlier 0.779 used ground truth that is lost; our protocol, not comparable to the paper's 73.9). Against diffusers with matched noise: person IoU 0.994. Depth and normals qualitative on a 1024x472 street photo. Routed through `VisionService` (`vision --mode segment|depth|normal`). Licence: FLUX non-commercial. ([details](#open-vision-banana-generative-perception)) |
-| **Depth Pro 2** (`depthpro2-s/-b/-l/-h`: metric depth in metres with a focal estimator; `hartsy vision -m depthpro2-s`, `--focal-px`) | ✅ S, B, L, H+ on CPU, CUDA and Vulkan | S and its focal estimator match the official ml-depth-pro-2 (`aa389cbb`) on CPU FP32, metric depth included (relRMS ≤ 1.1e-5, 2026-11-24). CLI and API run end to end on the real S weights: one image, views that share one focal length (the contract takes 2 to 64 and Depth Pro 2 at most 16; only two were run), and video frames (`--fps`, buffered `--window`/`--overlap` or `--unbuffered`). Views and frames attend to each other through the cross-frame blocks; the joint T=3 forward, buffered and unbuffered video match upstream `infer`/`infer_video` on CPU FP32 (relRMS at most 7.7e-6, 2026-11-24). Infinite depth (sky) is +inf with `ValidMask` 0. It runs at the image's own size, so images over 16384 patch tokens (2048x2048) are refused; at that cap S took 552 s and 6.4 GB on CPU. On the RTX 3060 (2026-11-24) image, joint views and video match the CPU lane: CUDA with `numerics.noTf32=true` and `numerics.sdpaNoTf32=true` within 1e-5 (views 3.3e-5), Vulkan within 3e-5; the engine's TF32 default was 2e-4 to 9e-4 off, so Depth Pro 2 now runs its own GEMMs and attention in plain F32 on CUDA (`ExactGemmScope`, A5). CUDA runs F16 fused attention by default (decided 2026-12-03, replacing the exact F32 default of 2026-11-26; the user may revert it): on the RTX 3060 a warm 1024x576 image takes S 175 to 129 ms and B 312 to 240 ms, with a metric-depth error against the exact arm of a median 0.01 to 0.04%, p95 0.08 to 0.24%, p99 up to 1.2% and a single pixel up to 2 to 6% (two photographs, under 1 km; the exact arm equals the official Python to 0.01%), focal length within 0.02%. `numerics.depthPro2Attention=f32` restores exact F32 attention (CPU and Vulkan always run F32 attention). The GEMMs stay plain F32; `numerics.depthPro2Tf32=true` opts into TF32 (an extra 3 to 8% for about twice the error; on 2026-11-26 TF32 alone moved single pixels by up to 4.0% under 80 m against 0.013% exact). BF16 attention is available as `bf16` and not recommended (5 to 10 times F16's error). The 1024x472 street image took 1.5 s on CUDA (944 MiB), 4.5 s on Vulkan (its `ConvTranspose2d` ran on the host when measured; it has a Vulkan shader since 2026-11-26, time not re-measured) and 9.7 s on CPU, load included; 24 frames at 384x240 took 3.0 s (buffered) and 3.5 s (unbuffered) on CUDA against about 51 s on CPU. B, L and H+ (2026-11-24, A5): the CPU F32 lane matches the official `ml-depth-pro-2` on a real photo for image, joint views, buffered and unbuffered video (inverse depth relRMS at most 5e-6, focal within 1.7e-6), and CUDA F32 (now the default) matches the CPU lane at most 7.4e-6 on the same modes at the 1024x576 / 3x768x432 / 12x384x216 inputs; bit-identical to `numerics.noTf32` + `numerics.sdpaNoTf32`. On the RTX 3060 the 1024x576 image takes 2.3 / 3.1 / 3.8 s (B / L / H+) against 34 / 145 / 197 s on CPU, 12 buffered frames 3.1 / 5.0 / 7.7 s; the inputs are shifted crops of one photo. All four catalog rows are Verified. On the RTX 4090 (2026-11-26, driver 595.99.02) S passed the CUDA and Vulkan parity tests (image, joint views, video) at `5c2568ec5`, after the 2026-11-25 and 2026-11-26 device-path changes, and the cross-frame code passed on both backends without weights or a device-to-host sync, its ring surviving an activation sweep between frames. The later ring read change (#1282) ran the CUDA traffic test with no slowdown or added transfer, and the CUDA and Vulkan parity and cross-frame tests then passed at `ef7d4eadb`, which has it. An unbuffered stream whose cache and weights exceed the device memory is refused. B, L and H+ ran on the 4090 on 2026-11-26 (`ef7d4eadb`): inverse depth matches the CPU lane to 1.9e-6. Under 1 km the metric depth of all 12 B, L and H+ cases matches too (relRMS at most 3.4e-5, per pixel 3.2e-4). Beyond 10 km H+ metric depth differs between those lanes by up to 13%, because depth there is the reciprocal of a near-zero inverse depth; on the same inputs the CPU lane differs from upstream by a similar amount, also all beyond 10 km (under 1 km they agree to 1.5e-5). Clip far depth. Engine commits of the 2026-11-24 real-weight GPU runs: S on `f3afde085` and `a4e68b48b`; B, L and H+ on `ad17a3acc` plus the A5 edits (`3143b29c2`). Only F32 is supported: the depth and focal heads refuse any other weight type, a quantized backbone weight is refused, and the official releases are F32. B, L and H+ ran on Vulkan on the RTX 3060 (2026-11-26, `15e1c2e20`): inverse depth within 2.9e-6 of the CPU lane and metric depth under 1 km within 1.8e-5 relRMS; Vulkan took 51 to 143 s a case for L and H+, load included, before its transposed-convolution shader (#1329), and 2 to 12 s with it, within the same bounds (`586847e90`, 2026-11-26). No real video has run. SwarmUI: one route, for depth (2026-12-03, overruling the 2026-11-01 deferral for this model): the extension's `HartsyInferenceMetricDepth` takes one image and returns a near-is-white depth PNG, metres, focal length and a valid mask; it ran through a separate SwarmUI on the RTX 3060 and matched the engine CLI bit for bit (S, B, CUDA); no views or video in Swarm, no web UI check, no L or H+; every other vision output stays CLI and API only ([ROADMAP.md](ROADMAP.md) §8). Against the official Python on the same inputs (RTX 3060, 2026-12-04, S and B) the engine's warm image takes about 1.0 times Python's time with the F16 default ([PARITY_VERIFICATION.md](PARITY_VERIFICATION.md)); L and H+ against Python are not measured; on the RTX 4090 (2026-12-04, engine against engine) a warm L image takes about 140 ms and H+ about 215 ms by default, and exact attention (`numerics.depthPro2Attention=f32`) costs about 30% more (L and H+) ([PARITY_VERIFICATION.md](PARITY_VERIFICATION.md)). Weights are research-only (Apple Machine Learning Research Model License, non-commercial, revocable). See [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md). |
-| **Depth Anything 3** (`da3-s`, `da3-b`: any-view relative depth and camera pose from one image or the views of one scene; `hartsy vision -m da3-s`, a folder of images is one scene; Apache-2.0 SMALL and BASE only) | ✅ SMALL on CPU and CUDA (BASE on CPU; catalog `da3-b`: validation pending) | SMALL matches the official Depth-Anything-3 (`3d835ec1`) on CPU FP32 for one, two and three views (every stage at most 8.7e-6 relRMS; depth, ray, pose and intrinsics included), from the official file and the Comfy-Org repack. Service, CLI and API run end to end on the real file: `DepthMap` (Relative), a near-bright `Image`, `Camera` in source pixels. A single 1024x475 image took 4.2 s on CPU (Release CLI), three views 23.7 s. Refused: more than 8 views, views of different sizes, MetricDepth. SMALL on the RTX 3060 (CUDA) matches the CPU lane at 7.3e-6 relRMS with TF32 off, and stays within 3.6e-3 with the engine's default TF32. BASE matches the official model on CPU (at most 1.2e-5). Not run: BASE on GPU, Vulkan, a CUDA CLI timing, the 504 px resize rule against upstream's OpenCV. Not wired: LARGE, GIANT and NESTED (CC BY-NC 4.0; LARGE-1.1's licence is stated both ways), pose-conditioned input, the ray-based pose, the depth confidence output. Evidence: [parity row](PARITY_VERIFICATION.md). |
-| **Depth Anything 3 mono and metric large** (`da3-mono-l`: single-image relative depth with a sky mask; `da3-metric-l`: single-image depth in metres from the image's focal length; `hartsy vision -m da3-mono-l`, `-m da3-metric-l --focal-px <px>`; Apache-2.0) | ✅ CPU and CUDA | Both match the official Depth-Anything-3 (`3d835ec1`) on CPU FP32 for two images each (every stage at most 3.3e-6 relRMS, the ReLU-ed sky at most 1.4e-5, raw depth at most 1.5e-6; the sky fill and the focal·depth/300 scaling included), and the Comfy-Org mono repack gives the same numbers. Both run on the engine's shared DINOv2 encoder and DPT head (Depth Anything V2's, with `exp` depth and a sky decoder added). CUDA on the RTX 3060 matches the CPU lane at most 3.2e-6 relRMS per stage with TF32 off, and at most 6.6e-4 per stage (sky logit 1.2e-3) with the default TF32, where 5 to 8 of 84,672 sky pixels change side of the 0.3 threshold and move the filled depth by up to 8.7e-3. `VisionService`, the CLI and the API return `DepthMap` with a `ValidMask` (0 where the sky logit is at least 0.5) and no camera; mono is `Relative`, metric is `MetricMeters` with the caller's focal length as `Camera`. Refused: views (single image only), `Depth` and a missing `FocalLengthPx` on the metric row, `MetricDepth` on the mono row. The two checkpoints share every tensor name, shape and offset, so a bare `--model-path` runs as mono; only the catalog row is metric. Release CLI on the 3060 (641x475 image, cold process): 11.9 to 13.2 s for the first run, 2.7 to 3.3 s once the checkpoint is cached, and 462 MiB more device memory than idle at the peak (1472 against 1010 MiB, `nvidia-smi`). Not run: Vulkan, the 504 px resize rule against upstream's OpenCV, the sky fill above 100,000 non-sky pixels against upstream (it samples at random there). Not wired: LARGE, GIANT, NESTED (CC BY-NC 4.0) and LARGE-1.1 (licence stated both ways). Evidence: [parity rows](PARITY_VERIFICATION.md). |
-
-## Detection / segmentation — real-weight verified (✅, 2026-07-17)
-
-| Model | Status | Notes |
-|---|---|---|
 | **RT-DETR** (`PekingU/rtdetr_r18vd`) | ✅ | **Real-weight VERIFIED (2026-07-17)** vs transformers `RTDetrForObjectDetection` on bus.png: top-detection **box IoU 0.9996**, score **corr 1.0000**, all 5 detections matched (bus + 4 persons), exact labels. ([details](#rt-detr)) |
 | **Grounding DINO** (open-vocab detection, `IDEA-Research/grounding-dino-tiny`) | ✅ | **Real-weight VERIFIED end-to-end (2026-07-17)** vs transformers `GroundingDinoForObjectDetection` on the COCO cats image + `"a cat. a remote control."` (CPU backend). ([details](#grounding-dino)) |
 | **SAM 2 / MobileSAM** | ✅ | **Real-weight VERIFIED (2026-07-17, `facebook/sam2-hiera-tiny`):** Hiera windowed-attn encoder + two-way mask decoder built; best-mask **IoU 0.9972** vs HF `Sam2Model`, image-embed **corr 0.999**. ([details](#sam-2--mobilesam)) |
 | **Face detection / landmarks** | 🔧 (catalog: validation pending) | **Real-weight VERIFIED (2026-07-17, `akanametov/yolo-face` widerface-Pose):** YOLOv8-Face detector (v8 trunk + `cv4` 5-pt landmark branch) → box **IoU 0.9999**, landmark **mean 0.025 px / max 0.042 px** vs ultralytics; detector → `FaceAlignment` → `ArcFace` **512-d L2-norm 1.0**. ([details](#face-detection--landmarks)) |
 
-**CLI catalog auto-download gap (2026-07-22):** `hartsy vision` wiring covers 13/17 real-weight-verified models
-end-to-end (catalog `Assets` + auto-download + CLI-verified adversarially): CLIP, SigLIP, DINOv2, RT-DETR,
-Grounding DINO, ClipSeg, SAM 2, Depth-Anything-V2, HED, Lineart, NormalBAE, UperNet-Seg, RMBG-1.4 — the last
-two (NormalBAE, UperNet-Seg) required a real CUDA correctness bug fix along the way: `MaskRows`/`Transpose2D`
-called with a `.Reshape` view as the write target orphans the CUDA activation-cache entry from the object the
-caller reads back, producing silent all-zero output. Fixed in `NormalBaeModel.cs` (`SqueezeExcite`,
-`RefineHead`) and `UperNetSegModel.cs` (`LayerNormChannelsFirst`, `MbConvBlock.Forward`) by allocating the
-output already in the written shape and reshaping only on the way out.
-**YOLO8, YOLO11 and YOLOv8-Face stay blocked** — not gated access, a distribution-format gap: HF hosts these only
-as raw Ultralytics `.pt` (a full pickled `nn.Module` object graph the engine's safe-subset pickle VM can't resolve).
-No ungated pre-folded-safetensors mirror was found (checked 2026-07-22). The architectures above are already
-real-weight parity-verified — the gap is purely that the one-time offline `-folded.safetensors` conversion isn't
-something the Assets auto-download system can perform; it needs a local Python step outside the engine. See
-`src/HartsyInference.Engine/Registry/ModelCatalog.cs` for the per-model detail.
+DINOv3 H+/16 at 1024 px matched Hugging Face to final norm relRMS 1.2e-5
+(CPU F32, 2026-11-17, knight). L/16 at 448 px reached peak-relative error ≤1.4e-6
+(2026-11-07). S/B were config-only. DINOv3 has a separate Meta licence.
 
-**ArcFace is not blocked on a loader.** It has real-weight parity evidence in the table above (catalog: validation pending), and the engine reads raw ONNX itself:
-`OnnxWeightLoader` (`ModelAssets/Onnx`) parses initializers and the node list, with integer and float attributes,
-without ONNX Runtime. ArcFace still goes through its offline conversion (`convert_arcface_onnx.py`); the audio side already
-binds ONNX weights without it (CosyVoice2, g2pW, Silero, and Kim_Vocal_2 by walking the node list; see [MODEL_STATUS_AUDIO.md](MODEL_STATUS_AUDIO.md)).
+## Depth
 
-## Runs end-to-end, parity pending (⚠️)
-
-| Model | Status | Notes |
-|---|---|---|
-| **Real-ESRGAN** (x4plus, x2plus, x4plus-anime-6B — RRDBNet super-resolution) | 🔧 x4plus (catalog: validation pending) / ⚠️ x2plus, anime-6B | x4plus matches BasicSR on real weights (2026-11-03, CPU: network max \|Δ\| 1.7e-6, every output byte identical, untiled). Seeded x4 and x2 fixtures pin the network, the x2 reflect pad and unshuffle in the CPU lane. x2plus and anime-6B have only the 2026-09-09 real-weight CPU smoke (expected sizes, sharper than bilinear); tiled output is not compared. ([details](#real-esrgan)) |
-| **RMBG 3.0** (Bria; Fibo 2.0 edit that draws an alpha matte in 4 steps; `rmbg3`, `rmbg3-int8`) | ⚠️ CUDA cutouts ran; int8 ran on a 12 GB 3060; first reference comparison on one photo (velocity 1.3 %, matte Pearson 0.9995); not a parity claim | Catalog, variant, matte step and vision modes are in; CPU unit tests pin the routing, defaults, shift and matte maths. A GPU run on an RTX 4090 at `2b32fc122` (2026-11-25) produced cutouts with `rmbg3-int8` on CUDA; one alpha is over-inclusive. A 12 GB card: `rmbg3-int8` ran on this PC's RTX 3060 on 2026-12-03 (peak 11,679 MiB by `nvidia-smi`, 74 s in-pipeline, one photo; the bf16 build ran but spilled into system memory; run record below). The 4090 peaks below are larger because a 24 GB card keeps more resident: a 0.5 s GPU-wide sampling of `main` `6548e968a` and of PR #1290 (RTX 4090, reported) peaked at 13,759–13,933 MiB GPU-wide, or 12,956–13,156 MiB (about 12.65–12.85 GiB) above the 777–803 MiB baseline range (record below). The earlier 2 s sampling is kept as data; only its under-12 GiB reading is withdrawn. The memory is not yet attributed to a stage. A diffusers `BriaFibo2Pipeline` comparison on the same saved noise has run on four photos (2026-12-03, run record below: velocity 1.2 to 2.3 %, matte Pearson 0.9994 to 0.9999, and 0.99997 after the one-pass decode fix in #1538), against a conversion of the ungated Comfy weights, not the gated original; no pass line is set, so this is evidence of agreement, not a parity claim. No ComfyUI comparison has run. The BF16-bias error that failed the CPU path at `2b32fc122` is gone on `main` (`69e66e1b2`): the CPU run loads, but a CPU cutout has not finished within the 30-minute cap; the estimated time is 15–30 minutes, so no slowdown is shown. The Fibo 2.0 edit path as a whole has only the RMBG 3.0 comparison above. The int8 builds run float attention by default where ComfyUI runs `comfy_kitchen_int8`; INT8 attention is an opt-in CUDA knob (`numerics.int8AttnV2`), numerically unverified against Comfy (the loader warns). The int8 encoder must be the pinned Comfy-Org file; a wrong-hash file is refused. Through SwarmUI, the Remove Background Model parameter (extension PR #61) ran once end to end on alpha.457 (run record below; the user's live Swarm and the bf16 build were not run). CC BY-NC 4.0. ([details](#rmbg-30)) |
-| **DINOv3 ViT-H+/16** (1024 px encoder: RoPE with float32 periods, 4 storage tokens, LayerScale, SwiGLU MLP 5120 wide, 32 layers, 20 heads) | 🔬 encoder only | Real-weight encoder parity on the pinned Comfy-Org repack `dino_v3_vit_h_bf16.safetensors` against Hugging Face `DINOv3ViTModel` (2026-11-17, CPU FP32, knight input at 1024 px, 4101 tokens): after the final norm relRMS 1.2e-5, peak-relative 5.0e-5. The consumer is Idol (image to 3D Gaussians, in review). Weights are under the DINOv3 License (Meta, custom; not MIT or Apache). See [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md). |
-| **DINOv3 ViT-L/16** (448 px encoder: RoPE, 4 storage tokens, LayerScale, GELU MLP) | 🔬 encoder only | Real-weight encoder parity on the pinned `facebook/dinov3-vitl16-pretrain-lvd1689m` (2026-11-07, CPU FP32): peak-relative error ≤1.4e-6 at every stage (final norm: max abs 2.2e-5, rms 5.6e-7). No consumer in this change (HairDeck conditioning and GPU paths are not built). ViT-S/B are config-only. Weights are under the DINOv3 License (Meta, custom; not MIT or Apache). See [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md). |
-
-## Deferred (❌)
-
-**EVA-CLIP** (EVA-02 vision tower: RoPE + SwiGLU + sub-LN — preset added, blocked on tower support), AM-RADIO.
-*(Done 2026-07-17, moved out of deferred: YOLO-seg head validated; SigLIP 2 + MetaCLIP presets are drop-ins;
-GPU-native MaxPool2D + depthwise-Conv kernels shipped with CUDA PTX + GPU-parity gate.)*
-See the [Remaining work](#remaining-work) section for the stretch list. **Segmentation ControlNet
-preprocessing** shipped 2026-07-16 via UperNet-ConvNeXt-Small (see ✅ table) — UniFormer / OneFormer
-variants remain deferred (custom-mmcv fork / 1GB+ checkpoints) with no quality need while UperNet matches
-the diffusers reference exactly.
-
-## Notes
-
-CLIP and SigLIP **vision towers used inside diffusion and VLMs** are validated separately (SigLIP tower
-corr 1.0 for Gemma-3 / SmolVLM); see [MODEL_STATUS_LLM.md](MODEL_STATUS_LLM.md). The standalone Vision
-package wraps the existing `ClipVisionEncoder` rather than duplicating the math.
-
-## Remaining work
-
-Distilled from the retired PHASE_6_VISION plan. Items now ✅ above (SAM 2 / MobileSAM, RT-DETR,
-Grounding DINO, YOLO-seg, SigLIP 2) are omitted.
-See [ROADMAP.md](ROADMAP.md) for cross-cutting infra (multi-GPU, kernel perf, quant, serving).
-
-### Open Vision Banana (generative perception)
-
-Built as an image-recipe variant (see [MODEL_STATUS_IMAGE.md](MODEL_STATUS_IMAGE.md#open-vision-banana)). `OvbPerception` runs it through the image service and maps the painted answers onto `VisionResult`: segmentation (one mask per class plus the painted picture), relative inverse depth, and unit normals. `hartsy vision -m open-vision-banana-4b --mode segment|depth|normal` routes there. The 4B has one real-weight run on the RTX 3060 (2026-11-24, details in MODEL_STATUS_IMAGE.md).
-
-### Deferred stretch models
-- [x] DINOv3 ViT-L/16 encoder with RoPE at 448 px (encoder parity in the table above; consumers still open).
-- [ ] EVA-CLIP / EVA-02 vision tower (RoPE + SwiGLU + sub-LN).
-- [ ] AM-RADIO; MetaCLIP presets already exist (recorded above).
-
-### Decoders
-- [ ] JPEG / WebP decoders.
-
-### Testing gaps
-- [ ] CLIP bit-exact Python parity.
-- [ ] Additional YOLO variants beyond the recorded validated paths.
-
-## Details
-
-Verification evidence, bugs found, and caveats for the rows above. Moved out of the status
-tables on 2026-08-06 so the tables stay scannable — no content was dropped.
+- Depth Pro 2 S, B, L and H+ cover images, joint views and video.
+  [Precision comparisons](Parity/Vision.md) distinguish exact F32, TF32 and fused F16.
+  Use `numerics.depthPro2Attention=f32` for the CUDA exact-attention comparison.
+- Depth Anything 3 small/base have CPU comparisons. Small, mono-large and metric-large
+  have CUDA checks. Still compare base on GPU, Vulkan, OpenCV 504 px resize and upstream's
+  sampled sky fill above 100k non-sky pixels. Pose input, ray poses and confidence remain open.
+  Check restrictions separately for large, giant, nested and the conflicting large-1.1 terms.
 
 ### Depth-Anything-V2
 
@@ -128,14 +58,16 @@ Real-weight parity vs controlnet_aux `NormalBaeDetector` on a fixed 320×256 ima
 
 Real-weight parity vs transformers `UperNetForSemanticSegmentation` (`openmmlab/upernet-convnext-small` — the diffusers-documented annotator for `control_v11p_sd15_seg`) on a real 512² image (bus.png), CPU backend (2026-07-16): all 7 tapped stages at float noise (**feat_0..3 ≤ 6.8e-7, psp_out 7.0e-7, fpn_out 1.3e-6, logits_q 5.7e-6** vs ref mean abs 15.3), **per-pixel argmax class agreement 100.000%** (0/262144; ≥99% is the documented interpolation-boundary tolerance), ADE20K palette **byte-exact** vs controlnet_aux `ade_palette()`. Test `UperNetSegParityTests`, oracle `dump_upernet_seg.py` + `ade20k_palette.json`. ConvNeXt-Small trunk (4×4/4 stem, depths 3/3/27/3, dims 96/192/384/768; 7×7 depthwise + channels-last LN + 4× erf-GELU MLP, layer-scale folded into pwconv2 at load) + UperNet head (PSP scales 1/2/3/6 + FPN @512ch, BatchNorm eps 1e-5 folded via the shared `ConvBnFold`), logits bilinearly upsampled align_corners=False. Chosen over comfyui_controlnet_aux's UniFormer (needs the bundled custom-mmcv fork — not runnable in a plain venv) and OneFormer (1GB+ ckpts, deformable-attn transformer decoder). Ckpt: HF `openmmlab/upernet-convnext-small/pytorch_model.bin` (327MB F32, sha256 `76c163aa531ab7edfb3a77bbcc039e340645aa0ffe2b0ffcfc68755f550c76ea`), loaded via `PytorchPickleLoader`; auxiliary FCN head (training-only) skipped. Files: `src/HartsyInference.Vision/Annotators/UperNetSeg*` + `Ade20kPalette`.
 
+## Matting
+
 ### BiRefNet
 
-One network, 16 checkpoints (`BiRefNetCatalog`). The upstream model code of every repo differs only in comments and in which backbone its configuration names. The backbone size is read from the checkpoint: every Swin-L file has the same 754 tensor names and shapes, every Swin-T file the same 586 (`BiRefNetHeaderTests`). Each row sees its image at the size its card names.
+Read the checkpoint column before generalizing a v1 result. Catalog variants with header-only checks still need real-weight runs.
 
 | Id | Repo | Backbone, stored | Input | Checked on real weights |
 |---|---|---|---|---|
 | `birefnet` | `Comfy-Org/BiRefNet` (same bytes as `ZhengPeng7/BiRefNet`) | Swin-L, F16 | 1024x1024 | CPU, CUDA, Vulkan |
-| `birefnet-matting` | `ZhengPeng7/BiRefNet-matting` | Swin-L, F32 | 1024x1024 | CPU, CUDA. The matter the 3D models and the H3 orbit preset use |
+| `birefnet-matting` | `ZhengPeng7/BiRefNet-matting` | Swin-L, F32 | 1024x1024 | CPU, CUDA. Matting for 3D and the H3 orbit preset |
 | `birefnet-lucida` | `Comfy-Org/BiRefNet` `lucida.safetensors` | Swin-L, F32 | 1024x1024 | CPU, CUDA. Same bytes as the first release of `egeorcun/lucida` (`0c1a2831`, 2026-07-13), not its current v7 |
 | `birefnet-512` | `ZhengPeng7/BiRefNet_512x512` | Swin-L, F16 | 512x512 | CPU, CUDA |
 | `birefnet-hr` | `ZhengPeng7/BiRefNet_HR` | Swin-L, F16 | 2048x2048 | CPU, CUDA |
@@ -145,28 +77,6 @@ One network, 16 checkpoints (`BiRefNetCatalog`). The upstream model code of ever
 | `birefnet-portrait`, `-cod`, `-dis5k`, `-hrsod`, `-legacy` | `ZhengPeng7/BiRefNet-portrait`, `-COD`, `-DIS5K`, `-HRSOD`, `-legacy` | Swin-L, F32 | 1024x1024 | header only; the shape and size of `birefnet` |
 | `birefnet-hr-matting`, `birefnet-dynamic-matting` | `ZhengPeng7/BiRefNet_HR-matting`, `_dynamic-matting` | Swin-L, F16 | as `-hr`, `-dynamic` | header only |
 | `birefnet-lite-matting` | `ZhengPeng7/BiRefNet_lite-matting` | Swin-T, F16 | 1024x1024 | header only |
-
-The dynamic checkpoints were trained on arbitrary shapes from 256 to 2304 px and their card does not resize. The decoder needs sides divisible by 32, so the engine takes the nearest multiple of 32 on each side and scales an image only when a side leaves that range. That rule is the engine's own: the photo compared with upstream is 640x480, which it leaves alone. `ZhengPeng7/BiRefNet-DIS5K-TR_TEs` is not a row: it states no licence.
-
-Parity figures are in [PARITY_VERIFICATION.md](PARITY_VERIFICATION.md). `--mode removebg` returns the cutout on grey with the same matte as alpha, as RMBG-1.4 does. The resizes before and after the network are Pillow's integer arithmetic (`Resample.BilinearPil8`, `BicubicPil8`) since PR #1741; the earlier float resize put some input pixels one 8-bit level off, which moved the matte where the network is unsure. Example (`birefnet-matting`, CLI on CPU, COCO 000000032887 as PNG, against the upstream matte): before, 1,115 of 307,200 pixels more than one level off, 11 at most; now none, 1 at most. From the JPEG itself the matte is up to 21 levels off (1,716 pixels more than one level), because the engine's JPEG decoder differs from libjpeg by up to 3 levels.
-
-**What the resize change moves.** Outputs that start from a `birefnet-matting` matte are not bit-comparable across PR #1741: the H3 orbit preset (the grey still that conditions the video, so the whole clip, and the `rgba/` frame mattes), and TRELLIS.2, Pixal3D, Idol and `Preprocess`/`PrepareImageAsync` (Hunyuan3D, TripoSR, TRELLIS) when the input image has no alpha. Take a new baseline for any md5 comparison of those. An input that already has alpha is unaffected, and so is HairDeck, which has its own float resize (`MatteFloat`). No test, doc or script in this repository pins a hash of any of these outputs.
-
-**Speed and memory.** RTX 3060, `birefnet`, one 640x480 photo, the network alone, 2026-12-10. PyTorch 2.6 ran in the same GPU slot.
-
-| Seconds per image, warm | Engine | PyTorch 2.6 |
-|---|---|---|
-| TF32 everywhere (the engine's default knobs) | 0.51 | 0.48 |
-| PyTorch's defaults (TF32 in convolutions only) | no such setting | 0.61 |
-| Exact F32 | 0.67 to 0.70 | 0.62 to 0.63 |
-| Engine before PR #1759, default knobs | 19.2 to 20.0 | |
-| Device memory reserved | 2.9 GB | 4.6 GB (3.4 GB peak allocated) |
-
-The whole image path, resizes included, takes 0.57 to 0.58 s with the default knobs and 0.73 to 0.83 s in exact F32. The first image also uploads the weights (about 2 s). On Vulkan an image takes 12 to 22 s, depending on the host's load: the resizes and the deformable sampling run on the host there.
-
-Before PR #1759 most of the time was host code: the deformable convolution's sampling loops, cutting and masking the attention windows, every bilinear resize (`InterpolateBilinear2D` had no CUDA kernel) and the copies around them. Those are device ops now.
-
-Other sizes on the RTX 3060 in exact F32, whole image path: `birefnet-512` and `birefnet-dynamic` (640x480) 0.25 to 0.27 s, `birefnet-lite` 0.31 s, `birefnet-lite-2k` 1.0 to 1.1 s. `birefnet-hr` took 3.7 and 9.4 s with a GPU-wide peak of 11.9 GB: at 2048x2048 it goes past what Windows gives a process on a 12 GB card and spills into system memory. PyTorch spills too there (15.6 GB reserved, 35 to 41 s a forward). On the CPU a 2048x2048 image needs about 10 GB for one convolution's working buffer.
 
 ### BiRefNet-v2
 
@@ -178,68 +88,35 @@ A second network behind the same `BiRefNetMatter`, which tells v1 from v2 by the
 | `birefnet-v2-lite-dis5k` | `birefnet_v2_lite_dis5k_bf16.safetensors` | ViT-S+/16 | CPU, CUDA, Vulkan |
 | `birefnet-v2-cod`, `birefnet-v2-hrsod` | `birefnet_v2_cod_bf16.safetensors`, `birefnet_v2_hrsod_bf16.safetensors` | ViT-L/16 | header only; the names and shapes of `birefnet-v2-dis5k` |
 
-The weights are under the DINOv3 License (Meta) beside the MIT of their upstream cards (`ZhengPeng7/BiRefNet-V2-*`, which ship both texts). Recorded, not enforced.
-
-**Precision and speed.** RTX 3060, one 640x480 photo, the network alone, warm, 2026-12-10. The reference is upstream's F32 path, on the CPU for the engine's rows and on the card for the bf16 row. Upstream runs the whole network under bf16 autocast on CUDA; the engine's default runs the backbone attention in F16 and the rest in TF32. `numerics.sdpaNoTf32` (read when the model loads) keeps that attention in F32; with `numerics.noTf32` as well the run is exact F32.
-
-| | dis5k, seconds | dis5k, pixels of 307,200 more than one level off (worst) | lite, seconds | lite, pixels off (worst) |
-|---|---|---|---|---|
-| Engine, default | 0.48 to 0.49 | 34 (9 levels) | 0.19 to 0.21 | 88 (5 levels) |
-| PyTorch 2.6, its own bf16 autocast | 0.38 to 0.39 | 981 (56 levels) | 0.17 to 0.18 | 1,112 (93 levels) |
-| PyTorch 2.6, F32 with TF32 | 0.93 to 0.98 | not measured | 0.27 to 0.28 | not measured |
-| Engine, exact F32 | 1.24 | 0 (1 level) | 0.32 to 0.33 | 0 (1 level) |
-| PyTorch 2.6, exact F32 | 1.12 to 1.14 | the reference, on the CPU | 0.34 | the reference, on the CPU |
-
-The engine reserves at most 3.1 GB on the device for either checkpoint, PyTorch 5.2 GB (dis5k) and 4.2 GB (lite). On Vulkan an image takes 7 to 12 s (dis5k) and 3.4 to 4.3 s (lite), depending on the host's load, because the resizes run on the host there.
+See [stage evidence](Parity/Vision.md) for CPU, CUDA and Vulkan coverage
+and [performance](../../benchmarks/scoreboards/IMAGE.md) for timings.
 
 ### RMBG-1.4
 
-Real-weight `briaai/RMBG-1.4` foreground mask on the RTX 4090 (2026-07-01). Full U²-Net-style nested-U (`conv_in` + 6 encoder + 5 decoder RSU blocks + `side1`) at 1024²; mask **maxAbs 2.9e-6, corr 1.00000000** vs the upstream model (test `RmbgParityTests`, oracle `dump_rmbg.py`). Clean chair segmentation confirmed visually. **BatchNorm folded into the conv at load; dilated convs realized as zero-inflated 3×3 kernels** (no dilation kernel needed); host bilinear-2× upsample (no backend op exists for it). `RmbgBackgroundRemover` (preprocess + alpha + gray-0.5 composite) is the pure-C# replacement for the Python `rembg` step the **image→3D pipelines** (TripoSR / Hunyuan3D) need — see PHASE_11 §6. Since alpha.56 `VisionMode.BackgroundRemoval` also returns the matte as `ImageData.Alpha` (8-bit, straight), so consumers that want a cutout rather than the gray composite get one from the same forward pass. Since alpha.65 `ImageRequest.RemoveBackground` drives the same net as an image-generation post step (`BackgroundRemovalStage`, after the refiner and segment passes) and returns the matte as `ImageResult.Alpha` over untouched RGB — that is what Swarm's Remove Background param maps to. Files: `src/HartsyInference.Vision/Rmbg/`.
+`briaai/RMBG-1.4` at 1024² on a 4090 (2026-07-01) matched upstream with maxAbs 2.9e-6 and
+correlation 1.00000000 (`RmbgParityTests`, `dump_rmbg.py`). A chair cutout passed visual inspection.
+The loader folds BatchNorm and expands dilated kernels. `RmbgBackgroundRemover` provides the matte
+and grey composite for 3D inputs. `VisionMode.BackgroundRemoval` returns straight 8-bit
+`ImageData.Alpha`. `ImageRequest.RemoveBackground` returns `ImageResult.Alpha` after refinement and
+segmentation, preserving RGB.
 
 ### RMBG 3.0
 
-What ran on a GPU, exactly: `rmbg3-int8` on CUDA, on an RTX 4090 (24 GB). `--mode removebg` ran at `2b32fc122` (2026-11-25), `69e66e1b2` (2026-11-26) and PR #1290 head `4c28bc7df` (merged as `dbde6f2`; a run record below). `--mode matting` ran at `2b32fc122` and `4c28bc7df`, not at `69e66e1b2`. A 0.5 s memory check ran `removebg` and `matting` at `6548e968a` and `57b910f71` (PR #1290). These runs are reported by the GPU test session; evidence on the server, not re-verified here. `4c28bc7df` and `c2198a8e6` are PR heads, not on `main`; the squash merge is `dbde6f2`. Run since 2026-12-03 on this PC's 12 GB RTX 3060 (run records below): the int8 and bf16 builds and a diffusers reference comparison. Still not run on any GPU: the Fibo 2.0 int8 dev and edit-turbo builds (the RMBG matte uses the same encoder file, not those transformers), and the keep path on a second generation. No parity claim. `rmbg3` (bf16) and `rmbg3-int8` are Vision catalog entries on Bria's ungated `briaai/RMBG-3.0-Comfy` repack; the Fibo 2.0 encoder and VAE are shared. `VisionMode.BackgroundRemoval` and `VisionMode.Matting` for these ids run the Fibo 2.0 edit path through the image service (the fixed instruction, 4 steps, no guidance, the trained size for the source aspect, the diffusers dynamic sigma shift), then turn the picture into 8-bit alpha at the source size with PIL's luma and Lanczos (`Rmbg3Matte`). Files: `src/HartsyInference.Engine/Features/Rmbg3Matte.cs`, `Recipes/Image/Fibo2Variants.cs` and `Fibo2Recipe.cs`. Pins, licence and the reference differences: [RMBG3_ARCHITECTURE.md](../Research/RMBG3_ARCHITECTURE.md).
+`rmbg3-int8` is a four-step Fibo 2.0 edit under CC BY-NC 4.0. Use the pinned
+Comfy-Org INT8 encoder. A wrong hash is refused. CUDA ran on a 4090 and on a 3060
+(the latter with 389 MiB free at peak on one photo). An isolated SwarmUI instance
+ran Remove Background Model on alpha.457. See [evaluation](../Research/RMBG3_EVALUATION.md)
+and [reference comparison](Parity/Vision.md).
 
-**Run record, 2026-11-24 (before the fix):** all runs failed with no cutout. `94fa9b557` failed on the U8 `comfy_attention.config` tensor on CUDA and CPU; `#1132` head `e5194f015` failed on CUDA with an I8→F32 conversion in the Qwen3-VL vision tower.
-
-**Run record, 2026-11-25 (GPU test session, RTX 4090, commit `2b32fc122`, Release CLI, reported by that session; evidence on the server under `/home/hartsy/evidence/gpu-validation-2026-11-25/v10/3-rmbg/`, not re-verified here):** `vision <photo> --model rmbg3-int8 --mode removebg --backend cuda`, rc 0 on all four photos. 000000032887 (640×480): 207 s including the text-encoder download, alpha > 0 on 9.5 % of pixels, peak 12,746 MiB. 000000054931 (427×640): 26 s, 20.8 %, 12,873 MiB. 000000065350 (640×427): 48 s, 9.0 %, 13,382 MiB. 000000084362 (640×480): 52 s, 39.8 %, 12,769 MiB; the alpha is over-inclusive, covering the sofa and cushions around the child. Matting on 000000032887 (`vision <photo> --model rmbg3-int8 --mode matting --backend cuda`): 24 s, peak 13,761 MiB. The 2026-11-25 runs used default knobs (as reported). Memory is GPU-wide, sampled every 2 s by `nvidia-smi`, with 795 MiB in use before load. Two runs peaked above 12 GiB after that baseline was subtracted: the matting run (13,761 − 795 = 12,966 MiB) and the cutout on 000000065350 (13,382 − 795 = 12,587 MiB). Weights: `diffusion_models/rmbg3_int8_convrot.safetensors` (8,408,562,474 B) and `text_encoders/fibo2/comfy-org/qwen3vl_4b_int8_convrot.safetensors` (4,858,559,240 B); the VAE was not logged. CPU at the same commit: rc 143 (SIGTERM, likely the memory cap) at a 28 GB cap, then rc 1 at 48 GB with `LinearTransB: the CPU backend is F32-only (bias=BF16)`.
-
-**Run record, 2026-11-26 (rerun on `main` `69e66e1b2`, Release net10.0 CLI, RTX 4090; reported by the GPU test session; outputs on the server under `/home/hartsy/evidence/gpu-validation-2026-11-26-rmbg/`, not re-verified here):** `vision <photo> --model rmbg3-int8 --mode removebg --backend cuda|cpu -o <outdir>`. CUDA, rc 0 on all four photos: 000000032887 64 s, peak 12,748 MiB; 000000054931 19 s, 12,858 MiB; 000000065350 20 s, 12,861 MiB; 000000084362 18 s, 12,782 MiB (GPU-wide, including the 795 MiB baseline). These 2 s peaks are kept as data. Above a 795 MiB baseline the four cutouts were 11,953–12,066 MiB. The conclusion that they were just under 12 GiB is withdrawn: 0.5 s sampling on two of the same photos (000000032887, 000000065350; run record below) gives 12,956–13,156 MiB above the 777–803 MiB baseline range. The matting run was not rerun at 2 s. CPU on 000000032887 loaded, then hit the 30-minute cap (rc 124) with no output; the other CPU photos were not run. No reference comparison and no 12 GB test.
-
-**Run record, 0.5 s GPU-wide sampling (reported 2026-11-26, run date not given; RTX 4090; reported by the GPU test session; evidence on the server under `/home/hartsy/evidence/rmbg-pr1290-memory-check/`, not re-verified here):** commits `main` `6548e968a` and PR #1290 `57b910f71`, both later than the `69e66e1b2` rerun above. Command: `hartsy vision <photo> --model rmbg3-int8 --mode removebg|matting --backend cuda -o <outdir>`. Photos: 000000032887 (removebg and matting) and 000000065350 (removebg). All rc 0, 17–19 s after the first cold run. GPU-wide peaks in MiB, main `6548e968a` / PR `57b910f71`: 032887 removebg 13,759 / 13,789; 065350 removebg 13,918 / 13,933; 032887 matting 13,843 / 13,805. Above the 777–803 MiB baseline range: main 12,956–13,141 MiB; PR 12,986–13,156 MiB; combined 12,956–13,156 MiB (about 12.65–12.85 GiB). Each run's own baseline was not reported. No VRAM warning; the log reads `policy Auto ... model supports nothing`. No engine setting caps device memory at 12 GB.
-
-**Run record, PR #1290 head `4c28bc7df` (merged as `dbde6f2`; RTX 4090; reported 2026-11-26, run date not given; reported by the GPU test session; evidence `/home/hartsy/evidence/rmbg-4c28bc7df/`, not re-verified here).** This is the residency change (encoder freed before the denoiser loads; denoiser kept when it and the encoder fit together) with its CUDA residency test, measured with the VRAM trace on. The earlier PR #1290 head `c2198a8e6` (before the fit gate; peaks 13,749 / 13,955 / 13,747 MiB) is the comparison point; it is not on `main`. Commands: `hartsy vision <photo> --model rmbg3-int8 --mode removebg|matting --backend cuda -o <outdir>`. Results: 000000032887 removebg 63 s, peak 13,835 MiB GPU-wide, baseline 830 MiB; 000000065350 removebg 18 s, peak 14,122 MiB, baseline 785 MiB; 000000032887 matting 18 s, peak 13,824 MiB, baseline 799 MiB. The outputs are byte-identical to the `6548e968a` outputs. Encoder residual 0 of 713 tensors after release; denoiser 783 of 783 kept on a single generation (the keep path on a second generation is not run). The CUDA residency test passed 5 of 5. The peaks are a little above the `c2198a8e6` run; the cause is not established. The earlier `c2198a8e6` traces hold four device-usage readings, none inside denoising; the highest is the reading after VAE decode and it matches the sampled maximum, so a transient during denoising is not excluded. The per-stage attribution for this head is not in the report. No parity claim.
-
-**CPU cutout: not finished; no slowdown shown.** The 30-minute cap was reached with no output. The expected time is an estimate, not a measurement. The edit path runs at about 1 MP, which gives about 4,096 noisy latent tokens, about 4,096 clean source-image tokens and the prompt: about 8,000–8,500 tokens in all. For the 8B denoiser over 4 steps that is about 5×10¹⁴ FLOP before attention. At a practical 0.3–0.6 TFLOPS on a CPU of unknown size, that is about 15–30 minutes, so the cap is within plain compute time. Two code facts could add time, not measured: the CPU `LinearTransB` converts each non-F32 weight to F32 on every call (`MatMulKernels.cs:123`), and the int8 DiT is widened to F16 on the CPU (`Fibo2Recipe.cs:122`). A rerun with a longer cap (about 90 minutes) and per-stage timing (text encoder, each denoiser step, VAE) is needed. Until then CPU is not a supported backend for RMBG 3.0.
-
-**CPU real-weight run, not completed.** JOB AU (`rmbg3-int8`, `--backend cpu`, GPU test session's report, head `1ce13303a`, date from the evidence folder `/home/hartsy/evidence/peer-job-au-2026-11-26/`, not re-verified here): it hit the 5,400 s cap (wall 5,403 s, rc 124) and wrote no output PNG, so no alpha comparison ran. Peak RSS was 53,265,408 kB (about 50.8 GiB of 62 GiB), with no OOM. The host widened 215 int8 weights to F16 and 253 to BF16. The log reaches the vision-tower load and then "[Fibo2][Residency] edit encoders (language and vision): 0 of 713 tensors resident; freed", and ends there. It has no inference or per-stage lines and no timestamps, so it is not known whether the run was progressing. Not completed within 90 minutes; no CPU rerun is planned until the run reports per-stage progress.
-
-**Run record, 2026-12-03 (RTX 3060 12 GB, this PC; commit `aa61348cf` = PR #1529 head, Release net10.0 CLI; run by the session that wrote this, evidence kept locally, not committed).** `hartsy vision 000000032887.jpg --model <id> --mode matting --backend cuda` with `diagnostics.vramTrace` and `diagnostics.logLevel=debug`; GPU memory sampled every 0.5 s with `nvidia-smi` and the Windows `GPU Adapter Memory` shared-usage counter every second; weights from a models root of hard links to the files of the Comfy repack (the engine checks its pinned hashes); rc 0 for both.
-- `rmbg3-int8`: 225 s wall for a first run (including 40 s of one-time SHA-256 of the encoder); in-pipeline time 74 s after the encoders were released (denoiser load about 21 s, four steps about 15, 7.6, 6.7 and 7.7 s, VAE decode about 15 s). `nvidia-smi` peak 11,679 MiB (1,239 MiB before the run), the engine's trace peak device use 11,898 MiB with 389 MiB free after the VAE decode. The engine kept 761 of 783 denoiser tensors resident (22 weights, 472 MB, upload per op). The shared-usage counter stayed at its idle value (184 MiB), and the engine logged no spill warning. Alpha above 0.5 on 8.6 % of pixels.
-- `rmbg3` (bf16): 602 s wall for a first run; in-pipeline time 141 s (denoiser load about 54 s, steps about 36, 14 and 11 s, VAE decode about 14 s); `nvidia-smi` peak 11,862 MiB; 516 of 783 tensors resident. **The engine warned that the device reports no free memory after a large allocation and the process is past the video memory Windows gives it (about 8 GiB on a 12 GiB card), so some of the run is backed by system memory**; the sampled shared-usage counter did not show it (232 MiB), so that counter is not a reliable spill detector. The bf16 build on 12 GB is therefore a run that finished, not a fit. Host memory: the engine warned that 14.9 GB was free against the 16.8 GB the bf16 build holds.
-- int8 against bf16 on the same photo and seed (informational, no reference): Pearson 0.99985, mean absolute difference 0.063 levels, 0.46 % of pixels differ by more than 2 levels, 0.10 % by more than 8, maximum 248, foreground area ratio 0.9989, IoU at 128 0.998 (`tools/rmbg3-parity/compare_alpha.py`).
-- Not run: any reference comparison, the other photos, `removebg` mode, the post-generation path (`RemoveBackgroundModel`), a timed second (warm) run, a CPU run. The 12 GB int8 result is one photo at 640x480 (trained size 1152x864); larger trained sizes were not run.
-
-**Run record, 2026-12-03, reference comparison (RTX 3060, four photos; engine commit `acb12c58a`, PRs #1529/#1531; evidence kept locally, not committed).** The first stage comparison against the diffusers `BriaFibo2Pipeline` (`98dfc1aa`) on the same saved noise: reference weights are the ungated Comfy repack converted to diffusers layout, not the gated original (details and the conversion's checks in [RMBG3_EVALUATION.md](../Research/RMBG3_EVALUATION.md)). Photo 000000032887, trained size 1152x864. Per-step velocity differs by 1.2 to 1.6 % relative RMS (cosine 0.9999) for both the bf16 and int8 builds, the decoded picture by 2.4 %, the matte by a mean 1.67 levels (Pearson 0.9995, IoU at 128 0.992, the engine matte 7.9 % more total alpha, cause not diagnosed). The text bundles differ by 12 %, which is the size of diffusers' own bf16-versus-float32 difference (12.4 %), so it is the precision floor, not shown to be an engine error. Three more photos (portrait, landscape and the sofa photo) agree the same way: velocity 1.2 to 2.3 %, matte Pearson 0.9994 to 0.9999, IoU 0.995 to 0.997; the sofa photo (084362) has two noise-dependent mattes, in diffusers as in the engine (RMBG3_EVALUATION.md, last section), so the earlier over-inclusive cutout is the model's behaviour on that noise, not an engine error. **Found and fixed (#1538):** the engine's decoded background sat 0.0136 above diffusers' (1.7 levels, alpha nonzero on about 76 % of pixels) because the VAE decode was tiled on a 12 GB card whose denoiser stayed resident; RMBG 3.0 now frees the denoiser before a one-pass decode. On photo 084362 (int8) the background mean is -1.0008 against diffusers' -1.0003, alpha nonzero on 11.4 % (reference 11.7 %), matte mean difference 0.06 levels (RMBG3_EVALUATION.md). No pass line is set; four photos, one reference precision. Not run: the 4090, speed against Python (the reference had to offload on 12 GB), the gated original's weights.
-
-**Run record, 2026-12-03, SwarmUI end to end (engine `2.0.0-alpha.457` from nuget.org; extension PR [SwarmUI-HartsyInference-Backend#61](https://github.com/HartsyAI/SwarmUI-HartsyInference-Backend/pull/61) at `2a04a4f`; a separate SwarmUI v0.9.8.4 instance on this PC (core `d347f306`, port 7823, its own data folder and models root), RTX 3060; evidence kept locally, not committed).** One real photo (COCO 000000084362, 640x480) as the init image at creativity 0 with SDXL base as the main model (nothing generated: the engine logs "Strength=0; passing source through unchanged"), seed 0, Remove Background on. The new **Remove Background Model** parameter lists `rmbg`, `rmbg3` and `rmbg3-int8` with `rmbg` as its default. (1) `rmbg3-int8` selected: 315.7 s wall for the first request (SDXL load 2.0 min, the engine's `FreeAllDeviceMemory` before the matter loads, RMBG 3.0 load including one-time hashing of the encoder 29.5 s, denoiser freed for the one-pass VAE decode, done). The saved PNG is RGBA 640x480 whose RGB is byte-identical to the input photo and whose alpha covers 39.0 % of the pixels. The same pixels through the engine CLI at `200a36d80` (`vision --model rmbg3-int8`, seed 0): `--mode removebg` and `--mode matting` give alpha within a mean of 0.023 and 0.031 levels of Swarm's (maximum 52 and 76; not bit-identical, as the int8 build's repeated runs are not), the same 39.0 % foreground. (2) Parameter left at its default: the engine fetched RMBG-1.4 (176,381,984 B, ungated) and returned a matte covering 48.4 % in 132 s including the SDXL reload. Output checked by eye: the matte is the child, the striped cushions and the cat; with other noise it is the child alone (see RMBG3_EVALUATION.md). Also observed: Swarm lists the `diffusion_models/rmbg3_int8_convrot.safetensors` file as a model of class `fibo-2`, because its tensor names are Fibo 2.0's; choosing it as the main model is an edit-only model for the engine (refused with a readable error; not run here). Not run: the bf16 build, a real text-to-image generation followed by Remove Background, a second request to time the denoiser re-upload through Swarm, the user's live Swarm.
-
-**Matte noise (2026-12-03, draft PR):** the matte's starting noise now comes from a C# reproduction of torch's CUDA generator (`TorchCudaNoise`, checked against torch on an RTX 3060), in the layout of the CUDA card it runs on (read from the driver; the same seed gives a different tensor on a GPU with another multiprocessor count), or a fixed L40S layout (142 SMs x 1536 threads, an assumption) where the device reports none. `vision --seed N` (default 0) selects the seed; Swarm still uses seed 0. On photo 084362 the fixed L40S layout gives the large matte (37.0 % covered), the 3060's own layout (the default on this PC) 15.3 %, and the other layouts 10.7 to 38.7 %: see RMBG3_EVALUATION.md. Evidence kept locally, not committed.
-
-**Open:** parity beyond one photo and one reference precision (the first stage comparison is the record above; the engine encoder's own float32 error is not separated); a 12 GB fit beyond the one photo above (the int8 build ran on a 3060 with 389 MiB free at the peak: how much headroom larger trained sizes leave is unmeasured), and the bf16 build on 12 GB, which spilled into system memory; a CPU cutout that finishes, with the per-stage timing above; the `ImageRequest.RemoveBackgroundModel` choice (`rmbg3` as the post-generation matter, RMBG-1.4 stays the default; CLI `--remove-background-model`) releases the generating pipeline first and is untested on a GPU. Not included: `briaai/VRMBG-3.0`, the video model, whose weights need a commercial agreement.
+Still test multiple images, additional precisions, larger inputs on 12 GB and CPU completion.
+BF16 spilled into host memory. Test the post-generation `--remove-background-model` GPU
+choice separately (default RMBG-1.4). VRMBG-3.0 is excluded and requires separate terms.
 
 ### Real-ESRGAN
 
-Reachable since alpha.56 through `VisionMode.Upscale` (`VisionService.Upscale`) and the catalog ids
-`real-esrgan-x4plus` / `real-esrgan-x2plus` / `real-esrgan-anime6b`, which fetch the official BasicSR `.pth`
-files from HuggingFace mirrors (hashes cross-checked across independent uploads; x2plus is a single mirror whose
-size matches the v0.2.1 release). `RealEsrganConverter` strips the `params_ema` envelope and infers the RRDBNet
-geometry from the keys. **Format trap (alpha.57):** BasicSR's 2× model is the ×4 network with a 2× `pixel_unshuffle`
-in front (`conv_first` takes 12 channels) — every checkpoint has both `conv_up` stages, so the factor must be read
-from `conv_first`'s input width, not from the presence of `conv_up2`. `UpscalePipeline` unshuffles on the host
-(torch channel order `c·r² + i·r + j`) before tiling, reflect-padding an odd side to even as RealESRGANer does (until
-2026-11-03 it repeated the edge pixel). Tiled at 256 px input (`VisionService.UpscaleTileSize`); a target size runs at most two
-passes then resizes down (`UpscalePlan`).
+`VisionMode.Upscale` supports x4plus, x2plus and x4plus-anime-6B. Infer scaling from
+`conv_first` (12 channels for x2), as both upsampling stages exist in every checkpoint.
+For x2, reflect odd sides to even before channel-major unshuffle and tiling.
 
 **Parity (2026-11-03).** `RealEsrganParityTests` against `tests/python-reference/real_esrgan_reference.py`, a float64
 numpy transcription of BasicSR's `RRDBNet` and RealESRGANer's pre/post-processing at the official CLI defaults (pre_pad 0,
@@ -251,7 +128,13 @@ margins, so the two differ near seams by design).
 
 ### ArcFace IR-50
 
-Real-weight parity vs onnxruntime on buffalo_l `w600k_r50.onnx` (2026-07-16): **512-d embedding cosine 1.000000, maxAbs ≤ 6.4e-6** on random + 2 real portrait crops; per-stage stem/layer1–4/emb all corr 1.0 (`ArcFaceParityTests` in `tests/HartsyInference.Vision.Tests/Parity/`, env `ARCFACE_WEIGHTS`/`ARCFACE_REF`; the per-stage debug test was removed 2026-08-06). Converter `tests/python-reference/convert_arcface_onnx.py` (ONNX ships block bn2/bn3/downsample-BN pre-folded; it folds pre-fc `bn2` + post-fc `features` BN1d into `fc`, emits per-block `bn1` as scale/shift applied via depthwise-1×1 `Conv2dDepthwise`). Block counts derived from keys so IR-100 loads too. `FaceAlignment` = ArcFace 112×112 template + least-squares similarity (Umeyama, non-reflective) from YOLO11-pose eyes+nose (3-point; SCRFD's mouth corners unavailable from COCO-17 — documented deviation) + bilinear `WarpAffine`; unit-tested (`FaceAlignmentTests`). Consumed by IP-Adapter FaceID (see PARITY_VERIFICATION image section). Files: `src/HartsyInference.Vision/Face/`.
+`w600k_r50.onnx` (buffalo_l, 2026-07-16) versus ONNX Runtime on random input and two portrait
+crops gave 512-dimensional embedding cosine 1.000000, maxAbs ≤6.4e-6 and stage correlation 1.0.
+The per-stage debug test was retired. The converter folds the final normalization into `fc`,
+uses depthwise 1×1 for block input scale/shift and derives block counts from the keys.
+`FaceAlignment` fits a non-reflective similarity to the 112×112 template using YOLO11-pose eyes
+and nose. This omits the two mouth points used by SCRFD. See `FaceAlignmentTests` and
+[IP-Adapter FaceID](Parity/Image.md).
 
 ### RT-DETR
 
@@ -268,3 +151,9 @@ Real-weight parity vs onnxruntime on buffalo_l `w600k_r50.onnx` (2026-07-16): **
 ### Face detection / landmarks
 
 **Real-weight VERIFIED (2026-07-17, `akanametov/yolo-face` widerface-Pose):** YOLOv8-Face detector (v8 trunk + `cv4` 5-pt landmark branch) → box **IoU 0.9999**, landmark **mean 0.025 px / max 0.042 px** vs ultralytics; detector → `FaceAlignment` → `ArcFace` **512-d L2-norm 1.0**. Reuses the verified YOLO stack; guessed key layout was correct. Env-gated `YOLOV8_FACE_PATH`+`ARCFACE_WEIGHTS_PATH` integration test passes.
+
+## Remaining work
+
+- Check additional YOLO variants and CLIP exact Python parity.
+- Deferred towers and segmenters include EVA-CLIP, AM-RADIO, UniFormer and OneFormer.
+- Check full acquisition paths for converted models, in addition to local-file inference.

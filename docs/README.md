@@ -2,6 +2,8 @@
 
 Search by model, operation or error first. Open the matching section.
 `git grep -il -e Qwen4 -- docs/Checklists docs/Research` searches notes as well as status.
+Examples use `hartsy` for the CLI. From a checkout, replace it with
+`dotnet run -c Release -f net10.0 --project src/HartsyInference.Cli --`.
 
 | Question | Start here |
 |---|---|

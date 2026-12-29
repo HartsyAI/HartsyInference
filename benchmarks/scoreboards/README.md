@@ -13,5 +13,8 @@ Use the dated GPU, workload, measurement unit and baseline in each row. Missing 
 | [`ATTENTION.md`](ATTENTION.md) | Attention kernels, per model shape | PyTorch SDPA backends, Comfy Kitchen `int8_attention` | RTX 4090, RTX 3060 |
 | [`THREED.md`](THREED.md) | Image → 3D mesh | Python reference (`tsr` for TripoSR, `hy3dgen` for Hunyuan3D-2) | RTX 4090 |
 
+Older source filenames identify the original reports. Some are no longer in this checkout.
+Use the linked evidence or search Git history for the filename before citing a result.
+
 Keep new measurements with their date and reproducible source. Distinguish opt-in settings, internal comparisons,
 quality checks and same-device external baselines. Update the owning scoreboard and link to it elsewhere.

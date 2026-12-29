@@ -5,6 +5,8 @@ so keep raw pairs with converted values. Autoregressive rows use ms/frame, lower
 Compare only the same GPU and deployment path. Warm unless stated. The July 25 Swarm sweep includes model load
 and predates some engine changes. Self-comparisons have no external baseline.
 
+Source filenames are [historical labels](README.md). Some reports have since been removed.
+
 ## One-shot / streaming TTS + STT + Music + VC + Fx
 
 | Model | Type | GPU | RTF (audio÷wall, higher=faster) | Baseline | Ratio | Date | Path | Source |
