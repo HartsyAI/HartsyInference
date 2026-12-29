@@ -1,4 +1,7 @@
+using System.Diagnostics;
 using HartsyInference.Core.Logging;
+using HartsyInference.Core.Memory.Host;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 
@@ -6,6 +9,61 @@ namespace HartsyInference.Engine.Services;
 
 public sealed partial class TextService
 {
+    /// <summary>The caller holds the slot and device gates with all leases drained. Only mapped CPU experts
+    /// are idle here. Leave the plan, claims, GPU cache and every admission reading untouched.</summary>
+    internal static void TrimIdleQwen4Pages(TextPlacement plan, long reserve, IEnumerable<Tensor> experts,
+        Func<long?> readRoom, CancellationToken cancel)
+    {
+        if (cancel.IsCancellationRequested || plan is not { Feasible: true, Mode: TextPlacementMode.Offload,
+            CpuExperts: true, StorageBacked: true, ExpertHostBudgetBytes: 0, Qwen4MappedRun: { } mapped, Devices.Count: 1 }
+            || !plan.Devices[0].StartsWith("cuda:", StringComparison.Ordinal)) return;
+        try
+        {
+            long target = checked(mapped.Window + reserve);
+            if (readRoom() is not long before || before >= target) return;
+            long start = Stopwatch.GetTimestamp();
+            IReadOnlyList<MappedFileRange> ranges = MappedFilePages.Of(experts);
+            long? room = readRoom();
+            long scanned = 0, exited = 0;
+            const long scanLimit = 8L << 30, trimLimit = 1L << 30;
+            int page = Environment.SystemPageSize;
+            foreach (MappedFileRange range in ranges)
+            {
+                // Shared boundary pages can contain unrelated weights or a mapping header.
+                long offset = checked(range.Offset + page - 1) / page * page;
+                long end = checked(range.Offset + range.Length);
+                while (end - offset >= page && Continue())
+                {
+                    long remaining = Math.Min(end - offset, Math.Min(scanLimit - scanned, trimLimit - exited));
+                    int pages = (int)Math.Min(MmapHandle.IdlePageBatch, remaining / page);
+                    if (!range.Mapping.TryTrimIdlePages(offset, pages, out long removed))
+                    {
+                        Logs.Debug("[TextService] Windows could not verify the idle expert page trim. Stopping.");
+                        room = readRoom();
+                        break;
+                    }
+                    exited += removed;
+                    offset += pages * page;
+                    scanned += pages * page;
+                    room = readRoom();
+                }
+                if (end - offset >= page || !Continue()) break;
+            }
+            string remaining = room is long after ? MemoryReservation.Size(after) : "unknown";
+            Logs.Debug($"[TextService] Idle Qwen4 scanned {MemoryReservation.Size(scanned)} of mapped experts. "
+                + $"{MemoryReservation.Size(exited)} left the working set. Host available {MemoryReservation.Size(before)} "
+                + $"to {remaining} in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms.");
+
+            bool Continue() => room < target && !cancel.IsCancellationRequested && exited < trimLimit
+                && scanned < scanLimit && Stopwatch.GetElapsedTime(start).TotalMilliseconds < 250;
+        }
+        catch (Exception ex)
+        {
+            // Idle cleanup must not replace a reply, cancellation or the original failure.
+            Logs.Debug($"[TextService] Skipped idle Qwen4 expert page trim: {ex.Message}");
+        }
+    }
+
     /// <summary>The slot lock prevents cache refills between measurement and admission. Keep the old ceiling if
     /// another claim wins that race, so the next request can refill the evicted experts.</summary>
     internal static MemoryReservation ReserveQwen4Run(TextDeviceSlot slot, TextPlacement loaded, TextPlacement run,

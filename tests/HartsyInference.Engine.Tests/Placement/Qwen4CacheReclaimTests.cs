@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends.Experts;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Moe.Residency;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Services;
@@ -26,6 +27,46 @@ public sealed class Qwen4CacheReclaimTests
 
     // Representative breakdown for the 3.67 GiB warm prefill with 3.46 GiB free on a 12 GiB card.
     private static TextService.Qwen4StageUsage Stage => new(1536 * MiB, 0, 0, Free, 174 * MiB);
+
+    [Fact]
+    public void IdleTrimOnlyEnumeratesExpertsUnderMeasuredHostPressure()
+    {
+        int enumerations = 0;
+        IEnumerable<Tensor> Experts()
+        {
+            enumerations++;
+            yield break;
+        }
+        TextPlacement plan = Loaded;
+        TextService.TrimIdleQwen4Pages(plan, MiB, Experts(), () => Window + MiB, default);
+        TextService.TrimIdleQwen4Pages(plan, MiB, Experts(), () => null, default);
+        TextService.TrimIdleQwen4Pages(plan, MiB, Experts(), () => 0, new CancellationToken(true));
+        Assert.Equal(0, enumerations);
+        TextService.TrimIdleQwen4Pages(plan, MiB, Experts(), () => Window, default);
+        Assert.Equal(1, enumerations);
+        Assert.Equal(Loaded.ExpertBudgetBytes, plan.ExpertBudgetBytes);
+        Assert.False(TextService.CheckQwen4Window(plan, Window, MiB, windows: false).Feasible);
+    }
+
+    [Fact]
+    public void IdleTrimSkipsOtherPlacementsAndToleratesProbeFailures()
+    {
+        int probes = 0;
+        long? Probe()
+        {
+            probes++;
+            throw new IOException("Host telemetry unavailable");
+        }
+        TextPlacement plan = Loaded;
+        TextService.TrimIdleQwen4Pages(plan with { Qwen4MappedRun = null }, 0, [], Probe, default);
+        TextService.TrimIdleQwen4Pages(plan with { Devices = ["cuda:0", "cuda:1"] }, 0, [], Probe, default);
+        TextService.TrimIdleQwen4Pages(plan with { Devices = ["vulkan:0"] }, 0, [], Probe, default);
+        TextService.TrimIdleQwen4Pages(plan with { ExpertHostBudgetBytes = MiB }, 0, [], Probe, default);
+        TextService.TrimIdleQwen4Pages(plan with { CpuExperts = false }, 0, [], Probe, default);
+        Assert.Equal(0, probes);
+        TextService.TrimIdleQwen4Pages(plan, 0, [], Probe, default);
+        Assert.Equal(1, probes);
+    }
 
     [Fact]
     public void WarmTurnReclaimsOnlyAnAutomaticCacheAndRetainsTheFullRequestAndReserve()

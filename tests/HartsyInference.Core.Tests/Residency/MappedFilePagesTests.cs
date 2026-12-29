@@ -1,12 +1,12 @@
+using System.Runtime.InteropServices;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using Xunit;
 
 namespace HartsyInference.Core.Tests.Residency;
 
-/// <summary>The file ranges of borrowed mapped tensors, and dropping their pages: merged per mapping, owned tensors skipped, the mapping still
-/// reads the file's bytes afterwards (a real drop and re-fault on Linux), nothing dropped elsewhere.</summary>
-public sealed unsafe class MappedFilePagesTests : IDisposable
+/// <summary>Borrowed file ranges remain readable after Linux page advice or Windows idle working-set trimming.</summary>
+public sealed unsafe partial class MappedFilePagesTests : IDisposable
 {
     private const int FileBytes = 5 * 4096 + 777;
     private readonly string _path = Path.Combine(Path.GetTempPath(), $"mapped-pages-{Guid.NewGuid():N}.bin");
@@ -55,6 +55,60 @@ public sealed unsafe class MappedFilePagesTests : IDisposable
         Assert.Equal(OperatingSystem.IsLinux() ? 2 * page : 0, handle.DropPages(page - 1, 3 * page));
         Assert.Throws<ArgumentOutOfRangeException>(() => handle.DropPages(0, FileBytes + 1));
     }
+
+    [Fact]
+    public void IdleTrimRequiresResidentReadOnlyFilePagesWithoutLocks()
+    {
+        const uint valid = 1, oneUser = 2, readOnly = 2 << 4, shareable = 1 << 15;
+        const uint ordinary = valid | oneUser | readOnly | shareable;
+        Assert.True(MmapHandle.CanTrimIdlePage(ordinary));
+        Assert.False(MmapHandle.CanTrimIdlePage(ordinary & ~valid));
+        Assert.True(MmapHandle.CanTrimIdlePage(ordinary | (7u << 1)));
+        Assert.False(MmapHandle.CanTrimIdlePage(ordinary & ~shareable));
+        Assert.False(MmapHandle.CanTrimIdlePage(valid | oneUser | shareable | (4 << 4)));
+        Assert.False(MmapHandle.CanTrimIdlePage(ordinary | (1u << 22))); // Locked
+        Assert.False(MmapHandle.CanTrimIdlePage(ordinary | (1u << 23))); // LargePage
+        Assert.False(MmapHandle.CanTrimIdlePage(ordinary | (1u << 31))); // Bad
+    }
+
+    [Fact]
+    public void IdleTrimRejectsPartialOversizedAndDisposedRanges()
+    {
+        using MmapHandle mapping = MmapHandle.OpenRead(_path);
+        Assert.False(mapping.TryTrimIdlePages(1, 1, out _));
+        Assert.False(mapping.TryTrimIdlePages(0, MmapHandle.IdlePageBatch + 1, out _));
+        Assert.False(mapping.TryTrimIdlePages(0, FileBytes / Environment.SystemPageSize + 1, out _));
+        mapping.Dispose();
+        Assert.False(mapping.TryTrimIdlePages(0, 1, out long exited));
+        Assert.Equal(0, exited);
+    }
+
+    [Fact]
+    public void WindowsIdleTrimLeavesALockedPageAloneAndTheFileReadable()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using MmapHandle mapping = MmapHandle.OpenRead(_path);
+        int page = Environment.SystemPageSize;
+        nint middle = (nint)mapping.PointerAt(2 * page);
+        Assert.NotEqual(0, VirtualLock(middle, (nuint)page));
+        try
+        {
+            Assert.Equal(_bytes, new ReadOnlySpan<byte>(mapping.BasePointer, FileBytes).ToArray());
+            Assert.True(mapping.TryTrimIdlePages(page, 3, out long exited));
+            Assert.InRange(exited, (long)page, 2L * page);
+            Assert.Equal(_bytes, new ReadOnlySpan<byte>(mapping.BasePointer, FileBytes).ToArray());
+        }
+        finally
+        {
+            Assert.NotEqual(0, VirtualUnlock(middle, (nuint)page));
+        }
+    }
+
+    [LibraryImport("kernel32.dll")]
+    private static partial int VirtualLock(nint address, nuint length);
+
+    [LibraryImport("kernel32.dll")]
+    private static partial int VirtualUnlock(nint address, nuint length);
 
     public void Dispose() => File.Delete(_path);
 
