@@ -29,9 +29,9 @@ internal readonly record struct DecisionCheckpointFile(VisionCheckpointStamp? St
             if (ClefDecisionPipeline.IsQwen4Release(path))
             {
                 files.Add(Read(Path.Combine(path, "tiktoken.model")));
-                files.Add(Read(Path.Combine(path, "tokenizer_config.json")));
+                files.Add(Read(Path.Combine(path, "tokenizer_config.json"), contract: true));
                 string index = Path.Combine(path, "model.safetensors.index.json");
-                files.Add(Read(index));
+                files.Add(Read(index, contract: true));
                 // With no index, Qwen4 builds the map from every safetensors header in the directory.
                 IEnumerable<string> shards = File.Exists(index)
                     ? Qwen4ReferenceModel.ReadWeightMap(path).Values.Distinct(StringComparer.Ordinal)

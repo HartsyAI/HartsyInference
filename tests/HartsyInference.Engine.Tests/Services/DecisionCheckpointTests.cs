@@ -1,8 +1,10 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Decision;
 using HartsyInference.Tests;
+using HartsyInference.Tests.Shared;
 
 namespace HartsyInference.Engine.Tests.Services;
 
@@ -124,6 +126,54 @@ public sealed class DecisionCheckpointTests : IDisposable
         await service.DecideAsync(spec, "{}");
         Assert.Equal(1, original.Disposals);
         Assert.Equal(1, replacement.Scores);
+    }
+
+    [Fact]
+    public async Task RemovedReleaseNeverFallsBackToItsParent()
+    {
+        NemotronTinyRelease.Write(_dir);
+        string nested = Directory.CreateDirectory(PathOf("nested")).FullName;
+        NemotronTinyRelease.Write(nested);
+        ModelSpec spec = Spec with { LocalPath = nested };
+        using InferenceEngine engine = new("cpu");
+        const string request = """{"state":"s","questions":{"q":{"type":"noul","instructions":"i"}}}""";
+        string answer = await engine.Decisions.DecideAsync(Spec, request);
+        Assert.Equal(answer, await engine.Decisions.DecideAsync(spec, request));
+        // Dispose the mapping first on Windows, which otherwise denies deletion of a mapped file.
+        if (OperatingSystem.IsWindows()) engine.FreeMemory();
+        Directory.Delete(nested, recursive: true);
+        for (int attempt = 0; attempt < 2; attempt++)
+            await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Decisions.DecideAsync(spec, request));
+        Assert.Equal(answer, await engine.Decisions.DecideAsync(Spec, request));
+    }
+
+    [Fact]
+    public async Task Clef2RebindingSameShardNamesWithOriginalMetadataForcesReload()
+    {
+        File.WriteAllText(PathOf("config.json"), """{"model_type":"qwen4_moe"}""");
+        string index = PathOf("model.safetensors.index.json");
+        string tokens = PathOf("tokenizer_config.json");
+        File.WriteAllText(index, """{"weight_map":{"w1":"a.safetensors","w2":"b.safetensors"}}""");
+        File.WriteAllText(tokens, """{"token":"a"}""");
+        using InferenceEngine engine = new("cpu");
+        DecisionService service = (DecisionService)engine.Decisions;
+        int opens = 0;
+        service.Opener = (_, _) =>
+        {
+            opens++;
+            return new Probe();
+        };
+        await service.DecideAsync(Spec, "{}");
+        DateTime stamp = File.GetLastWriteTimeUtc(index);
+        File.WriteAllText(index, """{"weight_map":{"w1":"b.safetensors","w2":"a.safetensors"}}""");
+        File.SetLastWriteTimeUtc(index, stamp);
+        await service.DecideAsync(Spec, "{}");
+        Assert.Equal(2, opens);
+        stamp = File.GetLastWriteTimeUtc(tokens);
+        File.WriteAllText(tokens, """{"token":"b"}""");
+        File.SetLastWriteTimeUtc(tokens, stamp);
+        await service.DecideAsync(Spec, "{}");
+        Assert.Equal(3, opens);
     }
 
     [Fact]

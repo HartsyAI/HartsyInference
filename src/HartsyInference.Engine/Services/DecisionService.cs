@@ -50,7 +50,7 @@ public sealed class DecisionService : IDecisionService, IDisposable
             _engine.CheckDecisionAdmission();
             cancel.ThrowIfCancellationRequested();
             // Keep a removed release at its original key. It must not fall back to a model in its parent.
-            string dir = Directory.Exists(path) || IsGguf(path) || _models.ContainsKey(path) ? path : Path.GetDirectoryName(path)!;
+            string dir = File.Exists(path) && !IsGguf(path) ? Path.GetDirectoryName(path)! : path;
             MemoryPolicy? policy = _engine.MemoryPolicy is null ? null : _engine.ResolvePrimaryMemory(null);
             IBackend backend = _engine.Backend;
             if (policy is not null)
