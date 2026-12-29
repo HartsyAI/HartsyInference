@@ -12,6 +12,7 @@ public sealed class Mistral5TextDecoder : IDisposable
     private readonly Mistral5Config _config;
     private readonly List<IDisposable> _owned = [];
     private readonly Mistral5DecoderBlock[] _blocks;
+    private readonly Mistral5ExpertWindow? _expertWindow;
     private readonly Mistral5WideResidual _readout;
     private readonly Tensor _embedding, _head, _norm;
     private readonly int _capacity, _maxChunk;
@@ -48,6 +49,8 @@ public sealed class Mistral5TextDecoder : IDisposable
             Tensor gamma = Read(checkpoint, "norm.weight", new TensorShape(_config.HiddenSize));
             _norm = Own(gamma.CastTo(DType.F32));
             _readout = Mistral5WideResidual.LoadReadout(checkpoint, "wide_residual_readout.read_logit");
+            if (checkpoint.UseExpertWindow)
+                _expertWindow = Own(new Mistral5ExpertWindow(_config));
             for (int i = 0; i < _blocks.Length; i++)
             {
                 cancel.ThrowIfCancellationRequested();
@@ -96,7 +99,7 @@ public sealed class Mistral5TextDecoder : IDisposable
             foreach (Mistral5DecoderBlock block in _blocks)
             {
                 cancel.ThrowIfCancellationRequested();
-                block.Forward(streams);
+                block.Forward(streams, _expertWindow);
             }
 
             using Tensor scratch = new(rows, DType.F32);
