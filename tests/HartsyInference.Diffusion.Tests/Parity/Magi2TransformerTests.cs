@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Magi2;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
 using Xunit.Abstractions;
@@ -37,7 +38,13 @@ public sealed class Magi2TransformerTests(ITestOutputHelper log)
 
     [Magi2Fact("MAGI2_TRANSFORMER_REFERENCE")]
     [Trait("Category", "Integration")]
-    public void AllBlocksAndBothModalities()
+    public void AllBlocksAndBothModalities() => Compare(isolated: false);
+
+    [Magi2Fact("MAGI2_TRANSFORMER_REFERENCE")]
+    [Trait("Category", "Integration")]
+    public void EachBlockFromReferenceInput() => Compare(isolated: true);
+
+    private void Compare(bool isolated)
     {
         string path = Environment.GetEnvironmentVariable("MAGI2_W4A8")!;
         string reference = Environment.GetEnvironmentVariable("MAGI2_TRANSFORMER_REFERENCE")!;
@@ -57,7 +64,28 @@ public sealed class Magi2TransformerTests(ITestOutputHelper log)
             Assert.True(stages.Add(key));
             using Tensor stored = expected.ReadTensor(key);
             using Tensor target = stored.CastTo(DType.F32);
-            Magi2Parity.Check(log, key, value, target, key == "embedded" ? 0.001 : 0.05, double.MaxValue);
+            Magi2Parity.Check(log, key, value, target, key == "embedded" ? 0.001 : isolated ? 0.01 : 0.05, double.MaxValue);
+        }
+        if (isolated)
+        {
+            // Re-start each complete block from PyTorch's previous residual. This isolates a bad block
+            // from upstream changes in the selected experts. The continuous test never resets a residual.
+            using Tensor cos = new(new TensorShape(3, 96), DType.F32);
+            using Tensor sin = new(cos.Shape, DType.F32);
+            Magi2Transformer.BuildRope(coords, [1, 2, 0], cos, sin);
+            using TensorReadAhead<Magi2ExpertRead> reader = new(static request => request.Load());
+            using Magi2Residency residency = new(backend, 2 * Magi2Residency.ExpertBytes);
+            for (int i = 0; i < 40; i++)
+            {
+                using Tensor input = expected.ReadTensor(i == 0 ? "embedded" : $"layer.{i - 1}");
+                using Tensor residual = input.CastTo(DType.F32);
+                using Tensor scratch = new(residual.Shape, DType.F32);
+                Magi2Block block = new(source, i, true, backend, [1, 1, 1], residency);
+                block.Forward(residual, scratch, cos, sin, default, reader, Check);
+            }
+            Assert.Equal(80, stages.Count);
+            Assert.Equal(0, source.MappedShardCount);
+            return;
         }
         model.Forward(backend, output, latents, text, coords, [2, 0, 1], time, 3,
             readAheadBytes: Magi2ExpertLayer.ReadAheadBytes, observe: Check);

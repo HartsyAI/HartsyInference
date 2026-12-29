@@ -37,11 +37,9 @@ internal sealed class Magi2Transformer(ShardedSafeTensorSet source, bool packed,
             Check(text, sizes[2] + count - valid, 5120);
         }
         backend.OffloadActivation(coords);
-        float[] positions = Positions(coords.AsReadOnlySpan<float>(), order);
         using Tensor cos = new(new TensorShape(valid, 96), DType.F32);
         using Tensor sin = new(cos.Shape, DType.F32);
-        MultiAxisRopeTables.BuildRows(Frequencies, positions, valid, RopeAngleOrder.MultiplyByInverse,
-            RopeTableLayout.RotateHalf, 96, RopeTablePadding.Identity, cos.AsSpan<float>(), sin.AsSpan<float>());
+        BuildRope(coords, order, cos, sin);
         using Tensor states = new(new TensorShape(valid, Streams, Width), DType.F32);
         using Tensor scratch = new(states.Shape, DType.F32);
         using Tensor flat = states.Reshape(new TensorShape(valid, Channels));
@@ -88,6 +86,13 @@ internal sealed class Magi2Transformer(ShardedSafeTensorSet source, bool packed,
         for (int i = 0; i < valid; i++)
             order[cursor[modality[i]]++] = i;
         return order;
+    }
+
+    internal static void BuildRope(Tensor coords, int[] order, Tensor cos, Tensor sin)
+    {
+        float[] positions = Positions(coords.AsReadOnlySpan<float>(), order);
+        MultiAxisRopeTables.BuildRows(Frequencies, positions, order.Length, RopeAngleOrder.MultiplyByInverse,
+            RopeTableLayout.RotateHalf, 96, RopeTablePadding.Identity, cos.AsSpan<float>(), sin.AsSpan<float>());
     }
 
     internal static float[] Positions(ReadOnlySpan<float> coords, int[] order)
