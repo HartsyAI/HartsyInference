@@ -34,10 +34,11 @@ public sealed class GenerationEvidenceTests : IDisposable
     [Fact]
     public void BothForcedAndTopLogProbabilitiesMustMeetTheDeclaredLimit()
     {
-        Pair("text.tsv", Encoding.UTF8.GetBytes(Scores), Encoding.UTF8.GetBytes(Header + "0\t42\t-0.3\t42\t-0.25\n"));
+        Pair("text.tsv", Encoding.UTF8.GetBytes(Header + "0\t42\t-3\t99\t-0.25\n"),
+            Encoding.UTF8.GetBytes(Header + "0\t42\t-3.05\t99\t-0.25\n"));
         Assert.Equal(0, Compare("text.tsv", "--logprob-tol", "0.1"));
         Assert.NotEqual(0, Compare("text.tsv", "--logprob-tol", "0.01"));
-        File.WriteAllText(Path.Combine(_candidate, "text.tsv"), Header + "0\t42\t-0.25\t42\t-0.2\n");
+        File.WriteAllText(Path.Combine(_candidate, "text.tsv"), Header + "0\t42\t-3\t99\t-0.2\n");
         Record(_candidate, CandidateCommit);
         Assert.NotEqual(0, Compare("text.tsv", "--logprob-tol", "0.01"));
     }
@@ -49,6 +50,9 @@ public sealed class GenerationEvidenceTests : IDisposable
     [InlineData(Header + "0\t42\tNaN\t42\t-0.25\n")]
     [InlineData(Header + "0\t-1\t-0.25\t42\t-0.25\n")]
     [InlineData(Header + "0\t42\t-0.25\t42\tInfinity\n")]
+    [InlineData(Header + "0\t42\t0.25\t42\t0.25\n")]
+    [InlineData(Header + "0\t42\t-0.1\t99\t-0.25\n")]
+    [InlineData(Header + "0\t42\t-0.5\t42\t-0.25\n")]
     public void MatchingInvalidScoresCannotPass(string payload)
     {
         Pair("text.tsv", Encoding.UTF8.GetBytes(payload));
@@ -162,6 +166,20 @@ public sealed class GenerationEvidenceTests : IDisposable
     }
 
     [Fact]
+    public void ExactComparisonKeepsDoublePrecision()
+    {
+        using Tensor tensor = new(new TensorShape(1), DType.F64);
+        Dictionary<string, Tensor> weights = new() { ["value"] = tensor };
+        tensor.AsSpan<double>()[0] = 1d;
+        SafeTensorsWriter.Save(Path.Combine(_baseline, "layer.safetensors"), weights);
+        tensor.AsSpan<double>()[0] = 1.0000000001d;
+        SafeTensorsWriter.Save(Path.Combine(_candidate, "layer.safetensors"), weights);
+        RecordBoth();
+        Assert.Equal(0, Compare("layer.safetensors"));
+        Assert.NotEqual(0, Compare("layer.safetensors", "--max-abs", "0", "--max-rel", "0"));
+    }
+
+    [Fact]
     public void DiscreteTensorValuesAreExactEvenBeyondFloatPrecision()
     {
         using Tensor tensor = new(new TensorShape(1), DType.I32);
@@ -175,6 +193,15 @@ public sealed class GenerationEvidenceTests : IDisposable
         SafeTensorsWriter.Save(Path.Combine(_candidate, "ids.safetensors"), weights);
         Record(_candidate, CandidateCommit);
         Assert.NotEqual(0, Compare("ids.safetensors", "--max-abs", "10"));
+    }
+
+    [Fact]
+    public void MatchingTruncatedWavesCannotBeZeroPaddedToAgreement()
+    {
+        using MemoryStream wave = new();
+        WavFile.WriteMono16(wave, [0.25f, 0.5f], 16000);
+        Pair("clip.wav", wave.ToArray()[..^2]);
+        Assert.NotEqual(0, Compare("clip.wav"));
     }
 
     [Fact]

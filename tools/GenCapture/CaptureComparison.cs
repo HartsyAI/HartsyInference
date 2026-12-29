@@ -1,4 +1,6 @@
+using System.Buffers.Binary;
 using System.Globalization;
+using System.Numerics;
 using HartsyInference.Audio.Io;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -91,14 +93,14 @@ internal static class CaptureComparison
                 continue;
             }
             if (eb.Shape.ElementCount > int.MaxValue) return (false, $"{name} exceeds the float comparison limit");
-            using Tensor? fb = eb.DType == DType.F32 ? null : eb.CastTo(DType.F32);
-            using Tensor? fc = ec.DType == DType.F32 ? null : ec.CastTo(DType.F32);
-            ReadOnlySpan<float> left = (fb ?? eb).AsReadOnlySpan<float>(), right = (fc ?? ec).AsReadOnlySpan<float>();
-            (double a, double r, string? bad) = Diff(left, right);
+            bool widen = eb.DType != DType.F32 && eb.DType != DType.F64;
+            using Tensor? fb = widen ? eb.CastTo(DType.F32) : null;
+            using Tensor? fc = widen ? ec.CastTo(DType.F32) : null;
+            (double a, double r, string? bad) = eb.DType == DType.F64
+                ? Diff(eb.AsReadOnlySpan<double>(), ec.AsReadOnlySpan<double>(), ref baseSignal, ref candidateSignal)
+                : Diff((fb ?? eb).AsReadOnlySpan<float>(), (fc ?? ec).AsReadOnlySpan<float>(), ref baseSignal, ref candidateSignal);
             if (bad is not null) return (false, $"{name} {bad}");
             if (a > maxAbs && r > maxRel) return (false, $"{name} maxAbs {a:E2} maxRel {r:E2}");
-            baseSignal |= left.ContainsAnyExcept(0f);
-            candidateSignal |= right.ContainsAnyExcept(0f);
             worstAbs = Math.Max(worstAbs, a);
             worstRel = Math.Max(worstRel, r);
         }
@@ -112,23 +114,27 @@ internal static class CaptureComparison
         if (bb.Length != cb.Length) return (false, $"length {cb.Length} vs {bb.Length} bytes");
         if (bb.Length == 0 || bb.Length % sizeof(float) != 0) return (false, $"invalid F32 payload of {bb.Length} bytes");
         ReadOnlySpan<float> left = MemoryMarshal.Cast<byte, float>(bb), right = MemoryMarshal.Cast<byte, float>(cb);
-        if (primary && (!left.ContainsAnyExcept(0f) || !right.ContainsAnyExcept(0f))) return (false, "all-zero F32 output");
-        (double a, double r, string? bad) = Diff(left, right);
+        bool baseSignal = false, candidateSignal = false;
+        (double a, double r, string? bad) = Diff(left, right, ref baseSignal, ref candidateSignal);
         if (bad is not null) return (false, bad);
+        if (primary && !(baseSignal && candidateSignal)) return (false, "all-zero F32 output");
         return (a <= maxAbs || r <= maxRel, $"{left.Length} floats, maxAbs {a:E2} maxRel {r:E2}");
     }
 
-    private static (double, double, string?) Diff(ReadOnlySpan<float> e, ReadOnlySpan<float> a)
+    private static (double, double, string?) Diff<T>(ReadOnlySpan<T> e, ReadOnlySpan<T> a,
+        ref bool baseSignal, ref bool candidateSignal) where T : IFloatingPointIeee754<T>
     {
         double maxAbs = 0, maxRel = 0;
         for (int i = 0; i < e.Length; i++)
         {
-            float ev = e[i], av = a[i];
-            if (!float.IsFinite(av) || !float.IsFinite(ev))
+            double ev = double.CreateChecked(e[i]), av = double.CreateChecked(a[i]);
+            if (!double.IsFinite(av) || !double.IsFinite(ev))
                 return (double.NaN, double.NaN, $"non-finite value at [{i}]: {av} vs {ev}");
-            double d = Math.Abs((double)av - ev);
+            baseSignal |= ev != 0;
+            candidateSignal |= av != 0;
+            double d = Math.Abs(av - ev);
             maxAbs = Math.Max(maxAbs, d);
-            maxRel = Math.Max(maxRel, d / Math.Max(Math.Abs((double)ev), 1e-6));
+            maxRel = Math.Max(maxRel, d / Math.Max(Math.Abs(ev), 1e-6));
         }
         return (maxAbs, maxRel, null);
     }
@@ -155,7 +161,7 @@ internal static class CaptureComparison
 
     private static (bool, string) CompareWav(string b, string c, int lsb, bool primary)
     {
-        WavFile.DecodedAudio ab = WavFile.Read(b), ac = WavFile.Read(c);
+        WavFile.DecodedAudio ab = ReadWave(b), ac = ReadWave(c);
         if (ab.Length == 0 || ab.Channels.Length == 0) return (false, "no audio samples");
         if (ab.SampleRate != ac.SampleRate || ab.Channels.Length != ac.Channels.Length || ab.Length != ac.Length)
             return (false, $"format {ac.SampleRate}Hz x{ac.Channels.Length} {ac.Length} samples vs "
@@ -175,6 +181,37 @@ internal static class CaptureComparison
         }
         if (primary && !(baseSignal && candidateSignal)) return (false, "silent audio");
         return (worst <= lsb, $"{ab.Length} samples, max {worst:F2} LSB (16-bit)");
+    }
+
+    private static WavFile.DecodedAudio ReadWave(string path)
+    {
+        // WavFile.Read permits an early EOF, zero-filling the missing audio. Require a complete RIFF capture.
+        using FileStream stream = File.OpenRead(path);
+        Span<byte> header = stackalloc byte[12];
+        stream.ReadExactly(header);
+        if (BinaryPrimitives.ReadUInt32LittleEndian(header[4..]) != stream.Length - 8)
+            throw new InvalidDataException($"Incomplete WAV in {path}.");
+        int blockAlign = 0;
+        while (stream.Position < stream.Length)
+        {
+            stream.ReadExactly(header[..8]);
+            uint size = BinaryPrimitives.ReadUInt32LittleEndian(header[4..]);
+            long next = stream.Position + size + (size & 1);
+            if (next > stream.Length) throw new InvalidDataException($"Truncated WAV chunk in {path}.");
+            if (header[..4].SequenceEqual("fmt "u8) && size >= 16)
+            {
+                stream.Seek(12, SeekOrigin.Current);
+                stream.ReadExactly(header[..2]);
+                blockAlign = BinaryPrimitives.ReadUInt16LittleEndian(header);
+            }
+            else if (header[..4].SequenceEqual("data"u8) && (blockAlign == 0 || size % blockAlign != 0))
+            {
+                throw new InvalidDataException($"Incomplete WAV frame in {path}.");
+            }
+            stream.Position = next;
+        }
+        stream.Position = 0;
+        return WavFile.Read(stream);
     }
 
     private static (bool, string) CompareScores(string b, string c, double tol, bool primary)
@@ -211,7 +248,8 @@ internal static class CaptureComparison
             && int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out id)
             && int.TryParse(fields[3], NumberStyles.None, CultureInfo.InvariantCulture, out top)
             && double.TryParse(fields[2], NumberStyles.Float, CultureInfo.InvariantCulture, out score) && double.IsFinite(score)
-            && double.TryParse(fields[4], NumberStyles.Float, CultureInfo.InvariantCulture, out best) && double.IsFinite(best);
+            && double.TryParse(fields[4], NumberStyles.Float, CultureInfo.InvariantCulture, out best) && double.IsFinite(best)
+            && score <= best && best <= 0 && (id != top || score == best);
     }
 
     private static (bool, string) CompareHash(string b, string c)
