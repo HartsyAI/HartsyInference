@@ -128,7 +128,6 @@ public sealed class CpuReplacementTests
         PagedKvPool oldPool = Assert.IsType<PagedKvPool>(slot.SchedulerPool);
         failed.BeforeRemoveHeadForTests = () => throw new InvalidOperationException("injected admission loop failure");
         await Assert.ThrowsAsync<SchedulerStoppedException>(() => service.GenerateAsync(spec, work).WaitAsync(TimeSpan.FromSeconds(10)));
-        Assert.True(SpinWait.SpinUntil(() => !failed.IsLoopAlive, TimeSpan.FromSeconds(10)));
 
         DeploymentCapacity unavailable = new(DeploymentState.Degraded, 0, 0, 0, null, null);
         Assert.Equal(unavailable, service.Capacity(deployment.DeploymentId));
@@ -141,6 +140,7 @@ public sealed class CpuReplacementTests
         TextResult after = await service.GenerateAsync(spec, work).WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(before.Text, after.Text);
         Assert.Equal(before.CompletionTokens, after.CompletionTokens);
+        Assert.False(failed.IsLoopAlive);
         Assert.NotSame(failed, slot.Scheduler);
         Assert.True(slot.Scheduler!.IsLoopAlive);
         Assert.Throws<ObjectDisposedException>(() => oldPool.AllocatePage());
