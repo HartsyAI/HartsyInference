@@ -1,4 +1,4 @@
-"""Independent CPU reference for the MAGI-2 expert parity test. Reads only layer 2, head 15, expert 255."""
+"""Independent CPU reference for the MAGI-2 expert parity test. Reads only layer 2, head 15."""
 
 import argparse
 import json
@@ -9,7 +9,7 @@ import torch
 from safetensors.torch import save_file
 
 
-def decode(stream, index, base, projection):
+def decode(stream, index, base, projection, expert):
     def read(suffix):
         entry = index[f"block.layers.2.mlp.moe_mlp.{projection}.{suffix}"]
         start, end = entry["data_offsets"]
@@ -17,7 +17,9 @@ def decode(stream, index, base, projection):
         if suffix != "weight_codebook":
             if shape[0] != 4096 or (end - start) % 4096:
                 raise ValueError(f"Invalid expert bank for {suffix}")
-            start = end - (end - start) // 4096
+            stride = (end - start) // 4096
+            start += (15 * 256 + expert) * stride
+            end = start + stride
             shape = shape[1:]
         stream.seek(base + start)
         dtype = {"F32": torch.float32, "I8": torch.int8, "F8_E4M3": torch.float8_e4m3fn}[entry["dtype"]]
@@ -40,6 +42,13 @@ def decode(stream, index, base, projection):
     return dense
 
 
+def project(inputs, matrices):
+    gate, up = (inputs @ matrices["W_gate_up"].T).float().chunk(2, dim=1)
+    gate = gate.clamp(max=7)
+    hidden = gate * torch.sigmoid(1.702 * gate) * (up.clamp(-7, 7) + 1)
+    return hidden.bfloat16() @ matrices["W_down"].T
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
@@ -47,19 +56,39 @@ def main():
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError(args.output)
+    generator = torch.Generator().manual_seed(42)
+    inputs = torch.randn(4, 512, generator=generator).bfloat16()
     with args.checkpoint.open("rb") as stream:
         size, = struct.unpack("<Q", stream.read(8))
         if not 0 < size <= 100_000_000:
             raise ValueError("Invalid safetensors header length")
         index = json.loads(stream.read(size))
-        result = {key: decode(stream, index, size + 8, key) for key in ("W_gate_up", "W_down")}
-    generator = torch.Generator().manual_seed(42)
-    inputs = torch.randn(4, 512, generator=generator).bfloat16()
-    gate, up = (inputs @ result["W_gate_up"].T).float().chunk(2, dim=1)
-    gate = gate.clamp(max=7)
-    hidden = gate * torch.sigmoid(1.702 * gate) * (up.clamp(-7, 7) + 1)
-    result["input"] = inputs
-    result["output"] = hidden.bfloat16() @ result["W_down"].T
+
+        def expert_weights(expert):
+            return {key: decode(stream, index, size + 8, key, expert) for key in ("W_gate_up", "W_down")}
+
+        def router(suffix):
+            entry = index["block.layers.2.mlp.moe_mlp.router." + suffix]
+            start, end = entry["data_offsets"]
+            length = (end - start) // 16
+            stream.seek(size + 8 + end - length)
+            return torch.frombuffer(bytearray(stream.read(length)), dtype=torch.float32)
+
+        result = expert_weights(255)
+        result["input"] = inputs
+        result["output"] = project(inputs, result)
+        rows = inputs[:2]
+        scores = (rows.float() @ router("weight").reshape(256, 512).T).sigmoid()
+        ids = (scores + router("expert_bias")).topk(8).indices
+        weights = torch.nn.functional.normalize(scores.gather(1, ids), p=1, dim=1, eps=1e-12) * 5.16
+        combined = torch.zeros_like(rows, dtype=torch.float32)
+        for expert in ids.unique(sorted=True).tolist():
+            tokens, slots = torch.where(ids == expert)
+            projected = project(rows[tokens], expert_weights(expert))
+            combined.index_add_(0, tokens, projected.float() * weights[tokens, slots, None])
+        result["ids"] = ids.int()
+        result["weights"] = weights
+        result["combined"] = combined.bfloat16()
     save_file(result, str(args.output))
 
 

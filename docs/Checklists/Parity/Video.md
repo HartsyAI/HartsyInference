@@ -29,6 +29,14 @@ asymmetrically clamped SwiGLU and down projection with BF16 rounding between sta
 21 of 2,048 output values differed. Maximum absolute error 0.001953125 and relative L2 0.00016847
 passed the 0.025 and 0.01 limits. This measures the selected expert before routing and mixing.
 
+### MAGI-2 routed head
+
+2026-12-29, same W4A8 checkpoint and CPU reference command. Layer 2, head 15, first two saved
+rows. All 16 expert ids matched, including the shared selection of expert 134. Maximum absolute
+weight error was 5.961e-8 (limit 1e-5). Combining 15 distinct experts yielded 35 of 1,024 values
+different, max absolute error 0.015625 and relative L2 0.00074682 (limits 0.025 and 0.01).
+The input consists of saved random BF16 rows. This check starts after the split projection.
+
 ## PixRenderer streaming
 
 partial

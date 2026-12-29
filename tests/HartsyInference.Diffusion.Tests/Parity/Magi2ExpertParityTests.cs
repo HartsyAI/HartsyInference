@@ -45,6 +45,37 @@ public sealed class Magi2ExpertParityTests(ITestOutputHelper output)
         Assert.Equal(0, source.MappedShardCount);
     }
 
+    [Magi2Fact]
+    public void RoutingHeadMatchesReference()
+    {
+        string path = Environment.GetEnvironmentVariable("MAGI2_W4A8")!;
+        string reference = Environment.GetEnvironmentVariable("MAGI2_REFERENCE")!;
+        using ShardedSafeTensorSet source = ShardedSafeTensorSet.OpenFiles([path],
+            new ShardSetOptions { PreadOnlyShards = [Path.GetFileName(path)] });
+        using ShardedSafeTensorSet expected = ShardedSafeTensorSet.OpenFiles([reference]);
+        using CpuBackend backend = new();
+        Magi2RoutedHead head = new(source, 2, 15, packed: true);
+        using Tensor inputs = expected.ReadTensor("input");
+        using Tensor rows = inputs.SliceRows(0, 2);
+        using Tensor wide = rows.CastTo(DType.F32);
+        using Tensor ids = new(new TensorShape(2, 8), DType.I32);
+        using Tensor scores = new(ids.Shape, DType.F32);
+        using Tensor targetIds = expected.ReadTensor("ids");
+        using Tensor targetScores = expected.ReadTensor("weights");
+        head.Route(backend, ids, scores, wide);
+        Assert.Equal(targetIds.AsReadOnlySpan<int>().ToArray(), ids.AsReadOnlySpan<int>().ToArray());
+        float max = 0;
+        for (int i = 0; i < 16; i++)
+            max = Math.Max(max, Math.Abs(scores.AsReadOnlySpan<float>()[i] - targetScores.AsReadOnlySpan<float>()[i]));
+        output.WriteLine($"Maximum route weight error {max:G8}.");
+        Assert.InRange(max, 0f, 1e-5f);
+        using Tensor actual = new(rows.Shape, DType.BF16);
+        using Tensor target = expected.ReadTensor("combined");
+        head.Forward(backend, actual, rows);
+        AssertClose("combined", actual, target, 0.01, 0.025);
+        Assert.Equal(0, source.MappedShardCount);
+    }
+
     private void Compare(string name, Magi2ExpertMatrix matrix, ShardedSafeTensorSet expected)
     {
         using Tensor actual = matrix.ReadBf16(15, 255);
