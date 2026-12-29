@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Experts;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
@@ -211,6 +212,8 @@ public sealed partial class TextService
         TextPlacement loaded, TextRequest request, bool preview, List<MemoryClaim> claims, bool requireLive = false)
     {
         if (loaded.Mode == TextPlacementMode.Cpu) return loaded;
+        if (loaded.Qwen4MappedRun.HasValue && (!EngineKnobs.Qwen4DeviceNgramRows.Value || request.SpeculativeDecode == true))
+            return loaded with { Feasible = false, Reason = "The mapped Qwen4 plan requires device n-gram rows and no draft model." };
         // An unsupported prefetch request still needs a new snapshot, even without a hard VRAM cap.
         if (loaded.Qwen4MappedRun is null && request.Memory?.ConstrainsVram != true && !(preview && requireLive)) return loaded;
         TextPlacement run = Qwen4ReuseContextForAdmission(loaded, request, ssm.Tokenizer, ssm.Template,
@@ -240,7 +243,7 @@ public sealed partial class TextService
                 if (cache.BudgetBytes > HostOnlyExpertCacheBytes) growth = Math.Max(0, cache.BudgetBytes - cache.ResidentBytes);
             }
             stages.Add(new(required, held, growth, MemoryReservation.Available(run.Devices[i], room[i]),
-                model.Trunk.PendingParameterBytes(first, end)));
+                run.Qwen4MappedRun.HasValue ? model.Trunk.PendingDenseBytes(first, end) : model.Trunk.PendingParameterBytes(first, end)));
         }
         long? commit = HostMemoryInfo.AvailableCommitBytes();
         run = ForecastQwen4Run(run, stages, request.Memory?.VramReserveBytes ?? 0, MemoryReservation.Available("commit", commit));

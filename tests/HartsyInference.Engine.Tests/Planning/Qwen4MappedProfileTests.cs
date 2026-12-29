@@ -64,6 +64,7 @@ public sealed class Qwen4MappedProfileTests
         AssertResident(tensors.Skip(1), metadata);
         AssertResident(tensors.Where(t => t.Name != "blk.2.ffn_up_exps.weight"), metadata);
         AssertResident(tensors.Append(tensors[^1]), metadata);
+        AssertResident(tensors.Skip(1).Append(Descriptor("per_layer_token_embd.weight", DType.F32, 128, 160003584)), metadata);
         tensors[^1] = Descriptor("blk.7.ffn_down_exps.weight", DType.F16, 512, Hidden, Experts);
         AssertResident(tensors, metadata);
     }

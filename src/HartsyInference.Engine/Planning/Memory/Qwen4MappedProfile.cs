@@ -112,8 +112,10 @@ internal static class Qwen4MappedProfile
 
     private static bool Table(GgufTensorDescriptor tensor) =>
         tensor.Shape.Rank == 2 && tensor.Shape[0] > 0 && tensor.Shape[1] > 0
-        && (tensor.DType == DType.F32 || (GgufCodecRegistry.Supports(tensor.DType)
-            && tensor.Shape[0] % tensor.DType.BlockElementCount == 0));
+        && (tensor.DType == DType.F32
+            ? tensor.Shape.ElementCount <= int.MaxValue
+            : tensor.DType.IsQuantized && GgufCodecRegistry.Supports(tensor.DType)
+                && tensor.Shape[0] % tensor.DType.BlockElementCount == 0);
 
     private static long Rows(GgufTensorDescriptor table, long count) =>
         Math.Min(Pages(Tensor.ComputeByteSize(table.Shape, table.DType)), checked(count * Pages(table.DType.ComputeByteCount(table.Shape[0]))));

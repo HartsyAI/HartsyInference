@@ -2660,6 +2660,8 @@ public sealed partial class TextService : ITextService, IDisposable
         bool ssmCpuExpansion = ssm && !backend.Capabilities.SupportsQuantized;
         // The Qwen4 trunk keeps its quantized matrices packed on a CUDA device and its PLE table packed on the host, so it is not dequantized
         // on the way in: only the CPU route expands it, and that expansion is what the guard reads.
+        if (placement?.Qwen4MappedRun is not null && EngineKnobs.Qwen4ExpertCacheMb.Value < 0)
+            attempted = (placement, false);
         using MemoryReservation? reservation = placement is null ? null : ReserveSingle(placement, policy, backend, cancel);
         if (placement is not null)
         {

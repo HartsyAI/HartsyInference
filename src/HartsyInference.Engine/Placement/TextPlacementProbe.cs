@@ -343,7 +343,6 @@ public static class TextPlacementProbe
         if (arch == SsmLanguageModel.Qwen4GgufArchitecture)
         {
             demand = ForQwen4Cache(demand, mode, policy, EngineKnobs.Qwen4ExpertCacheMb.Value);
-            if (runWindow > 0) demand = demand with { MappedExperts = true };
             demand = Qwen4StagePlacement.ForResidentLoader(demand, devices[0]);
         }
 
@@ -351,9 +350,11 @@ public static class TextPlacementProbe
         TextPlacement Evaluate()
         {
             bool specialized = arch == SsmLanguageModel.Qwen4GgufArchitecture && devices.Count > 1;
-            TextPlacement result = PlanSnapshot(demand, profile, specialized ? [devices[0]] : devices, mode, policy, host, commit, prompt,
-                hostCopyMb, request?.CacheWeightCasts, expandedHost, supportsF16, preference)
-                with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = reply, Transformer = transformer };
+            TextPlacement result = runWindow > 0
+                ? PlanMappedOffload(demand, devices[0], policy, host, commit, checked(expandedHost + extraCommit), prompt)
+                : PlanSnapshot(demand, profile, specialized ? [devices[0]] : devices, mode, policy, host, commit, prompt,
+                    hostCopyMb, request?.CacheWeightCasts, expandedHost, supportsF16, preference);
+            result = result with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = reply, Transformer = transformer };
             if (hybrid) return result;
             if (specialized) result = Qwen4StagePlacement.Select(probe, demand, devices, policy, mode, result);
             if (arch == SsmLanguageModel.Qwen4GgufArchitecture)
@@ -377,7 +378,8 @@ public static class TextPlacementProbe
                 result = result with { ExpertHostBudgetBytes = Math.Min(policy.ExpertCacheRamBytes ?? long.MaxValue, policy.PinnedRamLimitBytes ?? long.MaxValue) };
             if (result is { Mode: TextPlacementMode.Split, Stages: null, Feasible: true } && arch != SsmLanguageModel.Qwen4GgufArchitecture)
                 return result with { Feasible = false, Reason = $"The {arch} header has no complete layer map for a safe split." };
-            bool onDemand = runWindow > 0 && result is { Feasible: true, Mode: TextPlacementMode.Offload, Devices.Count: 1 };
+            if (runWindow > 0 && !result.Feasible) return result;
+            bool onDemand = runWindow > 0;
             long needed = checked((onDemand ? mappedHost : residentHost) + reserve);
             long commitNeed = checked(expandedHost + GraphicsCommit(result, commit) + (onDemand ? extraCommit : 0));
             result = result with
@@ -398,7 +400,8 @@ public static class TextPlacementProbe
                     OperatingSystem.IsWindows() && commit is null ? 0 : hostCopyMb) : result;
         }
         TextPlacement single = IncludeCpuRejection(Evaluate(), request?.CpuRejection);
-        if (hybrid || !policy.AllowsMultiGpu || mode is TextPlacementMode.Gpu or TextPlacementMode.Offload
+        // The split loader still requires the full resident host budget.
+        if (runWindow > 0 || hybrid || !policy.AllowsMultiGpu || mode is TextPlacementMode.Gpu or TextPlacementMode.Offload
             || demand.FixedExpertCache.HasValue
             // Generic splits have no expert cache. Auto can still try another primary independently.
             || (generic && policy.Prefetch == "on" && single.Mode == TextPlacementMode.Offload)
@@ -418,7 +421,6 @@ public static class TextPlacementProbe
                 devices.Add(Read(gpu));
         }
         TextPlacement multiDevice = IncludeCpuRejection(Evaluate(), request?.CpuRejection);
-        if (single.Qwen4MappedRun.HasValue && single.Feasible && !multiDevice.Feasible) return single;
         // Individually tiny stage caches cannot be pooled. Keep a viable single-device route
         // when the optional split cannot meet the prefetch requirement or its full phase costs.
         if (mode == TextPlacementMode.Auto && !requireAllDevices && policy.Prefetch == "on"
@@ -445,6 +447,26 @@ public static class TextPlacementProbe
         && warmup?.Trim().ToLowerInvariant() is null or "" or "auto" or "off"
         && capacity is long room && checked(resident + (policy.RamReserveBytes ?? 0)) > room;
 
+    internal static TextPlacement PlanMappedOffload(TextPlacementDemand demand, TextPlacementDevice device, MemoryPolicy policy,
+        long? host, long? commit, long owned, int prompt)
+    {
+        // Even a large GPU cannot use the resident loader when its host working set was rejected.
+        demand = demand with { MappedExperts = true };
+        TextPlacement Plan() => PlanSnapshot(demand, null, [device], TextPlacementMode.Offload, policy, host, commit, prompt);
+        TextPlacement plan = Plan();
+        if (!plan.Feasible || demand.FixedExpertCache.HasValue) return plan;
+        // Leave half a cache step for driver initialization and desktop activity between probe and admission.
+        const long drift = 128L << 20;
+        long deviceRoom = device.FreeBytes - (plan.RequiredBytes - plan.ExpertBudgetBytes) - drift;
+        long commitRoom = commit is long available
+            ? available - owned - (GraphicsCommit(plan, commit) - plan.ExpertBudgetBytes) : long.MaxValue;
+        long room = Math.Min(deviceRoom, commitRoom);
+        if (room >= plan.ExpertBudgetBytes) return plan;
+        demand = demand with { ExpertLimit = Math.Max(0, room) };
+        TextPlacement smaller = Plan();
+        return commitRoom < deviceRoom ? smaller with { Reason = $"{smaller.Reason} Host commit limits the GPU cache." } : smaller;
+    }
+
     internal static TextPlacement AdmitMappedQwen4(TextPlacement plan, long window, long extraCommit, bool windows, long? limit)
     {
         if (plan.HostAvailableBytes is not long room || plan.HostRequiredBytes is not long needed
@@ -462,7 +484,8 @@ public static class TextPlacementProbe
         return plan with
         {
             StorageBacked = true, ExpertHostBudgetBytes = 0, Qwen4MappedRun = (window, extraCommit),
-            Reason = plan.Reason + " Read embedding rows and cold experts from the checkpoint on demand. Storage reads may slow replies.",
+            Reason = plan.Reason + (plan.StorageBacked ? " Read embedding rows on demand."
+                : " Read embedding rows and cold experts from the checkpoint on demand. Storage reads may slow replies."),
         };
     }
 
@@ -626,7 +649,8 @@ public static class TextPlacementProbe
         if (!policy.AllowsCpuCompute && hybrid is null)
             demand = demand with { ExpertsHostRunnable = false, ExpertsHostReason = "CPU computation is disabled.", SplitExpertOffload = false };
         long? spare = hostBudget is long budget ? Math.Max(0, budget - required) : null;
-        if (policy.ExpertCacheVramBytes.HasValue) demand = demand with { ExpertLimit = policy.ExpertCacheVramBytes };
+        if (policy.ExpertCacheVramBytes is long cap)
+            demand = demand with { ExpertLimit = Math.Min(cap, demand.ExpertLimit ?? long.MaxValue) };
         long transient = casts is null ? 0 : retain ? casts.LargestAlwaysTransient : casts.Largest;
         long workspace = Math.Max(0, transient - TextPlacementPlanner.ReserveBytes);
         if (retain && casts is not null)

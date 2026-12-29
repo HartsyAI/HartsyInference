@@ -42,6 +42,7 @@ public sealed class Qwen4MappedAdmissionTests
         Assert.False(CanMap(new(), TextPlacementMode.Split));
         Assert.False(CanMap(new(), TextPlacementMode.Cpu));
         Assert.False(CanMap(new(), warmup: "ON"));
+        Assert.False(CanMap(new(), warmup: " on "));
         Assert.False(CanMap(new() { CpuCompute = "off" }));
         Assert.False(CanMap(new() { CpuOffload = "off" }));
         Assert.False(CanMap(new() { StorageOffload = "off" }, TextPlacementMode.Offload));
@@ -69,6 +70,44 @@ public sealed class Qwen4MappedAdmissionTests
         TextService.ValidateReuse(loaded, limits, request);
         Assert.Throws<HartsyInferenceException>(() => TextService.ValidateReuse(loaded, limits with { StorageOffload = "off" }, request));
         Assert.Throws<HartsyInferenceException>(() => TextService.ValidateReuse(loaded, limits with { RamLimit = "5GiB" }, request));
+    }
+
+    [Fact]
+    public void LargeCudaDeviceCanOffloadWhenHostResidencyFailsAndCommitCapsTheCache()
+    {
+        TextPlacementDemand demand = new(2 * GiB, 8 * GiB, 8, 0, 8192) { SupportsEmptyExpertCache = true };
+        TextPlacementDevice device = new("cuda:0", 32 * GiB);
+        long fixedNeed = 2 * GiB + TextPlacementPlanner.ReserveBytes;
+        long owned = 4 * GiB;
+        TextPlacement Plan(long? commit, long? fixedCache = null) =>
+            TextPlacementProbe.PlanMappedOffload(demand with { FixedExpertCache = fixedCache }, device,
+                new() { ExpertCacheVram = "6GiB" }, 5 * GiB, commit, owned, 484);
+
+        TextPlacement full = Plan(null);
+        Assert.True(full.Feasible, full.Reason);
+        Assert.Equal(TextPlacementMode.Offload, full.Mode);
+        Assert.Equal(6 * GiB, full.ExpertBudgetBytes);
+        TextPlacement bounded = Plan(owned + fixedNeed + 2 * GiB);
+        Assert.True(bounded.Feasible, bounded.Reason);
+        Assert.Equal(2 * GiB, bounded.ExpertBudgetBytes);
+        Assert.Equal(fixedNeed + 2 * GiB, bounded.RequiredBytes);
+        Assert.Equal(0, Plan(owned + fixedNeed).ExpertBudgetBytes);
+        Assert.Equal(4 * GiB, Plan(owned + fixedNeed, 4 * GiB).ExpertBudgetBytes);
+    }
+
+    [Fact]
+    public void AutoCacheAllowsForSmallChangesAfterProbingAndRetriesOnlyRecoverableFailures()
+    {
+        TextPlacementDemand demand = new(2 * GiB, 8 * GiB, 8, 0, 8192) { SupportsEmptyExpertCache = true };
+        long free = 5 * GiB + TextPlacementPlanner.ReserveBytes;
+        TextPlacement plan = TextPlacementProbe.PlanMappedOffload(demand, new("cuda:0", free), new(), 5 * GiB, null, 0, 484);
+        Assert.True(plan.Feasible, plan.Reason);
+        Assert.InRange(plan.RequiredBytes, free - 256 * MiB, free - 128 * MiB);
+        Exception drift = MemoryReservation.Refusal(new("cuda:0", plan.RequiredBytes, plan.RequiredBytes - 1), plan.RequiredBytes - 1, 0);
+        Assert.True(TextService.SmallerExpertCache(plan, new(), drift)?.ExpertCacheVramBytes < plan.ExpertBudgetBytes);
+        Assert.Null(TextService.SmallerExpertCache(plan, new() { AllowFallback = false }, drift));
+        Assert.Null(TextService.SmallerExpertCache(plan, new(), new OperationCanceledException()));
+        Assert.Null(TextService.SmallerExpertCache(plan, new(), new InvalidDataException()));
     }
 
     [Fact]
