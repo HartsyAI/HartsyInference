@@ -205,11 +205,22 @@ public sealed class Qwen4MappedAdmissionTests
         Assert.False(shortRam.Feasible);
         Assert.Contains("host RAM", shortRam.Reason);
         Assert.False(Run(device, host, commit - 1).Feasible);
-        Assert.Contains("host commit", Run(device, 0, commit - 1).Reason);
+        TextPlacement shortCommit = Run(device, 0, commit - 1);
+        Assert.False(shortCommit.Feasible);
+        Assert.Contains("host commit", shortCommit.Reason);
         TextPlacement shortDevice = Run(device - 1, 0, commit);
         Assert.False(shortDevice.Feasible);
         Assert.Contains("cuda:0", shortDevice.Reason);
-        Assert.True(Run(null, host, commit).TelemetryMissing);
+        TextPlacement unknownDevice = Run(null, host, commit);
+        Assert.True(unknownDevice.TelemetryMissing);
+        Assert.Equal(host, unknownDevice.HostAvailableBytes);
+        Assert.Equal(host, unknownDevice.HostRequiredBytes);
+        foreach (TextPlacement rejected in new[] { shortCommit, shortDevice })
+        {
+            Assert.Equal(0, rejected.HostAvailableBytes);
+            Assert.Equal(host, rejected.HostRequiredBytes);
+            Assert.Equal(Window, rejected.MappedRunHostBytes);
+        }
         Assert.False(Run(0, host, commit).TelemetryMissing);
         Assert.Equal(ColdRam, loaded.HostRequiredBytes);
     }
