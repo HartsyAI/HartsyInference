@@ -8,7 +8,15 @@ permissions:
 jobs:
   cpu:
     if: github.event.pull_request.number == 2096
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            revision: 553e8f91cf1e4b4a70c6386ce1cdf21e589dd37f
+          - os: windows-2025
+            revision: 492a67ce0fa52d9a09f3e67a0a204f5eb4ccfe85
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 55
     env:
       DOTNET_CLI_TELEMETRY_OPTOUT: '1'
@@ -17,13 +25,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ matrix.revision }}
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: |
             8.0.x
             10.0.x
-      - name: Check admission and execution with fake budgets
-        run: dotnet test tests/HartsyInference.Engine.Tests -c Release --filter FullyQualifiedName~Qwen4CacheReclaimTests
       - name: Run all CPU projects one at a time
         shell: bash
         run: |
