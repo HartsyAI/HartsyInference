@@ -1,5 +1,6 @@
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.ChatTemplates;
+using HartsyInference.LLM.OutputParsing;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -174,7 +175,12 @@ public sealed class GgufLanguageModel : IDisposable
 
         // llama.cpp strips a BOS the template rendered first, then its tokenizer adds one, so such a prompt starts with exactly one.
         bool prependBos = meta.GetBool("tokenizer.ggml.add_bos_token", false);
-        try { return new JinjaChatTemplate(chatTemplate, prependBos); }
+        try
+        {
+            JinjaChatTemplate template = new(chatTemplate, prependBos);
+            return meta.GetString("general.architecture") == "muse-glimmer" && MuseSparkOutputParser.Handles(template, tokenizer)
+                ? new MuseGlimmerChatTemplate(template) : template;
+        }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"[WRN] GGUF: chat template did not compile ({ex.Message}); falling back (raw completion / embeddings still work).");
