@@ -64,7 +64,8 @@ public sealed class InferenceEngine : IInferenceEngine
     internal SemaphoreSlim DecisionExecution { get; } = new(1, 1);
 
     /// <summary>Queued requests must not recreate a backend after final disposal.</summary>
-    internal bool IsDisposed { get; private set; }
+    internal bool IsDisposed => _disposed;
+    private volatile bool _disposed;
 
     /// <summary>False after an observer failure or when diagnostics were not requested.</summary>
     internal bool DiagnosticsEnabled => _options?.Diagnostics is not null && _diagnosticsFailed == 0;
@@ -1703,8 +1704,8 @@ public sealed class InferenceEngine : IInferenceEngine
     {
         // A free between jobs never waits on a recipe request and never disposes a pipeline one holds. While any pipeline is leased, the
         // free is skipped and logged; the next free after that request finishes releases everything. The device release below
-        // keeps its own timed gate, so a job that outlasts that wait keeps its device memory. The 3D service is the exception: it
-        // waits for its own running generations before it disposes their pipelines (see MeshService.Free).
+        // keeps its own timed gate, so a job that outlasts that wait keeps its device memory. Services such as mesh and
+        // decisions drain their own running work before disposing pipelines.
         EvictedPipelines taken;
         lock (_pipelineCacheLock)
         {
@@ -1775,7 +1776,15 @@ public sealed class InferenceEngine : IInferenceEngine
         if (disposeBackend && _restore.IsValueCreated)
             ReleaseLogged("the restore devices", _restore.Value.DisposeDeviceBackends, ref failures);
         // A decision admitted between clearing the cache and releasing the device would reopen on the old backend.
-        DecisionExecution.Wait();
+        if (disposeBackend)
+        {
+            DecisionExecution.Wait();
+        }
+        else if (!DecisionExecution.Wait(DeviceReleaseWait))
+        {
+            Logs.Warning("[Engine] A decision is still running. Skipped releasing its models and device memory.");
+            return;
+        }
         try
         {
             if (_decisions.IsValueCreated)
@@ -1910,7 +1919,7 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <inheritdoc/>
     public void Dispose()
     {
-        IsDisposed = true;
+        _disposed = true;
         try
         {
             DisposeLoaded();
