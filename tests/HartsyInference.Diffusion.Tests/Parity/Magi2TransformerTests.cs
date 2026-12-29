@@ -50,6 +50,10 @@ public sealed class Magi2TransformerTests(ITestOutputHelper log)
     [Trait("Category", "GpuIntegration")]
     public void CudaBlocks() => Compare(isolated: true, cuda: true);
 
+    [Magi2Fact("MAGI2_TRANSFORMER_REFERENCE")]
+    [Trait("Category", "GpuIntegration")]
+    public void CudaContinuous() => Compare(isolated: false, cuda: true);
+
     private void Compare(bool isolated, bool cuda = false)
     {
         string path = Environment.GetEnvironmentVariable("MAGI2_W4A8")!;
