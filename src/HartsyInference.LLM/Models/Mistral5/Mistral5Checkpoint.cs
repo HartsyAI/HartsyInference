@@ -11,6 +11,7 @@ namespace HartsyInference.LLM.Models.Mistral5;
 public sealed class Mistral5Checkpoint : IDisposable
 {
     private const string IndexFile = "consolidated.safetensors.index.json";
+    internal const int ProjectionWindowRows = 256;
     private readonly ShardedSafeTensorSet _weights;
     private readonly string _paramsPath;
 
@@ -23,6 +24,9 @@ public sealed class Mistral5Checkpoint : IDisposable
 
     /// <summary>The architecture read from the params file beside the weights.</summary>
     public Mistral5Config Config { get; }
+
+    /// <summary>Keep eligible dense weights mapped instead of keeping widened copies resident.</summary>
+    internal bool MapDenseProjections { get; set; }
 
     internal static bool Recognizes(string path)
     {
@@ -92,7 +96,8 @@ public sealed class Mistral5Checkpoint : IDisposable
             long weights = 0;
             foreach ((string name, TensorLocation location) in _weights.Inventory)
             {
-                if (name.StartsWith("layers.", StringComparison.Ordinal) && !name.Contains(".experts.", StringComparison.Ordinal))
+                if (name.StartsWith("layers.", StringComparison.Ordinal) && !name.Contains(".experts.", StringComparison.Ordinal)
+                    && !MapsProjection(name, location.Shape, location.DType))
                     weights += location.Shape.ElementCount * sizeof(float);
                 else if (name is "tok_embeddings.weight" or "mm_embeddings.tok_embeddings.weight" or "output.weight")
                     weights += location.ByteLength;
@@ -105,7 +110,43 @@ public sealed class Mistral5Checkpoint : IDisposable
     internal long EstimateScratchBytes(int capacity, int maxChunk) => checked(
         ((long)Config.HiddenSize * Math.Max(Config.DenseIntermediateSize, 4096)
             + (long)maxChunk * (2L * Config.VocabularySize + Config.DenseIntermediateSize + 12L * Config.HiddenSize)
-            + capacity * (2L * Config.KvHeads * Config.AttentionHeadSize + Config.IndexHeadSize + 1)) * sizeof(float));
+            + capacity * (2L * Config.KvHeads * Config.AttentionHeadSize + Config.IndexHeadSize + 1)) * sizeof(float)
+        + EstimateProjectionWindowBytes(maxChunk));
+
+    /// <summary>Checks if an unquantized projection can remain mapped in the selected loading mode.</summary>
+    internal bool MapsProjection(string name, TensorShape shape, DType dtype)
+    {
+        if (!MapDenseProjections || shape.Rank != 2 || (dtype != DType.BF16 && dtype != DType.F32)
+            || !name.StartsWith("layers.", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        int suffix = name.IndexOf('.', "layers.".Length);
+        if (suffix < 0)
+            return false;
+        bool eligible = name.AsSpan(suffix) is ".attention.wq.weight" or ".attention.wk.weight"
+            or ".attention.wv.weight" or ".attention.wo.weight" or ".attention.wo_gate.weight"
+            or ".attention.w_decay.weight" or ".attention.w_beta.weight"
+            or ".shared_experts.w1.weight" or ".shared_experts.w2.weight";
+        return eligible && !_weights.Inventory.ContainsKey(name[..^".weight".Length] + ".qscale_weight");
+    }
+
+    private long EstimateProjectionWindowBytes(int maxChunk)
+    {
+        if (!MapDenseProjections)
+            return 0;
+        long peak = 0;
+        foreach ((string name, TensorLocation location) in _weights.Inventory)
+        {
+            if (location.DType == DType.BF16 && MapsProjection(name, location.Shape, location.DType))
+            {
+                long rows = Math.Min(ProjectionWindowRows, location.Shape[0]);
+                peak = Math.Max(peak, checked(rows * (location.Shape[1] + maxChunk) * sizeof(float)));
+            }
+        }
+        return peak;
+    }
 
     /// <summary>Estimates recurrent and sparse attention state bytes for one sequence.</summary>
     internal long EstimateSequenceBytes(int capacity)

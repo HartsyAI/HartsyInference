@@ -2675,23 +2675,48 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         }
     }
 
+    /// <summary>Checks the channel layout and supported storage before binding the Conv1d shader.</summary>
+    internal static void ValidateConv1dOperands(Tensor output, Tensor input, Tensor weight, Tensor? bias, int groups)
+    {
+        if (input.Shape.Rank != 3 || output.Shape.Rank != 3 || weight.Shape.Rank != 3)
+            throw new ArgumentException($"Conv1d requires 3D tensors; got input {input.Shape}, output {output.Shape}, weight {weight.Shape}.");
+        if (groups <= 0 || input.Shape[1] % groups != 0 || output.Shape[1] % groups != 0
+            || input.Shape[0] != output.Shape[0] || weight.Shape[0] != output.Shape[1] || weight.Shape[1] != input.Shape[1] / groups)
+            throw new ArgumentException($"Vulkan Conv1d has incompatible input {input.Shape}, weight {weight.Shape}, "
+                + $"output {output.Shape} and groups {groups}.");
+        if (bias is not null && bias.ElementCount != output.Shape[1])
+            throw new ArgumentException($"Vulkan Conv1d bias has {bias.ElementCount} elements, expected {output.Shape[1]}.", nameof(bias));
+        if (input.DType != output.DType || (output.DType != DType.F32 && output.DType != DType.F16))
+            throw new NotSupportedException("Vulkan Conv1d requires matching F32 or F16 input and output.");
+        if (output.DType == DType.F16 ? weight.DType != DType.F16 : !CanReadAsFloat(weight.DType))
+            throw new NotSupportedException($"Vulkan Conv1d cannot use {weight.DType} weights with {output.DType} activations.");
+        if (bias is not null && !CanReadAsFloat(bias.DType))
+            throw new NotSupportedException($"Vulkan Conv1d cannot use a {bias.DType} bias.");
+
+        static bool CanReadAsFloat(DType dtype) => dtype == DType.F32 || dtype == DType.F16 || dtype == DType.BF16;
+    }
+
     public void Conv1d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int stride, int padLeft, int padRight, int dilation, int groups)
     {
+        ValidateConv1dOperands(output, input, weight, bias, groups);
+        if ((input.DType == DType.F16 || weight.DType == DType.F16 || bias?.DType == DType.F16) && !Capabilities.SupportsF16)
+            throw new NotSupportedException("Vulkan Conv1d requires FP16 storage and arithmetic for F16 operands.");
+        if ((weight.DType == DType.BF16 || bias?.DType == DType.BF16) && (!Vk.ShaderInt16 || !Vk.Storage16Bit))
+            throw new NotSupportedException("Vulkan Conv1d requires shaderInt16 and 16-bit storage for BF16 parameters.");
         using OpScope _op = EnterOp();
         int batch = (int)input.Shape[0], cIn = (int)input.Shape[1], tIn = (int)input.Shape[2];
         int cOut = (int)weight.Shape[0], kernel = (int)weight.Shape[2];
         int tOut = (int)output.Shape[2];
         VulkanBuffer inBuf = GetBuffer(input);
-        VulkanBuffer wBuf = GetBuffer(weight);
-        // HAS_BIAS is a real spec constant here (constant_id=10), but the descriptor set layout is
-        // still fixed at 4 sequential bindings regardless — bind the input buffer as a never-read
-        // placeholder when there's no bias, same convention as Conv2dDepthwise.
-        VulkanBuffer biasBuf = bias is null ? inBuf : GetBuffer(bias);
-        ulong outBytes = (ulong)(output.ElementCount * output.DType.SizeInBytes);
-        VulkanBuffer outBuf = _xfer.AllocateDevice(outBytes);
+        VulkanBuffer? weightOwned = null, biasOwned = null, outBuf = null;
         try
         {
+            (VulkanBuffer wBuf, weightOwned) = CastIfNeeded(weight, GetBuffer(weight), output.DType);
+            // The bias binding is always float, including on the F16 shader. Without bias the binding is unused.
+            VulkanBuffer biasBuf = inBuf;
+            if (bias is not null) (biasBuf, biasOwned) = CastIfNeeded(bias, GetBuffer(bias), DType.F32);
+            outBuf = _xfer.AllocateDevice((ulong)(output.ElementCount * output.DType.SizeInBytes));
             string shader = "conv1d" + DtypeSuffix(output.DType);
             SpecConstant[] spec = { _default1DSpec[0], _default1DSpec[1], _default1DSpec[2], SpecConstant.Bool(10, bias is not null) };
             VulkanKernel k = GetKernel(shader, 4, spec);
@@ -2709,12 +2734,18 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
             Span<ulong> bufs = stackalloc ulong[] { inBuf.Handle, wBuf.Handle, biasBuf.Handle, outBuf.Handle };
             Dispatch(k, bufs, pc, GroupCount(output.ElementCount, LocalX1D));
             CacheOutput(output, outBuf);
+            outBuf = null;
         }
         catch (Exception ex)
         {
             Logs.Error("Vulkan Conv1d dispatch failed", ex);
-            outBuf.Dispose();
             throw;
+        }
+        finally
+        {
+            _xfer.FreeDevice(outBuf);
+            _xfer.FreeDevice(biasOwned);
+            _xfer.FreeDevice(weightOwned);
         }
     }
 

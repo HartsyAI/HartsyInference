@@ -9,18 +9,11 @@ The local FX service reads the original [DeFormer checkpoints](https://huggingfa
 | M | deformer_m.safetensors | 609997256 | 90bcc58bb99b35badee981a64f4ead06ebdcf261f164adbf1733e3557a777be3 |
 | M | deformer_m.pt | 610106807 | 71e7349625f591af13ecfb2a6dee3411f80609be7066bb278826ef0952d6f7ae |
 
-## Running with local files
+## Local separation
 
-Use `hartsy fx separate clip.wav -m deformer:deformer_s --model-path /absolute/path/deformer_s.safetensors -b cuda -o output`. For M change both the variant and the file. On the HTTP server, send a POST to `/v1/native/fx/separate` with an absolute path on the server and the input WAV encoded in base64.
-
-```json
-{
-  "model": "deformer:deformer_s",
-  "modelPath": "/absolute/path/deformer_s.pt",
-  "save": false,
-  "request": { "audio": { "format": "wav", "data": "<base64>" }, "overlap": 0.5 }
-}
-```
+`hartsy fx separate clip.wav -m deformer:deformer_s --model-path /absolute/path/deformer_s.safetensors -b cuda -o output`
+uses the small variant. Change both variant and file for M. HTTP `POST /v1/native/fx/separate` takes
+a server-local absolute path and base64 WAV.
 
 `IFxService.SeparateAsync` returns a dictionary of stereo 44.1 kHz WAVs. Editors with stereo float samples at 44.1 kHz can use `SeparateLocal` with a variant from `ModelCatalog.StemSeparators`. Match each output by index to the variant's source list. Both variants return drums, bass, vocals, piano, ac_guitar, e_guitar, wind, pitched_perc, keys, sitar, sfx and strings in that order.
 
@@ -41,4 +34,6 @@ Set `DEFORMER_CHECKPOINT` to the original file and `DEFORMER_DEVICE=cuda`. Run `
 | Minimum cosine over 24 channels | 0.999999239 | 0.999999446 |
 | Maximum channel RMS error | 2.833e-6 | 3.016e-6 |
 
-The test requires nonzero energy, finite samples, cosine at least 0.9999 and RMS error at most 1e-5 for every channel. It uses the CPU inverse because the DC and Nyquist bins of the predicted spectrum can contain imaginary values. On the S first channel, the CPU inverse agreed with NumPy to about 1e-8 absolute error. The CUDA inverse differed by up to 0.000328 until both imaginary endpoints were zeroed. The engine uses the real inverse convention. With the original CUDA inverse, the minimum cosines were 0.98693 for S and 0.87185 for M. These measurements cover an FP32 numerical fixture. They do not establish equivalence to upstream BF16, music separation quality or real-time performance.
+Require finite nonzero signals, cosine ≥0.9999 and RMS ≤1e-5 per channel. Zero imaginary DC and Nyquist
+before inverse FFT. The first S channel agreed with NumPy within ~1e-8 on CPU, but CUDA differed by up
+to 0.000328 without this step. The fixture excludes BF16, perceptual quality and throughput.

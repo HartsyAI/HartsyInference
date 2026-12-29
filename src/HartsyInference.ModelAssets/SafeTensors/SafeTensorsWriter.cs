@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Hartsy.ModelSpec;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.ModelAssets.SafeTensors;
@@ -91,13 +92,13 @@ public static class SafeTensorsWriter
     }
 
     /// <summary>Copies an existing safetensors file to <paramref name="outputPath"/> with its <c>__metadata__</c>
-    /// replaced by the existing entries overlaid with <paramref name="metadata"/>, streaming the payload untouched.
+    /// restamped from <paramref name="metadata"/>, retaining unknown keys and streaming the payload untouched.
     /// An empty <c>modelspec.hash_sha256</c> value is filled with <c>0x</c> + the payload SHA-256.</summary>
     /// <returns>Lowercase hex SHA-256 of the tensor payload (the bytes after the header).</returns>
     public static string RewriteMetadata(string sourcePath, string outputPath, IReadOnlyDictionary<string, string> metadata)
     {
         ArgumentNullException.ThrowIfNull(metadata);
-        const string HashKey = "modelspec.hash_sha256";
+        const string HashKey = MetadataKeys.Sha256;
         using FileStream source = new(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
         Span<byte> lengthBytes = stackalloc byte[8];
         source.ReadExactly(lengthBytes);
@@ -111,13 +112,13 @@ public static class SafeTensorsWriter
         Dictionary<string, string> merged = new(StringComparer.Ordinal);
         if (root["__metadata__"] is JsonObject existing)
         {
-            // Identity keys not in the new set are dropped, so restamping a model as a companion (or with no identity)
-            // does not leave its old architecture behind; unrelated keys such as "format" are kept.
             foreach (KeyValuePair<string, JsonNode?> entry in existing)
             {
-                bool identity = entry.Key.StartsWith("modelspec.", StringComparison.Ordinal) || entry.Key.StartsWith("hartsy.", StringComparison.Ordinal);
-                if (!identity || metadata.ContainsKey(entry.Key))
-                    merged[entry.Key] = entry.Value?.GetValue<string>() ?? "";
+                if (!IsRestampedKey(entry.Key))
+                {
+                    merged[entry.Key] = entry.Value?.GetValue<string>()
+                        ?? throw new InvalidDataException("SafeTensors metadata values must be strings.");
+                }
             }
         }
         foreach (KeyValuePair<string, string> entry in metadata)
@@ -166,6 +167,20 @@ public static class SafeTensorsWriter
         }
         return payloadHash;
     }
+
+    // Restamping a companion clears stale model identity but must keep unrecognized extensions.
+    private static bool IsRestampedKey(string key) => key is
+        MetadataKeys.Version or MetadataKeys.Architecture or MetadataKeys.Implementation or MetadataKeys.ImplementationVersion
+        or MetadataKeys.Title or MetadataKeys.Description or MetadataKeys.Author or MetadataKeys.Date or MetadataKeys.Sha256
+        or MetadataKeys.License or MetadataKeys.Resolution or MetadataKeys.Tags or MetadataKeys.PromptFormat
+        or MetadataKeys.NegativeMode or MetadataKeys.PromptCapability or MetadataKeys.BoxOrder or MetadataKeys.TextEncoder
+        or MetadataKeys.ArtifactSchema or MetadataKeys.ProviderId or MetadataKeys.ModelId or MetadataKeys.EngineId
+        or MetadataKeys.Component or MetadataKeys.AliasOf or "hartsy.converter" or "hartsy.source_repo" or "hartsy.source_file"
+        or "hartsy.source_sha256" or "hartsy.precision" or "hartsy.quant" or "hartsy.stands_in_for"
+        or MetadataKeys.UsageHint or MetadataKeys.Thumbnail or MetadataKeys.MergedFrom or MetadataKeys.TriggerPhrase
+        or MetadataKeys.PredictionType or MetadataKeys.TimestepRange or MetadataKeys.EncoderLayer or MetadataKeys.UnetDtype
+        or MetadataKeys.VaeDtype or MetadataKeys.Preprocessor or MetadataKeys.NegativeEmbedding or MetadataKeys.LoraDefaultWeight
+        or MetadataKeys.LoraDefaultConfinement or MetadataKeys.SpecialFormat or MetadataKeys.MediaType;
 
     private static byte[] BuildHeader(JsonObject root, IReadOnlyDictionary<string, string> metadata)
     {

@@ -1,0 +1,165 @@
+# Video generation and restoration
+
+[Parity index and scope](../PARITY_VERIFICATION.md)
+
+## PixRenderer streaming
+
+partial
+
+2026-12-28. [Checkpoint and protocol](../../Research/PIXRENDERER_ARCHITECTURE.md). RTX 3060, 13 frames, seed 42. CUDA noise max absolute difference 2.39e-6. Prompt encoding cosine 0.999796 over 22 × 4096, first velocity cosine 0.999994 on identical hidden states.
+
+Small F32 CPU inputs against the publisher with trained weights gave encoder errors below 7e-6 and pixel readout below 8e-7. These component checks do not establish pixel parity for a generated clip.
+
+## Loxi-Edit
+
+partial
+
+2026-12-26. [Pinned artifacts and service](../../Research/LOXI_EDIT_ARCHITECTURE.md). GRID s1 bbaf2n with the official half portrait, four steps, RTX 3060. Replayed saved RGB and seed-43 noise against upstream 94e91ee5 with eager RoPE, SDPA, BF16 experts, F32 time projections and ordinary Wan2.1 VAE.
+
+RGB24 MAE over nine frames 1.196 at 144×256 and 0.723 at 256×448. Across 45 frames including cache rollover at 256×448 MAE 0.834, PSNR 43.00 dB. C# pipeline 57.22 s excluding load. Separate service test on encoded input emitted two byte-identical nine-frame clips after first-frame cancellation.
+
+No live, FP8, TensorRT or identity claim.
+
+## MiniMax-H3
+
+(dense/base plus 2026-08-29 expansion) ⚠️ mixed
+
+**Original dense/base path:** real-weight video plus stereo-audio generation confirmed 2026-08-03 on RTX 3060; FL2VA, Ref2VA, reference-video/audio conditioning, LoRA, and the int8 ConvRot **DiT** have subsequent real-weight adherence/load coverage recorded in `MODEL_STATUS_VIDEO.md`.
+
+This is e2e evidence, not a whole-DiT numerical layer diff. **Dense guide/mask implementation:** an exact-hash, operator-provided FL2VA internal canary passed 2026-08-30 on RTX 4090 with a frame-17 visual guide plus continuous video/audio denoise masks.
+
+Two 512x288x39, 30-step generations were directly inspected as coherent; final-tree guide SSIM was 0.82688, preserved-region SSIM 0.86641 versus generated-region 0.61862, and post-onset audio RMS 0.02117. `MiniMaxH3GuideMaskRealWeightTests` first asserts the public release block, then uses a friend-test-only binding unavailable to shipped callers; it persists exact artifact/output hashes and execution summaries.
+
+**Remaining expansion boundary:** the public guide/mask surface, Turbo/Hybrid linked profiles, PDD head fusion, Fun ControlNet, and the int8 ConvRot **video VAE** still lack their complete surface, canary, numerical, performance/memory, and live Swarm gates. Those remaining profiles stay gated.
+
+**VSA ComfySol64V1 was subsequently released (2026-08-31)** with exact-checkpoint real-weight and live Swarm evidence; other VSA profiles remain gated. See [video status](../MODEL_STATUS_VIDEO.md) for the precise release boundary.
+
+## H3 orbit preset
+
+(`hartsy video --preset h3-splat-orbit`, ring 1 of tazmannner/H3-Image-to-Splat) 🔬 run only, no reference comparison
+
+RTX 4090 on the GPU box, CUDA, 2026-12-09, engine `a05e673f8` (PR #1720 merged with #1722): `minimax_h3_fl2va_pruned_fp8_scaled.safetensors` (sha256 `12944c1f…`), `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`, the fp16 video VAE, BiRefNet-matting; one generated full-body character, seed 42, **124 frames at 992x992, 20 steps**, CFG 1, shift 12/3.
+
+The DiT streamed (6.8 GB short of resident), 241.5 s per step, peak 15.6 GB, wall 1:56:10 with 123 mattes. Five frames (1/31/62/93/124) checked by eye: the camera circles the subject, same character, last frame matches the first, clean mattes.
+
+Nothing compared with ComfyUI; the void still, schedule and canvas differ from upstream by design ([H3_IMAGE_TO_SPLAT.md](../../Research/H3_IMAGE_TO_SPLAT.md)).
+
+## SeedVR2-7B (v1 NaDiT)
+
+✅ (DiT)
+
+**v1 architecture parity 2026-08-02.** The 7B's `models/dit` tree differs from the 3B's `dit_v2` in exactly four ways (pixel-basis rope `linspace(1,128,10)·π` / 60-of-128 dims / `linspace(−1,1)` per-window positions / video-only; plain GELU-tanh MLP; all-36-blocks split; no tail norm or last-layer text shortcut).
+
+Tiny-config dump against ByteDance's `models.dit.nadit` (`Parity/seedvr2_transformer_v1_parity_dump.py`, SDPA shim): **blocks ≤9.1e-4, output relL2 8.96e-4** (`Dit_TinyConfigV1_ForwardMatchesReference_PerBlock`, first-divergence bisection). `SeedVr2Config.Detect` flags the plain-MLP+no-tail signature as v1 (`PixelRope`) instead of throwing; window partition / preprocessing / VAE are shared with the 3B chain below.
+
+## SeedVR2-3B (restoration)
+
+✅ **Every stage gated before the next was built (2026-08-01).** Window partition EXACT (2,490 slices incl. ragged/shifted, committed fixture — Unit tier); preprocess maxAbs 2.3e-6 vs ByteDance's own transforms; VAE encoder mean/logvar relL2 2.9e-6/6.5e-7 + decoder 2.6e-6 vs REAL `ema_vae.pth` (`dump_seedvr2_vae_reference.py`); tiny-config NaDiT 4-block trace ≤8.9e-4, output relL2 1.05e-4 with first-divergence bisection (`SeedVr2Tests` + `Parity/seedvr2_transformer_parity_dump.py`); **full-pipeline E2E vs Python real weights: SSIM 0.99950 / 56.6 dB** on the 9-frame BBB clip, Python noises injected (`SeedVr2Tests`).
+
+Reference oddities verified by probe and ported as-trained: tail `vid_out_ada` cache-key collision (attn slice), last-layer `vid_only` scope, txt self-residual doubling.
+
+## Bernini-R 1.3B (Wan 2.1 backbone, in-context tokens)
+
+✅ (DiT forward)
+
+**2026-12-10, `wan2.1_bernini_1.3B_fp16.safetensors` (sha256 `80fa7848`), against ByteDance's `WanTransformer3DModel` @ `e6c2cf11` (F32, torch 2.6.0 CPU, diffusers 0.35.1, `dump_bernini.py real`).** One forward with a 3x16x24 target, a source video and a reference picture of another size, at timestep 694, random inputs: relative RMS of the hidden state after each of the 30 blocks and of the velocity.
+
+CPU F32: worst block 2.9e-6, velocity 9.1e-7. CUDA (RTX 3060): worst block 1.7e-3, velocity 4.9e-4 (`BerniniRealWeightTests`). The text encoder and VAE are the Wan family's and were not compared again. Generated clips were judged by eye only.
+
+## Bernini-R 1.3B, whole video edit
+
+✅ (sampler and decode, one edit)
+
+**2026-12-10, RTX 3060, the same weights and reference code, `dump_bernini.py trajectory` and `BerniniTrajectoryTests`.** 480x272, 17 frames, 20 steps of 2 forwards with projected guidance, from the same noise, umT5 features and source frames.
+
+Relative RMS: source latent 2.9e-3 (engine encoder against diffusers'), final latent 1.14e-2, per latent frame 8.0e-3 to 1.7e-2. The reference's latent through the engine's BF16 decode against diffusers' F32 decode: 51.3 dB.
+
+The reference's frames show the same tinted blocks on plain snow in the last frames, so the model makes them at this size. Not compared: 40 steps, the full 848x480 size, the A14B pair.
+
+The four Bernini CUDA tests were run again on `2bff88fab`, after the CUDA attention change of #1706: this edit 1.14e-2, the block comparison above 1.71e-3 at worst and 4.94e-4 for the velocity, the tiny pair 5.03e-3 with the same bits streamed and resident, the BF16 decode 61.1 dB.
+
+## PixVid 1.3B 480p
+
+(Roblox, pixel-space Wan DiT with a convolutional head) ✅ (transformer forward and sampler; the fp8 text encoder was not compared)
+
+**2026-12-16, `t2v-1p3b-480p` (sha256 `1ebc26d6…0cba0`) against unchanged Roblox/PixVid @ `478cfe80` (F32, CPU, `dump_pixvid.py real`).** One forward at each of the timesteps 999, 400 and 20, 3 frames at 96x128, random text features: relative RMS of 45 stages (embeddings, 30 blocks, every head stage, x0 with and without the stage dumps, velocity through `X0FlowPredictor`; `PixVidRealWeightParityTests`).
+
+CPU F32: worst stage 7.0e-6, velocity 3.9e-6 at most. RTX 3060 in default arithmetic (some products and the attention in F16 or TF32): CUDA worst stage 6.4e-3, velocity 3.3e-4 / 2.1e-3 / 2.3e-3; Vulkan 2.6e-3, velocity 1.4e-4 / 6.8e-4 / 9.9e-4. Upstream's own BF16 run against its F32 run: velocity 3.4e-3 / 1.3e-2 / 3.4e-2.
+
+**Tiny model** (random weights, 4 frames, one timestep and one per frame, head whole and in chunks of 1 and 3; `PixVidParityTests`, `PixVidGpuParityTests`): in F32 the worst stage on CUDA and Vulkan is 3.9e-6 (the time embedding; blocks and head 2.6e-6); in default arithmetic 1.7e-3 on CUDA and 3.7e-4 on Vulkan.
+
+**Sampler, tiny model** (`PixVidSamplingParityTests`, `PixVidSamplingGpuTests`: guidance, gamut clamp and whole timesteps, F32 on both sides): final clip 1.6e-5 and 1.2e-5 on CUDA, 1.9e-5 and 1.6e-5 on Vulkan, in two runs, the second one below the sigma floor.
+
+**All 50 steps on the released weights** (`PixVidRealSamplingTests`, RTX 3060, 5 frames at 96x160, the same umT5 features and noise on both sides), distance from upstream's F32 run after steps 1 / 10 / 30 / 50: CUDA 2.2e-4 / 3.4e-3 / 3.3e-2 / 4.1e-1, Vulkan 3.5e-5 / 7.3e-4 / 8.1e-3 / 1.5e-1, upstream's own BF16 run 4.0e-3 / 1.7e-2 / 8.4e-2 / 6.3e-1.
+
+The schedule amplifies rounding, so the final clips differ in places (largest RGB difference 252 on CUDA, 213 on Vulkan); the test asks that ours stays closer to upstream's F32 than its BF16 does. Token ids equal upstream's, also at the 512 limit and for the default negative prompt.
+
+Not compared: the fp8 umT5 file against upstream's BF16 encoder, a clip at 832x480, the 14B and 5B models.
+
+## Bernini-R sampler and guidance (tiny config)
+
+✅ (tiny config only)
+
+**2026-12-10, CPU F32 on both sides, random two-layer experts in BF16, same reference (`dump_bernini.py tiny`, `BerniniParityTests`).** The final latent of the reference's own `sample` after 6 steps from its noise: text, video edit, two and six reference pictures, video edit with pictures, picture edit, and both chained modes across the switch of experts at timestep 875.
+
+Relative RMS 1.05e-6 to 1.23e-6. The 40-step sigma grid and integer timesteps are equal; source sizes, sampled frames and prompt sentences are equal (`BerniniRecipeTests`). On CUDA the pair gives 5.0e-3, and streaming its blocks gives the resident run's exact bits. The released A14B pair has no numerical comparison yet.
+
+## Bernini-R selection in SwarmUI
+
+🔬 (integration only)
+
+2026-12-24, RTX 3060 12 GB, [backend #72](https://github.com/HartsyAI/SwarmUI-HartsyInference-Backend/pull/72) with alpha.502. A 40-step 1.3B render and a three-step A14B render changed only frames 4–11 of 16. Both preserved every AAC byte. See [fixture and limits](../../Research/BERNINI_R_ARCHITECTURE.md#swarm-selection-check).
+
+## Wan T2V-14B (backbone)
+
+✅ **Python layer-diff vs `comfy/ldm/wan/model.py` (fp8-dequant weights, 2026-07-01):** patch_embed exact, all 40 blocks ~1e-3 teacher-forced, autoregressive output relL2 4e-3 = fp8 noise floor. De-risks the shared Wan transformer/attention/RoPE/fp8 stack for the whole family. See memory `wan-14b-fp8-divergence`.
+
+## MiniMax-H3 FL2VA Q2_K GGUF (unsloth) decode against gguf-py
+
+✅ CPU codec only; weights, no generation
+
+**2026-12-16, CPU, branch `fix/h3-q2k-check` off `6988d7a32`; `unsloth/MiniMax-H3-GGUF` revision `babc040e`, `minimax_h3_fl2va_pruned-Q2_K.gguf` (6,724,190,304 bytes, LFS sha256 `696866a3…`; header: 532 tensors, 212 BF16 + 102 F16 + 10 F32 + 208 Q2_K, as in the 2026-09-18 run).** All eight Q2_K weights of blocks 0 and 25 (770.7M values) fetched by HTTP range and decoded by gguf-py 0.17.1 `gguf.quants.dequantize` in a throwaway container: our `GgufDequantizer` F32 decode equals it bit for bit on every value, and the BF16 decode equals its round-to-nearest-even on every value.
+
+Bound set before the run: bit-identical. Also equal on 4,096 random blocks with finite scales, including zero, F16-subnormal and ±60000 scales (gguf-py has no Q2_K quantizer).
+
+The same eight weights against the Q4_K sibling's (gguf-py decode): relative RMS 0.277 to 0.291, cosine 0.957 to 0.962, RMS within 1%. `GgufQ2KReferenceParityTests` pins two real and five edge blocks.
+
+Not covered: the CUDA dequant kernel (index map checked by reading against ggml's `dequantize_row_q2_K`; `GgufCudaDequantReferenceTests` written, not run), the fused Q2_K GEMV kernels, the other 48 blocks and the token refiner, and the box copy's own sha256 (the repo history was squashed on 2026-10-16).
+
+## Wan family e2e (TI2V-5B, T2V-1.3B/14B, I2V-14B, A14B MoE ×2, FLF2V, VACE-1.3B)
+
+✅(e2e)
+
+Real-weight coherent output on the 4090 (2026-07-01/02) via `WanVariant_Gpu_E2E`/`WanVace_Gpu_E2E`/`WanLoader_Gpu_E2E`; fp8 CFG-renorm + MoE expert swap productionized (`WanVideoLoader`).
+
+The expert swap regressed when the DTO refactor (`a688dc4`) deleted the extension loader; restored 2026-08-07 through the native contract (`VideoRequest.VideoSwapModel`/`VideoSwapPercent` → `WanVideoRecipe.ConstructBase` second-DiT load + `ResolveBoundary` flow-shift warp, boundary math pinned by `WanExpertSwapTests`) — the native path itself has no real-weight e2e yet (no A14B pair on the dev box).
+
+Per-variant numeric layer-diffs (beyond the 14B backbone) pending.
+
+## HunyuanVideo 13B (T2V)
+
+✅ **DiT parity-verified vs diffusers `HunyuanVideoTransformer3DModel`** (per-stage relL2: projin 7.6e-8, refiner 1.3e-7, double0 6.9e-7, single0 1.0e-6, velocity 2.7e-6; ~~HunyuanVideoDitParityTests~~, dumps via `Parity/hunyuan_video_transformer_parity_dump.py`) — held through the GPU-RoPE + fp8-native migrations.
+
+**VAE decode: internally cross-verified** (batched replicate-pad CausalConv3d corr=1.000000 / maxAbs 7e-5 vs the per-frame host reference on the real checkpoint, `HunyuanVideo_Gpu_VaeDecode_BatchedMatchesPerFrame`; tiled-vs-untiled corr 0.9997) but **no Python reference dump yet** — visual-only vs upstream, the remaining parity gap.
+
+E2e coherent at 2.15 s/step (fp8-resident + `numerics.fp8Native=true`), quality clean vs the F16-fallback baseline (~1% mean px noise, no DC bias — embedded guidance, no CFG).
+
+**CLI catalog-path re-verified 2026-07-21** (`HunyuanVideoRecipe`, `hartsy video -m hunyuan-video`, bf16 checkpoint + BF16→F16 cast) — coherent, prompt-faithful cat-in-grass clip on the first attempt, no bug found.
+
+## Kandinsky-5.0 T2V Lite (2B)
+
+✅(e2e)
+
+Real-weight coherent prompt-faithful output on the 4090 (2026-07-02, first attempt) — `Kandinsky5_Gpu_T2V_ShortClip`, 25f 512×512 cfg 5.0, pre-computed Qwen2.5-VL/CLIP-L embeddings. VAE = the parity-tracked HunyuanVideo decoder (see its row).
+
+Numeric layer-diff vs the diffusers `Kandinsky5Transformer3DModel` pending; T2I backbone shares the transformer classes.
+
+**Live Qwen2.5-VL/CLIP-L text encoding shipped + CLI catalog-path re-verified 2026-07-21** (`Kandinsky5VideoRecipe`, `hartsy video -m kandinsky5-video`) — coherent on the first attempt with the new live-encode path too.
+
+## LTX-Video / LTX-2 / WanAnimate / WanS2V / Lance-video
+
+⚠️ mixed
+
+See [video status](../MODEL_STATUS_VIDEO.md) for per-checkpoint generation and numerical coverage. LTX-Video/Lance CLI generation was verified July 21. The July 21 split LTX-2.3 checkpoint run produced checkerboard/noise with exploding VAE up-stage activations (±33→±943); this is historical failed evidence, not a current rerun.
+
+Later VAE layer-diff work corrected spurious upsampler residuals and padding ([reference procedure](../../../benchmarks/ltx2_conv_layerdiff/README.md)); rerun the exact split checkpoint before marking that failure resolved.

@@ -52,16 +52,12 @@ tokens (channels x patches), a result at most 2^28 values; larger requests are r
 - Upstream's flash varlen attention on CUDA runs in BF16; this port runs F32, so it was compared with upstream's CPU (SDPA) branch only.
 - Float16 cache storage and MNE's IIR and annotation paths are not reproduced.
 
-## Evidence
+## Comparison scope
 
-See `PARITY_VERIFICATION.md` (Universal Brain rows): the filters against MNE 1.13.2 (160, 256 and 1000 Hz recordings), every encoder stage against the upstream
-modules (the release checkpoint, and a small random one that CI runs), and one real 61 s recording, **all eight of its windows**, through the whole pipeline against
-upstream's own preprocessing plus the upstream modules. All of it is **CPU, float32**, except the CUDA check: On an RTX 3060 (CUDA, default TF32) the 8 windows of the same recording take 55-103 ms each after the first and peak at 1.3 GB of device memory; their tokens differ from the CPU's by 7.2e-4 relative RMS (TF32 and cuDNN convolution: on the tiny checkpoint with exact GEMM and cuDNN off the stages match upstream to 1.6e-6).
+The [parity ledger](../Checklists/PARITY_VERIFICATION.md) covers CPU F32 filters against MNE
+1.13.2 at 160/256/1000 Hz, encoder stages and all eight windows of one 61 s recording. On the
+same windows, RTX 3060 CUDA with TF32 differed from CPU by 7.2e-4 relative RMS.
+The tiny checkpoint with exact GEMM and cuDNN disabled reached 1.6e-6 against upstream.
 
-The preprocessing reference is not a transcription: `tools/parity/universal_brain_neuralset_prep.py` runs neuralset 0.5.0's `EegExtractor._preprocess_raw` (from PyPI,
-configured from the release's `config.json`, on MNE 1.13.2) in the `hartsy-ref:universal-brain` image. Its version is not the monorepo commit the encoder
-modules come from; the modules and the extractor agree on the settings in `config.json`, and the output matched the earlier hand transcription to 4e-9.
-The channel positions in the reference come from upstream's route (a `standard_1005` montage through `fsaverage_head_to_mni`; `tools/parity/universal_brain_positions.py`
-does it without the image). The engine has no electrode table: the caller supplies positions, in MNI305 metres, from whichever template they use. Two standard templates
-differ by centimetres (17 mm at the largest of 64 channels between `standard_1005` and MNE's `fsaverage_1005.tsv`), so positions from another template give slightly different
-tokens; that is the caller's choice, not an error in either.
+Supply electrode coordinates in MNI305 metres from the same template on both sides.
+`standard_1005` and `fsaverage_1005.tsv` differ by up to 17 mm over 64 channels.

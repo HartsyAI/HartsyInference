@@ -1,20 +1,17 @@
-# Model status index
+# Model status
 
-Load only the modality needed. Cross-cutting work: [ROADMAP](ROADMAP.md); numerical evidence: [PARITY_VERIFICATION](PARITY_VERIFICATION.md); failure patterns: [TROUBLESHOOTING](TROUBLESHOOTING.md).
+Use the [catalog lookup](../SUPPORTED_MODELS.md) for model IDs and declared support. Use the following files for evidence and gaps.
+Search with `rg -in 'model' docs/Checklists -g 'MODEL_STATUS_*.md'`, then read the matching section.
 
-| Modality | Status + open work |
-|---|---|
-| **Image** (diffusion T2I) | [MODEL_STATUS_IMAGE.md](MODEL_STATUS_IMAGE.md) |
-| **Audio** (TTS / STT / codec / VC / music / separation / EEG signal encoder) | [MODEL_STATUS_AUDIO.md](MODEL_STATUS_AUDIO.md) |
-| **Video** (T2V / I2V) | [MODEL_STATUS_VIDEO.md](MODEL_STATUS_VIDEO.md) |
-| **World / interactive** | [MODEL_STATUS_WORLD.md](MODEL_STATUS_WORLD.md) |
-| **3D** (image → mesh) | [MODEL_STATUS_3D.md](MODEL_STATUS_3D.md) |
-| **Vision** (CLIP / detection / segmentation) | [MODEL_STATUS_VISION.md](MODEL_STATUS_VISION.md) |
-| **LLM + text encoders + VLMs + embeddings** | [MODEL_STATUS_LLM.md](MODEL_STATUS_LLM.md) |
+- [Image generation and editing](MODEL_STATUS_IMAGE.md)
+- [Vision, segmentation and depth](MODEL_STATUS_VISION.md)
+- [Video and restoration](MODEL_STATUS_VIDEO.md)
+- [World and interactive](MODEL_STATUS_WORLD.md)
+- [3D, rigging and splats](MODEL_STATUS_3D.md)
+- [Speech, music, codecs and EEG](MODEL_STATUS_AUDIO.md)
+- [Text, VLMs, encoders and embeddings](MODEL_STATUS_LLM.md)
 
+✅ real output checked · 🔬 scoped comparison · 🔧 or 🧪 pending validation · 🚧 scaffold ·
+⛔ blocked · ❌ absent · ⚠️ mixed coverage. Check variant and backend before generalizing.
 
-Legend: ✅ real-weight end-to-end output checked; 🔬 scoped numerical parity; 🔧 built, verification incomplete; 🚧 scaffold; ⛔ blocked; ❌ not started; ⚠️ mixed coverage.
-
-Status of record for every model id is [SUPPORTED_MODELS.md](../SUPPORTED_MODELS.md), built from the code registries and the catalog (verified, validation pending, structural, code only, not wired). A symbol in the modality documents records evidence; where it is ahead of the catalog word, the catalog word governs.
-
-Read the evidence beside each symbol: a coherent generation, component comparison, consumer run and full numerical parity establish different things. Synthetic finite tensors or a skipped resource-gated test do not establish real-weight verification. Per-model gaps belong in each modality's Remaining work section.
+[Parity evidence](PARITY_VERIFICATION.md) · [Vulkan](VULKAN_STATUS.md) · [Roadmap](ROADMAP.md) · [Diagnostics](TROUBLESHOOTING.md)

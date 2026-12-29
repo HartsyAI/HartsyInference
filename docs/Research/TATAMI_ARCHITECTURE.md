@@ -36,54 +36,32 @@ Set `paths.modelsRoot` to a Swarm models directory. The base belongs under `Stab
 
 For a real-weight run, set `HARTSY_GPU_TEST_KNOBS=paths.modelsRoot=<model root>`, `TATAMI_INPUT` to a PNG and `TATAMI_OUT` to a scratch folder. Run `TatamiRealWeightsTests.SelectedMapsFromOneTexture` in HartsyInference.Engine.Tests. Optional `TATAMI_MAPS` accepts comma-separated map names. Use the same image with the upstream image-to-material workflow. The comparison fixture is the first frame of FFmpeg's `testsrc2=size=256x256`.
 
-All twelve local files matched the hashes below. The base contains 3,613 entries including quantization metadata. Every adapter contains 723 rank-128 A/B pairs. Each pair's dimensions match the targeted base tensor after removing the `diffusion_model.` prefix. Each VAE contains 194 tensors. Stored albedo, depth and normals conditionings have 359, 338 and 354 tokens respectively, each of width 3,584.
-
 ### Reference comparison
 
-The measurements in this section and the larger comparisons below record the original convolution-only wrapping. See [the updated results](#whole-image-wrapping) for alpha.508.
-
-On 2026-12-24 an RTX 3060 12 GB ran all five adapters in the order below. Each pass matched 723 of 723 weights. The native run took 29 m 52 s with streamed weights. The highest of 835 device-wide memory samples was 3,458 MiB. Sampling can miss brief peaks and includes other GPU users. The pinned ComfyUI workflow took 22 m 17 s using PyTorch 2.6.0+cu124, with VRAM offload, asynchronous offload disabled and 4 GB reserved. Both used the same 256×256 input.
-
-Values are decoded PNG samples divided by their integer maximum. The edge statistic averages the mean absolute differences between the two opposing rows and the two opposing columns. The test pattern itself has discontinuous edges.
-
-| Map | Depth | Mean absolute error | Maximum error | Pearson r | Edge difference, native / reference |
-|---|---:|---:|---:|---:|---:|
-| Base color | 8 | 0.007062 | 0.37255 | 0.99850 | 0.1355 / 0.1352 |
-| Roughness | 8 | 0.039627 | 0.07843 | 0.97541 | 0.0073 / 0.0052 |
-| Height | 16 | 0.033483 | 0.31057 | 0.98677 | 0.0600 / 0.0807 |
-| Ambient occlusion | 8 | 0.010155 | 0.21569 | 0.97246 | 0.0102 / 0.0123 |
-| Normal | 8 | 0.001535 | 0.02353 | 0.99994 | 0.0009 / 0.0013 |
-
-Mean angular error was 0.435° with positive Y correlation (0.9621). Height spanned the full 16-bit range. Native roughness averaged 0.3145 versus 0.2749 upstream. The whole-image comparison below isolates the effect of the VAE boundary treatment.
+Use [whole-image wrapping](#whole-image-wrapping) for alpha.508. The
+[earlier convolution-only results](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/docs/Research/TATAMI_ARCHITECTURE.md#reference-comparison) used the same
+ComfyUI PNGs. On RTX 3060 12 GB, 2026-12-24, the 256² diagnostic took 29 m 52 s
+streamed and 22 m 17 s in ComfyUI (torch 2.6.0+cu124, VRAM offload, async offload off,
+4 GB reserved). Device peak sampled 3,458 MiB including other users.
 
 ### Larger material comparisons
 
-On 2026-12-24 the same RTX 3060 ran the five-map sequence on the 512×512 grayscale [brick](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.brick) and [grass](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.grass) PNGs from scikit-image 0.25.2. Input SHA-256 values are `7966caf324f6ba843118d98f7a07746d22f6a343430add0233eca5f6eaaa8fcf` and `b6b6022426b38936c43a4ac09635cd78af074e90f42ffa8227ac8b7452d39f89`, respectively. The native alpha.505 build at `f3b3d5756` took 11 m 57 s and 7 m 35 s. The same pinned ComfyUI workflow reported 455.11 s and 542.40 s with `--novram --disable-pinned-memory --disable-dynamic-vram --disable-async-offload`. Disk cache and offloading affect these timings.
+512² grayscale scikit-image 0.25.2 inputs. Times are alpha.505 `f3b3d5756` / ComfyUI.
+Cache and offload settings affect them. ComfyUI used `--novram --disable-pinned-memory
+--disable-dynamic-vram --disable-async-offload`.
 
-| Input | Map | Mean absolute error | Maximum error | Pearson r | Edge difference, native / reference |
-|---|---|---:|---:|---:|---:|
-| Brick | Base color | 0.006771 | 0.20784 | 0.99761 | 0.0319 / 0.0719 |
-| Brick | Roughness | 0.033222 | 0.15294 | 0.99593 | 0.0219 / 0.0315 |
-| Brick | Height | 0.056733 | 0.58412 | 0.97804 | 0.1294 / 0.3719 |
-| Brick | Ambient occlusion | 0.001655 | 0.04314 | 0.96654 | 0.0052 / 0.0095 |
-| Brick | Normal | 0.003302 | 0.08628 | 0.99969 | 0.0060 / 0.0077 |
-| Grass | Base color | 0.003304 | 0.13725 | 0.99528 | 0.0195 / 0.0386 |
-| Grass | Roughness | 0.001920 | 0.03137 | 0.98697 | 0.0053 / 0.0070 |
-| Grass | Height | 0.019169 | 0.22840 | 0.98219 | 0.0207 / 0.0293 |
-| Grass | Ambient occlusion | 0.019891 | 0.38431 | 0.99051 | 0.0241 / 0.0404 |
-| Grass | Normal | 0.007818 | 0.39216 | 0.99843 | 0.0239 / 0.0306 |
-
-Mean normal errors were 0.958° and 1.942°. Both height outputs preserved 16 bits. A repeat of the 256² diagnostic after these tests reproduced all five original native PNGs byte for byte. For each input, the native roughness-only run matched the roughness PNG in its five-map run. The signed mean difference (native minus upstream) was +0.03963 on the diagnostic, +0.03317 on brick and −0.00133 on grass. Switching the upstream VAE to FP32 gave roughness mean absolute errors of 0.041479, 0.030338 and 0.001626 respectively.
-
-Neither the isolated adapter run nor the FP32 VAE reference eliminated the roughness discrepancy on brick. The signed differences rule out a uniform correction. These measurements describe agreement with ComfyUI. They do not establish physical material accuracy.
-
-The isolated ThreeD consumer imported all five upstream maps. The saved files matched SHA-256, including the 16-bit height PNG. A browser check assigned them to a UV-mapped GLB, reloaded the project and restored its original material.
+| Input | SHA-256 | Time |
+|---|---|---|
+| [Brick](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.brick) | `7966caf324f6ba843118d98f7a07746d22f6a343430add0233eca5f6eaaa8fcf` | 717 / 455.11 s |
+| [Grass](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.grass) | `b6b6022426b38936c43a4ac09635cd78af074e90f42ffa8227ac8b7452d39f89` | 455 / 542.40 s |
 
 ### Whole-image wrapping
 
-On 2026-12-24 and 25 the RTX 3060 ran the same inputs with whole-image VAE wrapping at `8601e9002`. The reference PNGs and original native outputs above were unchanged. Each five-map run reproduced the new height and roughness pixels from the corresponding two-map run. Every map loaded 723 of 723 adapter tensors. All three height maps retained 16 bits.
-
-MAE is the mean absolute error against the upstream PNG, including every channel. Rim MAE uses only the outermost rows and columns, counting corners once. This differs from the opposing-edge statistic above. Maximum error and Pearson r describe the new output.
+RTX 3060, 2026-12-24 to 25, `8601e9002`. All 723 adapter tensors matched per map.
+Height stayed 16-bit. Height and roughness pixels matched between two- and five-map runs.
+MAE averages absolute differences across channels after dividing decoded PNG samples by
+their integer maximum. Rim MAE uses only outer rows and columns with corners counted once.
+Old means convolution-only. Max error and Pearson r refer to the new build.
 
 | Input | Map | Old MAE | New MAE | Maximum error | Pearson r | Old rim MAE | New rim MAE |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -104,8 +82,6 @@ MAE is the mean absolute error against the upstream PNG, including every channel
 | Grass | Normal | 0.007818 | 0.003540 | 0.109804 | 0.999706 | 0.025014 | 0.003439 |
 
 Whole-image MAE decreased in 14 of 15 cases. Brick AO increased by 0.000966 despite improved maximum and rim errors. Diagnostic height improved overall but worsened at its rim. Mean normal errors were 0.207°, 0.407° and 0.898° for the diagnostic, brick and grass respectively. Roughness still differs by material. Against the FP32 VAE reference the new roughness MAEs were 0.004727, 0.014192 and 0.001185.
-
-Two alternating height-only comparisons on brick against `63a72f778` gave identical decoded samples within each build. The highest device-wide readings at 250 ms intervals rose from 2,572 to 2,710 MiB. The extra VAE context increases intermediate sizes. Caching and streaming make elapsed times variable. See [the run table](https://github.com/HartsyAI/HartsyInference/pull/2006) for the timings and digests.
 
 #### Height intermediates
 

@@ -18,30 +18,18 @@ and their outputs are restricted to noncommercial research, with an acceptable u
 or derivatives requires the same terms and a licence copy. Publications must acknowledge the research materials.
 Keep any evaluation local to an authorised research environment. This note supplies no upstream code, weights or outputs.
 
-## What the result needs to represent
+## Point coordinates and confidence
 
-A prompt can contain multiple clicks. The same object can have prompts in multiple frames. A sparse tracker returns
-a position per input query per frame, including frames preceding the query. The source frame and object alone can
-therefore never identify a click uniquely. Flatten prompts in input order, then their points, and preserve that
-zero-based query index when a predictor groups work by query frame. Include each estimate even during occlusion.
-Keep visibility, confidence in the location, and probability of physical motion separate. A stationary object can move
-across the image during camera motion.
+Flatten prompts and their clicks in input order. Preserve each zero-based query index through time grouping.
+Emit one `VisionTrackedPoint` per query per frame, including earlier frames and occlusions.
+`VisionResult.PointTracks` and the API/CLI `pointTracks` use source pixels with top-left centre (0.5,0.5).
+Subtract 0.5 before prediction and restore it after rescaling. Mask tracks stay in `Tracks`.
+Keep visibility, position confidence and physical motion separate. Camera motion alone can move a point.
 
-`VisionResult.PointTracks` carries those observations as `VisionTrackedPoint` records. Object-mask tracking continues to
-use `Tracks`. An API result and the CLI frame sidecar both use `pointTracks` with coordinates in source pixels and
-top-left centre at (0.5, 0.5). The published predictor uses (0, 0) there, so convert by subtracting 0.5 before the
-predictor and adding it back after mapping predictions to source resolution. Apply that conversion once only.
+## Before enabling inference
 
-## Open implementation work
-
-1. Inspect checkpoint names, shapes and dtypes against the pinned predictor. Check whether the existing
-   `VggtOmegaAggregator` can supply exactly the required features. Compare normalization, patch locations, special
-   tokens, frame attention pattern and feature taps before reusing weights or the DPT feature path.
-2. Validate explicit point queries first. The published predictor groups queries by time, processes clips in both
-   directions and augments explicit queries with nearby support points. Grid and masked-grid modes have different
-   sampling semantics. Avoid silently substituting one for the other.
-3. Capture an authorised reference run on a short moving object with a static background, occlusion, and queries at
-   distinct times. Compare positions in original pixels and all three score arrays before applying any threshold.
-   Record cold load and warm inference time separately. Check long-window handling separately.
-4. Gate any research model before loading it, reject unsupported prompts, preserve timestamps and release frame
-   buffers on cancellation. A real-weight check is required before listing a runnable model or claiming parity.
+- Compare headers, normalization, patch and special tokens, attention and feature taps with `VggtOmegaAggregator`.
+- Check bidirectional explicit queries including support points before grid or masked-grid sampling.
+- Capture an authorized moving-object clip with a stationary background, occlusion and multiple query times.
+  Compare raw positions and three scores before thresholds. Check long windows and time cold and warm runs.
+- Gate research use before loading. Reject unsupported prompts, preserve timestamps and release buffers on cancellation.

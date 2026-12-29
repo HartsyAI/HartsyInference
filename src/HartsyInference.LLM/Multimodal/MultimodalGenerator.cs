@@ -93,18 +93,8 @@ public sealed class MultimodalGenerator
         JinjaChatTemplate multimodal = new(source, prependBos: true, renderImageBlocks: true);
         ChatMessage user = ChatMessage.User(question) with { Blocks = [new ImageBlock(0), new TextBlock(question)] };
         int[] ids = directAnswer
-            ? multimodal.Encode(tokenizer, [user, ChatMessage.Assistant("")], addGenerationPrompt: false)
+            ? MuseGlimmerChatTemplate.EncodeAnswer(multimodal, tokenizer, [user])
             : multimodal.Encode(tokenizer, [user], addGenerationPrompt: true);
-        if (directAnswer)
-        {
-            // The template has a reasoning effort level but no off switch. Render its ordinary user-facing
-            // assistant header and remove the empty turn's close token to continue straight into the answer.
-            int[] header = SpecialLiteralEscaper.EncodeRendered("<|start|>assistant to=user<|message|>", tokenizer);
-            if (ids.Length <= header.Length || ids[^1] != Token("<|eot|>")
-                || !ids.AsSpan(ids.Length - header.Length - 1, header.Length).SequenceEqual(header))
-                throw new InvalidOperationException("Muse Glimmer did not render a user-facing assistant answer header.");
-            ids = ids[..^1];
-        }
         int offset = Array.IndexOf(ids, marker);
         if (offset < 0 || offset != Array.LastIndexOf(ids, marker))
             throw new InvalidOperationException("Muse Glimmer chat template did not render exactly one image placeholder.");

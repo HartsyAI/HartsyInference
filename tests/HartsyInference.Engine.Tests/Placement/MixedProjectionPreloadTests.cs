@@ -1,6 +1,7 @@
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Services;
 using HartsyInference.LLM.Transformer;
 using HartsyInference.ModelAssets.Gguf;
 
@@ -112,6 +113,19 @@ public sealed class MixedProjectionPreloadTests
             Assert.Equal(single.Sum(Bytes), demand.DenseBytes);
             Assert.Equal(stage.Sum(Bytes), Assert.Single(demand.LayerBytes!));
             Assert.Equal(64 * 32 * sizeof(ushort), demand.WeightCasts!.Total);
+            (List<Tensor> discardable, long bytes) = TextService.ResidentProjectionSplits(model.EnumerateWeights, Bytes);
+            Assert.Equal(mixed ? 0 : 5, discardable.Count);
+            Assert.Equal(single.Sum(Bytes) - model.EnumerateWeights(false).Sum(Bytes), redundant ? bytes : 0);
+            Assert.DoesNotContain(discardable, t => stage.Contains(t));
+            if (!mixed)
+            {
+                Tensor absent = weights["model.layers.0.mlp.up_proj.weight"];
+                Tensor cast = weights["model.layers.0.mlp.gate_proj.weight"];
+                (List<Tensor> resident, long actual) = TextService.ResidentProjectionSplits(model.EnumerateWeights,
+                    t => t == absent ? -1 : t == cast ? Bytes(t) + 1 : Bytes(t));
+                Assert.Equal(3, resident.Count);
+                Assert.Equal(bytes - Bytes(absent) - Bytes(cast), actual);
+            }
             if (mixed)
             {
                 foreach (string projection in new[] { "q", "k", "v" })

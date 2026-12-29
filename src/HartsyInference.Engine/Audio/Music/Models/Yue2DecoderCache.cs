@@ -73,7 +73,8 @@ internal sealed class Yue2DecoderCache(Yue2Pipeline pipeline, IReadOnlyDictionar
             }
         }
         return problems.Count == 0 ? null
-            : $"The decoder file '{System.IO.Path.GetFileName(path)}' is not a YuE2 VAE: {problems.Count} difference(s), first: {string.Join("; ", problems.Take(3))}.";
+            : $"The decoder file '{MusicRequestFields.DecoderName(path)}' is not a YuE2 VAE: "
+                + $"{problems.Count} difference(s), first: {string.Join("; ", problems.Take(3))}.";
     }
 
     private void Drop(IBackend backend)

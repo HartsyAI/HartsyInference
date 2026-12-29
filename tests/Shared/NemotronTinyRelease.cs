@@ -66,7 +66,7 @@ public static class NemotronTinyRelease
 
     /// <summary>Writes the release; <paramref name="head"/> replaces the random <c>lm_head</c> when given, and <paramref name="fp8Query"/> stores the first layer's query projection as per-tensor FP8
     /// (an E4M3 weight with its <c>weight_scale</c> and <c>input_scale</c>), the way the mixed release stores its FP8 projections.</summary>
-    public static void Write(string directory, Tensor? head = null, bool fp8Query = false)
+    public static void Write(string directory, Tensor? head = null, bool fp8Query = false, bool bf16Norm = false)
     {
         File.WriteAllText(Path.Combine(directory, "config.json"), ConfigJson());
         File.WriteAllText(Path.Combine(directory, "decision.json"), DecisionJson());
@@ -103,6 +103,11 @@ public static class NemotronTinyRelease
         }
         try
         {
+            if (bf16Norm)
+            {
+                using Tensor norm = w["model.norm.weight"];
+                w["model.norm.weight"] = norm.CastTo(DType.BF16);
+            }
             SafeTensorsWriter.Save(Path.Combine(directory, "model.safetensors"), w);
         }
         finally

@@ -108,7 +108,8 @@ public sealed class ClefDecisionPipeline : IDecisionPipeline
         return IsQwen4Release(directory) ? OpenQwen4(directory, backend) : Open(directory);
     }
 
-    private static bool IsQwen4Release(string directory)
+    /// <summary>Selects the Clef-2 release files for both opening and cache validation.</summary>
+    internal static bool IsQwen4Release(string directory)
     {
         string configPath = Path.Combine(directory, "config.json");
         if (!File.Exists(configPath))

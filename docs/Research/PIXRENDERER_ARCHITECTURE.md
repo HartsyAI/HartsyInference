@@ -50,23 +50,11 @@ separate path to the BF16 Wan umT5 repack. To produce the latter, use `Streaming
 The original file's SHA-256 is `7cace0da2b446bbbbc57d031ab6cf163a3d59b366da94e5afe36745b746fd81d`.
 Preserve the original tensor names. No Python installation is required.
 
-```csharp
-PixRendererService renderer = new(backend, checkpointDirectory, textEncoderPath);
-PixRendererRequest request = new()
-{
-    Prompt = "An orange ball rolling across a studio floor",
-    Structure = drivingRgbFrames,
-    Seed = 42,
-};
-renderer.Render(request, frame => SaveRgb(frame.Index, frame.Rgb), cancellationToken);
-```
-
-The synchronous callback receives one RGB24 frame at a time in presentation order. Supply one to 161
-frames at 1280 × 704, all with the same geometry. The clip length is bounded to the checkpoint's 41-latent
-training window. The service uses the supplied card's launch geometry for noise. It streams the text
-encoder and keeps attention history in host memory at half precision. Full blocks retain up to 31 frame
-slots, around 9.36 GiB across all 30 layers. Allow additional RAM for the checkpoint file cache and input.
-Offline weights, longer streams, video transport and the 4K refiner are outside this service.
+Call `PixRendererService.Render` with a `PixRendererRequest`, a synchronous RGB24 frame
+callback and a cancellation token. Supply 1–161 frames at 1280×704. Budget about 9.36 GiB
+of host memory for 31 half-precision history slots across 30 layers, plus input and file cache.
+The 41-latent training window bounds length. Compare with matching launch geometry.
+The service excludes offline weights, transport and 4K refinement.
 
 ## Comparison protocol
 

@@ -14,7 +14,7 @@ namespace HartsyInference.Engine.Services;
 /// (a Conv3d→Linear reshape on four mid-attention tensors; the structural ldm→diffusers key remap already exists
 /// via <c>CheckpointConvertUtils.ConvertVaeEncoderKey</c>). This constructor fails fast on that specific, named gap
 /// (before spending any Llava/CLIP encode compute, since no session can proceed past it regardless) rather than
-/// guessing at an unvalidated encode path — and <see cref="WorldService.LoadHunyuanGameCraft"/> checks the same
+/// guessing at an unvalidated encode path — and <see cref="Worlds.WorldPlanResolver"/> checks the same
 /// gap even earlier, before loading the checkpoint set at all.
 /// <para>Chunked generation itself — driving <c>GameCraftFrameStepper</c> from queued WASD-style actions — is not
 /// implemented in this pass either (this task is the checkpoint <b>loader</b>; wiring a live session is real
@@ -23,17 +23,11 @@ namespace HartsyInference.Engine.Services;
 /// <see cref="HunyuanGameCraftPipeline"/> built by some other path that does supply a VAE encoder.</para></summary>
 public sealed class HunyuanGameCraftWorldSession : IWorldSession
 {
-    private const string NotImplementedMessage =
-        "Hunyuan-GameCraft interactive generation is not implemented yet — this pass only built the checkpoint " +
-        "loader (HunyuanGameCraftPipeline.LoadFromPath). Driving a live session (text conditioning, WASD action " +
-        "parsing, chunked GameCraftFrameStepper stepping) is real follow-up work.";
+    internal const string NotImplementedMessage =
+        "Hunyuan-GameCraft sessions are unavailable until the engine can generate frames from interactive actions.";
 
     internal const string MissingVaeEncoderMessage =
-        "Hunyuan-GameCraft world sessions need a VAE encoder to turn WorldRequest.InitImage into chunk-0 history, " +
-        "and HunyuanGameCraftPipeline.LoadFromPath does not build one yet (the structural ldm->diffusers key remap " +
-        "exists via CheckpointConvertUtils.ConvertVaeEncoderKey, but the mid-attention Conv3d->Linear reshape " +
-        "HunyuanVideoCheckpointConverter.ConvertVaeDecoder's AttnProj applies for the decoder has no encoder-side " +
-        "counterpart wired up yet). See HunyuanGameCraftPipeline.CanEncodeReferenceFrame.";
+        "Hunyuan-GameCraft sessions are unavailable because the engine cannot build the VAE encoder for the seed image.";
 
     /// <summary>Validates the request shape, then fails fast with <see cref="MissingVaeEncoderMessage"/> unless <paramref name="pipeline"/> was built with a VAE encoder (never true for a <see cref="WorldService"/>-loaded pipeline today). Parameters are accepted (rather than an argumentless constructor) so the shape matches every other loaded world model's session — <see cref="WorldService.LoadHunyuanGameCraft"/> passes its real, loaded components — and so a future VAE-encoder follow-up has everything it needs already threaded through.</summary>
     internal HunyuanGameCraftWorldSession(HunyuanGameCraftPipeline pipeline, LlamaStyleEncoder llava,

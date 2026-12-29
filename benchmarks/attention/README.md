@@ -1,10 +1,5 @@
 # Attention evidence program
 
-PR 01 is observation and measurement work: its production arithmetic, admission, memory budgets, workspaces,
-ordering, synchronization and fallback selection must remain unchanged. The subsequent PR 02 authorization is
-recorded in the [implementation queue](proposed-queue.md); its semantic changes remain in a separate draft.
-Kernel sources and shipped PTX/SPIR-V stay in their existing locations.
-
 The frozen endpoints, baseline/Kitchen revisions and statistical constants live in [protocol.json](protocol.json).
 The independent semantic authority remains [the attention contract](../../docs/ATTENTION_CONTRACT.md).
 These tools complement [OpParity and GenCapture](../../docs/VERIFICATION.md) and the existing
@@ -12,7 +7,7 @@ These tools complement [OpParity and GenCapture](../../docs/VERIFICATION.md) and
 
 ## Build identities
 
-Create a detached worktree at `baseline_commit` from the protocol. Build this PR's harness against that tree:
+Check out `baseline_commit` in a detached worktree. Build the same harness against each production root.
 
 ```bash
 dotnet build benchmarks/HartsyInference.GpuBenchmarks -c Release -f net10.0 \
@@ -23,20 +18,13 @@ dotnet build benchmarks/HartsyInference.GpuBenchmarks -c Release -f net10.0 -o /
 dotnet build tools/GenCapture -c Release -f net10.0 -o /external/evidence/diagnostic-request
 ```
 
-This substitutes **all production project references and kernel artifacts**, retaining only the measurement tool
-from PR 01. The pristine assemblies have no `AttentionEvidence` type. Keep production assembly, native library,
-kernel, tool, fixture and settings identities separately. Never call instrumented assemblies pristine B0.
-Always select one target framework when using a common output directory.
-
-Telemetry is default off. `AttentionEvidence.Begin(capacity)` allocates a bounded host-only buffer before observed
-work; overflow or an unfinished writer invalidates the capture. Synchronous contexts do not cross `await` or graph
-replay. Graph evidence needs both capture-time implementation attribution and actual replay observations. Host
-positions, logical preparation bytes and candidate lowering declarations are distinct from device positions,
-measured bandwidth and proof that preparation executed. Diagnostic tensor captures remain separate.
+Use one framework per output directory. Hash production assemblies, libraries, kernels, tools, fixtures and settings separately.
+B0 has no `AttentionEvidence` instrumentation. Allocate bounded host telemetry before observation. Overflow, unfinished writes,
+async boundaries and replay need separate checks. Distinguish graph capture from actual replay and planned bytes from measured work.
 
 ## Shared fixtures and operation cells
 
-Use an external artifact directory. The example creates a pilot, **unreviewed** fixture:
+Create a fresh external pilot. Its numerical definition starts unreviewed.
 
 ```bash
 python benchmarks/attention/evidence.py fixture --id pilot --heads 2 --kv-heads 2 \
@@ -47,23 +35,13 @@ dotnet /external/evidence/diagnostic-operation/HartsyInference.GpuBenchmarks.dll
   --out /external/evidence/result.json
 ```
 
-Set `HARTSYINFERENCE_BENCH_BACKEND=vulkan` for Vulkan and its existing device selector when needed. Both
-`attention-table --fixture` and `attention-evidence` use the shared runner. `--boundary resident` uses device
-timestamps; `--observe /external/evidence/observations.json` enables the lightweight collector **during warmups**.
-`--boundary observe` discovers the executed branch and reports `timing_eligible: false`. Register the expected
-branch from reviewed path evidence before timing; `public` and `resident` require `--expect-branch ID` and cannot
-learn their acceptance branch from the candidate. Unreviewed acceptance or failed quality also makes
-`timing_eligible` false; measured pilot timings remain descriptive. Cohort, memory and campaign checks still apply.
-Use fresh output paths; evidence is
-immutable. Oracle comparisons, tensor loading and all hashing occur outside timed regions.
+Use `HARTSYINFERENCE_BENCH_BACKEND=vulkan` for Vulkan. `observe` discovers a branch and cannot qualify for timing.
+Review the route independently and register `--expect-branch ID` for `resident` (device timestamps) or `public`.
+`--observe FILE` collects during warmups. Hash, load tensors and compare oracles outside timing. Keep each output immutable.
 
-The fixture must match the catalog arm's entry, Q/O dtype, K/V dtype and legacy assertion; explicit catalog grants
-must also match. The runner rejects mismatches before backend creation and never rewrites fixtures or casts their
-operands to satisfy an arm label. Fixture permissions remain authoritative; an arm's knobs do not grant precision.
-For example, freeze a separate F32-Q/F16-KV Flash fixture with `--route Flash --dtype f32 --kv-dtype f16` for
-`fa-f16kv`; add `--causal` for bottom-right causality. `--query-offset` overrides the default alignment explicitly.
-Every fixture remains unreviewed until its numerical definition passes review. A forced split name alone does not
-prove split execution: register and assert the actual split branch on eligible hardware/shapes.
+Match entry, Q/O and K/V dtypes, legacy assertion and explicit catalog grants. Arm knobs cannot grant precision.
+For `fa-f16kv` use `--route Flash --dtype f32 --kv-dtype f16`. Causal alignment defaults to bottom right with
+`--causal`. Override with `--query-offset`. Confirm split dispatch from actual branch evidence.
 
 OpParity consumes the identical bytes:
 
@@ -72,14 +50,9 @@ dotnet run --project tools/OpParity -c Release -f net10.0 -- shared-attention \
   --fixture /external/evidence/pilot/fixture.json --backend cuda:0 --out /external/evidence/parity.json
 ```
 
-The C# pilot reader currently certifies only ordinary dense attention with no `call.api` marker or `api: dense`.
-Other API markers (including Sage, decode, speculative merge and Sol-Attn), unknown call options, auxiliary operands
-and prepared reuse counts other than one are rejected before tensor loading. Removing the API marker does not make
-merge operands or sparse options supported. Unsupported mask, metadata, differing value dimensions and nonstandard
-valid-length cases fail explicitly; they need oracle/adapter
-extensions before the complete corpus can run. The Python fixtures also support boolean/int32 metadata,
-broadcast masks, strided storage, speculative prefix state and Sol-Attn metadata. A common random seed is never
-treated as equivalent input storage. New tolerances remain `reviewed: false`; `--mandatory true` rejects them.
+Use the same bytes for each oracle. The original C# pilot accepted only ordinary dense calls without specialized operands,
+prepared reuse or unsupported options. Verify the current adapter and independent oracle before attributing a specialized result.
+`--mandatory true` rejects unreviewed tolerances.
 
 ```bash
 python benchmarks/attention/evidence.py matrix --kitchen /external/kitchen-K0 --cohort COHORT \
@@ -88,19 +61,14 @@ python benchmarks/attention/evidence.py cell-fixture --matrix /external/evidence
   --cell tree-merge --out /external/evidence/tree-merge
 ```
 
-The generated cells are source-derived probes, **not a completed capability enumeration**. Review API/native
-constraints, upstream tests, queried runtime capabilities, exact transforms, formats/scales and output policies
-per cohort before freezing the matrix. Source availability and a valid public GPU fallback are separate facts.
-Preserve K0-valid, K0-rejected, K0-invalid and Not executed cells. Missing hardware or a build failure is Not
-executed. Required K0-invalid exceptions need exit review; never silently omit them or relabel a patched K1 as K0.
+Review native constraints, upstream tests, queried capabilities, transforms and formats per cohort.
+Record K0-valid, K0-rejected, K0-invalid and unexecuted cells separately. Missing hardware and failed builds mean unexecuted.
+Review exceptions explicitly. Keep patched K1 results separate.
 
 ## Isolated Kitchen environment
 
-Use a dedicated virtual environment with user site disabled, never the shared ComfyUI environment. Clone the
-exact protocol commit, download pinned dependency wheels into an external wheelhouse, install from that
-wheelhouse, and build a wheel from the clean pinned source. Keep full configure/build logs and compiler settings.
-For the current source, `COMFY_CUDA_ARCHS` can restrict a cohort build; record it. Install that wheel into the
-isolated environment, retain its hash, then lock:
+Build the pinned clean source in a dedicated virtual environment with user site disabled. Retain wheelhouse hashes, dependencies,
+compiler logs and `COMFY_CUDA_ARCHS`. Leave shared ComfyUI environments untouched.
 
 ```bash
 /external/venv/bin/python -s benchmarks/attention/evidence.py lock-environment \
@@ -110,14 +78,9 @@ isolated environment, retain its hash, then lock:
   --api sage --boundary resident --trials 1 --out /external/evidence/kitchen.json
 ```
 
-An unavailable extension records `native_ready: false`; a clean Python-only K0 can still probe public APIs with
-valid GPU fallbacks. An incompatible import, source mismatch or unavailable CUDA writes a non-ready lock and
-exits unsuccessfully. Native availability never establishes execution through a fallback. The lock records
-executable, dependencies, wheels, installed Python source, extension and Torch-native hashes plus runtime GPU
-queries. Before a mandatory campaign, review compiler flags and native identities, validate complete-operation
-versus resident-device timing, prepared-state reuse accounting, and output-format/precision equivalence. An
-unreviewed pilot result cannot establish a matched-quality Kitchen gate. Partial-block Sol rows explicitly marked
-dead have unspecified output and are excluded from its numerical comparison.
+`native_ready: false` may still allow public GPU fallbacks. Record the actual path, prepared-state reuse and output precision.
+A nonready lock or unreviewed pilot cannot establish matched quality. Omit explicitly dead partial-block Sol rows.
+Run `--diagnostics` separately from timing.
 
 ## Requests and equivalence
 
@@ -132,18 +95,12 @@ dotnet /external/evidence/b0-request/hartsy-gencapture.dll attention-request \
   --out /external/evidence/qwen-b0.json
 ```
 
-The request tool reads the copied `attention-protocol.json` beside the executable and records its hash. It executes
-exactly that protocol's warmup count, including lazy model loading in the first untimed request, then times the
-public Engine result including request-owned scheduler cleanup. It rejects early EOS or changed lengths. `dense` and `graph` lanes are separate;
-verify replay rather than assuming admission. The separate `batched` lane submits two concurrent ordinary requests
-and records group throughput plus each request's latency; its trace must prove actual batching. Request-level
-memory/TTFT sampling still needs campaign integration before exit. Krea manifests must pin DiT, encoder, VAE and auxiliary assets;
-the request specifies the protocol image settings and rejects a different recipe variant or seed. Its PNG is
-saved beside the result after timing, with pixel and artifact hashes. Freeze quality gates before comparing candidates.
+Hash the copied protocol and use its warmups. Time the complete public result including request-owned cleanup.
+Reject early EOS or changed lengths. Prove replay and batching from traces in their own lanes. Record TTFT, memory and
+individual request latency. Pin Krea DiT, encoder, VAE, auxiliaries, seed and recipe. Save PNG and hashes after timing.
 
-`telemetry_check.py` compares pristine/disabled/enabled operation results, complete output hashes and existing
-top-level route fields. It rejects divergence; its small-run overhead ratios are descriptive. It cannot establish
-all nested routes, real-generation identity or memory-pressure equivalence. Those remain separate required runs.
+`telemetry_check.py` compares pristine, disabled and enabled top-level routes and output hashes. Nested routes, memory
+pressure, real-generation identity and overhead need independent evidence.
 
 ## Timing, campaign review and shared hardware
 
@@ -158,16 +115,6 @@ include host gaps. Never substitute wall timing for an invalid device interval.
 reviewed quality/route/cache/memory/cohort evidence. The calculator does not collect or certify those facts.
 An inconclusive campaign requires a separately registered replication; keep failed confirmation sessions.
 
-Kitchen timing runs omit `--diagnostics`. A separate diagnostic run records executed Python functions, ATen
-operations and GPU kernel names when CUPTI is available; it is marked ineligible for timing acceptance. Returned
-outputs are released before replacement; the final output is retained for untimed validation. Prepared state is
-retained only in declared reuse calls, and preparation measurements do not retain an unrelated prepared copy.
-
-On the 4090, use the existing GPU lock through `run_attention_table.sh`, its quiet-window wait/watcher and foreign
-client checks. Quiet evidence must bracket every timed arm without gaps. Activity invalidates rows before table
-insertion. Missing status counters or authentication fail closed. Never stop Swarm, evict its models or restart
-shared GPU state. Perform diagnostic and timing runs separately and run only one GPU suite at a time.
-
-The [local status](reports/pr01-local-3060.json) records incomplete evidence. PR 01 stays draft until workload
-proof, numerical definitions, per-cohort runtime matrix, baseline campaigns, explicit exceptions and all three
-commit groups pass exit review. Later work remains in the [proposed queue](proposed-queue.md).
+Run one job at a time. On the 4090 use the GPU lock and quiet-window watcher in `run_attention_table.sh`.
+Bracket every timed arm. Reject missing counters, authentication failures and foreign activity. Preserve Swarm and shared models.
+See [campaign reports](reports/) and [historical 4090 pins](gpu-agent-handoff.md).

@@ -289,6 +289,12 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
     /// <summary>Maximum workspace for a bounded pass on each Qwen4 stage, before the device reserve.</summary>
     internal long Qwen4PrefillBytes { get; init; }
 
+    /// <summary>Activation cost per row before the full-context scratch cap.</summary>
+    internal long Qwen4PrefillBytesPerToken { get; init; }
+
+    /// <summary>Incremental demand for the on-demand GGUF route, excluding already loaded conversion buffers.</summary>
+    internal (long Window, long Commit)? Qwen4MappedRun { get; init; }
+
     /// <summary>Per-token scratch allowance from the same header as the loaded hybrid weights.</summary>
     internal long HybridPrefillBytesPerToken { get; init; }
 
@@ -333,6 +339,12 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
 
     /// <summary>Whether an attached Qwen4 cache can admit a whole expert from its own layers, including on reuse.</summary>
     internal bool? CanPrefetchExperts { get; init; }
+
+    /// <summary>Smallest complete expert the mapped Qwen4 cache can prefetch.</summary>
+    internal long? Qwen4PrefetchFloorBytes { get; init; }
+
+    /// <summary>A construction-time cache size must survive changes to the process knob.</summary>
+    internal bool Qwen4FixedCache { get; init; }
 
     /// <summary>A required prefetch executor was unavailable, distinct from an insufficient memory budget.</summary>
     internal bool PrefetchRejected { get; init; }

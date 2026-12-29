@@ -1,0 +1,55 @@
+name: Generation evidence
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, edited]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open PR number
+        required: true
+      receipt:
+        description: JSON produced locally by GenCapture automation
+        required: true
+      outputs_reviewed:
+        description: I verified all affected paths, limits, real weights, commands, numerical results, output quality and resource measurements
+        type: boolean
+        default: false
+        required: true
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+jobs:
+  evidence:
+    name: Review generation receipt
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: generation-evidence-${{ github.event.pull_request.number || inputs.pr || 'main' }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: tools/GenCapture/automation
+      - run: node --test tools/GenCapture/automation/receipt.test.mjs tools/GenCapture/automation/runner.test.mjs
+      - name: Prepare the receipt for archival
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/GenCapture/automation/control.mjs prepare
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: generation-receipt
+          path: generation-receipt.json
+          if-no-files-found: error
+      - name: Set the review status on the PR head
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node tools/GenCapture/automation/control.mjs

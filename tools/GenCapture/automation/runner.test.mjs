@@ -1,0 +1,242 @@
+import assert from 'node:assert/strict';
+import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {compareRunner} from './runner-local.mjs';
+import {hash} from './validation.mjs';
+import {validateReceipt} from './receipt.mjs';
+
+const baseline = 'a'.repeat(40), candidate = 'b'.repeat(40);
+const pr = {state: 'open', base: {ref: 'main', sha: baseline}, head: {sha: candidate}};
+const modelSha256 = hash('model'), inputsSha256 = hash('input');
+const generation = {width: 1, height: 1, replacementSha256: hash('new model'), samples: 16000, rateHz: 16000};
+
+function capture(t, policy, required, outputs, alter = () => {}, options = generation) {
+  const root = mkdtempSync(path.join(tmpdir(), 'runner-replay-'));
+  t.after(() => rmSync(root, {recursive: true}));
+  const config = {backend: 'cuda:0', device: 'GPU', settingsSha256: null, modelSha256, inputsSha256, generation: options};
+  function write(n, commit) {
+    const dir = path.join(root, String(n));
+    mkdirSync(dir);
+    const run = {policy, commit, ...config, backendKind: 'cuda', recordedUtc: new Date(1750000000000 + n * 1000).toISOString(),
+      peakRamBytes: 200, peakVramBytes: 100, wallMs: 300, binarySha256: hash(commit), runnerSha256: hash('source'), fileHashes: {}};
+    const files = {'config.json': config, 'command.json': ['dotnet', 'Runner.dll'], 'trace.log': 'trace ' + n,
+      ...outputs(commit === candidate)};
+    if (n === 4) alter(files, run);
+    for (const [name, data] of Object.entries(files)) {
+      const bytes = Buffer.isBuffer(data) ? data : JSON.stringify(data);
+      run.fileHashes[name] = hash(bytes);
+      writeFileSync(path.join(dir, name), bytes);
+    }
+    writeFileSync(path.join(dir, 'run.json'), JSON.stringify(run));
+    return dir;
+  }
+  const pair = n => compareRunner(write(n, baseline), write(n + 1, candidate), policy, required);
+  const coverage = {policy, exercise: 'Generate and compare', limits: 'One GPU', paths: ['path.cs'], proofSha256: hash('evidence')};
+  const receipt = {version: 2, coverage, evidence: 'run', baseline, candidate, required, modelSha256, inputsSha256,
+    pairs: [pair(1), pair(3)]};
+  validateReceipt(receipt, pr);
+  return receipt;
+}
+
+const pixel = Buffer.from([0, 1, 2]), other = Buffer.from([3, 4, 5]);
+const images = {'control.rgb': pixel, 'recovered-1.rgb': pixel, 'recovered-2.rgb': pixel};
+const sweep = changed => ({...images, 'events.json': [1, 2].map(cycle => ({
+  cycle, before: 7, after: changed ? 0 : 7, staleMarker: !changed, deviceRetained: true, weights: 0, WeightBytes: 0, ActivationBytes: 0,
+}))});
+const recovery = changed => ({...images, 'events.json': [1, 2].map(cycle => ({
+  cycle, heldCount: 1, heldResident: changed, releasedCount: changed ? 0 : 1, releasedResident: false, samePipeline: !changed,
+  samePixels: true, reportedWeightsMB: 0, reportedActivationsMB: 0,
+}))});
+
+test('a direct image comparison binds the workload and build and checks every RGB value', t => {
+  const run = alter => capture(t, 'image-repeat', 'control.rgb', () => images, alter);
+  const receipt = run();
+  assert.throws(() => run(files => { files['control.rgb'] = other; }), /value 0 differs/);
+  assert.throws(() => run(files => { files['control.rgb'] = Buffer.alloc(3); }), /RGB/);
+  assert.throws(() => run(files => { files['recovered-1.rgb'] = other; }), /decoded retries/);
+  for (const key of ['traceSha256', 'rawSha256', 'binarySha256', 'runnerSha256', 'count', 'width', 'retry2']) {
+    const bad = structuredClone(receipt);
+    delete bad.pairs[0].candidate.direct[key];
+    assert.throws(() => validateReceipt(bad, pr), key);
+  }
+  for (const key of ['binarySha256', 'traceSha256']) {
+    const bad = structuredClone(receipt);
+    bad.pairs[0].candidate.direct[key] = bad.pairs[0].baseline.direct[key];
+    assert.throws(() => validateReceipt(bad, pr));
+  }
+  assert.throws(() => run(files => { files['config.json'] = {...files['config.json'], generation: {...generation, steps: 3}}; }),
+    /settings and device/);
+  assert.throws(() => run(files => { files['command.json'].push('--seed', '13'); }), /settings and device/);
+});
+
+test('both recovery cycles must reproduce the defect on main and correct it on the head', t => {
+  for (const [policy, outputs] of [['device-sweep', sweep], ['lease-recovery', recovery]]) {
+    capture(t, policy, 'control.rgb', outputs);
+    for (const same of [false, true]) assert.throws(() => capture(t, policy, 'control.rgb', () => outputs(same)), /cycle/);
+    assert.throws(() => capture(t, policy, 'control.rgb', outputs, files => files['events.json'].pop()), /cycles/);
+  }
+});
+
+test('checkpoint replacement needs both original and fresh replacement references', t => {
+  const outputs = changed => ({'original.rgb': pixel, 'repeat.rgb': pixel, 'replaced.rgb': changed ? other : pixel, 'reference.rgb': other});
+  const run = alter => capture(t, 'checkpoint-replacement', 'original.rgb', outputs, alter);
+  run();
+  for (const key of ['reference.rgb', 'replaced.rgb']) assert.throws(() => run(files => { files[key] = pixel; }), /reference/);
+});
+
+test('text cancellation includes real decoded replies, every score, lease state and idle capacity', t => {
+  const reply = {Text: 'Paris', PromptTokens: 2, CompletionTokens: 1};
+  const score = {TokenId: 3, TopTokenId: 3, LogProb: -0.2, TopLogProb: -0.2};
+  const outputs = changed => ({'reply.json': {
+    revision: 'build+' + (changed ? candidate : baseline), control: {...reply, TokenIds: [3]}, next: reply,
+    scored: {...reply, TokenScores: [{...score}]}, serialReached: true, serialError: 'cancelled', canceled: 'cancelled',
+    callbacks: 0, finishedWhileLeased: changed, swapCanceled: true, prefilled: changed ? 0 : 2, sameWorker: true,
+    HasLeases: false, ActiveCount: 0, QueuedCount: 0, capacity: {Active: 0, Queued: 0, KvPagesFree: 8, KvPagesTotal: 8},
+  }});
+  const run = alter => capture(t, 'text-cancellation', 'reply.json', outputs, alter);
+  run();
+  assert.throws(() => run(files => { files['reply.json'].prefilled = 2; }), /cancellation/);
+  assert.throws(() => run(files => { files['reply.json'].control.Text = ''; }), /retry/);
+  assert.throws(() => run(files => { files['reply.json'].next = {...reply, TokenIds: [5]}; }), /reply token IDs/);
+  assert.throws(() => run(files => { files['reply.json'].scored.TokenScores[0].LogProb = null; }), /probability/);
+  assert.throws(() => run(files => {
+    Object.assign(files['reply.json'].scored.TokenScores[0], {LogProb: -0.1, TopLogProb: -0.1});
+  }), /differs/);
+});
+
+function mapped(t, policy, alter, cacheMb = 0) {
+  const trim = policy === 'qwen4-mapped-trim';
+  const options = {policy, architecture: 'qwen4exp', qwen4ExpertCacheMb: cacheMb, placement: 'auto',
+    context: 8192, greedy: true, temperature: 0, maxTokens: 12, seed: 42,
+    enableThinking: false, prefixReuse: true, expected: {cold: 'Paris', warm: 'Rome'}};
+  const windowBytes = 2 ** 30;
+  const route = {mode: 'Offload', devices: ['cuda:0'], context: 8192, storageBacked: true, cpuExperts: true,
+    hostExpertMissesOnly: true, windowBytes, expertBudgetBytes: cacheMb * 2 ** 20, hostBudgetBytes: 0,
+    residentBytes: cacheMb * 2 ** 19, pinnedBytes: 0, hostCopyCapBytes: 0, hostCopyBytes: 0,
+    gpuRows: cacheMb ? 4 : 0, streamedRows: 0};
+  return capture(t, policy, 'turns.json', changed => ({
+    'turns.json': {
+      cold: {text: 'Paris', rawText: null, decoded: 'Paris', stop: 'Stop', promptTokens: 56, cachedPromptTokens: 0,
+        completionTokens: 2, tokenIds: [12, 37]},
+      warm: {text: 'Rome', rawText: null, decoded: 'Rome', stop: 'Stop', promptTokens: 81, cachedPromptTokens: 40,
+        completionTokens: 1, tokenIds: [13]},
+    },
+    'events.json': {
+      revision: 'build+' + (changed ? candidate : baseline), os: trim ? 'windows' : 'linux', architecture: 'qwen4exp',
+      cold: {...route, cpuRows: 48, d2hSyncs: !trim && changed ? 42 : 98},
+      warm: {...route, cpuRows: 26, d2hSyncs: 38}, sameModel: true, sameOffload: true, samePrefix: true, naturalFits: true,
+      previewFits: !trim, previewHostBytes: trim ? windowBytes / 2 : windowBytes, claimBytes: trim ? windowBytes : 0,
+      previewTrims: 0, trims: trim ? [{scannedBytes: 2 * windowBytes, exitedBytes: windowBytes,
+        deferredBytes: changed ? windowBytes / 8 : 0, beforeBytes: windowBytes / 2, afterBytes: windowBytes,
+        eligibleExperts: 43}] : [],
+      unloaded: true, loadedAfter: 0, pendingHost: 0, pendingCommit: 0, pendingCuda: 0,
+    },
+  }), alter, options);
+}
+
+test('Qwen4 compares both retained token sequences, decoded text, natural stops and warm counters', t => {
+  const run = alter => mapped(t, 'qwen4-mapped-trim', alter);
+  const receipt = run(f => { f['events.json'].prompt = 'private prompt'; });
+  assert.doesNotMatch(JSON.stringify(receipt), /Paris|private prompt/);
+  assert.throws(() => run(f => { f['turns.json'].cold.tokenIds[1]++; }), /value 1 differs/);
+  assert.throws(() => run(f => { f['turns.json'].warm.tokenIds[0]++; }), /value 2 differs/);
+  assert.throws(() => run(f => { f['turns.json'].warm.tokenIds = []; }), /generated token IDs/);
+  assert.throws(() => run(f => { f['turns.json'].cold.text = 'other'; }), /generated and decoded/);
+  assert.throws(() => run(f => { f['turns.json'].warm.decoded = 'other'; }), /generated and decoded/);
+  assert.throws(() => run(f => {
+    Object.assign(f['turns.json'].cold, {rawText: 'other', decoded: 'other'});
+  }), /generated and decoded/);
+  assert.throws(() => run(f => { f['turns.json'].warm.decoded += ' '; }), /repeatable/);
+  assert.throws(() => run(f => { f['turns.json'].warm.stop = 'Length'; }), /natural stop/);
+  assert.throws(() => run(f => { f['turns.json'].warm.cachedPromptTokens = 0; }), /prefix reuse/);
+  assert.throws(() => run(f => { f['events.json'].warm.cpuRows++; }), /repeatable/);
+  for (const key of ['eventsSha256', 'events', 'warm', 'context', 'maxTokens']) {
+    const bad = structuredClone(receipt);
+    delete bad.pairs[0].candidate.direct[key];
+    assert.throws(() => validateReceipt(bad, pr), key);
+  }
+});
+
+test('both Qwen4 modes need a live host route, matching placement, measured resources and clean release', t => {
+  for (const policy of ['qwen4-mapped-trim', 'qwen4-host-gather']) {
+    const receipt = mapped(t, policy);
+    for (const key of ['peakRamBytes', 'peakVramBytes', 'wallMs']) {
+      const bad = structuredClone(receipt);
+      bad.pairs[0].baseline[key] = 0;
+      assert.throws(() => validateReceipt(bad, pr), /timing or peak memory/);
+    }
+    for (const field of ['revision', 'architecture', 'sameModel', 'sameOffload', 'samePrefix', 'naturalFits', 'previewTrims',
+      'unloaded', 'loadedAfter', 'pendingCuda', 'pendingCommit', 'pendingHost']) {
+      const bad = structuredClone(receipt);
+      delete bad.pairs[0].baseline.direct.events[field];
+      assert.throws(() => validateReceipt(bad, pr), field);
+    }
+    for (const change of [{mode: 'Cpu'}, {devices: ['cuda:1']}, {hostExpertMissesOnly: false}, {storageBacked: false},
+      {hostCopyCapBytes: 3}, {pinnedBytes: 1}, {residentBytes: 20}, {cpuRows: 0}, {streamedRows: 1}]) {
+      const bad = structuredClone(receipt);
+      Object.assign(bad.pairs[1].candidate.direct.events.warm, change);
+      assert.throws(() => validateReceipt(bad, pr), /mapped placement|host expert execution/);
+    }
+  }
+});
+
+test('only an explicitly budgeted mixed run can report both CPU and GPU rows', t => {
+  const receipt = mapped(t, 'qwen4-host-gather', undefined, 512);
+  for (const change of [{expertBudgetBytes: 0}, {residentBytes: 0}, {residentBytes: 2 ** 30}, {gpuRows: 0}]) {
+    const bad = structuredClone(receipt);
+    Object.assign(bad.pairs[1].candidate.direct.events.cold, change);
+    assert.throws(() => validateReceipt(bad, pr), /host expert execution/);
+  }
+  assert.throws(() => mapped(t, 'qwen4-host-gather', f => { f['events.json'].cold.gpuRows++; }), /host expert execution/);
+});
+
+test('Windows must measure pressure, working-set exits and candidate-only page deferral within bounds', t => {
+  const receipt = mapped(t, 'qwen4-mapped-trim');
+  for (const change of [{os: 'linux'}, {previewFits: true}, {claimBytes: 0}, {previewHostBytes: 2 ** 30}, {trims: []}]) {
+    const bad = structuredClone(receipt);
+    Object.assign(bad.pairs[1].candidate.direct.events, change);
+    assert.throws(() => validateReceipt(bad, pr), /pressure/);
+  }
+  for (const change of [{deferredBytes: 0}, {deferredBytes: 2 ** 31}, {eligibleExperts: 0},
+    {exitedBytes: 0}, {exitedBytes: 2 ** 31}, {scannedBytes: 9 * 2 ** 30}, {afterBytes: 0}]) {
+    const bad = structuredClone(receipt);
+    Object.assign(bad.pairs[1].candidate.direct.events.trims[0], change);
+    assert.throws(() => validateReceipt(bad, pr), /mapped/);
+  }
+  receipt.pairs[0].baseline.direct.events.trims[0].deferredBytes = 1;
+  assert.throws(() => validateReceipt(receipt, pr), /deferred pages/);
+});
+
+test('Linux must use the host path without trim and reduce readbacks in each pair', t => {
+  const run = alter => mapped(t, 'qwen4-host-gather', alter);
+  run();
+  assert.throws(() => run(f => { f['events.json'].trims.push({}); }), /unpressured/);
+  assert.throws(() => run(f => { f['events.json'].claimBytes++; }), /unpressured/);
+  assert.throws(() => run(f => { f['events.json'].cold.d2hSyncs = 98; }), /readbacks/);
+  assert.throws(() => run(f => { f['events.json'].warm.d2hSyncs++; }), /readbacks/);
+});
+
+test('timed words must be aligned, nonempty and within the source audio', t => {
+  const transcript = () => ({'transcript.json': {Text: 'Hi', Words: [{Text: 'Hi', Start: 0, End: 0.5}], AlignmentError: null, Unaligned: []}});
+  const run = outputs => capture(t, 'timed-transcript', 'transcript.json', outputs);
+  run(transcript);
+  for (const End of [0, 1.1, null]) assert.throws(() => run(() => {
+    const files = transcript();
+    files['transcript.json'].Words[0].End = End;
+    return files;
+  }));
+});
+
+test('occupancy is a complete signed output volume, every logit must be finite and identical', t => {
+  const voxels = Buffer.alloc(64 ** 3 * 4);
+  voxels.writeFloatLE(-1);
+  voxels.writeFloatLE(2, 4);
+  const run = alter => capture(t, 'occupancy-volume', 'occupancy.f32', () => ({'occupancy.f32': Buffer.from(voxels)}), alter);
+  run();
+  assert.throws(() => run(files => files['occupancy.f32'].writeFloatLE(NaN, 40)), /finite/);
+  assert.throws(() => run(files => files['occupancy.f32'].writeFloatLE(0.25, 40)), /value 10/);
+  voxels.fill(0);
+  assert.throws(run, /signed/);
+});

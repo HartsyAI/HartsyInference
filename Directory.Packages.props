@@ -9,6 +9,7 @@
 
   <!-- Core dependencies -->
   <ItemGroup>
+    <PackageVersion Include="Hartsy.ModelSpec" Version="[0.1.0-alpha.4]" />
     <PackageVersion Include="Microsoft.ML.Tokenizers" Version="2.0.0" />
   </ItemGroup>
 

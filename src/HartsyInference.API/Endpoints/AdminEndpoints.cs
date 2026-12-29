@@ -250,11 +250,8 @@ public static class AdminEndpoints
                 : HartsyInferenceServiceExtensions.Problem(StatusCodes.Status404NotFound, $"'{id}' is not in the cache.", "invalid_request_error");
         });
 
-        // Routed through the queue(s) for thread-safety — a bare engine.FreeMemory() call racing an in-flight
-        // generation could yank memory out from under it. {hard:true} additionally drains the long-running queue
-        // and does a full backend dispose+recreate — see FreeMemoryRequest's doc for why the default soft path
-        // can't always reclaim everything (a partially-constructed pipeline that OOM'd mid-build is never
-        // registered anywhere, so a soft evict/trim has nothing to find).
+        // A hard free recreates the backend and also takes a long-running slot. The engine checks leases
+        // because a session can outlive the queue slot that opened it.
         app.MapPost("/admin/memory/free", async (
             FreeMemoryRequest? req, IInferenceEngine engine, InferenceQueue fastQueue,
             [FromKeyedServices(QueueKeys.LongRunning)] InferenceQueue longRunningQueue, CancellationToken ct) =>
@@ -279,6 +276,10 @@ public static class AdminEndpoints
                     }, ct);
                 }
             }
+            catch (RecipeInUseException ex)
+            {
+                return GenerationErrors.Map(ex);
+            }
             catch (QueueFullException ex)
             {
                 return HartsyInferenceServiceExtensions.Problem(StatusCodes.Status429TooManyRequests, ex.Message, "rate_limit_error");
@@ -287,11 +288,8 @@ public static class AdminEndpoints
             return Results.Ok(new { freed = true, hard });
         });
 
-        // Routed through BOTH queues so the switch waits for any in-flight work on the OLD backend — fast AND
-        // long-running (a video job or an open world session also holds a pipeline SetBackend would dispose out
-        // from under it) — to finish before it runs. Holding both concurrency slots at once IS the drain, no
-        // separate lock needed. The two EnqueueAsync calls are sequential rather than parallel deliberately: if
-        // the fast queue is full, there's no point also taking the long-running slot first.
+        // Take both queues in the same order as a hard free. With multiple slots or a long-lived session,
+        // the engine can still refuse a switch before changing the selector or dropping the loaded model.
         app.MapPost("/admin/backend", async (
             SetBackendRequest req, IInferenceEngine engine, InferenceQueue fastQueue,
             [FromKeyedServices(QueueKeys.LongRunning)] InferenceQueue longRunningQueue, CancellationToken ct) =>
@@ -312,7 +310,7 @@ public static class AdminEndpoints
                     return Task.FromResult(true);
                 }, ct), ct);
             }
-            catch (ArgumentException ex)
+            catch (Exception ex) when (ex is ArgumentException or RecipeInUseException)
             {
                 return GenerationErrors.Map(ex);
             }

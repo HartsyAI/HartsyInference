@@ -53,6 +53,29 @@ public sealed class MoeFusedOffloadTests(ITestOutputHelper output)
         AssertClose(name, loop, fused);
     }
 
+    [Fact]
+    public void HostOnlyMissesStayOnTheCpuWithFusedStreamingEnabled()
+    {
+        if (DeviceProbe.CudaSkipReason(1) is { } skip) { output.WriteLine(skip); return; }
+        using Qwen4MoeLayerFixture layer = new(Hidden, Experts, TopK, Inter, SharedInter,
+            DType.Q4_K, DType.Q5_K, DType.Q8_0, patterns: Experts, seed: 9);
+        using Tensor x = Qwen4MoeLayerFixture.Input(1, Hidden, 4);
+        ForceRoute(layer.Weights[Qwen4MoeLayerFixture.Prefix + ".mlp.gate.weight"], x, [0, 1, 2, 3, 4, 20, 21, 22]);
+
+        (float[] expected, MoeOffloadStats loop, ExpertCacheStats cache, _) =
+            Run([layer], [x], fused: false, admit: true, streamMisses: true)[0];
+        (float[] actual, MoeOffloadStats fused, ExpertCacheStats fusedCache, long calls) =
+            Run([layer], [x], fused: true, admit: true, streamMisses: true, hostMissesOnly: true)[0];
+
+        Assert.Equal(1, calls);
+        Assert.Equal(3, fused.HostRows);
+        Assert.Equal(0, fused.StreamedRows);
+        Assert.Equal(TopK - 3, fused.ResidentRows);
+        AssertSameStats(loop, fused, streamMisses: false);
+        Assert.Equal(cache, fusedCache);
+        AssertClose("host-only misses", expected, actual);
+    }
+
     /// <summary>Twelve steps of random routing over 1, 3 and 8 tokens through two layers sharing one cache, with eager admission (every miss
     /// may displace a resident expert of the other layer), so the cache admits and evicts between layers: the fused path must leave the same
     /// cache behind as the loop, layer by layer.</summary>
@@ -96,13 +119,13 @@ public sealed class MoeFusedOffloadTests(ITestOutputHelper output)
     /// block call, the output, offload and cache stats, and the fused calls so far.</summary>
     /// <param name="admit">The default admission (hot misses need a decayed score of 8 to displace); false admits every miss's swap.</param>
     private static List<(float[] Output, MoeOffloadStats Stats, ExpertCacheStats Cache, long FusedCalls)> Run(Qwen4MoeLayerFixture[] layers,
-        Tensor[] inputs, bool fused, bool admit, bool streamMisses)
+        Tensor[] inputs, bool fused, bool admit, bool streamMisses, bool hostMissesOnly = false)
     {
         using CudaBackend cuda = new(0, CudaPtxDirectory.Resolve());
         MoeFeedForward[] blocks = new MoeFeedForward[layers.Length];
         for (int l = 0; l < layers.Length; l++)
         {
-            blocks[l] = new(layers[l].Config, Hidden, lowVram: false);
+            blocks[l] = new(layers[l].Config, Hidden, lowVram: false) { HostExpertMissesOnly = hostMissesOnly };
             blocks[l].LoadWeights(layers[l].Weights, Qwen4MoeLayerFixture.Prefix);
             cuda.PreloadWeights(blocks[l].EnumerateDenseWeights());
         }

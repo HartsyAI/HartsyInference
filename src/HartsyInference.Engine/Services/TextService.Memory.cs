@@ -62,7 +62,8 @@ public sealed partial class TextService
     private TextPlacement PreviewLoadedCore(LoadedModelPlacement loaded, TextRequest request, bool requireLive = false)
     {
         TextPlacement plan = loaded.Placement;
-        if (!requireLive && plan.Hybrid is null && plan.Transformer is null && !HasQwen4Copies(plan) && request.Memory?.ConstrainsVram != true
+        if (!requireLive && plan.Hybrid is null && plan.Transformer is null && !HasQwen4Copies(plan) && plan.Qwen4MappedRun is null
+            && request.Memory?.ConstrainsVram != true
             && !(request.CacheWeightCasts.HasValue && plan.Qwen4PrefillBytes > 0))
             return plan with { Reason = $"Already loaded. {plan.Reason}" };
         if (!_slots.TryGetValue(loaded.DeviceKey, out TextDeviceSlot? slot) || !slot.Lock.Wait(0))
@@ -149,13 +150,13 @@ public sealed partial class TextService
         {
             cancel.ThrowIfCancellationRequested();
             List<MemoryClaim> claims = [];
-            TextPlacement run = Qwen4RunContext(slot, ssm, model, qwen4, request, preview: false, claims);
+            TextPlacement run = Qwen4RunContext(slot, ssm, model, qwen4, request, preview: false, claims, cancel: cancel);
             if (!run.Feasible) throw new HartsyInferenceException(run.Reason);
-            model.Trunk.HostExpertMissesOnly = request.Memory?.ConstrainsVram == true;
+            model.Trunk.HostExpertMissesOnly = request.Memory?.ConstrainsVram == true || qwen4.Qwen4MappedRun is not null;
             if (HasQwen4Copies(qwen4)) return ReserveQwen4Copies(slot, qwen4, request.Memory, claims, cancel);
-            return claims.Count == 0 ? null : MemoryReservation.Acquire(claims, cancel);
+            return claims.Count == 0 ? null : ReserveQwen4Run(slot, qwen4, run, claims, cancel);
         }
-        TextPlacement? plan = HybridRunPlan(slot, request) ?? TransformerRunPlan(slot, request);
+        TextPlacement? plan = HybridRunPlan(slot, request) ?? TransformerRunPlan(slot, request, cancel: cancel);
         if (plan is null) return null;
         if (!plan.Feasible && plan.CpuTransformer is not null)
         {

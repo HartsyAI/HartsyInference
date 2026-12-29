@@ -1,16 +1,9 @@
-# TTS Whisper audit, 2026-10-15
+# Swarm TTS intelligibility, 2026-10-15
 
-Every local AudioLab TTS provider was generated through the live SwarmUI (`ProcessAudio`, which passes
-`__model_id` and `seed` through, and `ProcessTTS` for Piper, the only provider that needs its voice resolved)
-and transcribed through `ProcessSTT` with the pinned Whisper `medium` oracle. Gate sentences 01-05:
-
-- 01 `Yes.`
-- 02 `Okay, see you.`
-- 03 eight words, 04 twenty words, 05 a paragraph of about 400 UTF-8 bytes.
-
-Mean WER is Levenshtein over Whisper's English-normalized tokens. `ok` and `okay` count as the same word.
-Sentence 08 (repeated `no`) is diagnostic only. Seeds 0-3 for every provider that was re-sampled (n=20 rows
-per provider). Upstream comparisons used the same oracle, the same reference clip and the same seeds.
+Local AudioLab providers through `ProcessAudio` or `ProcessTTS` for Piper, then `ProcessSTT` with Whisper medium.
+Rows 01–05 used “Yes.”, “Okay, see you.”, eight words, twenty words and a paragraph of about 400 UTF-8 bytes.
+Mean WER uses Levenshtein distance over English-normalized tokens, equating ok and okay. Seeds 0–3 unless noted.
+Historical verdicts compare transcriptions only.
 
 ## Verdicts
 
@@ -50,43 +43,7 @@ per provider). Upstream comparisons used the same oracle, the same reference cli
 | ZipVoice | base | rows 02-05 0.000 (after PR #426) | k2-fsa/ZipVoice 2f7326f, rows 02-05 0.000 | FIXED (PR #426) |
 | VibeVoice-Realtime | 0.5B (engine id) | not generating | n/a | known gap |
 
-## Fixes (all merged to main)
-
-- PR #419, merged: F5-TTS and AuK short generations use upstream's 0.3 duration speed; F5 counts the
-  reference text with upstream's extra space. Measured against upstream F5: `Yes.` 0.725 s against 0.715 s
-  (was `[BLANK_AUDIO]`); 3-word sentence 2.805 s against 2.795 s.
-- PR #420, merged: NeuTTS prompt tokenized with the HF-exact encode and phonemes keep punctuation. Gate 02-05
-  mean WER 0.231 to 0.018 (upstream 0.003).
-- PR #421, merged: F5 long-text chunking and upstream cross-fade. Paragraph 21.10 s to 20.87 s (upstream
-  20.82 s); one-chunk rows byte-identical to the previous build.
-- PR #422, merged: VibeVoice first-frame parity. Four causes, all confirmed on fp32 CPU dumps at identical
-  noise: tokenizer without the Qwen split regex, the leading space dropped by the processor, tanh GELU where
-  upstream uses erf, and the DPM solver dropping to first order at the end of the schedule. Gate mean WER
-  1.573 to 0.073 (upstream native 0.117). Real-time factor unchanged within noise against published alpha.368;
-  peak Swarm VRAM 13,124 MiB on both builds.
-
-## Follow-up
-
-The Kyutai, Qwen3 CustomVoice, Bark and ZipVoice upstream runs are in
-[2026-10-15_tts_audit_followup.md](2026-10-15_tts_audit_followup.md). CosyVoice 2 cloning from a long reference is
-recorded in [2026-10-15_cosyvoice2_long_reference_test.md](2026-10-15_cosyvoice2_long_reference_test.md).
-
-## Open
-
-- VibeVoice-Realtime-0.5B is an engine id only. It cannot generate: the released checkpoint ships a decode-only
-  acoustic VAE, and the upstream per-speaker voice caches need a deserializer that does not exist.
-- VibeVoice segment-boundary negative-stream reset (`VibeVoicePipeline.cs` 314-338 and 399-407 against upstream
-  `modeling_vibevoice_inference.py` 547-563 and 573-587) is not confirmed. No gate sentence crosses a segment.
-- F5 reference seconds come from the centred mel frame count, so chunk boundaries can differ from upstream's
-  `samples // hop` by a frame.
-- The Qwen2 byte-map-before-regex ordering in `Qwen2Tokenizer.EncodeRawByteLevel` also affects the MiniMax H3 and
-  Hunyuan text paths. Those were not part of this audit.
-
-## Method notes
-
-- `ProcessAudio` writes no `requested` journal line, so the sweep's quiet-window guard counts only `ProcessTTS`
-  lines. A deploy script that waits on `requested` lines cannot see a `ProcessAudio` sweep.
-- Oracle calibration: JFK transcribes word-perfect with small, medium, large-v3 and turbo, so JFK cannot pick an
-  oracle; the audit used `medium` throughout.
-- Candidate triage used the gate mean over four seeds; a candidate was not called a failure until an upstream run
-  with the same oracle, seeds and reference clip was compared.
+[Fixes by provider](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/benchmarks/results/2026-10-15_tts_whisper_audit.md#L53-L67) and [method limits](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/benchmarks/results/2026-10-15_tts_whisper_audit.md#L74-L92) describe the tested build.
+VibeVoice segment resets and longer-text boundaries were outside coverage.
+See [upstream comparisons](2026-10-15_tts_audit_followup.md) and
+[CosyVoice2 long references](2026-10-15_cosyvoice2_long_reference_test.md).

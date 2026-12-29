@@ -5,6 +5,7 @@ using System.Text.RegularExpressions;
 using HartsyInference.Core.Tensors;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Hartsy.ModelSpec;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Runtime;
@@ -465,14 +466,14 @@ Dictionary<string, string>? BuildMetadata()
         built = ArtifactMetadata.ForRepack(resolvedIdentity, provenance);
         if (component != ArtifactProvenance.MainComponent && PartName() is string part)
         {
-            built["modelspec.title"] = $"{resolvedIdentity.DisplayName} ({component}: {part})";
+            built[MetadataKeys.Title] = $"{resolvedIdentity.DisplayName} ({component}: {part})";
         }
         if (variant is not null)
         {
             if (component == ArtifactProvenance.MainComponent
                 && !Alnum(resolvedIdentity.DisplayName).Contains(Alnum(variant), StringComparison.Ordinal))
             {
-                built["modelspec.title"] = $"{resolvedIdentity.DisplayName} {variant}";
+                built[MetadataKeys.Title] = $"{resolvedIdentity.DisplayName} {variant}";
             }
         }
     }
@@ -818,8 +819,8 @@ Console.WriteLine($"  output    {output}");
 Console.WriteLine($"  tensors   {tensorCount}   size {Size(outputInfo.Length)}");
 if (metadata is not null)
 {
-    Console.WriteLine($"  model     {metadata.GetValueOrDefault("modelspec.title")}  [{metadata.GetValueOrDefault("modelspec.architecture") ?? $"component: {component}"}]");
-    Console.WriteLine($"  license   {metadata.GetValueOrDefault("modelspec.license") ?? "(on the main file)"}");
+    Console.WriteLine($"  model     {metadata.GetValueOrDefault(MetadataKeys.Title)}  [{metadata.GetValueOrDefault(MetadataKeys.Architecture) ?? $"component: {component}"}]");
+    Console.WriteLine($"  license   {metadata.GetValueOrDefault(MetadataKeys.License) ?? "(on the main file)"}");
 }
 else
 {
@@ -931,7 +932,7 @@ static int WriteNf4FromFp8(string input, string output, bool force)
         Dictionary<string, string> metadata = ReadSourceMetadata(input);
         metadata["hartsy.quant"] = "nf4";
         metadata["hartsy.converter"] = "CheckpointRepacker --quant nf4 (streaming)";
-        metadata.Remove("modelspec.hash_sha256");
+        metadata.Remove(MetadataKeys.Sha256);
         Stopwatch clock = Stopwatch.StartNew();
         // Held through the manifest: a signal after the last weight lets the move and the manifest finish.
         using (PosixSignalRegistration.Create(PosixSignal.SIGINT, Stop))

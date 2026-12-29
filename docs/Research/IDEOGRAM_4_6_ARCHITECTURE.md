@@ -1,7 +1,6 @@
-# Ideogram 4.6 dev: architecture, reuse map and plan
+# Ideogram 4.6 dev
 
-Source snapshot 2026-12-09. This note records upstream facts and the port plan. It is not evidence that the engine runs the
-model: verification belongs in [PARITY_VERIFICATION](../Checklists/PARITY_VERIFICATION.md).
+2026-12-09 source snapshot. Read the layout-specific evidence below before selecting weights.
 
 | Source | Revision |
 |---|---|
@@ -13,31 +12,33 @@ model: verification belongs in [PARITY_VERIFICATION](../Checklists/PARITY_VERIFI
 | `ideogram-ai/Ideogram-4.6-dev-fp8` | `ba43c51b4e8d93cf5f191205be0aa7b4a4dd4e72` |
 | `ideogram-ai/Ideogram-4.6-dev-nf4` | `9de727a4a8b9a99fc1af7cabea5eeef5e132f1bf` |
 
-The repositories' file names, sizes and hashes are public. The weight files are gated, so no checkpoint header has been read:
-key names and dtypes below come from the loaders in the reference code and in ComfyUI, and are marked where they still need a
-check against a real file.
+## Licence
 
-## Summary
+Ideogram Non-Commercial Model Agreement, last updated 2026-12-09
+([text](https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL)). This is a
+reader's summary, not legal advice.
 
-4.6 is the Ideogram 4 transformer the engine already runs, plus two tensors for reference images, minus the second
-(unconditional) transformer. It is a variant of the `ideogram4` family, not a new family.
+- Non-commercial use is allowed. Commercial use is allowed while total annual revenue, affiliates included, is under US$1 M
+  (section 2b), and ends 60 days after the month in which that stops being true (2e).
+- Commercial use may not include a **Model Service**: offering the model, a derivative or its inference to third parties through an
+  API, SDK, hosting or marketplace (1i, 2c). An end-user interface that gives no programmatic access is not a Model Service.
+- Copies may be redistributed only with the agreement and the attribution notice, on terms no less restrictive (3).
+- Outputs may not be used to train a model that competes with Ideogram's (7). Surveillance, military and biometric uses are
+  excluded (4).
+- Anyone deploying it is responsible for content filters suited to the use (4).
 
-| | Ideogram 4 (in the engine) | Ideogram 4.6 dev |
-|---|---|---|
-| Transformers per step | 2 (asymmetric CFG) | 1 (no CFG, no negative prompt; the engine ignores both with a warning) |
-| Steps | 12 / 20 / 48 presets | 12 (`V4_6_TURBO_12`) |
-| Schedule mean, std, resolution alpha | 0.0 or 0.5, 1.5 or 1.75, 0.5 | 1.25, 2.25, **0.25** |
-| Reference images | none | any number, up to 20480 tokens in all |
-| Prompt | structured JSON | natural language or JSON, with a second JSON form for edits |
-| Largest output | 2048 x 2048 (engine clamp) | 4096 x 4096 pixels in total, sides 256 to 8192, aspect up to 6:1 |
-| After an edit | nothing | snapback: pixels the edit did not change are restored from the source |
+Consequences here: local, user-supplied weights; no hosted mirror or repack; the catalog entry names the licence and the gate.
+**Open question for the project owner:** whether any Hartsy-hosted endpoint for this model would be a Model Service. That needs an
+agreement with Ideogram, not an engineering decision.
+
+The reference CLI screens prompts, references and outputs through Hive's hosted API when the caller supplies keys, and prints a
+warning when none are set. The port does not include that client. `docs/safety.md` upstream says it expects anyone serving the model
+to run equivalent filters, so the engine docs have to say that the engine does no screening.
 
 ## Transformer
 
 Single stream, 34 blocks, width 4608, 18 heads of 256, SwiGLU 12288, AdaLN width 512, about 9.3 B parameters. The block, the
 MRoPE (theta 5e6, sections 24/20/20, interleaved), the timestep embedding and the final layer match Ideogram 4 line for line.
-
-New tensors:
 
 - `ref_latent_proj` (Linear 512 to 4608, with bias): the reference tokens' input projection.
 - `reference_latent_indicator` (Embedding 2 x 4608): **row 0 is added to every token that is not a reference, text-to-image
@@ -73,11 +74,6 @@ reference's angle in double too, they agree within 2e-6. The engine keeps the ex
 4. Group **4 x 4** latent pixels into one 512-channel token, ordered (patch row, patch column, channel), channel fastest. One
    reference token covers 32 x 32 pixels, against 16 x 16 for an output token.
 
-The constants are the Ideogram 4 ones: the 4.0 and 4.6 upstream files agree on all 256 values. The engine's `Scale` table has
-38 entries that differ from upstream in the last F32 bit (largest difference 1.2e-7), because it was rounded to eight digits.
-
-`Flux2ReferenceEncoder` is not the owner for this step: it applies the FLUX.2 BatchNorm statistics and a 2 x 2 patch.
-
 ### Text encoder
 
 Qwen3-VL-8B-Instruct, text only, 13 tapped layers (outputs of decoder layers 0, 3, ..., 33, 35), hidden-major concatenation to
@@ -92,14 +88,6 @@ gives the same features, which is how ComfyUI does it.
 `mean = 1.25 + 0.25 ln(pixels / 512^2)`, `t(u) = 1 - sigmoid(mean + 2.25 probit(u))`, clamped to log-SNR -15 to 18, then 12 plain
 Euler steps on `linspace(0, 1, 13)`. The loop integrates from t near 0 (noise) to t near 1 (clean). ComfyUI forces the last
 sigma to exactly 0 where the reference keeps the clamp (about 6e-4); the engine follows the reference.
-
-### Prompt forms
-
-A prompt whose first character is `{` is checked as JSON; anything else is passed through as natural language. There are two
-accepted JSON forms: the Ideogram 4 caption (`high_level_description`, `style_description`, `compositional_deconstruction`) for
-text-to-image, and for edits one `instruction_caption` object with `high_level_instruction`, `content_change_instructions`,
-`content_that_stay_the_same`, `style_change_instructions` and `style_that_stay_the_same`, the last four being lists of
-`{type, desc}`. The verifier checks key order too, because the model was trained on one order.
 
 ### Snapback
 
@@ -123,30 +111,11 @@ reference size before snapback.
 
 A separate, optional stage: a LoRA and an `lm_head` on the same Qwen3-VL-8B turn a short request into the JSON caption. The
 text-to-image path runs it twice (brief, then caption), the edit path once with the reference images through the vision tower.
-The transformer accepts natural language without it, so it is the last phase here.
+The transformer accepts natural language without it.
 
 The LoRA also changes the vision tower (blocks, merger and deepstack mergers), which matters for edits. ComfyUI's release of it is one BF16 file with the
 text encoder's names. Neither release has a factor for `lm_head`: Ideogram's adapter file is the size of the same 736 factors in F32 plus a header; the system prompts, sampling settings and tokenizer are only in the `magic_prompt_lora` folder of Ideogram's
 repositories.
-
-## Reuse map
-
-| Stage | Owner | Change |
-|---|---|---|
-| Block | `DiTBlocks/Ideogram4Block.cs` | none |
-| Position table | `DiTBlocks/Ideogram4Mrope.cs` | none |
-| Transformer | `Models/Denoisers/Ideogram4Transformer.cs`, `Ideogram4Config.cs` | reference projection and indicator behind `RefInChannels`; cache only the text and reference prefix (about 120 lines) |
-| Latent constants | `Ideogram4LatentNorm.cs` | none, apart from the last-bit rounding above |
-| Schedule | `Schedulers/LogitNormalSchedule.cs`, `Ideogram4SamplerPreset.cs` | `alpha` parameter, one preset (about 20 lines) |
-| Pipeline | `Pipelines/Ideogram4Pipeline.cs` | optional unconditional transformer, reference encode, reference positions (about 250 lines) |
-| Text encoder | `LlamaStyleEncoder` with `Qwen3_VL_8B` | none |
-| VAE | `VaeEncoder` / `VaeDecoder` with `VaeConfig.Flux2` | none |
-| Recipe | `Recipes/Image/Ideogram4Recipe.cs`, `Ideogram4RecipePipeline.cs` | a `ModelVariantCatalog`, no unconditional fetch for 4.6, size limits per variant (about 200 lines) |
-| References from a request | `Features/ReferenceImageResolver.cs` | a policy for 32-pixel floors (about 20 lines) |
-| JSON prompt | `Prompting/Dialects/Ideogram4Dialect.cs` | the instruction caption (about 120 lines) |
-| LoRA | `FusedProjectionLayouts` | none expected: same key layout |
-| Snapback | new, beside `FeatureImaging` | about 200 lines |
-| Magic prompt | `Features/Qwen3VlChatModel.cs` with a `Qwen3VlTextAdapter` | about 250 lines |
 
 ## Checkpoint layouts
 
@@ -189,63 +158,6 @@ which is ungated, and its VAE has the same sha256 as `SideModels.Fibo2Vae`. Only
 which Ideogram 4 already fetches: 250 of its 251 tensors are the official file's byte for byte under diffusers names, and the last is the
 unused `bn.num_batches_tracked` counter.
 
-## Licence
-
-Ideogram Non-Commercial Model Agreement, last updated 2026-12-09
-([text](https://github.com/ideogram-oss/ideogram4.6/blob/main/model_licenses/LICENSE-IDEOGRAM-4-6-NON-COMMERCIAL)). This is a
-reader's summary, not legal advice.
-
-- Non-commercial use is allowed. Commercial use is allowed while total annual revenue, affiliates included, is under US$1 M
-  (section 2b), and ends 60 days after the month in which that stops being true (2e).
-- Commercial use may not include a **Model Service**: offering the model, a derivative or its inference to third parties through an
-  API, SDK, hosting or marketplace (1i, 2c). An end-user interface that gives no programmatic access is not a Model Service.
-- Copies may be redistributed only with the agreement and the attribution notice, on terms no less restrictive (3).
-- Outputs may not be used to train a model that competes with Ideogram's (7). Surveillance, military and biometric uses are
-  excluded (4).
-- Anyone deploying it is responsible for content filters suited to the use (4).
-
-Consequences here: local, user-supplied weights; no hosted mirror or repack; the catalog entry names the licence and the gate.
-**Open question for the project owner:** whether any Hartsy-hosted endpoint for this model would be a Model Service. That needs an
-agreement with Ideogram, not an engineering decision.
-
-The reference CLI screens prompts, references and outputs through Hive's hosted API when the caller supplies keys, and prints a
-warning when none are set. The port does not include that client. `docs/safety.md` upstream says it expects anyone serving the model
-to run equivalent filters, so the engine docs have to say that the engine does no screening.
-
-## Memory plan
-
-Per block: 264 M parameters, 264 MB in INT8 and 528 MB in BF16. Outside the blocks: about 0.3 B parameters, most of it
-`llm_cond_proj`. The table uses the pipeline's own reserve formula and is an estimate until measured.
-
-| Output | Image tokens | Activation reserve | 12 GB card | 24 GB card |
-|---|---|---|---|---|
-| 1024 x 1024 | 4096 | about 2 GB | INT8 streamed, or resident if the card is empty | INT8 resident |
-| 2048 x 2048 | 16384 | about 5 GB | INT8 streamed | INT8 resident |
-| 4096 x 4096 | 65536 | about 17 GB | does not fit as is | INT8 streamed at best |
-
-- References add one token per 32 x 32 pixels: 1024 for a 1-megapixel source.
-- The text encoder (9.35 GB in INT8) and the transformer are never resident together on a 12 GB card, as today.
-- The fp8, nf4 and bf16 layouts all end up as about 18.6 GB of BF16 and stream. fp8 and nf4 need that much host memory too, because
-  the decoded copy is not a file mapping; bf16 stays mapped. On a 48 GB machine the INT8 file is the sensible choice.
-- `Ideogram4Transformer` pins the projected text as a full `[1, L, 4608]` tensor whose image rows are zero: 1.2 GB at 4096 x 4096.
-  4.6 needs only the prefix.
-- No 4096 x 4096 claim is made until a run has measured one.
-
-## Validation plan
-
-Tiny configurations, CPU F32, fixtures dumped from the unmodified `modeling_ideogram4_6.py` and `scheduler.py`. The reference
-pipeline module imports `bitsandbytes`, `cv2` and a newer `transformers`, which are not installed here, so the dump script puts empty
-stand-in modules in their place and then runs the pipeline's own packing, reference encoding and 12-step loop
-(`tests/python-reference/dump_ideogram46_tiny.py`).
-
-1. Forward: text-to-image; one reference; two references of different shapes.
-2. Schedule: 13 values at 1024 x 1024, 2048 x 2048 and 4096 x 4096.
-3. Reference tokens from a given VAE latent, and positions for one and two references.
-4. Layouts: split attention keys, fp8 row scales, the INT8 damp.
-5. Snapback: untouched pixels bit-identical, changed area against an OpenCV dump if one becomes available.
-6. Real weights: layer taps against the reference at the same saved noise and features, then images, speed and peak memory on the
-   RTX 3060, then a 24 GB run.
-
 ## Comparison with Ideogram's code on the real weights
 
 2026-12-10, `tests/python-reference/ideogram46_real_weights.py` with the inputs `Ideogram46RealWeightsTests` saves, reference commit `8d4685de`. Ours ran on the
@@ -274,17 +186,5 @@ calm lake and leave out the poster's mountains.
 The reference's own text encoder code needs a newer `transformers` than is installed, so the text features have no run of the reference behind them. The prompt
 tokens equal the released tokenizer's.
 
-## Plan
-
-1. Core: this note, transformer, schedule, reference tokens, tiny parity.
-2. Pipeline, variant, recipe, catalog, checkpoint layouts, INT8 damp, snapback, CLI and API.
-3. Instruction captions and magic prompt.
-4. Real weights, evidence, model lists, version.
-
-Phases 1 to 3 need no weights. The `-dev`, `-fp8` and `-nf4` repositories have a gate each and are needed only to test those layouts on real
-files, and `-dev` also for the magic prompt, whose system prompts are only there.
-
-## Open questions
-
-- SwarmUI has no separate class for 4.6. Its sorter matches a 4.6 file as `ideogram-4`, because the keys are a superset, so the
-  engine has to pick the variant from the weights and not from the class id.
+The pinned SwarmUI sorter recognizes the shared Ideogram 4 keys. Use
+`ref_latent_proj.weight` to distinguish 4.6. See [image status](../Checklists/MODEL_STATUS_IMAGE.md) for supported checkpoints.

@@ -8,9 +8,6 @@ Keep model files outside source control, NuGet and hosted inference.
 
 ## Published files
 
-Each path is relative to the checkpoint tree. The Hugging Face repository is public and ungated.
-The original safetensors files are the reference for numerical tests.
-
 | Directory containing `model.safetensors` | Bytes | SHA-256 from Hugging Face LFS |
 | --- | ---: | --- |
 | `gaussians/coupler` | 2,017,370,136 | `e288b37b3160f7b1bc0c60bbc1639d02893874a328013d938db9494662babfd0` |
@@ -21,31 +18,15 @@ The original safetensors files are the reference for numerical tests.
 
 ## Inspect local checkpoints
 
-The standalone, nonpackable `tools/ActionMeshV2` project checks the size and SHA-256 of each selected file before
-opening its tensor map. It never downloads a checkpoint. Keep the original directory structure under the supplied
-root. Two mesh files have identical lengths, so byte length alone cannot detect a swap.
+Run `dotnet run --project tools/ActionMeshV2 -c Release -f net10.0 -- inspect <root> mesh`
+for a local size, hash and tensor check. Substitute `gaussians` or `motion` as needed. Keep the release
+tree intact. Both mesh files share a length. Inspection establishes identity only.
 
-```powershell
-dotnet run --project tools/ActionMeshV2 -c Release -f net10.0 -- inspect E:\Models\HartsyInference\ActionMeshV2 mesh
-```
+## Workflow
 
-Use `mesh` or `gaussians` for an encoder and decoder pair, or `motion` for the shared motion model. Verification
-prints the digest and tensor and element counts for each file. A successful inspection establishes checkpoint
-identity only. For offline tests, run `dotnet test tests/HartsyInference.ActionMeshV2.Tests -c Release`.
-
-## Workflow boundaries
-
-[The release](https://huggingface.co/facebook/ActionMeshV2) follows motion in a video. It separates the identity
-of a first-frame 3D asset from 128 deformation nodes per frame. Both representations share the motion network.
-A supplied asset is Y-up, aligned with the first frame. Asset creation from video also needs TripoSG for meshes
-or TripoSplat for Gaussians. TripoSR in this engine is a different model. Text prompts, text encoders and
-image-diffusion controls are outside this interface.
-
-| Input and output | Upstream | ComfyUI custom node | SwarmUI core / diffusers |
-| --- | --- | --- | --- |
-| Video and GLB to animated mesh | Yes | Yes | No matching integration found |
-| Video and PLY to animated Gaussians | Yes | No | No matching integration found |
-| Video with first-frame asset generation | Yes | No | No matching integration found |
+Video drives 128 deformation nodes per frame for a Y-up asset aligned with frame one.
+A supplied GLB or Gaussian PLY uses the same motion model. Generating the asset requires
+TripoSG or TripoSplat, distinct from TripoSR.
 
 No matching built-in model was found in the [ComfyUI registry](https://github.com/Comfy-Org/ComfyUI/blob/b893c8950700d42762c6ce08dbd7acf659a384be/comfy/supported_models.py),
 [diffusers](https://github.com/huggingface/diffusers/tree/0fe91f0368fa636e43701120873fd4270a2e0915/src/diffusers/pipelines),

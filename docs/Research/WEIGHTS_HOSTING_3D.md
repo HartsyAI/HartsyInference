@@ -1,23 +1,11 @@
-# 3D weights: which files are linked, which are repacked and self-hosted
+# 3D weight hosting decisions
 
-Inventory of every file the 3D models read, taken 2026-11-12 from the Hugging Face tree API (sizes, LFS sha256, revisions, licence
-tags), the local `Models/3D` tree (sizes only, read-only), the GitHub release API and the licence texts. It decides, per file,
-**link**, **repack-and-host** or **do-not-host**. Nothing was uploaded and no weights were downloaded for it. Not legal advice.
+Snapshot 2026-11-12. Consult the [mirror guide](../../tools/WeightsMirror/README.md) for upload
+files and checks. The inventory records candidates only. Publication requires separate approval.
 
-## Policy applied
-
-[`PickleCheckpointRepacker`](../../src/HartsyInference.ModelAssets/PyTorch/PickleCheckpointRepacker.cs) states a four-rule
-mirror-vs-link policy; this inventory applies it and extends it with the licence condition in rule 3 and the do-not-host rule 5:
-
-1. **link** when upstream is already safetensors (or a format the engine reads natively) and reasonably sized;
-2. **link** to a trustworthy third-party safetensors re-upload with a verifiable hash in preference to a repack of our own;
-3. **repack-and-host** only when upstream is pickle-only (or a trim is a real size win), and only when the licence lets us redistribute;
-4. a hosted file always keeps its upstream URL as the fallback, so the mirror is never a hard dependency;
-5. **do-not-host** when the repository is gated, the licence forbids it, or the licence is unknown.
-
-A repack is a format change: tensor names, shapes, dtypes, order and values are unchanged (verified tensor for tensor, see
-[Verification](#verification-the-repack-must-pass)). The Tencent licences treat a modified file as needing a notice (3b), so each
-hosted file carries one.
+Prefer original safetensors or a trustworthy hash-matched conversion. Repack pickle-only sources
+when redistribution is permitted. Retain the upstream fallback and mark modified Tencent files.
+Exclude gated, prohibited and unknown licences. Keep names, shapes, dtypes and values unchanged.
 
 ## Licence terms that bind a host
 
@@ -41,9 +29,9 @@ runs these models still carries 3e, 4 and 5b/5c whichever way the bytes arrive.
 ## Decision table
 
 Sizes are bytes. "Repo @ revision" is the Hugging Face revision the sizes and hashes were read at; the hashes are the LFS oids of the tree API and equal the catalog's pins where the catalog lists the file. The original sha256 of a local
-pickle is recorded by the repack run (see [Verification](#verification-the-repack-must-pass)); sizes of the local files equal the upstream sizes in every row below.
+pickle is recorded by the repack run (see [Verification](#repack-run-and-the-checks-it-passed-2026-11-12)); sizes of the local files equal the upstream sizes in every row below.
 
-### Repack and host (pickle-only upstream)
+### Repack candidates (pickle-only upstream)
 
 | Id | Model | Upstream file | Size | Upstream sha256 | Licence | Local copy | Why host |
 |---|---|---|---|---|---|---|---|
@@ -69,7 +57,7 @@ Caveats on three rows:
 - **NAF.** Apache-2.0 covers the repository; the release asset has no licence text. Pixal3D's own notes treat it as Apache-2.0
   "with that caveat". At 2.7 MB it is the cheapest file to host and the one with the weakest licence statement: the user decides.
 - **Omni and the 2.1 DiT are large.** Omni's DiT is F32 (12.2 GB; the loader narrows it to F16 on read). Casting to F16 would halve
-  the download but changes dtypes, so the repack keeps F32; a trim is a separate decision (see [Open decisions](#open-decisions)).
+  the download but changes dtypes, so the repack keeps F32; a trim is a separate decision (see [Open decisions](#decisions-before-hosting)).
 
 ### Link (already safetensors upstream, or a safetensors third-party copy with a hash)
 
@@ -117,16 +105,10 @@ pickle in `Models/`. The UniRig skin repack is a third of its pickle's size beca
 The steps to upload, the licence files still to be fetched and the terms a host accepts are in
 [tools/WeightsMirror/README.md](../../tools/WeightsMirror/README.md). Nothing is uploaded.
 
-## Open decisions
+## Decisions before hosting
 
-1. **Territory.** Self-hosting the 25.8 GB of Tencent files needs an EU, UK and South Korea block on HartsyWeb. If the user does
-   not want that, host only UniRig (and NAF) and leave the Tencent pickles linked: the 3D loaders read them in place through the
-   safe parser (no 3D path calls `PickleCheckpointRepacker`; its callers are audio), which is today's behaviour.
-2. **Consumer-side work (done, #871).** `ModelAsset.Repack` lists a mirror path and the repack's own hash, the upstream file stays the
-   fallback, the mirror is off until `paths.weightsMirrorUrl` is set, and the Omni, UniRig and NAF loaders (Paint 2.1's already did)
-   read a repack beside the pickle. NAF is fetched from its GitHub release by `ModelAsset.Url`. What remains: UniRig and the 2.1 shape
-   model have no catalog assets, so their repacks are read when placed but nothing fetches them or asks the mirror for them.
-3. **Trim or cast.** Omni's DiT as F16 (6.1 GB) and the unused halves of the Omni VAE (the loader reads only the decoder) would cut
-   the download. Not done: it changes dtypes or drops tensors.
-4. **NAF's and UniRig's licences.** NAF: host it under the repository's Apache-2.0 or keep it a GitHub-only fetch. UniRig: whether the
-   GPL-3.0 header on its Michelangelo code reaches the weights is unsettled (see the caveat above); host under the published MIT or link.
+- Restrict the Tencent set by territory or keep it linked upstream.
+- Resolve whether NAF's repository licence covers its weights and whether UniRig's Michelangelo
+  header affects distribution.
+- A trim or F16 conversion requires new checks and hashes. `paths.weightsMirrorUrl` enables the
+  optional mirror for catalog assets with a repack entry.

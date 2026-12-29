@@ -44,6 +44,9 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
     /// <summary>The weights the trunk was loaded from, by name (read by tests that check how a weight is marked).</summary>
     internal IReadOnlyDictionary<string, Tensor> LoadedWeights => _weights;
 
+    /// <summary>Retires this trunk's explicit preload without disturbing other models on the same backend.</summary>
+    internal void ReleasePreload(IBackend backend) => backend.FreeWeights(_trunk.EnumerateWeights());
+
     /// <summary>Opens a release directory (<c>model.safetensors</c>, <c>config.json</c>, <c>decision.json</c>, <c>tokenizer.json</c>). The mixed FP8 / NVFP4
     /// weights are folded by <see cref="CheckpointSource"/> as <paramref name="options"/> say; the default widens NVFP4 groups to F16.</summary>
     public static NemotronDecisionPipeline Open(string directory, CheckpointOpenOptions? options = null)
@@ -74,8 +77,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
             {
                 if (weight.DType == DType.F8E4M3) weight.SkipNativeFp8Gemm = true;
             }
-            trunk = new GenericTransformer(config.Trunk);
-            trunk.LoadWeightsHeadless(w, "model");
+            trunk = GenericTransformer.LoadOwnedHeadless(config.Trunk, w, "model", includeEmbedding: false);
             return new NemotronDecisionPipeline(config, trunk, tokenizer, w["model.embed_tokens.weight"], w["lm_head.weight"], source, w);
         }
         catch

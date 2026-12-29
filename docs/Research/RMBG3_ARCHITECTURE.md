@@ -15,6 +15,19 @@ edit of the source image, so the engine runs it as a variant of the Fibo 2.0 rec
 | Reference code | huggingface/diffusers @ `98dfc1aa4146e0d8bcbdb2d00ff68e698ce3304c`: `pipeline_bria_fibo2.py`, `transformer_bria_fibo2.py`, `image_processor.py` (diffusers 0.42 or newer; no `trust_remote_code`) |
 | Scheduler config | read from the public mirror `ml-resources/Fibo-2.0-edit-turbo` @ `fce030b05e455ac1bd800cf67d78c177e846ae10` (the original is gated) |
 
+## Licence
+
+CC BY-NC 4.0. The card: "Weights are released under Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0), the same terms as the
+Fibo 2.0 family." and "Commercial use requires a separate agreement with Bria AI." The LICENSE file in `briaai/RMBG-3.0` is the unmodified CC BY-NC 4.0
+legal code (blob `fe463e0f7888bbf8b82e42d55f5743508ddafb7e`; read through a mirror matched by git object id, since the original is gated). The Hub metadata
+says `license_name: bria-fibo` and the gate links Bria's pricing page; the discrepancy is unresolved. The catalog records the terms and does not enforce them.
+
+## Not included: VRMBG-3.0
+
+`briaai/VRMBG-3.0` @ `59716e19a6cc97f91311edea190938219c097b76` is a separate ~220M BiRefNet-class video matting model (6-channel input: the frame and the previous
+frame times its matte; 1024², sigmoid). Its gate is `manual` and needs a commercial agreement ("Academic access will be granted upon request"); there is no
+download path and no repo LICENSE file, so there is nothing to repack. Its code and weight hashes were not read.
+
 ## Facts that decide the implementation
 
 - **Same weights layout as Fibo 2.0.** A header read of `rmbg3_bf16.safetensors` and `Comfy-Org/Fibo-2.0` @ `4742d4bec410034142c8e65559e5f00c6f29eccb`
@@ -42,26 +55,9 @@ edit of the source image, so the engine runs it as a variant of the Fibo 2.0 rec
   satisfied the old target name and failed in `Qwen3VlVisionEncoder.LoadWeights`. The target now lives in its own folder, and a file at the pinned path
   whose hash differs is refused.
 
-## Licence
+## Verification
 
-CC BY-NC 4.0. The card: "Weights are released under Creative Commons Attribution-NonCommercial 4.0 International (CC BY-NC 4.0), the same terms as the
-Fibo 2.0 family." and "Commercial use requires a separate agreement with Bria AI." The LICENSE file in `briaai/RMBG-3.0` is the unmodified CC BY-NC 4.0
-legal code (blob `fe463e0f7888bbf8b82e42d55f5743508ddafb7e`; read through a mirror matched by git object id, since the original is gated). The Hub metadata
-says `license_name: bria-fibo` and the gate links Bria's pricing page; the discrepancy is unresolved. The catalog records the terms and does not enforce them.
-
-## Not included: VRMBG-3.0
-
-`briaai/VRMBG-3.0` @ `59716e19a6cc97f91311edea190938219c097b76` is a separate ~220M BiRefNet-class video matting model (6-channel input: the frame and the previous
-frame times its matte; 1024², sigmoid). Its gate is `manual` and needs a commercial agreement ("Academic access will be granted upon request"); there is no
-download path and no repo LICENSE file, so there is nothing to repack. Its code and weight hashes were not read.
-
-## Open questions
-
-- Real-weight parity against the diffusers pipeline (and ComfyUI) on saved noise beyond one photo. On 2026-12-03 one photo was compared stage by stage (velocity 1.2 to 1.6 %,
-  matte Pearson 0.9995) against a conversion of the ungated Comfy weights, not the gated original, and the CPU-checkable stages were compared too:
-  [RMBG3_EVALUATION.md](RMBG3_EVALUATION.md). No pass line is set.
-- RMBG 3.0 prepares its images as diffusers' `image_processor.py` does (PIL Lanczos cover-crop, PIL thumbnail and bicubic, `Fibo2EditImages.Prepare(pilResampling: true)`), byte-equal on the CPU fixture: RMBG3_EVALUATION.md. Fibo 2.0's other builds keep ComfyUI's bicubic form, unverified against either reference.
-- Memory and speed on a 12 GB card; the int8 ConvRot kernels on sm_86.
-- The `bria-fibo` licence name against the CC BY-NC 4.0 text.
-- `ImageRequest.RemoveBackgroundModel = rmbg3` runs after the generating pipeline's lease is released (`ImagesService`), so the 8B matter can load; whether the
-  generator is actually evicted on a 12 GB card, and the round trip speed, are unmeasured.
+See [RMBG 3.0 evaluation](RMBG3_EVALUATION.md) for four photos, GPU noise and VAE tiling.
+The converted Comfy weights do not substitute for a comparison with the gated release.
+Check the complete generation-to-matte route on constrained cards separately,
+including lease release, actual eviction and end-to-end wall time.
