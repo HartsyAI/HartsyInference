@@ -46,8 +46,48 @@ Run [magi2_expert.py](../../../tests/python-reference/magi2_expert.py) and
 fresh output path for each. Pass --all-layers to magi2_expert.py.
 Set MAGI2_W4A8 to the checkpoint, MAGI2_REFERENCE and MAGI2_MOE_REFERENCE
 to those outputs respectively, and HARTSY_REQUIRE_REAL_WEIGHTS=1. Run the diffusion test project
-with filter FullyQualifiedName~Magi2. This covers a CPU component, excluding attention, residual mixing,
-full denoising, GPU execution, and media quality.
+with filter FullyQualifiedName~Magi2. For the full transformer tests also provide the trace below.
+
+### MAGI-2 W4A8 transformer
+
+2026-12-29, CPU, PyTorch 2.6.0, [same checkpoint](../../Research/MAGI_2_ARCHITECTURE.md#expert-storage).
+Run [magi2_transformer.py](../../../tests/python-reference/magi2_transformer.py) with the checkpoint
+and a fresh output path, OMP_NUM_THREADS=3. Set MAGI2_TRANSFORMER_REFERENCE to that output.
+Use the Release build. The independent PyTorch reference unpacks the checkpoint into BF16,
+uses a dense rotation matrix and computes softmax and log-sum-exp without FlashAttention.
+The last text up projection decodes to zeros. Its packed bytes are 0x33 with FP8 scale 1.
+
+AllBlocksAndBothModalities processes one random token each in text, video, audio order with
+seed 15, nontrivial spatial and time coordinates and supplied time features. It runs the input
+adapters, 40 consecutive blocks with no residual resets and both output adapters. Native checkpoint
+reads used C: and no mapped shards. Text and unused video channels were zero.
+
+| Continuous pass | Relative L2 | Max absolute | Cosine |
+| --- | ---: | ---: | ---: |
+| Embedding | 0.00001309 | 0.001953 | >0.99999 |
+| Largest intermediate difference, block 26 | 0.061706 | 6.25 | 0.99811 |
+| Last residual | 0.044596 | 32 | 0.99902 |
+| Video, 48 values | 0.037898 | 0.064364 | 0.99931 |
+| Audio, 64 values | 0.022744 | 0.133117 | 0.99974 |
+
+The initial 5% relative L2 check failed on 28 intermediate tensors, starting at block 21.
+The first difference was in 21 of 73,728 BF16 embedding values. Applying the same PyTorch router
+to both block 2 attention residuals changed one video selection in heads 2 and 3. A second
+PyTorch run with four threads instead of three changed its own intermediate residuals by up to
+4.93%, video by 2.54% and audio by 1.34%. Native versus that second run peaked at 6.49%,
+with 4.41% video and 2.30% audio. The intermediate limit is now 7%, an empirical allowance for
+accumulation through discrete routing on this fixture. The embedding limit remains 0.1%,
+the last residual and predictions 5%, and the prediction absolute limit 0.25.
+
+EachBlockFromReferenceInput started each block from the preceding PyTorch residual with room
+for two whole experts in RAM and one projection ahead. All 80 attention and feed-forward
+residuals passed the 1% relative L2 limit. The maximum was 0.58957% after block 35.
+RoutingHeadMatchesReference compared the direct disk path with cold and warm passes using
+12 MiB of host residency and a 6 MiB HostExpertCache standing in for the device. All BF16
+output bytes matched and both caches had zero pinned experts after each pass.
+
+This checks one forward on prepared inputs. It excludes CUDA, unquantized weights, the prompt encoder,
+the sampling loop, media decoding and generation quality.
 
 ## PixRenderer streaming
 

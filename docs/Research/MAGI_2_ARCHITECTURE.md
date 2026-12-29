@@ -60,6 +60,19 @@ excluded before attention. The time features replace the first 64 channels after
 - The shared hyper-connection mixer ends Sinkhorn on columns. Complete the final row normalization
   and transpose to the mixer's source-first layout before spreading the branch back to four streams.
 
+## Expert placement
+
+Magi2Residency belongs to one checkpoint and a single serial forward at a time. Pass it to the
+transformer across denoising steps. The shared offload registry keys each routing head by
+`layer * 16 + head` and each local expert by its original id. ExpertScheduler pins device hits.
+HostExpertCache fills only complete 6 MiB BF16 experts within the supplied byte budget.
+ExpertBank keeps stable tensor identities, so replacing a host entry would retain the old
+allocation. Only host-resident experts are eligible for MoeExpertOffload admission and eviction.
+Remaining misses use bounded shard reads on the host. A separate 4 MiB allowance enables
+one decoded projection ahead. Those budgets exclude activations and codec scratch.
+Keep the MAGI gate on both paths because the regular packed host runner does not implement
+the shifted linear term and the 1.702 sigmoid slope.
+
 ## Integration and evidence needed
 
 Use the engine video planner for ordered image, video and audio groups and first-frame conditioning.
