@@ -1,8 +1,91 @@
-# Memory campaign evidence, 2026-12-26 to 28 UTC
+# Memory campaign evidence, 2026-12-26 to 29 UTC
 
 Windows i7-9700K, .NET 10, local weights. Initial comparison against `639a1ceb6` with other jobs active.
 Results span revisions. See [GPU runs](CUDA.md), [earlier executions](ARCHITECTURES.md) and [replay](README.md).
 The original [measurement log](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/tools/MemoryCampaign/VERIFICATION.md) records individual revisions, thresholds, failures and skipped tests.
+
+## December 29 CPU runs
+
+These runs used the existing checkpoints at engine revision `36bcd9b50`, Linux x64, .NET 10, eight AMD EPYC 7713
+vCPUs and a 64,000,000,000-byte cgroup. Each launched in a fresh process with at least 60,900 MiB of host room. The runner
+verified the staged files against SHA-256 digests of the local payloads. The measurements below exclude staging.
+They supplement the December 28 snapshot. They do not alter its counts.
+
+| Case | Execution and output | Peak working set |
+|---|---|---:|
+| LiveMusic, Magenta RT3 base + SpectroStream | The [two-frame recipe](README.md) completed in 25.980 s with a 28 GiB RAM launch guard and a 22 GiB process cap. The configured 32 GiB commit guard did not apply on Linux. | 16.98 GiB |
+| Decision, Nemotron NVFP4 | Three different saved requests through `DecideAsync` took 55.498 s cold, then 35.534 and 134.705 s with the same engine. | 22.75 GiB |
+| Text, Nanbeige4.3 3B Q8_0 | Returned the expected five-character city name in 27.857 s. Greedy, thinking off, 96-token ceiling and 40 GiB RAM limit. The earlier short CUDA trials remain separate. | 27.30 GiB |
+| Speech, Haru 4B duplex | Completed in 164.112 s with speak-first, a 24-frame cap and seed 42. The 24 kHz mono PCM16 output had 54,400 samples, with a range of −11,413 to 21,751. Speech content was not graded. | 15.53 GiB |
+
+The Magenta WAV contained 3,840 stereo PCM16 samples per channel at 48 kHz. The first 1,920 samples on each
+channel were silent lookahead. The next 1,920 ranged from −156 to 157 on the left and −184 to 190 on the right.
+This covers the first varying frame. Sustained playback and perceptual quality remain unverified.
+
+Nemotron matched the expected choices and input token counts. Maximum absolute differences were 0.000002024
+against `nemotron_decision_reference.json` and 0.000393 against `nemotron_upstream_answers.json` (BF16).
+The respective limits were 0.00001 and 0.001. Immediately after disposal, live mapped bytes returned to zero
+but `NativeBuffer.LiveBytes` measured 7,466,991,616 bytes above the starting value.
+
+The [ownership fix](https://github.com/HartsyAI/HartsyInference/pull/2112) reran those three requests with the
+same checkpoint and runtime, substituting the LLM assembly from `b43b8cfec`. Both counters started and ended
+at zero without forced garbage collection. Both runs had 7,090,089,840 mapped bytes and 18,774,835,200 live
+native bytes while loaded. The maximum errors for each request were unchanged. Peak working set was 22.74 GiB.
+The retry used a 16-vCPU EPYC 7713 worker with .NET and OpenMP set to eight threads. The machines differed,
+so the elapsed times are unsuitable for a throughput comparison.
+
+Muse Glimmer 1.5 30B Q4_K reproduced a separate output failure. With greedy decoding, thinking disabled
+and a limit of eight tokens, the original CLI exited successfully in 178.926 s but saved zero characters.
+The independent check failed. The recorded recipient identified the internal channel. Substituting the
+Engine and LLM assemblies from the [direct reply fix](https://github.com/HartsyAI/HartsyInference/pull/2117)
+on the same worker produced the expected digit in one sampled token in 166.756 s. Assembly digests matched.
+Peak working sets were 14.13 GiB before and 14.12 GiB after. Different completion lengths prevent a speed
+comparison. This test covers a text-only request without tools.
+
+## December 29 CUDA executions
+
+Linux x64, driver 595.112.07 and .NET 10 at `36bcd9b50`. The workers verified file digests before
+inference. Wall times below exclude staging. GPU figures are samples from the device, so brief allocations
+can exceed the recorded values. The host column uses the process high-water mark.
+
+| Case | Output check | Host peak | Sampled GPU usage |
+|---|---|---:|---:|
+| DeFormer S, H100 80 GB | 12 varying stereo stems, each with 95,927 frames at 44.1 kHz. The request took 48.179 s. | 3.09 GiB | 2,007 MiB |
+| SheetSage2 BF16, A100 80 GB | A synthetic 16 s scale exercise completed one window in 1,000 ticks without truncation. Both score renderings had a key and both voice markers. | 4.78 GiB | 3,959 MiB |
+| PixRenderer, A100 80 GB | The SDK returned one 1,280 × 704 RGB24 frame in 14.155 s. Its bytes varied from 0 to 246 and differed from the input. Seed 42, no appearance reference. | 9.94 GiB | 11,119 MiB |
+| JiT World, Ref2VA r128, H100 80 GB | The 35-file input set produced 17 frames at 832 × 480 in 125.739 s. Mapped and native counters both returned to zero. | 6.53 GiB | 7,763 MiB |
+
+The A100 tests ran as separate processes on the same worker. SheetSage2 took 41.93 s including
+34.898 s of backend startup. PixRenderer took 15.57 s including 0.763 s of startup. Both ended at their
+initial native and mapped byte counts. During the PixRenderer frame callback, backend free memory had
+fallen by 12.14 GiB since initialization. The lower polling result alone would underestimate the required
+space. These tests cover execution and output structure. They leave separation quality, transcription
+accuracy and multi-frame video parity open.
+
+### Clef-2 Q4_K_M comparison
+
+The initial H100 decision loaded and returned the expected choice. The urgency score was 2.6202.
+It missed the historical 2.5859 smoke value by 0.0343, outside the comparison tolerance of 0.02.
+The first verifier stopped there. The [earlier RTX 4090 test](https://github.com/HartsyAI/HartsyInference/pull/1884#issuecomment-7803676088)
+established execution. It did not establish full-trunk probability parity across devices.
+
+A second H100 ran the same 455-token request on the same 33,014,210,912-byte checkpoint
+(SHA-256 prefix `3ec0af46ba4b`). The verifier recorded cold and warm responses before applying the
+unchanged historical comparison. Each row used a fresh process. The limited runs set
+`vram.qwen4ExpertCacheMb` to 2,304.
+
+| Engine | Cache | Experts seeded | Cold / warm | Peak working set | Sampled GPU usage |
+|---|---|---:|---:|---:|---:|
+| `818239aaa` | Auto | 10,240 | 17.266 / 0.527 s | 35.60 GiB | 22,263 MiB |
+| `36bcd9b50` | Auto | 10,240 | 15.393 / 0.485 s | 35.62 GiB | 20,239 MiB |
+| `818239aaa` | Limited | 1,360 | 19.012 / 0.830 s | 43.85 GiB | 7,275 MiB |
+| `36bcd9b50` | Limited | 1,360 | 20.722 / 1.025 s | 43.89 GiB | 7,429 MiB |
+
+All eight returned answer objects matched at the service's output precision. Each process returned
+its native and mapped byte counters to zero. The limited runs traded GPU memory for a larger host
+working set. All four processes still failed the separate historical urgency comparison. Its cause
+remains unverified. Neither changing engine revision nor limiting the cache reproduced the earlier
+score on this device.
 
 ## Architecture coverage on December 28 UTC
 
@@ -20,7 +103,7 @@ Catalog entries may contain several graphs or lack weights. This snapshot establ
 | Embedding | [Granite via the CPU service](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/tools/MemoryCampaign/VERIFICATION.md#L80-L85) | Same decoder as Text. The Qwen3-Embedding HF component ran separately. A trained GGUF embedding checkpoint remains unverified. |
 | Fx | `demucs`, `kim-vocal-2`, `resemble-enhance`, `voice-isolator`, `voice-isolator-realtime` | The realtime isolator is causal. DeFormer S timed out. |
 | Image | `sd15`, `sdxl` | SDXL failed on the 3060. Klein has prior output only. |
-| LiveMusic | — | The installed Magenta RT3 still needs a new memory measurement through the first audible frame. A one-frame stream returns lookahead silence. |
+| LiveMusic | — | A single Magenta RT3 frame returned lookahead silence. See the [two-frame run](#december-29-cpu-runs). |
 | Mesh | `budget3d-idol`, `hunyuan3d-mini`, `hunyuan3d-part` | Idol, shape and P3-SAM are separate. See the historical mesh outputs for the other configurations. |
 | Music | `musicgen`, `stableaudio` | MusicGen Small and Stable Audio Open Small ran. AudioGen shares a decoder but its loader remains untested end to end. |
 | Restore | — | SeedVR2 conversion, host profile and phase fixtures. No complete checkpoint located. |
