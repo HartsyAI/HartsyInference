@@ -57,6 +57,19 @@ public sealed unsafe partial class MappedFilePagesTests : IDisposable
     }
 
     [Fact]
+    public void ReshapedExpertRowsKeepOnlyTheirOwnFileRanges()
+    {
+        using MmapHandle handle = MmapHandle.OpenRead(_path);
+        using Tensor stack = View(handle, 64, 5 * 4096);
+        using Tensor rows = stack.Reshape(new TensorShape(10, 2048));
+        using Tensor gate = rows.SliceRows(1, 2);
+        using Tensor up = rows.SliceRows(3, 2);
+        using Tensor down = rows.SliceRows(7, 2);
+        Assert.Equal([new MappedFileRange(handle, 2112, 8192), new MappedFileRange(handle, 14400, 4096)],
+            MappedFilePages.Of([up, down, gate]));
+    }
+
+    [Fact]
     public void IdleTrimRequiresResidentReadOnlyFilePagesWithoutLocks()
     {
         const uint valid = 1, oneUser = 2, readOnly = 2 << 4, shareable = 1 << 15;
