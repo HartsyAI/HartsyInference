@@ -86,6 +86,12 @@ RoutingHeadMatchesReference compared the direct disk path with cold and warm pas
 12 MiB of host residency and a 6 MiB HostExpertCache standing in for the device. All BF16
 output bytes matched and both caches had zero pinned experts after each pass.
 
+On the RTX 3060, CudaBlocks replayed the 40 reference-fed blocks in 10 min 9 s. All 80
+comparisons passed the same 1% limit. The maximum relative L2 was 0.70634% after block 29.
+The original head-major attention call did not admit CUDA LSE. The shared sequence-length
+attention call returns token-major output and head-major LSE, so only the small per-head
+sink factors need transposition.
+
 ThreeTiersMatchReference used a physical RTX 3060 and the single file on an NVMe SSD,
 layer 2 head 15. Both passes selected the same 15 distinct experts as PyTorch.
 One expert fit on CUDA, two in the host cache. The cold pass ran 16 pairs on the host.
