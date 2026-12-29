@@ -39,7 +39,7 @@ convrot flag, which the generic Comfy reader requires for rotation. Keep that in
 The [community decoder](https://github.com/alisson-anjos/MAGI-2-ComfyUI/blob/1c3e9d2c3246bc332a4f85fb1e9d73ad475780c8/backend/w4a8_ops.py)
 has a rotated fast path. Compare the engine's dense BF16 reference with the unrotated dequantization
 path, or apply the same rotation to the inputs before comparing projections. The header and descriptor
-ranges establish storage layout only. [Expert decode measurements](../Checklists/Parity/Video.md#magi-2-w4a8-expert-decode) cover one slot.
+ranges establish storage layout only. [CPU evidence](../Checklists/Parity/Video.md#magi-2-w4a8-expert-decode) covers the layer 2 feed-forward branch.
 
 Single-file inventories from the same revision (bytes and SHA-256 from HF LFS metadata):
 

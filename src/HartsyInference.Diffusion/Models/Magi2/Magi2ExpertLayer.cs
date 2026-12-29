@@ -31,20 +31,26 @@ internal sealed class Magi2ExpertLayer
         using Tensor hidden = new(new TensorShape(count, Magi2ExpertMatrix.Intermediate), DType.F32);
         using (Tensor weights = _gateUp.ReadBf16(head, expert))
         using (Tensor rows = new(input.Shape, DType.F32))
-        using (Tensor paired = new(new TensorShape(count, 2 * Magi2ExpertMatrix.Intermediate), DType.F32))
         {
             backend.CastToF32(rows, input);
-            backend.Linear(paired, rows, weights, null);
-            RoundInPlace(backend, paired);
-            Activate(backend, hidden, paired);
+            ProjectHidden(backend, hidden, rows, weights);
         }
 
         cancel.ThrowIfCancellationRequested();
-        RoundInPlace(backend, hidden);
         using Tensor down = _down.ReadBf16(head, expert);
         using Tensor projected = new(output.Shape, DType.F32);
         backend.Linear(projected, hidden, down, null);
         backend.CastToBf16(output, projected);
+    }
+
+    /// <summary>Project and gate an expert's rows with BF16 rounding at both boundaries.</summary>
+    internal static void ProjectHidden(IBackend backend, Tensor hidden, Tensor rows, Tensor weights)
+    {
+        using Tensor paired = new(new TensorShape(rows.Shape[0], 2 * Magi2ExpertMatrix.Intermediate), DType.F32);
+        backend.Linear(paired, rows, weights, null);
+        RoundInPlace(backend, paired);
+        Activate(backend, hidden, paired);
+        RoundInPlace(backend, hidden);
     }
 
     /// <summary>Apply the clamped MAGI-2 gate to F32 [gate | up] rows.</summary>

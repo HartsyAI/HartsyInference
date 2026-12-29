@@ -14,9 +14,15 @@ internal sealed class Magi2ExpertMatrix
     /// <summary>Local expert ids restart at zero in each head.</summary>
     internal const int ExpertsPerHead = 256;
 
+    /// <summary>Total routed experts per layer.</summary>
     internal const int Slots = HeadCount * ExpertsPerHead;
+
+    /// <summary>Weights per relative scale.</summary>
     internal const int ScaleGroup = 16;
+
+    /// <summary>Columns per orthogonal rotation.</summary>
     internal const int RotationGroup = 256;
+
     /// <summary>Width of a routed token after the split projection.</summary>
     internal const int HeadWidth = 8192 / HeadCount;
 
@@ -84,12 +90,20 @@ internal sealed class Magi2ExpertMatrix
         }
 
         int rows = checked((int)_shape[0]);
-        int groups = checked((int)_shape[1] * 2 / ScaleGroup);
         long row = ByteOffset(head, expert, rows);
         using Tensor packed = Read(head, expert);
-        using Tensor relative = _source.ReadCopy(_relative, row * groups, new TensorShape(rows, groups));
-        using Tensor channel = _source.ReadCopy(_channel!, row * sizeof(float), new TensorShape(rows));
-        using Tensor codebook = _source.ReadTensor(_codebook!);
+        return DecodeRows(_source, packed, row, _relative, _channel!, _codebook!);
+    }
+
+    /// <summary>Read companion scales for the same flattened rows as the packed codes.</summary>
+    internal static Tensor DecodeRows(ShardedSafeTensorSet source, Tensor packed, long row,
+        string relativeKey, string channelKey, string codebookKey)
+    {
+        int rows = checked((int)packed.Shape[0]);
+        int groups = checked((int)packed.Shape[1] * 2 / ScaleGroup);
+        using Tensor relative = source.ReadCopy(relativeKey, checked(row * groups), new TensorShape(rows, groups));
+        using Tensor channel = source.ReadCopy(channelKey, checked(row * sizeof(float)), new TensorShape(rows));
+        using Tensor codebook = source.ReadTensor(codebookKey);
         return W4A8ConvRotCodec.DequantToBf16(packed, relative, channel, codebook, null,
             ScaleGroup, RotationGroup, roundToNearestEven: true);
     }
@@ -140,7 +154,8 @@ internal sealed class Magi2ExpertMatrix
             JsonElement root = json.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("format", out JsonElement format) ||
                 format.ValueKind != JsonValueKind.String || !format.ValueEquals(W4A8ConvRotCodec.Format) ||
-                !Matches(root, "group_size", ScaleGroup) || (bank ? !Matches(root, "num_experts", Slots) : root.TryGetProperty("num_experts", out _)) ||
+                !Matches(root, "group_size", ScaleGroup) ||
+                (bank ? !Matches(root, "num_experts", Slots) : root.TryGetProperty("num_experts", out _)) ||
                 !Matches(root, "convrot_groupsize", RotationGroup) ||
                 (root.TryGetProperty("convrot", out JsonElement enabled) && enabled.ValueKind != JsonValueKind.True))
                 throw new InvalidDataException($"Unsupported MAGI-2 quantization in '{key}'.");

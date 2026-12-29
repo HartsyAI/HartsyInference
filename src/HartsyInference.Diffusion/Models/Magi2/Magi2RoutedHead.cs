@@ -32,7 +32,8 @@ internal sealed class Magi2RoutedHead
     }
 
     /// <summary>Route BF16 rows, run each selected expert once, and combine into BF16 rows.</summary>
-    internal void Forward(IBackend backend, Tensor output, Tensor input, CancellationToken cancel = default)
+    internal void Forward(IBackend backend, Tensor output, Tensor input, CancellationToken cancel = default,
+        Action<int, Tensor>? observeIds = null)
     {
         if (input.Shape.Rank != 2 || input.Shape[0] < 1 || input.Shape[1] != Width || output.Shape != input.Shape ||
             input.DType != DType.BF16 || output.DType != DType.BF16)
@@ -46,6 +47,7 @@ internal sealed class Magi2RoutedHead
         using Tensor ids = new(new TensorShape(count, TopK), DType.I32);
         using Tensor scores = new(ids.Shape, DType.F32);
         Route(backend, ids, scores, rows);
+        observeIds?.Invoke(_head, ids);
         using Tensor counts = new(new TensorShape(Experts), DType.I32);
         using Tensor offsets = new(new TensorShape(Experts + 1), DType.I32);
         using Tensor tokens = new(new TensorShape(pairs), DType.I32);

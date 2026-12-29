@@ -56,12 +56,7 @@ internal sealed class Magi2Projection
         if (!_packed)
             return _source.ReadCopy(_weight, row * _columns * sizeof(ushort), new TensorShape(_rows, _columns));
 
-        int scales = _columns / ScaleGroup;
         using Tensor packed = _source.ReadCopy(_weight, row * (_columns / 2), new TensorShape(_rows, _columns / 2));
-        using Tensor relative = _source.ReadCopy(_relative, row * scales, new TensorShape(_rows, scales));
-        using Tensor channel = _source.ReadCopy(_channel, row * sizeof(float), new TensorShape(_rows));
-        using Tensor codebook = _source.ReadTensor(_codebook);
-        return W4A8ConvRotCodec.DequantToBf16(packed, relative, channel, codebook, null,
-            ScaleGroup, Magi2ExpertMatrix.RotationGroup, roundToNearestEven: true);
+        return Magi2ExpertMatrix.DecodeRows(_source, packed, row, _relative, _channel, _codebook);
     }
 }

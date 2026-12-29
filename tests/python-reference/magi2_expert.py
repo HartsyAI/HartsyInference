@@ -9,7 +9,7 @@ import torch
 from safetensors.torch import save_file
 
 
-def decode(stream, index, base, projection, expert):
+def decode(stream, index, base, projection, expert, head=15):
     def read(suffix):
         entry = index[f"block.layers.2.mlp.moe_mlp.{projection}.{suffix}"]
         start, end = entry["data_offsets"]
@@ -18,18 +18,21 @@ def decode(stream, index, base, projection, expert):
             if shape[0] != 4096 or (end - start) % 4096:
                 raise ValueError(f"Invalid expert bank for {suffix}")
             stride = (end - start) // 4096
-            start += (15 * 256 + expert) * stride
+            start += (head * 256 + expert) * stride
             end = start + stride
             shape = shape[1:]
         stream.seek(base + start)
         dtype = {"F32": torch.float32, "I8": torch.int8, "F8_E4M3": torch.float8_e4m3fn}[entry["dtype"]]
         return torch.frombuffer(bytearray(stream.read(end - start)), dtype=dtype).reshape(shape)
 
-    packed = read("weight").view(torch.uint8)
-    levels = read("weight_codebook")
+    return unpack(read("weight"), read("weight_codebook"), read("weight_s_rel"), read("weight_s_channel"))
+
+
+def unpack(packed, levels, relative, channels):
+    packed = packed.view(torch.uint8)
     codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(1).long()
-    scales = read("weight_s_rel").float().repeat_interleave(16, dim=-1)
-    rows = read("weight_s_channel").float().unsqueeze(1)
+    scales = relative.float().repeat_interleave(16, dim=-1)
+    rows = channels.float().unsqueeze(1)
     grid = (levels[codes] * scales).round().clamp(-127, 127)
 
     # Apply the full orthogonal matrix independently of the engine's radix-4 butterflies.
@@ -38,7 +41,7 @@ def decode(stream, index, base, projection, expert):
     rotation = torch.kron(h16, h16) / 16
     dense = ((grid.reshape(-1, 256) @ rotation).reshape(grid.shape) * rows).bfloat16()
     if not dense.isfinite().all() or not dense.count_nonzero():
-        raise ValueError(f"Empty or non-finite expert matrix {projection}")
+        raise ValueError("Empty or non-finite expert matrix")
     return dense
 
 

@@ -4,38 +4,44 @@
 
 ## MAGI-2 W4A8 expert decode
 
-2026-12-29, CPU. [Checkpoint and layouts](../../Research/MAGI_2_ARCHITECTURE.md#expert-storage).
-Read only the header and the two projections and companions for layer 2, head 15, expert 255
-from the pinned single-file W4A8 checkpoint via HTTP ranges at original offsets.
-The comparison covers individual BF16 matrices, excluding routing, inference and generation.
+2026-12-29, CPU, PyTorch 2.6.0. [Pinned W4A8 checkpoint and tensor layouts](../../Research/MAGI_2_ARCHITECTURE.md#expert-storage).
+The first run used HTTP ranges, then the 43 tensors from layer 2 of the same single-file checkpoint.
+The reference independently decodes the W4A8 grid with a dense 256-wide rotation. Both matrices of
+head 15, expert 255 matched exactly (3,145,728 BF16 values), as did all 2,048 outputs for four saved
+BF16 input rows from a CPU generator seeded with 42. Limits were 0.001 maximum absolute and 1e-4
+relative L2 for weights, 0.025 and 0.01 for the expert and single head.
 
-| Projection | Values | Max absolute error | Relative L2 |
-| --- | ---: | ---: | ---: |
-| Gate and up | 2,097,152 | 0.000244141 | 1.674e-5 |
-| Down | 1,048,576 | 0.000061036 | 6.320e-6 |
+For the first two input rows, head 15 matched all 16 selections, including expert 134 on both rows.
+Maximum combine weight error was 5.961e-8 (limit 1e-5). Seven of 1,024 combined outputs differed,
+with maximum absolute error 0.015625 and relative L2 0.00057327.
 
-The PyTorch 2.6.0 CPU reference multiplies the INT8 grid by a dense 256-wide rotation before scaling.
-The engine scales before the radix-4 butterflies. Truncating to BF16 gave 0.00405 relative L2 on gate/up.
-Rounding to nearest even passed both original bounds (max absolute 0.001 and relative L2 0.0001).
-To reproduce, run [magi2_expert.py](../../../tests/python-reference/magi2_expert.py) with the
-checkpoint and a fresh output path. Set MAGI2_W4A8 and MAGI2_REFERENCE to those files and run
-Magi2ExpertParityTests with HARTSY_REQUIRE_REAL_WEIGHTS=1.
+### MAGI-2 complete feed-forward branch
 
-### MAGI-2 single expert forward
+Layer 2, one saved random BF16 token for each of the three modality groups. All 384 top-eight
+selections across the 16 heads matched. Stage limits were 0.25 maximum absolute and 0.01 relative L2.
 
-2026-12-29, same CPU ranges and reproduction command as above. PyTorch seeded a CPU generator
-with 42 and saved four BF16 rows of width 512. The C# reference ran the real gate/up projection,
-asymmetrically clamped SwiGLU and down projection with BF16 rounding between stages.
-21 of 2,048 output values differed. Maximum absolute error 0.001953125 and relative L2 0.00016847
-passed the 0.025 and 0.01 limits. This measures the selected expert before routing and mixing.
+| Stage | Maximum absolute | Relative L2 |
+| --- | ---: | ---: |
+| Pre-normalization | 0 | 0 |
+| Split | 0.00390625 | 0.00002388 |
+| Routed heads | 0.03125 | 0.00071298 |
+| Merge | 0.0625 | 0.00144491 |
+| Shared | 0.000003815 | 2.014e-8 |
+| Modality-specific | 0.00390625 | 0.00002271 |
+| Final BF16 sum | 0.125 | 0.00141124 |
 
-### MAGI-2 routed head
+Truncation gave 0.00405 relative L2 on the gate/up matrix. Nearest-even rounding reduced it to
+1.674e-5. Rotating integer codes before applying the row scale eliminated that difference.
+The first layer comparison still had 0.07669 relative L2 at the routed heads. One pre-normalized
+BF16 value differed, switching head 11's last choice for the third row from expert 183 to 5.
+NormModulate's wider CPU reduction restored the selection with the original limits.
 
-2026-12-29, same W4A8 checkpoint and CPU reference command. Layer 2, head 15, first two saved
-rows. All 16 expert ids matched, including the shared selection of expert 134. Maximum absolute
-weight error was 5.961e-8 (limit 1e-5). Combining 15 distinct experts yielded 35 of 1,024 values
-different, max absolute error 0.015625 and relative L2 0.00074682 (limits 0.025 and 0.01).
-The input consists of saved random BF16 rows. This check starts after the split projection.
+Run [magi2_expert.py](../../../tests/python-reference/magi2_expert.py) and
+[magi2_moe.py](../../../tests/python-reference/magi2_moe.py) with the checkpoint and a separate
+fresh output path for each. Set MAGI2_W4A8 to the checkpoint, MAGI2_REFERENCE and MAGI2_MOE_REFERENCE
+to those outputs respectively, and HARTSY_REQUIRE_REAL_WEIGHTS=1. Run the diffusion test project
+with filter FullyQualifiedName~Magi2. This covers a CPU component, excluding attention, residual mixing,
+full denoising, GPU execution, and media quality.
 
 ## PixRenderer streaming
 
