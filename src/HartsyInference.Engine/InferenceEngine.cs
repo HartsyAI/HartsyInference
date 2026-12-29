@@ -60,6 +60,12 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <summary>Engine-wide resource restrictions applied to every supported planner.</summary>
     internal MemoryPolicy? MemoryPolicy { get; }
 
+    /// <summary>Hold from decision setup through scoring, or from cache release through backend teardown.</summary>
+    internal SemaphoreSlim DecisionExecution { get; } = new(1, 1);
+
+    /// <summary>Queued requests must not recreate a backend after final disposal.</summary>
+    internal bool IsDisposed { get; private set; }
+
     /// <summary>False after an observer failure or when diagnostics were not requested.</summary>
     internal bool DiagnosticsEnabled => _options?.Diagnostics is not null && _diagnosticsFailed == 0;
 
@@ -558,14 +564,8 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
-    /// <summary>Runs <paramref name="work"/> with the device gate of every backend this engine owns held, as a generation does, and nothing else: no sweep, no eviction.</summary>
-    /// <remarks>For a call that must not run inside another job's op but has no business freeing what other models hold (a typed decision: <c>FreeAllDeviceMemory</c> goes through
-    /// the residency cache's activations too, which a running sequence's K/V is not safe from). The caller takes <see cref="Backend"/> first, so a backend built by the call is gated.</remarks>
-    internal T RunUnderDeviceGate<T>(Func<T> work)
-    {
-        using IDisposable gate = DeviceGate.AcquireAll(GateBackends());
-        return work();
-    }
+    /// <summary>Acquires every placement device without sweeping another model's weights or activations.</summary>
+    internal Task<IDisposable> AcquireDeviceGateAsync(CancellationToken cancel) => DeviceGate.AcquireAllAsync(GateBackends(), cancel);
 
     /// <summary>Runs a generation and, when it fails for lack of VRAM, releases every device buffer the engine holds
     /// before rethrowing — so the failure costs one request, not the process.</summary>
@@ -1764,8 +1764,6 @@ public sealed class InferenceEngine : IInferenceEngine
         // being torn down/switched — same reasoning as TextService above.
         if (_embeddings.IsValueCreated)
             ReleaseLogged("the embedding service", _embeddings.Value.Dispose, ref failures);
-        if (_decisions.IsValueCreated)
-            ReleaseLogged("the decision service", _decisions.Value.Dispose, ref failures);
         if (_signals.IsValueCreated)
             ReleaseLogged("the signal service", _signals.Value.Dispose, ref failures);
         // Audio pipelines are cached per-engine by the audio runtime; drop THIS engine's so none outlives the backend
@@ -1776,6 +1774,22 @@ public sealed class InferenceEngine : IInferenceEngine
         // holding the gate would deadlock with it.
         if (disposeBackend && _restore.IsValueCreated)
             ReleaseLogged("the restore devices", _restore.Value.DisposeDeviceBackends, ref failures);
+        // A decision admitted between clearing the cache and releasing the device would reopen on the old backend.
+        DecisionExecution.Wait();
+        try
+        {
+            if (_decisions.IsValueCreated)
+                ReleaseLogged("the decision service", _decisions.Value.ReleaseCached, ref failures);
+            ReleaseBackends(disposeBackend, failures);
+        }
+        finally
+        {
+            DecisionExecution.Release();
+        }
+    }
+
+    private void ReleaseBackends(bool disposeBackend, List<Exception>? failures)
+    {
         if (disposeBackend)
         {
             using (IDisposable gate = AcquireForTeardown())
@@ -1896,6 +1910,7 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <inheritdoc/>
     public void Dispose()
     {
+        IsDisposed = true;
         try
         {
             DisposeLoaded();
