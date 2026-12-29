@@ -41,12 +41,16 @@ public sealed class FLiteRecipe : IArchitectureRecipe
     /// <inheritdoc/>
     public ImageDefaults Defaults => FamilyDefaults;
 
+    /// <summary>Components consumed by the F-Lite folder loader, also used to validate a cached pipeline.</summary>
+    internal static readonly string[] ComponentFolders = ["dit_model", "text_encoder", "vae"];
+
+    internal static string? PipelineRoot(string path) => HfCheckpointDirectory.FindPipelineRoot(path, ComponentFolders);
+
     /// <inheritdoc/>
     public IRecipePipeline Construct(RecipeContext context)
     {
-        string[] components = ["dit_model", "text_encoder", "vae"];
-        string folderPath = HfCheckpointDirectory.FindPipelineRoot(context.CheckpointPath, components)
-            ?? throw new InvalidOperationException($"Could not find any of the expected subfolders [{string.Join(", ", components)}] "
+        string folderPath = PipelineRoot(context.CheckpointPath)
+            ?? throw new InvalidOperationException($"Could not find any of the expected subfolders [{string.Join(", ", ComponentFolders)}] "
                 + $"by walking up from '{context.CheckpointPath}'. F-Lite requires a diffusers-style folder layout.");
         Logs.Info($"[FLiteRecipe] Loading F-Lite folder: {Path.GetFileName(folderPath)}.");
 
