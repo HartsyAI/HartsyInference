@@ -8,6 +8,7 @@ using HartsyInference.Core.Backends.Cpu.Moe;
 using HartsyInference.LLM.Transformer;
 using Xunit;
 using Xunit.Abstractions;
+using HostChunk = HartsyInference.LLM.Transformer.MoeFeedForward.HostChunk;
 
 namespace HartsyInference.LLM.Tests.Moe;
 
@@ -39,10 +40,12 @@ public sealed class MoeExpertOffloadTests(ITestOutputHelper output)
     {
         public int Calls { get; private set; }
         public int MaxRows { get; private set; }
+        public int FailOnCall { get; set; }
 
         public void Run(ExpertProgram program, ExpertKey key, ReadOnlySpan<float> x, int rows, Span<float> y)
         {
             Calls++;
+            if (Calls == FailOnCall) throw new InvalidOperationException("Injected host runner failure.");
             MaxRows = Math.Max(MaxRows, rows);
             ExpertWeights w = offload().Resolve(key);
             F32ExpertWeights f32 = new(Hidden, Intermediate, w.W1.Weight.AsReadOnlySpan<float>().ToArray(),
@@ -155,12 +158,68 @@ public sealed class MoeExpertOffloadTests(ITestOutputHelper output)
     }
 
     [Fact]
-    public void BoundedMisses_MixedPackedExperts_MatchTheExistingCpuRunner()
+    public void BoundedMisses_SixCpuCallsShareThreeGathersInPlanOrder()
     {
-        const int width = 256, tokens = 47;
+        ExpertAssignment[] plan =
+        [
+            new(new ExpertKey(0, 0), ExpertPlacement.Cpu, 3),
+            new(new ExpertKey(0, 1), ExpertPlacement.Gpu, 12),
+            new(new ExpertKey(0, 2), ExpertPlacement.Cpu, 1),
+            new(new ExpertKey(0, 3), ExpertPlacement.Cpu, 12),
+            new(new ExpertKey(0, 4), ExpertPlacement.Cpu, 17),
+            new(new ExpertKey(0, 5), ExpertPlacement.Cpu, 2),
+            new(new ExpertKey(0, 6), ExpertPlacement.Gpu, 23),
+        ];
+        HostChunk[] chunks = new HostChunk[MoeExpertOffload.DefaultStreamRowThreshold];
+        int next = 0, first = 0;
+        HostChunk[] Batch() => chunks[..MoeFeedForward.NextHostBatch(plan, chunks, ref next, ref first)];
+
+        Assert.Equal(new HostChunk[] { new(0, 0, 3), new(2, 0, 1), new(3, 0, 12) }, Batch());
+        Assert.Equal(new HostChunk[] { new(4, 0, 16) }, Batch());
+        Assert.Equal(new HostChunk[] { new(4, 16, 1), new(5, 0, 2) }, Batch());
+        Assert.Empty(Batch());
+        Assert.Equal(plan.Length, next);
+        Assert.Equal(0, first);
+    }
+
+    [Fact]
+    public void BoundedMisses_DoNotSplitACallToFillTheGather()
+    {
+        ExpertAssignment[] plan =
+        [
+            new(new ExpertKey(0, 0), ExpertPlacement.Cpu, 15),
+            new(new ExpertKey(0, 1), ExpertPlacement.Cpu, 2),
+        ];
+        Span<HostChunk> chunks = stackalloc HostChunk[MoeExpertOffload.DefaultStreamRowThreshold];
+        int next = 0, first = 0;
+        Assert.Equal(1, MoeFeedForward.NextHostBatch(plan, chunks, ref next, ref first));
+        Assert.Equal(new HostChunk(0, 0, 15), chunks[0]);
+        Assert.Equal(1, MoeFeedForward.NextHostBatch(plan, chunks, ref next, ref first));
+        Assert.Equal(new HostChunk(1, 0, 2), chunks[0]);
+    }
+
+    [Theory]
+    [InlineData(47, false)]
+    [InlineData(16, true)]
+    public void BoundedMisses_MixedPackedExperts_MatchTheExistingCpuRunner(int tokens, bool sharedRows)
+    {
+        const int width = 256;
         using CpuBackend backend = new();
         using Qwen4MoeLayerFixture layer = new(width, 4, TopK, width, 0, DType.Q4_K, DType.Q6_K, DType.Q8_0, patterns: 4, seed: 17);
         using Tensor input = Qwen4MoeLayerFixture.Input(tokens, width, seed: 5);
+        using Tensor? logits = sharedRows ? new Tensor(new TensorShape(tokens, 4), DType.F32) : null;
+        if (logits is not null)
+        {
+            // Both experts in each gather see the same eight tokens with distinct routing weights.
+            Span<float> scores = logits.AsSpan<float>();
+            scores.Clear();
+            for (int t = 0; t < tokens; t++)
+            {
+                int first = t * 4 + (t % 2) * 2;
+                scores[first] = 2f;
+                scores[first + 1] = 1f + t * 0.01f;
+            }
+        }
         float[] Run(bool bounded)
         {
             MoeExpertOffload? owner = null;
@@ -173,13 +232,52 @@ public sealed class MoeExpertOffloadTests(ITestOutputHelper output)
             MoeFeedForward block = layer.Load(backend);
             block.HostExpertMissesOnly = bounded;
             block.AttachOffload(offload, layer: 0);
-            using Tensor result = block.Forward(backend, input, tokens);
+            using Tensor result = block.Forward(backend, input, tokens, logits);
             Assert.Equal(tokens * TopK, offload.Stats.HostRows);
             Assert.Equal(0, offload.Stats.StreamedRows);
             return result.AsReadOnlySpan<float>().ToArray();
         }
 
         Assert.Equal(Run(false), Run(true));
+    }
+
+    [Fact]
+    public void BoundedMisses_SecondExpertFailureReleasesResidentLease()
+    {
+        const int tokens = 16;
+        using CpuBackend backend = new();
+        using Tensor input = Random(new Random(5), tokens, Hidden);
+        using Tensor logits = new(new TensorShape(tokens, Experts), DType.F32);
+        Span<float> scores = logits.AsSpan<float>();
+        scores.Clear();
+        for (int t = 0; t < tokens; t++)
+        {
+            scores[t * Experts] = 2f;
+            scores[t * Experts + 1 + t % 2] = 1f;
+        }
+        Dictionary<string, Tensor> weights = SyntheticWeights(seed: 3);
+        try
+        {
+            (MoeExpertOffload offload, ReferenceRunner runner) = NewOffload(residentExperts: 1);
+            using (offload)
+            {
+                MoeFeedForward block = new(Config(), Hidden, lowVram: false) { HostExpertMissesOnly = true };
+                block.LoadWeights(weights, Prefix);
+                block.AttachOffload(offload, layer: 0);
+                offload.Seed([(0, Experts)], perLayer: 1);
+                runner.FailOnCall = 2;
+                InvalidOperationException error = Assert.Throws<InvalidOperationException>(() => block.Forward(backend, input, tokens, logits));
+                Assert.Equal("Injected host runner failure.", error.Message);
+                Assert.Equal(tokens, offload.Stats.ResidentRows);
+                Assert.Equal(tokens / 2, offload.Stats.HostRows);
+                Assert.True(offload.CacheBase.Trim(0) > 0);
+                Assert.Equal(0, offload.CacheBase.ResidentBytes);
+            }
+        }
+        finally
+        {
+            foreach (Tensor weight in weights.Values) weight.Dispose();
+        }
     }
 
     [Fact]
