@@ -32,6 +32,23 @@ public sealed class RecipeRetentionTests : IDisposable
     }
 
     [Fact]
+    public void ReplacingACheckpointAtTheSamePathRetiresOnlyTheOldVersion()
+    {
+        using InferenceEngine engine = new("cpu");
+        ImageRequest request = new() { Prompt = "", Memory = new MemoryPolicy { Retention = "keep" } };
+        Probe original = Assert.IsType<Probe>(engine.GetOrConstructRecipe(_image, request));
+        Assert.Same(original, engine.GetOrConstructRecipe(_image, request));
+
+        File.WriteAllBytes(_image.LocalPath!, [1, 2, 3]);
+        Probe replacement = Assert.IsType<Probe>(engine.GetOrConstructRecipe(_image, request));
+
+        Assert.NotSame(original, replacement);
+        Assert.Equal(1, original.Disposals);
+        Assert.Same(replacement, engine.GetOrConstructRecipe(_image, request));
+        Assert.Equal(0, replacement.Disposals);
+    }
+
+    [Fact]
     public async Task MissingRestoreEmbeddingPreservesTheResidentImage()
     {
         using InferenceEngine engine = new("cpu");
