@@ -1,5 +1,4 @@
 using HartsyInference.Core.Backends;
-using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Streaming;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -37,8 +36,9 @@ internal sealed class Magi2MoeLayer
         _sharedDown = new(source, prefix + "shared_down_proj", Width, Hidden, 1, packed);
         _specificUp = new(source, prefix + "modality_gate_up_proj", 2 * Hidden, Width, Modalities, packed);
         _specificDown = new(source, prefix + "modality_down_proj", Width, Hidden, Modalities, packed);
+        Magi2ExpertLayer experts = new(source, layer, packed);
         for (int h = 0; h < Heads; h++)
-            _heads[h] = new Magi2RoutedHead(source, layer, h, packed);
+            _heads[h] = new Magi2RoutedHead(source, layer, h, packed, experts);
     }
 
     /// <summary>Run one feed-forward branch. Observed intermediates are borrowed for the duration of the callback.</summary>
@@ -52,21 +52,7 @@ internal sealed class Magi2MoeLayer
         using Tensor x = new(input.Shape, DType.F32);
         using Tensor wide = new(input.Shape, DType.F32);
         backend.CastToF32(wide, input);
-        backend.OffloadActivation(wide);
-        int row = 0;
-        for (int m = 0; m < Modalities; m++)
-        {
-            if (sizes[m] == 0)
-                continue;
-            using Tensor scale = _source.ReadCopy(_norm, m * Width * sizeof(float), new TensorShape(Width));
-            using Tensor rows = wide.SliceRows(row, sizes[m]);
-            using Tensor target = x.SliceRows(row, sizes[m]);
-            // A single BF16 boundary crossing in the pre-norm can change the eighth selected expert.
-            backend.NormModulate(new NormModulateCall(target, rows, NormKind.RmsNorm, NormAxis.LastDim, 1e-6f, scale));
-            backend.OffloadActivation(target);
-            row += sizes[m];
-        }
-        Magi2ExpertLayer.RoundInPlace(backend, x);
+        Magi2Block.Normalize(backend, _source, _norm, x, wide, sizes, Width);
         observe?.Invoke("normalized", x);
 
         using Tensor routed = new(x.Shape, DType.F32);
@@ -76,18 +62,8 @@ internal sealed class Magi2MoeLayer
         Expert(backend, shared, x, _sharedUp, _sharedDown, 0, cancel);
         observe?.Invoke("shared", shared);
         using Tensor specific = new(x.Shape, DType.F32);
-        backend.OffloadActivation(x);
-        row = 0;
-        for (int m = 0; m < Modalities; m++)
-        {
-            if (sizes[m] == 0)
-                continue;
-            using Tensor rows = x.SliceRows(row, sizes[m]);
-            using Tensor target = specific.SliceRows(row, sizes[m]);
-            Expert(backend, target, rows, _specificUp, _specificDown, m, cancel);
-            backend.OffloadActivation(target);
-            row += sizes[m];
-        }
+        Magi2Block.Groups(backend, specific, x, sizes, (target, rows, group) =>
+            Expert(backend, target, rows, _specificUp, _specificDown, group, cancel));
         observe?.Invoke("specific", specific);
         backend.Add(shared, shared, specific);
         Magi2ExpertLayer.RoundInPlace(backend, shared);
@@ -147,11 +123,11 @@ internal sealed class Magi2MoeLayer
         Magi2ExpertLayer.RoundInPlace(backend, output);
     }
 
-    private static void Expert(IBackend backend, Tensor output, Tensor x, Magi2Projection up,
+    internal static void Expert(IBackend backend, Tensor output, Tensor x, Magi2Projection up,
         Magi2Projection down, int group, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
-        using Tensor hidden = new(new TensorShape(x.Shape[0], Hidden), DType.F32);
+        using Tensor hidden = new(new TensorShape(x.Shape[0], down.Columns), DType.F32);
         using (Tensor weights = up.Read(group))
             Magi2ExpertLayer.ProjectHidden(backend, hidden, x, weights);
         cancel.ThrowIfCancellationRequested();

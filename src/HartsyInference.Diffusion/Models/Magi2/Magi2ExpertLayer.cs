@@ -56,7 +56,7 @@ internal sealed class Magi2ExpertLayer
     /// <summary>Project and gate an expert's rows with BF16 rounding at both boundaries.</summary>
     internal static void ProjectHidden(IBackend backend, Tensor hidden, Tensor rows, Tensor weights)
     {
-        using Tensor paired = new(new TensorShape(rows.Shape[0], 2 * Magi2ExpertMatrix.Intermediate), DType.F32);
+        using Tensor paired = new(new TensorShape(rows.Shape[0], 2 * hidden.Shape[1]), DType.F32);
         backend.Linear(paired, rows, weights, null);
         RoundInPlace(backend, paired);
         Activate(backend, hidden, paired);

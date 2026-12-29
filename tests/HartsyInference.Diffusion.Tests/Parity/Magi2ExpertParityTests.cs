@@ -127,6 +127,16 @@ public sealed class Magi2ExpertParityTests(ITestOutputHelper output)
         Assert.Equal(DType.BF16, actual.DType);
         using Tensor actualFloat = actual.CastTo(DType.F32);
         using Tensor targetFloat = target.CastTo(DType.F32);
+        Magi2Parity.Check(output, name, actualFloat, targetFloat, relativeLimit, absoluteLimit);
+    }
+}
+
+internal static class Magi2Parity
+{
+    internal static void Check(ITestOutputHelper output, string name, Tensor actualFloat, Tensor targetFloat,
+        double relativeLimit, double absoluteLimit)
+    {
+        Assert.Equal(targetFloat.Shape, actualFloat.Shape);
         ReadOnlySpan<float> values = actualFloat.AsReadOnlySpan<float>();
         ReadOnlySpan<float> baseline = targetFloat.AsReadOnlySpan<float>();
         double error = 0, norm = 0, max = 0;
@@ -147,12 +157,13 @@ public sealed class Magi2ExpertParityTests(ITestOutputHelper output)
         Assert.InRange(max, 0, absoluteLimit);
     }
 
-    private sealed class Magi2FactAttribute : FactAttribute
+}
+
+internal sealed class Magi2FactAttribute : FactAttribute
+{
+    public Magi2FactAttribute(string reference = "MAGI2_REFERENCE")
     {
-        public Magi2FactAttribute()
-        {
-            if (Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") != "1")
-                Skip = RealWeightsFactAttribute.MissingFileSkip(["MAGI2_W4A8", "MAGI2_REFERENCE"]);
-        }
+        if (Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") != "1")
+            Skip = RealWeightsFactAttribute.MissingFileSkip(["MAGI2_W4A8", reference]);
     }
 }

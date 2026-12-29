@@ -24,14 +24,14 @@ def rope(coords):
     return angles.flatten(1)[:, None]
 
 
-def grouped(x, w):
-    if w.size(0) in (72, 192, 30720, 18432, 98304):
+def grouped(x, w, groups):
+    if groups == 3:
         return torch.cat([row @ matrix.T for row, matrix in zip(x.chunk(3), w.chunk(3))])
     return x @ w.T
 
 
-def mix(states, read, name, branch):
-    h = grouped(norm(states.flatten(1)), read(name + ".proj.weight")) + read(name + ".bias")
+def mix(states, read, name, groups, branch):
+    h = grouped(norm(states.flatten(1)), read(name + ".proj.weight"), groups) + read(name + ".bias")
     pre, post, matrix = h.split([4, 4, 16], -1)
     m = matrix.view(-1, 4, 4).softmax(-1) + 1e-12
     for _ in range(20):
@@ -43,10 +43,10 @@ def mix(states, read, name, branch):
             + (2 * post.sigmoid()).bfloat16().float()[:, :, None] * y.float()[:, None]).bfloat16()
 
 
-def attention(x, angles, read, dense):
+def attention(x, angles, read, dense, groups):
     x = (norm(x) * read("attention.pre_norm.weight").view(-1, 6144)).bfloat16()
-    gates = grouped(x.float(), read("attention.linear_g.weight")).sigmoid()
-    q, k, v = grouped(x, dense("attention.linear_qkv")).view(3, 80, 128).split([64, 8, 8], 1)
+    gates = grouped(x.float(), read("attention.linear_g.weight"), groups).sigmoid()
+    q, k, v = grouped(x, dense("attention.linear_qkv"), groups).view(3, 80, 128).split([64, 8, 8], 1)
 
     def rotate(t, name):
         t = norm(t) * read("attention." + name + "_norm.weight").view(-1, 1, 128)
@@ -59,7 +59,7 @@ def attention(x, angles, read, dense):
     out = torch.einsum("ths,shd->thd", scores.softmax(-1), v.float().repeat_interleave(8, 1)).bfloat16()
     mass = (scores.logsumexp(-1) - sinks).sigmoid()
     y = (out.float() * mass[..., None]).bfloat16()
-    return grouped((y.float() * gates[..., None]).flatten(1).bfloat16(), dense("attention.linear_proj"))
+    return grouped((y.float() * gates[..., None]).flatten(1).bfloat16(), dense("attention.linear_proj"), groups)
 
 
 def forward(stream, index, base):
@@ -81,19 +81,20 @@ def forward(stream, index, base):
     data["embedded"] = s
     for i in range(40):
         read, dense = reader(stream, index, base, f"block.layers.{i}.")
-        s = mix(s, read, "mhc_attn", lambda x: attention(x, angles, read, dense))
+        groups = 1 if 2 <= i <= 37 else 3
+        s = mix(s, read, "mhc_attn", groups, lambda x: attention(x, angles, read, dense, groups))
         data[f"attention.{i}"] = s
 
         def mlp(x):
-            if 2 <= i <= 37:
+            if groups == 1:
                 return evaluate(stream, index, base, i, x)["output"]
             x = (norm(x) * read("mlp.pre_norm.weight").view(3, -1)).bfloat16()
-            gate, up = grouped(x, dense("mlp.gate_up_proj")).float().chunk(2, -1)
+            gate, up = grouped(x, dense("mlp.gate_up_proj"), groups).float().chunk(2, -1)
             gate = gate.clamp(max=7)
             y = gate * (1.702 * gate).sigmoid() * (up.clamp(-7, 7) + 1)
-            return grouped(y.bfloat16(), dense("mlp.down_proj"))
+            return grouped(y.bfloat16(), dense("mlp.down_proj"), groups)
 
-        s = mix(s, read, "mhc_mlp", mlp)
+        s = mix(s, read, "mhc_mlp", groups, mlp)
         data[f"layer.{i}"] = s
         print(i, s.float().norm().item(), flush=True)
     read, _ = reader(stream, index, base, "post_adapter.")

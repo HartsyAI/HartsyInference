@@ -53,7 +53,7 @@ public sealed class Magi2MoeTests(ITestOutputHelper output)
         }
     }
 
-    [MoeFact]
+    [Magi2Fact("MAGI2_MOE_REFERENCE")]
     [Trait("Category", "Integration")]
     public void ThreeModalityRowsMatchReference()
     {
@@ -87,21 +87,7 @@ public sealed class Magi2MoeTests(ITestOutputHelper output)
             stages.Add(stage);
             using Tensor target = expected.ReadTensor(stage);
             using Tensor baseline = target.CastTo(DType.F32);
-            Assert.Equal(baseline.Shape, actual.Shape);
-            ReadOnlySpan<float> values = actual.AsReadOnlySpan<float>();
-            ReadOnlySpan<float> referenceValues = baseline.AsReadOnlySpan<float>();
-            double norm = 0, error = 0, max = 0;
-            for (int i = 0; i < values.Length; i++)
-            {
-                double delta = (double)values[i] - referenceValues[i];
-                norm += (double)referenceValues[i] * referenceValues[i];
-                error += delta * delta;
-                max = Math.Max(max, Math.Abs(delta));
-            }
-            double relative = Math.Sqrt(error / norm);
-            output.WriteLine($"{stage}: max abs {max:G8}, relative L2 {relative:G8}.");
-            Assert.InRange(relative, 0, 0.01);
-            Assert.InRange(max, 0, 0.25);
+            Magi2Parity.Check(output, stage, actual, baseline, 0.01, 0.25);
         }
 
         layer.Forward(backend, result, input, [1, 1, 1], observe: CheckStage, observeIds: CheckIds);
@@ -115,14 +101,5 @@ public sealed class Magi2MoeTests(ITestOutputHelper output)
         layer.Forward(backend, prefetched, input, [1, 1, 1], readAheadBytes: Magi2ExpertLayer.ReadAheadBytes);
         Assert.True(result.AsReadOnlySpan<ushort>().SequenceEqual(prefetched.AsReadOnlySpan<ushort>()));
         Assert.Equal(0, source.MappedShardCount);
-    }
-
-    private sealed class MoeFactAttribute : FactAttribute
-    {
-        public MoeFactAttribute()
-        {
-            if (Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") != "1")
-                Skip = RealWeightsFactAttribute.MissingFileSkip(["MAGI2_W4A8", "MAGI2_MOE_REFERENCE"]);
-        }
     }
 }

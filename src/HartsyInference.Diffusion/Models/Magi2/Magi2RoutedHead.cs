@@ -18,18 +18,18 @@ internal sealed class Magi2RoutedHead
     private readonly string _bias;
     private readonly int _head;
 
-    internal Magi2RoutedHead(ShardedSafeTensorSet source, int layer, int head, bool packed)
+    internal Magi2RoutedHead(ShardedSafeTensorSet source, int layer, int head, bool packed, Magi2ExpertLayer? experts = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(head);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(head, Magi2ExpertMatrix.HeadCount);
         _source = source;
-        _layer = new Magi2ExpertLayer(source, layer, packed);
+        _layer = experts ?? new Magi2ExpertLayer(source, layer, packed);
         _head = head;
         string prefix = $"block.layers.{layer}.mlp.moe_mlp.router.";
         _weight = prefix + "weight";
         _bias = prefix + "expert_bias";
-        Require(_weight, new TensorShape(Magi2ExpertMatrix.Slots, Width));
-        Require(_bias, new TensorShape(Magi2ExpertMatrix.Slots));
+        Magi2ExpertMatrix.Require(source, _weight, new TensorShape(Magi2ExpertMatrix.Slots, Width), DType.F32);
+        Magi2ExpertMatrix.Require(source, _bias, new TensorShape(Magi2ExpertMatrix.Slots), DType.F32);
     }
 
     /// <summary>Route BF16 rows, run each selected expert once, and combine into BF16 rows.</summary>
@@ -124,12 +124,5 @@ internal sealed class Magi2RoutedHead
             for (int j = 0; j < row.Length; j++)
                 row[j] = row[j] / denominator * 5.16f;
         }
-    }
-
-    private void Require(string key, TensorShape shape)
-    {
-        if (!_source.Inventory.TryGetValue(key, out TensorLocation? location) ||
-            location.Shape != shape || location.DType != DType.F32)
-            throw new InvalidDataException($"Expected MAGI-2 router tensor '{key}' F32 {shape}.");
     }
 }
