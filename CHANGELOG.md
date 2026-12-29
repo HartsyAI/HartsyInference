@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.575
+
+- Protect image and video models from eviction during memory recovery or device resets while a generation or session still needs them.
+
 ## alpha.574
 
 - Recheck idle mapped Qwen4 expert pages before prefill on Windows when available RAM drops between messages.
