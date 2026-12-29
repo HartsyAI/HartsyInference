@@ -6,7 +6,7 @@ using HartsyInference.ModelAssets.Checkpoints;
 namespace HartsyInference.Engine.Services;
 
 /// <summary>The resolved files a decision loader reads. A release directory can also hold unrelated exports.</summary>
-internal readonly record struct DecisionCheckpointFile(VisionCheckpointStamp? Stamp, string? Contract)
+internal readonly record struct DecisionCheckpointFile(string? Source, VisionCheckpointStamp? Stamp, string? Contract)
 {
     /// <summary>Captures a GGUF or the selected release's metadata and ordered shards without reading model weights.</summary>
     internal static DecisionCheckpointFile[] Capture(string path)
@@ -58,7 +58,12 @@ internal readonly record struct DecisionCheckpointFile(VisionCheckpointStamp? St
         // Let the loader report missing files with its usual model-specific error.
         if (!File.Exists(file)) return default;
         VisionCheckpointStamp stamp = VisionCheckpointStamp.Read(file);
-        if (OperatingSystem.IsWindows()) stamp = stamp with { Target = stamp.Target.ToUpperInvariant() };
-        return new(stamp, contract ? File.ReadAllText(file) : null);
+        string? contents = contract ? File.ReadAllText(file) : null;
+        if (OperatingSystem.IsWindows())
+        {
+            file = file.ToUpperInvariant();
+            stamp = stamp with { Target = stamp.Target.ToUpperInvariant() };
+        }
+        return new(file, stamp, contents);
     }
 }

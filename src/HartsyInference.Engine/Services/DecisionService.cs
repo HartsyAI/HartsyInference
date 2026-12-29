@@ -49,18 +49,17 @@ public sealed class DecisionService : IDecisionService, IDisposable
         {
             _engine.CheckDecisionAdmission();
             cancel.ThrowIfCancellationRequested();
-            // Keep a removed release at its original key. It must not fall back to a model in its parent.
-            string dir = File.Exists(path) && !IsGguf(path) ? Path.GetDirectoryName(path)! : path;
             MemoryPolicy? policy = _engine.MemoryPolicy is null ? null : _engine.ResolvePrimaryMemory(null);
             IBackend backend = _engine.Backend;
             if (policy is not null)
             {
                 MemoryDevices.ValidateBackend(backend, policy);
-                ValidateMemory(policy, backend.Device, IsGguf(dir));
+                ValidateMemory(policy, backend.Device, IsGguf(path));
             }
             using IDisposable device = await _engine.AcquireDecisionDevicesAsync(cancel).ConfigureAwait(false);
             _engine.CheckDecisionAdmission();
             cancel.ThrowIfCancellationRequested();
+            string dir = ReleasePath(path, backend);
             if (policy?.Retention != "unload") return Open(dir, backend, cancel).Decide(backend, requestJson, cancel);
 
             // An unload request never publishes an entry that another caller could still be using.
@@ -112,6 +111,20 @@ public sealed class DecisionService : IDecisionService, IDisposable
             throw new NotSupportedException("This decision model cannot guarantee execution without rereading mapped weights. Storage offload is disabled.");
         if (device.IsGpu && (!policy.AllowsCpuOffload || policy.Mode == "gpu"))
             throw new NotSupportedException("This decision model cannot guarantee GPU-resident weights with CPU offload disabled.");
+    }
+
+    private string ReleasePath(string path, IBackend backend)
+    {
+        if (IsGguf(path) || Directory.Exists(path) || Path.GetDirectoryName(path) is not string parent) return path;
+        if (File.Exists(path)) return parent;
+        // A removed file still belongs to its release. A missing nested directory must never select its parent.
+        if (_models.TryGetValue(parent, out CachedDecision? cached)
+            && cached.Files.Any(file => FileSystemPathIdentity.Comparer.Equals(file.Source, path)))
+        {
+            Retire(parent, backend);
+            throw new FileNotFoundException($"Decision release file '{path}' was removed.", path);
+        }
+        return path;
     }
 
     private IDecisionPipeline Open(string dir, IBackend backend, CancellationToken cancel)

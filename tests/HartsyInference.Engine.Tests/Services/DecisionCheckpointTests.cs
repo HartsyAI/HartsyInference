@@ -129,6 +129,29 @@ public sealed class DecisionCheckpointTests : IDisposable
     }
 
     [Fact]
+    public async Task RemovedFileSelectorRetiresTheDirectoryEntryBeforeReopening()
+    {
+        File.WriteAllText(PathOf("config.json"), """{"architectures":["NemotronForDecision"]}""");
+        string selector = PathOf("model.safetensors");
+        File.WriteAllText(selector, "first");
+        ModelSpec spec = Spec with { LocalPath = selector };
+        using InferenceEngine engine = new("cpu");
+        DecisionService service = (DecisionService)engine.Decisions;
+        Probe original = new();
+        Probe restored = new();
+        int opens = 0;
+        service.Opener = (_, _) => ++opens == 1 ? original : restored;
+        await service.DecideAsync(spec, "{}");
+        File.Delete(selector);
+        await Assert.ThrowsAsync<FileNotFoundException>(() => service.DecideAsync(spec, "{}"));
+        Assert.Equal(1, original.Disposals);
+        Assert.Equal(1, opens);
+        File.WriteAllText(selector, "first");
+        await service.DecideAsync(Spec, "{}");
+        Assert.Equal(1, restored.Scores);
+    }
+
+    [Fact]
     public async Task RemovedReleaseNeverFallsBackToItsParent()
     {
         NemotronTinyRelease.Write(_dir);
