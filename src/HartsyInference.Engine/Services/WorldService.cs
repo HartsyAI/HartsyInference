@@ -115,21 +115,6 @@ public sealed class WorldService : IWorldService, IDisposable
     private LoadedWorld GetOrLoad(ModelSpec spec)
     {
         string id = (spec.Catalog?.Id ?? spec.Requested).ToLowerInvariant();
-        // Ordered before the checkpoint guard: these two are not loadable at any path, so the generic
-        // "no checkpoint" line would send the caller hunting for weights that cannot help them.
-        switch (id)
-        {
-            case "matrix-game-2":
-                throw new NotSupportedException(
-                    "matrix-game-2 is catalogued but not yet loadable: it needs a transformer + Wan2.1 VAE encoder/decoder "
-                    + "+ OpenCLIP xlm-roberta-ViT-H visual-context loader (~9GB minimum checkpoint set) that this engine "
-                    + "does not assemble yet, and its ActionModule numerics are still validation-pending upstream.");
-            case "matrix-game-3":
-                throw new NotSupportedException(
-                    "matrix-game-3 is catalogued but not yet loadable: its checkpoint set is ~27GB minimum, and it has "
-                    + "no image-to-latent encoder ported (Wan22VaeEncoder is decode-only today) — the seed image cannot "
-                    + "reach the pipeline yet even with weights present.");
-        }
         // An id outside the known set is refused here, before any checkpoint is touched, instead of loading as Oasis.
         WorldArchitecture architecture = WorldComponentResolver.ArchitectureOf(spec.Catalog?.Id ?? spec.Requested);
         if (spec.LocalPath is null)
@@ -204,32 +189,12 @@ public sealed class WorldService : IWorldService, IDisposable
         });
     }
 
-    /// <summary>Would load Hunyuan-GameCraft's DiT+CameraNet+3D-VAE from the spec local path (the merged
-    /// <c>mp_rank_00_model_states.pt</c>-style checkpoint plus <see cref="VaeAuxKey"/>), and its Llava-Llama-3-8B
-    /// + CLIP-L text encoders from <see cref="LlavaAuxKey"/> / <see cref="ClipAuxKey"/> — mirroring the same
-    /// standalone-side-model construction <c>HunyuanVideoRecipe</c> uses for the base HunyuanVideo T2V model — but
-    /// currently always throws instead: <see cref="HunyuanGameCraftPipeline.LoadFromPathBuildsVaeEncoder"/> is
-    /// false, so no session opened against a loaded pipeline could ever succeed (see
-    /// <see cref="HunyuanGameCraftWorldSession"/>'s remarks), and loading the ~51GB checkpoint set for one anyway
-    /// would be pure waste (this box has hit real 45-62GB OOM kills before). Aux-key validation still runs first —
-    /// it's real, reachable validation independent of the VAE-encoder gap.
-    /// <para><b>Loader is code-complete but NOT verified against real weights</b> — this box has no local copy of
-    /// the ~51GB checkpoint set (DiT+CameraNet + Llava-Llama3-8B + CLIP-L + 3D VAE) to run it against; see
-    /// <c>docs/Checklists/MODEL_STATUS_WORLD.md</c>. <see cref="HunyuanGameCraftPipeline.LoadFromPath"/> and this
-    /// method's Llava/CLIP loading are exercised directly by <c>HunyuanGameCraftLoaderTests</c> (bypassing the
-    /// gate above) to prove they fail cleanly on missing files rather than crashing.</para></summary>
+    /// <summary>GameCraft's component loader. <see cref="WorldPlanResolver"/> refuses sessions before reaching
+    /// this unverified checkpoint set while seed encoding or interactive generation is missing. Callers can still
+    /// check companion paths independently through <see cref="WorldComponentResolver.Resolve"/>.</summary>
     private LoadedWorld LoadHunyuanGameCraft(ModelSpec spec)
     {
         WorldComponents components = WorldComponentResolver.Resolve(spec);
-        if (!HunyuanGameCraftPipeline.LoadFromPathBuildsVaeEncoder)
-        {
-            // No session opened against a LoadFromPath pipeline can ever succeed today (see
-            // HunyuanGameCraftPipeline.CanEncodeReferenceFrame's remarks) — fail here, BEFORE loading the ~51GB
-            // checkpoint set (DiT+CameraNet ~30GB, Llava-Llama-3-8B ~16GB, CLIP-L, VAE) into RAM for nothing. This
-            // box has hit real 45-62GB OOM kills before; don't add a new way to get there.
-            throw new NotSupportedException(HunyuanGameCraftWorldSession.MissingVaeEncoderMessage);
-        }
-
         return LoadInPhase("Hunyuan-GameCraft", spec, phase =>
         {
             HunyuanGameCraftPipeline pipeline = phase.Own(HunyuanGameCraftPipeline.LoadFromPath(
