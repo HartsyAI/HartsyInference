@@ -46,8 +46,8 @@ public sealed class InferenceEngine : IInferenceEngine
     // One miss at a time chooses victims, builds and publishes, so no choice is made from a cache another miss is about to change.
     private readonly SemaphoreSlim _constructionGate = new(1, 1);
     private const string ConstructionTurnKey = "construction-turn";
-    // A request can still own a recipe after its device work has failed. Only its final release may reclaim it.
-    private bool _sweepOnLastLease;
+    // Set under the cache lock. A busy construction or device gate defers the sweep to another safe boundary.
+    private volatile bool _pendingGenerationSweep;
     private readonly Dictionary<string, int> _pipelineLeases = new(StringComparer.OrdinalIgnoreCase);
     // Explicit keep survives automatic eviction until the caller frees memory or disposes the engine.
     private readonly HashSet<string> _keptPipelines = new(StringComparer.OrdinalIgnoreCase);
@@ -417,6 +417,7 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <summary>Like <see cref="GetOrConstructRecipe"/>, but the pipeline stays leased until the caller disposes the lease.</summary>
     internal LeasedRecipe GetOrConstructRecipeLeased(ModelSpec spec, ImageRequest? request = null, string? alsoKeepPath = null, CancellationToken cancel = default)
     {
+        if (_pendingGenerationSweep) RecoverGenerationMemory(ownsDevices: false);
         if (string.IsNullOrEmpty(spec.LocalPath))
         {
             throw NoCheckpoint(spec);
@@ -620,6 +621,7 @@ public sealed class InferenceEngine : IInferenceEngine
         if (HasResidentAudio) return false;
         lock (_pipelineCacheLock)
         {
+            if (ownsDevices && _keptPipelines.Count == 0) _pendingGenerationSweep = true;
             if (DeferSweepUnderLock()) return false;
         }
         // A construction can be between uploading and publishing. Never wait for its turn from inside
@@ -651,10 +653,8 @@ public sealed class InferenceEngine : IInferenceEngine
 
     private bool DeferSweepUnderLock()
     {
-        if (_keptPipelines.Count > 0) return true;
-        if (_pipelineLeases.Count == 0) return false;
-        _sweepOnLastLease = true;
-        return true;
+        // A concurrent release or model switch may have completed recovery while we acquired the gates.
+        return !_pendingGenerationSweep || _keptPipelines.Count > 0 || _pipelineLeases.Count > 0;
     }
 
     internal PlacementConfig RecipePlacement =>
@@ -924,6 +924,7 @@ public sealed class InferenceEngine : IInferenceEngine
     internal LeasedVideoRecipe GetOrConstructVideoRecipeLeased(ModelSpec spec, VideoRequest? request = null,
         VideoPlan? plan = null, CancellationToken cancel = default)
     {
+        if (_pendingGenerationSweep) RecoverGenerationMemory(ownsDevices: false);
         if (string.IsNullOrEmpty(spec.LocalPath))
         {
             throw NoCheckpoint(spec);
@@ -1525,6 +1526,9 @@ public sealed class InferenceEngine : IInferenceEngine
             _residentBytes.Remove(victim);
             _keptPipelines.Remove(victim);
         }
+        // Consume the pending recovery only once all old instances have left the caches. A failed gate
+        // attempt leaves it set so the next lookup or final lease release can try again.
+        if (_recipePipelines.Count == 0 && _videoRecipePipelines.Count == 0) _pendingGenerationSweep = false;
         return new EvictedPipelines(images, videos);
     }
 
@@ -1618,16 +1622,9 @@ public sealed class InferenceEngine : IInferenceEngine
         lock (_pipelineCacheLock)
         {
             ReleaseLeaseUnderLock(key);
-            recover = TakeDeferredSweepUnderLock();
+            recover = !DeferSweepUnderLock();
         }
         if (recover) RecoverGenerationMemory(ownsDevices: false);
-    }
-
-    private bool TakeDeferredSweepUnderLock()
-    {
-        if (!_sweepOnLastLease || _pipelineLeases.Count != 0) return false;
-        _sweepOnLastLease = false;
-        return _keptPipelines.Count == 0;
     }
 
     /// <summary>Only the last user can remove the pipeline. Take the construction turn before the device gate,
@@ -1640,7 +1637,7 @@ public sealed class InferenceEngine : IInferenceEngine
         lock (_pipelineCacheLock)
         {
             if (!ReleaseLeaseUnderLock(key)) return;
-            victims = TakeDeferredSweepUnderLock() && !audio
+            victims = !DeferSweepUnderLock() && !audio
                 ? RemoveVictims([.. _recipePipelines.Keys], [.. _videoRecipePipelines.Keys])
                 : RemoveVictims(_recipePipelines.ContainsKey(key) ? [key] : [], _videoRecipePipelines.ContainsKey(key) ? [key] : []);
         }

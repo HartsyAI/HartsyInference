@@ -276,11 +276,12 @@ public sealed class AudioRuntimeRetryTests
     /// <summary>Counts device-wide releases without opening a GPU context.</summary>
     public class SweepBackend : DispatchProxy
     {
+        internal DeviceKind Device { get; set; } = DeviceKind.Cpu;
         internal int Sweeps { get; private set; }
 
         protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
         {
-            if (targetMethod?.Name == "get_Device") return DeviceKind.Cpu;
+            if (targetMethod?.Name == "get_Device") return Device;
             if (targetMethod?.Name == "GetVramInfo") return (0L, 0L);
             if (targetMethod?.Name == "FreeAllDeviceMemory") Sweeps++;
             return null;

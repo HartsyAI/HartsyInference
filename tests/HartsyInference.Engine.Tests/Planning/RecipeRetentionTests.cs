@@ -1,5 +1,6 @@
 using System.Reflection;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Dispatch;
@@ -109,6 +110,52 @@ public sealed class RecipeRetentionTests : IDisposable
         Assert.NotSame(model, retry.Pipeline);
         retry.Lease.Dispose();
         Assert.Equal(1, device.Sweeps);
+    }
+
+    [Fact]
+    public void LastReleaseWhileTheDeviceIsBusyRetriesOnTheNextLookup()
+    {
+        using IDisposable profile = KnobProfileScope.Push(KnobProfile.Create("recovery").With(EngineKnobs.SameGpuConcurrent, false));
+        IBackend backend = DispatchProxy.Create<IBackend, AudioRuntimeRetryTests.SweepBackend>();
+        using InferenceEngine engine = new(backend, "cpu");
+        AudioRuntimeRetryTests.SweepBackend device = (AudioRuntimeRetryTests.SweepBackend)backend;
+        LeasedRecipe first = engine.GetOrConstructRecipeLeased(_image);
+        Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw new OutOfVramException(4096, 0)));
+        device.Device = DeviceKind.Cuda(61249);
+        using (DeviceGate.Acquire(backend))
+        {
+            first.Lease.Dispose();
+            Assert.Equal(0, device.Sweeps);
+            Assert.Equal(0, Assert.IsType<Probe>(first.Pipeline).Disposals);
+        }
+        device.Device = DeviceKind.Cpu;
+        LeasedRecipe retry = engine.GetOrConstructRecipeLeased(_image);
+        Assert.NotSame(first.Pipeline, retry.Pipeline);
+        Assert.Equal(1, device.Sweeps);
+        retry.Lease.Dispose();
+        Assert.Equal(1, device.Sweeps);
+    }
+
+    [Fact]
+    public void LastReleaseDuringConstructionRetriesBeforeReusingVideo()
+    {
+        using InferenceEngine engine = new("cpu");
+        LeasedVideoRecipe first = engine.GetOrConstructVideoRecipeLeased(_video);
+        Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw new OutOfVramException(4096, 0)));
+        // The idle-pipeline path owns the construction turn here. Abort before it removes any victims.
+        engine.ActivationCopyFailureForTests = () =>
+        {
+            first.Lease.Dispose();
+            throw new InvalidOperationException("injected copy failure");
+        };
+        Assert.Throws<InvalidOperationException>(() => engine.GenerateWithIdlePipelinesReleased(static () => true, default));
+        engine.ActivationCopyFailureForTests = null;
+        Assert.Equal(0, Assert.IsType<Probe>(first.Pipeline).Disposals);
+        LeasedVideoRecipe retry = engine.GetOrConstructVideoRecipeLeased(_video);
+        Assert.NotSame(first.Pipeline, retry.Pipeline);
+        Assert.Equal(1, Assert.IsType<Probe>(first.Pipeline).Disposals);
+        retry.Lease.Dispose();
+        Assert.Equal(0, Assert.IsType<Probe>(retry.Pipeline).Disposals);
     }
 
     [Fact]
