@@ -1,0 +1,89 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {context, measuredCount, needsReview, review, validateReceipt} from './receipt.mjs';
+
+const baseline = 'a'.repeat(40), candidate = 'b'.repeat(40);
+const pr = {state: 'open', base: {ref: 'main', sha: baseline}, head: {sha: candidate}};
+const summary = '7 tokens, forced-id mismatches 0, top-id mismatches 0, max |Δlogprob| 0.00E+000 (tol 0.0E+000)';
+
+function fixture() {
+  const modelSha256 = 'a'.repeat(64), inputsSha256 = 'b'.repeat(64);
+  const arm = (commit, n) => ({
+    commit, recordedUtc: new Date(1750000000000 + n * 1000).toISOString(), modelSha256, inputsSha256,
+    backend: 'cpu', backendKind: 'cpu', device: 'CPU', settingsSha256: null,
+    outputSha256: 'f'.repeat(64), manifestSha256: String(n).repeat(64),
+    wallMs: 12, peakRamBytes: 100, peakVramBytes: null,
+  });
+  const pair = n => ({baseline: arm(baseline, n), candidate: arm(candidate, n + 1), summary});
+  return {version: 1, baseline, candidate, required: 'text.tsv', evidence: 'bench/run', modelSha256, inputsSha256, pairs: [pair(1), pair(3)]};
+}
+
+test('read counts only from typed, successful numerical comparisons', () => {
+  assert.equal(measuredCount('text.tsv', summary), 7);
+  assert.equal(measuredCount('audio.wav', '10 samples, max 0.00 LSB (16-bit)'), 10);
+  assert.equal(measuredCount('frame.png', '2x3, max level diff 0, mean 0.0000, 0 of 18 channel values differ'), 18);
+  assert.equal(measuredCount('x.bin', '3 floats, maxAbs 0.00E+000 maxRel 0.00E+000'), 3);
+  assert.equal(measuredCount('x.safetensors', '2 tensor(s), worst maxAbs 0.00E+000 maxRel 0.00E+000'), 2);
+  for (const invalid of ['SKIP', 'identical bytes', summary.replace('7 tokens', '0 tokens'), summary.replace('mismatches 0', 'mismatches 1'),
+    summary.replace('0.00E+000', '1.00E-001'), summary.replace('0.00E+000', 'NaN'), '']) {
+    assert.throws(() => measuredCount('text.tsv', invalid));
+  }
+});
+
+test('fail closed on absent, stale, duplicated or inconsistent evidence', () => {
+  for (const mutate of [
+    r => { r.version = 0; }, r => { r.evidence = ''; }, r => { r.baseline = r.candidate; },
+    r => { r.candidate = 'd'.repeat(40); }, r => { r.modelSha256 = 'd'.repeat(64); }, r => { delete r.inputsSha256; },
+    r => { r.required = 'log.txt'; }, r => { r.pairs.pop(); }, r => { r.pairs[1] = r.pairs[0]; },
+    r => { r.pairs[1].summary = summary.replace('7 tokens', '8 tokens'); }, r => { r.pairs.reverse(); },
+    r => { r.pairs[1].candidate.manifestSha256 = r.pairs[0].baseline.manifestSha256; },
+  ]) {
+    const r = fixture();
+    mutate(r);
+    assert.throws(() => validateReceipt(r, pr));
+  }
+  for (const name of ['baseline', 'candidate']) {
+    for (const [key, invalid] of Object.entries({
+      commit: null, modelSha256: 'x', inputsSha256: '', backend: 'auto', backendKind: 'unknown', device: 'other',
+      settingsSha256: 'd'.repeat(64), outputSha256: 'e'.repeat(64), manifestSha256: null,
+      wallMs: 0, peakRamBytes: Infinity, peakVramBytes: -1, recordedUtc: '',
+    })) {
+      const r = fixture();
+      r.pairs[1][name][key] = invalid;
+      assert.throws(() => validateReceipt(r, pr), key);
+    }
+  }
+});
+
+test('GPU runs require measured VRAM on every arm', () => {
+  const receipt = fixture();
+  for (const pair of receipt.pairs)
+    for (const arm of [pair.baseline, pair.candidate]) Object.assign(arm, {backend: 'cuda:1', backendKind: 'cuda', device: 'GPU'});
+  assert.throws(() => validateReceipt(receipt, pr));
+  for (const pair of receipt.pairs)
+    for (const arm of [pair.baseline, pair.candidate]) arm.peakVramBytes = 100;
+  validateReceipt(receipt, pr);
+});
+
+test('review binds success to the exact head and invalidates on a baseline advance', () => {
+  const statuses = [];
+  const publish = (sha, state, description) => statuses.push({sha, context, state, description});
+  review(pr, 'true', JSON.stringify(fixture()), () => pr, publish, saved => assert.deepEqual(saved, fixture()));
+  assert.deepEqual(statuses.map(s => [s.sha, s.state]), [[candidate, 'pending'], [candidate, 'success']]);
+  assert.equal(needsReview(statuses[1], baseline), false);
+  assert.equal(needsReview(statuses[1], 'c'.repeat(40)), true);
+  assert.equal(needsReview(undefined, baseline), true);
+});
+
+test('failed or stale reviews cannot post success', () => {
+  const json = JSON.stringify(fixture());
+  for (const [reviewed, input, latest] of [
+    ['false', json, pr], ['true', '', pr], ['true', json + ' '.repeat(50000), pr],
+    ['true', json, {...pr, head: {sha: 'd'.repeat(40)}}], ['true', json, {...pr, base: {ref: 'main', sha: 'd'.repeat(40)}}],
+    ['true', json, {...pr, state: 'closed'}], ['true', json, {...pr, base: {ref: 'other', sha: baseline}}],
+  ]) {
+    const states = [];
+    assert.throws(() => review(pr, reviewed, input, () => latest, (sha, state) => states.push([sha, state]), () => {}));
+    assert.deepEqual(states, [[candidate, 'pending'], [candidate, 'failure']]);
+  }
+});

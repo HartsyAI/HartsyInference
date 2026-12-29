@@ -46,6 +46,7 @@ export function validateReceipt(receipt, pr) {
 
   let lastTime = 0;
   let reference;
+  const seen = new Set();
   for (const pair of receipt.pairs) {
     const count = measuredCount(receipt.required, pair?.summary);
     for (const name of ['baseline', 'candidate']) {
@@ -55,6 +56,8 @@ export function validateReceipt(receipt, pr) {
       requireValue(label(arm.backend) && label(arm.device) && ['cpu', 'cuda', 'vulkan'].includes(arm.backendKind), 'backend and device');
       requireValue(arm.settingsSha256 === null || matches(arm.settingsSha256, digest), 'settings digest');
       requireValue(matches(arm.outputSha256, digest) && matches(arm.manifestSha256, digest), 'output or manifest digest');
+      requireValue(!seen.has(arm.manifestSha256), 'distinct capture manifests');
+      seen.add(arm.manifestSha256);
       requireValue(positive(arm.wallMs) && positive(arm.peakRamBytes)
         && (arm.backendKind === 'cpu' ? arm.peakVramBytes === null : positive(arm.peakVramBytes)), 'timing or peak memory');
       const time = Date.parse(arm.recordedUtc);
@@ -65,5 +68,31 @@ export function validateReceipt(receipt, pr) {
       reference ??= identity;
       requireValue(identity === reference, 'repeatable output, counts and device');
     }
+  }
+}
+
+export const context = 'generation-evidence-reviewed';
+const reviewedAgainst = base => 'Outputs reviewed against ' + base;
+
+// A delayed event for an old head must never clear a later successful review against the current main.
+export function needsReview(status, base) {
+  return status?.context !== context || status.state !== 'success' || status.description !== reviewedAgainst(base);
+}
+
+export function review(pr, reviewed, json, current, publish, save) {
+  const head = pr.head.sha;
+  publish(head, 'pending', 'Checking recorded generations and review');
+  try {
+    requireValue(reviewed === 'true', 'explicit maintainer output review');
+    requireValue(typeof json === 'string' && Buffer.byteLength(json) <= 48000, 'bounded receipt');
+    const receipt = JSON.parse(json);
+    validateReceipt(receipt, pr);
+    save(receipt);
+    // Validate again before posting. In particular, a later push must never inherit a successful status.
+    validateReceipt(receipt, current());
+    publish(head, 'success', reviewedAgainst(receipt.baseline));
+  } catch (error) {
+    publish(head, 'failure', 'Generation evidence is missing, stale or invalid');
+    throw error;
   }
 }
