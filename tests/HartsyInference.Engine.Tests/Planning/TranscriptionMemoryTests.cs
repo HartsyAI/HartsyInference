@@ -115,7 +115,7 @@ public sealed class TranscriptionMemoryTests
             }
             calls++;
         }
-        Task<ITranscriberLease> Open() => engine.TranscribeInternal.OpenRunnerAsync(job, 16_000, _ =>
+        Task<ITranscriberLease> Open() => engine.TranscribeInternal.OpenRunnerAsync(job, SttCatalog.Whisper, _ =>
         {
             loads++;
             Assert.Equal((30L, 30L), MemoryReservation.PendingHost());
@@ -199,7 +199,7 @@ public sealed class TranscriptionMemoryTests
                 return [new SttSegment { Text = "ok", IsWord = true, Start = 0, End = 0.1 }];
             },
         };
-        using ITranscriberLease lease = await engine.TranscribeInternal.OpenRunnerAsync(job, 16_000,
+        using ITranscriberLease lease = await engine.TranscribeInternal.OpenRunnerAsync(job, SttCatalog.Whisper,
             _ => Task.FromResult<ISttRunner>(runner), CancellationToken.None);
         AudioRequest request = new() { Audio = new AudioClip { Data = [] } };
         float[] pcm = new float[1600];
@@ -341,7 +341,7 @@ public sealed class TranscriptionMemoryTests
             Assert.Equal(30L, MemoryReservation.Available(device.DeviceKey, 100));
             return runtime.Stt.GetOrLoadAsync(job.Key, _ => Task.FromResult<ISttRunner>(runner), ct);
         }, timeout.Token);
-        using (TranscriberLease lease = new(runtime, job.Key, runner, device, 16_000,
+        using (TranscriberLease lease = new(runtime, job.Key, runner, device, SttCatalog.Whisper,
             static () => throw new InvalidOperationException("CUDA cache must not probe host RAM."), Profile.DecodeCacheBytes))
         {
             AudioRequest request = new() { Audio = new AudioClip { Data = [] } };

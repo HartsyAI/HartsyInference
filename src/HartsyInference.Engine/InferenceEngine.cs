@@ -40,19 +40,19 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <summary>What the registered recipes declare about each family, without loading weights.</summary>
     public IRecipeCatalog Recipes { get; } = new RecipeCatalog();
 
-    private readonly Dictionary<string, IRecipePipeline> _recipePipelines = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, IVideoRecipePipeline> _videoRecipePipelines = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, CachedImage> _recipePipelines = new(FileSystemPathIdentity.Comparer);
+    private readonly Dictionary<string, IVideoRecipePipeline> _videoRecipePipelines = new(FileSystemPathIdentity.Comparer);
     private readonly object _pipelineCacheLock = new();
     // One miss at a time chooses victims, builds and publishes, so no choice is made from a cache another miss is about to change.
     private readonly SemaphoreSlim _constructionGate = new(1, 1);
     private const string ConstructionTurnKey = "construction-turn";
     // Set under the cache lock. A busy construction or device gate defers the sweep to another safe boundary.
     private volatile bool _pendingGenerationSweep;
-    private readonly Dictionary<string, int> _pipelineLeases = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, int> _pipelineLeases = new(FileSystemPathIdentity.Comparer);
     // Explicit keep survives automatic eviction until the caller frees memory or disposes the engine.
-    private readonly HashSet<string> _keptPipelines = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _keptPipelines = new(FileSystemPathIdentity.Comparer);
     // Device bytes each cached pipeline held once built, measured under the device gate. Guarded by _pipelineCacheLock.
-    private readonly Dictionary<string, long> _residentBytes = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _residentBytes = new(FileSystemPathIdentity.Comparer);
     private string _backendSelector;
     private IBackend? _backend;
     private readonly EngineOptions? _options;
@@ -61,6 +61,20 @@ public sealed class InferenceEngine : IInferenceEngine
 
     /// <summary>Engine-wide resource restrictions applied to every supported planner.</summary>
     internal MemoryPolicy? MemoryPolicy { get; }
+
+    /// <summary>Hold from decision setup through scoring, or from cache release through backend teardown.</summary>
+    internal SemaphoreSlim DecisionExecution { get; } = new(1, 1);
+
+    private readonly object _resetGate = new();
+    private CancellationTokenSource? _decisionShutdown = new();
+
+    /// <summary>Reject work admitted during a backend change or after final disposal.</summary>
+    internal void CheckDecisionAdmission()
+    {
+        CancellationTokenSource? shutdown = Volatile.Read(ref _decisionShutdown);
+        ObjectDisposedException.ThrowIf(shutdown is null, this);
+        shutdown.Token.ThrowIfCancellationRequested();
+    }
 
     /// <summary>False after an observer failure or when diagnostics were not requested.</summary>
     internal bool DiagnosticsEnabled => _options?.Diagnostics is not null && _diagnosticsFailed == 0;
@@ -424,11 +438,12 @@ public sealed class InferenceEngine : IInferenceEngine
         }
 
         IArchitectureRecipe recipe = ResolveRecipe(spec);
-        ResolvedModelVariant? variant = RecipeResolution.ResolveVariant(recipe.Variants, spec);
         // LoRA, component overrides and the variant are baked into the loaded pipeline, so they are cache identity.
         // A reference adapter is attached at construction, so the adapter a request uses is identity like a LoRA. Only a recipe that takes
         // one carries it, so a family without a reference path never rebuilds its pipeline for a reference request.
         string? referenceAdapter = request is not null && recipe is IReferenceAdapterRecipe ? ReferenceAdapterSettings.RequestedAdapter(request) : null;
+        ImageRecipeVersion version = ImageRecipeVersion.Capture(spec.LocalPath, request, referenceAdapter, recipe);
+        ResolvedModelVariant? variant = RecipeResolution.ResolveVariant(recipe.Variants, spec);
         string referenceKey = referenceAdapter is null ? "" : $"refadapter:{referenceAdapter};";
         MemoryPolicy memory = ResolvePrimaryMemory(request?.Memory);
         if (request?.Memory is not null || MemoryPolicy is not null)
@@ -449,7 +464,7 @@ public sealed class InferenceEngine : IInferenceEngine
         LeasedRecipe? hit = null;
         lock (_pipelineCacheLock)
         {
-            if (_recipePipelines.TryGetValue(key, out IRecipePipeline? cached))
+            if (CurrentImageUnderLock(key, version) is { } cached)
                 hit = new LeasedRecipe(cached, AcquireLeaseUnderLock(key, memory.Retention));
         }
         if (hit is { } warm)
@@ -505,41 +520,42 @@ public sealed class InferenceEngine : IInferenceEngine
         // Victims leave the cache before the device gate is taken. A leased pipeline must never be disposed, and that
         // check runs outside ConstructWithVramCleanup, whose failure path frees every device buffer.
         using IDisposable constructionTurn = TakeConstructionTurn(spec.LocalPath, alsoKeepPath, cancel,
-            () => _recipePipelines.ContainsKey(key), out EvictedPipelines victims);
-        lock (_pipelineCacheLock)
-        {
-            // Another request may have built this key while this one waited for its turn.
-            if (_recipePipelines.TryGetValue(key, out IRecipePipeline? built))
-            {
-                return new LeasedRecipe(built, AcquireLeaseUnderLock(key, memory.Retention));
-            }
-        }
+            () => CurrentImageUnderLock(key, version) is not null, out EvictedPipelines victims,
+            () => version.RequireUnchanged(spec.LocalPath, request, referenceAdapter, recipe),
+            cachedKey => FileSystemPathIdentity.Comparer.Equals(key, cachedKey)
+                || _recipePipelines[cachedKey].Version.Checkpoint != version.Checkpoint);
         bool victimsReleased = false;
         long residentBytes = 0;
         IRecipePipeline pipeline;
         try
         {
+            lock (_pipelineCacheLock)
+            {
+                if (CurrentImageUnderLock(key, version) is { } built)
+                    return new LeasedRecipe(built, AcquireLeaseUnderLock(key, memory.Retention));
+            }
             pipeline = ConstructWithVramCleanup(backend, spec, () =>
             {
                 // Other checkpoints' resident weights (vram.keepModels) can't share the card; dispose them under the device gate.
                 victimsReleased = true;
                 ReleaseEvicted(victims);
-                lock (_pipelineCacheLock)
-                {
-                    // Another request may have built this key while this one waited for the device gate.
-                    if (_recipePipelines.TryGetValue(key, out IRecipePipeline? raced))
-                    {
-                        return raced;
-                    }
-                }
                 long freeBeforeBuild = FreeAfterTrim(backend);
                 RecheckRecipe(reservation, backend, freeBeforeBuild, memory, cancel);
                 // The actual release determines the final stage boundaries on a model switch.
                 if (ditProfile is not null && context.DitPlan is null)
                     context = context with { DitPlan = RecipeDitAdmission.Prepare(ditProfile, backend, context.DitShardBackends!) };
                 IRecipePipeline constructed = recipe.Construct(context);
-                residentBytes = Math.Max(0, freeBeforeBuild - FreeAfterTrim(backend));
-                return constructed;
+                try
+                {
+                    version.RequireUnchanged(spec.LocalPath, request, referenceAdapter, recipe);
+                    residentBytes = Math.Max(0, freeBeforeBuild - FreeAfterTrim(backend));
+                    return constructed;
+                }
+                catch
+                {
+                    constructed.Dispose();
+                    throw;
+                }
             });
         }
         finally
@@ -552,7 +568,7 @@ public sealed class InferenceEngine : IInferenceEngine
         }
         lock (_pipelineCacheLock)
         {
-            _recipePipelines[key] = pipeline;
+            _recipePipelines[key] = new CachedImage(pipeline, version);
             if (residentBytes > 0)
             {
                 _residentBytes[key] = residentBytes;
@@ -561,13 +577,20 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
-    /// <summary>Runs <paramref name="work"/> with the device gate of every backend this engine owns held, as a generation does, and nothing else: no sweep, no eviction.</summary>
-    /// <remarks>For a call that must not run inside another job's op but has no business freeing what other models hold (a typed decision: <c>FreeAllDeviceMemory</c> goes through
-    /// the residency cache's activations too, which a running sequence's K/V is not safe from). The caller takes <see cref="Backend"/> first, so a backend built by the call is gated.</remarks>
-    internal T RunUnderDeviceGate<T>(Func<T> work)
+    /// <summary>Acquire every placement device. Shutdown interrupts admission, never a decision already scoring.</summary>
+    internal async Task<IDisposable> AcquireDecisionDevicesAsync(CancellationToken cancel)
     {
-        using IDisposable gate = DeviceGate.AcquireAll(GateBackends());
-        return work();
+        CancellationTokenSource? shutdown = Volatile.Read(ref _decisionShutdown);
+        ObjectDisposedException.ThrowIf(shutdown is null, this);
+        using CancellationTokenSource waiting = CancellationTokenSource.CreateLinkedTokenSource(cancel, shutdown.Token);
+        try
+        {
+            return await DeviceGate.AcquireAllAsync(GateBackends(), waiting.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (Volatile.Read(ref _decisionShutdown) is null && !cancel.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(InferenceEngine));
+        }
     }
 
     /// <summary>Runs a generation and attempts to reclaim idle device memory on allocation failure.
@@ -845,6 +868,11 @@ public sealed class InferenceEngine : IInferenceEngine
             ?? throw new RecipeNotRegisteredException(Modality.Image, familyId, RecipeRegistry.RegisteredNames);
     }
 
+    private sealed record CachedImage(IRecipePipeline Pipeline, ImageRecipeVersion Version);
+
+    private IRecipePipeline? CurrentImageUnderLock(string key, ImageRecipeVersion version) =>
+        _recipePipelines.TryGetValue(key, out CachedImage? cached) && cached.Version == version ? cached.Pipeline : null;
+
     private static string ImageRecipeKey(ModelSpec spec, ResolvedModelVariant? variant, ImageRequest? request,
         string referenceKey, PlacementConfig placement, VramOverrides? overrides, string? retention) =>
         $"recipe:{spec.LocalPath}|{variant?.CacheToken}{RecipeCacheKey.Describe(request)}{referenceKey}{placement.CacheKey()}"
@@ -859,10 +887,10 @@ public sealed class InferenceEngine : IInferenceEngine
         ResolvedModelVariant? variant = RecipeResolution.ResolveVariant(recipe.Variants, spec);
         VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request.Memory, request.Vram);
         string key = ImageRecipeKey(spec, variant, image, "", RecipePlacement, overrides, memory.Retention);
+        ImageRecipeVersion version = ImageRecipeVersion.Capture(spec.LocalPath!, image, null, recipe);
         lock (_pipelineCacheLock)
         {
-            return _recipePipelines.TryGetValue(key, out IRecipePipeline? cached)
-                && cached is Recipes.Image.MingImageRecipePipeline ming ? ming.LoadedEncoderMemory : null;
+            return (CurrentImageUnderLock(key, version) as Recipes.Image.MingImageRecipePipeline)?.LoadedEncoderMemory;
         }
     }
 
@@ -1412,7 +1440,7 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <param name="alsoKeepPath">Optional second survivor. The generic refiner sets this in both directions (base keeps
     /// refiner, refiner keeps base): without it every refined generation ping-pongs two full pipeline loads.</param>
     private IDisposable TakeConstructionTurn(string keepPath, string? alsoKeepPath, CancellationToken cancel,
-        Func<bool> alreadyCached, out EvictedPipelines victims)
+        Func<bool> alreadyCached, out EvictedPipelines victims, Action? validateFiles = null, Func<string, bool>? staleImage = null)
     {
         string imageKeep = $"recipe:{keepPath}|";
         string videoKeep = $"video-recipe:{keepPath}|";
@@ -1429,6 +1457,8 @@ public sealed class InferenceEngine : IInferenceEngine
             IDisposable turn = AcquireConstructionTurn(cancel);
             try
             {
+                // A wait may outlive a file replacement. Check again before choosing victims, outside the cache lock.
+                validateFiles?.Invoke();
                 List<string> sameCheckpoint;
                 long residentBytes = 0;
                 lock (_pipelineCacheLock)
@@ -1439,13 +1469,13 @@ public sealed class InferenceEngine : IInferenceEngine
                         victims = new EvictedPipelines([], []);
                         return turn;
                     }
-                    sameCheckpoint = _recipePipelines.Keys.Where(k => k.StartsWith(imageKeep, StringComparison.OrdinalIgnoreCase))
-                        .Concat(_videoRecipePipelines.Keys.Where(k => k.StartsWith(videoKeep, StringComparison.OrdinalIgnoreCase)))
+                    sameCheckpoint = _recipePipelines.Keys.Where(k => k.StartsWith(imageKeep, FileSystemPathIdentity.Comparison))
+                        .Concat(_videoRecipePipelines.Keys.Where(k => k.StartsWith(videoKeep, FileSystemPathIdentity.Comparison)))
                         .ToList();
                     foreach ((string cachedKey, long measured) in _residentBytes)
                     {
-                        if (cachedKey.StartsWith(imageKeep, StringComparison.OrdinalIgnoreCase)
-                            || cachedKey.StartsWith(videoKeep, StringComparison.OrdinalIgnoreCase))
+                        if (cachedKey.StartsWith(imageKeep, FileSystemPathIdentity.Comparison)
+                            || cachedKey.StartsWith(videoKeep, FileSystemPathIdentity.Comparison))
                         {
                             residentBytes = Math.Max(residentBytes, measured);
                         }
@@ -1453,7 +1483,7 @@ public sealed class InferenceEngine : IInferenceEngine
                 }
                 // Read under the turn, and again once a lease is released or the cached variants change. Not on each one-second
                 // cancellation poll: every read trims the pool while the lease holder is still generating.
-                if (decidedFor is null || leaseReleased || !decidedFor.SequenceEqual(sameCheckpoint, StringComparer.OrdinalIgnoreCase))
+                if (decidedFor is null || leaseReleased || !decidedFor.SequenceEqual(sameCheckpoint, FileSystemPathIdentity.Comparer))
                 {
                     evictSameCheckpoint = sameCheckpoint.Count > 0 && SameCheckpointBudgetTight(keepPath, residentBytes);
                     decidedFor = sameCheckpoint;
@@ -1464,6 +1494,18 @@ public sealed class InferenceEngine : IInferenceEngine
                     List<string> videoVictims = PipelineEvictionPolicy.SelectVictims(_videoRecipePipelines.Keys, videoKeep, videoAlso, evictSameCheckpoint);
                     imageVictims.RemoveAll(_keptPipelines.Contains);
                     videoVictims.RemoveAll(_keptPipelines.Contains);
+                    // Retention protects an unchanged model. Replaced files still wait for every active lease.
+                    if (staleImage is not null)
+                    {
+                        foreach (string cachedKey in _recipePipelines.Keys)
+                        {
+                            if (cachedKey.StartsWith(imageKeep, FileSystemPathIdentity.Comparison) && staleImage(cachedKey)
+                                && !imageVictims.Contains(cachedKey))
+                            {
+                                imageVictims.Add(cachedKey);
+                            }
+                        }
+                    }
                     string? busy = imageVictims.Concat(videoVictims).FirstOrDefault(IsLeasedUnderLock);
                     if (busy is null)
                     {
@@ -1513,7 +1555,7 @@ public sealed class InferenceEngine : IInferenceEngine
         List<KeyValuePair<string, IRecipePipeline>> images = new(imageVictims.Count);
         foreach (string victim in imageVictims)
         {
-            images.Add(new KeyValuePair<string, IRecipePipeline>(victim, _recipePipelines[victim]));
+            images.Add(new KeyValuePair<string, IRecipePipeline>(victim, _recipePipelines[victim].Pipeline));
             _recipePipelines.Remove(victim);
             _residentBytes.Remove(victim);
             _keptPipelines.Remove(victim);
@@ -1738,8 +1780,8 @@ public sealed class InferenceEngine : IInferenceEngine
     {
         // A free between jobs never waits on a recipe request and never disposes a pipeline one holds. While any pipeline is leased, the
         // free is skipped and logged; the next free after that request finishes releases everything. The device release below
-        // keeps its own timed gate, so a job that outlasts that wait keeps its device memory. The 3D service is the exception: it
-        // waits for its own running generations before it disposes their pipelines (see MeshService.Free).
+        // keeps its own timed gate, so a job that outlasts that wait keeps its device memory. Services such as mesh and
+        // decisions drain their own running work before disposing pipelines.
         EvictedPipelines taken;
         lock (_pipelineCacheLock)
         {
@@ -1756,7 +1798,26 @@ public sealed class InferenceEngine : IInferenceEngine
         ReleaseLoaded(disposeBackend: false, disposePipelines: false);
     }
 
-    private void DisposeLoaded() => ReleaseLoaded(disposeBackend: true);
+    private void DisposeLoaded(bool final = false)
+    {
+        // A decision waiting on another job's device owns the decision slot. Cancel admission before draining
+        // that slot so every reset can reach the bounded teardown. Reopen only after the old backend is gone.
+        lock (_resetGate)
+        {
+            using CancellationTokenSource? shutdown = _decisionShutdown;
+            if (shutdown is null) return;
+            if (final) Volatile.Write(ref _decisionShutdown, null);
+            shutdown.Cancel();
+            try
+            {
+                ReleaseLoaded(disposeBackend: true);
+            }
+            finally
+            {
+                if (!final) Volatile.Write(ref _decisionShutdown, new CancellationTokenSource());
+            }
+        }
+    }
 
     /// <summary>Drops every loaded model across all modalities. With <paramref name="disposeBackend"/> the device goes
     /// too (teardown / backend switch); without it the backend survives and just has its device memory released, which
@@ -1768,8 +1829,8 @@ public sealed class InferenceEngine : IInferenceEngine
         List<Exception>? failures = null;
         if (disposePipelines)
         {
-            foreach (KeyValuePair<string, IRecipePipeline> entry in _recipePipelines)
-                ReleaseLogged($"pipeline '{entry.Key}'", entry.Value.Dispose, ref failures);
+            foreach ((string key, CachedImage cached) in _recipePipelines)
+                ReleaseLogged($"pipeline '{key}'", cached.Pipeline.Dispose, ref failures);
             _recipePipelines.Clear();
             foreach (KeyValuePair<string, IVideoRecipePipeline> entry in _videoRecipePipelines)
                 ReleaseLogged($"pipeline '{entry.Key}'", entry.Value.Dispose, ref failures);
@@ -1800,8 +1861,6 @@ public sealed class InferenceEngine : IInferenceEngine
         // being torn down/switched — same reasoning as TextService above.
         if (_embeddings.IsValueCreated)
             ReleaseLogged("the embedding service", _embeddings.Value.Dispose, ref failures);
-        if (_decisions.IsValueCreated)
-            ReleaseLogged("the decision service", _decisions.Value.Dispose, ref failures);
         if (_signals.IsValueCreated)
             ReleaseLogged("the signal service", _signals.Value.Dispose, ref failures);
         // Audio pipelines are cached per-engine by the audio runtime; drop THIS engine's so none outlives the backend
@@ -1812,6 +1871,30 @@ public sealed class InferenceEngine : IInferenceEngine
         // holding the gate would deadlock with it.
         if (disposeBackend && _restore.IsValueCreated)
             ReleaseLogged("the restore devices", _restore.Value.DisposeDeviceBackends, ref failures);
+        // A decision admitted between clearing the cache and releasing the device would reopen on the old backend.
+        if (disposeBackend)
+        {
+            DecisionExecution.Wait();
+        }
+        else if (!DecisionExecution.Wait(DeviceReleaseWait))
+        {
+            Logs.Warning("[Engine] A decision is still running. Skipped releasing its models and device memory.");
+            return;
+        }
+        try
+        {
+            if (_decisions.IsValueCreated)
+                ReleaseLogged("the decision service", _decisions.Value.ReleaseCached, ref failures);
+            ReleaseBackends(disposeBackend, failures);
+        }
+        finally
+        {
+            DecisionExecution.Release();
+        }
+    }
+
+    private void ReleaseBackends(bool disposeBackend, List<Exception>? failures)
+    {
         if (disposeBackend)
         {
             using (IDisposable gate = AcquireForTeardown())
@@ -1934,7 +2017,7 @@ public sealed class InferenceEngine : IInferenceEngine
     {
         try
         {
-            DisposeLoaded();
+            DisposeLoaded(final: true);
         }
         finally
         {

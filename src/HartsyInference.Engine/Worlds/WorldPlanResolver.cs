@@ -1,6 +1,8 @@
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Recipes;
 using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+using HartsyInference.World.Pipelines;
 
 namespace HartsyInference.Engine.Worlds;
 
@@ -10,6 +12,17 @@ namespace HartsyInference.Engine.Worlds;
 /// idempotent on an already resolved request.</summary>
 public static class WorldPlanResolver
 {
+    /// <summary>Why a catalogued world session cannot run even with all its weights. Null leaves the
+    /// usual capability, architecture and checkpoint checks in place, including for custom specs.</summary>
+    public static string? SessionUnavailableReason(string modelId) => modelId.ToLowerInvariant() switch
+    {
+        "matrix-game-2" => "Matrix-Game 2 sessions are unavailable because the engine cannot yet load the transformer, Wan2.1 VAE and OpenCLIP visual encoder together.",
+        "matrix-game-3" => "Matrix-Game 3 sessions are unavailable because the engine lacks the checkpoint loader and a Wan2.2 encoder for the seed image.",
+        "hunyuan-gamecraft" => HunyuanGameCraftPipeline.LoadFromPathBuildsVaeEncoder
+            ? HunyuanGameCraftWorldSession.NotImplementedMessage : HunyuanGameCraftWorldSession.MissingVaeEncoderMessage,
+        _ => null,
+    };
+
     /// <summary>Resolves <paramref name="request"/> for <paramref name="spec"/> on the backend <paramref name="backendSelector"/> names.</summary>
     /// <param name="spec">The model; its catalog entry supplies the capabilities, and a catalog-less spec gets the defaults.</param>
     /// <param name="request">The caller's request, unmodified.</param>
@@ -17,14 +30,19 @@ public static class WorldPlanResolver
     /// <param name="drawSeed">Source of a seed when the request names none; null draws one at random.</param>
     /// <exception cref="WorldPlanningException">The request asks for something the model does not accept, or a value
     /// outside its declared set.</exception>
+    /// <exception cref="NotSupportedException">The selected model has no runnable session.</exception>
     public static WorldPlan Resolve(ModelSpec spec, WorldRequest request, string backendSelector, Func<long>? drawSeed = null)
     {
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(request);
         ArgumentNullException.ThrowIfNull(backendSelector);
+        string id = spec.Catalog?.Id ?? spec.Requested;
+        if (SessionUnavailableReason(id) is string reason)
+        {
+            throw new NotSupportedException(reason);
+        }
         ImageData init = request.InitImage
             ?? throw new WorldPlanningException("World models roll out from a first frame; set WorldRequest.InitImage.");
-        string id = spec.Catalog?.Id ?? spec.Requested;
         WorldCapabilities caps = spec.Catalog?.World ?? new WorldCapabilities();
         List<string> notes = [];
 

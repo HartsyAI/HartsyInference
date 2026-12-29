@@ -1,3 +1,5 @@
+using HartsyInference.Core.Runtime;
+
 namespace HartsyInference.Engine;
 
 /// <summary>Decides which cached pipelines a model switch may evict. Pure, so the rules run without a device.</summary>
@@ -29,11 +31,11 @@ internal static class PipelineEvictionPolicy
         List<string> victims = new();
         foreach (string key in cachedKeys)
         {
-            if (alsoKeepPrefix is not null && key.StartsWith(alsoKeepPrefix, StringComparison.OrdinalIgnoreCase))
+            if (alsoKeepPrefix is not null && key.StartsWith(alsoKeepPrefix, FileSystemPathIdentity.Comparison))
             {
                 continue;
             }
-            if (!evictSameCheckpoint && key.StartsWith(keepPrefix, StringComparison.OrdinalIgnoreCase))
+            if (!evictSameCheckpoint && key.StartsWith(keepPrefix, FileSystemPathIdentity.Comparison))
             {
                 continue;
             }

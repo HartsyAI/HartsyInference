@@ -16,7 +16,7 @@ public sealed record AudioRequest
     /// <summary>Source language hint (ISO code, e.g. "en"); null/empty lets the model auto-detect.</summary>
     public string Language { get; init; } = "en";
 
-    /// <summary>True to translate to English instead of transcribing in the source language.</summary>
+    /// <summary>True to translate speech to English with multilingual Whisper. Moonshine, Moonshine Streaming, Kyutai STT and Cohere Transcribe reject translation.</summary>
     public bool Translate { get; init; }
 
     /// <summary>Request word-level start/end timestamps (and word segments) in the result.</summary>

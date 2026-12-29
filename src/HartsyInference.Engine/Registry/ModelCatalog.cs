@@ -1284,23 +1284,6 @@ public static class ModelCatalog
             // host-glue tradeoff as mamba applies here too (RwkvModel/Rwkv7Model doc comments).
             E("rwkv", txt, "RWKV-6 / RWKV-7", "WKV recurrence + data-dependent token-shift LoRA + GroupNorm — chat-template " +
                 "sentinel bug found+fixed (GgufLanguageModel.BuildTemplate); needs an instruct-tuned checkpoint for a full pass", st, cli: true),
-            new CatalogEntry
-            {
-                // The Gated-DeltaNet/attention hybrid forward pass is verified correct (coherent, correct answer in ALL of
-                // --thinking/--no-thinking/neither). The model's real Jinja template renders: it defines and calls a render_content macro
-                // (the "Unsupported Jinja call expression" that used to send every request through the ChatML fallback), iterates tool-call
-                // arguments as a mapping, and opens one user turn for a run of tool results with loop.previtem; the engine supports all three,
-                // and the tool-calling matrix runs this row on CUDA.
-                Id = "qwen35", Modality = txt, DisplayName = "Qwen3.5 (Gated DeltaNet hybrid)",
-                Architecture = "every 4th layer is GQA+RoPE, the rest are Gated DeltaNet delta-rule recurrence",
-                Status = st, CliDrivable = true,
-                Assets = new ModelAsset[]
-                {
-                    new() { Repo = "unsloth/Qwen3.5-0.8B-GGUF", RepoPath = "Qwen3.5-0.8B-Q4_K_M.gguf",
-                        TargetSubdir = "LLM/qwen35", Role = "transformer",
-                        Sha256 = "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517" },
-                },
-            },
 
             new CatalogEntry
             {
@@ -3996,9 +3979,9 @@ public static class ModelCatalog
             HairDeck(),
 
             // Interactive / world models
-            E("hunyuan-gamecraft", act, "Hunyuan-GameCraft 1.0", "HunyuanVideo MM-DiT", vp),
-            E("matrix-game-3", act, "Matrix-Game 3.0", "5B (+28B MoE) memory-augmented", vp),
-            E("matrix-game-2", act, "Matrix-Game 2.0", "Wan2.1-lineage 1.8B", vp),
+            E("hunyuan-gamecraft", act, "Hunyuan-GameCraft 1.0", "HunyuanVideo MM-DiT", st),
+            E("matrix-game-3", act, "Matrix-Game 3.0", "5B (+28B MoE) memory-augmented", st),
+            E("matrix-game-2", act, "Matrix-Game 2.0", "Wan2.1-lineage 1.8B", st),
             E("oasis", act, "Oasis-500m", "axial-attention DiT", vp, cli: true) with { World = OasisWorld },
             E("diamond", act, "DIAMOND (Atari-100k)", "EDM diffusion U-Net", vp, cli: true) with { World = DiamondWorld },
             E("sana-wm", act, "SANA-WM (stage 1)", "2.6B GDN/softmax camera DiT + LTX-2 VAE", vp, cli: true)

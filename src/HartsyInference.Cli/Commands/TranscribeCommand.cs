@@ -34,7 +34,7 @@ public sealed class TranscribeCommand : Command<TranscribeCommand.Settings>
 
         /// <summary>Translate to English instead of transcribing.</summary>
         [CommandOption("-t|--translate")]
-        [Description("Translate to English instead of transcribing verbatim.")]
+        [Description("Translate speech to English with multilingual Whisper. Moonshine, Kyutai STT and Cohere Transcribe reject translation.")]
         public bool Translate { get; init; }
 
         /// <summary>Emit segment timestamps.</summary>

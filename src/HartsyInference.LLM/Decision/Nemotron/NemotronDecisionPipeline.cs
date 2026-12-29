@@ -74,8 +74,7 @@ public sealed unsafe class NemotronDecisionPipeline : IDecisionPipeline
             {
                 if (weight.DType == DType.F8E4M3) weight.SkipNativeFp8Gemm = true;
             }
-            trunk = new GenericTransformer(config.Trunk);
-            trunk.LoadWeightsHeadless(w, "model");
+            trunk = GenericTransformer.LoadOwnedHeadless(config.Trunk, w, "model", includeEmbedding: false);
             return new NemotronDecisionPipeline(config, trunk, tokenizer, w["model.embed_tokens.weight"], w["lm_head.weight"], source, w);
         }
         catch

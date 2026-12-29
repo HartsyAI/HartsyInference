@@ -20,9 +20,7 @@ public sealed record CatalogEntry
     /// <summary>Real-weight validation maturity.</summary>
     public required ModelStatus Status { get; init; }
 
-    /// <summary>Whether the CLI can actually drive this model today. The engine supports every catalogued architecture,
-    /// but the CLI's per-modality handlers currently wire only a subset; the rest are reachable via the SwarmUI
-    /// extension or the library API. This keeps <c>hartsy list</c> honest about what <c>hartsy &lt;cmd&gt;</c> can run.</summary>
+    /// <summary>Whether the CLI can drive this model. Check <see cref="Status"/> separately for implementation maturity.</summary>
     public bool CliDrivable { get; init; }
 
     /// <summary>HuggingFace repo id used by <c>hartsy pull</c> when no local copy is given, when known.</summary>
@@ -41,8 +39,8 @@ public sealed record CatalogEntry
     /// <see cref="Assets"/> is the install wherever the catalog would have put them. False for models whose loaders look their side files up under the catalog folders.</summary>
     public bool LoadsFromFolder { get; init; }
 
-    /// <summary>What a world model accepts, checked before any weight loads. Null for every non-world entry; a
-    /// catalog-less world spec gets the defaults.</summary>
+    /// <summary>What a world model accepts, checked before any weight loads. Null for non-world entries and
+    /// world models with no session implementation. A catalog-less world spec gets the defaults.</summary>
     public WorldCapabilities? World { get; init; }
 
     /// <summary>Derivatives of this model (different quantizations or conversions), each with its own pinned download and

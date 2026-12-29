@@ -26,23 +26,43 @@ The manifest identifies commit, device, kernel hashes, settings, fixture hashes 
 
 ## Generation captures
 
-Use [matched A/B runs](Agents/AGENTS.md#generation-ab). For text, score the same tokens.
-Use the same filename inside each capture directory.
+Use [matched A/B runs](Agents/AGENTS.md#generation-ab). Keep an empty directory for each arm
+of each pair. Alternate baseline and candidate at least twice. Before running, pin both full
+commit IDs, the checkpoint, the input file and the numerical limits. Save timings and resource
+measurements alongside the directories. Keep only the outputs to compare inside them.
 
 ```bash
-# Baseline
-hartsy text -m MODEL --seed 1 --scores-out base/text.tsv "prompt"
-hartsy-gencapture manifest --dir base --backend cuda
-# Candidate
-hartsy text -m MODEL --seed 1 --scores-out cap/text.tsv --teacher-force base/text.tsv "prompt"
-hartsy-gencapture manifest --dir cap --backend cuda
-hartsy-gencapture compare --baseline base --candidate cap --max-abs 1e-4 --max-rel 1e-3 --png-levels 0 --pcm-lsb 1 --logprob-tol 1e-3
+# BASE_CLI and CAP_CLI are fresh executables from BASE_SHA and CAP_SHA. MODEL is a checkpoint file.
+set -e
+mkdir base cap
+printf '%s\n' 'Describe how rain forms.' > prompt.txt
+"$BASE_CLI" text -m "$MODEL" --backend cpu --temperature 0 --seed 1 --prompt-file prompt.txt --scores-out base/text.tsv -q > base/reply.txt
+hartsy-gencapture manifest --dir base --backend cpu --commit "$BASE_SHA" --model "$MODEL" --inputs prompt.txt
+"$CAP_CLI" text -m "$MODEL" --backend cpu --temperature 0 --seed 1 --prompt-file prompt.txt \
+  --scores-out cap/text.tsv --teacher-force base/text.tsv -q > cap/reply.txt
+hartsy-gencapture manifest --dir cap --backend cpu --commit "$CAP_SHA" --model "$MODEL" --inputs prompt.txt
+hartsy-gencapture compare --baseline base --candidate cap --require text.tsv \
+  --baseline-commit "$BASE_SHA" --candidate-commit "$CAP_SHA" --logprob-tol 0
 ```
 
-Replace MODEL and the example limits. Compare forced and top token IDs and their log-probabilities.
+For PR evidence use `--require` with a relative numerical output name. The comparison checks both
+manifests, distinct expected commits, matching checkpoint and input SHA-256, backend, device,
+settings file contents and output inventory. Each output must still match its recorded hash.
+Zero-only primary tensors, black primary images, silent primary audio and missing score rows fail.
+Use a representative nonzero workload. Auxiliary files may compare by hash.
+Without `--require`, `compare` remains available for exploratory cross-device and repeatability checks.
+
+The manifest records what the operator supplies after generation. It cannot prove which binary
+ran, validate its console log, or recover CLI overrides. Record the full commands and retain
+the logs and outputs. For multiple input assets use a pinned file listing their hashes and settings.
+For GPU runs, run the manifest command alongside each arm's kernel set.
+
+Compare forced and top token IDs and their log-probabilities.
 The TSV omits full-vocabulary logits. For other modalities capture PNG with `hartsy image`,
 WAV with `hartsy speak`, or layer dumps via supported `diagnostics.*DebugDir` settings.
-Compare decoded PNG levels, 16-bit PCM, F32 binaries and safetensors by their applicable limits.
+Defaults are `--png-levels 0`, `--pcm-lsb 1` for 16-bit PCM and `--logprob-tol 1e-3` for scores.
+F32 binaries and floating-point safetensors must meet `--max-abs 1e-4` or `--max-rel 1e-3`.
+Use zero for both to require exact numerical agreement. Integer tensors must match exactly.
 Other files compare by hash.
 
 Report both summaries, device, commits, kernel hashes and artifact paths. Record
