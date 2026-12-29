@@ -17,6 +17,30 @@ internal static class Qwen4MappedProfile
     private const long Reserve = 512L << 20;
     private const long Chunk = MappedUploadStaging.DefaultChunkBytes;
 
+    /// <summary>Keep the full-context allowance for placement and expert cache sizing. On the loaded
+    /// device route, a short sequence that cannot start the sparse indexer needs only one pass's
+    /// activations and the larger of its attention and per-layer embedding temporaries.</summary>
+    internal static long RunScratch(TextPlacement plan, int heads, int pendingRows, long streamWidth, int embeddingWidth, long reach)
+    {
+        long full = plan.Qwen4PrefillBytes;
+        if (plan.Qwen4MappedRun is null || plan.Devices.Count != 1 || plan.AssumedContext
+            || plan.PromptTokens is not > 0 || plan.MaxNewTokens is not > 0 || plan.Qwen4PrefillBytesPerToken <= 0
+            || heads <= 0 || streamWidth <= 0 || embeddingWidth <= 0 || reach < 0)
+            return full;
+        // Count even the reusable part of the prompt, every output position and the attention padding.
+        long rows = Qwen4Model.RequiredContextRows(plan.PromptTokens.Value, plan.MaxNewTokens.Value);
+        if (rows > Math.Min(Qwen4Model.DevicePassRows, pendingRows)) return full;
+        checked
+        {
+            long activations = Qwen4Model.DevicePassRows * plan.Qwen4PrefillBytesPerToken;
+            long attention = 2 * rows * rows * heads * sizeof(float); // scores and probabilities
+            // ForwardRows holds the input, key, normalized key/query, gated values, convolution window,
+            // accumulator, activation, delta and output. Allow a full-width value and tap, plus both tails.
+            long ple = ((12 * rows + 2 * reach) * streamWidth + rows * embeddingWidth) * sizeof(float);
+            return Math.Min(full, activations + Math.Max(attention, ple));
+        }
+    }
+
     /// <summary>Retain the resident guard and zero both incremental costs if the bounded route is unavailable.</summary>
     internal static long RequiredBytes(IEnumerable<GgufTensorDescriptor> trunk, GgufMetadata metadata, int deviceCount,
         int contextTokens, out long runWindow, out long extraCommit)
