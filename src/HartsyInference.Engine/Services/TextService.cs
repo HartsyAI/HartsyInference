@@ -593,6 +593,8 @@ public sealed partial class TextService : ITextService, IDisposable
             bool started = false;
             try
             {
+                // PipelineGate may have waited even when the device gate has no GPU ordinals.
+                cancel.ThrowIfCancellationRequested();
                 ImageData? image = LastImage(request);
                 // A text-only request after a quiet period gives back the room an image tower reserved, before it generates, so the cache
                 // refills into it. It runs under the device gate because the release trims the device's pool, which other backends share.
@@ -2267,6 +2269,7 @@ public sealed partial class TextService : ITextService, IDisposable
 
     private void LoadInto(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
         MemoryPolicy policy = request.Memory ?? MemoryPolicy.Resolve(_engine.MemoryPolicy, null);
         request = request with { Memory = policy };
         foreach (string key in ResolveShardDevices(deviceKey)) MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(key), policy);
