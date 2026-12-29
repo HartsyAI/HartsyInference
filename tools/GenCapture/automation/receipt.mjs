@@ -31,17 +31,28 @@ export function commandSettings(args, backend, required) {
   } else if (/^HartsyInference\.Cli(?:\.exe)?$/i.test(launcher)) {
     start = 1;
   }
-  requireValue(commands?.includes(args[start]), 'generation command');
-  const settings = [args[start]];
-  let selected, scored = false, teacher = false;
-  for (let i = start + 1; i < args.length; i++) {
+  // Match Program.WithoutKnobArgs. Global knobs can precede or follow the verb. Their order affects overrides.
+  const knobs = [], command = [];
+  for (let i = start; i < args.length; i++) {
     const arg = args[i];
+    if (['--set', '--profile', '--settings-file'].includes(arg)) {
+      requireValue(label(args[i + 1]), 'value for ' + arg);
+      knobs.push(arg, args[++i]);
+    } else {
+      command.push(arg);
+    }
+  }
+  requireValue(commands?.includes(command[0]), 'generation command');
+  const settings = [command[0], knobs];
+  let selected, scored = false, teacher = false;
+  for (let i = 1; i < command.length; i++) {
+    const arg = command[i];
     const flag = arg.split('=', 1)[0];
     if (!['-o', '--output', '--scores-out', '--teacher-force', '-b', '--backend'].includes(flag)) {
       settings.push(arg);
       continue;
     }
-    const value = arg === flag ? args[++i] : arg.slice(flag.length + 1);
+    const value = arg === flag ? command[++i] : arg.slice(flag.length + 1);
     requireValue(label(value) && !value.startsWith('-'), 'command value for ' + flag);
     if (flag === '-b' || flag === '--backend') {
       requireValue(selected === undefined, 'unique backend selection');

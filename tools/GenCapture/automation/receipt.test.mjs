@@ -40,6 +40,24 @@ test('the command records settings independently of build and output paths', () 
   assert.equal(commandSettings(['image', '--backend=cpu'], 'cpu', 'image.png').decode, undefined);
 });
 
+test('global knobs are recorded in order on either side of the CLI command', () => {
+  const launcher = ['dotnet', 'HartsyInference.Cli.dll'];
+  const command = ['text', 'hello', '--backend', 'cpu', '--scores-out', 'text.tsv'];
+  const knobs = ['--profile', 'image', '--settings-file', 'settings.json', '--set', 'threads=2', '--set', 'threads=3'];
+  const parse = args => commandSettings([...launcher, ...args], 'cpu', 'text.tsv').settings;
+  const expected = parse([...knobs, ...command]);
+  assert.deepEqual(expected, parse([...command, ...knobs]));
+  assert.deepEqual(expected, parse([...knobs.slice(0, 4), ...command, ...knobs.slice(4)]));
+  assert.notDeepEqual(expected, parse([...knobs.slice(0, 4), ...knobs.slice(6), ...knobs.slice(4, 6), ...command]));
+  for (const i of [1, 3, 5]) {
+    const changed = [...knobs];
+    changed[i] += 'x';
+    assert.notDeepEqual(expected, parse([...changed, ...command]));
+  }
+  assert.throws(() => parse([...command, '--set']));
+  assert.throws(() => parse(['--profile', 'text', 'image', ...command.slice(2)]));
+});
+
 test('a prompt matching a different command cannot substitute for the CLI verb', () => {
   for (const prefix of [[], ['HartsyInference.Cli'], ['dotnet', '/a/HartsyInference.Cli.dll']]) {
     const args = [...prefix, 'text', 'image', '--backend', 'cpu'];
