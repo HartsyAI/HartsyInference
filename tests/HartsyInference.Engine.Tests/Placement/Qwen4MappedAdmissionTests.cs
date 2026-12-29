@@ -6,6 +6,7 @@ using HartsyInference.Engine.Services;
 
 namespace HartsyInference.Engine.Tests.Placement;
 
+[Collection(HartsyInference.Engine.Tests.Services.HostMemoryCountersCollection.Name)]
 public sealed class Qwen4MappedAdmissionTests
 {
     private const long MiB = 1L << 20, GiB = 1L << 30;
@@ -209,6 +210,30 @@ public sealed class Qwen4MappedAdmissionTests
         Assert.True(Run(null, host, commit).TelemetryMissing);
         Assert.False(Run(0, host, commit).TelemetryMissing);
         Assert.Equal(ColdRam, loaded.HostRequiredBytes);
+    }
+
+    [Fact]
+    public void ADiscardedConversationCanReleaseBothDeviceStorageAndWindowsCommit()
+    {
+        TextPlacement loaded = Admit(Cold);
+        const long release = 512 * MiB;
+        const long growth = GiB + 128 * MiB;
+        const long device = growth + TextPlacementPlanner.ReserveBytes;
+        const long commit = Scratch + growth;
+        TextService.Qwen4StageUsage stage = new(GiB, 0, 0, device - release);
+        TextPlacement Preview(long? gpu, long? room) => TextService.ForecastQwen4Reset(loaded, stage, 0, gpu, room, release);
+        Assert.False(TextService.ForecastQwen4Run(loaded, [stage], 0, commit - release).Feasible);
+        TextPlacement fit = Preview(device - release, commit - release);
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.Equal(device, fit.RequiredBytes);
+        Assert.Equal(commit, fit.CommitBytes);
+        Assert.True(Preview(device, commit - release).Feasible);
+        Assert.False(Preview(device - release, commit - release - 1).Feasible);
+        Assert.False(Preview(device - release - 1, commit).Feasible);
+        Assert.True(Preview(null, commit).TelemetryMissing);
+        Assert.Null(Preview(device, null).CommitAvailableBytes);
+        // Execution must still refuse if the new measurements do not confirm the projected release.
+        Assert.False(TextService.ForecastQwen4Run(loaded, [stage with { Available = device }], 0, commit - 1).Feasible);
     }
 
     [Fact]

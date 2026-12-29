@@ -192,6 +192,16 @@ public sealed partial class TextService
         };
     }
 
+    /// <summary>A prefix miss replaces the device context and its graphics commit. Add the potential
+    /// release to raw readings before subtracting competing claims. Execution always remeasures both.</summary>
+    internal static TextPlacement ForecastQwen4Reset(TextPlacement plan, Qwen4StageUsage stage, long reserve,
+        long? device, long? commit, long discardable)
+    {
+        long? free = MemoryReservation.Available(plan.Devices[0], checked(device + discardable));
+        long? room = MemoryReservation.Available("commit", checked(commit + discardable));
+        return ForecastQwen4Run(plan, [stage with { Held = 0, Available = free }], reserve, room);
+    }
+
     internal static TextPlacement CheckQwen4Window(TextPlacement run, long? host, long reserve, bool windows)
     {
         if (!run.Feasible || run.Qwen4MappedRun is not { } mapped) return run;
@@ -253,29 +263,32 @@ public sealed partial class TextService
         long reserve = request.Memory?.VramReserveBytes ?? 0;
         long? commit = HostMemoryInfo.AvailableCommitBytes();
         long? host = run.Qwen4MappedRun.HasValue ? HostMemoryInfo.LoadRoomBytes() : null;
-        TextPlacement Assess(IReadOnlyList<Qwen4StageUsage> usage) => CheckQwen4Window(
-            ForecastQwen4Run(run, usage, reserve, MemoryReservation.Available("commit", commit)),
+        TextPlacement Assess(long discardable = 0) => CheckQwen4Window(
+            discardable > 0 ? ForecastQwen4Reset(run, stages[0], reserve, room[0], commit, discardable)
+                : ForecastQwen4Run(run, stages, reserve, MemoryReservation.Available("commit", commit)),
             MemoryReservation.Available("host", host), request.Memory?.RamReserveBytes ?? 0, OperatingSystem.IsWindows());
 
-        TextPlacement result = Assess(stages);
+        TextPlacement result = Assess();
+        bool shortCommit = result.CommitAvailableBytes is long remaining && result.CommitBytes > remaining;
         if (!result.Feasible && run.Qwen4MappedRun.HasValue && stages.Count == 1 && stages[0].Available is long available
-            && result.DeviceBudgets![0].RequiredBytes > available)
+            && (shortCommit || result.DeviceBudgets![0].RequiredBytes > available))
         {
             // A different chat starts from an empty state. Forecast the release without touching the slot.
             // Only execution may drop the old state, and it must claim against a fresh reading afterwards.
             long discardable = model.DiscardableContextBytes(prompt, key);
             if (discardable > 0)
             {
-                TextPlacement afterReset = Assess([stages[0] with { Available = checked(available + discardable) }]);
+                TextPlacement afterReset = Assess(discardable);
                 if (preview || !afterReset.Feasible) return afterReset;
                 model.ResetState();
                 IBackend backend = slot.Placement?.Stages[0].Backend ?? slot.Backend!;
-                backend.Sync();
+                if (shortCommit) backend.TrimMemoryPool();
+                else backend.Sync();
                 room[0] = LiveDeviceRoom(backend);
                 stages[0] = stages[0] with { Held = 0, Available = MemoryReservation.Available(run.Devices[0], room[0]) };
                 commit = HostMemoryInfo.AvailableCommitBytes();
                 host = HostMemoryInfo.LoadRoomBytes();
-                result = Assess(stages);
+                result = Assess();
             }
         }
         if (result.Feasible)
