@@ -37,7 +37,7 @@ internal static class Program
 
     private static int Usage()
     {
-        Console.Error.WriteLine("hartsy-gencapture manifest --dir DIR [--commit SHA --backend SEL --model FILE --inputs FILE]");
+        Console.Error.WriteLine("hartsy-gencapture manifest --dir DIR [--commit SHA --backend SEL --model FILE --inputs FILE --settings-file FILE]");
         Console.Error.WriteLine("hartsy-gencapture compare --baseline DIR --candidate DIR "
             + "[--require OUTPUT --baseline-commit SHA --candidate-commit SHA]");
         return 2;
@@ -53,7 +53,7 @@ internal static class Program
             string key = args[i][2..];
             bool known = args[0] switch
             {
-                "manifest" => key is "dir" or "backend" or "commit" or "note" or "model" or "inputs",
+                "manifest" => key is "dir" or "backend" or "commit" or "note" or "model" or "inputs" or "settings-file",
                 "compare" => key is "baseline" or "candidate" or "max-abs" or "max-rel" or "png-levels" or "pcm-lsb"
                     or "logprob-tol" or "require" or "baseline-commit" or "candidate-commit",
                 _ => true,

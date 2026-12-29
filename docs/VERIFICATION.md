@@ -35,6 +35,8 @@ Use [matched A/B runs](Agents/AGENTS.md#generation-ab). Keep an empty directory 
 of each pair. Alternate baseline and candidate at least twice. Before running, pin both full
 commit IDs, the checkpoint, the input file and the numerical limits. Save timings and resource
 measurements alongside the directories. Keep only the outputs to compare inside them.
+If the generator uses `--settings-file FILE`, pass that same option and path to
+`hartsy-gencapture manifest` so the capture records the isolated settings digest.
 
 ```bash
 # BASE_CLI and CAP_CLI are fresh executables from BASE_SHA and CAP_SHA. MODEL is a checkpoint file.

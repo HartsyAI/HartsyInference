@@ -21,7 +21,9 @@ Save the actual CLI argument array in JSON alongside **every** directory, for ex
 `base1.command` next to `base1/`. Use the same explicit `--backend` selector as the
 manifest (`cpu`, `cuda` or `vulkan`, with an optional GPU index). Use the `image` command
 for PNG, or `speak`, `music` or `live-music` for WAV. Record any applied settings file in the
-manifest. An explicit `--settings-file` must match the recorded file path and have a digest.
+manifest. When using isolated settings, pass the same `--settings-file /captures/settings.json`
+to the generation CLI and to `hartsy-gencapture manifest` for each run. The command must
+match the recorded file path and have a digest.
 A null file digest means no settings file was used. Every run additionally requires
 the same digest of the file setting and CLI arguments, including `--set` overrides. The
 comparison ignores launcher and build paths, output paths and the teacher-forcing argument.
