@@ -200,11 +200,28 @@ test('multiple workloads must cover the whole change and all pass together', () 
   b.coverage.paths = ['other.cs'];
   const check = entries => review(pr, 'true', JSON.stringify(entries), () => ({...pr, files: ['other.cs', 'path.cs']}),
     () => {}, () => {});
+  assert.throws(() => check([a, b]), /distinct capture manifests/);
+  for (const pair of b.pairs)
+    for (const arm of [pair.baseline, pair.candidate]) arm.manifestSha256 = 'a' + arm.manifestSha256.slice(1);
   check([a, b]);
   assert.throws(() => check(a), /coverage/);
   assert.throws(() => check([]), /workload/);
   b.pairs.pop();
   assert.throws(() => check([a, b]), /pair count/);
+});
+
+test('a device source change needs a matching device workload', () => {
+  for (const backend of ['Cuda', 'Vulkan']) {
+    const receipt = fixture();
+    receipt.coverage.paths = ['src/HartsyInference.' + backend + '/Operation.cs'];
+    assert.throws(() => validateReceipt(receipt, pr), /backend coverage/);
+    for (const pair of receipt.pairs)
+      for (const arm of [pair.baseline, pair.candidate])
+        Object.assign(arm, {backend: backend.toLowerCase() + ':0', backendKind: backend.toLowerCase(), device: 'GPU', peakVramBytes: 12});
+    validateReceipt(receipt, pr);
+    receipt.coverage.paths.push('src/HartsyInference.' + (backend === 'Cuda' ? 'Vulkan' : 'Cuda') + '/Kernel');
+    assert.throws(() => validateReceipt(receipt, pr), /backend coverage/);
+  }
 });
 
 test('failed or stale reviews cannot post success', () => {

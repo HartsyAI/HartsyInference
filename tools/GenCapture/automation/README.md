@@ -95,7 +95,9 @@ Once the workflow is deployed, a maintainer who completed those checks can dispa
 **Generation evidence** on main with the PR number, the generated JSON and the output review
 confirmation. For a change requiring several workloads, submit a JSON array of the receipts
 in one dispatch. All workloads must pass and together cover all changed files. The input must
-fit within 48,000 bytes. The trusted workflow archives the receipt, checks the two live commit IDs again
+fit within 48,000 bytes. Each workload needs distinct capture manifests and direct-runner
+traces. Assign CUDA and Vulkan source files to workloads on the corresponding backend.
+The trusted workflow archives the receipt, checks the two live commit IDs again
 and sets `generation-evidence-reviewed` on the tested PR head. A new head needs a new review.
 Advancing main marks old comparisons pending. Rebuild and rerun when either revision changes.
 

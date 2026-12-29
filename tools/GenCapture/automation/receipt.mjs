@@ -83,7 +83,7 @@ export function measuredCount(required, summary) {
   return Number(match.at(-1));
 }
 
-export function validateReceipt(receipt, pr) {
+export function validateReceipt(receipt, pr, seen = new Set()) {
   requireValue(pr?.state === 'open' && pr.base?.ref === 'main', 'open PR targeting main');
   requireValue(receipt?.version === 2 && label(receipt.evidence), 'receipt version or evidence location');
   const coverage = receipt.coverage;
@@ -92,6 +92,8 @@ export function validateReceipt(receipt, pr) {
   const paths = coverage.paths;
   requireValue(Array.isArray(paths) && paths.length > 0 && paths.every(label) && new Set(paths).size === paths.length,
     'affected paths');
+  const deviceKinds = new Set(paths.filter(path => !path.endsWith('.md'))
+    .map(path => /^src\/HartsyInference\.(Cuda|Vulkan)\//i.exec(path)?.[1].toLowerCase()).filter(Boolean));
   requireValue(matches(receipt.baseline, commit) && matches(receipt.candidate, commit)
     && receipt.baseline !== receipt.candidate && receipt.baseline === pr.base.sha && receipt.candidate === pr.head?.sha, 'PR commits');
   requireValue(matches(receipt.modelSha256, digest) && matches(receipt.inputsSha256, digest), 'checkpoint or input digest');
@@ -102,7 +104,6 @@ export function validateReceipt(receipt, pr) {
   const runner = coverage.policy !== 'cli-exact';
   let lastTime = 0n;
   let reference;
-  const seen = new Set();
   const builds = new Map();
   const text = receipt.required.toLowerCase().endsWith('.tsv');
   let freeCandidate = false;
@@ -114,6 +115,8 @@ export function validateReceipt(receipt, pr) {
         'recorded model, inputs or revision');
       requireValue(label(arm.backend) && label(arm.device) && /^(cpu|(?:cuda|vulkan)(?::\d+)?)$/.test(arm.backend)
         && arm.backend.split(':')[0] === arm.backendKind, 'backend and device');
+      requireValue(!deviceKinds.size || (deviceKinds.size === 1 && deviceKinds.has(arm.backendKind)),
+        'backend coverage for changed device code');
       requireValue(arm.settingsSha256 === null || matches(arm.settingsSha256, digest), 'settings digest');
       requireValue(matches(arm.commandSha256, digest) && matches(arm.commandSettingsSha256, digest), 'command or CLI settings');
       requireValue(matches(arm.outputSha256, digest) && matches(arm.manifestSha256, digest), 'output or manifest digest');
@@ -152,9 +155,15 @@ export function workloads(data) {
   return entries;
 }
 
-function validateCoverage(data, pr) {
+function validateWorkloads(data, pr) {
   const entries = workloads(data);
-  for (const receipt of entries) validateReceipt(receipt, pr);
+  const seen = new Set();
+  for (const receipt of entries) validateReceipt(receipt, pr, seen);
+  return entries;
+}
+
+function validateCoverage(data, pr) {
+  const entries = validateWorkloads(data, pr);
   const paths = new Set(entries.flatMap(receipt => receipt.coverage.paths));
   requireValue(Array.isArray(pr.files) && pr.files.length === paths.size && pr.files.every(path => paths.delete(path)),
     'coverage of all changed files');
@@ -181,7 +190,7 @@ export function review(pr, reviewed, json, current, publish, save) {
     requireValue(reviewed === 'true', 'explicit maintainer output review');
     requireValue(typeof json === 'string' && Buffer.byteLength(json) <= 48000, 'bounded receipt');
     const receipt = JSON.parse(json);
-    for (const entry of workloads(receipt)) validateReceipt(entry, pr);
+    validateWorkloads(receipt, pr);
     save(receipt);
     // Validate again before posting. In particular, a later push must never inherit a successful status.
     validateCoverage(receipt, current());
