@@ -97,6 +97,32 @@ public sealed class DecisionLifecycleTests
         await Assert.ThrowsAsync<ObjectDisposedException>(() => queued.WaitAsync(Deadline));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResetInterruptsDeviceAdmissionAndReopensForTheNextRequest(bool placement)
+    {
+        using IDisposable profile = KnobProfileScope.Push(KnobProfile.Create("decision").With(EngineKnobs.SameGpuConcurrent, false));
+        IBackend backend = DispatchProxy.Create<IBackend, TestDevice>();
+        // The injected device is busy. The engine constructs a real CPU backend after releasing that device.
+        using InferenceEngine engine = new(backend, "cpu") { DeviceReleaseWait = TimeSpan.Zero };
+        DecisionService service = (DecisionService)engine.Decisions;
+        Probe model = new();
+        service.Opener = (_, _) => model;
+        using IDisposable occupied = DeviceGate.Acquire(backend);
+        Task queued = service.DecideAsync(Spec, "{}");
+        Assert.False(queued.IsCompleted);
+        await Task.Run(() =>
+        {
+            if (placement) engine.SetPlacement(new PlacementConfig { TextEncoderDevice = "cpu" });
+            else engine.SetBackend("cpu");
+        }).WaitAsync(Deadline);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued.WaitAsync(Deadline));
+        Assert.Equal(0, model.Decisions);
+        Assert.Equal("ok", await service.DecideAsync(Spec, "{}").WaitAsync(Deadline));
+        Assert.Equal(1, model.Decisions);
+    }
+
     [Fact]
     public async Task RequestDuringDeviceSweepWaitsAndOpensANewModel()
     {

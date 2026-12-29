@@ -47,7 +47,7 @@ public sealed class DecisionService : IDecisionService, IDisposable
         await _engine.DecisionExecution.WaitAsync(cancel).ConfigureAwait(false);
         try
         {
-            ObjectDisposedException.ThrowIf(_engine.IsDisposed, _engine);
+            _engine.CheckDecisionAdmission();
             cancel.ThrowIfCancellationRequested();
             MemoryPolicy? policy = _engine.MemoryPolicy is null ? null : _engine.ResolvePrimaryMemory(null);
             IBackend backend = _engine.Backend;
@@ -57,7 +57,7 @@ public sealed class DecisionService : IDecisionService, IDisposable
                 ValidateMemory(policy, backend.Device, IsGguf(dir));
             }
             using IDisposable device = await _engine.AcquireDecisionDevicesAsync(cancel).ConfigureAwait(false);
-            ObjectDisposedException.ThrowIf(_engine.IsDisposed, _engine);
+            _engine.CheckDecisionAdmission();
             cancel.ThrowIfCancellationRequested();
             if (policy?.Retention != "unload") return Open(dir, backend, cancel).Decide(backend, requestJson, cancel);
 

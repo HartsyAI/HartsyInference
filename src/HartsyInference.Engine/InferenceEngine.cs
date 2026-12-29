@@ -63,9 +63,16 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <summary>Hold from decision setup through scoring, or from cache release through backend teardown.</summary>
     internal SemaphoreSlim DecisionExecution { get; } = new(1, 1);
 
-    /// <summary>Queued requests must not recreate a backend after final disposal.</summary>
-    internal bool IsDisposed => Volatile.Read(ref _decisionShutdown) is null;
+    private readonly object _resetGate = new();
     private CancellationTokenSource? _decisionShutdown = new();
+
+    /// <summary>Reject work admitted during a backend change or after final disposal.</summary>
+    internal void CheckDecisionAdmission()
+    {
+        CancellationTokenSource? shutdown = Volatile.Read(ref _decisionShutdown);
+        ObjectDisposedException.ThrowIf(shutdown is null, this);
+        shutdown.Token.ThrowIfCancellationRequested();
+    }
 
     /// <summary>False after an observer failure or when diagnostics were not requested.</summary>
     internal bool DiagnosticsEnabled => _options?.Diagnostics is not null && _diagnosticsFailed == 0;
@@ -575,7 +582,7 @@ public sealed class InferenceEngine : IInferenceEngine
         {
             return await DeviceGate.AcquireAllAsync(GateBackends(), waiting.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (IsDisposed && !cancel.IsCancellationRequested)
+        catch (OperationCanceledException) when (Volatile.Read(ref _decisionShutdown) is null && !cancel.IsCancellationRequested)
         {
             throw new ObjectDisposedException(nameof(InferenceEngine));
         }
@@ -1735,7 +1742,26 @@ public sealed class InferenceEngine : IInferenceEngine
         ReleaseLoaded(disposeBackend: false, disposePipelines: false);
     }
 
-    private void DisposeLoaded() => ReleaseLoaded(disposeBackend: true);
+    private void DisposeLoaded(bool final = false)
+    {
+        // A decision waiting on another job's device owns the decision slot. Cancel admission before draining
+        // that slot so every reset can reach the bounded teardown. Reopen only after the old backend is gone.
+        lock (_resetGate)
+        {
+            using CancellationTokenSource? shutdown = _decisionShutdown;
+            if (shutdown is null) return;
+            if (final) Volatile.Write(ref _decisionShutdown, null);
+            shutdown.Cancel();
+            try
+            {
+                ReleaseLoaded(disposeBackend: true);
+            }
+            finally
+            {
+                if (!final) Volatile.Write(ref _decisionShutdown, new CancellationTokenSource());
+            }
+        }
+    }
 
     /// <summary>Drops every loaded model across all modalities. With <paramref name="disposeBackend"/> the device goes
     /// too (teardown / backend switch); without it the backend survives and just has its device memory released, which
@@ -1932,13 +1958,9 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <inheritdoc/>
     public void Dispose()
     {
-        // A decision waiting for another job's device still owns the decision slot. Wake that waiter before
-        // draining the slot so shutdown can reach the bounded device teardown even when the other job stalls.
-        using CancellationTokenSource? shutdown = Interlocked.Exchange(ref _decisionShutdown, null);
-        shutdown?.Cancel();
         try
         {
-            DisposeLoaded();
+            DisposeLoaded(final: true);
         }
         finally
         {
