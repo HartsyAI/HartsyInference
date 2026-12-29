@@ -13,8 +13,11 @@ internal sealed class Magi2ExpertMatrix
     private const int Slots = HeadCount * ExpertsPerHead;
     private const int ScaleGroup = 16;
     private const int RotationGroup = 256;
-    private const int HeadWidth = 8192 / HeadCount;
-    private const int Intermediate = 2048;
+    /// <summary>Width of a routed token after the split projection.</summary>
+    internal const int HeadWidth = 8192 / HeadCount;
+
+    /// <summary>Hidden width of one expert.</summary>
+    internal const int Intermediate = 2048;
 
     private readonly ShardedSafeTensorSet _source;
     private readonly string _key;

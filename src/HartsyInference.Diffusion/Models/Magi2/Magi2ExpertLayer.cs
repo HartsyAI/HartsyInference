@@ -1,0 +1,75 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.SafeTensors;
+
+namespace HartsyInference.Diffusion.Models.Magi2;
+
+/// <summary>Runs the rows assigned to one expert. The layer borrows the checkpoint for its lifetime.</summary>
+internal sealed class Magi2ExpertLayer
+{
+    private readonly Magi2ExpertMatrix _gateUp;
+    private readonly Magi2ExpertMatrix _down;
+
+    internal Magi2ExpertLayer(ShardedSafeTensorSet source, int layer, bool packed)
+    {
+        _gateUp = Magi2ExpertMatrix.GateUp(source, layer, packed);
+        _down = Magi2ExpertMatrix.Down(source, layer, packed);
+    }
+
+    /// <summary>Project a nonempty BF16 [tokens, head width] batch into a caller-owned BF16 output.</summary>
+    internal void Forward(IBackend backend, Tensor output, Tensor input, int head, int expert, CancellationToken cancel = default)
+    {
+        ArgumentNullException.ThrowIfNull(backend);
+        ArgumentNullException.ThrowIfNull(input);
+        ArgumentNullException.ThrowIfNull(output);
+        if (input.Shape.Rank != 2 || input.Shape[0] < 1 || input.Shape[1] != Magi2ExpertMatrix.HeadWidth ||
+            input.DType != DType.BF16 || output.Shape != input.Shape || output.DType != DType.BF16)
+            throw new ArgumentException("MAGI-2 routed input and output must be matching BF16 [tokens, 512] matrices.");
+
+        cancel.ThrowIfCancellationRequested();
+        int count = checked((int)input.Shape[0]);
+        using Tensor hidden = new(new TensorShape(count, Magi2ExpertMatrix.Intermediate), DType.F32);
+        using (Tensor weights = _gateUp.ReadBf16(head, expert))
+        using (Tensor rows = new(input.Shape, DType.F32))
+        using (Tensor paired = new(new TensorShape(count, 2 * Magi2ExpertMatrix.Intermediate), DType.F32))
+        {
+            backend.CastToF32(rows, input);
+            backend.Linear(paired, rows, weights, null);
+            RoundInPlace(backend, paired);
+            Activate(backend, hidden, paired);
+        }
+
+        cancel.ThrowIfCancellationRequested();
+        RoundInPlace(backend, hidden);
+        using Tensor down = _down.ReadBf16(head, expert);
+        using Tensor projected = new(output.Shape, DType.F32);
+        backend.Linear(projected, hidden, down, null);
+        backend.CastToBf16(output, projected);
+    }
+
+    /// <summary>Apply the clamped MAGI-2 gate to F32 [gate | up] rows.</summary>
+    internal static void Activate(IBackend backend, Tensor output, Tensor paired)
+    {
+        if (output.Shape.Rank != 2 || paired.Shape != new TensorShape(output.Shape[0], 2 * output.Shape[1]) ||
+            paired.DType != DType.F32 || output.DType != DType.F32)
+            throw new ArgumentException("MAGI-2 activation requires F32 [rows, 2 * width] input and [rows, width] output.");
+
+        using Tensor gate = new(output.Shape, DType.F32);
+        using Tensor up = new(output.Shape, DType.F32);
+        backend.Split([gate, up], paired, 1);
+        backend.Clamp(gate, gate, float.NegativeInfinity, 7f);
+        backend.Clamp(up, up, -7f, 7f);
+        backend.AddScalar(up, up, 1f);
+        backend.Scale(output, gate, 1.702f);
+        backend.Sigmoid(output, output);
+        backend.Mul(output, gate, output);
+        backend.Mul(output, output, up);
+    }
+
+    private static void RoundInPlace(IBackend backend, Tensor tensor)
+    {
+        using Tensor rounded = new(tensor.Shape, DType.BF16);
+        backend.CastToBf16(rounded, tensor);
+        backend.CastToF32(tensor, rounded);
+    }
+}
