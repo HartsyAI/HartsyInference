@@ -34,6 +34,59 @@ native bytes while loaded. The maximum errors for each request were unchanged. P
 The retry used a 16-vCPU EPYC 7713 worker with .NET and OpenMP set to eight threads. The machines differed,
 so the elapsed times are unsuitable for a throughput comparison.
 
+Muse Glimmer 1.5 30B Q4_K reproduced a separate output failure. With greedy decoding, thinking disabled
+and a limit of eight tokens, the original CLI exited successfully in 178.926 s but saved zero characters.
+The independent check failed. The recorded recipient identified the internal channel. Substituting the
+Engine and LLM assemblies from the [direct reply fix](https://github.com/HartsyAI/HartsyInference/pull/2117)
+on the same worker produced the expected digit in one sampled token in 166.756 s. Assembly digests matched.
+Peak working sets were 14.13 GiB before and 14.12 GiB after. Different completion lengths prevent a speed
+comparison. This test covers a text-only request without tools.
+
+## December 29 CUDA executions
+
+Linux x64, driver 595.112.07 and .NET 10 at `36bcd9b50`. The workers verified file digests before
+inference. Wall times below exclude staging. GPU figures are samples from the device, so brief allocations
+can exceed the recorded values. The host column uses the process high-water mark.
+
+| Case | Output check | Host peak | Sampled GPU usage |
+|---|---|---:|---:|
+| DeFormer S, H100 80 GB | 12 varying stereo stems, each with 95,927 frames at 44.1 kHz. The request took 48.179 s. | 3.09 GiB | 2,007 MiB |
+| SheetSage2 BF16, A100 80 GB | A synthetic 16 s scale exercise completed one window in 1,000 ticks without truncation. Both score renderings had a key and both voice markers. | 4.78 GiB | 3,959 MiB |
+| PixRenderer, A100 80 GB | The SDK returned one 1,280 × 704 RGB24 frame in 14.155 s. Its bytes varied from 0 to 246 and differed from the input. Seed 42, no appearance reference. | 9.94 GiB | 11,119 MiB |
+| JiT World, Ref2VA r128, H100 80 GB | The 35-file input set produced 17 frames at 832 × 480 in 125.739 s. Mapped and native counters both returned to zero. | 6.53 GiB | 7,763 MiB |
+
+The A100 tests ran as separate processes on the same worker. SheetSage2 took 41.93 s including
+34.898 s of backend startup. PixRenderer took 15.57 s including 0.763 s of startup. Both ended at their
+initial native and mapped byte counts. During the PixRenderer frame callback, backend free memory had
+fallen by 12.14 GiB since initialization. The lower polling result alone would underestimate the required
+space. These tests cover execution and output structure. They leave separation quality, transcription
+accuracy and multi-frame video parity open.
+
+### Clef-2 Q4_K_M comparison
+
+The initial H100 decision loaded and returned the expected choice. The urgency score was 2.6202.
+It missed the historical 2.5859 smoke value by 0.0343, outside the comparison tolerance of 0.02.
+The first verifier stopped there. The [earlier RTX 4090 test](https://github.com/HartsyAI/HartsyInference/pull/1884#issuecomment-7803676088)
+established execution. It did not establish full-trunk probability parity across devices.
+
+A second H100 ran the same 455-token request on the same 33,014,210,912-byte checkpoint
+(SHA-256 prefix `3ec0af46ba4b`). The verifier recorded cold and warm responses before applying the
+unchanged historical comparison. Each row used a fresh process. The limited runs set
+`vram.qwen4ExpertCacheMb` to 2,304.
+
+| Engine | Cache | Experts seeded | Cold / warm | Peak working set | Sampled GPU usage |
+|---|---|---:|---:|---:|---:|
+| `818239aaa` | Auto | 10,240 | 17.266 / 0.527 s | 35.60 GiB | 22,263 MiB |
+| `36bcd9b50` | Auto | 10,240 | 15.393 / 0.485 s | 35.62 GiB | 20,239 MiB |
+| `818239aaa` | Limited | 1,360 | 19.012 / 0.830 s | 43.85 GiB | 7,275 MiB |
+| `36bcd9b50` | Limited | 1,360 | 20.722 / 1.025 s | 43.89 GiB | 7,429 MiB |
+
+All eight returned answer objects matched at the service's output precision. Each process returned
+its native and mapped byte counters to zero. The limited runs traded GPU memory for a larger host
+working set. All four processes still failed the separate historical urgency comparison. Its cause
+remains unverified. Neither changing engine revision nor limiting the cache reproduced the earlier
+score on this device.
+
 ## Architecture coverage on December 28 UTC
 
 Count each distinct execution graph once. Prefer the smallest complete local package with sidecars. Verify the engine route
