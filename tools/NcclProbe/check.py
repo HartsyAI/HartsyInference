@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 CHANNEL = re.compile(r"Channel\s+\d+(?:/\d+)?\s*:\s*(\d+)\[[^]]+\]\s*->\s*(\d+)\[[^]]+\]\s+via\s+(\w+)")
 
 
-def native():
+def native(inplace):
     """Independent blocking NCCL control with ordinary device buffers, no Hartsy libraries or allocator."""
     cu = ct.CDLL("libcuda.so.1")
     nccl = ct.CDLL("libnccl.so.2")
@@ -25,51 +25,86 @@ def native():
             raise RuntimeError(f"{fn.__name__} failed with status {rc}")
 
     call(cu.cuInit, 0)
+    driver = ct.c_int()
+    call(cu.cuDriverGetVersion, ct.byref(driver))
     version = ct.c_int()
     call(nccl.ncclGetVersion, ct.byref(version))
-    print(f"Native NCCL version={version.value}", flush=True)
+    layout = "in-place" if inplace else "out-of-place"
+    print(f"Native NCCL version={version.value} CUDA driver={driver.value} layout={layout}", flush=True)
     ranks = range(2)
+    devices = [ct.c_int() for _ in ranks]
     contexts = [ct.c_void_p() for _ in ranks]
     streams = [ct.c_void_p() for _ in ranks]
-    buffers = [ct.c_uint64() for _ in ranks]
+    src = [ct.c_uint64() for _ in ranks]
+    dst = src if inplace else [ct.c_uint64() for _ in ranks]
     comms = (ct.c_void_p * 2)()
     values = (ct.c_float * 16)()
     size = ct.c_size_t(ct.sizeof(values))
     for rank in ranks:
+        call(cu.cuDeviceGet, ct.byref(devices[rank]), rank)
+        bus = ct.create_string_buffer(32)
+        call(cu.cuDeviceGetPCIBusId, bus, len(bus), devices[rank])
+        print(f"CUDA ordinal={rank} bus={bus.value.decode('ascii')}", flush=True)
+    for rank in ranks:
         peer = ct.c_int()
-        call(cu.cuDeviceCanAccessPeer, ct.byref(peer), rank, 1 - rank)
+        call(cu.cuDeviceCanAccessPeer, ct.byref(peer), devices[rank], devices[1 - rank])
         print(f"CUDA peer {rank}->{1-rank} advertised={peer.value}", flush=True)
-        call(cu.cuDevicePrimaryCtxRetain, ct.byref(contexts[rank]), rank)
+        call(cu.cuDevicePrimaryCtxRetain, ct.byref(contexts[rank]), devices[rank])
         call(cu.cuCtxSetCurrent, contexts[rank])
         call(cu.cuStreamCreate, ct.byref(streams[rank]), 1)
-        call(cu.cuMemAlloc_v2, ct.byref(buffers[rank]), size)
+        call(cu.cuMemAlloc_v2, ct.byref(src[rank]), size)
+        if not inplace:
+            call(cu.cuMemAlloc_v2, ct.byref(dst[rank]), size)
         values[:] = [rank + 1] * len(values)
-        call(cu.cuMemcpyHtoD_v2, buffers[rank], ct.byref(values), size)
+        call(cu.cuMemcpyHtoD_v2, src[rank], ct.byref(values), size)
         call(cu.cuCtxSynchronize)
     print("Native initializing ranks", flush=True)
     call(nccl.ncclCommInitAll, comms, 2, (ct.c_int * 2)(0, 1))
     for count in (1, 16):
-        print(f"Native AllReduce count={count}", flush=True)
+        label = f"Native AllReduce {layout} count={count}"
+        if not inplace:
+            # A missing write must not pass on a previous reduction's result.
+            for rank in ranks:
+                print(f"{label} clear destination rank={rank}", flush=True)
+                call(cu.cuCtxSetCurrent, contexts[rank])
+                call(cu.cuMemsetD8_v2, dst[rank], 0, size)
+                call(cu.cuCtxSynchronize)
+        print(f"{label} GroupStart", flush=True)
         call(nccl.ncclGroupStart)
         for rank in ranks:
             call(cu.cuCtxSetCurrent, contexts[rank])
-            # ncclFloat32 = 7, ncclSum = 0. The first scalar is reduced again on the second call.
-            call(nccl.ncclAllReduce, buffers[rank], buffers[rank], ct.c_size_t(count), 7, 0,
+            print(f"{label} submit rank={rank}", flush=True)
+            # ncclFloat32 = 7, ncclSum = 0.
+            call(nccl.ncclAllReduce, src[rank], dst[rank], ct.c_size_t(count), 7, 0,
                  ct.c_void_p(comms[rank]), streams[rank])
+        print(f"{label} GroupEnd", flush=True)
         call(nccl.ncclGroupEnd)
         for rank in ranks:
             call(cu.cuCtxSetCurrent, contexts[rank])
+            print(f"{label} synchronize rank={rank}", flush=True)
             call(cu.cuStreamSynchronize, streams[rank])
-            call(cu.cuMemcpyDtoH_v2, ct.byref(values), buffers[rank], size)
-            if values[:count] != ([3] if count == 1 else [6] + [3] * 15):
-                raise RuntimeError(f"Bad native reduction on rank {rank}, count {count}")
+        # The in-place control reduces its first scalar twice.
+        expected = [6] + [3] * 15 if inplace and count == 16 else [3] * count
+        for rank in ranks:
+            call(cu.cuCtxSetCurrent, contexts[rank])
+            print(f"{label} readback rank={rank}", flush=True)
+            call(cu.cuMemcpyDtoH_v2, ct.byref(values), dst[rank], size)
+            if values[:count] != expected:
+                raise RuntimeError(f"{label} bad reduction on rank {rank}: {values[:count]}")
+            if not inplace:
+                call(cu.cuMemcpyDtoH_v2, ct.byref(values), src[rank], size)
+                if values[:] != [rank + 1] * len(values):
+                    raise RuntimeError(f"{label} changed source on rank {rank}")
+    print("Native releasing ranks", flush=True)
     for rank in ranks:
         call(cu.cuCtxSetCurrent, contexts[rank])
         call(nccl.ncclCommDestroy, ct.c_void_p(comms[rank]))
-        call(cu.cuMemFree_v2, buffers[rank])
+        if not inplace:
+            call(cu.cuMemFree_v2, dst[rank])
+        call(cu.cuMemFree_v2, src[rank])
         call(cu.cuStreamDestroy_v2, streams[rank])
-        call(cu.cuDevicePrimaryCtxRelease, rank)
-    print("PASS native", flush=True)
+        call(cu.cuDevicePrimaryCtxRelease, devices[rank])
+    print(f"PASS native {layout}", flush=True)
 
 
 def paths():
@@ -88,7 +123,7 @@ def prove(log, mode):
 
 
 def run(case, mode, timeout):
-    command = ([sys.executable, "-u", __file__, "--native-child"] if case == "native"
+    command = ([sys.executable, "-u", __file__, "--native-child", case] if case in ("native", "inplace")
                else [str(ROOT / "NcclProbe"), case])
     print(f"START {mode} {case}", flush=True)
     begin = time.monotonic()
@@ -115,24 +150,29 @@ def main():
     parser.add_argument("--mode", choices=("direct", "shm", "both"), default="direct")
     parser.add_argument("--case", choices=("native", "collectives", "kimi", "all"), default="all")
     parser.add_argument("--timeout", type=int, default=45, help="Maximum seconds per isolated process")
-    parser.add_argument("--native-child", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--native-child", choices=("native", "inplace"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.native_child:
-        native()
+        native(args.native_child == "inplace")
         return 0
     if args.timeout < 1:
         parser.error("Timeout must be positive.")
-    subprocess.run(["nvidia-smi", "--query-gpu=index,name,driver_version,memory.free", "--format=csv"], timeout=10, check=True)
+    subprocess.run(["nvidia-smi", "--query-gpu=index,pci.bus_id,name,driver_version,memory.free", "--format=csv"],
+                   timeout=10, check=True)
     subprocess.run(["nvidia-smi", "topo", "-m"], timeout=10, check=False)
     ok = True
     for mode in ("direct", "shm") if args.mode == "both" else [args.mode]:
-        if args.case != "all":
+        if args.case in ("collectives", "kimi"):
             ok &= run(args.case, mode, args.timeout)
             continue
-        # Always compare the engine and native library. Never load the model on a failed collective route.
+        # Each layout gets a fresh communicator, even if the other process timed out.
         library = run("native", mode, args.timeout)
+        control = run("inplace", mode, args.timeout)
+        if args.case == "native":
+            ok &= library and control
+            continue
         managed = run("collectives", mode, args.timeout)
-        ok &= library and managed and run("kimi", mode, args.timeout)
+        ok &= library and control and managed and run("kimi", mode, args.timeout)
     print("PASS matrix" if ok else "FAIL matrix", flush=True)
     return 0 if ok else 1
 

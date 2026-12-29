@@ -31,12 +31,9 @@ Keep adds retained UNet weights during VAE decode. Both CPU checks refused a 1 M
 
 ## December 28 transport and integration
 
-To distinguish peer failure from managed dispatch, run the [two-device probe](../NcclProbe/README.md).
-
 - [A40 setup and Kimi rank loading](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/tools/MemoryCampaign/CUDA.md#L245-L276). Communicator creation alone missed a first-exchange hang.
 - [Nine synthetic transport checks](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/tools/MemoryCampaign/CUDA.md#L277-L303) passed. Direct probe timeouts fell back to host staging
-  after rank aborts. `NCCL_P2P_DISABLE=1` was a per-process shared-memory control. Healthy direct links, eight ranks and
-  production-scale models remain unverified.
+  after rank aborts. `NCCL_P2P_DISABLE=1` was a per-process shared-memory control.
 - [Core at `2bb807c13`](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/tools/MemoryCampaign/CUDA.md#L305-L313) reported 136 passes, 26 failures and 42 skips on two A40s.
   CUDA 13 with cuDNN 9.21.0.82 passed all 29 convolution and prefix cases on one A40. That retry covered two classes only.
 
@@ -87,3 +84,15 @@ The lowest individual frame SSIM was 0.99999381 using a 7 × 7 uniform window, s
 [Streamed tail lifetime](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/tools/MemoryCampaign/CUDA.md#L376-L391) at `bad9d1849` matched all nine `b35a130bc` RGB frames in both runs
 (SHA-256 `7917e543e1275ffffdb12283bb023194b7d010b52ba4c3e398351615209efbf0`). Mean SSIM against `f0f702850` was
 0.99999609 each time. This isolated the released VAE decoder.
+
+## December 29 NCCL on two H100s
+
+The [two-device probe](../NcclProbe/README.md) at `7b3a4b285` passed all six cases on Linux x64 with
+two H100 80 GB GPUs (NV18), driver 595.112.07 and NCCL 2.27.3+cuda12.9. Each process logged both
+directions over P2P in the direct run and SHM with `NCCL_P2P_DISABLE=1`. Hartsy selected NCCL in both runs.
+
+An independent rerun of the expanded probe passed eight cases with the same hardware and software versions.
+CUDA ordinals 0 and 1 mapped to PCI buses 18 and 3A. Both in-place and out-of-place native AllReduce
+returned the expected values for 1 and 16 floats in both modes. Hartsy passed AllGather, AllReduce
+and variable-length AllToAll. Synthetic sharded Kimi BF16/MXFP4 logits matched the CPU within 0.001.
+The earlier A40 PCIe timeout remains unexplained. Eight ranks and production-scale checkpoints remain unverified.

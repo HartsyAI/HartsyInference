@@ -22,11 +22,17 @@ python3 -u check.py --mode both
 P2P in child processes only and requires shared memory. `both` runs both checks and fails if either fails.
 Missing channel evidence, mixed links and Hartsy host staging all fail. Choose visible devices before launch
 and keep the same ordinals for every case. Each child has a 45-second limit, adjustable with `--timeout`.
+For a cold start, allow `--timeout 90`. On larger hosts, select a pair with `CUDA_VISIBLE_DEVICES` and
+match the logged CUDA bus IDs to the `nvidia-smi` topology. Only visible ordinals 0 and 1 participate.
 
-Use `--case native` for an independent blocking one- and 16-float AllReduce with ordinary driver allocations.
+Use `--case native` for two independent blocking AllReduce processes with ordinary driver allocations.
+Each reduces 1 and 16 floats. The first uses separate source and destination buffers like Hartsy and
+checks the source stays unchanged. The second reduces in place. Logs identify the last operation
+entered, including group submission, per-rank stream synchronization and readback.
 The `collectives` case runs the existing Hartsy gather, reduction and variable-length all-to-all assertions.
 The `kimi` case checks synthetic sharded BF16 and MXFP4 inference against CPU logits within 0.001.
-The default runs both transport tests first and exercises Kimi only after both pass.
+For each transport, the default runs both native processes and Hartsy collectives even if one fails.
+It runs Kimi only after all three pass. With `--mode both`, at most eight child processes run sequentially.
 
 If both native and managed P2P fail while shared memory succeeds, investigate that host's peer route
 and NCCL installation. If native passes and managed fails, compare stream, allocator and grouped submission
