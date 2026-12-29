@@ -92,6 +92,13 @@ The original head-major attention call did not admit CUDA LSE. The shared sequen
 attention call returns token-major output and head-major LSE, so only the small per-head
 sink factors need transposition.
 
+CudaContinuous with the parallel ConvRot decoder ran one uninterrupted forward in 3 min 9 s.
+Relative L2 peaked at 5.89914% on block 37, with 4.50595% final residual, 4.20547% video and
+2.16054% audio. Video and audio maximum absolute errors were 0.06843 and 0.13008. Limits
+were unchanged. The sampled gate/up and down tensors for expert 255 in head 15 of all 36
+routed blocks still matched all 72 PyTorch BF16 hashes. Replay and continuous timings cover
+different expert placements and cannot isolate decoder speedup.
+
 ThreeTiersMatchReference used a physical RTX 3060 and the single file on an NVMe SSD,
 layer 2 head 15. Both passes selected the same 15 distinct experts as PyTorch.
 One expert fit on CUDA, two in the host cache. The cold pass ran 16 pairs on the host.
