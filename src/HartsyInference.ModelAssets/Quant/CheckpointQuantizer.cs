@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.RegularExpressions;
+using Hartsy.ModelSpec;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
@@ -507,9 +508,9 @@ public static class CheckpointQuantizer
         }
         if (metadata.Count > 0)
         {
-            if (metadata.TryGetValue("modelspec.title", out string? title))
+            if (metadata.TryGetValue(MetadataKeys.Title, out string? title))
             {
-                metadata["modelspec.title"] = $"{WithoutPrecision(title)} ({label})";
+                metadata[MetadataKeys.Title] = $"{WithoutPrecision(title)} ({label})";
             }
             // The copy's own provenance: its label, the writer, the date, and the input it was made from. What the input
             // recorded about its own source moves to hartsy.parent_*, so the chain back to the checkpoint survives.
@@ -524,7 +525,7 @@ public static class CheckpointQuantizer
             metadata["hartsy.converter"] = "HartsyInference.CheckpointQuantizer";
             metadata["hartsy.precision"] = label;
             metadata["hartsy.quant"] = label;
-            metadata["modelspec.date"] = DateTime.UtcNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            metadata[MetadataKeys.Date] = DateTime.UtcNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         }
         return metadata;
     }

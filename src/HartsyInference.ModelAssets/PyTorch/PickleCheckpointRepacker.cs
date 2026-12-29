@@ -1,3 +1,4 @@
+using Hartsy.ModelSpec;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -67,11 +68,11 @@ public static class PickleCheckpointRepacker
         {
             Directory.CreateDirectory(outputDir);
         }
-        if (metadata is not null && metadata.TryGetValue("modelspec.hash_sha256", out string? hashSlot) && string.IsNullOrEmpty(hashSlot))
+        if (metadata is not null && metadata.TryGetValue(MetadataKeys.Sha256, out string? hashSlot) && string.IsNullOrEmpty(hashSlot))
         {
             Dictionary<string, string> filled = new(metadata, StringComparer.Ordinal)
             {
-                ["modelspec.hash_sha256"] = "0x" + SafeTensorsWriter.ComputeTensorDataSha256(keep),
+                [MetadataKeys.Sha256] = "0x" + SafeTensorsWriter.ComputeTensorDataSha256(keep),
             };
             metadata = filled;
         }

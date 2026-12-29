@@ -42,6 +42,7 @@ import os
 import shutil
 import struct
 import sys
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 IDENTITY_PATH = os.path.join(HERE, "audiolab_identity.json")
@@ -207,6 +208,41 @@ def sidecar_path(path):
     return os.path.splitext(path)[0] + ".swarm.json"
 
 
+def unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate sidecar field")
+        obj[key] = value
+    return obj
+
+
+def write_sidecar(path, info, header, tensor_hash):
+    # Keep sidecar overrides separate from the header. A malformed sidecar must survive a failed restamp.
+    fields = dict(header or {})
+    if os.path.lexists(path):
+        with open(path, encoding="utf-8-sig") as src:
+            existing = json.load(src, object_pairs_hook=unique_object)
+        if not isinstance(existing, dict):
+            raise ValueError("expected a sidecar object")
+        fields.update(existing)
+    for key in ("hartsy.model_id", "hartsy.alias_of", "modelspec.resolution"):
+        fields.pop(key, None)
+    updated = build_metadata(info, fields, tensor_hash)
+    payload = json.dumps(updated, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    name = path + "." + uuid.uuid4().hex + ".tmp"
+    tmp = open(name, "x", encoding="utf-8")
+    try:
+        with tmp as out:
+            if os.path.exists(path):
+                shutil.copymode(path, name)
+            out.write(payload)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", required=True, help="staged artifact tree root")
@@ -230,7 +266,7 @@ def main():
             if not name.endswith((".safetensors", ".sft", ".onnx", ".gguf")):
                 continue
             full = os.path.join(dirpath, name)
-            rel = os.path.relpath(full, root)
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
             if args.only and not rel.startswith(args.only):
                 continue
             info = classify(rel, families)
@@ -276,13 +312,11 @@ def main():
                 if not args.sidecar_only:
                     print(f"[skipped] {rel}: no safetensors header to stamp; re-run with --sidecar-only")
                     continue
-            meta = build_metadata(info, existing, tensor_hash)
             if args.sidecar_only:
-                with open(sidecar_path(full), "w", encoding="utf-8") as f:
-                    json.dump(meta, f, indent=2, sort_keys=True)
-                    f.write("\n")
+                write_sidecar(sidecar_path(full), info, existing, tensor_hash)
                 print(f"[sidecar] {label}")
             else:
+                meta = build_metadata(info, existing, tensor_hash)
                 rewrite_with_metadata(full, meta, keep_backup=args.keep_backup)
                 print(f"[stamped] {label}")
         except Exception as exc:  # noqa: BLE001 - one bad artifact must not abort the run
