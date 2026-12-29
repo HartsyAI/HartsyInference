@@ -97,6 +97,12 @@ export function validateReceipt(receipt, pr) {
 export const context = 'generation-evidence-reviewed';
 const reviewedAgainst = base => 'Outputs reviewed against ' + base;
 
+// GitHub may still report a PR's previous base SHA after main advances. Always bind approvals to the live ref.
+export function withLiveBase(pr, main) {
+  requireValue(matches(main, commit), 'current main revision');
+  return {...pr, base: {...pr.base, sha: main}};
+}
+
 // A delayed event for an old head must never clear a later successful review against the current main.
 export function needsReview(status, base) {
   return status?.context !== context || status.state !== 'success' || status.description !== reviewedAgainst(base);

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {context, measuredCount, needsReview, review, validateReceipt} from './receipt.mjs';
+import {context, measuredCount, needsReview, review, validateReceipt, withLiveBase} from './receipt.mjs';
 
 const baseline = 'a'.repeat(40), candidate = 'b'.repeat(40);
 const pr = {state: 'open', base: {ref: 'main', sha: baseline}, head: {sha: candidate}};
@@ -148,4 +148,16 @@ test('a concurrent main advance cannot leave a late success in place', () => {
   };
   assert.throws(() => review(pr, 'true', JSON.stringify(fixture()), () => latest, publish, () => {}), /PR commits/);
   assert.deepEqual(states, [[candidate, 'pending'], [candidate, 'success'], [candidate, 'failure']]);
+});
+
+test('stale PR metadata cannot preserve an approval after the actual main ref moves', () => {
+  const states = [];
+  const publish = (sha, state, description) => states.push({sha, state, description, context});
+  const receipt = JSON.stringify(fixture());
+  review(pr, 'true', receipt, () => withLiveBase(pr, baseline), publish, () => {});
+  const latest = withLiveBase(pr, 'c'.repeat(40));
+  assert.equal(needsReview(states.at(-1), latest.base.sha), true);
+  assert.throws(() => review(latest, 'true', receipt, () => latest, publish, () => {}), /PR commits/);
+  assert.equal(states.at(-1).state, 'failure');
+  assert.throws(() => withLiveBase(pr, undefined));
 });

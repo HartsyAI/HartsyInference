@@ -2,7 +2,7 @@
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {appendFileSync, readFileSync, writeFileSync} from 'node:fs';
-import {context, needsReview, review} from './receipt.mjs';
+import {context, needsReview, review, withLiveBase} from './receipt.mjs';
 
 const repository = 'HartsyAI/HartsyInference';
 const {GITHUB_REPOSITORY, GITHUB_REF, GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_RUN_ID, GITHUB_STEP_SUMMARY} = process.env;
@@ -21,7 +21,8 @@ function publish(sha, state, description) {
 
 function pull(number) {
   if (!/^[1-9]\d*$/.test(String(number))) throw new Error('Invalid PR number.');
-  return api('/pulls/' + number);
+  const pr = api('/pulls/' + number);
+  return withLiveBase(pr, api('/git/ref/heads/main').object.sha);
 }
 
 function invalidate(pr) {
