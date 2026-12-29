@@ -21,6 +21,9 @@ public sealed partial class TextService
         {
             long target = checked(mapped.Window + reserve);
             if (readRoom() is not long before || before >= target) return;
+            // The slot becomes available before the next request tokenizes and samples memory.
+            // Leave a margin for that drift only after an actual shortage, within the same trim cap.
+            target = checked(target + (128L << 20));
             long start = Stopwatch.GetTimestamp();
             IReadOnlyList<MappedFileRange> ranges = MappedFilePages.Of(experts);
             long? room = readRoom();
