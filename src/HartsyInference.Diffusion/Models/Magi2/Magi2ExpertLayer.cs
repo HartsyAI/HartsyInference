@@ -66,7 +66,8 @@ internal sealed class Magi2ExpertLayer
         backend.Mul(output, output, up);
     }
 
-    private static void RoundInPlace(IBackend backend, Tensor tensor)
+    /// <summary>Round F32 activations at a BF16 projection boundary.</summary>
+    internal static void RoundInPlace(IBackend backend, Tensor tensor)
     {
         using Tensor rounded = new(tensor.Shape, DType.BF16);
         backend.CastToBf16(rounded, tensor);

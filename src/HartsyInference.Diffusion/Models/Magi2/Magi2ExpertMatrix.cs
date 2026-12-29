@@ -15,8 +15,8 @@ internal sealed class Magi2ExpertMatrix
     internal const int ExpertsPerHead = 256;
 
     internal const int Slots = HeadCount * ExpertsPerHead;
-    private const int ScaleGroup = 16;
-    private const int RotationGroup = 256;
+    internal const int ScaleGroup = 16;
+    internal const int RotationGroup = 256;
     /// <summary>Width of a routed token after the split projection.</summary>
     internal const int HeadWidth = 8192 / HeadCount;
 
@@ -116,7 +116,8 @@ internal sealed class Magi2ExpertMatrix
             : new Magi2ExpertMatrix(source, key, rows, columns, DType.BF16);
     }
 
-    private static void Require(ShardedSafeTensorSet source, string key, TensorShape shape, DType dtype)
+    /// <summary>Check the exact shape and storage type before reading a projection.</summary>
+    internal static void Require(ShardedSafeTensorSet source, string key, TensorShape shape, DType dtype)
     {
         if (!source.Inventory.TryGetValue(key, out TensorLocation? location))
             throw new InvalidDataException($"Missing MAGI-2 expert tensor '{key}' in {source.Source}.");
@@ -124,7 +125,8 @@ internal sealed class Magi2ExpertMatrix
             throw new InvalidDataException($"Expected '{key}' {shape} {dtype}, found {location.Shape} {location.DType}.");
     }
 
-    private static void ValidateDescriptor(ShardedSafeTensorSet source, string key)
+    /// <summary>Validate the published W4A8 descriptor for a dense matrix or a routed bank.</summary>
+    internal static void ValidateDescriptor(ShardedSafeTensorSet source, string key, bool bank = true)
     {
         if (!source.Inventory.TryGetValue(key, out TensorLocation? info) || info.DType != DType.U8 ||
             info.Shape.Rank != 1 || info.ByteLength is <= 0 or > 4096)
@@ -138,7 +140,7 @@ internal sealed class Magi2ExpertMatrix
             JsonElement root = json.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("format", out JsonElement format) ||
                 format.ValueKind != JsonValueKind.String || !format.ValueEquals(W4A8ConvRotCodec.Format) ||
-                !Matches(root, "group_size", ScaleGroup) || !Matches(root, "num_experts", Slots) ||
+                !Matches(root, "group_size", ScaleGroup) || (bank ? !Matches(root, "num_experts", Slots) : root.TryGetProperty("num_experts", out _)) ||
                 !Matches(root, "convrot_groupsize", RotationGroup) ||
                 (root.TryGetProperty("convrot", out JsonElement enabled) && enabled.ValueKind != JsonValueKind.True))
                 throw new InvalidDataException($"Unsupported MAGI-2 quantization in '{key}'.");
