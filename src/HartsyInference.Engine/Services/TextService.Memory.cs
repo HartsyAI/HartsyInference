@@ -150,11 +150,11 @@ public sealed partial class TextService
         {
             cancel.ThrowIfCancellationRequested();
             List<MemoryClaim> claims = [];
-            TextPlacement run = Qwen4RunContext(slot, ssm, model, qwen4, request, preview: false, claims);
+            TextPlacement run = Qwen4RunContext(slot, ssm, model, qwen4, request, preview: false, claims, cancel: cancel);
             if (!run.Feasible) throw new HartsyInferenceException(run.Reason);
             model.Trunk.HostExpertMissesOnly = request.Memory?.ConstrainsVram == true || qwen4.Qwen4MappedRun is not null;
             if (HasQwen4Copies(qwen4)) return ReserveQwen4Copies(slot, qwen4, request.Memory, claims, cancel);
-            return claims.Count == 0 ? null : MemoryReservation.Acquire(claims, cancel);
+            return claims.Count == 0 ? null : ReserveQwen4Run(slot, qwen4, run, claims, cancel);
         }
         TextPlacement? plan = HybridRunPlan(slot, request) ?? TransformerRunPlan(slot, request);
         if (plan is null) return null;

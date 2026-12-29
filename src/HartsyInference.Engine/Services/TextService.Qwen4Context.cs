@@ -219,7 +219,8 @@ public sealed partial class TextService
     }
 
     private static TextPlacement Qwen4RunContext(TextDeviceSlot slot, SsmLanguageModel ssm, Qwen4SsmModel model,
-        TextPlacement loaded, TextRequest request, bool preview, List<MemoryClaim> claims, bool requireLive = false)
+        TextPlacement loaded, TextRequest request, bool preview, List<MemoryClaim> claims, bool requireLive = false,
+        CancellationToken cancel = default)
     {
         if (loaded.Mode == TextPlacementMode.Cpu) return loaded;
         if (loaded.Qwen4MappedRun.HasValue && (!EngineKnobs.Qwen4DeviceNgramRows.Value || request.SpeculativeDecode == true))
@@ -271,33 +272,61 @@ public sealed partial class TextService
         long reserve = request.Memory?.VramReserveBytes ?? 0;
         long? commit = HostMemoryInfo.AvailableCommitBytes();
         long? host = run.Qwen4MappedRun.HasValue ? HostMemoryInfo.LoadRoomBytes() : null;
-        TextPlacement Assess(long discardable = 0) => CheckQwen4Window(
-            discardable > 0 ? ForecastQwen4Reset(run, stages[0], reserve, room[0], commit, discardable)
-                : ForecastQwen4Run(run, stages, reserve, MemoryReservation.Available("commit", commit)),
+        TextPlacement CheckWindow(TextPlacement forecast) => CheckQwen4Window(forecast,
             MemoryReservation.Available("host", host), request.Memory?.RamReserveBytes ?? 0, OperatingSystem.IsWindows());
+        TextPlacement Assess() => CheckWindow(ForecastQwen4Run(run, stages, reserve, MemoryReservation.Available("commit", commit)));
 
         TextPlacement result = Assess();
         bool shortCommit = result.CommitAvailableBytes is long remaining && result.CommitBytes > remaining;
         if (!result.Feasible && run.Qwen4MappedRun.HasValue && stages.Count == 1 && stages[0].Available is long available
             && (shortCommit || result.DeviceBudgets![0].RequiredBytes > available))
         {
-            // A different chat starts from an empty state. Forecast the release without touching the slot.
-            // Only execution may drop the old state, and it must claim against a fresh reading afterwards.
+            // Price a discarded prefix first. Only evict idle experts if the reset alone cannot cover prefill.
             long discardable = model.DiscardableContextBytes(prompt, key);
+            TextPlacement candidate = discardable > 0
+                ? CheckWindow(ForecastQwen4Reset(run, stages[0], reserve, room[0], commit, discardable)) : result;
+            IBackend backend = slot.Placement?.Stages[0].Backend ?? slot.Backend!;
+            ExpertCacheBase? trim = null;
+            if (!candidate.Feasible && loaded.DeviceBudgets is { Count: 1 } && slot.ExpertOffloads.Count == 1
+                && backend.StreamingCache is not null)
+            {
+                ExpertCacheBase cache = slot.ExpertOffloads[0].CacheBase;
+                ExpertCacheStats stats = cache.Stats;
+                if (Qwen4TrimBudget(candidate, request.Memory, EngineKnobs.Qwen4ExpertCacheMb.Value,
+                    stats.BudgetBytes, stats.PinnedBytes) is long target)
+                {
+                    Qwen4StageUsage stage = discardable > 0 ? stages[0] with { Held = 0 } : stages[0];
+                    candidate = CheckWindow(ForecastQwen4Trim(run, stage, reserve, checked(room[0] + discardable),
+                        checked(commit + discardable), stats.ResidentBytes, target));
+                    trim = cache;
+                }
+            }
+            if (preview || !candidate.Feasible) return candidate;
+            cancel.ThrowIfCancellationRequested();
             if (discardable > 0)
             {
-                TextPlacement afterReset = Assess(discardable);
-                if (preview || !afterReset.Feasible) return afterReset;
                 model.ResetState();
-                IBackend backend = slot.Placement?.Stages[0].Backend ?? slot.Backend!;
-                if (shortCommit) backend.TrimMemoryPool();
-                else backend.Sync();
-                room[0] = LiveDeviceRoom(backend);
-                stages[0] = stages[0] with { Held = 0, Available = MemoryReservation.Available(run.Devices[0], room[0]) };
-                commit = HostMemoryInfo.AvailableCommitBytes();
-                host = HostMemoryInfo.LoadRoomBytes();
-                result = Assess();
+                stages[0] = stages[0] with { Held = 0 };
             }
+            long released = 0;
+            if (trim is not null)
+            {
+                released = trim.Trim(candidate.ExpertBudgetBytes);
+                backend.StreamingCache!.DrainAndReleasePool();
+                if (trim.ResidentBytes > candidate.ExpertBudgetBytes) return result;
+                stages[0] = stages[0] with { ExpertGrowth = candidate.ExpertBudgetBytes - trim.ResidentBytes };
+                run = WithQwen4Cache(run, candidate.ExpertBudgetBytes);
+            }
+            else if (shortCommit) backend.TrimMemoryPool();
+            else backend.Sync();
+            // Re-measure the real release, including pool and whole-expert rounding, before the atomic claim.
+            room[0] = LiveDeviceRoom(backend);
+            stages[0] = stages[0] with { Available = MemoryReservation.Available(run.Devices[0], room[0]) };
+            commit = HostMemoryInfo.AvailableCommitBytes();
+            host = HostMemoryInfo.LoadRoomBytes();
+            result = Assess();
+            if (result.Feasible && trim is not null)
+                result = result with { Reason = $"{result.Reason} Evicted {MemoryReservation.Size(released)} of resident experts." };
         }
         if (result.Feasible)
         {
