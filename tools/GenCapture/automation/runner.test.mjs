@@ -3,7 +3,8 @@ import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import {compareRunner, hash} from './runner-local.mjs';
+import {compareRunner} from './runner-local.mjs';
+import {hash} from './validation.mjs';
 import {validateReceipt} from './receipt.mjs';
 
 const baseline = 'a'.repeat(40), candidate = 'b'.repeat(40);

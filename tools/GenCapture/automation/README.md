@@ -29,6 +29,11 @@ the same digest of the file setting and CLI arguments, including `--set` overrid
 comparison ignores launcher and build paths, output paths and the teacher-forcing argument.
 Keep other paths and argument order identical across runs.
 
+GenCapture records an empty kernel inventory on CPU and the device kernel filenames and
+hashes on CUDA or Vulkan. The receipt hashes the sorted filename and hash pairs. Repeated
+runs of each revision must use the same inventory. A candidate may intentionally ship
+different kernels from main. Review the changed artifacts alongside the outputs.
+
 For text, include a nonempty decoded `reply.txt` alongside the TSV in **every** manifest.
 Include the `text` command and its `--scores-out` option.
 The receipt records the command hash and whether it supplied `--teacher-force`. Generate

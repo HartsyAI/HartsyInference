@@ -3,7 +3,8 @@ import {spawnSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
 import {commandSettings, validateReceipt} from './receipt.mjs';
-import {compareRunner, hash} from './runner-local.mjs';
+import {compareRunner} from './runner-local.mjs';
+import {hash, kernelDigest} from './validation.mjs';
 
 const [, , planPath, comparator] = process.argv;
 if (!planPath) throw new Error('Usage: node create.mjs PLAN.json [PATH_TO_HARTSY_GENCAPTURE]');
@@ -29,6 +30,7 @@ function capture(arm) {
   const commandSettingsSha256 = hash(JSON.stringify([settingsSha256, settings]));
   const {wallMs, peakRamBytes, peakVramBytes} = arm;
   return {commit, recordedUtc, backend, backendKind, device, settingsSha256, modelSha256, inputsSha256,
+    kernelsSha256: kernelDigest(manifest.kernelHashes),
     generatedSha256: fileHashes[generated], generatedBytes: output.length, decode, commandSha256: hash(command), commandSettingsSha256,
     manifestSha256, outputSha256: fileHashes[required], wallMs, peakRamBytes, peakVramBytes};
 }

@@ -1,11 +1,8 @@
 // Only the operator runs this module. File names come from the fixed endpoint contract.
-import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
 import {runnerSummary} from './runner.mjs';
-import {positive, requireValue} from './validation.mjs';
-
-export const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+import {hash, positive, requireValue} from './validation.mjs';
 
 function cancellation(bytes, commit, d, values) {
   const r = JSON.parse(bytes);

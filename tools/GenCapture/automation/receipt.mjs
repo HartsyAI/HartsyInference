@@ -1,7 +1,8 @@
 // This module receives bounded JSON only. It never reads a PR checkout, runs candidate code or opens a supplied path.
-import {requireValue, digest, label, matches, positive} from './validation.mjs';
+import {requireValue, digest, kernelDigest, label, matches, positive} from './validation.mjs';
 import {runnerIdentity} from './runner.mjs';
 const commit = /^[0-9a-f]{40}$/;
+const noKernels = kernelDigest({});
 
 // Discard only the launcher, build path and per-run capture paths. Keep every generation setting, in order.
 export function commandSettings(args, backend, required, manifest) {
@@ -121,6 +122,13 @@ export function validateReceipt(receipt, pr, seen = new Set()) {
       requireValue(matches(arm.commandSha256, digest) && matches(arm.commandSettingsSha256, digest), 'command or CLI settings');
       requireValue(matches(arm.outputSha256, digest) && matches(arm.manifestSha256, digest), 'output or manifest digest');
       requireValue(positive(arm.generatedBytes) && matches(arm.generatedSha256, digest), 'generated output');
+      if (!runner) {
+        // A kernel PR may change artifacts across revisions. Every repeat of each revision must use the same set.
+        const kernels = arm.kernelsSha256;
+        requireValue(matches(kernels, digest) && (kernels === noKernels) === (arm.backendKind === 'cpu')
+          && (!builds.has(name) || builds.get(name) === kernels), 'stable kernel inventory for ' + name);
+        builds.set(name, kernels);
+      }
       let comparison;
       if (runner) {
         comparison = runnerIdentity(receipt, pair, name, builds, seen);

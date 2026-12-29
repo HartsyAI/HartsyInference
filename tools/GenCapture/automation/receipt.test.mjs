@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {commandSettings, context, measuredCount, needsReview, review, validateReceipt, withLiveBase} from './receipt.mjs';
+import {hash, kernelDigest} from './validation.mjs';
 
 const baseline = 'a'.repeat(40), candidate = 'b'.repeat(40);
 const pr = {state: 'open', base: {ref: 'main', sha: baseline}, head: {sha: candidate}, files: ['path.cs']};
@@ -11,6 +12,7 @@ function fixture() {
   const arm = (commit, n) => ({
     commit, recordedUtc: new Date(1750000000000 + n * 1000).toISOString(), modelSha256, inputsSha256,
     backend: 'cpu', backendKind: 'cpu', device: 'CPU', settingsSha256: null, commandSettingsSha256: 'd'.repeat(64),
+    kernelsSha256: kernelDigest({}),
     outputSha256: 'f'.repeat(64), manifestSha256: String(n).repeat(64),
     generatedSha256: 'e'.repeat(64), generatedBytes: 24, commandSha256: 'c'.repeat(64),
     decode: n === 2 ? 'teacher' : 'free',
@@ -164,10 +166,33 @@ test('fail closed on absent, stale, duplicated or inconsistent evidence', () => 
   }
 });
 
+test('kernel filenames and hashes must repeat within each CLI revision, including the second candidate', () => {
+  const receipt = fixture();
+  validateReceipt(receipt, pr);
+  assert.equal(kernelDigest({}), hash('[]'));
+  const a = {'z.ptx': hash('z'), 'a.ptx': hash('a')};
+  const b = {...a, 'a.ptx': hash('replacement')};
+  assert.equal(kernelDigest(a), kernelDigest({'a.ptx': a['a.ptx'].toUpperCase(), 'z.ptx': a['z.ptx']}));
+  for (const invalid of [null, [], {'a.ptx': null}, {'': hash('data')}, {'a.ptx': 'bad'}])
+    assert.throws(() => kernelDigest(invalid));
+  for (const pair of receipt.pairs) {
+    for (const arm of [pair.baseline, pair.candidate])
+      Object.assign(arm, {backend: 'cuda', backendKind: 'cuda', device: 'GPU', peakVramBytes: 1});
+    pair.baseline.kernelsSha256 = kernelDigest(a);
+    pair.candidate.kernelsSha256 = kernelDigest(b);
+  }
+  validateReceipt(receipt, pr);
+  for (const changed of [undefined, kernelDigest({}), kernelDigest(a), kernelDigest({'renamed.ptx': b['a.ptx'], 'z.ptx': b['z.ptx']})]) {
+    receipt.pairs[1].candidate.kernelsSha256 = changed;
+    assert.throws(() => validateReceipt(receipt, pr), /kernel inventory for candidate/);
+  }
+});
+
 test('GPU runs require measured VRAM on every arm', () => {
   const receipt = fixture();
   for (const pair of receipt.pairs)
-    for (const arm of [pair.baseline, pair.candidate]) Object.assign(arm, {backend: 'cuda:1', backendKind: 'cuda', device: 'GPU'});
+    for (const arm of [pair.baseline, pair.candidate])
+      Object.assign(arm, {backend: 'cuda:1', backendKind: 'cuda', device: 'GPU', kernelsSha256: kernelDigest({'a.ptx': hash('a')})});
   assert.throws(() => validateReceipt(receipt, pr));
   for (const pair of receipt.pairs)
     for (const arm of [pair.baseline, pair.candidate]) arm.peakVramBytes = 100;
@@ -217,7 +242,8 @@ test('a device source change needs a matching device workload', () => {
     assert.throws(() => validateReceipt(receipt, pr), /backend coverage/);
     for (const pair of receipt.pairs)
       for (const arm of [pair.baseline, pair.candidate])
-        Object.assign(arm, {backend: backend.toLowerCase() + ':0', backendKind: backend.toLowerCase(), device: 'GPU', peakVramBytes: 12});
+        Object.assign(arm, {backend: backend.toLowerCase() + ':0', backendKind: backend.toLowerCase(), device: 'GPU',
+          peakVramBytes: 12, kernelsSha256: kernelDigest({kernel: hash('artifact')})});
     validateReceipt(receipt, pr);
     receipt.coverage.paths.push('src/HartsyInference.' + (backend === 'Cuda' ? 'Vulkan' : 'Cuda') + '/Kernel');
     assert.throws(() => validateReceipt(receipt, pr), /backend coverage/);
