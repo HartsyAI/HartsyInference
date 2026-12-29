@@ -1,13 +1,15 @@
-using HartsyInference.Engine.Recipes.Video;
-using HartsyInference.Engine.Requests;
 using HartsyInference.Core.Backends.Cpu;
-using HartsyInference.Diffusion.Models.Magi2;
+using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
+using HartsyInference.Diffusion.Models.Magi2;
+using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.Ssm;
 using HartsyInference.ModelAssets.SafeTensors;
-using HartsyInference.Tests;
 using HartsyInference.Tests.Shared;
+using HartsyInference.Tests;
 using HartsyInference.Video.Pipelines;
 using Xunit.Abstractions;
 
@@ -15,6 +17,36 @@ namespace HartsyInference.Engine.Tests.Parity;
 
 public sealed class Magi2GenerationTests(ITestOutputHelper log)
 {
+    [Fact]
+    public void PacksVideoWithoutTouchingPaddingOrAudio()
+    {
+        using CpuBackend cpu = new();
+        IBackend backend = cpu;
+        using Tensor pixels = new(new TensorShape(48, 2), DType.F32);
+        using Tensor rows = new(new TensorShape(3, 64), DType.F32);
+        using Tensor result = new(pixels.Shape, DType.F32);
+        rows.AsSpan<float>().Fill(-1);
+        for (int i = 0; i < 96; i++)
+            pixels.AsSpan<float>()[i] = i;
+        StridedView slots = Magi2Sampler.VideoSlots(2);
+        backend.CopyStrided(rows, pixels, StridedCopySpec.Scatter(slots));
+        Assert.Equal(95f, rows.AsReadOnlySpan<float>()[64 + 47]);
+        Assert.Equal(-1f, rows.AsReadOnlySpan<float>()[48]);
+        Assert.Equal(-1f, rows.AsReadOnlySpan<float>()[128]);
+        backend.CopyStrided(result, rows, StridedCopySpec.Gather(slots));
+        Assert.True(result.AsReadOnlySpan<float>().SequenceEqual(pixels.AsReadOnlySpan<float>()));
+    }
+
+    [Fact]
+    public async Task RejectsIncompatiblePlacementBeforeLoadingWeights()
+    {
+        using InferenceEngine engine = new("cpu");
+        Magi2Request request = new("", "", "", "", "", "Rain", 32, 32, 0.24, 42);
+        await Assert.ThrowsAsync<NotSupportedException>(() => engine.Video.GenerateMagi2Async(request with { Memory = new() { StorageOffload = "off" } }));
+        await Assert.ThrowsAsync<ArgumentException>(() => engine.Video.GenerateMagi2Async(request with { Memory = new() { ExpertCacheVram = "6MiB" } }));
+        await Assert.ThrowsAsync<ArgumentException>(() => engine.Video.GenerateMagi2Async(request with { Width = 17 }));
+    }
+
     [Theory]
     [InlineData(0.24, 2, 11)]
     [InlineData(10, 63, 431)]

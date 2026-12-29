@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
@@ -61,28 +62,24 @@ internal static class Magi2Sampler
         Noise(video, seed, "base_video");
         Noise(audio, seed, "base_audio");
         Magi2Transformer transformer = new(source, packed: true, residency);
+        StridedView slots = VideoSlots(v);
         for (int step = 0; step < steps; step++)
         {
             cancel.ThrowIfCancellationRequested();
             DiTUtils.SinusoidalTimestepEmbedding(videoTime, vs.SigmaAt(step) * 1000, v, 64);
             DiTUtils.SinusoidalTimestepEmbedding(audioTime, audioSchedule.SigmaAt(step) * 1000, a, 64);
-            Span<float> input = rows.AsSpan<float>();
-            ReadOnlySpan<float> pixels = video.AsReadOnlySpan<float>();
-            for (int i = 0; i < v; i++)
-                for (int c = 0; c < 48; c++)
-                    input[i * 64 + c] = pixels[c * v + i];
-            audio.AsReadOnlySpan<float>().CopyTo(input[(v * 64)..]);
+            host.CopyStrided(rows, video, StridedCopySpec.Scatter(slots));
+            audio.AsReadOnlySpan<float>().CopyTo(rows.AsSpan<float>()[(v * 64)..]);
             transformer.Forward(host, prediction, rows, text, coords, types, time, count, cancel, prefetch ? Magi2ExpertLayer.ReadAheadBytes : 0);
-            ReadOnlySpan<float> predicted = prediction.AsReadOnlySpan<float>();
-            Span<float> delta = velocity.AsSpan<float>();
-            for (int i = 0; i < v; i++)
-                for (int c = 0; c < 48; c++)
-                    delta[c * v + i] = predicted[i * 64 + c];
+            host.CopyStrided(velocity, prediction, StridedCopySpec.Gather(slots));
             vs.Step(video, velocity, video, step);
             audioSchedule.Step(audio, audioVelocity, audio, step);
             progress?.Invoke(step + 1);
         }
     }
+
+    // Channel-major video occupies the first 48 lanes of each 64-wide transformer row.
+    internal static StridedView VideoSlots(int tokens) => new([48, tokens], [1, 64]);
 
     private static void Noise(Tensor tensor, long seed, string stream)
     {
