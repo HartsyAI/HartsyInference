@@ -2801,6 +2801,7 @@ public sealed partial class TextService : ITextService, IDisposable
             backend.PreloadWeightGroups(slot.Model.Transformer.EnumerateWeightGroups(preloadRedundantSplits));
         }
         slot.PreloadRedundantWeightSplitsApplied = preloadRedundantSplits;
+        slot.AutomaticProjectionSplits = placement?.Mode == TextPlacementMode.Gpu && AllowsProjectionTrim(request);
         slot.Pipeline = new TextGenerationPipeline(slot.Model.Transformer, slot.Model.Tokenizer, backend, slot.Model.Template);
         slot.PlannedPlacement = placement;
         slot.PlacementRequested = placement is null ? null : request.Placement;
@@ -3699,6 +3700,7 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.SsmModel = null;
         slot.CacheWeightCastsApplied = null;
         slot.PreloadRedundantWeightSplitsApplied = null;
+        slot.AutomaticProjectionSplits = false;
         slot.LoggedSettingMismatches.Clear();
         bool hadModel = slot.LoadedPath is not null;
         slot.LoadedPath = null;

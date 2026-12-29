@@ -1,6 +1,8 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
@@ -33,7 +35,8 @@ public sealed partial class TextService
     }
 
     /// <summary>The active fixed-cache pipeline can serve a different context from the request that loaded its weights.</summary>
-    private static TextPlacement? TransformerRunPlan(TextDeviceSlot slot, TextRequest request, bool preview = false)
+    private TextPlacement? TransformerRunPlan(TextDeviceSlot slot, TextRequest request, bool preview = false,
+        CancellationToken cancel = default)
     {
         if (slot.PlannedPlacement is not { Transformer: not null } loaded || slot.Model is not { } model || slot.Backend is null)
             return null;
@@ -69,22 +72,111 @@ public sealed partial class TextService
                 EngineKnobs.PrefixCacheHeadroomTokens.Value, EngineKnobs.PrefixCacheMaxBytes.Value, vision);
         long?[] free = new long?[loaded.Devices.Count];
         DeviceMemoryUsage[] usage = new DeviceMemoryUsage[free.Length];
-        for (int i = 0; i < free.Length; i++)
+        void ReadDevice(int i)
         {
-            IBackend backend = slot.Placement?.Stages[i].Backend ?? slot.Backend;
-            usage[i] = backend.GetDeviceMemoryUsage();
-            long physical = MemoryDeviceInventory.ConstrainFree(backend, usage[i].FreeBytes);
-            free[i] = MemoryReservation.Available(loaded.Devices[i], UsableDeviceBytes(usage[i] with { FreeBytes = physical }));
+            IBackend stage = slot.Placement?.Stages[i].Backend ?? slot.Backend;
+            DeviceMemoryUsage live = stage.GetDeviceMemoryUsage();
+            usage[i] = live with { FreeBytes = MemoryDeviceInventory.ConstrainFree(stage, live.FreeBytes) };
+            free[i] = MemoryReservation.Available(loaded.Devices[i], UsableDeviceBytes(usage[i]));
         }
+        for (int i = 0; i < free.Length; i++) ReadDevice(i);
         long growth = 0;
         if (slot.ExpertOffloads.FirstOrDefault()?.CacheBase is { } cache)
             growth = Math.Max(0, cache.BudgetBytes - cache.ResidentBytes);
         long copies = loaded.Mode == TextPlacementMode.Offload && slot.Backend.StreamingCache is CudaStreamingWeightCache streaming
             ? streaming.HostCopyBytesHeld : 0;
-        return ForecastTransformerRun(loaded, request, prompt, EngineKnobs.TextContextTokens.Value, free,
-            MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), growth, slot.RetainedKvBytes,
-            MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()), copies, assumed, usage,
-            EngineKnobs.PrefixCacheHeadroomTokens.Value, EngineKnobs.PrefixCacheMaxBytes.Value);
+        TextPlacement Assess(TextPlacement plan) =>
+            ForecastTransformerRun(plan, request, prompt, EngineKnobs.TextContextTokens.Value, free,
+                MemoryReservation.Available("commit", HostMemoryInfo.AvailableCommitBytes()), growth, slot.RetainedKvBytes,
+                MemoryReservation.Available("host", HostMemoryInfo.LoadRoomBytes()), copies, assumed, usage,
+                EngineKnobs.PrefixCacheHeadroomTokens.Value, EngineKnobs.PrefixCacheMaxBytes.Value);
+
+        TextPlacement result = Assess(loaded);
+        if (!CanTrimProjectionSplits(slot, request, result) || slot.Backend is not CudaBackend backend
+            || backend.DeviceKey != loaded.DeviceKey || DeploymentUses(loaded.DeviceKey)) return result;
+
+        (List<Tensor> splits, long bytes) = ResidentProjectionSplits(model.Transformer.EnumerateWeights, backend.WeightDeviceBytes);
+        DeviceMemoryUsage before = usage[0];
+        if (WithoutProjectionSplits(loaded, before, bytes) is not { } trim) return result;
+        TextPlacement smaller = trim.Plan;
+        usage[0] = trim.Provisional;
+        free[0] = MemoryReservation.Available(loaded.DeviceKey, UsableDeviceBytes(usage[0]));
+        TextPlacement candidate = Assess(smaller);
+        if (!candidate.Feasible) return result;
+        if (preview)
+            return candidate with
+            {
+                ReplaceableDeviceBytes = bytes,
+                Reason = $"{candidate.Reason} Requires releasing {MemoryReservation.Size(bytes)} of redundant GPU projections.",
+            };
+
+        // The caller holds the device gate and slot lock. Only the fresh probe can authorize the run.
+        cancel.ThrowIfCancellationRequested();
+        backend.Sync();
+        cancel.ThrowIfCancellationRequested();
+        backend.FreeWeights(splits);
+        slot.AutomaticProjectionSplits = false;
+        slot.PreloadRedundantWeightSplitsApplied = false;
+        slot.PlannedPlacement = smaller;
+        backend.Sync();
+        ReadDevice(0);
+        long released = Math.Max(0, before.WeightBytes - usage[0].WeightBytes);
+        Logs.Info($"[TextService] Reclaimed {MemoryReservation.Size(released)} from redundant GPU projections on {loaded.DeviceKey}.");
+        return Assess(smaller);
+    }
+
+    /// <summary>Keep explicit preload, placement and retention choices on both the load and the warm request.</summary>
+    internal static bool AllowsProjectionTrim(TextRequest request) =>
+        request.PreloadRedundantWeightSplits is null && request.AlwaysFreeMemory != false
+        && request.Memory is not ({ Retention: "keep" } or { AllowFallback: false } or { SplitMode: not null } or { SplitRatios: not null })
+        && TextPlacementModes.Parse(request.Placement ?? request.Memory?.Mode ?? EngineKnobs.TextPlacement.Value) == TextPlacementMode.Auto;
+
+    /// <summary>Only a live shortfall on an idle, unpinned dense CUDA slot can trigger a release.</summary>
+    internal static bool CanTrimProjectionSplits(TextDeviceSlot slot, TextRequest request, TextPlacement run) =>
+        !run.Feasible && !run.TelemetryMissing && !run.AssumedContext && run.RequiredBytes > run.AvailableBytes
+        && run is { Mode: TextPlacementMode.Gpu, Devices.Count: 1, DeviceBudgets.Count: 1, Stages: null }
+        && run.Transformer is { ExpertWindow.TotalBytes: 0 }
+        && slot.Lock.CurrentCount == 0 && !slot.HasLeases && !slot.KeepUntilUnload && slot.AutomaticProjectionSplits
+        && slot.PreloadRedundantWeightSplitsApplied == true && slot.Scheduler is null && slot.SchedulerPool is null
+        && slot.Placement is null && slot.ExtraStageBackends is null && slot.ExpertOffloads.Count == 0
+        && slot.VisionPath is null && AllowsProjectionTrim(request);
+
+    /// <summary>Use the loader's identity sets. Partial QK and aliases used elsewhere stay in the mandatory set.</summary>
+    internal static (List<Tensor> Weights, long Bytes) ResidentProjectionSplits(Func<bool, IEnumerable<Tensor>> enumerate,
+        Func<Tensor, long> deviceBytes)
+    {
+        HashSet<Tensor> seen = new(enumerate(false), ReferenceEqualityComparer.Instance);
+        List<Tensor> splits = [];
+        long bytes = 0;
+        foreach (Tensor weight in enumerate(true))
+        {
+            if (!seen.Add(weight) || weight.LowRankAdjunct is not null) continue;
+            long resident = deviceBytes(weight);
+            if (resident <= 0 || resident != Tensor.ComputeByteSize(weight.Shape, weight.DType)) continue;
+            splits.Add(weight);
+            bytes = checked(bytes + resident);
+        }
+        return (splits, bytes);
+    }
+
+    /// <summary>Project a release without changing the slot or crediting Windows commit before the live recheck.</summary>
+    internal static (TextPlacement Plan, DeviceMemoryUsage Provisional)? WithoutProjectionSplits(
+        TextPlacement loaded, DeviceMemoryUsage before, long bytes)
+    {
+        if (bytes <= 0 || before.FreeBytes < 0 || bytes > before.WeightBytes || bytes > loaded.RequiredBytes
+            || loaded.DeviceBudgets is not [TextDeviceBudget stage] || loaded.Transformer is not { } profile) return null;
+        long work = profile.StageBytes(loaded, 0, profile.PlannedRows, profile.PlannedPrefill, profile.PlannedRetentionCopyBytes);
+        if (bytes > stage.RequiredBytes - work - stage.ReserveBytes - stage.WeightCastBytes - stage.ExtraCastWorkspaceBytes)
+            return null;
+        TextPlacement smaller = loaded with
+        {
+            RequiredBytes = loaded.RequiredBytes - bytes,
+            DeviceBudgets = [stage with { RequiredBytes = stage.RequiredBytes - bytes }],
+            CommitBytes = loaded.CommitAvailableBytes.HasValue ? Math.Max(0, loaded.CommitBytes - bytes) : loaded.CommitBytes,
+            ReplaceableDeviceBytes = 0,
+            Reason = $"Released {MemoryReservation.Size(bytes)} of redundant GPU projections on {loaded.DeviceKey}.",
+        };
+        return (smaller, before with { FreeBytes = checked(before.FreeBytes + bytes), WeightBytes = before.WeightBytes - bytes });
     }
 
     /// <summary>Assume a fresh cache without checking out a tenant's retained prefix. Existing caches already affect free readings.</summary>
