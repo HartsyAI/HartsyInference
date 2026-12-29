@@ -18,6 +18,21 @@ public sealed class Mistral5WarmReuseTests
     }
 
     [Fact]
+    public void WarmImageNeedsLiveRoomForScratchAndMediaEvenWithoutAPolicyCap()
+    {
+        const long media = 512, scratch = 256;
+        MemoryPolicy policy = new() { RamReserve = "128" };
+        HostMemoryReading exact = new(null, 896, 768);
+
+        Assert.True(TextService.CanReuseMistral5(32, 32, 2048, media, policy));
+        Assert.True(TextService.FitsMistral5Host(exact, scratch + media, policy));
+        Assert.False(TextService.FitsMistral5Host(exact with { AvailableBytes = 895 }, scratch + media, policy));
+        Assert.False(TextService.FitsMistral5Host(exact with { AvailableCommitBytes = 767 }, scratch + media, policy));
+        Assert.False(TextService.FitsMistral5Host(exact with { AnonymousRoomBytes = 895 }, scratch + media, policy));
+        Assert.False(TextService.FitsMistral5Host(default, scratch + media, policy));
+    }
+
+    [Fact]
     public void ReuseIncludesTheReserveAndAcceptsExactContextAndMemoryLimits()
     {
         MemoryPolicy policy = new() { RamLimit = "1024", RamReserve = "128" };

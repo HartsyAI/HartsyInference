@@ -16,9 +16,17 @@ namespace HartsyInference.Engine.Services;
 
 public sealed partial class TextService
 {
+    private static bool FitsMistral5Budget(long workingBytes, MemoryPolicy policy) =>
+        policy.RamLimitBytes is not long cap || checked(workingBytes + (policy.RamReserveBytes ?? 0)) <= cap;
+
     // Adding an image can require mapped projections even when the cached decoder has enough context.
     internal static bool CanReuseMistral5(int needed, int capacity, long workingBytes, long mediaBytes, MemoryPolicy policy) =>
-        needed <= capacity && (policy.RamLimitBytes is not long cap || checked(workingBytes + mediaBytes + (policy.RamReserveBytes ?? 0)) <= cap);
+        needed <= capacity && FitsMistral5Budget(checked(workingBytes + mediaBytes), policy);
+
+    // Reuse charges only the incremental run allocation against live RAM. The full working set counts against the policy.
+    internal static bool FitsMistral5Host(HostMemoryReading room, long bytes, MemoryPolicy policy) =>
+        room.LoadRoom(allowStorage: true) is long free && checked(bytes + (policy.RamReserveBytes ?? 0)) <= free
+        && (room.AvailableCommitBytes is not long commit || bytes <= commit);
 
     private void LoadMistral5(TextDeviceSlot slot, string deviceKey, string path, MemoryPolicy policy, TextRequest request, CancellationToken cancel)
     {
@@ -43,8 +51,12 @@ public sealed partial class TextService
             Mistral5VisionTower? vision = image is null ? null : loaded.VisionTower();
             int needed = Mistral5Positions(request, loaded.Tokenizer, loaded.Template, image, vision);
             long media = image is null ? 0 : loaded.EstimateVisionBytes(image.Width, image.Height);
-            if (CanReuseMistral5(needed, loaded.MaxTokens, loaded.WorkingBytes, media, policy))
+            if (CanReuseMistral5(needed, loaded.MaxTokens, loaded.WorkingBytes, media, policy)
+                && (image is null || FitsMistral5Host(MemoryReservation.SampleHost(_engine.HostMemoryProbe, cancel).Available,
+                    checked(loaded.ScratchBytes + media), policy)))
+            {
                 return;
+            }
         }
 
         IBackend backend = CreateBackendFor("cpu");
@@ -65,10 +77,10 @@ public sealed partial class TextService
             int maxChunk = Math.Min(32, capacity);
             long media = image is null ? 0 : checkpoint.EstimateVisionBytes(image.Width, image.Height);
             long required = checked(checkpoint.EstimateHostBytes(capacity, maxChunk) + media);
-            long free = MemoryReservation.SampleHost(_engine.HostMemoryProbe, cancel).Available.LoadRoom(allowStorage: true)
+            HostMemoryReading room = MemoryReservation.SampleHost(_engine.HostMemoryProbe, cancel).Available;
+            long free = room.LoadRoom(allowStorage: true)
                 ?? throw new NotSupportedException("Mistral 5 preview needs a physical RAM reading for CPU admission.");
-            long limit = Math.Min(policy.RamLimitBytes ?? long.MaxValue, free);
-            if (checked(required + (policy.RamReserveBytes ?? 0)) > limit)
+            if (!FitsMistral5Host(room, required, policy) || !FitsMistral5Budget(required, policy))
             {
                 checkpoint.MapDenseProjections = true;
                 required = checked(checkpoint.EstimateHostBytes(capacity, maxChunk) + media);
@@ -166,7 +178,7 @@ public sealed partial class TextService
     private static void ValidateMistral5Budget(long workingBytes, MemoryPolicy policy)
     {
         long headroom = policy.RamReserveBytes ?? 0;
-        if (policy.RamLimitBytes is long cap && checked(workingBytes + headroom) > cap)
+        if (!FitsMistral5Budget(workingBytes, policy) && policy.RamLimitBytes is long cap)
         {
             string reason = MemoryReservation.LimitReason("Mistral 5 CPU working set and reserve", workingBytes + headroom, cap);
             throw new HartsyInferenceException(reason);
