@@ -8,7 +8,7 @@ using static HartsyInference.Diffusion.Models.Magi2.Magi2Block;
 namespace HartsyInference.Diffusion.Models.Magi2;
 
 /// <summary>One denoising pass on packed token rows. The caller owns the checkpoint and all input and output tensors.</summary>
-internal sealed class Magi2Transformer(ShardedSafeTensorSet source, bool packed)
+internal sealed class Magi2Transformer(ShardedSafeTensorSet source, bool packed, Magi2Residency? residency = null)
 {
     private static readonly RopeFrequencyPlan Frequencies = RopeFrequencyPlan.Create(new RopeSpec
     {
@@ -54,7 +54,7 @@ internal sealed class Magi2Transformer(ShardedSafeTensorSet source, bool packed)
         Magi2ExpertLayer.RoundInPlace(backend, states);
         observe?.Invoke("embedded", states);
         for (int i = 0; i < 40; i++)
-            new Magi2Block(source, i, packed, backend, sizes).Forward(states, scratch, cos, sin, cancel, readAheadBytes, observe);
+            new Magi2Block(source, i, packed, backend, sizes, residency).Forward(states, scratch, cos, sin, cancel, readAheadBytes, observe);
         backend.OffloadActivation(states);
         backend.OffloadActivation(output);
         output.AsSpan<float>().Clear();

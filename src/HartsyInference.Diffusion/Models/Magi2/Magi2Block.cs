@@ -11,7 +11,7 @@ using static HartsyInference.Diffusion.Models.Magi2.Magi2ExpertLayer;
 namespace HartsyInference.Diffusion.Models.Magi2;
 
 /// <summary>One MAGI-2 residual block over sorted, unpadded video, audio and text rows.</summary>
-internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool packed, IBackend backend, int[] sizes)
+internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool packed, IBackend backend, int[] sizes, Magi2Residency? residency)
 {
     internal const int Width = 6144;
     internal const int Streams = 4;
@@ -39,7 +39,7 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
                 using Tensor input = new(x.Shape, DType.BF16);
                 using Tensor output = new(y.Shape, DType.BF16);
                 backend.CastToBf16(input, x);
-                new Magi2MoeLayer(source, layer, packed).Forward(backend, output, input, sizes, cancel, readAheadBytes: readAheadBytes);
+                new Magi2MoeLayer(source, layer, packed).Forward(backend, output, input, sizes, cancel, readAheadBytes: readAheadBytes, residency: residency);
                 backend.CastToF32(y, output);
                 return;
             }

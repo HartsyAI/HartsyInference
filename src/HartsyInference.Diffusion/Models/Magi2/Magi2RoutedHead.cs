@@ -17,6 +17,7 @@ internal sealed class Magi2RoutedHead
     private readonly string _weight;
     private readonly string _bias;
     private readonly int _head;
+    private readonly int _index;
 
     internal Magi2RoutedHead(ShardedSafeTensorSet source, int layer, int head, bool packed, Magi2ExpertLayer? experts = null)
     {
@@ -25,6 +26,7 @@ internal sealed class Magi2RoutedHead
         _source = source;
         _layer = experts ?? new Magi2ExpertLayer(source, layer, packed);
         _head = head;
+        _index = layer;
         string prefix = $"block.layers.{layer}.mlp.moe_mlp.router.";
         _weight = prefix + "weight";
         _bias = prefix + "expert_bias";
@@ -34,7 +36,7 @@ internal sealed class Magi2RoutedHead
 
     /// <summary>Route BF16 rows, run each selected expert once, and combine into BF16 rows.</summary>
     internal void Forward(IBackend backend, Tensor output, Tensor input, CancellationToken cancel = default,
-        Action<int, Tensor>? observeIds = null, TensorReadAhead<Magi2ExpertRead>? reader = null)
+        Action<int, Tensor>? observeIds = null, TensorReadAhead<Magi2ExpertRead>? reader = null, Magi2Residency? residency = null)
     {
         if (input.Shape.Rank != 2 || input.Shape[0] < 1 || input.Shape[1] != Width || output.Shape != input.Shape ||
             input.DType != DType.BF16 || output.DType != DType.BF16)
@@ -58,31 +60,50 @@ internal sealed class Magi2RoutedHead
         backend.OffloadActivation(tokens);
         ReadOnlySpan<int> starts = offsets.AsReadOnlySpan<int>();
         using Tensor results = new(new TensorShape(pairs, Width), DType.F32);
-        for (int expert = 0; expert < Experts; expert++)
+        if (residency is not null)
         {
-            int start = starts[expert];
-            int length = starts[expert + 1] - start;
-            if (length == 0)
-                continue;
-
-            cancel.ThrowIfCancellationRequested();
-            using Tensor indices = tokens.SliceRows(start, length);
-            using Tensor gathered = new(new TensorShape(length, Width), DType.F32);
-            backend.GatherRows(gathered, rows, indices);
-            using Tensor batch = new(gathered.Shape, DType.BF16);
-            backend.CastToBf16(batch, gathered);
-            using Tensor projected = new(batch.Shape, DType.BF16);
-            int next = -1;
-            if (reader is not null)
+            backend.OffloadActivation(ids);
+            residency.Begin(_index, _head, _layer, ids.AsReadOnlySpan<int>());
+        }
+        bool completed = false;
+        try
+        {
+            for (int expert = 0; expert < Experts; expert++)
             {
-                next = expert + 1;
-                while (next < Experts && starts[next] == starts[next + 1])
-                    next++;
+                int start = starts[expert];
+                int length = starts[expert + 1] - start;
+                if (length == 0)
+                    continue;
+
+                cancel.ThrowIfCancellationRequested();
+                using Tensor indices = tokens.SliceRows(start, length);
+                using Tensor gathered = new(new TensorShape(length, Width), DType.F32);
+                backend.GatherRows(gathered, rows, indices);
+                using Tensor batch = new(gathered.Shape, DType.BF16);
+                backend.CastToBf16(batch, gathered);
+                using Tensor projected = new(batch.Shape, DType.BF16);
+                int next = -1;
+                if (reader is not null && residency?.Find(expert) is null)
+                {
+                    next = expert + 1;
+                    while (next < Experts && (starts[next] == starts[next + 1] || residency?.Find(next) is not null))
+                        next++;
+                }
+                IBackend runner = residency?.Runner(expert, backend) ?? backend;
+                if (runner != backend)
+                    backend.OffloadActivation(batch);
+                _layer.Forward(runner, projected, batch, _head, expert, cancel, reader, next == Experts ? -1 : next, residency?.Find(expert));
+                if (runner != backend)
+                    runner.OffloadActivation(projected);
+                using Tensor destination = results.SliceRows(start, length);
+                backend.CastToF32(destination, projected);
+                backend.OffloadActivation(destination);
             }
-            _layer.Forward(backend, projected, batch, _head, expert, cancel, reader, next == Experts ? -1 : next);
-            using Tensor destination = results.SliceRows(start, length);
-            backend.CastToF32(destination, projected);
-            backend.OffloadActivation(destination);
+            completed = true;
+        }
+        finally
+        {
+            residency?.End(completed);
         }
 
         cancel.ThrowIfCancellationRequested();
