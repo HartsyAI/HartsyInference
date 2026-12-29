@@ -74,6 +74,17 @@ public sealed class NcclAllToAllTests
                 rank => rank == 1 && submitting ? NcclApi.InProgress : NcclApi.Success, rank => rank == 0));
         Assert.Contains("rank 1", error.Message);
         Assert.Contains("probe", error.Message);
+        Assert.Contains(submitting ? "NCCL submission" : "CUDA stream completion", error.Message);
+        Assert.Contains("1/2 ranks pending", error.Message);
+    }
+
+    [Fact]
+    public void TimeoutReportsAllStalledStreamsWithoutImplicatingOnlyTheLastRank()
+    {
+        TimeoutException error = Assert.Throws<TimeoutException>(() =>
+            NcclComm.WaitForGroup("AllReduce", 4, TimeSpan.Zero, _ => NcclApi.Success, _ => false));
+        Assert.Contains("4/4 ranks pending", error.Message);
+        Assert.Contains("CUDA stream completion", error.Message);
     }
 
     [Fact]
