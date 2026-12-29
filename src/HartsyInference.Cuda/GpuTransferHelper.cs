@@ -344,7 +344,9 @@ internal static unsafe class GpuTransferHelper
         protected override void FreeDevice(ulong buffer, long bytes)
         {
             CaptureGraphAllocations?.Remove(buffer);
-            if (SynchronousFrees || PersistentBuffers.Remove(buffer))
+            // Retire the tag even during a synchronous sweep. A later pool allocation can reuse this address.
+            bool persistent = PersistentBuffers.Remove(buffer);
+            if (SynchronousFrees || persistent)
             {
                 CudaMemory.Free(buffer);
                 return;
