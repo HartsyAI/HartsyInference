@@ -6,8 +6,8 @@ The original [measurement log](https://github.com/HartsyAI/HartsyInference/blob/
 
 ## December 29 CPU runs
 
-Both runs used the existing checkpoints at engine revision `36bcd9b50`, Linux x64, .NET 10, eight AMD EPYC 7713
-vCPUs and a 64,000,000,000-byte cgroup. Each launched in a fresh process with 61,021 MiB of host room. The runner
+These runs used the existing checkpoints at engine revision `36bcd9b50`, Linux x64, .NET 10, eight AMD EPYC 7713
+vCPUs and a 64,000,000,000-byte cgroup. Each launched in a fresh process with at least 60,900 MiB of host room. The runner
 verified the staged files against SHA-256 digests of the local payloads. The measurements below exclude staging.
 They supplement the December 28 snapshot. They do not alter its counts.
 
@@ -15,6 +15,8 @@ They supplement the December 28 snapshot. They do not alter its counts.
 |---|---|---:|
 | LiveMusic, Magenta RT3 base + SpectroStream | The [two-frame recipe](README.md) completed in 25.980 s under its 28 GiB RAM, 32 GiB commit launch guards and 22 GiB process cap. | 16.98 GiB |
 | Decision, Nemotron NVFP4 | Three different saved requests through `DecideAsync` took 55.498 s cold, then 35.534 and 134.705 s with the same engine. | 22.75 GiB |
+| Text, Nanbeige4.3 3B Q8_0 | Returned the expected five-character city name in 27.857 s. Greedy, thinking off, 96-token ceiling and 40 GiB RAM limit. The earlier short CUDA trials remain separate. | 27.30 GiB |
+| Speech, Haru 4B duplex | Completed in 164.112 s with speak-first, a 24-frame cap and seed 42. The 24 kHz mono PCM16 output had 54,400 samples, with a range of −11,413 to 21,751. Speech content was not graded. | 15.53 GiB |
 
 The Magenta WAV contained 3,840 stereo PCM16 samples per channel at 48 kHz. The first 1,920 samples on each
 channel were silent lookahead. The next 1,920 ranged from −156 to 157 on the left and −184 to 190 on the right.
@@ -23,7 +25,14 @@ This covers the first varying frame. Sustained playback and perceptual quality r
 Nemotron matched the expected choices and input token counts. Maximum absolute differences were 0.000002024
 against `nemotron_decision_reference.json` and 0.000393 against `nemotron_upstream_answers.json` (BF16).
 The respective limits were 0.00001 and 0.001. Immediately after disposal, live mapped bytes returned to zero
-but `NativeBuffer.LiveBytes` measured 7,466,991,616 bytes above the starting value. Teardown needs follow-up.
+but `NativeBuffer.LiveBytes` measured 7,466,991,616 bytes above the starting value.
+
+The [ownership fix](https://github.com/HartsyAI/HartsyInference/pull/2112) reran those three requests with the
+same checkpoint and runtime, substituting the LLM assembly from `b43b8cfec`. Both counters started and ended
+at zero without forced garbage collection. Both runs had 7,090,089,840 mapped bytes and 18,774,835,200 live
+native bytes while loaded. The maximum errors for each request were unchanged. Peak working set was 22.74 GiB.
+The retry used a 16-vCPU EPYC 7713 worker with .NET and OpenMP set to eight threads. The machines differed,
+so the elapsed times are unsuitable for a throughput comparison.
 
 ## Architecture coverage on December 28 UTC
 
