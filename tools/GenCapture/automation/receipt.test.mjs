@@ -12,6 +12,8 @@ function fixture() {
     commit, recordedUtc: new Date(1750000000000 + n * 1000).toISOString(), modelSha256, inputsSha256,
     backend: 'cpu', backendKind: 'cpu', device: 'CPU', settingsSha256: null,
     outputSha256: 'f'.repeat(64), manifestSha256: String(n).repeat(64),
+    generatedSha256: 'e'.repeat(64), generatedBytes: 24, commandSha256: 'c'.repeat(64),
+    decode: n === 2 ? 'teacher' : 'free',
     wallMs: 12, peakRamBytes: 100, peakVramBytes: null,
   });
   const pair = n => ({baseline: arm(baseline, n), candidate: arm(candidate, n + 1), summary});
@@ -23,11 +25,47 @@ test('read counts only from typed, successful numerical comparisons', () => {
   assert.equal(measuredCount('audio.wav', '10 samples, max 0.00 LSB (16-bit)'), 10);
   assert.equal(measuredCount('frame.png', '2x3, max level diff 0, mean 0.0000, 0 of 18 channel values differ'), 18);
   assert.throws(() => measuredCount('frame.png', '2x3, max level diff 0, mean 0.0000, 0 of 17 channel values differ'));
-  assert.equal(measuredCount('x.bin', '3 floats, maxAbs 0.00E+000 maxRel 0.00E+000'), 3);
-  assert.equal(measuredCount('x.safetensors', '2 tensor(s), worst maxAbs 0.00E+000 maxRel 0.00E+000'), 2);
+  assert.throws(() => measuredCount('x.bin', '3 floats, maxAbs 0.00E+000 maxRel 0.00E+000'));
+  assert.throws(() => measuredCount('x.safetensors', '2 tensor(s), worst maxAbs 0.00E+000 maxRel 0.00E+000'));
   for (const invalid of ['SKIP', 'identical bytes', summary.replace('7 tokens', '0 tokens'), summary.replace('mismatches 0', 'mismatches 1'),
     summary.replace('0.00E+000', '1.00E-001'), summary.replace('0.00E+000', 'NaN'), '']) {
     assert.throws(() => measuredCount('text.tsv', invalid));
+  }
+});
+
+test('text needs decoded replies and independent generation on both builds', () => {
+  const receipt = fixture();
+  receipt.pairs[1].candidate.decode = 'teacher';
+  assert.throws(() => validateReceipt(receipt, pr), /independent/);
+  receipt.pairs[1].candidate.decode = 'free';
+  receipt.pairs[0].baseline.decode = 'teacher';
+  assert.throws(() => validateReceipt(receipt, pr), /mode/);
+  for (const key of ['generatedSha256', 'generatedBytes', 'decode', 'commandSha256']) {
+    const missing = fixture();
+    delete missing.pairs[1].baseline[key];
+    assert.throws(() => validateReceipt(missing, pr), key);
+  }
+  const blank = fixture();
+  blank.pairs[0].candidate.generatedBytes = 0;
+  assert.throws(() => validateReceipt(blank, pr));
+});
+
+test('image and audio reports refer to the measured endpoint', () => {
+  for (const [required, summary] of [['frame.png', '2x3, max level diff 0, mean 0.0000, 0 of 18 channel values differ'],
+    ['clip.wav', '10 samples, max 0.00 LSB (16-bit)']]) {
+    const r = fixture();
+    r.required = required;
+    for (const pair of r.pairs) {
+      pair.summary = summary;
+      for (const arm of [pair.baseline, pair.candidate]) {
+        delete arm.decode;
+        delete arm.commandSha256;
+        arm.generatedSha256 = arm.outputSha256;
+      }
+    }
+    validateReceipt(r, pr);
+    r.pairs[0].baseline.generatedSha256 = 'c'.repeat(64);
+    assert.throws(() => validateReceipt(r, pr));
   }
 });
 

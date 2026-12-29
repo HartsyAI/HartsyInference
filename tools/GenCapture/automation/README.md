@@ -1,14 +1,23 @@
 # Reviewing exact generation comparisons
 
 Use the [generation capture procedure](../../../docs/VERIFICATION.md#generation-captures)
-with the strict GenCapture comparator. Record the main and candidate commit IDs, model and
+with the strict GenCapture comparator from [PR #2103](https://github.com/HartsyAI/HartsyInference/pull/2103).
+That version or a later compatible build must be installed first. Record the main and candidate commit IDs, model and
 input SHA-256 values before generation. Build both arms at those revisions. Save logs, commands,
 decoded outputs, measurements and a manifest for each run. Use one prompt and seed for a
 repeatable workload. Alternate baseline and candidate on the same device at least twice.
 
 The receipt checks exact numerical agreement and identical bytes for the required output
 across all runs. A legitimate change to output values needs a different approved comparison
-policy. This workflow has no tolerance override.
+policy, including recovery from an intentional baseline failure. This workflow has no tolerance override.
+
+Choose a generated PNG, WAV or text score TSV as the required output. The comparator also
+checks additional numerical dumps in the capture directories, but a tensor alone is insufficient.
+For text, include a nonempty decoded `reply.txt` alongside the TSV in **every** manifest.
+Save the actual CLI argument array in JSON alongside each directory, for example
+`base1.command` next to `base1/`. Include the `text` command and its `--scores-out` option.
+The receipt records the command hash and whether it supplied `--teacher-force`. Generate
+each baseline and at least one candidate freely. Other candidate runs may use teacher forcing.
 
 ## Local verification
 

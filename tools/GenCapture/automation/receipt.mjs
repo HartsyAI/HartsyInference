@@ -34,8 +34,6 @@ export function measuredCount(required, summary) {
   requireValue(label(required) && label(summary), 'numerical output');
   const patterns = {
     tsv: /^([1-9]\d*) tokens, forced-id mismatches 0, top-id mismatches 0, max \|Δlogprob\| 0[.,]00E\+000 \(tol 0[.,]0E\+000\)$/,
-    bin: /^([1-9]\d*) floats, maxAbs 0[.,]00E\+000 maxRel 0[.,]00E\+000$/,
-    safetensors: /^([1-9]\d*) tensor\(s\), worst maxAbs 0[.,]00E\+000 maxRel 0[.,]00E\+000$/,
     png: /^([1-9]\d*)x([1-9]\d*), max level diff 0, mean 0[.,]0000, 0 of ([1-9]\d*) channel values differ$/,
     wav: /^([1-9]\d*) samples, max 0[.,]00 LSB \(16-bit\)$/,
   };
@@ -59,6 +57,8 @@ export function validateReceipt(receipt, pr) {
   let lastTime = 0n;
   let reference;
   const seen = new Set();
+  const text = receipt.required.toLowerCase().endsWith('.tsv');
+  let freeCandidate = false;
   for (const pair of receipt.pairs) {
     const count = measuredCount(receipt.required, pair?.summary);
     for (const name of ['baseline', 'candidate']) {
@@ -68,6 +68,15 @@ export function validateReceipt(receipt, pr) {
       requireValue(label(arm.backend) && label(arm.device) && ['cpu', 'cuda', 'vulkan'].includes(arm.backendKind), 'backend and device');
       requireValue(arm.settingsSha256 === null || matches(arm.settingsSha256, digest), 'settings digest');
       requireValue(matches(arm.outputSha256, digest) && matches(arm.manifestSha256, digest), 'output or manifest digest');
+      requireValue(positive(arm.generatedBytes) && matches(arm.generatedSha256, digest), 'generated output');
+      if (text) {
+        requireValue(matches(arm.commandSha256, digest) && arm.outputSha256 !== arm.generatedSha256,
+          'text command or distinct decoded reply');
+        requireValue(arm.decode === 'free' || (name === 'candidate' && arm.decode === 'teacher'), 'text decode mode');
+        if (name === 'candidate' && arm.decode === 'free') freeCandidate = true;
+      } else {
+        requireValue(arm.outputSha256 === arm.generatedSha256, 'generated image or audio digest');
+      }
       requireValue(!seen.has(arm.manifestSha256), 'distinct capture manifests');
       seen.add(arm.manifestSha256);
       requireValue(positive(arm.wallMs) && positive(arm.peakRamBytes)
@@ -76,11 +85,13 @@ export function validateReceipt(receipt, pr) {
       requireValue(time > lastTime, 'alternating capture times');
       lastTime = time;
       // Exact mode also requires repeatability across pairs of this same workload.
-      const identity = JSON.stringify([arm.backend, arm.backendKind, arm.device, arm.settingsSha256, arm.outputSha256, count]);
+      const identity = JSON.stringify([arm.backend, arm.backendKind, arm.device, arm.settingsSha256, arm.outputSha256, count,
+        arm.generatedBytes, arm.generatedSha256]);
       reference ??= identity;
       requireValue(identity === reference, 'repeatable output, counts and device');
     }
   }
+  requireValue(!text || freeCandidate, 'independent candidate generation');
 }
 
 export const context = 'generation-evidence-reviewed';
