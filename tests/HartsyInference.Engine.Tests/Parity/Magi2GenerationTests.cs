@@ -1,3 +1,5 @@
+using HartsyInference.Engine.Recipes.Video;
+using HartsyInference.Engine.Requests;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Diffusion.Models.Magi2;
 using HartsyInference.Core.Tensors;
@@ -52,6 +54,50 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         Assert.All(audio.AsReadOnlySpan<float>().ToArray(), v => Assert.True(float.IsFinite(v)));
         Save("video", video);
         Save("audio", audio);
+    }
+
+    [RealWeightsFact("MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS")]
+    [Trait("Category", "Integration")]
+    public void DecodeMedia()
+    {
+        using CpuBackend backend = new();
+        using Tensor video = Load("video", new TensorShape([1, 48, 2, 2, 2]));
+        using Tensor audio = Load("audio", new TensorShape(11, 64));
+        VideoGenerationResult result = Magi2Media.Decode(backend, video, audio, PathFor("WAN"), PathFor("EAR"), PathFor("STATS"), default);
+        Assert.Equal(25, result.Fps);
+        Assert.Equal(6, result.Frames.Count);
+        Assert.Equal(result.Frames[^2].Rgb, result.Frames[^1].Rgb);
+        Assert.All(result.Frames, frame => Assert.Equal(32 * 32 * 3, frame.Rgb.Length));
+        Assert.NotNull(result.Audio);
+        Assert.Equal(44100, result.Audio.SampleRate);
+        Assert.Equal(2, result.Audio.ChannelCount);
+        Assert.Equal(10584, result.Audio.FrameCount);
+        foreach (float[] channel in result.Audio.Channels)
+        {
+            Assert.True(channel.All(float.IsFinite));
+            Assert.Contains(channel, value => value != 0);
+        }
+        if (Environment.GetEnvironmentVariable("MAGI2_CLIP") is { } output)
+        {
+            string dir = FrameWriter.WriteFrames(result.Frames.Select(f => f.Rgb).ToArray(), 32, 32, output, "rain");
+            VideoOutputWriter.Written written = VideoOutputWriter.Finish(dir, result.Audio, 25, PathFor("FFMPEG"));
+            log.WriteLine(dir);
+            Assert.NotNull(written.Mp4Path);
+        }
+
+        static string PathFor(string key) => Environment.GetEnvironmentVariable("MAGI2_" + key)!;
+
+        static Tensor Load(string name, TensorShape shape)
+        {
+            if (Environment.GetEnvironmentVariable("MAGI2_CLIP") is { } dir)
+            {
+                using ShardedSafeTensorSet source = ShardedSafeTensorSet.OpenFiles([Path.Combine(dir, name + ".safetensors")]);
+                return source.ReadTensor(name);
+            }
+            Tensor zero = new(shape, DType.F32);
+            zero.AsSpan<float>().Clear();
+            return zero;
+        }
     }
 
     private static void Save(string name, Tensor value)
