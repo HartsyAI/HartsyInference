@@ -10,7 +10,8 @@ supported dtypes, wide index products and multi-row gated splits on the last axi
   Match PTX ISA to the driver. Use [stable launch arguments and cache ownership](ENGINE_PATTERNS.md#cuda-launch-pattern).
 - **Vulkan** — Query supported features and subgroup sizes. Check barriers and buffer visibility.
   Register GLSL variants, rebuild with [build.sh](../../src/HartsyInference.Vulkan/Shaders/build.sh)
-  and commit the corresponding SPIR-V. Inspect the diff. Report missing compiler support as a gap.
+  and commit the corresponding SPIR-V. Run `bash src/HartsyInference.Vulkan/Shaders/build.sh --check`.
+  Inspect the diff. Report missing compiler support as a gap.
 - **SIMD** — Exercise scalar, tail and every supported width. Measure wider vectors.
 
 </checks>

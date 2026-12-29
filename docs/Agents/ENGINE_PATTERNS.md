@@ -111,6 +111,7 @@ registered contract and `IsDefinitive` before imposing restrictions that require
 ## GPU Activation Cache Rules
 
 Use [GpuResidencyCache](../../src/HartsyInference.Core/Backends/Gpu/GpuResidencyCache.cs) to bind outputs.
-Preserve callback ownership when replacing or moving in-place activations. Stale callbacks can reference freed
-device buffers. Order operations on the stream. Avoid per-op synchronization. Pair transient async allocations
-with stream-ordered frees and persistent allocations with synchronous release.
+When rebinding the same CUDA allocation in place, clear the target's `_gpuSyncCallback` and
+`_gpuDisposeCallback` before `GpuTransferHelper.CacheActivation`. Stale callbacks can free the live buffer.
+Keep stream order and avoid per-op synchronization. Pair transient async allocations with stream-ordered
+frees and persistent allocations with synchronous release.

@@ -28,11 +28,12 @@ class can exist without a catalog ID.
 |---|---|
 | `image` | [SDXL, FLUX, Qwen-Image, Open Vision Banana, Fibo](Checklists/MODEL_STATUS_IMAGE.md) |
 | `video` | [Wan, LTX, Duo, MovieRoll, FastFrames](Checklists/MODEL_STATUS_VIDEO.md) |
-| `speech`, `music`, `transcribe` | [Synthesis, transcription, separation and music](Checklists/MODEL_STATUS_AUDIO.md) |
+| `speak`, `music`, `transcribe` | [Synthesis, transcription, separation and music](Checklists/MODEL_STATUS_AUDIO.md) |
 | `vision` | [Detection, segmentation, depth and matting](Checklists/MODEL_STATUS_VISION.md) |
 | `3d` | [Mesh, splat, texture and rigging](Checklists/MODEL_STATUS_3D.md) |
-| `interactive` | [World models and streaming](Checklists/MODEL_STATUS_WORLD.md) |
+| `world` | [World models and streaming](Checklists/MODEL_STATUS_WORLD.md) |
 | `text` | [Language, vision-language and embedding models](Checklists/MODEL_STATUS_LLM.md) |
 
+See [all CLI filter names and aliases](../src/HartsyInference.Engine/Modalities.cs).
 Use [numerical evidence](Checklists/PARITY_VERIFICATION.md) for the exact tests and
 [Vulkan status](Checklists/VULKAN_STATUS.md) for device runs. Check each checkpoint's licence and access requirements.

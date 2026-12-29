@@ -34,6 +34,9 @@ Refuse unsupported options explicitly. Follow `docs/Agents/ADD_MODEL.md` for eng
 
 <resources>
 
+- Use isolated tools and environments. Do not install system-wide. Keep delegated work off live Swarm
+  and GPUs. Verify findings before relying on them.
+- Flag non-commercial weights in the catalog, docs and extension README.
 - Check existing storage first (`/mnt/model-storage/Models` on the shared Linux host). Confirm file, source
   and size with the user before downloading. Respect access terms. Verify SHA-256 against pinned LFS metadata.
   Swarm's `ModelBrowserStartDownload` takes session, URL, type and a basename without extension.

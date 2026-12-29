@@ -1,7 +1,7 @@
 # Documentation map
 
 Search by model, operation or error first. Open the matching section.
-`git grep -in -e Qwen4 -- docs/Checklists docs/Research` searches notes as well as status.
+`git grep -il -e Qwen4 -- docs/Checklists docs/Research` searches notes as well as status.
 
 | Question | Start here |
 |---|---|
@@ -11,7 +11,7 @@ Search by model, operation or error first. Open the matching section.
 | What failed? | [Troubleshooting](Checklists/TROUBLESHOOTING.md) |
 | How do I integrate or configure the engine? | [Host](HOST_INTEGRATION.md) · [Settings](SETTINGS.md) · [Multi-GPU](MULTI_GPU.md) |
 | What are the backend contracts? | [Layout](BACKEND_OPS.md) · [Attention](ATTENTION_CONTRACT.md) · [Coverage](ATTENTION_SUPPORT.md) · [Adapters](ATTENTION_COMPATIBILITY.md) |
-| How does LLM execution work? | [MoE](MOE_ARCHITECTURE.md) · [Packing](MOE_PACK.md) · [Cache](EXPERT_CACHE.md) · [Placement](HETEROGENEOUS_EXECUTION.md) · [Speculation](SPECULATIVE_DECODING.md) |
+| How does LLM execution work? | [MoE](MOE_ARCHITECTURE.md) · [Packing](MOE_PACK.md) · [Cache](EXPERT_CACHE.md) · [Placement](HETEROGENEOUS_EXECUTION.md) · [Speculation](SPECULATIVE_DECODING.md) · [MOSS-VL](MOSS_VL_ARCHITECTURE.md) |
 | What's open? | [Roadmap](Checklists/ROADMAP.md) · [Comfy-Org](Checklists/COMFY_ORG_ROLLOUT.md) · [Vulkan MoE](VULKAN_MOE_PLAN.md) |
 | Where are upstream pins, formats and runbooks? | [Research by model](Research/) · [Checklists and GPU runbooks](Checklists/) · [3D hosting](../tools/WeightsMirror/README.md) |
 

@@ -43,9 +43,10 @@ expiry. Saves record the replacement or omit a removed ID.
 
 ## Which value wins
 
-Highest priority first — request profile, whole-run profile, host override, file, declared default.
-Inspect the effective source with `settings get` or the API. SwarmUI supplies its model root as a host override.
-[KnobStore](../src/HartsyInference.Core/Configuration/KnobStore.cs) keeps the run profile across reloads.
+[KnobStore](../src/HartsyInference.Core/Configuration/KnobStore.cs) checks the request profile where
+allowed, then the run profile, explicit value and declared default. Host writes replace the file value in
+memory. Reload clears host overrides and rereads the file, preserving the run profile. SwarmUI sets its
+model root as a host override. Inspect the effective source with `settings get` or the API.
 
 ## Folders under the models root
 

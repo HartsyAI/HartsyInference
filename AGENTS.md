@@ -13,8 +13,9 @@ Read the source before making claims. Implement change requests and check the re
 - Work only in your own `.claude/worktrees/<name>` from fresh `origin/main`. Follow
   [shipping](docs/Agents/AGENTS.md#shipping-a-change) from early draft PR through post-merge cleanup.
   Sole author `kalebbroo`. No co-author, session or tool credits.
-- Run local edits and checks directly. Get confirmation for external posts, force pushes, discarding others'
-  work, deleting unrelated branches or worktrees, and restarting shared GPU or Swarm state.
+- Run local edits and checks directly. Get confirmation for hard-to-reverse or externally visible actions.
+  This includes posting to PRs or services, force pushes, discarding others' work, deleting unrelated branches
+  or worktrees, and restarting shared GPU or Swarm state.
 - Remove scratch files. Report the result, checks and limitations briefly. End long answers and research with a TL;DR.
 
 </workflow>
