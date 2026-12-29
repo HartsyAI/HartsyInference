@@ -2428,9 +2428,18 @@ public sealed partial class TextService : ITextService, IDisposable
 
     internal static MemoryPolicy? SmallerExpertCache(TextPlacement? plan, MemoryPolicy policy, Exception error)
     {
-        if (!RecoverableUpload(error) || policy.AllowFallback == false || policy.ExpertCacheVram is not null
+        if (policy.AllowFallback == false || policy.ExpertCacheVram is not null
             || plan is not { Mode: TextPlacementMode.Offload, Feasible: true }
             || plan.ExpertBudgetBytes <= TextPlacementPlanner.MinExpertBudgetBytes) return null;
+        if (plan.Qwen4MappedRun.HasValue && error is OutOfVramException { IsAdmissionRefusal: true } admission)
+        {
+            // Repeating the same claim cannot help. Only retry a smaller claim that can cover the shortfall.
+            long deficit = admission.RequestedBytes - admission.AvailableBytes;
+            if (deficit <= 0 || deficit > plan.ExpertBudgetBytes) return null;
+            long reduced = StableExpertBudget(plan.ExpertBudgetBytes - deficit);
+            return policy with { ExpertCacheVram = reduced.ToString(CultureInfo.InvariantCulture) };
+        }
+        if (!RecoverableUpload(error)) return null;
         long limit = Math.Max(TextPlacementPlanner.MinExpertBudgetBytes, plan.ExpertBudgetBytes / 2);
         return policy with { ExpertCacheVram = limit.ToString(CultureInfo.InvariantCulture) };
     }

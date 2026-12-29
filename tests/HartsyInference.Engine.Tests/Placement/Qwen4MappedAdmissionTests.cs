@@ -104,7 +104,11 @@ public sealed class Qwen4MappedAdmissionTests
         Assert.True(plan.Feasible, plan.Reason);
         Assert.InRange(plan.RequiredBytes, free - 256 * MiB, free - 128 * MiB);
         Exception drift = MemoryReservation.Refusal(new("cuda:0", plan.RequiredBytes, plan.RequiredBytes - 1), plan.RequiredBytes - 1, 0);
-        Assert.True(TextService.SmallerExpertCache(plan, new(), drift)?.ExpertCacheVramBytes < plan.ExpertBudgetBytes);
+        Assert.Null(TextService.SmallerExpertCache(plan, new(), drift));
+        plan = plan with { Qwen4MappedRun = (Window, Scratch) };
+        Assert.Equal(plan.ExpertBudgetBytes - 256 * MiB, TextService.SmallerExpertCache(plan, new(), drift)?.ExpertCacheVramBytes);
+        Exception exhausted = MemoryReservation.Refusal(new("cuda:0", plan.RequiredBytes, 0), 0, 0);
+        Assert.Null(TextService.SmallerExpertCache(plan, new(), exhausted));
         Assert.Null(TextService.SmallerExpertCache(plan, new() { AllowFallback = false }, drift));
         Assert.Null(TextService.SmallerExpertCache(plan, new(), new OperationCanceledException()));
         Assert.Null(TextService.SmallerExpertCache(plan, new(), new InvalidDataException()));
