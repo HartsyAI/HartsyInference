@@ -1,7 +1,5 @@
 # Local benchmark outputs
 
-The harness writes run directories here. Outputs are ignored unless explicitly selected for archival; this README does not imply raw results are committed.
-
-Keep hardware/software/digest metadata, raw measured trials, C#/reference logs and comparison outputs together. See [benchmark guide](../README.md) and [methodology](../../docs/Research/PROFILING_METHODOLOGY.md). Actual CSV schemas are defined by the scripts, not a copied table.
-
-A speedup ratio above one favors HartsyInference in analyze.py; inspect matching inputs, sample counts, effect direction and quality before interpreting significance. Archive the complete run durably and link its provenance from the canonical scoreboard. Smoke runs are harness checks, not publication evidence.
+Keep raw trials, C# and reference logs, hardware, software, hashes and outputs together. Most artifacts are ignored.
+Archive the complete run before citing it on a [scoreboard](../scoreboards/). In `analyze.py` a speedup above one
+favors HartsyInference. Check matched inputs, samples and quality first. See the separate [community protocol](../README.md).

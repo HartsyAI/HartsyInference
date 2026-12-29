@@ -1,8 +1,7 @@
-# Hy4 Flash (Tencent) architecture
+# Hy4 and Hy4.1 Flash
 
-Snapshot of 2026-11-24. Pins, licence terms, the constants the config and checkpoints carry, and the key map. The code is `src/HartsyInference.LLM/Hy4Flash/`;
-status is in [MODEL_STATUS_LLM.md](../Checklists/MODEL_STATUS_LLM.md). The reference implementation is an **unmerged** transformers PR, so every statement of
-maths below is "as that PR computes it", not "as upstream's serving engines compute it".
+Hy4 source snapshot 2026-11-24. Formulas follow the pinned transformers contribution.
+Use [LLM status](../Checklists/MODEL_STATUS_LLM.md) for backend coverage.
 
 ## Sources and pins
 
@@ -123,11 +122,6 @@ A BF16 `_scale` applies to 128 input columns per output row. For gate/up, the pa
 is `[512,3072,12]`. Down has 1536 output rows. Attention q_b, o and linear_gate use E4M3 with BF16 128×128 `weight_scale` grids.
 The host reference widens the weights to F32 and uses F32 activations. It does not simulate dynamic activation quantization.
 
-The router groups tokens per selected expert. The mixed checkpoint reader uses byte offsets into each selected expert's two matrices
-and scales, releasing them after that group. A gate/up and down pair occupies 27 MiB decoded. Weight traffic still reaches
-roughly 2.39 GB of INT4 expert reads per decode token for 41 layers with 16 active experts and no host cache.
-That estimate excludes dense layer and output head reads. The released checkpoint exceeds the resident 1 GiB safety limit.
-
 ### Opt-in CPU text streaming
 
 Set `EngineOptions.Hy4FlashStreamingBudgetBytes` before constructing the engine, for example `12L << 30`, then load a local
@@ -136,12 +130,6 @@ The text-only route omits the vision tower and continuous batching. It uses F32 
 The decoder processes at most 64 prefill rows per forward, releases each layer after use and reads the output head in
 tiles of up to 4,096 rows. Selected experts use the same byte-range path for BF16, block FP8 and packed INT4.
 The engine maps embeddings and Engram tables by row. Engram projection weights remain resident.
-
-`Hy4FlashStreamingProfile` checks every shard header before eviction and estimates a single full 16,384-token context.
-For each pinned Hy4.1 variant the estimate is 3.91 GiB, plus 4 GiB of headroom. The planner checks the lower of the
-configured budget and detected free RAM. This estimate excludes file-cache pages and caller-owned output buffers.
-The short INT4 generation in the [parity ledger](../Checklists/PARITY_VERIFICATION.md) exercised only a few positions.
-Full-context peak memory and sustained throughput remain unmeasured.
 
 The Engram hash seed uses the config layer id (2, 12, 22, 32). The pinned INT4 release has four identical I32 lookup
 tables, each with 120,818 entries and 92,620 unique values from 0 to 92,619. The loaded model draws its multipliers
@@ -184,12 +172,6 @@ to point to a stand-alone safetensors file of the first 4,099 BF16 rows of `lm_h
 with `text_config.vocab_size` reduced to 4,099 in a copy of `config.json` alongside the file.
 SHA-256 of the 25,184,256 payload bytes is `f9255dcbde4989dd1fd8a0e5879f5d81ca2d24c82abfd68a1c35314b1a3dd8ab`.
 
-## Shared pieces other models can use
-
-- `ActivationKind.SwigluClamped`: plain SwiGLU with `min(gate, limit)` and `clamp(up, +-limit)`; limit is `MoeConfig.SwigluLimit`. In `MoeFeedForward` it clamps the routed experts only, the shared expert runs plain SiLU. The device and offload expert kernels do not run it yet.
-- `IDsaKeySelector` / `DsaKeySelection`: `DsaAttention` takes a selector that picks each query's cache rows. `DsaIndexerSelector` is the ERNIE-5.5 and Kimi token top-k plus window (the old constructor builds it), `DsaWindowSelector` is window-only, `Hy4FlashGroupIndexer` is the Hy4 Flash pooled-group recall. `DsaAttentionSettings.Indexer` and `DsaAttentionWeights.Indexer` are now optional.
-- `Hy4FlashGroupIndexer` (kpool-4 gated pooling, relu head-weighted scores, whole-group recall, own group appended, dense up to `index_topk`) is checked against a NumPy transcription (`numpy_group_indexer.py`), not the HF class.
-
 ## Key map (checkpoint key to parameter)
 
 Per decoder layer `model.layers.N.`: `input_layernorm`, `post_attention_layernorm`, `hc_attn_layer.hc_pre.{hc_fn,hc_base,hc_scale}` and `hc_mlp_layer.hc_pre.*` (iHC, F32),
@@ -201,11 +183,10 @@ Global: `model.embed_tokens`, `model.norm`, `lm_head`, `model.hc_head.{hc_head_f
 Renames the reference applies at load (`conversion_mapping.py`): `learnable_sink_param` to `sinks`, `linear_gate` to `gate_proj`, `post_proj_norm` to `post_self_attn_layernorm`, `post_fc2_norm` to `post_mlp_layernorm`,
 `routed_expert_down_proj` to `pre_expert_proj`, `routed_expert_up_proj` to `post_expert_proj`, `hc_*_layer.hc_pre.*` to `attn_hc.*` / `ffn_hc.*`. The engine keeps the checkpoint names.
 
-## Open questions
+## Reference differences to check
 
-- The transformers PR is unmerged and under review; the vLLM and SGLang implementations were not read. Only real weights or the HF classes run on a tiny config settle a disagreement.
-- Shipped config keys the reference never reads: `qk_norm`, `gating_type`, `o_groups`, vision `rope_2d_*`, `compressed_indexer_skip_fine_select`, `dsa_skip_attn_post_norm`, `enable_lm_head_fp32`.
-- Engram norms are `nn.RMSNorm(...)` without an eps argument: PyTorch then uses the dtype's machine epsilon, not `rms_norm_eps`. Treat the epsilon as a field until the HF run settles it.
-- Engram n-grams in the pinned reference (`build_ngram_tokens`) shift raw ids with the pad id before a document start and zero the module's output at image, video and pad positions; unlike the DeepSeek-V4.1 hasher they do not block a lookback that crosses a dead token. The HF dump settles whether `forward` and `generate` differ here (they pass different document offsets).
-- `engram_fp8_embedding` is true in the base config and in the reference's default, false in the instruct and FP8 configs. When true the reference passes each looked-up row through a per-vector e4m3 round trip (`x + (q - x)`, value `q`); the engine implements it with the Engram module.
-
+- Compare Engram RMSNorm without explicit eps (PyTorch dtype epsilon) to configured `rms_norm_eps`.
+- Compare document offsets in forward and generation. The reference pads raw ids before a document,
+  zeros output at image, video and pad positions, and can look across a dead token.
+- The base enables `engram_fp8_embedding`, while Instruct and FP8 disable the per-vector E4M3 round trip.
+  Check actual looked-up rows instead of inferring behaviour from model precision.

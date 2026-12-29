@@ -11,15 +11,6 @@ Parameter totals are computed from shapes, not measured. The HF repo has no mode
 `AutoConfig`), so every forward-pass fact below comes from NeMo's implementation or the paper, not from K3 release code.
 vLLM and SGLang have no K3.1 model file on `main`.
 
-## Top level
-
-- `model_type` `kimi_k31`, architecture `KimiK31ForConditionalGeneration`; text decoder `text_config` `model_type`
-  `kimi_linear` (NeMo: `KimiK3ForCausalLM`).
-- Tensor prefixes: `language_model.model.*`, `language_model.lm_head.weight`, `vision_tower.*`, `mm_projector.*`.
-- 96 safetensors shards. Shard sizes sum to 1,561,293,160,568 bytes; the whole repo (112 files, including the 16
-  non-weight files) is 1,561,355,966,953 bytes (HF tree API, 2026-11-12). The earlier figure 1,561,217,377,280 bytes does
-  not match this and is withdrawn. The "497,340 tensor entries" count is not re-verified here.
-
 ## Text decoder dimensions
 
 | Field | Value |
@@ -119,8 +110,6 @@ the rank is `linear_attn_config.head_dim` = 128. The shard header confirms `f_a_
 
 ### A_log (resolved: one value per head, not per key channel)
 
-The doc previously said `A_log` is per key channel. That is wrong. Evidence:
-
 - The checkpoint stores 128 F32 entries. Layer 1 bytes (`model-00002-of-000096.safetensors`, data offsets 3584 to 4096,
   read by range request) hold 96 non-zero values (entry 0 is -0.02843385, entry 95 is 0.38348693) followed by 32 exact
   zeros (entries 96 to 127).
@@ -154,18 +143,6 @@ NeMo `model.py:1322-1330` builds `o_norm = FusedRMSNormGated(head_dim, eps=confi
 and then multiplies by `sigmoid(g)` for `activation == "sigmoid"`. So `o = RMSNorm(o) · weight · sigmoid(g_proj(x))`, then
 `o_proj`. The norm eps is `config.rms_norm_eps` = 1e-5 (see the RMSNorm eps section).
 
-### RMSNorm eps (resolved: 1e-5 in K3; 1e-6 is only a Python default)
-
-- `config.json` `text_config.rms_norm_eps` = `1e-05`.
-- NeMo passes `config.rms_norm_eps` to every norm it builds: KDA output (`model.py:1325`), decoder norms (`model.py:1832-1833`),
-  AttnRes norms (`model.py:1839-1844`), the routed-expert latent norm (`model.py:1701`), the indexer k-norm (`model.py:457-459`).
-- `1e-6` appears only as the default argument of `KimiRMSNorm.__init__` (`model.py:343`) and of `KimiK3Config`
-  (`configuration_kimi_k3.py:22`, `rms_norm_eps=1e-6`). `config.json` overrides both.
-- The q/k L2-norm eps of 1e-6 (above) is a separate constant.
-
-The engine uses `_config.RmsNormEps` (1e-5) for KDA and decoder norms (`KimiK31Model.cs:284, 300`) but not for AttnRes (see
-the engine findings).
-
 ### MLA (full layers): NoPE and scale (verified)
 
 - `config.json`: `mla_use_nope` true. NeMo raises if it is false (`model.py:606-607`).
@@ -188,16 +165,6 @@ indexer runs frozen (NeMo doc).
 
 ### Attention residuals (verified against the paper's TeX source and NeMo)
 
-Paper equations (`3-attnres.tex`, eq. "attn-weights", "qkvattn", "full-attn"): the weight of source `i` for layer `l` is a
-softmax over sources of `φ(q_l, k_i) = exp(q_lᵀ RMSNorm(k_i))`, with a learned per-layer pseudo-query `q_l = w_l` and
-sources `v_0 = h_1` (the embedding) and `v_i = f_i(h_i)`. The output is `Σ_i α_{i→l} v_i` over the raw sources.
-
-Block AttnRes (`3-attnres.tex` lines 50-73; `figures/code.tex` lines 12-49): block `n` sum `b_n = Σ_{j∈B_n} f_j(h_j)`;
-`b_0 = h_1` is always a source. Within a block, the partial sum `b_n^i` is the running sum of sublayer outputs. The
-attention mix for the first layer of a block uses `[b_0..b_{n-1}]`; later layers add the partial sum.
-
-NeMo implementation (verified line by line):
-
 - Per sublayer: entries `[block_residual..., prefix_sum]` (`attn_res_triton.py` docstring lines 17-26 and `situ.py:670-690`,
   `_apply_attn_res`). Score per entry: `s_j = <RMSNorm(x_j) ⊙ norm_weight, proj_weight>`, i.e.
   `rsqrt(mean(x_j²) + eps) · Σ_d x_jd · nw_d · pw_d` (kernel `attn_res_triton.py:124-147`). Softmax over the `k+1` entries
@@ -213,23 +180,6 @@ NeMo implementation (verified line by line):
   `prefix_sum + mlp_output` (`:1959`).
 - Output: `hidden = self.norm(mix(hidden, block_residual))` with `output_attn_res_proj` and `output_attn_res_norm`
   (`model.py:2284-2286, 2288-2300`).
-
-Answers to the open questions:
-
-- Is a zero partial source included? No. In NeMo there is no zero entry at layer 0 (the mix is skipped), and at a block
-  boundary the partial sum is replaced by the sublayer output, not by a zero vector added to the softmax. The paper's listing
-  does the same (`partial_block = None` then `partial_block = attn_out`, `code.tex` lines 35-40).
-- Does a zero entry scale the mix? Only if included. A zero source gets score 0 and weight `exp(0)/Z`, so it shrinks the
-  mixed state by its weight. Neither NeMo nor the paper does this.
-- Eps of the AttnRes RMSNorm: NeMo passes `config.rms_norm_eps` (1e-5). The paper gives no epsilon (no `epsilon` string in
-  the TeX source).
-- Initialization: the paper states "all pseudo-query vectors must be initialized to zero" (`5-exp.tex` line 8). NeMo's
-  `init_weights` uses `nn.init.normal_` (`model.py:1971-1972`). Training-time only; it does not change inference.
-- Block convention: the paper's listing uses `block_size // 2` (`code.tex` line 34; the comment on line 33 says "block_size counts ATTN + MLP"), which
-  for K3's 12 would be 6 transformer layers per block (about 16 blocks). NeMo uses 12 transformer layers per block, giving 8
-  block entries (layers 0, 12, ..., 84), and its kernel comment says "Kimi-K3 (93 layers, block size 12) reaches 8"
-  (`attn_res_triton.py:70-71`). The paper's text says "we fix the number of blocks to ≈ 8" (`5-exp.tex`). NeMo's convention matches
-  that text. The checkpoint shapes do not distinguish the two (both give the same tensor shapes).
 
 ### Router (unchanged, not re-verified in this pass)
 
@@ -292,50 +242,13 @@ experts. Renormalized when top-k > 1, then scaled by `routed_scaling_factor` (1.
 - Practical reading (not legal advice): a self-hosted, internal or commercial product below the thresholds needs the notice
   kept; above them, Section 2 and Section 3 apply.
 
-## Engine findings (not changed in this PR)
+## Decoder checks
 
-Found while checking the engine's Kimi code against the reference above. None of these were changed here. The rule for this
-PR is that engine code changes only for a provably wrong constant with a test, and the items below are not that, so they
-need their own PR with decoder-level tests.
-
-1. AttnRes includes a zero partial source at layer 0 and at every block boundary (wrong).
-   `src/HartsyInference.LLM/Kimi/KimiK31Model.cs:220-228` clears `state.Partial` at layer 0 and after each block push, and
-   `:266-276` (`Mix`) stacks `Blocks` plus the partial, so the attention mix at those layers includes a zero row. At layer 0
-   the attention input becomes `p·embedding` instead of the embedding (NeMo `model.py:1924`: no mix when no blocks; paper
-   `code.tex`: the first layer's sources are `[b_0]`). At a block boundary the engine pushes the partial and then mixes with an
-   extra zero row (NeMo mixes before the push, over `[b_0..b_{n-1}, partial]`).
-2. AttnRes RMSNorm eps is 1e-6, not the config's 1e-5 (constant mismatch against NeMo `model.py:1839-1844`).
-   `KimiK31Model.cs:275` calls `AttentionResidual.Mix(...)` without the eps argument, so `AttentionResidual.cs:19` uses its
-   default `eps = 1e-6f`. The fix is to pass `_config.RmsNormEps`. Not applied because finding 1 sits on the same path, and a
-   test for the wiring needs a decoder-level reference.
-3. A_log folded per channel from the wrong entries (wrong).
-   `src/HartsyInference.LLM/Kimi/KimiK31WeightLoader.cs:103-106` reads `c.KdaHeadDim` (128) entries and uses
-   `aLogHead[ch % c.KdaHeadDim]`. It should read the first `num_heads` (96) entries and use `aLogHead[ch / c.KdaHeadDim]`
-   (see the A_log section). The comment there ("one value per head-channel, shared by every head") and the description at
-   `src/HartsyInference.LLM/Kimi/KimiK31Reference.cs:23-26` ("the channel's A_log entry") are wrong.
-4. `KdaForgetRank = 128` is correct (`KimiK31HfConfig.cs:36-37`); the comment matches the verified derivation.
-
-## Resolved and open unknowns
-
-| # | Question | Status | Evidence |
-|---|---|---|---|
-| 1 | AttnRes block-summary and pseudo-query formulas | Verified (paper TeX source and NeMo) | arXiv e-print 2603.15031 `3-attnres.tex`, `figures/code.tex`; NeMo `model.py:1832-1959`, `situ.py:632-690`, `attn_res_triton.py:124-171` |
-| 1a | Zero partial source at layer 0 and block boundaries | Verified: not included in NeMo or the paper. The engine includes it (finding 1) | As above; `KimiK31Model.cs:220-228, 266-276` |
-| 1b | Output mix and final norm | Verified | NeMo `model.py:2284-2300` |
-| 1c | AttnRes RMSNorm eps | Verified for NeMo (1e-5 from config); paper silent | NeMo `model.py:1839-1844`; `config.json` |
-| 1d | Block-count convention (12 transformer layers vs `block_size // 2` in the paper listing) | NeMo convention adopted (8 entries, matches "≈ 8" in the paper). Not confirmed on weights | NeMo `model.py:1932`, `attn_res_triton.py:70-71`; `5-exp.tex`, `code.tex` line 34 |
-| 2 | KDA gate formula with `gate_lower_bound` -5 | Verified: `g = -5 · sigmoid(exp(A_log) · (f + dt_bias))` | NeMo `model.py:137-162`; `config.json` `linear_attn_config.gate_lower_bound` |
-| 2a | A_log shape and semantics | Resolved: per head, 96 used plus 32 zero padding (layer 1 byte-checked). The engine reads it per head with a load-time tail check (finding 3) | Shard 2 header and bytes; NeMo `state_dict_adapter.py:362-383`, `model.py:1224, 159` |
-| 2b | KdaForgetRank | Verified: 128 = `head_dim`, not a config key | NeMo `model.py:1312`; shard header `f_a_proj` [128, 7168] |
-| 2c | RMSNorm eps | Verified: 1e-5 (config); 1e-6 is only a Python default | `config.json` `rms_norm_eps`; NeMo `model.py:343, 1325`; `configuration_kimi_k3.py:22` |
-| 2d | Output gate after the norm | Verified | NeMo `model.py:1552-1556`; FLA `fused_norm_gate.py` lines 101-104 |
-| 2e | KDA q scale `dk^-0.5` | Scale default verified in FLA `chunk_kda` (`K ** -0.5`, lines 222, 494-495); kernel body not read | `fla/ops/kda/chunk.py`; NeMo passes no `scale` |
-| 3 | MLA attention scale for 192-dim heads | Verified: `192^-0.5`, no mscale | NeMo `model.py:608, 667, 783, 789` |
-| 3b | NoPE on full-attention layers (0-based 3, 7, ..., 91, 92) | Verified | `config.json` `mla_use_nope`; NeMo `model.py:606-607, 753-765`; `full_attn_layers` |
-| 3c | `g_proj` gates MLA attention output before `o_proj` | Verified against NeMo only | NeMo `model.py:843-845` |
-| 4 | Vision RoPE variant | Verified against NeMo: interleaved pairs; even slot is width, odd is height | NeMo `vision.py:163-181, 359-381` |
-| 4b | Vision patch-merge order | Verified against NeMo: raster patches; 2x2 groups in TL, TR, BL, BR order, channel-concatenated | `media_utils.py:331-336`; NeMo `vision.py:579-600, 730-758` |
-| 5 | Checkpoint file list and size | Verified from the HF tree API: 96 shards, 112 files, 1,561,355,966,953 bytes in total | HF `/api/models/moonshotai/Kimi-K3.1-Pro/tree/main?recursive=true` |
-| 5b | License and gating | Verified: `gated` false; "Kimi K3.1-Pro License" (see above) | HF model API; `LICENSE` |
-| - | Whether any of the forward-pass facts match the released weights | Open. Only NeMo's implementation and the paper were checked. No K3 modeling file is in the repo | Would be settled by a real-weight generation check (CPU reference or NeMo forward) on the pod |
-| - | `A_log` padding in layers other than 1 | Open. Inferred from NeMo's adapter | Byte-check more layers' `A_log` tails |
+- `KimiK31Model.AttentionMixIncludesPartial` omits a zero partial at layer 0 and block boundaries.
+  Check the source count before each attention and after adding attention for the feed-forward mix.
+- Compare the residual mixer epsilon with NeMo's 1e-5. `KimiK31Model.Mix` calls
+  `AttentionResidual.Mix` without an explicit epsilon. Check its default independently
+  of the model's other RMSNorm paths.
+- `KimiK31WeightLoader` selects `A_log` by global channel divided by head dimension.
+  The first 96 entries matter, including when a shard starts at a nonzero channel.
+  Require a zero tail. The rank-128 gate projection is independent of that head count.

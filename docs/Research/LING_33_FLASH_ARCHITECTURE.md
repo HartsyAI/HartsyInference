@@ -52,15 +52,6 @@ Input F32 SHA-256 was `c8b0c64dda51faf3ab7fc6f848894e88ff4e773018b50624e45a787cb
 The PyTorch output was `881fdda45d9a149b67869904a51d48379b4861e744dd995142fb866877c5a99e`.
 Compare numerically across different CPU implementations.
 
-| CPU path, two threads | Trial 1 | Trial 2 | Trial 3 |
-| --- | ---: | ---: | ---: |
-| PyTorch reference, five tokens | 387.44 ms | 306.45 ms | 300.07 ms |
-| Hartsy F32, five tokens | 250.10 ms | 227.65 ms | 234.18 ms |
-
-The Hartsy layer load and expansion took 3140 ms separately. Concurrent machine load varied, so these are
-observed times for one layer, without a controlled throughput comparison. See the
-[parity record](../Checklists/PARITY_VERIFICATION.md).
-
 ## Sparse attention and routing checks
 
 Use all attention tensors from layer 7 and the layer-4 gate and selection bias. Reference source, quantization and
@@ -75,67 +66,19 @@ Neither check is an end-to-end generation test.
 The independent CPU reference accepts token IDs and returns the last row of vocabulary logits. Point it at a
 **complete** release directory with `config.json`, `model.safetensors.index.json` and all 53 original shards.
 The published index totals 566,654,500,960 bytes of tensor data. The test subsets alone cannot generate text.
-This example requests two greedy predictions from the same five-token prompt used in the layer test.
-
-```csharp
-using System.Text.Json;
-using HartsyInference.Core.Backends.Cpu;
-using HartsyInference.LLM.Ling33Flash;
-using HartsyInference.ModelAssets.Checkpoints;
-
-string root = args[0];
-using JsonDocument config = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(root, "config.json")));
-using HfQuantCheckpoint checkpoint = HfQuantCheckpoint.Open(root);
-using CpuBackend cpu = new();
-using Ling33FlashTextDecoder decoder = new(cpu, checkpoint, config.RootElement, capacity: 32);
-float[] logits = decoder.Forward([678, 7706, 300, 11406, 341]);
-int first = Array.IndexOf(logits, logits.Max());
-Console.WriteLine(first);
-if (first is not (156892 or 156895))
-{
-    logits = decoder.Forward([first]);
-    Console.WriteLine(Array.IndexOf(logits, logits.Max()));
-}
-```
 
 Each instance serves one unpadded sequence. Call `Reset()` before a new prompt. The decoder expands each layer
 to F32 on demand, reads the selected experts and the shared expert, then releases the projections. It keeps
 the causal and latent caches. This limits resident weights but repeats weight reads for each decode step.
 The BF16 vocabulary head is projected in chunks of 2,048 rows. Keep the checkpoint open throughout decoding.
 
-The three-layer fixture exercises a dense KDA layer, routed KDA layer, routed MLA layer, BF16 embeddings and
-vocabulary projection across the chunk boundary, comparing prefill with incremental decoding. The [BOS check](#reproducing-the-bos-check)
-uses all 72 text layers with a routed subset. The direct decoder consumes text IDs.
-Image/video inputs, padded batches, tools, GPU execution and Swarm integration are unsupported.
-Million-token context and long-run numerical stability are unverified.
-
 ## Opting in through the engine
 
 The local text service also accepts a full release directory. The path is disabled by default. An explicit host
 budget enables it for that engine instance. The engine checks the lesser of that budget and available physical
 RAM against a 9.57 GiB working estimate including 4 GiB of headroom. This is a load check, not a hard limit
-on filesystem cache or process memory. The example below sets a 12 GiB budget. This route limits the prompt
+on filesystem cache or process memory. Set `EngineOptions.Ling33FlashStreamingBudgetBytes = 12L << 30` for 12 GiB. This route limits the prompt
 plus generation to 2,048 tokens.
-
-```csharp
-using HartsyInference.Engine;
-using HartsyInference.Engine.Dispatch;
-using HartsyInference.Engine.Requests;
-
-string root = args[0];
-using InferenceEngine engine = new("cpu", new EngineOptions { Ling33FlashStreamingBudgetBytes = 12L << 30 });
-ModelSpec model = new() { Requested = root, Modality = Modality.Text, LocalPath = root };
-TextRequest request = new()
-{
-    Device = "cpu",
-    Messages = [new TextMessage { Role = TextRole.User, Content = "Hello" }],
-    EnableThinking = false,
-    Temperature = 0,
-    MaxTokens = 8,
-};
-TextResult response = await engine.Text.GenerateAsync(model, request);
-Console.WriteLine(response.Text);
-```
 
 Use the unmodified `config.json`, `model.safetensors.index.json`, `tokenizer.json` and `chat_template.jinja`
 from the pinned release. The service checks their SHA-256 digests and checks all 53 shard names and aggregate
@@ -217,12 +160,6 @@ dotnet test tests/HartsyInference.LLM.Tests -c Release --filter FullyQualifiedNa
 The partial directory is suitable only for the direct decoder test. It cannot stand in for the full checkpoint
 in the engine service.
 
-The measured subset contained 5,356 native tensors from all 53 shards. This covered 63 KDA layers, 9 MLA
-layers, every shared expert and 544 of the 34,816 routed experts. Local safetensors files occupied
-26,568,499,896 bytes. The pinned byte ranges were checked against the release revision, shard LFS digests
-reported by the server, lengths and offsets. SHA-256 hashes were recorded for each extracted tensor.
-Whole-shard digests cannot be independently verified from a subset.
-
 Both paths selected token 2 (`#`) with no chat role, prompt text or sampling seed. The ten highest token IDs
 were identical in order. Over the vocabulary the maximum absolute difference was 1.24e-5, mean absolute
 difference 1.76e-6 or less, and cosine similarity 0.999999999999.
@@ -231,12 +168,6 @@ difference 1.76e-6 or less, and cosine similarity 0.999999999999.
 | --- | ---: | --- |
 | Hartsy F32 | 12.7432699 | 3.808 s to open and 508.095 s to run one token |
 | PyTorch F32 | 12.7432728 | 397.465 s to open and run one token |
-
-The .NET test host peaked at 25,142,358,016 bytes including mapped pages. The logical weight reads for this
-one token totaled 25,280,196,224 bytes, including just one row of the embedding matrix. Host storage was
-shared with other transfers. Filesystem cache, competing I/O and cold starts were uncontrolled. This check
-does not establish full-checkpoint loading, conversational quality, sustained decode speed, vision support
-or memory use with longer sequences.
 
 Raw F32 logits had SHA-256 digests
 `e5fdc0fd88167433d01ba92f2267330da730eb38df850fabc68c0d61bf08fbb5` (Hartsy) and

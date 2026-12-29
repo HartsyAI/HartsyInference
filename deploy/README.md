@@ -1,9 +1,12 @@
 # Deploying HartsyInference.API
 
-Unsafe/native faults can terminate the process before managed exception handlers run. Use a process
-supervisor; this is recovery, not proof that model faults are isolated.
+Use external supervision for native faults that terminate the process. Set `ASPNETCORE_URLS` and
+[server options](../src/HartsyInference.API/HartsyInferenceServerOptions.cs) via `HartsyInference__<Field>`.
 
 ## systemd
+
+Adjust `WorkingDirectory` and `ExecStart` for the published app. When overriding `ExecStart` in a drop-in, clear
+its old value first. Review [restart limits](systemd/hartsyinference-server.service) before enabling.
 
 ```bash
 sudo cp deploy/systemd/hartsyinference-server.service /etc/systemd/system/
@@ -12,31 +15,23 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now hartsyinference-server
 ```
 
-Set WorkingDirectory/ExecStart for your installation and HartsyInference__* environment settings.
-Inspect the [unit](systemd/hartsyinference-server.service) for restart and rate-limit policy;
-use systemctl status and journalctl -u hartsyinference-server to diagnose failures.
-
 ## Restart wrapper
+
+Without systemd use [the wrapper](run-with-restart.sh). Controls are `HARTSY_RESTART_DELAY_SECS`,
+`HARTSY_CRASH_WINDOW_SECS` and `HARTSY_MAX_CRASHES_IN_WINDOW`.
 
 ```bash
 ./deploy/run-with-restart.sh /path/to/HartsyInference.API.dll
 ```
 
-[run-with-restart.sh](run-with-restart.sh) exposes HARTSY_RESTART_DELAY_SECS,
-HARTSY_CRASH_WINDOW_SECS, and HARTSY_MAX_CRASHES_IN_WINDOW. Set ASPNETCORE_URLS and
-[server options](../src/HartsyInference.API/HartsyInferenceServerOptions.cs) for the deployment.
-
 ## Health checks
 
-- /health is process liveness (unconditional 200 while the route responds).
-- /ready resolves Engine.BackendDescription, returning 503 if that throws. It does **not** check
-  individual loaded-model workers or prove generation is healthy. Do not use it as that guarantee.
+[Probe behavior](../src/HartsyInference.API/Endpoints/HealthEndpoints.cs) depends on scope.
 
-The source contract is [HealthEndpoints.cs](../src/HartsyInference.API/Endpoints/HealthEndpoints.cs).
-Model-level readiness, draining, and fault-isolation verification remain [open work](../docs/Checklists/ROADMAP.md).
+- `/health` returns 200 while the process responds.
+- `/ready` resolves the backend description. Errors return 503.
+- `/ready?model=<id>` returns 200 for a ready text deployment matching the exact deployment ID or model name.
+  Otherwise it returns 503, including `not_deployed`. Aliases and alternative paths do not match.
+- `/version` reports assembly version, backend selector and description.
 
-## Phone-call voice agent: moved
-
-The phone gateway and voice host (SIP/RTP, PhoneLink, the systemd units and install scripts that used to
-live here) are now a separate app: [HartsyAI/HartsyPhone](https://github.com/HartsyAI/HartsyPhone). This
-repo no longer builds, tests, or deploys any of it.
+A ready response does not exercise generation. The phone gateway lives in [HartsyPhone](https://github.com/HartsyAI/HartsyPhone).

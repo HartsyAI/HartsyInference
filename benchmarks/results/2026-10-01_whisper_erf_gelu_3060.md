@@ -1,11 +1,7 @@
-# Whisper exact (erf) GELU: small.en on the RTX 3060 — 2026-10-01
+# Exact GELU on Whisper, RTX 3060, 2026-10-01
 
-Latency and token check for `fix/whisper-erf-gelu`, which replaces the tanh GELU in `WhisperEncoder` and
-`WhisperDecoder` with the exact erf form Whisper uses. Gate, unchanged: small.en ≤ 350 ms per utterance for 2, 5 and
-10 s of speech, in-process and warm on the 3060; JFK 11/11. Measured in the same slot as #211's re-check
-([results](2026-10-01_whisper_logmel_3060.md)), whose header — GPU, driver, host, quiet window, lock, `--verify-since`
-after every arm — applies unchanged; the arms below ran between that slot's C/D and A2/B2 arms (06:55:48–06:58:06Z),
-each followed by a clean `--verify-since`.
+Use the [log-mel run](2026-10-01_whisper_logmel_3060.md) for hardware and baseline arms.
+The encoder and decoder used erf in place of tanh GELU.
 
 | Arm | Build | Compared with |
 |---|---|---|
@@ -23,28 +19,6 @@ each followed by a clean `--verify-since`.
 | 10 s | 16k | 193.5 / 186.3 | 186.6 (194.6) | 177.5 / 173.2 | 189.4 (193.1) | met |
 | 10 s | narrowband | 191.7 / 184.5 | 188.9 (194.5) | 176.2 / 173.1 | 177.4 (178.6) | met |
 
-The erf kernel costs what the tanh one does: each pair of columns sits inside the spread of the two runs it is
-compared with. Tokens: identical to the respective comparison arm in every gate case, including the full clip at
-16 kHz and narrowband, the timestamped decode and the streaming pass; recall unchanged (full clip 100 %, JFK 11/11).
-
-## Regression — other checkpoints (1 warm + 2 timed, indicative)
-
-| Model | Case | baseline (C) | this branch (F) | #211 (D) | #211 + erf GELU (H) | tokens |
-|---|---|---:|---:|---:|---:|---|
-| whisper-tiny | full 16k / narrowband / 5 s | 165.2 / 166.8 / 72.1 | 165.9 / 153.9 / 68.4 | 84.7 / 99.7 / 36.0 | 85.2 / 96.5 / 51.3 | identical to C and D respectively |
-| whisper-small | full 16k / narrowband / 5 s | 249.8 / 182.5 / 111.3 | 195.4 / 182.5 / 109.9 | 197.4 / 175.1 / 110.3 | 260.6 / 195.3 / 109.3 | identical |
-| whisper-medium | full 16k / narrowband / 5 s | 426.8 / 421.3 / 269.9 | 414.1 / 415.2 / 268.7 | 398.2 / 397.1 / 260.4 | 398.6 / 398.8 / 260.1 | identical |
-| distil-large-v3 | full 16k / narrowband / 5 s | 352.5 / 352.0 / 311.1 | 352.2 / 350.6 / 311.5 | 331.2 / 330.7 / 301.6 | 334.3 / 331.6 / 301.4 | identical |
-| distil-large-v3.5 | full 16k / narrowband / 5 s | 1120.7 / 1098.1 / 1059.1 | 424.9 / 426.9 / 386.6 | 408.0 / 411.4 / 374.2 | 811.7 / 799.1 / 763.3 | identical |
-
-distil-large-v3.5's wall clock varies between arms on this box (see #211's results); small's full-clip 16 kHz row moves
-between 195 and 261 ms across arms of the same code. Neither tracks the GELU.
-
-## Against the HF reference, on the GPU
-
-Of the 21 bench cases the CPU parity set also covers, this branch alone decodes 19 exactly as the HF reference does —
-the same 19 as the baseline, since its log-mel is still the old one — and #211 plus this branch all 21, as #211 alone
-does. None of the four CPU near-ties is among these 21 cases, so the GELU shows in the CPU parity instead: with #211's
-log-mel, the CPU-backend decodes equal the HF reference's on all 144 cases of the parity set (six models, 12 clips,
-with and without timestamps), from 140 with the tanh form
-([parity](../../docs/Checklists/PARITY_VERIFICATION.md#stt)).
+All six cases stayed below 350 ms. GPU token matches against Hugging Face were 19/21 with old log-mel and
+21/21 with #211, independent of GELU in this subset. On CPU with #211, erf matched 144/144 versus 140 with tanh.
+See [STT evidence](../../docs/Checklists/Parity/Audio.md#stt) and [other checkpoint timings](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/benchmarks/results/2026-10-01_whisper_erf_gelu_3060.md#L30-L42).

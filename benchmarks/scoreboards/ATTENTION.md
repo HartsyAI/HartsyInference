@@ -1,9 +1,7 @@
-# Attention kernels — HartsyInference vs PyTorch SDPA and Comfy Kitchen INT8
+# Attention kernels on RTX 4090 and 3060
 
-Attention timed on the shapes the flagship models run, frozen from `diagnostics.profileShapes` logs into
-[`attention_shapes.json`](../python-baseline/attention_shapes.json): our kernels against PyTorch 2.13's SDPA backends and
-Comfy Kitchen 0.2.37's `int8_attention`, on the same card. Recorded 2026-10-20 at the start of the attention overhaul
-(Phase 0). Later phases add dated rows beside these, never in place of them.
+Frozen [shapes](../python-baseline/attention_shapes.json), PyTorch 2.13 SDPA and Comfy Kitchen 0.2.37 INT8,
+2026-10-20. Later measurements need their own dated rows.
 
 **Method.** Median of 20 timed trials after 3 warm-ups (CUDA events), one shape at a time on an idle card. Error is
 relative L2 against an F32 reference with TF32 off, over sampled query rows. An arm is timed as `kernel` (the attention
@@ -125,8 +123,9 @@ widening and casts around attention. The last three columns are the step-time cu
 
 ## cuDNN 9.24 capability probes
 
-Each probe built a fused SDPA graph in its own process, ran it and compared it with an F32 reference
-([`tests/cudnn-probes.sh`](../../tests/cudnn-probes.sh)).
+Each fused SDPA graph ran in a separate process against an F32 reference.
+See the [3060](../results/2026-10-20_attention_phase0/3060/cudnn-probes/summary.txt)
+and [4090](../results/2026-10-20_attention_phase0/4090/cudnn-probes/summary.txt) probe logs.
 
 | Card | Result |
 |---|---|
