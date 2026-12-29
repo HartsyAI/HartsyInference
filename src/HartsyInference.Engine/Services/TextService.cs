@@ -1291,7 +1291,8 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         if (!rawCompletion && genRequest.EffectiveMessages() is not null && MuseSparkOutputParser.Handles(template, tokenizer))
         {
-            return new MuseSparkOutputParser(tokenizer, genRequest.Tools);
+            bool direct = template is MuseGlimmerChatTemplate && MuseGlimmerChatTemplate.DirectAnswer(genRequest.EnableThinking, genRequest.Tools);
+            return new MuseSparkOutputParser(tokenizer, genRequest.Tools, startsInContent: direct);
         }
         if (!rawCompletion && genRequest.EffectiveMessages() is { } controlMessages && template.ResponseMarkers is { } markers && ControlTokenOutputParser.Handles(markers, tokenizer))
         {
