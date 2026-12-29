@@ -10,12 +10,24 @@ repeatable workload. Alternate baseline and candidate on the same device at leas
 The receipt checks exact numerical agreement and identical bytes for the required output
 across all runs. A legitimate change to output values needs a different approved comparison
 policy, including recovery from an intentional baseline failure. This workflow has no tolerance override.
+For changed outputs or unrepresented endpoints (such as speech transcription, video or text without
+scores), keep the PR in draft until an endpoint-specific policy is approved and implemented. Define the
+expected result, independent reference, metrics and acceptance limits before testing. Retain evidence
+from the affected path. An unrelated exact generation cannot stand in for that comparison.
 
 Choose a generated PNG, WAV or text score TSV as the required output. The comparator also
 checks additional numerical dumps in the capture directories, but a tensor alone is insufficient.
+Save the actual CLI argument array in JSON alongside **every** directory, for example
+`base1.command` next to `base1/`. Use the same explicit `--backend` selector as the
+manifest (`cpu`, `cuda` or `vulkan`, with an optional GPU index). Use the `image` command
+for PNG, or `speak`, `music` or `live-music` for WAV. Record any applied settings file in the
+manifest. A null file digest means no settings file was used. Every run additionally requires
+the same digest of the file setting and CLI arguments, including `--set` overrides. The
+comparison ignores launcher and build paths, output paths and the teacher-forcing argument.
+Keep other paths and argument order identical across runs.
+
 For text, include a nonempty decoded `reply.txt` alongside the TSV in **every** manifest.
-Save the actual CLI argument array in JSON alongside each directory, for example
-`base1.command` next to `base1/`. Include the `text` command and its `--scores-out` option.
+Include the `text` command and its `--scores-out` option.
 The receipt records the command hash and whether it supplied `--teacher-force`. Generate
 each baseline and at least one candidate freely. Other candidate runs may use teacher forcing.
 

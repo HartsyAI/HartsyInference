@@ -18,6 +18,38 @@ function positive(value) {
   return Number.isSafeInteger(value) && value > 0;
 }
 
+// Discard only the launcher, build path and per-run capture paths. Keep every generation setting, in order.
+export function commandSettings(args, backend, required) {
+  requireValue(Array.isArray(args) && args.every(arg => typeof arg === 'string'), 'CLI argument array');
+  const verbs = {tsv: ['text'], png: ['image'], wav: ['speak', 'music', 'live-music']};
+  const commands = verbs[required.split('.').at(-1).toLowerCase()];
+  const start = args.findIndex(arg => commands?.includes(arg));
+  requireValue(start >= 0 && !args.slice(0, start).some(arg => arg.startsWith('-')), 'generation command');
+  const settings = [args[start]];
+  let selected, scored = false, teacher = false;
+  for (let i = start + 1; i < args.length; i++) {
+    const arg = args[i];
+    const flag = arg.split('=', 1)[0];
+    if (!['-o', '--output', '--scores-out', '--teacher-force', '-b', '--backend'].includes(flag)) {
+      settings.push(arg);
+      continue;
+    }
+    const value = arg === flag ? args[++i] : arg.slice(flag.length + 1);
+    requireValue(label(value) && !value.startsWith('-'), 'command value for ' + flag);
+    if (flag === '-b' || flag === '--backend') {
+      requireValue(selected === undefined, 'unique backend selection');
+      selected = value;
+      settings.push('--backend', value);
+    }
+    if (flag === '--scores-out') scored = true;
+    if (flag === '--teacher-force') teacher = true;
+  }
+  requireValue(selected === backend, 'CLI and manifest backend');
+  const text = settings[0] === 'text';
+  requireValue(text ? scored : !scored && !teacher, 'scored text command');
+  return {settings, decode: text ? (teacher ? 'teacher' : 'free') : undefined};
+}
+
 function recordedTime(value) {
   // Date.parse alone normalizes invalid calendar dates. Keep .NET's optional seven fractional digits.
   const match = label(value) && /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,7}))?Z$/.exec(value);
@@ -65,13 +97,14 @@ export function validateReceipt(receipt, pr) {
       const arm = pair[name];
       requireValue(arm?.commit === receipt[name] && arm.modelSha256 === receipt.modelSha256 && arm.inputsSha256 === receipt.inputsSha256,
         'recorded model, inputs or revision');
-      requireValue(label(arm.backend) && label(arm.device) && ['cpu', 'cuda', 'vulkan'].includes(arm.backendKind), 'backend and device');
+      requireValue(label(arm.backend) && label(arm.device) && /^(cpu|(?:cuda|vulkan)(?::\d+)?)$/.test(arm.backend)
+        && arm.backend.split(':')[0] === arm.backendKind, 'backend and device');
       requireValue(arm.settingsSha256 === null || matches(arm.settingsSha256, digest), 'settings digest');
+      requireValue(matches(arm.commandSha256, digest) && matches(arm.commandSettingsSha256, digest), 'command or CLI settings');
       requireValue(matches(arm.outputSha256, digest) && matches(arm.manifestSha256, digest), 'output or manifest digest');
       requireValue(positive(arm.generatedBytes) && matches(arm.generatedSha256, digest), 'generated output');
       if (text) {
-        requireValue(matches(arm.commandSha256, digest) && arm.outputSha256 !== arm.generatedSha256,
-          'text command or distinct decoded reply');
+        requireValue(arm.outputSha256 !== arm.generatedSha256, 'distinct decoded reply');
         requireValue(arm.decode === 'free' || (name === 'candidate' && arm.decode === 'teacher'), 'text decode mode');
         if (name === 'candidate' && arm.decode === 'free') freeCandidate = true;
       } else {
@@ -86,9 +119,9 @@ export function validateReceipt(receipt, pr) {
       lastTime = time;
       // Exact mode also requires repeatability across pairs of this same workload.
       const identity = JSON.stringify([arm.backend, arm.backendKind, arm.device, arm.settingsSha256, arm.outputSha256, count,
-        arm.generatedBytes, arm.generatedSha256]);
+        arm.generatedBytes, arm.generatedSha256, arm.commandSettingsSha256]);
       reference ??= identity;
-      requireValue(identity === reference, 'repeatable output, counts and device');
+      requireValue(identity === reference, 'repeatable output, counts, settings and device');
     }
   }
   requireValue(!text || freeCandidate, 'independent candidate generation');

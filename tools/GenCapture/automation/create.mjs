@@ -3,7 +3,7 @@ import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
-import {validateReceipt} from './receipt.mjs';
+import {commandSettings, validateReceipt} from './receipt.mjs';
 
 const [, , planPath, comparator] = process.argv;
 if (!planPath || !comparator) throw new Error('Usage: node create.mjs PLAN.json PATH_TO_HARTSY_GENCAPTURE');
@@ -19,19 +19,13 @@ function capture(arm) {
   const generated = text ? 'reply.txt' : required;
   const output = readFileSync(path.join(directory(arm), generated));
   if (!output.length || hash(output) !== fileHashes[generated]) throw new Error('Missing or changed generated artifact.');
-  let decode, commandSha256;
-  if (text) {
-    if (!output.toString('utf8').trim()) throw new Error('Empty decoded reply.');
-    const bytes = readFileSync(directory(arm) + '.command');
-    const args = JSON.parse(bytes);
-    if (!Array.isArray(args) || !args.every(arg => typeof arg === 'string') || !args.includes('text')
-      || !args.some(arg => /^--scores-out(?:=|$)/.test(arg))) throw new Error('Missing scored text command.');
-    decode = args.some(arg => /^--teacher-force(?:=|$)/.test(arg)) ? 'teacher' : 'free';
-    commandSha256 = hash(bytes);
-  }
+  if (text && !output.toString('utf8').trim()) throw new Error('Empty decoded reply.');
+  const command = readFileSync(directory(arm) + '.command');
+  const {settings, decode} = commandSettings(JSON.parse(command), backend, required);
+  const commandSettingsSha256 = hash(JSON.stringify([settingsSha256, settings]));
   const {wallMs, peakRamBytes, peakVramBytes} = arm;
   return {commit, recordedUtc, backend, backendKind, device, settingsSha256, modelSha256, inputsSha256,
-    generatedSha256: fileHashes[generated], generatedBytes: output.length, decode, commandSha256,
+    generatedSha256: fileHashes[generated], generatedBytes: output.length, decode, commandSha256: hash(command), commandSettingsSha256,
     manifestSha256, outputSha256: fileHashes[required], wallMs, peakRamBytes, peakVramBytes};
 }
 

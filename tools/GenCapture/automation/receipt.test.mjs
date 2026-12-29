@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {context, measuredCount, needsReview, review, validateReceipt, withLiveBase} from './receipt.mjs';
+import {commandSettings, context, measuredCount, needsReview, review, validateReceipt, withLiveBase} from './receipt.mjs';
 
 const baseline = 'a'.repeat(40), candidate = 'b'.repeat(40);
 const pr = {state: 'open', base: {ref: 'main', sha: baseline}, head: {sha: candidate}};
@@ -10,7 +10,7 @@ function fixture() {
   const modelSha256 = 'a'.repeat(64), inputsSha256 = 'b'.repeat(64);
   const arm = (commit, n) => ({
     commit, recordedUtc: new Date(1750000000000 + n * 1000).toISOString(), modelSha256, inputsSha256,
-    backend: 'cpu', backendKind: 'cpu', device: 'CPU', settingsSha256: null,
+    backend: 'cpu', backendKind: 'cpu', device: 'CPU', settingsSha256: null, commandSettingsSha256: 'd'.repeat(64),
     outputSha256: 'f'.repeat(64), manifestSha256: String(n).repeat(64),
     generatedSha256: 'e'.repeat(64), generatedBytes: 24, commandSha256: 'c'.repeat(64),
     decode: n === 2 ? 'teacher' : 'free',
@@ -19,6 +19,34 @@ function fixture() {
   const pair = n => ({baseline: arm(baseline, n), candidate: arm(candidate, n + 1), summary});
   return {version: 1, baseline, candidate, required: 'text.tsv', evidence: 'bench/run', modelSha256, inputsSha256, pairs: [pair(1), pair(3)]};
 }
+
+test('the command records settings independently of build and output paths', () => {
+  const args = ['dotnet', 'a.dll', 'text', '-b', 'cpu', '--seed', '1', '--set', 'threads=2', '-o', 'a', '--scores-out=a.tsv'];
+  const parse = command => commandSettings(command, 'cpu', 'text.tsv');
+  const base = parse(args);
+  const forced = parse(['dotnet', 'b.dll', ...args.slice(2, 9), '--output=b', '--scores-out', 'b.tsv', '--teacher-force=a.tsv']);
+  assert.equal(base.decode, 'free');
+  assert.equal(forced.decode, 'teacher');
+  assert.deepEqual(base.settings, forced.settings);
+  for (const [i, value] of [[6, '2'], [8, 'threads=3']]) {
+    const changed = [...args];
+    changed[i] = value;
+    assert.notDeepEqual(base.settings, parse(changed).settings);
+  }
+  for (const invalid of [[], args.slice(0, -1), [...args, '--teacher-force'], [...args, '--backend=cpu'], args.filter(a => a !== '-b')])
+    assert.throws(() => parse(invalid));
+  assert.throws(() => commandSettings(args, 'cuda', 'text.tsv'));
+  assert.throws(() => commandSettings(args, 'cpu', 'image.png'));
+  assert.equal(commandSettings(['image', '--backend=cpu'], 'cpu', 'image.png').decode, undefined);
+});
+
+test('the backend and effective CLI settings must be explicit on every run', () => {
+  for (const change of [{backend: 'auto'}, {backend: null}, {backend: 'cuda:0'}, {device: ''}, {commandSettingsSha256: null}]) {
+    const receipt = fixture();
+    for (const pair of receipt.pairs) for (const arm of [pair.baseline, pair.candidate]) Object.assign(arm, change);
+    assert.throws(() => validateReceipt(receipt, pr));
+  }
+});
 
 test('read counts only from typed, successful numerical comparisons', () => {
   assert.equal(measuredCount('text.tsv', summary), 7);
@@ -59,7 +87,6 @@ test('image and audio reports refer to the measured endpoint', () => {
       pair.summary = summary;
       for (const arm of [pair.baseline, pair.candidate]) {
         delete arm.decode;
-        delete arm.commandSha256;
         arm.generatedSha256 = arm.outputSha256;
       }
     }
@@ -96,7 +123,7 @@ test('fail closed on absent, stale, duplicated or inconsistent evidence', () => 
   for (const name of ['baseline', 'candidate']) {
     for (const [key, invalid] of Object.entries({
       commit: null, modelSha256: 'x', inputsSha256: '', backend: 'auto', backendKind: 'unknown', device: 'other',
-      settingsSha256: 'd'.repeat(64), outputSha256: 'e'.repeat(64), manifestSha256: null,
+      settingsSha256: 'd'.repeat(64), commandSettingsSha256: 'b'.repeat(64), outputSha256: 'e'.repeat(64), manifestSha256: null,
       wallMs: 0, peakRamBytes: Infinity, peakVramBytes: -1, recordedUtc: '',
     })) {
       const r = fixture();
