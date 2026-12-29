@@ -1,0 +1,43 @@
+name: Windows CPU comparison
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-cpu-comparison.yml'
+permissions:
+  contents: read
+jobs:
+  cpu:
+    if: github.event.pull_request.number == 2097
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            revision: db871395f30ec6b5ba44f1ae9c6bb59b590dff60
+          - os: windows-2025
+            revision: 51c7840574ffa2cb6edcf46a5f89c00e57165d5e
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_PROCESSOR_COUNT: '3'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.revision }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - name: Run all CPU projects one at a time
+        shell: bash
+        run: |
+          failed=0
+          for project in tests/*/*.Tests.csproj; do
+            echo "::group::$project"
+            dotnet test "$project" -c Release --filter 'Category!=SyntheticSmoke&Category!=Integration&Category!=GpuIntegration&Category!=GpuBenchmark&Category!=GpuRepro&Category!=Slow&Network!=Real' || failed=1
+            echo '::endgroup::'
+          done
+          exit "$failed"
