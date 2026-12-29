@@ -8,9 +8,13 @@ namespace HartsyInference.Diffusion.Models.Magi2;
 /// <summary>Reads a single routed MAGI-2 matrix at a time. The caller owns the shard set and each returned copy.</summary>
 internal sealed class Magi2ExpertMatrix
 {
-    private const int HeadCount = 16;
-    private const int ExpertsPerHead = 256;
-    private const int Slots = HeadCount * ExpertsPerHead;
+    /// <summary>Independent routing heads per transformer layer.</summary>
+    internal const int HeadCount = 16;
+
+    /// <summary>Local expert ids restart at zero in each head.</summary>
+    internal const int ExpertsPerHead = 256;
+
+    internal const int Slots = HeadCount * ExpertsPerHead;
     private const int ScaleGroup = 16;
     private const int RotationGroup = 256;
     /// <summary>Width of a routed token after the split projection.</summary>
