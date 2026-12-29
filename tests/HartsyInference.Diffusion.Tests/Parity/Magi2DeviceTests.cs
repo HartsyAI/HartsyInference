@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Tensors;
@@ -27,7 +28,7 @@ public sealed class Magi2DeviceTests(ITestOutputHelper log)
         using CudaBackend cuda = GpuDevices.OpenCuda();
         const long bytes = Magi2Residency.ExpertBytes;
         MoeExpertOffload device = CudaMoeOffload.CreateDeviceOnly(cuda, bytes, []);
-        using Magi2Residency residency = new(host, 2 * bytes, device);
+        using Magi2Residency residency = new(host, 2 * bytes, device, cuda);
         using TensorReadAhead<Magi2ExpertRead> reader = new(static request => request.Load());
         using Tensor inputs = expected.ReadTensor("input");
         using Tensor rows = inputs.SliceRows(0, 2);
@@ -38,12 +39,13 @@ public sealed class Magi2DeviceTests(ITestOutputHelper log)
         for (int pass = 0; pass < 2; pass++)
         {
             using Tensor result = new(rows.Shape, DType.BF16);
-            head.Forward(cuda, result, rows, observeIds: (_, selected) =>
+            IBackend routing = pass == 0 ? cuda : host;
+            head.Forward(routing, result, rows, observeIds: (_, selected) =>
             {
-                cuda.OffloadActivation(selected);
+                routing.OffloadActivation(selected);
                 Assert.True(selected.AsReadOnlySpan<int>().SequenceEqual(ids.AsReadOnlySpan<int>()));
             }, reader: reader, residency: residency);
-            cuda.OffloadActivation(result);
+            routing.OffloadActivation(result);
             using Tensor actual = result.CastTo(DType.F32);
             Magi2Parity.Check(log, $"pass {pass}", actual, baseline, 0.01, 0.025);
             log.WriteLine($"Device {device.Cache.Stats}, host {residency.Stats}, routes {device.Stats}");

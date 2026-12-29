@@ -9,7 +9,7 @@ namespace HartsyInference.Diffusion.Models.Magi2;
 
 /// <summary>One transformer's reusable expert placement. Owns the caches and borrows the host backend.
 /// Only complete experts fitting the RAM budget enter a bank. Cold experts stay on disk.</summary>
-internal sealed class Magi2Residency(IBackend host, long hostBytes, MoeExpertOffload? device = null) : IDisposable
+internal sealed class Magi2Residency(IBackend host, long hostBytes, MoeExpertOffload? device = null, IBackend? accelerator = null) : IDisposable
 {
     private const int Count = Magi2ExpertMatrix.ExpertsPerHead;
     internal const long ExpertBytes = 3L * Magi2ExpertMatrix.Intermediate * Magi2ExpertMatrix.HeadWidth * sizeof(ushort);
@@ -85,7 +85,7 @@ internal sealed class Magi2Residency(IBackend host, long hostBytes, MoeExpertOff
     /// <summary>Null means stream this expert through the bounded checkpoint reader.</summary>
     internal ExpertWeights? Find(int expert) => _weights[expert];
 
-    internal IBackend Runner(int expert, IBackend backend) => _resident[expert] ? backend : Host;
+    internal IBackend Runner(int expert, IBackend backend) => _resident[expert] ? accelerator ?? backend : Host;
 
     internal void End(bool completed)
     {

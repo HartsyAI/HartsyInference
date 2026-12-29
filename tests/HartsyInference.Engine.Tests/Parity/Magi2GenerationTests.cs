@@ -21,6 +21,28 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
     public void SynchronizesAudioToDecodedFrames(double seconds, int video, int audio) =>
         Assert.Equal((video, audio), Magi2Sampler.Lengths(seconds));
 
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS")]
+    [Trait("Category", "GpuIntegration")]
+    public async Task GenerateClip()
+    {
+        static string PathFor(string key) => Environment.GetEnvironmentVariable("MAGI2_" + key)!;
+        using InferenceEngine engine = new("cuda");
+        Magi2Request request = new(PathFor("W4A8"), PathFor("TEXT"), PathFor("WAN"), PathFor("EAR"), PathFor("STATS"),
+            "Rain", 16, 16, 0.08, 42, Steps: 1, Memory: new() { ExpertCacheRam = "12MiB", ExpertCacheVram = "6MiB" });
+        VideoGenerationResult result = await engine.Video.GenerateMagi2Async(request);
+        Assert.Equal(25, result.Fps);
+        Assert.Equal(2, result.Frames.Count);
+        Assert.Equal(16 * 16 * 3, result.Frames[0].Rgb.Length);
+        Assert.NotNull(result.Audio);
+        Assert.Equal(2, result.Audio.ChannelCount);
+        Assert.Equal(3528, result.Audio.FrameCount);
+        foreach (float[] samples in result.Audio.Channels)
+        {
+            Assert.True(samples.All(float.IsFinite));
+            Assert.Contains(samples, sample => sample != 0);
+        }
+    }
+
     [RealWeightsFact("MAGI2_TEXT")]
     [Trait("Category", "GpuIntegration")]
     public void EncodeText()
@@ -49,7 +71,8 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         (int v, int a) = Magi2Sampler.Lengths(0.24);
         using Tensor video = new(new TensorShape([1, 48, v, 2, 2]), DType.F32);
         using Tensor audio = new(new TensorShape(a, 64), DType.F32);
-        Magi2Sampler.Sample(backend, source, text, video, audio, 42, steps: 1, hostExpertBytes: 128L << 20);
+        using Magi2Residency residency = new(backend, 128L << 20);
+        Magi2Sampler.Sample(backend, source, text, video, audio, 42, steps: 1, residency);
         Assert.All(video.AsReadOnlySpan<float>().ToArray(), v => Assert.True(float.IsFinite(v)));
         Assert.All(audio.AsReadOnlySpan<float>().ToArray(), v => Assert.True(float.IsFinite(v)));
         Save("video", video);
