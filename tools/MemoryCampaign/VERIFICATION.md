@@ -1,8 +1,29 @@
-# Memory campaign evidence, 2026-12-26 to 28 UTC
+# Memory campaign evidence, 2026-12-26 to 29 UTC
 
 Windows i7-9700K, .NET 10, local weights. Initial comparison against `639a1ceb6` with other jobs active.
 Results span revisions. See [GPU runs](CUDA.md), [earlier executions](ARCHITECTURES.md) and [replay](README.md).
 The original [measurement log](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/tools/MemoryCampaign/VERIFICATION.md) records individual revisions, thresholds, failures and skipped tests.
+
+## December 29 CPU runs
+
+Both runs used the existing checkpoints at engine revision `36bcd9b50`, Linux x64, .NET 10, eight AMD EPYC 7713
+vCPUs and a 64,000,000,000-byte cgroup. Each launched in a fresh process with 61,021 MiB of host room. The runner
+verified the staged files against SHA-256 digests of the local payloads. The measurements below exclude staging.
+They supplement the December 28 snapshot. They do not alter its counts.
+
+| Case | Execution and output | Peak working set |
+|---|---|---:|
+| LiveMusic, Magenta RT3 base + SpectroStream | The [two-frame recipe](README.md) completed in 25.980 s under its 28 GiB RAM, 32 GiB commit launch guards and 22 GiB process cap. | 16.98 GiB |
+| Decision, Nemotron NVFP4 | Three different saved requests through `DecideAsync` took 55.498 s cold, then 35.534 and 134.705 s with the same engine. | 22.75 GiB |
+
+The Magenta WAV contained 3,840 stereo PCM16 samples per channel at 48 kHz. The first 1,920 samples on each
+channel were silent lookahead. The next 1,920 ranged from −156 to 157 on the left and −184 to 190 on the right.
+This covers the first varying frame. Sustained playback and perceptual quality remain unverified.
+
+Nemotron matched the expected choices and input token counts. Maximum absolute differences were 0.000002024
+against `nemotron_decision_reference.json` and 0.000393 against `nemotron_upstream_answers.json` (BF16).
+The respective limits were 0.00001 and 0.001. Immediately after disposal, live mapped bytes returned to zero
+but `NativeBuffer.LiveBytes` measured 7,466,991,616 bytes above the starting value. Teardown needs follow-up.
 
 ## Architecture coverage on December 28 UTC
 
@@ -20,7 +41,7 @@ Catalog entries may contain several graphs or lack weights. This snapshot establ
 | Embedding | [Granite via the CPU service](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/tools/MemoryCampaign/VERIFICATION.md#L80-L85) | Same decoder as Text. The Qwen3-Embedding HF component ran separately. A trained GGUF embedding checkpoint remains unverified. |
 | Fx | `demucs`, `kim-vocal-2`, `resemble-enhance`, `voice-isolator`, `voice-isolator-realtime` | The realtime isolator is causal. DeFormer S timed out. |
 | Image | `sd15`, `sdxl` | SDXL failed on the 3060. Klein has prior output only. |
-| LiveMusic | — | The installed Magenta RT3 still needs a new memory measurement through the first audible frame. A one-frame stream returns lookahead silence. |
+| LiveMusic | — | A single Magenta RT3 frame returned lookahead silence. See the [two-frame run](#december-29-cpu-runs). |
 | Mesh | `budget3d-idol`, `hunyuan3d-mini`, `hunyuan3d-part` | Idol, shape and P3-SAM are separate. See the historical mesh outputs for the other configurations. |
 | Music | `musicgen`, `stableaudio` | MusicGen Small and Stable Audio Open Small ran. AudioGen shares a decoder but its loader remains untested end to end. |
 | Restore | — | SeedVR2 conversion, host profile and phase fixtures. No complete checkpoint located. |
