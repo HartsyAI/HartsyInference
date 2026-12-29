@@ -5,7 +5,10 @@
 ## MAGI-2 W4A8 expert decode
 
 2026-12-29, CPU, PyTorch 2.6.0. [Pinned W4A8 checkpoint and tensor layouts](../../Research/MAGI_2_ARCHITECTURE.md#expert-storage).
-The first run used HTTP ranges, then the 43 tensors from layer 2 of the same single-file checkpoint.
+Initial runs used ranges and an extract of layer 2. The final 31 focused tests passed with the
+274,977,049,816-byte single-file checkpoint after its SHA-256 matched the pinned LFS digest.
+Read-ahead decoded the final expert (head 15, local id 255) of every routed layer from 2 through 37.
+All 72 BF16 projection digests matched independent PyTorch outputs. Other experts were not exhaustively checked.
 The reference independently decodes the W4A8 grid with a dense 256-wide rotation. Both matrices of
 head 15, expert 255 matched exactly (3,145,728 BF16 values), as did all 2,048 outputs for four saved
 BF16 input rows from a CPU generator seeded with 42. Limits were 0.001 maximum absolute and 1e-4
@@ -40,7 +43,8 @@ NormModulate's wider CPU reduction restored the selection with the original limi
 
 Run [magi2_expert.py](../../../tests/python-reference/magi2_expert.py) and
 [magi2_moe.py](../../../tests/python-reference/magi2_moe.py) with the checkpoint and a separate
-fresh output path for each. Set MAGI2_W4A8 to the checkpoint, MAGI2_REFERENCE and MAGI2_MOE_REFERENCE
+fresh output path for each. Pass --all-layers to magi2_expert.py.
+Set MAGI2_W4A8 to the checkpoint, MAGI2_REFERENCE and MAGI2_MOE_REFERENCE
 to those outputs respectively, and HARTSY_REQUIRE_REAL_WEIGHTS=1. Run the diffusion test project
 with filter FullyQualifiedName~Magi2. This covers a CPU component, excluding attention, residual mixing,
 full denoising, GPU execution, and media quality.

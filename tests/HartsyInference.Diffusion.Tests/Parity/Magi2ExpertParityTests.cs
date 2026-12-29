@@ -1,6 +1,8 @@
+using System.Security.Cryptography;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Magi2;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
 using Xunit.Abstractions;
@@ -74,6 +76,41 @@ public sealed class Magi2ExpertParityTests(ITestOutputHelper output)
         head.Forward(backend, actual, rows);
         AssertClose("combined", actual, target, 0.01, 0.025);
         Assert.Equal(0, source.MappedShardCount);
+    }
+
+    [Magi2Fact]
+    public void PrefetchedBankSamplesMatchEveryRoutedLayer()
+    {
+        string path = Environment.GetEnvironmentVariable("MAGI2_W4A8")!;
+        string reference = Environment.GetEnvironmentVariable("MAGI2_REFERENCE")!;
+        using ShardedSafeTensorSet source = ShardedSafeTensorSet.OpenFiles([path],
+            new ShardSetOptions { PreadOnlyShards = [Path.GetFileName(path)] });
+        using ShardedSafeTensorSet expected = ShardedSafeTensorSet.OpenFiles([reference]);
+        Assert.True(expected.Inventory.ContainsKey("bank_sha256"), "Regenerate MAGI2_REFERENCE with --all-layers.");
+        using Tensor hashes = expected.ReadTensor("bank_sha256");
+        Assert.Equal(new TensorShape(72, 32), hashes.Shape);
+        Assert.Equal(DType.U8, hashes.DType);
+        using TensorReadAhead<Magi2ExpertRead> reader = new(static request => request.Load());
+        for (int layer = 2; layer <= 37; layer++)
+        {
+            Magi2ExpertRead gate = new(Magi2ExpertMatrix.GateUp(source, layer, packed: true), 15, 255);
+            Magi2ExpertRead down = new(Magi2ExpertMatrix.Down(source, layer, packed: true), 15, 255);
+            reader.Start(gate);
+            using Tensor first = reader.Take(gate);
+            reader.Start(down);
+            CheckDigest(first, 2 * (layer - 2), layer, "gate/up");
+            using Tensor second = reader.Take(down);
+            CheckDigest(second, 2 * (layer - 2) + 1, layer, "down");
+        }
+        Assert.Equal(0, source.MappedShardCount);
+
+        void CheckDigest(Tensor matrix, int row, int layer, string projection)
+        {
+            Span<byte> digest = stackalloc byte[32];
+            SHA256.HashData(matrix.AsReadOnlySpan<byte>(), digest);
+            Assert.True(hashes.AsReadOnlySpan<byte>().Slice(row * 32, 32).SequenceEqual(digest),
+                $"Layer {layer} {projection} BF16 bytes differ from the reference.");
+        }
     }
 
     private void Compare(string name, Magi2ExpertMatrix matrix, ShardedSafeTensorSet expected)

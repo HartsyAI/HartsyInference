@@ -1,6 +1,7 @@
-"""Independent CPU reference for the MAGI-2 expert parity test. Reads only layer 2, head 15."""
+"""Independent CPU reference for the MAGI-2 expert parity test. Checks layer 2 and optionally samples every bank."""
 
 import argparse
+import hashlib
 import json
 import struct
 from pathlib import Path
@@ -9,9 +10,9 @@ import torch
 from safetensors.torch import save_file
 
 
-def decode(stream, index, base, projection, expert, head=15):
+def decode(stream, index, base, projection, expert, head=15, layer=2):
     def read(suffix):
-        entry = index[f"block.layers.2.mlp.moe_mlp.{projection}.{suffix}"]
+        entry = index[f"block.layers.{layer}.mlp.moe_mlp.{projection}.{suffix}"]
         start, end = entry["data_offsets"]
         shape = entry["shape"]
         if suffix != "weight_codebook":
@@ -56,6 +57,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--all-layers", action="store_true", help="Include BF16 hashes for one expert pair per routed layer")
     args = parser.parse_args()
     if args.output.exists():
         raise FileExistsError(args.output)
@@ -92,6 +94,13 @@ def main():
         result["ids"] = ids.int()
         result["weights"] = weights
         result["combined"] = combined.bfloat16()
+        if args.all_layers:
+            digests = []
+            for layer in range(2, 38):
+                for key in ("W_gate_up", "W_down"):
+                    matrix = decode(stream, index, size + 8, key, expert=255, head=15, layer=layer)
+                    digests.append(list(hashlib.sha256(matrix.view(torch.uint8).numpy().tobytes()).digest()))
+            result["bank_sha256"] = torch.tensor(digests, dtype=torch.uint8)
     save_file(result, str(args.output))
 
 
