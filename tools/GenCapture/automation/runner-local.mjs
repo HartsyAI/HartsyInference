@@ -2,6 +2,7 @@
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
 import {runnerSummary} from './runner.mjs';
+import {mappedTurns} from './mapped-qwen4.mjs';
 import {hash, positive, requireValue} from './validation.mjs';
 
 function cancellation(bytes, commit, d, values) {
@@ -84,13 +85,15 @@ function captureRunner(directory, policy, required) {
     && config.generation && typeof config.generation === 'object' && !Array.isArray(config.generation)
     && Object.keys(config.generation).length > 0, 'runner configuration');
   const traceSha256 = hash(read('trace.log'));
-  requireValue(['control.rgb', 'original.rgb', 'transcript.json', 'reply.json', 'occupancy.f32'].includes(required), 'runner output');
+  requireValue(['control.rgb', 'original.rgb', 'transcript.json', 'reply.json', 'turns.json', 'occupancy.f32'].includes(required),
+    'runner output');
   const bytes = read(required);
   const rawSha256 = hash(bytes);
   const d = {policy, runnerSha256, binarySha256, rawSha256, traceSha256};
   let values = [];
   let output = {generatedBytes: bytes.length, generatedSha256: rawSha256, outputSha256: rawSha256};
   if (required === 'reply.json') output = cancellation(bytes, commit, d, values);
+  else if (required === 'turns.json') output = mappedTurns(bytes, read('events.json'), config.generation, d, values);
   else if (required === 'transcript.json') transcript(bytes, config.generation, d, values);
   else if (required === 'occupancy.f32') volume(bytes, d, values);
   else {
