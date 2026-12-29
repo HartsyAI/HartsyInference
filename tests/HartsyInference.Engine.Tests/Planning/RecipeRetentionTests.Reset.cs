@@ -49,6 +49,63 @@ public sealed partial class RecipeRetentionTests
     }
 
     [Fact]
+    public void AFreeCannotSweepANewlyAdmittedPipeline()
+    {
+        using InferenceEngine engine = new("cpu");
+        Probe pipeline = Assert.IsType<Probe>(engine.GetOrConstructRecipe(_image));
+        Exception? open = null;
+        Exception? reset = null;
+        pipeline.OnDispose = () =>
+        {
+            open = Record.Exception(() => engine.GetOrConstructVideoRecipe(_video));
+            reset = Record.Exception(() => engine.SetBackend("cpu"));
+        };
+        engine.FreeMemory();
+        Assert.IsType<ModelUnloadedException>(open);
+        Assert.IsType<RecipeInUseException>(reset);
+        Assert.Empty(engine.LoadedPipelineKeys);
+        Assert.NotNull(engine.GetOrConstructVideoRecipe(_video));
+    }
+
+    [Fact]
+    public void ClosingInsideResetCannotDisposeTwiceOrReopenAdmission()
+    {
+        using InferenceEngine engine = new("cpu");
+        Probe pipeline = Assert.IsType<Probe>(engine.GetOrConstructRecipe(_image));
+        pipeline.OnDispose = () =>
+        {
+            if (pipeline.Disposals != 1) return;
+            engine.FreeMemory();
+            engine.Dispose();
+        };
+        engine.SetBackend("cpu");
+        Assert.Equal(1, pipeline.Disposals);
+        Assert.Throws<ObjectDisposedException>(() => engine.GetOrConstructVideoRecipe(_video));
+        Assert.Throws<ObjectDisposedException>(() => engine.SetBackend("cpu"));
+        Assert.Throws<ObjectDisposedException>(engine.CheckDecisionAdmission);
+    }
+
+    [Fact]
+    public void ADeviceSelectedBeforeTheLeaseIsStableThroughTheHandoff()
+    {
+        using InferenceEngine engine = new("cpu");
+        Probe pipeline = Assert.IsType<Probe>(engine.GetOrConstructRecipe(_image));
+        LeasedRecipe active;
+        using (engine.BeginRecipeOperation())
+        {
+            IBackend original = engine.ComputeBackend;
+            Assert.Throws<RecipeInUseException>(() => engine.SetPlacement(new() { TextEncoderDevice = "cpu" }));
+            engine.FreeMemory();
+            Assert.Equal(0, pipeline.Disposals);
+            Assert.Same(original, engine.ComputeBackend);
+            active = engine.GetOrConstructRecipeLeased(_image);
+        }
+        using (active.Lease) Assert.Throws<RecipeInUseException>(() => engine.SetBackend("cpu"));
+        engine.SetBackend("cpu");
+        Assert.Equal(1, pipeline.Disposals);
+    }
+
+    [Fact]
     public void OpeningAndResetCannotInterleaveEvenBeforePublication()
     {
         using InferenceEngine engine = new("cpu");
