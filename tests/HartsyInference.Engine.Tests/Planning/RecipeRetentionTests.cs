@@ -79,6 +79,32 @@ public sealed class RecipeRetentionTests : IDisposable
     }
 
     [Fact]
+    public void ExplicitVisionDirectoryTracksEveryShardButANamedTowerLoadsOnlyThatFile()
+    {
+        string folder = Directory.CreateTempSubdirectory("hartsy-vision-tower-").FullName;
+        try
+        {
+            using InferenceEngine engine = new("cpu");
+            string first = Path.Combine(folder, "model-00001-of-00002.safetensors");
+            string second = Path.Combine(folder, "model-00002-of-00002.safetensors");
+            File.WriteAllBytes(first, [1]);
+            File.WriteAllBytes(second, [2]);
+            ImageRequest request = new() { Prompt = "", Components = new() { TextEncoderVision = folder } };
+            ImageRequest file = request with { Components = new() { TextEncoderVision = first } };
+            ImageRecipeVersion single = ImageRecipeVersion.Capture(_image.LocalPath!, file, null);
+            Probe original = Assert.IsType<Probe>(engine.GetOrConstructRecipe(_image, request));
+            File.WriteAllBytes(second, [3, 4]);
+            Assert.NotSame(original, engine.GetOrConstructRecipe(_image, request));
+            Assert.Equal(1, original.Disposals);
+            Assert.Equal(single, ImageRecipeVersion.Capture(_image.LocalPath!, file, null));
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Fact]
     public void ComponentSelectionTracksTheSiblingTokenizerAndIndex()
     {
         string root = Directory.CreateTempSubdirectory("hartsy-image-components-").FullName;

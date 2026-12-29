@@ -33,9 +33,9 @@ internal readonly record struct ImageRecipeVersion(string Checkpoint, string Dep
             files.Append(Stamp(ModelFileLocator.Find(components.Vae, "VAE", "vae")));
             files.Append(CheckpointStamp(Directory.Exists(components.Qwen) ? components.Qwen
                 : ModelFileLocator.Find(components.Qwen, "text_encoders", "clip", "LLM")));
-            files.Append(Stamp(components.T5Xxl)).Append(Stamp(components.ClipL)).Append(Stamp(components.ClipG))
-                .Append(Stamp(components.ClipVision)).Append(Stamp(components.TextEncoderVision))
-                .Append(Stamp(components.Llama)).Append(Stamp(components.Gemma)).Append(Stamp(components.Ling));
+            files.Append(ComponentStamp(components.T5Xxl)).Append(ComponentStamp(components.ClipL)).Append(ComponentStamp(components.ClipG))
+                .Append(ComponentStamp(components.ClipVision)).Append(ComponentStamp(components.TextEncoderVision))
+                .Append(ComponentStamp(components.Llama)).Append(ComponentStamp(components.Gemma)).Append(ComponentStamp(components.Ling));
         }
         return new(checkpoint, files.ToString());
     }
@@ -48,6 +48,9 @@ internal readonly record struct ImageRecipeVersion(string Checkpoint, string Dep
     }
 
     private static string Stamp(string? path) => File.Exists(path) ? FileStamp(path) : "-";
+
+    // An explicit vision-tower file stands alone. Selecting a directory loads its shards and its configuration.
+    private static string ComponentStamp(string? path) => Directory.Exists(path) ? CheckpointStamp(path) : Stamp(path);
 
     private static string CheckpointStamp(string? path)
     {
