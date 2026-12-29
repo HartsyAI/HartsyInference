@@ -12,11 +12,13 @@ internal sealed class Magi2ExpertLayer
     /// <summary>Storage for the larger of the two decoded matrices, excluding transient codec workspace.</summary>
     internal const int ReadAheadBytes = 2 * Magi2ExpertMatrix.Intermediate * Magi2ExpertMatrix.HeadWidth * sizeof(ushort);
 
+    internal ShardedSafeTensorSet Source { get; }
     private readonly Magi2ExpertMatrix _gateUp;
     private readonly Magi2ExpertMatrix _down;
 
     internal Magi2ExpertLayer(ShardedSafeTensorSet source, int layer, bool packed)
     {
+        Source = source;
         _gateUp = Magi2ExpertMatrix.GateUp(source, layer, packed);
         _down = Magi2ExpertMatrix.Down(source, layer, packed);
     }
@@ -52,7 +54,7 @@ internal sealed class Magi2ExpertLayer
         using Tensor hidden = new(new TensorShape(count, Magi2ExpertMatrix.Intermediate), DType.F32);
         Magi2ExpertRead gateRead = new(_gateUp, head, expert);
         Magi2ExpertRead downRead = new(_down, head, expert);
-        using (Tensor? weights = cached is not null ? null : reader is { Pending: true } ? reader.Take(gateRead) : gateRead.Load())
+        using (Tensor? weights = cached is null ? gateRead.TakeOrLoad(reader) : null)
         using (Tensor rows = new(input.Shape, DType.F32))
         {
             if (cached is null)
@@ -62,7 +64,7 @@ internal sealed class Magi2ExpertLayer
         }
 
         cancel.ThrowIfCancellationRequested();
-        using Tensor? down = cached is not null ? null : reader is null ? downRead.Load() : reader.Take(downRead);
+        using Tensor? down = cached is null ? downRead.TakeOrLoad(reader) : null;
         if (nextExpert >= 0)
             reader?.Start(new Magi2ExpertRead(_gateUp, head, nextExpert));
         using Tensor projected = new(output.Shape, DType.F32);
@@ -120,6 +122,9 @@ internal sealed class Magi2ExpertLayer
 /// <summary>Identity of a decoded projection, including its source bank and routing head.</summary>
 internal readonly record struct Magi2ExpertRead(Magi2ExpertMatrix Matrix, int Head, int Expert)
 {
+    internal Tensor TakeOrLoad(TensorReadAhead<Magi2ExpertRead>? reader) =>
+        reader is { Pending: true } ? reader.Take(this) : Load();
+
     /// <summary>Read and decode one owned projection without calling the compute backend.</summary>
     internal Tensor Load() => Matrix.ReadBf16(Head, Expert);
 }

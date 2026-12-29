@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Experts;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Diffusion.Models.Magi2;
 
@@ -26,6 +27,8 @@ internal sealed class Magi2Residency(IBackend host, long hostBytes, MoeExpertOff
 
     private readonly ExpertWeights?[] _weights = new ExpertWeights?[Count];
     private int _active;
+    private ShardedSafeTensorSet? _source;
+    private bool _disposed;
 
     internal ExpertCacheStats Stats => _ram.Stats;
     internal IBackend Host => host;
@@ -33,6 +36,9 @@ internal sealed class Magi2Residency(IBackend host, long hostBytes, MoeExpertOff
     /// <summary>Keys are local to a routing head. The offload registry indexes layers by integer.</summary>
     internal void Begin(int layer, int head, Magi2ExpertLayer experts, ReadOnlySpan<int> ids)
     {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!ReferenceEquals(_source ??= experts.Source, experts.Source))
+            throw new InvalidOperationException("Expert placement cannot span checkpoints.");
         int index = checked(layer * Magi2ExpertMatrix.HeadCount + head);
         if (_layers.Add(index))
         {
@@ -71,7 +77,7 @@ internal sealed class Magi2Residency(IBackend host, long hostBytes, MoeExpertOff
         }
         catch
         {
-            End(false);
+            Dispose();
             throw;
         }
     }
@@ -96,6 +102,9 @@ internal sealed class Magi2Residency(IBackend host, long hostBytes, MoeExpertOff
 
     public void Dispose()
     {
+        if (_disposed)
+            return;
+        _disposed = true;
         End(false);
         device?.Dispose();
         _ram.Dispose();

@@ -5,6 +5,7 @@ using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.ModelAssets.SafeTensors;
 using static HartsyInference.Diffusion.Models.Magi2.Magi2ExpertLayer;
 
@@ -26,7 +27,7 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
 
     /// <summary>Run both sublayers. The scratch and residual buffers must be distinct.</summary>
     internal void Forward(Tensor states, Tensor scratch, Tensor cos, Tensor sin, CancellationToken cancel,
-        long readAheadBytes, Action<string, Tensor>? observe)
+        TensorReadAhead<Magi2ExpertRead>? reader, Action<string, Tensor>? observe)
     {
         cancel.ThrowIfCancellationRequested();
         Mix(scratch, states, "mhc_attn.", (y, x) => Attention(y, x, cos, sin));
@@ -39,7 +40,8 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
                 using Tensor input = new(x.Shape, DType.BF16);
                 using Tensor output = new(y.Shape, DType.BF16);
                 backend.CastToBf16(input, x);
-                new Magi2MoeLayer(source, layer, packed).Forward(backend, output, input, sizes, cancel, readAheadBytes: readAheadBytes, residency: residency);
+                new Magi2MoeLayer(source, layer, packed).Forward(backend, output, input, sizes, cancel,
+                    reader: reader, residency: residency);
                 backend.CastToF32(y, output);
                 return;
             }
@@ -126,16 +128,14 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
         backend.Scale(sinks, sinks, -1);
         backend.BroadcastAdd(mass, sinks, Heads, count);
         backend.Sigmoid(mass, mass);
-        using Tensor weighted = new(result.Shape, DType.F32);
-        backend.GroupScale(weighted, result, mass, GroupScaleSpec.PerRow());
+        backend.GroupScale(result, result, mass, GroupScaleSpec.PerRow());
         using Tensor rows = new(new TensorShape(count, Query), DType.F32);
-        backend.Permute0213(rows, weighted, Heads, count, Dim);
+        backend.Permute0213(rows, result, Heads, count, Dim);
         RoundInPlace(backend, rows);
         backend.Sigmoid(gates, gates);
-        using Tensor gated = new(rows.Shape, DType.F32);
-        backend.GroupScale(gated, rows, gates, GroupScaleSpec.PerGroup(Dim, Heads, GateFunction.Identity));
-        RoundInPlace(backend, gated);
-        Linear(output, gated, "attention.linear_proj");
+        backend.GroupScale(rows, rows, gates, GroupScaleSpec.PerGroup(Dim, Heads, GateFunction.Identity));
+        RoundInPlace(backend, rows);
+        Linear(output, rows, "attention.linear_proj");
 
         void Prepare(Tensor target, int offset, int heads, string? norm)
         {

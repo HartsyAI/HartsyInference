@@ -44,9 +44,8 @@ internal sealed class Magi2MoeLayer
     /// <summary>Run one feed-forward branch. Observed intermediates are borrowed for the duration of the callback.</summary>
     internal void Forward(IBackend backend, Tensor output, Tensor input, ReadOnlySpan<int> sizes,
         CancellationToken cancel = default, Action<string, Tensor>? observe = null, Action<int, Tensor>? observeIds = null,
-        long readAheadBytes = 0, Magi2Residency? residency = null)
+        TensorReadAhead<Magi2ExpertRead>? reader = null, Magi2Residency? residency = null)
     {
-        ArgumentOutOfRangeException.ThrowIfNegative(readAheadBytes);
         Validate(input, output, sizes);
         cancel.ThrowIfCancellationRequested();
         using Tensor x = new(input.Shape, DType.F32);
@@ -56,7 +55,7 @@ internal sealed class Magi2MoeLayer
         observe?.Invoke("normalized", x);
 
         using Tensor routed = new(x.Shape, DType.F32);
-        Routed(backend, routed, x, cancel, observe, observeIds, readAheadBytes, residency);
+        Routed(backend, routed, x, cancel, observe, observeIds, reader, residency);
         observe?.Invoke("routed", routed);
         using Tensor shared = new(x.Shape, DType.F32);
         Expert(backend, shared, x, _sharedUp, _sharedDown, 0, cancel);
@@ -83,7 +82,7 @@ internal sealed class Magi2MoeLayer
     }
 
     private void Routed(IBackend backend, Tensor output, Tensor x, CancellationToken cancel,
-        Action<string, Tensor>? observe, Action<int, Tensor>? observeIds, long readAheadBytes, Magi2Residency? residency)
+        Action<string, Tensor>? observe, Action<int, Tensor>? observeIds, TensorReadAhead<Magi2ExpertRead>? reader, Magi2Residency? residency)
     {
         using Tensor split = new(new TensorShape(x.Shape[0], Heads * HeadWidth), DType.F32);
         using (Tensor weights = _split.Read())
@@ -94,9 +93,6 @@ internal sealed class Magi2MoeLayer
         using Tensor part = new(shape, DType.F32);
         using Tensor input = new(shape, DType.BF16);
         using Tensor result = new(shape, DType.BF16);
-        using TensorReadAhead<Magi2ExpertRead>? reader = readAheadBytes >= Magi2ExpertLayer.ReadAheadBytes
-            ? new TensorReadAhead<Magi2ExpertRead>(static request => request.Load())
-            : null;
         Tensor[] heads = new Tensor[Heads];
         try
         {

@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.ModelAssets.SafeTensors;
 using static HartsyInference.Diffusion.Models.Magi2.Magi2Block;
 
@@ -53,8 +54,11 @@ internal sealed class Magi2Transformer(ShardedSafeTensorSet source, bool packed,
             time.AsReadOnlySpan<float>().Slice(order[i] * 64, 64).CopyTo(flat.AsSpan<float>().Slice(i * Channels, 64));
         Magi2ExpertLayer.RoundInPlace(backend, states);
         observe?.Invoke("embedded", states);
+        using TensorReadAhead<Magi2ExpertRead>? reader = readAheadBytes >= Magi2ExpertLayer.ReadAheadBytes
+            ? new TensorReadAhead<Magi2ExpertRead>(static request => request.Load())
+            : null;
         for (int i = 0; i < 40; i++)
-            new Magi2Block(source, i, packed, backend, sizes, residency).Forward(states, scratch, cos, sin, cancel, readAheadBytes, observe);
+            new Magi2Block(source, i, packed, backend, sizes, residency).Forward(states, scratch, cos, sin, cancel, reader, observe);
         backend.OffloadActivation(states);
         backend.OffloadActivation(output);
         output.AsSpan<float>().Clear();
