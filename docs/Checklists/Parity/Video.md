@@ -133,6 +133,14 @@ the PCM16 WAV gave 0.002822 relative L2 and 0.00001570 max absolute error. This 
 rounding. The one-call GenerateClip check also passed at 16×16 for two frames and 3,528 samples
 per channel in 16 min 47 s before the shared packing and attention refactor.
 
+ReusesExpertsBetweenSteps used the saved Rain features, seed 42, one video token and four audio
+tokens over two steps. The shared scheduler admitted 32 CUDA experts and 128 host experts
+(192 MiB and 768 MiB). Step one ran all 36,864 routed rows on the host. Step two served
+27 rows from 19 CUDA cache hits and recorded 71 additional host hits. The other 36,837 rows
+ran on CPU, including cold positional reads. No shard was mapped or expert left pinned after
+either step. Elapsed time was 10 min 5 s. Host hits include the first acquisition of a newly
+loaded weight. Expert hits and routed rows count different things.
+
 These small runs check execution and timing. They do not establish quality, full-resolution performance,
 text parity with upstream W4A8, or a GPU speedup. A single step does not exercise warm expert reuse.
 See ThreeTiersMatchReference above for measured CUDA hits.
