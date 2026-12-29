@@ -76,7 +76,7 @@ public static class TensorCompare
     private static bool AllFinite(Tensor t, out string where)
     {
         where = "";
-        if (t.DType is not (DType.F32 or DType.F16 or DType.BF16)) return true;
+        if (t.DType != DType.F32 && t.DType != DType.F16 && t.DType != DType.BF16) return true;
         using Tensor? cast = t.DType == DType.F32 ? null : t.CastTo(DType.F32);
         ReadOnlySpan<float> s = (cast ?? t).AsReadOnlySpan<float>();
         for (int i = 0; i < s.Length; i++)
