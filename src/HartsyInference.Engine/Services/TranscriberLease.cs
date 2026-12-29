@@ -15,19 +15,18 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     private readonly ISttRunner _runner;
     // Never stale: a backend change revokes the lease before the engine drops this backend.
     private readonly IBackend _backend;
-    private readonly int _inputSampleRate;
+    private readonly SttModelDescriptor _descriptor;
     private readonly Func<HostMemoryReading>? _probe;
     private readonly long _decodeBytes;
 
-    /// <summary>Pins <paramref name="key"/> in the engine's STT cache; <paramref name="inputSampleRate"/> is the rate the
-    /// runner expects.</summary>
-    internal TranscriberLease(AudioRuntime runtime, string key, ISttRunner runner, IBackend backend, int inputSampleRate,
+    /// <summary>Pins <paramref name="key"/> in the engine's STT cache and keeps the runner's input rate and task constraints.</summary>
+    internal TranscriberLease(AudioRuntime runtime, string key, ISttRunner runner, IBackend backend, SttModelDescriptor descriptor,
         Func<HostMemoryReading>? probe = null, long decodeBytes = 0)
         : base(runtime, runtime.Stt, key)
     {
         _runner = runner;
         _backend = backend;
-        _inputSampleRate = inputSampleRate;
+        _descriptor = descriptor;
         _probe = probe;
         _decodeBytes = decodeBytes;
     }
@@ -97,7 +96,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
             try
             {
                 text = windows.Count > 1
-                    ? LongFormTranscription.Transcribe(_runner, _backend, audio, _inputSampleRate, windows, options,
+                    ? LongFormTranscription.Transcribe(_runner, _backend, audio, _descriptor.InputSampleRate, windows, options,
                         timed: false, Closing).Text
                     : _runner.Transcribe(_backend, audio, options);
             }
@@ -130,7 +129,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
             try
             {
                 segments = windows.Count > 1
-                    ? LongFormTranscription.Transcribe(_runner, _backend, audio, _inputSampleRate, windows, timed,
+                    ? LongFormTranscription.Transcribe(_runner, _backend, audio, _descriptor.InputSampleRate, windows, timed,
                         timed: true, Closing).Segments
                     : _runner.TranscribeTimedWithText(_backend, audio, timed, Closing)?.Segments;
             }
@@ -160,6 +159,7 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     {
         ThrowIfClosed();
         ArgumentNullException.ThrowIfNull(options);
+        _descriptor.ValidateTask(options, nameof(options));
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(sampleRate);
         if (pcm.IsEmpty)
         {
@@ -176,8 +176,8 @@ internal sealed class TranscriberLease : AudioRunnerLease, ITranscriberLease
     private (float[] Audio, IReadOnlyList<SpeechWindow> Windows) Prepare(ReadOnlySpan<float> pcm, int sampleRate)
     {
         LongFormTranscription.RequireWithinLimit(_runner.MaxInputSeconds, pcm.Length / (double)sampleRate, nameof(pcm));
-        float[] audio = sampleRate == _inputSampleRate ? pcm.ToArray()
-            : Resampler.Create(sampleRate, _inputSampleRate).Resample(pcm);
-        return (audio, LongFormTranscription.Plan(audio, _inputSampleRate, _runner));
+        float[] audio = sampleRate == _descriptor.InputSampleRate ? pcm.ToArray()
+            : Resampler.Create(sampleRate, _descriptor.InputSampleRate).Resample(pcm);
+        return (audio, LongFormTranscription.Plan(audio, _descriptor.InputSampleRate, _runner));
     }
 }
