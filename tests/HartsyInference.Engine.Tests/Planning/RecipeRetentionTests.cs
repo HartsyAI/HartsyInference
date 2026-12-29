@@ -4,6 +4,7 @@ using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes;
+using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
@@ -121,6 +122,70 @@ public sealed class RecipeRetentionTests : IDisposable
             Assert.NotEqual(original, changed);
             File.WriteAllText(Path.Combine(folder, "model.safetensors.index.json"), """{"weight_map":{"x":"model.safetensors"}}""");
             Assert.NotEqual(changed, ImageRecipeVersion.Capture(file, null, null));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void NestedMossTransformerTracksItsOwnShardsAndTheParentComponents()
+    {
+        string root = Directory.CreateTempSubdirectory("hartsy-moss-layout-").FullName;
+        try
+        {
+            string nested = Directory.CreateDirectory(Path.Combine(root, "transformer", "bf16")).FullName;
+            string selected = Path.Combine(nested, "model-00001-of-00002.safetensors");
+            string otherShard = Path.Combine(nested, "model-00002-of-00002.safetensors");
+            string tokenizer = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "tokenizer")).FullName, "tokenizer.json");
+            string encoder = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "text_encoder")).FullName, "model.safetensors");
+            string vae = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "vae")).FullName, "model.safetensors");
+            foreach (string file in new[] { selected, otherShard, tokenizer, encoder, vae })
+                File.WriteAllBytes(file, [1]);
+
+            MossImageRecipe recipe = new();
+            Assert.Equal(root, MossImageRecipe.PipelineRoot(selected));
+            ImageRecipeVersion standalone = ImageRecipeVersion.Capture(selected, null, null);
+            foreach (string file in new[] { tokenizer, encoder, vae, otherShard })
+            {
+                ImageRecipeVersion before = ImageRecipeVersion.Capture(selected, null, null, recipe);
+                File.WriteAllBytes(file, [1, 2]);
+                Assert.Throws<InvalidOperationException>(() => before.RequireUnchanged(selected, null, null, recipe));
+                if (file != otherShard)
+                    Assert.Equal(standalone, ImageRecipeVersion.Capture(selected, null, null));
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FLiteTracksAllThreeComponentsIncludingRepackedContainers(bool openedByFile)
+    {
+        string root = Directory.CreateTempSubdirectory("hartsy-flite-layout-").FullName;
+        try
+        {
+            string dit = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "dit_model")).FullName, "dit.gguf");
+            string encoder = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "text_encoder")).FullName, "t5.bin");
+            string vae = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "vae")).FullName, "vae.safetensors");
+            // Exercise the converter's format discovery. A repack is identified by its bytes regardless of extension.
+            foreach (string file in new[] { dit, encoder, vae })
+                File.WriteAllBytes(file, "GGUF00000"u8.ToArray());
+
+            FLiteRecipe recipe = new();
+            string selected = openedByFile ? dit : root;
+            foreach (string file in new[] { dit, encoder, vae })
+            {
+                ImageRecipeVersion before = ImageRecipeVersion.Capture(selected, null, null, recipe);
+                before.RequireUnchanged(selected, null, null, recipe);
+                File.WriteAllBytes(file, "GGUF000000"u8.ToArray());
+                Assert.Throws<InvalidOperationException>(() => before.RequireUnchanged(selected, null, null, recipe));
+            }
         }
         finally
         {

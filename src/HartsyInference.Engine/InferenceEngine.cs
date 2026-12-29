@@ -425,7 +425,7 @@ public sealed class InferenceEngine : IInferenceEngine
         // A reference adapter is attached at construction, so the adapter a request uses is identity like a LoRA. Only a recipe that takes
         // one carries it, so a family without a reference path never rebuilds its pipeline for a reference request.
         string? referenceAdapter = request is not null && recipe is IReferenceAdapterRecipe ? ReferenceAdapterSettings.RequestedAdapter(request) : null;
-        ImageRecipeVersion version = ImageRecipeVersion.Capture(spec.LocalPath, request, referenceAdapter);
+        ImageRecipeVersion version = ImageRecipeVersion.Capture(spec.LocalPath, request, referenceAdapter, recipe);
         ResolvedModelVariant? variant = RecipeResolution.ResolveVariant(recipe.Variants, spec);
         string referenceKey = referenceAdapter is null ? "" : $"refadapter:{referenceAdapter};";
         MemoryPolicy memory = ResolvePrimaryMemory(request?.Memory);
@@ -504,7 +504,7 @@ public sealed class InferenceEngine : IInferenceEngine
         // check runs outside ConstructWithVramCleanup, whose failure path frees every device buffer.
         using IDisposable constructionTurn = TakeConstructionTurn(spec.LocalPath, alsoKeepPath, cancel,
             () => CurrentImageUnderLock(key, version) is not null, out EvictedPipelines victims,
-            () => version.RequireUnchanged(spec.LocalPath, request, referenceAdapter),
+            () => version.RequireUnchanged(spec.LocalPath, request, referenceAdapter, recipe),
             cachedKey => FileSystemPathIdentity.Comparer.Equals(key, cachedKey)
                 || _recipePipelines[cachedKey].Version.Checkpoint != version.Checkpoint);
         bool victimsReleased = false;
@@ -530,7 +530,7 @@ public sealed class InferenceEngine : IInferenceEngine
                 IRecipePipeline constructed = recipe.Construct(context);
                 try
                 {
-                    version.RequireUnchanged(spec.LocalPath, request, referenceAdapter);
+                    version.RequireUnchanged(spec.LocalPath, request, referenceAdapter, recipe);
                     residentBytes = Math.Max(0, freeBeforeBuild - FreeAfterTrim(backend));
                     return constructed;
                 }
@@ -840,7 +840,7 @@ public sealed class InferenceEngine : IInferenceEngine
         ResolvedModelVariant? variant = RecipeResolution.ResolveVariant(recipe.Variants, spec);
         VramOverrides? overrides = RecipeMemoryAdmission.Overrides(MemoryPolicy, request.Memory, request.Vram);
         string key = ImageRecipeKey(spec, variant, image, "", RecipePlacement, overrides, memory.Retention);
-        ImageRecipeVersion version = ImageRecipeVersion.Capture(spec.LocalPath!, image, null);
+        ImageRecipeVersion version = ImageRecipeVersion.Capture(spec.LocalPath!, image, null, recipe);
         lock (_pipelineCacheLock)
         {
             return (CurrentImageUnderLock(key, version) as Recipes.Image.MingImageRecipePipeline)?.LoadedEncoderMemory;

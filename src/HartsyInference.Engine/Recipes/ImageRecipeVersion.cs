@@ -1,8 +1,10 @@
 using System.Text;
 using HartsyInference.Core.Runtime;
 using HartsyInference.Engine.Features;
+using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.ModelAssets.CheckpointConverters.Utils;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Registry;
 
@@ -12,9 +14,10 @@ namespace HartsyInference.Engine.Recipes;
 internal readonly record struct ImageRecipeVersion(string Checkpoint, string Dependencies)
 {
     /// <summary>Tracks the primary checkpoint, effective LoRAs and explicitly selected side files.</summary>
-    internal static ImageRecipeVersion Capture(string path, ImageRequest? request, string? referenceAdapter)
+    internal static ImageRecipeVersion Capture(string path, ImageRequest? request, string? referenceAdapter,
+        IArchitectureRecipe? recipe = null)
     {
-        string checkpoint = CheckpointStamp(path);
+        string checkpoint = PipelineStamp(path, recipe);
         if (request?.Loras is null && request?.Components is null && string.IsNullOrEmpty(referenceAdapter))
             return new(checkpoint, "");
 
@@ -41,10 +44,41 @@ internal readonly record struct ImageRecipeVersion(string Checkpoint, string Dep
     }
 
     /// <summary>Refuses to publish a pipeline built while one of its files was replaced.</summary>
-    internal void RequireUnchanged(string path, ImageRequest? request, string? referenceAdapter)
+    internal void RequireUnchanged(string path, ImageRequest? request, string? referenceAdapter,
+        IArchitectureRecipe? recipe = null)
     {
-        if (this != Capture(path, request, referenceAdapter))
+        if (this != Capture(path, request, referenceAdapter, recipe))
             throw new InvalidOperationException("Image checkpoint or side file changed during loading. Retry the request.");
+    }
+
+    /// <summary>Only recipes that load from an ancestor should depend on its files. A nested MOSS transformer
+    /// still selects its own shards, while F-Lite always loads all containers in its three component folders.</summary>
+    private static string PipelineStamp(string path, IArchitectureRecipe? recipe)
+    {
+        if (recipe is FLiteRecipe && FLiteRecipe.PipelineRoot(path) is string folder)
+        {
+            StringBuilder files = new("f-lite;");
+            foreach (string component in FLiteRecipe.ComponentFolders)
+            {
+                foreach (string file in CheckpointConvertUtils.DiscoverContainerFiles(Path.Combine(folder, component)))
+                    files.Append(FileStamp(file));
+            }
+            return files.ToString();
+        }
+        if (recipe is MossImageRecipe && MossImageRecipe.PipelineRoot(path) is string root)
+        {
+            string selected = MossImageRecipe.TransformerPath(path, root);
+            StringBuilder files = new("moss-image;");
+            foreach (string file in HfCheckpointDirectory.CheckpointFiles(selected))
+                files.Append(FileStamp(file));
+            AppendMetadata(files, Directory.Exists(selected) ? selected : Path.GetDirectoryName(Path.GetFullPath(selected))!);
+            files.Append(Stamp(Path.Combine(root, MossImageRecipe.TokenizerFolder, HfCheckpointDirectory.TokenizerFileName)));
+            // Keep checkpoint identity independent of overrides. Different variants can share the loaded base.
+            files.Append(CheckpointStamp(Path.Combine(root, MossImageRecipe.TextEncoderFolder)));
+            files.Append(CheckpointStamp(Path.Combine(root, MossImageRecipe.VaeFolder)));
+            return files.ToString();
+        }
+        return CheckpointStamp(path);
     }
 
     private static string Stamp(string? path) => File.Exists(path) ? FileStamp(path) : "-";
