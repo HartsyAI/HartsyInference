@@ -136,7 +136,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 // A load that replaces the device's model waits for scheduled requests on it first, as a request does (see PrepareSlot).
                 // The wait blocks, so it runs on the pool rather than on this async method's thread; the timeout is the one tests can shorten.
                 if (slot.HasLeases && ReplacesLoadedModel(slot, request.Model.LocalPath)
-                    && !await Task.Run(() => slot.WaitForLeases(UnloadLeaseWait), cancel).ConfigureAwait(false))
+                    && !await Task.Run(() => slot.WaitForLeases(UnloadLeaseWait, cancel), cancel).ConfigureAwait(false))
                 {
                     throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadLeaseWait.TotalSeconds:0}s; retry the deployment.");
                 }
@@ -553,7 +553,7 @@ public sealed partial class TextService : ITextService, IDisposable
         // A load that replaces the model waits for the scheduled requests running on it. This wait happens before the device gate is taken,
         // because those requests' rounds need the gate to finish: waiting under it would deadlock.
         if (slot.HasLeases && ReplacesLoadedModel(slot, spec.LocalPath)
-            && !slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds)))
+            && !slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds), cancel))
         {
             throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadWaitSeconds}s; retry the request.");
         }
@@ -578,7 +578,7 @@ public sealed partial class TextService : ITextService, IDisposable
     private GenOutcome RunPipeline(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
-        if (!slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds)))
+        if (!slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds), cancel))
         {
             throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadWaitSeconds}s; retry the request.");
         }

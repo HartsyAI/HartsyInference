@@ -460,9 +460,21 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                 ActiveSeq? seq = null;
                 // Recomputed fresh for EACH admitted request: active.Count grows as this loop admits earlier requests, so a request admitted after them is non-solo.
                 bool solo = active.Count == 0;
-                await RunGpuWork(() => seq = AdmitAndPrefill(head, solo)).ConfigureAwait(false);
+                await RunGpuWork(() =>
+                {
+                    // The request left the queue before waiting for the shared device. Check
+                    // again before allocating a sequence, while prefill can still be skipped.
+                    if (!head.Ct.IsCancellationRequested && !IsStopping)
+                        seq = AdmitAndPrefill(head, solo);
+                }).ConfigureAwait(false);
+                if (seq is null)
+                {
+                    if (head.Ct.IsCancellationRequested) head.Completion.TrySetCanceled(head.Ct);
+                    else head.Completion.TrySetException(new SchedulerStoppedException());
+                    continue;
+                }
                 // At most MaxPages here (Refusal), so the count fits an int.
-                seq!.ReservedPages = (int)pages;
+                seq.ReservedPages = (int)pages;
                 _reservedPages += (int)pages;
                 active.Add(seq);
             }

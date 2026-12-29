@@ -88,19 +88,27 @@ internal sealed class TextDeviceSlot
         }
     }
 
-    /// <summary>Waits until no scheduled request holds a lease, for up to <paramref name="timeout"/>. Returns whether the slot is free.</summary>
-    public bool WaitForLeases(TimeSpan timeout)
+    /// <summary>Waits up to <paramref name="timeout"/> for the slot to become free. Cancelling the wait leaves the leases intact.</summary>
+    public bool WaitForLeases(TimeSpan timeout, CancellationToken cancel = default)
     {
         DateTime deadline = DateTime.UtcNow + timeout;
+        // Register and dispose outside the lock. A cancellation racing the wait must take the
+        // same lock so its pulse cannot slip between the token check and Monitor.Wait.
+        using CancellationTokenRegistration wake = cancel.UnsafeRegister(static state =>
+        {
+            object gate = state!;
+            lock (gate) Monitor.PulseAll(gate);
+        }, _leaseGate);
         lock (_leaseGate)
         {
-            while (_leases > 0)
+            while (true)
             {
+                cancel.ThrowIfCancellationRequested();
+                if (_leases == 0) return true;
                 TimeSpan remaining = deadline - DateTime.UtcNow;
                 if (remaining <= TimeSpan.Zero) return false;
                 Monitor.Wait(_leaseGate, remaining);
             }
-            return true;
         }
     }
 
