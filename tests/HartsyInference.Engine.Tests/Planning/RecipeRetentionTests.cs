@@ -1,3 +1,4 @@
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning;
@@ -46,6 +47,99 @@ public sealed class RecipeRetentionTests : IDisposable
         Assert.Equal(1, original.Disposals);
         Assert.Same(replacement, engine.GetOrConstructRecipe(_image, request));
         Assert.Equal(0, replacement.Disposals);
+    }
+
+    [Fact]
+    public void ReplacingANonRepresentativeShardInvalidatesTheFolder()
+    {
+        string folder = Directory.CreateTempSubdirectory("hartsy-image-shards-").FullName;
+        try
+        {
+            using InferenceEngine engine = new("cpu");
+            ModelSpec spec = _image with { LocalPath = folder };
+            File.WriteAllBytes(Path.Combine(folder, "model-00001-of-00002.safetensors"), [1]);
+            string second = Path.Combine(folder, "model-00002-of-00002.safetensors");
+            File.WriteAllBytes(second, [2]);
+            ImageRequest request = new() { Prompt = "" };
+            Probe original = Assert.IsType<Probe>(engine.GetOrConstructRecipe(spec, request));
+            ImageRecipeVersion before = ImageRecipeVersion.Capture(folder, request, null);
+            File.WriteAllBytes(second, [3, 4]);
+            Assert.Throws<InvalidOperationException>(() => before.RequireUnchanged(folder, request, null));
+            Assert.NotSame(original, engine.GetOrConstructRecipe(spec, request));
+            Assert.Equal(1, original.Disposals);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DistinctCheckpointNamesOnCaseSensitiveDisksHaveIndependentLeases()
+    {
+        string folder = Directory.CreateTempSubdirectory("hartsy-image-case-").FullName;
+        try
+        {
+            string lower = Path.Combine(folder, "model.safetensors");
+            string upper = Path.Combine(folder, "Model.safetensors");
+            File.WriteAllBytes(lower, [1]);
+            if (File.Exists(upper)) return;
+            File.Copy(lower, upper);
+            using InferenceEngine engine = new("cpu") { PipelineLeaseWait = TimeSpan.Zero };
+            ImageRequest request = new() { Prompt = "", Memory = new MemoryPolicy { Retention = "keep" } };
+            LeasedRecipe first = engine.GetOrConstructRecipeLeased(_image with { LocalPath = lower }, request);
+            using IDisposable lease = first.Lease;
+            IRecipePipeline second = engine.GetOrConstructRecipe(_image with { LocalPath = upper }, request);
+            Assert.NotSame(first.Pipeline, second);
+            Assert.Equal(2, engine.LoadedPipelineKeys.Count);
+        }
+        finally
+        {
+            Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ReplacementCannotRetireAnActivePipeline()
+    {
+        using InferenceEngine engine = new("cpu") { PipelineLeaseWait = TimeSpan.Zero };
+        ImageRequest request = new() { Prompt = "" };
+        LeasedRecipe active = engine.GetOrConstructRecipeLeased(_image, request);
+        Probe original = Assert.IsType<Probe>(active.Pipeline);
+        using (active.Lease)
+        {
+            File.WriteAllBytes(_image.LocalPath!, [1]);
+            HartsyInferenceException busy = Assert.Throws<HartsyInferenceException>(() => engine.GetOrConstructRecipe(_image, request));
+            Assert.Contains("still serving", busy.Message);
+            Assert.Equal(0, original.Disposals);
+        }
+        Assert.NotSame(original, engine.GetOrConstructRecipe(_image, request));
+        Assert.Equal(1, original.Disposals);
+    }
+
+    [Theory]
+    [InlineData("vae")]
+    [InlineData("lora")]
+    [InlineData("disabled")]
+    public void OnlyActiveSideFilesInvalidateThePipeline(string kind)
+    {
+        using InferenceEngine engine = new("cpu");
+        string side = _video.LocalPath!;
+        File.WriteAllBytes(side, [1]);
+        ImageRequest request = new()
+        {
+            Prompt = "",
+            Components = kind == "vae" ? new() { Vae = side } : null,
+            Loras = kind == "vae" ? null : new() { Entries = [new LoraEntry { Model = side, Weight = kind == "disabled" ? 0 : 1 }] }
+        };
+        Probe original = Assert.IsType<Probe>(engine.GetOrConstructRecipe(_image, request));
+        DateTime stamp = File.GetLastWriteTimeUtc(side);
+        File.WriteAllBytes(side, [2]);
+        File.SetLastWriteTimeUtc(side, stamp.AddMinutes(1));
+        IRecipePipeline replacement = engine.GetOrConstructRecipe(_image, request);
+        Assert.Equal(kind == "disabled", ReferenceEquals(original, replacement));
+        Assert.Equal(kind == "disabled" ? 0 : 1, original.Disposals);
+        Assert.Same(replacement, engine.GetOrConstructRecipe(_image, request));
     }
 
     [Fact]
