@@ -225,14 +225,19 @@ public sealed partial class TextService
             slot.Qwen4Tower?.ReleaseForCappedText();
         }
         PrefixCacheScope.TrySsmKey(slot, request, out string? key);
+        static long? LiveDeviceRoom(IBackend backend)
+        {
+            DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
+            return UsableDeviceBytes(usage with { FreeBytes = MemoryDeviceInventory.ConstrainFree(backend, usage.FreeBytes) });
+        }
+
         List<Qwen4StageUsage> stages = [];
         long?[] room = new long?[run.Devices.Count];
         int offload = 0;
         for (int i = 0; i < room.Length; i++)
         {
             IBackend backend = slot.Placement?.Stages[i].Backend ?? slot.Backend!;
-            DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
-            room[i] = UsableDeviceBytes(usage with { FreeBytes = MemoryDeviceInventory.ConstrainFree(backend, usage.FreeBytes) });
+            room[i] = LiveDeviceRoom(backend);
             int first = run.Qwen4Stages?.Ranges[i].StartLayer ?? 0;
             int end = run.Qwen4Stages?.Ranges[i].EndLayer ?? model.Trunk.Config.NumLayers;
             (long required, long held) = model.ContextStorageBytes(first, end, prompt, key);
@@ -245,20 +250,41 @@ public sealed partial class TextService
             stages.Add(new(required, held, growth, MemoryReservation.Available(run.Devices[i], room[i]),
                 run.Qwen4MappedRun.HasValue ? model.Trunk.PendingDenseBytes(first, end) : model.Trunk.PendingParameterBytes(first, end)));
         }
+        long reserve = request.Memory?.VramReserveBytes ?? 0;
         long? commit = HostMemoryInfo.AvailableCommitBytes();
-        run = ForecastQwen4Run(run, stages, request.Memory?.VramReserveBytes ?? 0, MemoryReservation.Available("commit", commit));
-        if (run.Qwen4MappedRun.HasValue)
+        long? host = run.Qwen4MappedRun.HasValue ? HostMemoryInfo.LoadRoomBytes() : null;
+        TextPlacement Assess(IReadOnlyList<Qwen4StageUsage> usage) => CheckQwen4Window(
+            ForecastQwen4Run(run, usage, reserve, MemoryReservation.Available("commit", commit)),
+            MemoryReservation.Available("host", host), request.Memory?.RamReserveBytes ?? 0, OperatingSystem.IsWindows());
+
+        TextPlacement result = Assess(stages);
+        if (!result.Feasible && run.Qwen4MappedRun.HasValue && stages.Count == 1 && stages[0].Available is long available
+            && result.DeviceBudgets![0].RequiredBytes > available)
         {
-            long? host = HostMemoryInfo.LoadRoomBytes();
-            run = CheckQwen4Window(run, MemoryReservation.Available("host", host), request.Memory?.RamReserveBytes ?? 0, OperatingSystem.IsWindows());
-            if (run.Feasible) claims.Add(new("host", run.HostRequiredBytes!.Value, host));
+            // A different chat starts from an empty state. Forecast the release without touching the slot.
+            // Only execution may drop the old state, and it must claim against a fresh reading afterwards.
+            long discardable = model.DiscardableContextBytes(prompt, key);
+            if (discardable > 0)
+            {
+                TextPlacement afterReset = Assess([stages[0] with { Available = checked(available + discardable) }]);
+                if (preview || !afterReset.Feasible) return afterReset;
+                model.ResetState();
+                IBackend backend = slot.Placement?.Stages[0].Backend ?? slot.Backend!;
+                backend.Sync();
+                room[0] = LiveDeviceRoom(backend);
+                stages[0] = stages[0] with { Held = 0, Available = MemoryReservation.Available(run.Devices[0], room[0]) };
+                commit = HostMemoryInfo.AvailableCommitBytes();
+                host = HostMemoryInfo.LoadRoomBytes();
+                result = Assess(stages);
+            }
         }
-        if (run.Feasible)
+        if (result.Feasible)
         {
+            if (result.Qwen4MappedRun.HasValue) claims.Add(new("host", result.HostRequiredBytes!.Value, host));
             for (int i = 0; i < room.Length; i++)
-                claims.Add(new(run.Devices[i], run.DeviceBudgets![i].RequiredBytes, room[i]));
-            claims.Add(new("commit", run.CommitBytes, commit));
+                claims.Add(new(result.Devices[i], result.DeviceBudgets![i].RequiredBytes, room[i]));
+            claims.Add(new("commit", result.CommitBytes, commit));
         }
-        return run;
+        return result;
     }
 }
