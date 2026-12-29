@@ -1,8 +1,7 @@
-# Pixal3D architecture (source spike)
+# Pixal3D
 
-Research dossier for `TencentARC/Pixal3D` (SIGGRAPH 2026, arXiv 2605.10922): single image to mesh with PBR texture, built on the TRELLIS.2
-backbone. Written before any C# exists, to decide what the existing TRELLIS.2 code (see [TRELLIS2_ARCHITECTURE.md](TRELLIS2_ARCHITECTURE.md))
-covers. Everything below was read from the pinned sources and the safetensors headers (JSON only, no tensor data, no pickle executed).
+`hartsy 3d <image.png> -m pixal3d [--texture]`. The 1024 and 1536 cascades start at 512.
+See [3D status](../Checklists/MODEL_STATUS_3D.md) for stage checks and limits.
 
 ## Pins
 
@@ -27,7 +26,7 @@ and is not covered.
   scripts is marked `gated: false` but still carries `license: other / dinov3-license` and `LICENSE.md`.
 - NAF: code Apache-2.0 per the GitHub licence file; `src/layers/rope.py` carries a Meta DINOv3 License header (copied from DINOv3). The
   licence of the `naf_release.pth` weights is not stated separately; treat it as Apache-2.0 with that caveat until clarified.
-- MoGe-2 (`Ruicheng/moge-2-vitl`, `model.pt`): `license: mit` in the Hugging Face metadata. Not needed (see [MoGe](#moge)).
+- MoGe-2 (`Ruicheng/moge-2-vitl`, `model.pt`): `license: mit` in the Hugging Face metadata. See [field of view](#field-of-view) for when it can be skipped.
 
 ## What Pixal3D changes
 
@@ -43,25 +42,6 @@ the image reaches the flows. TRELLIS.2 cross-attends every flow block to all DIN
 No flow block changes anywhere else. All the inference-relevant TRELLIS.2 modules (sparse and dense blocks, RoPE, sparse conv, samplers,
 both VAE decoders, preprocessing, `postprocess.to_glb`) are byte-identical to the TRELLIS.2 pin; the only inference edits are additive:
 the `proj` image-attention mode, `flash_attn_4` and `sdpa` attention backends, and the dict-shaped conditioning in the CFG mixin.
-
-## Stage map and reuse
-
-| Stage | Upstream (Pixal3D) | Existing C# | Verdict |
-|---|---|---|---|
-| Preprocess | `preprocess_image`: long edge at most 1024, RMBG-2.0 unless alpha, crop around alpha > 0.8 with 10 % margin, RGB over **black** | `Trellis2ImagePreprocessor` + `IForegroundMatter` / `Trellis2LazyMatter` | config change: the crop square is widened to `int(size * 1.1)` where TRELLIS.2 uses `int(size * 1)` (`Trellis2ImagePreprocessor.Prepare(..., cropScale)`); black background is the default in both |
-| Camera | `distance_from_fov`, FOV from MoGe-2 or `--fov` | none | new, small (formulas below); MoGe not ported |
-| Global tokens | DINOv3 ViT-L/16, all tokens after the last block, `F.layer_norm`, no final norm; keeps class + 4 register tokens | `Dinov3ImageConditioner.Encode` (same call returns every token) | 1:1; take the first 5 tokens |
-| Patch grid | the remaining tokens as `[h, w, 1024]`, `h = w = size / 16` | the same tokens, row-major | 1:1, needs a view |
-| NAF upsample | `valeoai/NAF`, `[1024, 32 or 64]^2` to `[1024, 512 or 1024]^2` guided by the RGB image | none | new: `Pixal3DNaf` (cell-window attention evaluated where sampled; see [NAF](#naf-the-natten-dependency)) |
-| Projection | `ProjGrid`: grid points, pinhole projection, `grid_sample` (bilinear, border padding, `align_corners=False`) | none (`TriplaneGridSample` is a different op) | new: 2D bilinear gather op plus the camera math |
-| Structure flow | `SparseStructureFlowModel`, `image_attn_mode="proj"`, `proj_in_channels` defaults to 1024 | `Trellis2SparseStructureFlow`, `Trellis2FlowBlock`, `Trellis2FlowConfig`, `Trellis2FlowKeyMap` | config change: proj branch in block + key map; checkpoint also holds a `rope_phases` buffer |
-| Structure decode | `ss_dec_conv3d_16l8_fp16` | `SparseStructureDecoder` | 1:1, same file (sha256 `1c76d4a4...`) |
-| Shape flows (512, 1024) | `ElasticSLatFlowModel` (inference identical to `SLatFlowModel`), proj mode, `proj_in_channels` 2048 | `Trellis2SlatFlow` | config change (as above) |
-| Cascade | LR flow, `upsample(4)`, quantize, token cap 49152, HR flow | `ShapeVaeDecoder.Upsample`, `Trellis2Cascade` | config change: Pixal3D's quantizer differs (formulas below) |
-| Shape decode, mesh | `FlexiDualGridVaeDecoder`, `fill_holes`, dual-grid mesh | `ShapeVaeDecoder`, `DualGridMesherStage` | 1:1, same file (sha256 `e3b718d3...`) |
-| Texture flow | `imgshape2tex` flow, 64 input channels (shape latent concatenated), 1024 | none (the TRELLIS.2 texture path is being added by another session) | out of scope for shape-only; same block as the shape flow once proj is supported |
-| Texture decode, bake | `SparseUnetVaeDecoder`, `to_glb` with remesh and texture baking | none yet; [MESH_POSTPROCESS.md](MESH_POSTPROCESS.md) covers the toolkit | later |
-| Samplers | `FlowEulerGuidanceIntervalSampler` | `RectifiedFlowSampler` | 1:1 (file identical to TRELLIS.2; `pipeline.json` sampler and normalization blocks equal the local TRELLIS.2 ones) |
 
 ### Shared with the local files
 
@@ -84,7 +64,7 @@ why they are 5.5 GB where the TRELLIS.2 files are 2.6 GB: the parameter count is
 | Cross-attention keys | `blocks.N.cross_attn.{to_q,to_kv,to_out,q_rms_norm,k_rms_norm}` | `blocks.N.cross_attn.cross_attn_block.<same>` plus `blocks.N.cross_attn.proj_linear.{weight,bias}` |
 | `proj_linear` | none | `[1536, 2048]` + `[1536]` in the three shape/texture flows; `[1536, 1024]` + `[1536]` in the structure flow |
 | Sidecar `name` | `SLatFlowModel`, `SparseStructureFlowModel` | `ElasticSLatFlowModel`, `SparseStructureFlowModel`; extra args `image_attn_mode: "proj"`, `proj_in_channels` (2048; absent in the structure flow, so it defaults to `cond_channels` 1024) |
-| Other tensors | none | structure flow only: `rope_phases`, dtype **C64** (complex64) `[4096, 64]`; `SafeTensorDTypes` has no C64, so `SafeTensorHeaderReader.ReadTensor` throws while parsing the header and the file cannot be opened at all |
+| Other tensors | none | Structure flow `rope_phases` is C64 [4096,64]. Skip this complex tensor after reading the header. |
 | Config | width 1536, 30 blocks, 12 heads, `mlp_ratio` 5.3334, RoPE, shared modulation, QK RMS norm | identical; `cond_channels` 1024 |
 
 Texture flow: `in_channels` 64, `out_channels` 32, otherwise identical. `_mv` flows have exactly the same keys, shapes and sidecar as the
@@ -104,8 +84,6 @@ Files (revision `b0cb2e1b`, sizes in bytes, LFS sha256):
 
 The non-`_mv` Pixal3D set is 24.04 GB (the reported ~24 GB): the four flows and the texture decoder above (22.95 GB) plus the two shared
 decoders, `ss_dec_conv3d_16l8_fp16.safetensors` (147591972) and `shape_dec_next_dc_f16c32_fp16.safetensors` (948490494), which are already local.
-The shape-only set that is not already on disk is the three flows, 16.45 GB, plus
-NAF (2.7 MB); the texture flow and decoder add 6.5 GB.
 
 ## Camera and projection (from `inference.py` and `image_conditioned_proj.py`)
 
@@ -187,52 +165,9 @@ reading of NATTEN, not NATTEN itself, so that one assumption (the border window 
 PIL-Lanczos-resized image as `Dinov3ImageConditioner.Pixels(..., normalize: false)` produces it (the fixture feeds the image tensor directly). Memory: the query map is
 256 · outputSize² floats on the host (1 GiB at 1024) and the encoder runs at the guide's resolution, so a 1024 guide peaks at a few GiB of backend memory during the conv stack.
 
-## MoGe
+## Field of view
 
-MoGe-2 (`Ruicheng/moge-2-vitl`, 1.3 GB `model.pt`, a pickle) is used only to estimate the horizontal field of view in `inference.py`: `fx_norm`
-from its intrinsics gives `fov = 2 atan(1 / (2 fx_norm))`, run on the already preprocessed image. Passing `--fov` (radians) skips it entirely;
-the README suggests 0.2 rad when distortion appears, and `get_proj_cond_*` defaults to 0.8575560450553894. It is therefore **not required at
-inference** if the user supplies a field of view. Porting MoGe-2 would be a separate model and is not planned; the port takes a field of view
-with a documented default.
-
-## Findings that change the plan
-
-1. The conditioning is no longer one token tensor: each flow takes a pair (5 global tokens `[1, 5, 1024]`, per-voxel features
-   `[N, 1024 or 2048]`). `ITrellis2Conditioner`, the stage interfaces and the flow `Forward` signatures carry a single `Tensor cond`.
-2. Weights are F32 and 2x the TRELLIS.2 files; each is read from disk per stage, as the TRELLIS.2 stages already do.
-3. The structure flow's `rope_phases` (C64) makes the file unopenable today: `SafeTensorHeaderReader.ReadTensor` throws on the unknown dtype
-   while parsing the header, before any tensor is looked up, so it cannot be skipped by name. The header reader needs a change: either parse
-   `C64` into a descriptor that cannot be materialised (guarded like FNUZ in `SafeTensorDTypes.ThrowIfNotMaterialisable`), or take an ignore
-   list. The extent's overlap and length validation stays either way. The RoPE table is rebuilt in C# anyway (`Trellis2RopeTable`).
-4. `Trellis2FlowConfig.FromJson` rejects `ElasticSLatFlowModel` and ignores `image_attn_mode` and `proj_in_channels`; `Trellis2FlowKeyMap` and
-   `Trellis2FlowBlock` use `cross_attn.*` names.
-5. The cascade quantizer differs (above), and `mesh` scale conventions are TRELLIS.2's, so `ToYUp` is reused.
-6. No parity reference exists locally; none of this is numerically verified.
-
-## Plan for the implementation
-
-Proposed split (each a draft PR; the first two are generalisations with TRELLIS.2 numerics pinned by tests):
-
-1. **Flow proj mode.** `Trellis2FlowConfig` reads `image_attn_mode` / `proj_in_channels` and accepts `ElasticSLatFlowModel`; the key map and
-   block take an optional per-block `proj_linear` and the `cross_attn_block` prefix; the safetensors header reader accepts `C64` as a non-materialisable dtype so `rope_phases` can be left unread. The flows' `Forward` takes a
-   condition pair. TRELLIS.2 forward outputs are asserted bit-equal before and after on tiny networks.
-2. **Condition type and cascade quantizer.** A small record for (global, per-voxel) conditioning through `ITrellis2StructureStage` /
-   `ITrellis2ShapeFlowStage`, and a parameterised `QuantizeUnique` that keeps TRELLIS.2's result.
-3. **Projection ops.** Camera math, 2D bilinear gather (CPU reference and an `IBackend` hook with the generic fallback), DINOv3 patch-grid view.
-   Structure stage end to end first: it needs no NAF and only the 5.4 GB structure flow, so it can be checked with real weights early.
-4. **NAF.** Encoder, RoPE and the cell-window attention evaluated where sampled (no `natten`, no neighbourhood-attention op), `.pth` through the safe-subset reader.
-5. **Pipeline and service.** `Pixal3DImageTo3DPipeline` (shape-only), `MeshService` id `pixal3d`, catalog entry, CLI help, status row.
-6. Later, separate: texture flow and decoder, multi-view, MoGe.
-
-`--grid` for `pixal3d` would mean what it means for `trellis2`: the final dual-grid resolution, `1024` or `1536` (both run the 512-to-HR cascade;
-`512` is not a Pixal3D pipeline type and is rejected). Proposed default 1024, matching the TRELLIS.2 row and upstream's own low-VRAM default
-(upstream's standard default is 1536). Vision folders and matting follow the `trellis2` pattern: DINOv3 from `Vision/Dinov3`, `DINOv3` or the
-sibling folders, matting through `Trellis2LazyMatter` / `Trellis2ModelFiles.FindMatterFile` and `ModelFolders`.
-
-## Not verified
-
-- The three shape-only flows and `naf_release.pth` are downloaded and size and sha256 checked; the flow layouts come from their headers and
-  the source, and nothing has been loaded through the engine yet.
-- NAF's weights licence (the repository is Apache-2.0; the release asset states none), the speed of NAF on a GPU backend (the attention is a host loop), and
-  NATTEN's own border behaviour (see above).
-- Any numerical agreement with the Python reference; no reference dumps exist.
+Upstream derives horizontal FOV from MoGe-2 on the preprocessed image,
+`2 atan(1 / (2 fx_norm))`. Provide `--fov` in radians to skip estimation.
+The upstream projection helpers default to 0.8575560450553894. The README suggests 0.2
+when distortion appears.

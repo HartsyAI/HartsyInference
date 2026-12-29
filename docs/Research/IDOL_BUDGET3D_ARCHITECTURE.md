@@ -1,8 +1,6 @@
-# Idol, Idol-turbo and Budget3D: architecture, weights, licences
+# Idol, Idol-turbo and Budget3D
 
-Image → 3D Gaussian splats. Source snapshot 2026-11-17. This records upstream facts the port needs; implementation status lives
-in [MODEL_STATUS_3D](../Checklists/MODEL_STATUS_3D.md) and parity evidence in
-[PARITY_VERIFICATION](../Checklists/PARITY_VERIFICATION.md). Reference dumps: `tests/python-reference/idol_reference/`.
+Image to Gaussian splats. See [3D status](../Checklists/MODEL_STATUS_3D.md) for supported variants and measured scope.
 
 ## Pins
 
@@ -45,6 +43,12 @@ an exact 16³ × 2 stratification (every 1/16 cell holds two points, one per x-h
 
 The Budget3D checkpoints replace the whole denoiser: the backbone was fine-tuned too (`backbone_lr 5e-5`, adapters ×6), so they
 are not an add-on to Idol's weights. `bp_feat_proj.*` is training-only.
+
+## Licences
+
+Idol, Idol-turbo and Budget3D weights: Apache-2.0. idol-sdk code: Apache-2.0. Budget3D code: MIT. DINOv3 ViT-H+/16: DINOv3
+License (the original is gated; the Comfy repack redistributes it). FLUX.2 VAE: Budget3D sources it from FLUX.2-klein-4B `vae/`
+(Apache-2.0); the Comfy file is the FLUX.2 VAE with the same config. BiRefNet matting: MIT.
 
 ## Pipeline (idol-sdk)
 
@@ -100,25 +104,13 @@ children; the s = 4 path runs stage 4 then stage 2 with a carry) and a parameter
 base model builds the layout at step 0 from noise, rebuilds it from `z0 = z − t·v` at step 5, then freezes it; turbo rebuilds every
 step. Full shapes and the key list are in the reference dumps and in the checkpoints' headers.
 
-## Licences
+## Reference checks and remaining comparisons
 
-Idol, Idol-turbo and Budget3D weights: Apache-2.0. idol-sdk code: Apache-2.0. Budget3D code: MIT. DINOv3 ViT-H+/16: DINOv3
-License (the original is gated; the Comfy repack redistributes it). FLUX.2 VAE: Budget3D sources it from FLUX.2-klein-4B `vae/`
-(Apache-2.0); the Comfy file is the FLUX.2 VAE with the same config. BiRefNet matting: MIT.
+The 2026-11-17 harness confirmed the exact Sobol positions and double DINO normalization.
+Hugging Face retains F32 RoPE periods even with BF16 weights. Match that convention when
+configuring `Dinov3RopeTables`. CUDA accepts BF16 and F16 weights directly.
 
-## Settled in the reference harness (2026-11-17)
-
-- `pos_pe` = `SobolEngine(seed 123)`, exact (all 24,576 values equal) and exactly 16³ × 2 stratified.
-- HF `last_hidden_state` is after DINOv3's final norm (the knight image: pre-norm mean |x| 164, after 0.14), so Idol's
-  `feature1` is final norm, then affine-free LayerNorm.
-- DINOv3 RoPE periods: HF keeps `inv_freq` in float32 even when the model loads in BF16 (`dtype=torch.bfloat16` leaves the
-  buffer float32), so Idol's periods are not BF16-rounded; the engine's `Dinov3RopeTables` rounds them for every caller today.
-- The Comfy VAE keeps `quant_conv` and `post_quant_conv` under `encoder.` and `decoder.`.
-- The CUDA `Linear` takes BF16 and F16 weights directly, so the DINOv3-H+ weights can stay BF16 on the device.
-
-## Open questions
-
-- Whether the Comfy `flux2-vae.safetensors` is byte-identical in values to FLUX.2-klein-4B's `vae/`.
-- Splat rotation order: resolved on 2026-11-17 (the TRELLIS and SAM 3D builders now use the left product `q_R ⊗ q`, as TRELLIS's `save_ply` and Idol do; see `GaussianSplatActivationsTests`). Remaining caveat: there is no render check of TRELLIS v1 or SAM 3D output.
-- The engine's image recipes pass FLUX.2 BatchNorm eps 1e-5 (`Flux2Recipe.cs`) against the diffusers config's 1e-4; not
-  investigated here.
+Comfy nests `quant_conv` under `encoder.` and `post_quant_conv` under `decoder.`.
+Compare its VAE tensors with FLUX.2-klein-4B `vae/`. `IdolConditioner.BatchNormEps`
+matches the diffusers setting of 1e-4. For splat rotation, use the left product
+`q_R ⊗ q` (`GaussianSplatActivationsTests`) and verify rendered axes.

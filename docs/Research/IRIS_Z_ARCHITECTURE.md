@@ -79,33 +79,8 @@ Image to depth averages the last two clean-depth estimates (`x − t·v`) of its
 the last by least squares, and the per-pixel median is kept. Several seeds are combined the same way. The working size is
 about 512² for a photo under 0.5 MP and 1024² above, with sides that are multiples of 16, never larger than the photo.
 
-## Engine mapping
+## Real-weight checks
 
-| Need | Owner |
-|---|---|
-| Transformer blocks, RoPE, checkpoint conversion | `Flux2Transformer`, `Flux2DoubleBlock`, `Flux2SingleBlock`, `Flux2CheckpointConverter` |
-| Per-grid modulation | `TokenSegmentLayout` + `SegmentModulation`, now accepted by the FLUX.2 blocks |
-| Grid position ids | `Flux2PosEmbed.BuildGridPositionIds` |
-| Multi-grid forward | `Flux2Transformer.ForwardGrids` |
-| VAE and latent packing | `Flux2VaeComponents`, `Flux2LatentOps` |
-| Text encoders | `LlamaStyleEncoder` with the FLUX.2 Klein 9B and Dev side models |
-| Sampling | `FlowMatchEulerDiscreteScheduler` and the sampler seam |
-| Depth encoding, ensembles, rendering | `IrisZDepth` |
-| Tasks | `IrisZPipeline` |
-| Recipe, variants, defaults | `Flux2Recipe` with the `iris-z-small` and `iris-z-big` variants of `Flux2Variants`; `IrisZRecipePipeline` |
-
-True CFG runs as two batch-1 forwards, which is the same arithmetic as the reference's batch of two.
-
-A bare Iris-Z checkpoint resolves to the `flux2` family, because its keys are FLUX.2's. Making Iris-Z two variants of
-that recipe, detected by `modality_in.weight`, routes it correctly however it is selected. Without that it would load as
-Klein 9B or Dev, drop the modality embedding and generate noise.
-
-## Open questions for a real-weight run
-
-- Whether the encoder's output for an empty prompt equals the shipped `empty_prompt` tensor closely enough that either
-  can serve as the unconditional branch.
-- The padding side and pad token of the reference's Mistral processor for Iris-Z-big. The engine's FLUX.2 Dev path
-  follows ComfyUI and does not pad.
-- The reference VAE uses a BatchNorm epsilon of 1e-4; the engine's FLUX.2 pipeline passes 1e-5. Iris-Z uses 1e-4.
-- Memory at 1024²: the sequence holds twice the image tokens of FLUX.2 at the same size.
-- The reference draws noise on the GPU, so seeds do not reproduce its images.
+Compare the encoded empty prompt to `empty_prompt`. Verify padding side and pad token for
+the big model's Mistral processor. Keep the reference BatchNorm epsilon 1e-4. At 1024²,
+budget twice FLUX.2's image tokens and inject saved GPU noise for comparison.

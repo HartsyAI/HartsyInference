@@ -1,9 +1,7 @@
-# Grog3D architecture (source spike)
+# Grog3D scene meshes
 
-Research dossier for `facebook/grog3d` (Meta Reality Labs, arXiv 2612.16782): one or more unposed photos to a complete scene mesh, textured if asked.
-Written before any C# exists, to decide what the existing TRELLIS.2 and DINOv3 code covers. Read from the pinned sources and from the
-`.pt` headers (zip central directory and `data.pkl` only, read over HTTP range requests with a restricted unpickler that builds shapes and
-refuses every other global; no tensor data fetched, nothing executed).
+Meta Reality Labs `facebook/grog3d` (arXiv 2612.16782). See [3D status](../Checklists/MODEL_STATUS_3D.md) for coverage of `Grog3DPipeline`
+and `Grog3DTexturePipeline`. Header facts below come from restricted reads of `data.pkl` and ZIP metadata.
 
 ## Pins and licence
 
@@ -28,10 +26,6 @@ refuses every other global; no tensor data fetched, nothing executed).
 | `tex_dec_next_dc_f16c32_fp16.safetensors` (+json) | 948 MB | sha256 `97ea69ad...`: **identical** to the Pixal3D pin |
 | `shape_enc_next_dc_f16c32_fp16.safetensors` (+json) | 709 MB | used only for texture: `texture.py` encodes the repaired mesh back to a shape latent that the texture DiT is conditioned on (`ShapeVaeEncoder` exists) |
 | `dinov3-vitl16-pretrain-lvd1689m/model.safetensors` | 1.2 GB | sha256 `dcb2e451...`: **identical** to the DINOv3 pin (Hugging Face transformers layout) |
-
-So the shared assets are the three decoders (sha256 identical to the pins we have) and DINOv3 (catalog rows must point at the existing files, not copy them); the shape encoder
-is only for texture and was not compared with a pin. The three flows and VGGT-Omega are the new downloads (16.2 GB of flows plus 4.6 GB, about 21 GB; the texture flow and the texture
-decoder wait for the texture stage). Memory plan: see the end.
 
 ## Pipeline
 
@@ -66,39 +60,10 @@ shared adaLN modulation, RoPE) with two additions, both in the checkpoints:
 
 Tex flow is the Geo architecture with `in_channels = 64` (noisy PBR latent concatenated with the standardised shape latent).
 
-## Stage map and reuse
+## Validation boundaries
 
-| Stage | Upstream | Existing C# | Verdict |
-|---|---|---|---|
-| Image encoder | DINOv3 ViT-L/16 (HF transformers), 512 tall, LANCZOS, ImageNet mean/std, final `F.layer_norm` | `Dinov3ImageConditioner` / `Dinov3VisionEncoder` | reuse for V views of the same size (each view is its own batch row); the released run resizes every photo to 512 tall |
-| VGGT-Omega patch embed | a DINOv3-style ViT (24 blocks, 1024, 16 heads, LayerScale, 4 storage tokens, RoPE base 100 "max"-normalised), original (non-HF) key names | `Dinov3VisionEncoder` | **reused** (PR #1830): `Dinov3TimmKeys` maps the names; the file's own rope periods are bfloat16-rounded values (up to 0.08 off the computed ones) and are read from it; its qkv bias is stored as zeros (block 0 checked) next to an all-zero `bias_mask` |
-| VGGT-Omega aggregator | 24 frame blocks (RoPE on the patch tokens) and 24 inter-frame blocks (no RoPE; global attention over all views' tokens, except "register" blocks 2, 6, 9, 14, 20 where only the 17 camera and register tokens of every view attend to each other); per-head q/k LayerNorm (64), LayerScale, `bias_mask` buffers that multiply the qkv bias (checked on the released file: the masks of all 72 aggregator blocks are zero, so those blocks run without any q, k or v bias although biases are stored; the four camera-trunk masks are 1/0/1); 1 camera + 16 register tokens per view; outputs tapped after blocks 4, 11, 17, 23 as `[frame tokens, inter-frame tokens]` (2048) | blocks like DINOv3's, plus q/k norm | new `VggtOmega*` model (PR #1830); the block is `Dinov3Layer` with q/k norm, the mask is applied when the keys are mapped |
-| Camera head | token LayerNorm, 4 blocks at 2048 over every view's camera + register tokens (no RoPE, no q/k norm), trunk norm on the camera token, MLP 2048 -> 1024 -> 9; 9 values = translation 3, quaternion 4, FoV h and w (`relu + 0.01`); `encoding_to_camera` builds extrinsics and intrinsics | `Da3CameraDecoder` has the same 9-value encoding | decode shared (`FromCameraFromWorldEncoding`); trunk new |
-| Dense head | DPT-style: LayerNorm 2048, four 1x1 projects (256, 512, 1024, 1024), resize layers (4x and 2x transposed conv, an identity at level 2 that stores no weights, stride-2 conv at level 3; the file holds indices 0, 1 and 3), UV position embedding x 0.1, four fusion blocks with bilinear (align corners) upsampling, 16-channel depth and confidence heads, pixel shuffle 4; `depth = exp(x)`, `confidence = 1 + exp(x)` | `DptHead` (DepthAnything, DepthPro2) has fusion blocks and resize layers; no pixel shuffle or UV embedding | **reused** (PR #1830): `DptHead` loads the neck without output layers, `UvPositionEmbedding` is shared with Depth Anything 3, `PixelShuffles.DepthToSpace` does the shuffle; run 8 views at a time as upstream |
-| Point packing | `utils/points.py`, `fps.py` (CUDA FPS), `voxelize.py`, `grid_crossings.cu` | none | new, CPU and GPU, plain C# first |
-| SS flow | dense DiT + multi-view context + point residual | `Trellis2SparseStructureFlow`, `Trellis2FlowBlock` | config plus two new inputs |
-| Geo / Tex flow | sparse DiT | `Trellis2SlatFlow`, `Trellis2TextureFlow` | same |
-| Sampler | Euler, interval CFG, CFG rescale | TRELLIS.2 sampler in `Trellis2*` | reuse; only the schedule parameters differ |
-| Decoders | SS, shape, PBR | `SparseStructureDecoder`, `ShapeVaeDecoder` | same files, same code |
-| Mesh repair | CuMesh (fill holes, remesh, simplify) | toolkit in `MESH_POSTPROCESS.md` | reuse what exists; gaps listed in the repair PR |
-| Bake | nvdiffrast + CuMesh UV / trellis2_cuda atlas | bake code of the TRELLIS.2 texture path | texture PR |
-
-## Reference runs without installs
-
-Upstream needs flash-attn, xformers, flex_gemm, cumesh, nvdiffrast and two compiled ops. Nothing is installed on the PC. Precedent in the repository:
-`tests/python-reference/trellis2_stage_parity` runs upstream TRELLIS.2 as is on the CPU with stand-in modules for the CUDA libraries (`shims/flash_attn`, `flex_gemm`,
-`cumesh`, `o_voxel`), and `dump_pixal3d_*.py` run the vendored flows with `ATTN_BACKEND=sdpa` on the host Python with the real checkpoints. The Grog3D references
-follow that: VGGT-Omega already uses `scaled_dot_product_attention`, so it runs unchanged on CPU; the flows run through the `trellis2_lite` copy with the same shims and
-`flash_attn_varlen_func` replaced by a per-voxel SDPA loop in the shim (slow but exact); FPS and grid crossings are small torch/numpy transcriptions whose
-own invariants are tested. A Docker reference image (`hartsy-ref:grog3d`, pinned packages, `--network none`) is allowed if a package is missing. Stages that only exist as
-CUDA (CuMesh repair, atlas, nvdiffrast bake) are checked against invariants (watertightness, face budget, texel coverage), and the parity table says so.
-
-**Numeric contract.** Upstream runs the aggregator under CUDA bf16 autocast with fp32 heads and both flows under bf16 autocast; a CPU F32 reference is a different contract. Parity is
-stated per stage against the CPU F32 reference (same weights, same inputs saved to disk), and the bf16 path is checked on its own (C# bf16 against C# F32, and against a CUDA bf16 reference run when the 4090 is available).
-
-## Memory and speed
-
-Upstream asks for 48 GB with every network resident. Plan: one stage resident at a time (VGGT-Omega, then DINOv3, then SS flow, then SS decoder, then Geo flow,
-then the shape decoder), weights held in bf16 (the trainers ran both DiTs under bf16 autocast): VGGT-Omega 2.3 GB, each flow 2.7 GB. Activation memory
-is dominated by VGGT-Omega's global attention over `V x (1 + 16 + patches)` tokens (a 512 x 384 view has 768 patches) and by the Geo flow's sparse tokens, so the
-number of views and the lattice are the knobs. Target: geometry on the 24 GB 4090; the 12 GB 3060 only for few views, to be measured and reported. Texture on top.
+Compare the camera tokens and packed per-voxel features separately before testing either flow.
+A synthetic attention or sparse-convolution replacement can isolate a stage, but it cannot establish
+end-to-end reference agreement. Upstream's 48 GB recommendation assumes all networks are resident.
+With staged loads, estimate VGGT global attention over `V × (17 + patches)` tokens (768 patches per
+512×384 view) and budget Geo separately by sparse occupancy.

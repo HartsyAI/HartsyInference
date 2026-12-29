@@ -141,39 +141,6 @@ The two CPU runs chose identical sets of eight experts at all 103 routed visits 
 first generated token. Position zero cannot verify longer-context sparse selection, chat or cache reuse across
 generated tokens. The complete checkpoint loader was not exercised.
 
-On an i7-9700K with the fixture on local RAID, .NET 10 Release took 634.82 s including loading and
-610.12 s in the forward call. PyTorch took 497.45 s offline including loading and 491.58 s in its forward
-calculation after subtracting fixture manifest checks. Both harnesses timed the same 59.75 GB read-ahead
-within the totals (328.40 s for .NET, 297.66 s for PyTorch). These were
-single sequential observations with different thread settings (two logical processors for .NET, one PyTorch
-thread) and uncontrolled file cache state. The release loader does not include the diagnostic read-ahead.
-
-`GlmLoopTests` checks the schedule and compares F32 outputs with PyTorch for a three-row damping example and
-identity-projection attention under chunk sizes 1, 2 and 3. The absolute tolerance is 0.000002. The attention
-reference concatenates the chosen first-pass key with one or two recent keys and calls
-`scaled_dot_product_attention` with the same matrix for keys and values. This checks the recurrent operations only.
-
-`GlmLoopTextDecoder` reads a linear-ready `IModelWeightSource` using the published checkpoint names. The main
-attention rotates the trailing query coordinates. The indexer rotates the leading ones before Hadamard mixing.
-Both use adjacent pairs. All axes of text RoPE advance together. The dense prefix uses SwiGLU. Later layers
-combine a shared expert with routed experts. Add the bias only to select experts, then normalize their original
-sigmoid scores and multiply by the routing scale. Cache length is committed after projection succeeds.
-
-`GlmLoopTextDecoderTests` exercises a synthetic four-layer F32 model. One prelude layer, two recurrent layers visited
-twice and one coda layer give six cache slots. The reference used PyTorch 2.6 CPU, expanded per-head keys and
-values and ordinary matrix operations. A common orthonormal rotation cancels out of the indexer's query-key dot
-products. Two of three experts and at most two index positions contribute to each row. The four test inputs
-are 2, 1, 9 and 5. All 44 logits match within 0.00001 for chunk lengths 1, 3 and 4 and after resetting the cache.
-The highest-scoring IDs are 2, 0, 7 and 1. These synthetic IDs have no natural-language interpretation.
-
-A separate local check trained the same tiny shape from its deterministic initial weights using PyTorch CPU.
-Adam ran 120 steps at learning rate 0.025 on a single sequence, predicting the next digit for inputs 0 through 9
-with 0 after 9. The exported F32 safetensors contained 4,075 parameters. Starting from 0, the public CPU decoder
-made ten one-token calls with greedy feedback and produced `1 2 3 4 5 6 7 8 9 0`. PyTorch recomputed the full prefix
-each time. Its choices matched and the maximum absolute difference across 110 logits was 0.00000322. This checks
-cache reuse with independently trained toy weights. It does not measure the released model's quality or speed.
-
-`GlmLoopTextDecoderTests` also writes and reopens temporary safetensors on CPU. Routed and shared expert
-down-projections in row-major MXFP8 give the same logits as their F32 equivalents. Independent two-row matrices
-with different per-block and per-row scales check the normal projection path and the folded key/value path for
-both F8_E8M0 and U8 scale storage. The tests do not establish compatibility or performance on the full release.
+Treat these checks as local to the specified layers, input and expert selections.
+For full-sequence tests, cover both passes through shared weights, the indexer and both
+attention caches. Compare cache state on prefill and continuation separately. See [LLM status](../Checklists/MODEL_STATUS_LLM.md).

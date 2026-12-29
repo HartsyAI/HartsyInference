@@ -1,7 +1,7 @@
-# UniRig — architecture spike
+# UniRig skeleton and skin
 
-Source-backed map of upstream UniRig onto HartsyInference. Nothing here is checked against real weights yet; every
-"verified" below means "read in the upstream source at the pinned commit".
+`hartsy 3d -m unirig` exports a rigged GLB. The real key maps below establish file compatibility.
+See [3D status](../Checklists/MODEL_STATUS_3D.md) for the limits of the reference checks.
 
 ## Pins
 
@@ -84,46 +84,12 @@ Total for the two checkpoints: 5,815,082,028 B. Hashes are the Hugging Face LFS 
 - Post: `skin_mask` = `voxel_skin` with child mass added to parents; `skin = softmax_out · mask^3.0`, renormalized.
 - `reskin` back to real vertices: 7 nearest sample points, **median**, one diffusion step along mesh edges (hot→cool, `alpha 2.0`, parent-summed), values below 0.03 zeroed if another channel is above, renormalize. FBX export keeps top-4 influences (`group_per_vertex 4`) and renormalizes.
 
-## Mapping to existing C#
-
-| Upstream stage | Existing C# | Gap |
-|---|---|---|
-| Mesh load | `SceneMeshReader` (obj/glb), `ObjReader`, `GlbReader` | no vertex welding, no degenerate-face removal, no decimation (PR 721 has `MeshDecimator`, not merged; not assumed) |
-| Normalize to [-1,1] | — | trivial, new |
-| Surface sampling | `SurfaceSampler` (only FPS) | area-weighted surface sampling + barycentric interpolation missing; FPS exists but is O(N·k) host code, deterministic from index 0 (matches `random_start=False`) |
-| Point choice for FPS (numpy `default_rng(0).choice`) | `NumpyNormalGenerator` (normal only) | PCG64 `choice(replace=False)` missing; a different RNG gives a different but statistically equivalent subset |
-| Michelangelo encoder | none (Hunyuan ShapeVAE is a different contract) | new module, `IBackend` ops for Linear/LN/GELU/SDPA exist |
-| OPT decoder | `GenericTransformer` (`UseLayerNorm`, biases, `Relu`, `AbsolutePositionEmbeddings`, `ForwardEmbeds`), `PrefillChunk.Embeds` | key remap (`model.decoder.layers.N.self_attn.*` → host layout, `embed_positions.weight` needs the first 2 rows dropped for OPT's offset), per-layer LN bias on both pre-norms, `out_proj` bias, `lm_head` tied to embeddings? — all **unverified until the checkpoint is read** |
-| Grammar | `ISamplerStep` / `SamplerChain` (steps: repetition penalty, temperature, top-k, top-p exist) | new `ISamplerStep` for the skeleton grammar; chain order differs from HF (HF applies `log_softmax` first under beam search); `SamplerChain` has no beam sampling |
-| Beam sample (15 beams) | none | 15 beams × 24 layers × ≤3,076 positions of KV is ~9 GB in fp32 for the full config; plan starts with single-sequence sampling and states the deviation |
-| PTv3 skin encoder | `UtoniaEncoder` | different: Utonia = Linear embedding, RoPE attention, pooling stages; UniRig = SubMConv k5 stem + BN, QK-norm, no pooling, no RoPE. Reusable pieces: `UtoniaSerialization` (z/hilbert codes), `UtoniaPatchPlan`, `SparseOps.SubmanifoldConv3dSparse` (needs k=5), `UtoniaLinear/LayerNorm/RowChunks`. New: QK-norm attention, BN fold, stage linears |
-| Skin cross-attn stack, head | none | new |
-| `voxel_skin` prior | `DualGridVoxelizer` (different purpose) | new: 6-view depth rasterizer, interior voxels, grid graph, Dijkstra, KD/spatial hash |
-| `reskin` | none | new (KNN median + edge diffusion) |
-| Rigged GLB | `HairCardGlbWriter` (HairDeck-prefixed records: skins, joints, IBMs, animation) | write a separate skin exporter; reuse of HairDeck's writer is not attempted because byte-identical HairDeck output cannot be proven without refactoring its record types |
-| Checkpoints | `PytorchPickleLoader` (zip `.ckpt`), `PickleCheckpointRepacker` | both `.ckpt` files are Lightning checkpoints; nested `state_dict`, possible optimizer state in the 4.38 GB skin file; **not yet opened** |
-
 ## Checked against the real skeleton checkpoint (2026-11-09)
 
 Read with the safe-subset loader: 585 tensors, all F32, root `state_dict.model.*`, no optimizer state, no quantized storage ("quantization" in the path is the 256-bin coordinate grid). Verified: OPT hidden 1024, 24 layers, 16 heads, FFN 4096, vocab 267, `embed_positions` `[3078, 1024]` (OPT's +2 offset; dropped at load), no `project_in/out`, separate `lm_head` `[267, 1024]`, per-layer `self_attn_layer_norm` + `final_layer_norm` (pre-norm layout), `q/k/v/out_proj` with biases; encoder `input_proj` `[512, 54]`, fused `c_qkv` `[1536, 512]` without bias, `c_kv` `[1024, 512]`, 16 resblocks, `ln_post`, `output_proj` `[1024, 512]`. The `GenericTransformer` host works with a key remap and no engine change (`AbsolutePositionEmbeddings`, `UseLayerNorm`, `Relu`, `FfnBias`, untied head).
-
-Open items 1–3 below are answered for the skeleton file; the skin file is still unread.
 
 ## Checked against the real skin checkpoint (2026-11-09)
 
 1,164 pickle tensors: 1,155 `state_dict.model.*` F32 weights, one BatchNorm `num_batches_tracked` (I64, skipped), and Lightning callback bookkeeping that is not read. Verified: `mesh_encoder.embedding.stem.conv.weight` `[32, 5, 5, 5, 9]` (spconv `[out, kx, ky, kz, in]`, same layout `SparseOps` slices), BN weight/bias/running mean/var, `res_linear`, stage linears `enc{s}.0`, blocks `enc{s}.block{i}` with `cpe.0/1/2`, `norm1.0`, `norm2.0`, `attn.qkv/proj` (chunked `[q|k|v]`, not head-interleaved) and `mlp.0.fc1/fc2`; `feat_map.0/1`; the global encoder under `global_encoder.encoder` (same keys as stage 1); `out_proj.0/1`; `bone_encoder.bone_encoder.{1,2,4,5,7,8}` (first linear `[1024, 39]` = 3·(2·6+1)); `bone_encoder.attn.{0..7}` and `mesh_bone_attn.{0..15}` with flash-attn `MHA` names (`Wq`, `Wkv` `[1536, 768]` as k-then-v, `out_proj`, `ffn.0/2`, `norm1/2`); `qmesh`/`kmesh` `[12288, 768]`; `voxel_skin_embed`, `voxel_skin_norm`, `attn_skin_norm`, `downscale.0/1`, `skinweight_pred.net.{0,1,3,4,6,7,9,10,12}`.
 
 Reading `unirig_skin.py`: in eval the parent-summed `skin_mask` adds only each joint's own original value to its parent (children have larger indices, so grandchildren never propagate), which the port reproduces.
-
-## Open questions (need the real files)
-
-1. Exact tensor names, shapes and dtypes in both `.ckpt` files (OPT dims, whether `lm_head` exists or is tied, BN running stats in the skin PTv3, `flash_attn` MHA parameter names, Michelangelo key prefixes).
-2. Whether the pickle contains only plain tensors, or Lightning/OmegaConf objects the safe subset loader refuses. "Quantization" in the folder name is coordinate quantization (256 bins); weight storage dtype is read from the pickle.
-3. Whether `SubMConv3d` weights are stored `[out,k,k,k,in]` (spconv) as `UtoniaBlock` expects.
-4. Whether any Python run is feasible to dump references (none exist; no parity is claimed).
-
-## Plan
-
-1. PR 1: mesh prep (weld, normalize, sampling), Michelangelo encoder, tokenizer + grammar + detokenizer, OPT host, single-sequence generation, skeleton result type. Gated key-map test against the real skeleton checkpoint.
-2. PR 2: PTv3 object encoder, skin heads, `voxel_skin`, `reskin`.
-3. PR 3: rigged GLB exporter, `MeshModelIds`/`MeshService` dispatch, `hartsy 3d -m unirig`, catalog entry, docs.
