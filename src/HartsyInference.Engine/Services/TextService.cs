@@ -617,6 +617,10 @@ public sealed partial class TextService : ITextService, IDisposable
                 // the caller holds the slot lock.
                 if (request.AlwaysFreeMemory == true)
                     freed = ReleaseSlotModel(slot);
+                else if (started && OperatingSystem.IsWindows() && slot.PlannedPlacement is { Qwen4MappedRun: not null } mapped
+                    && slot.SsmModel?.Model is Qwen4SsmModel qwen4)
+                    TrimIdleQwen4Pages(mapped, request.Memory?.RamReserveBytes ?? 0, qwen4.Trunk.EnumerateExpertWeights(),
+                        HostMemoryInfo.LoadRoomBytes, cancel);
                 else if (started && slot.PlannedPlacement is { Hybrid: not null } admitted && slot.SsmModel?.Model is Qwen35Model hybrid)
                 {
                     // Keep the cold plan intact. A warm request can change precision or stop before
