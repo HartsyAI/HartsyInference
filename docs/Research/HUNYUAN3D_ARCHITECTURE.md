@@ -1,7 +1,6 @@
-# Hunyuan3D shape models: architecture, license and findings
+# Hunyuan3D 2.0 shapes
 
-Source snapshot, read 2026-11-10. This is research, not implementation status; the status doc is
-[MODEL_STATUS_3D.md](../Checklists/MODEL_STATUS_3D.md#hunyuan3d-2).
+Source snapshot 2026-11-10. See [3D status](../Checklists/MODEL_STATUS_3D.md) for component, sampler and render checks.
 
 ## Sources pinned
 
@@ -40,31 +39,11 @@ The engine is used personally here. A host that redistributes this model must ca
 Other Hunyuan3D checkpoints (2.1, mini, mv, Fast, Turbo) carry their own licence files, recorded when each is
 verified.
 
-## Hunyuan3D-2 stage map (upstream to C#)
+## Sampler
 
-| Stage | Upstream | C# | Checked |
-|---|---|---|---|
-| Image prep | `ImageProcessorV2`: recentre with 15% border, composite on white, cubic resize to 512, scale to [-1, 1] | none: the caller supplies the 512x512 RGB bytes | not ported |
-| Condition | `DinoImageEncoder`: bilinear (antialias) to 518, ImageNet mean and std, `Dinov2Model` giant (40 layers, 1536, 24 heads, SwiGLU, layerscale 1.0), all 1370 tokens | `Dinov2VisionEncoder` + `Dinov2ImagePreprocessor` | corr 1.0 earlier; not re-run on the pinned input |
-| Unconditional | zeros of the same shape | zeros | by reading |
-| Sampler | `np.linspace(0, 1, steps)` plus a trailing 1.0, `timestep = sigma`, `prev = x + (sigma_next - sigma) * v`, CFG `u + 5 * (c - u)` | `Hunyuan3DFlowSchedule`, `GuidedEulerStep` | schedule unit-tested; velocity corr 1.0 |
-| DiT | `Hunyuan3DDiT`: `latent_in`, `cond_in`, `time_in(timestep_embedding(t, 256, max_period=1000))` where `t = 1000 * sigma`, 16 double + 32 single blocks, no RoPE, `final_layer` | `Hunyuan3DDit` | corr 1.00000000 |
-| Latent scale | `latents / scale_factor` (0.9990943) | same | by reading |
-| ShapeVAE | `post_kl` then 16 residual self-attention blocks (QK LayerNorm, GELU MLP) | `Hunyuan3DShapeVae` | processed latents corr 0.99999586 |
-| Occupancy | Fourier features (8 octaves, no pi, input first, then sin, then cos), `query_proj`, one cross-attention block, `ln_post`, `output_proj` | `Hunyuan3DGeoDecoder` | corr 0.99999999 |
-| Grid | `linspace(-1.01, 1.01, res + 1)` on three axes, `indexing="ij"` | `res` samples, same spacing formula | same coordinates when called with `res + 1` |
-| Surface | skimage Lewiner at level 0.0, vertices `v / (res + 1) * size + min`, faces flipped | `Hunyuan3DSurface` (negated field, `MarchingCubes`) | topology identical on the reference field: 81,024 triangles, 1 component |
-| Post-process | none inside the pipeline | none | |
-
-## Findings
-
-- The recorded per-component parity (conditioner, DiT, VAE) never exercised the sampler, so a wrong timestep and an inward
-  winding both survived it. The DiT contract is `Forward(latent, cond, sigma)` with `sigma` in `[0, 1]`.
-- Upstream's last sampler step has zero width (`sigma_next == sigma == 1`), so its velocity cannot change the latent; the
-  C# loop skips that forward.
-- The same repository holds the Fast and Turbo builds as separate directories (`hunyuan3d-dit-v2-0-fast`, `-turbo`, each about
-  4.93 GB, `model.fp16.safetensors` and `config.yaml`) and the VAE builds `hunyuan3d-vae-v2-0`, `-turbo` and `-withencoder`.
-  Their configs and sampler differences are read in the variants step (3b), not here.
+Compare the final latent and outward face winding separately. Conditioner, DiT and VAE checks alone
+miss both sampler and meshing errors. `Forward(latent, cond, sigma)` takes σ in [0,1]. The last
+upstream interval has zero width at σ = 1 and its forward can be skipped.
 
 ## Variants (checked 2026-11-10)
 
@@ -98,15 +77,6 @@ Sampler details (upstream `Hunyuan3DDiTFlowMatchingPipeline`):
 
 ## Variant selection
 
-`ModelResolver.Resolve` parses a `family:variant` selector only for Image and Video; for Mesh `hunyuan3d:fast` is not a catalog id and
-falls through to a folder guess. 3D catalog rows had no `Assets`, `ModelDownloader` reads only `CatalogEntry.Assets`, and nothing
-reads `CatalogEntry.Variants` (the recipe variant catalog serves image and video). The mechanism chosen is **one catalog id per
-build** (`hunyuan3d`, `-fast`, `-turbo`, `-mini`, and `-mv` for download only), each with its own `Assets` in `3D/<id>/`:
-
-- it needs no resolver or downloader change, so `hartsy pull` and path lookup work as for every other 3D model;
-- the builds are separate 3.8 to 4.9 GB checkpoints with different sampling contracts, so a user wants one without fetching all;
-- the id only chooses files: the checkpoint's `config.yaml` sets the architecture, and a build is never recognised by name;
-- it touches the shared engine files in one row each (`ModelCatalog`, `MeshModelIds`, one branch in `MeshService`).
-
-Extending the resolver would need Mesh selector parsing, a variant-to-asset-subset rule in `ModelDownloader`, and a folder
-convention, all new shared surface for one family.
+Use distinct catalog ids `hunyuan3d`, `hunyuan3d-fast`, `hunyuan3d-turbo`, `hunyuan3d-mini`
+and `hunyuan3d-mv`. Each selects files in its own folder. Read architecture from `config.yaml`.
+The multi-view build conditions on up to four views.

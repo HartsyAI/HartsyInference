@@ -1,7 +1,7 @@
-# Red-test ledger — origin/main e845dcd9 (2026-10-20)
+# Attention baseline failures and quality floors, 2026-10-20
 
-RTX 3060 only (`CUDA_VISIBLE_DEVICES=<3060 uuid>`, `HARTSY_TEST_VULKAN_DEVICE=1`), Release, suites run one at a time.
-Later phases gate on "no new failure by name" against this list.
+At `e845dcd9` on RTX 3060, Release suites ran serially. Check failures by name and inspect resource guards
+even on reported passes. This historical run does not describe today's test projects.
 
 | Suite | Filter | Passed | Failed |
 |---|---|---|---|
@@ -12,20 +12,12 @@ Later phases gate on "no new failure by name" against this list.
 | Gpu.Tests | Category=GpuIntegration | 69 | 0 |
 | LLM.Tests | attention classes (FlashAttention, FixedKvCache, Mla, GraphDecode, GenericTransformer, KvCaches, PrefixCacheReuse, Looped; TensorParallel excluded — needs two GPUs) | 79 | 0 |
 
-Failing on main, unrelated to attention:
-- `HartsyInference.Cpu.Tests.LowRankAdjunctCoverageTests.EveryBackendEntryTakingAWeightIsClassified` — IBackend gained
-  `RmsNormModulate` without a LoRA-coverage classification.
-- `HartsyInference.Diffusion.Tests.HiDreamDitShardingTests.ForwardSharded_MatchesUnsharded_BitParity` (all five
-  `splitBlock` cases, 249/256 values differ). Found running the DiT sharding classes on the 3060; same count on main and
-  on the stack.
-
-Caveat: tests that `return` early when a resource is missing count as passed (xUnit has no skip from inside a fact);
-the GPU and PTX were present, so the GPU suites ran their bodies. TRX files with per-test results are under `trx/`.
+`LowRankAdjunctCoverageTests.EveryBackendEntryTakingAWeightIsClassified` lacked a `RmsNormModulate` classification.
+All five HiDream DiT sharding bit-parity cases also failed on main and the stack (249/256 values differed).
 
 ## Quality floors
 
-Declared before any candidate kernel or policy exists, so a candidate's own degradation can never become its floor.
-Every later `bounded` gate is judged against these.
+The campaign froze thresholds before candidate results. These describe the pinned runs only.
 
 | Level | Bar |
 |---|---|
@@ -34,9 +26,7 @@ Every later `bounded` gate is judged against these.
 | LLM | teacher-forced mean \|Δ log p\| ≤ 0.02 nats and max per token ≤ 0.2 against the same strict arm, plus the greedy stream on the short rows |
 | Audio | Whisper transcript equality, or PCM correlation ≥ 0.999 against the pre-change output |
 
-The strict arm is the same build with `numerics.sdpaNoF16=true`, `numerics.sageAttn=false`, `numerics.fa2Prefill=false`
-and `numerics.flashF16=false`: no F16 narrowing of an F32 call, no INT8, no F16 prefill. CUDA's F32 attention GEMMs
-run TF32 whatever the settings say, so this arm is the strictest the engine can run today, not exact F32.
+The historical strict arm disabled F16 narrowing, INT8 and F16 prefill. CUDA still used TF32 for F32 attention GEMMs.
 
 Measured on the 4090, default arm vs strict arm on the same build: origin/main e845dcd9 (`4090/floors2.log`) and, for the
 pinned H3 row and the LLM rows, 27e36bf9 (`4090/floors3.log`). Compare a row only with a later run of the same row. A floor is

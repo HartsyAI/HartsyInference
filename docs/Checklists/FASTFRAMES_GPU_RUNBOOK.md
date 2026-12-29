@@ -1,23 +1,8 @@
-# FastFrames GPU runbook
+# FastFrames GPU checks
 
-Everything a rented GPU needs to finish FastFrames: which weights, where they go, what to run, and what to send back. The CPU-side
-work is already merged or in review; this file covers only the runs that need a card.
-
-## Hardware
-
-| Run | Minimum | Why |
-|---|---|---|
-| S clip (81 frames, 832x480) | 24 GB (the 4090 peaked at 20.0 GB, all 30 blocks resident) | Weights 2.8 GB F16, cache about 11.6 GiB F32 at 81 frames (S runs F32 slots: its inner width is 1536) |
-| Decoder GPU parity, exact lane | any CUDA card | Synthetic decoder, small |
-| Streamed vs resident test | any CUDA card | Tiny model |
-| Renorm device-sync test (#1209) | any CUDA card | Tiny refiner; asserts zero device-to-host syncs |
-| L clip (81 frames) | 24 GB with block streaming (RTX 4090, defaults: 9 and 81 frames complete); the 80 GB H100 run is the 2026-11-26 reference | Generator 28.6 GB BF16. On the H100 the cache was about 27 GB F16 at 81 frames (peak 79.5 GB). On the 4090 at 81 frames the frame cache is offloaded (25.6 GB F16 on the host, page-locked), peak 23.3 GB, 419 s at #1530 (earlier 928 s measurement at #1521) |
-
-L runs 81 frames on a 24 GB card with block streaming (RTX 4090, defaults): 419 s at engine `0019bb086` (#1530, 2026-12-03), against an earlier
-928 s measurement at #1521; see [troubleshooting](TROUBLESHOOTING.md) for the cause of that run's frames 16–21 slowdown. 9 frames ran in 140 s with seven recovered out-of-memory retries at #1521. Those are measured results; the L frames were not compared with another build or a reference. The H100 run is the reference for the 80 GB path.
-frames), because the cache is not streamed. That is a fallback, not the target.
-
-Disk: about 50 GB for the seven files, the build and the clips. Host RAM: 64 GB is enough for the loaders.
+Use an idle CUDA card, .NET 10, 64 GB host RAM and about 50 GB disk. Allow 24 GB VRAM for
+S. The script requires **79,000 MiB total** for `clip-l` and skips L in `all` on smaller cards.
+The synthetic checks need no full checkpoint.
 
 ## Weights
 
@@ -37,46 +22,28 @@ Place every file under the models root, in the folders the catalog expects (`Fas
 Check each file's sha256 before the run (`tools/fastframes/run_pod.sh verify` does this). Do not load a `.pt` file any way except the
 engine's own reader: the generator is a pickle.
 
-## Code
+## Run
 
-Branch: check out the newest `main`. Every FastFrames change this runbook needs is merged:
-- decoder/refiner view fix, unpatchify, renorm on the device: #1161, #1173, #1209;
-- decoder GPU parity (exact and default lanes): #1214;
-- admission and post-placement VRAM check: #1175, #1219;
-- block streaming: #1178;
-- this runbook and the run script: #1220.
+Set `MODELS` to the models root and run from the checkout under test.
 
-## Runs
+```bash
+set -euo pipefail
+export MODELS="${MODELS:?set the models root}" REPO="$PWD" OUT="$PWD/Output/fastframes-run"
+for stage in build verify decoder streamed renorm clip-s
+do
+  bash tools/fastframes/run_pod.sh "$stage"
+done
+# Only when the card meets the threshold
+bash tools/fastframes/run_pod.sh clip-l
+```
 
-Run every step below on the newest `main`, so each step runs on the code under test.
-
-`tools/fastframes/run_pod.sh` runs the steps. It needs `MODELS` (the models root) and `REPO` (the checkout). It exports
-`HARTSYINFERENCE_MODELS` from `MODELS`, so the CLI reads the verified weights and does not download them again. Run it with `bash`:
-
-    MODELS=/path/to/Models REPO=/path/to/HartsyInference bash tools/fastframes/run_pod.sh build
-    MODELS=/path/to/Models REPO=/path/to/HartsyInference bash tools/fastframes/run_pod.sh verify
-
-1. Build the CLI: `run_pod.sh build` (net10.0; the CLI runs as a `.dll`, so no `.exe` is needed on Linux).
-2. Verify the weights: `run_pod.sh verify` (byte counts and sha256 of all seven files).
-3. Decoder parity, both lanes: `run_pod.sh decoder`. The exact lane must be under 1e-5. Record its measured value; it goes into
-   `FastFramesDecoderGpuParityTests.cs`'s doc comment.
-4. Streamed vs resident: `run_pod.sh streamed`.
-5. Renorm device-sync test (#1209): `run_pod.sh renorm`. The log must show the test as passed, not skipped: it is a CUDA-only fact, so a
-   machine without a device skips it and `dotnet test` still exits 0. A skip is not a result; record it as a skip.
-6. S clip: `run_pod.sh clip-s`. Reference from the 4090 run: 93 s total, steps 0.85 to 1.1 s, peak VRAM 20.0 GB, all 30 blocks resident.
-7. L clip: `run_pod.sh clip-l`. It refuses unless the card reports at least 79 GB. The catalog flag is `CliDrivable=true` for `fastframes-l` (set once an L clip ran through the CLI on an H100). If the CLI refuses,
-   that is a finding, not something to work around on a merged branch.
-
-Each run writes its log and an `nvidia-smi` sample (every 2 s) under `OUT`. `run_pod.sh all` runs steps 1 to 7 in order and stops at the first
-failure; on a card under 79 GB it skips L with a message.
-
-## Return
-
-For each run: the test output or the CLI log, the per-step timings, the peak VRAM from the `nvidia-smi` log, the exact-lane relative
-difference, and the frames (81 PNG files per clip). Send the frames to the parent, who makes the contact sheet and sends it to the user.
-
-## Stop conditions
-
-- A sha256 mismatch: stop, do not run.
-- Out of memory on S at 24 GB: record the peak and stop; it is a result, not a retry.
-- The exact lane above 1e-5: record the value and stop before the clip runs; do not change the bound.
+- Stop on hash mismatch, missing tests, skips or backend guards. Check both decoder lanes.
+  Require exact-lane relative difference **<1e-5**, streamed/resident agreement and zero
+  renorm device-to-host synchronizations before generating clips. Stop on S OOM at 24 GB.
+- Preserve commit, test or CLI logs, exact difference, step times, peak VRAM from 2 s
+  samples and all 81 PNG frames per clip. Record any refusal.
+- S at 832×480 on RTX 4090 used 20.0 GB with all 30 blocks resident, 93 s total,
+  0.85–1.1 s per step. L peaked at 79.5 GB on H100.
+- Separately, streamed L ran 81 frames on RTX 4090 at `0019bb086` (#1530, 2026-12-03)
+  in 419 s with 23.3 GB peak and a 25.6 GB F16 host-pinned cache. That established
+  feasibility only. See [troubleshooting](TROUBLESHOOTING.md) for the earlier slowdown.

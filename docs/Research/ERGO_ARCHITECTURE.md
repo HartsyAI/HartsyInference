@@ -1,7 +1,7 @@
-# Amazon Ergo architecture
+# Amazon Ergo
 
-Snapshot of 2026-12-03. Pins, licence terms, the constants the config and checkpoints carry, and the key map. The code is `src/HartsyInference.LLM/Models/Ergo/`;
-status is in [MODEL_STATUS_LLM.md](../Checklists/MODEL_STATUS_LLM.md). Statements of maths are "as `modeling_ergo.py` computes it" at the pinned transformers release.
+Snapshot 2026-12-03. Interpret formulas against the pinned `modeling_ergo.py`.
+See [LLM status](../Checklists/MODEL_STATUS_LLM.md) for service support.
 
 ## Sources and pins
 
@@ -101,28 +101,14 @@ missing one, and any shape or dtype difference; the two layouts reject each othe
   when `enable_thinking` is false. The template uses `dict(a, **{k: v})`, `selectattr('role', 'in', [...])`, `map(attribute=)`, `unique`, `tojson(ensure_ascii=false, separators=…)`, namespaces, macros and loop controls.
 - `generation_config.json`: temperature 1.0, top_p 0.99, `eos_token_id` [1, 248], `max_new_tokens` 131,072.
 
-## What the engine reuses and what it lacks
+## Validation scope
 
-Reused: sandwich norms with the residual join, sliding/global schedule with NoPE globals, interleaved RoPE, learned QK norm, the dense ungated relu² FFN, sigmoid routing with a selection bias, packed MXFP4 linears
-on CPU, CUDA and Vulkan, layer split over `LlmPlacement`.
+Use the MXFP4 and BF16 pins for packing checks. Separate MXFP8 and DSpark repositories,
+vision, GGUF and adapters fall outside this comparison. Bound context before loading.
+Layer 0 occupies about 1.38 GB and the others about 9.71 GB each. The head has 2³¹
+elements and each packed expert stack 2³² bytes. Check arithmetic before casting counts.
 
-Added as parameterized extensions of those owners (not a per-model forward), with the defaults unchanged for every earlier model:
-- `MoeConfig.GatedRoutedExperts` / `GatedSharedExpert` (false: `down(act(up(x)))`, no gate tensor; `PackedMxfp4Expert.Gate` is then null) and `SharedExpertOutputNorm` (a learned RMSNorm on the shared expert's output).
-- `MoeConfig.ExpertOutputNorm` (`None`, Muse Spark's `ScaleThenRms`, Ergo's `RmsThenExpertScale` with an `[experts, hidden]` weight; the old `PostExpertNorm` flag is `ScaleThenRms`).
-- `MoeConfig.RenormConvention` (`MaxClamp` as before, `AddEpsilon` for `sum + 1e-20`, also passed to the device router).
-- `ResidualGateWeights.Resolve(gate, temperature, alphaSquaredFloor)` shared with Muse Spark (0.3 / 1e-3); Ergo is 1 / 0.
-- Refusals by name: ungated experts and the per-expert norm are refused on expert offload, the host expert runtime and the device-routed paths (which report ineligible instead of throwing); expert-parallel rows (`ApplyLocalExperts`) carry their expert id and run.
-
-Still missing (later phases): installing packed experts in `GenericTransformer` with their scale tensors preloaded, `long` element counts on the CUDA weight-cast path (the head is 2^31 elements, each packed stack 2^32 bytes),
-a SentencePiece-style tokenizer with normalized added tokens, the Jinja constructs above, the control-token reasoning and tool markers, and an HF-directory path into layer split with a byte-weighted fit check (layer 0 is 1.38 GB,
-every other layer 9.71 GB).
-
-## Not supported
-
-MXFP8 and DSpark (separate repos, see the pins); LoRA (none exist); GGUF (no converter upstream); image input (text only); the BF16 checkpoint at real size (2.2 TB; its layout is read for tiny fixtures only).
-A real-weight CPU or Vulkan run is not planned; the 1M-token context is never allocated (a context limit is enforced at load).
-
-## Verified against the real weights (phase 8)
+## Real-weight layer comparisons
 
 Read at the pinned revisions (`Amazon-FMR/Ergo` @ `746d7568`, `Amazon-FMR/Ergo-bf16` @ `173c7520`); transformers at `b5345886`.
 

@@ -25,6 +25,9 @@ public static class LoraResolver
     /// <summary>Models-root-relative folders searched for LoRA weights.</summary>
     private static readonly string[] _folders = ["Lora", "loras", "LoRA", "lora"];
 
+    /// <summary>Finds the same adapter for cache validation and weight loading.</summary>
+    internal static string? FindFile(string model) => ModelFileLocator.Find(model, _folders);
+
     /// <summary>Whether <paramref name="entry"/> changes nothing: zero on the diffusion side and on the text-encoder side. Resolution
     /// drops such an entry and the cache key omits it, so zeroing a LoRA lands on the base pipeline instead of building a second copy.</summary>
     public static bool IsNoOp(LoraEntry entry) => entry.Weight == 0 && (entry.TextEncoderWeight ?? entry.Weight) == 0;
@@ -59,7 +62,7 @@ public static class LoraResolver
                     $"LoRA '{entry.Model}' is confined to section {confinementId}. Per-section LoRA scopes are not modeled yet, "
                     + "so this LoRA cannot be applied. Remove the section confinement to apply it to the whole image.");
             }
-            string path = ModelFileLocator.Find(entry.Model, _folders)
+            string path = FindFile(entry.Model)
                 ?? throw new InvalidOperationException($"LoRA model '{entry.Model}' was not found under '{RepoPaths.ModelsRoot()}'.");
             float modelStrength = (float)entry.Weight;
             float tencStrength = entry.TextEncoderWeight is null ? modelStrength : (float)entry.TextEncoderWeight.Value;

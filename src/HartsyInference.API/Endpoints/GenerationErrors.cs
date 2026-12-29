@@ -25,6 +25,7 @@ internal static class GenerationErrors
     internal static (int Status, string Type) Classify(Exception ex) => ex switch
     {
         QueueFullException => (StatusCodes.Status429TooManyRequests, "rate_limit_error"),
+        RecipeInUseException => (StatusCodes.Status409Conflict, "conflict_error"),
         // The scheduler's waiting queue is full (continuous batching): the same answer the server's own queue gives.
         SchedulerQueueFullException => (StatusCodes.Status429TooManyRequests, "rate_limit_error"),
         // The scheduler stopped (the model was unloaded or reloaded) while this request was queued or running: retryable, not a server fault.

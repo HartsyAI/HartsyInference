@@ -193,6 +193,27 @@ public sealed unsafe partial class GenericTransformerModelTests
         Assert.Equal(Assert.Single(scored.TokenIds), Assert.Single(scored.TokenScores!).TokenId);
     }
 
+    [Fact]
+    public void SampledScoresMatchTeacherForcingAfterTheSamplerRewritesEveryRow()
+    {
+        using Fixture f = new(0xA5A5u);
+        TextGenerationPipeline pipeline = new(f.Adapter, new StubTokenizer());
+        GenerationRequest request = Req(Prompt(3, 0xA5A5u, f.Cfg.VocabSize), 8) with
+        {
+            Sampling = SamplingOptions.GreedyPreset with { Temperature = 0.5f, TopK = 1 },
+        };
+        GenerationResult plain = pipeline.Generate(request);
+        GenerationResult scored = pipeline.Generate(request with { RecordTokenScores = true });
+        // Forcing bypasses the sampler while preserving exactly the same token history.
+        GenerationResult forced = pipeline.Generate(request with { ForcedTokenIds = plain.TokenIds });
+
+        Assert.Equal(8, plain.TokenIds.Count);
+        Assert.Null(plain.TokenScores);
+        Assert.Equal(plain.TokenIds, scored.TokenIds);
+        Assert.Equal(plain.TokenIds, scored.TokenScores!.Select(score => score.TokenId));
+        Assert.Equal(forced.TokenScores!, scored.TokenScores!);
+    }
+
     [Theory]
     [InlineData(3, 40, 0xA5A5u)]
     public void Pipeline_OverAdapter_MatchesDirectGreedyLoop(int promptLen, int maxTokens, uint seed)

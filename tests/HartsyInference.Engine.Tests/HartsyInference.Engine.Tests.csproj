@@ -78,6 +78,7 @@
   <ItemGroup>
     <!-- The emitted forwarder that lets a CPU backend stand in for a device whose memory books a test keeps (the Duo decode memory tests). -->
     <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
+    <Compile Include="..\Shared\NemotronTinyRelease.cs" Link="Shared\NemotronTinyRelease.cs" />
     <!-- Tiny random trunks and tokenizers for the ACE Music V1 Flash tests. -->
     <Compile Include="..\Shared\TinyQwen35Weights.cs" Link="Shared\TinyQwen35Weights.cs" />
     <Compile Include="..\Shared\TinyTokenizerJson.cs" Link="Shared\TinyTokenizerJson.cs" />

@@ -370,6 +370,7 @@ public static class TextPlacementProbe
                 {
                     Qwen4PrefillBytes = demand.PrefillBytes,
                     Qwen4PrefillBytesPerToken = demand.PrefillBytesPerToken,
+                    Qwen4FixedCache = demand.FixedExpertCache.HasValue,
                 };
                 if (probe.Descriptors.ContainsKey("output.weight") && probe.Descriptors.TryGetValue("token_embd.weight", out GgufTensorDescriptor? table)
                     && CudaBackend.SupportsEmbedRowLayout(table.DType, probe.Metadata.GetInteger($"{arch}.embedding_length")))

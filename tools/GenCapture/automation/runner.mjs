@@ -1,0 +1,84 @@
+// Pure policy checks shared between local replay and the review workflow. No user-defined predicates or thresholds.
+import {digest, matches, positive, requireValue} from './validation.mjs';
+
+const policies = new Map([
+  ['image-repeat', 'control.rgb'],
+  ['device-sweep', 'control.rgb'],
+  ['lease-recovery', 'control.rgb'],
+  ['checkpoint-replacement', 'original.rgb'],
+  ['text-cancellation', 'reply.json'],
+  ['timed-transcript', 'transcript.json'],
+  ['occupancy-volume', 'occupancy.f32'],
+]);
+
+export function runnerSummary(policy, count) {
+  const units = {'control.rgb': 'RGB values', 'original.rgb': 'RGB values', 'reply.json': 'scored tokens',
+    'transcript.json': 'aligned words', 'occupancy.f32': 'voxel logits'};
+  const unit = units[policies.get(policy)];
+  requireValue(unit && positive(count), 'direct generation comparison');
+  return count + ' ' + unit + ', exact';
+}
+
+function twoCycles(events, check) {
+  requireValue(Array.isArray(events) && events.length === 2, 'two recovery cycles');
+  events.forEach((event, i) => requireValue(event?.cycle === i + 1 && check(event), 'cycle ' + (i + 1)));
+}
+
+// Only properties expected to match across all runs become part of the repeatability key.
+export function runnerIdentity(receipt, pair, name, builds, seen) {
+  const policy = receipt.coverage.policy;
+  const arm = pair[name];
+  const candidate = name === 'candidate';
+  const d = arm.direct;
+  requireValue(policies.get(policy) === receipt.required && d?.policy === policy, 'runner policy or endpoint');
+  requireValue(matches(d.runnerSha256, digest) && matches(d.binarySha256, digest) && matches(d.rawSha256, digest)
+    && matches(d.traceSha256, digest) && !seen.has(d.traceSha256), 'runner, binary, raw record or unique trace');
+  seen.add(d.traceSha256);
+  builds.set(name, builds.get(name) ?? d.binarySha256);
+  requireValue(builds.get(name) === d.binarySha256 && builds.get(candidate ? 'baseline' : 'candidate') !== d.binarySha256,
+    'one distinct build per revision');
+  requireValue(pair.summary === runnerSummary(policy, d.count), 'runner count or summary');
+  // Service runners have no shared CLI grammar. Use separate working directories and identical relative arguments.
+  const identity = [d.runnerSha256, arm.commandSha256, d.count];
+  if (receipt.required === 'reply.json') {
+    const e = d.events;
+    requireValue(arm.generatedSha256 !== arm.outputSha256 && e?.callbacks === 0 && e.cancelled === true
+      && e.swapCancelled === true && e.finishedWhileLeased === candidate && e.serialCancelled === true
+      && (candidate ? e.prefilled === 0 : e.prefilled === e.promptTokens) && positive(e.promptTokens)
+      && e.sameWorker === true && e.leases === false && e.active === 0 && e.queued === 0
+      && positive(e.pages) && e.free === e.pages, 'cancellation, same-worker retry or idle capacity');
+    return [...identity, e.promptTokens, e.pages];
+  }
+  requireValue(arm.outputSha256 === d.rawSha256 && arm.generatedSha256 === arm.outputSha256, 'raw generated endpoint');
+  if (policy === 'occupancy-volume') {
+    requireValue(d.count === 64 ** 3 && arm.generatedBytes === d.count * 4 && positive(d.occupied)
+      && d.occupied < d.count && Number.isFinite(d.min) && Number.isFinite(d.max) && d.min < 0 && d.max > 0,
+    'signed 64-cubed occupancy volume');
+    return [...identity, d.occupied, d.min, d.max];
+  }
+  if (policy === 'timed-transcript') {
+    requireValue(positive(d.samples) && positive(d.rateHz) && Number.isFinite(d.lastWordEnd) && d.lastWordEnd > 0
+      && d.lastWordEnd <= d.samples / d.rateHz, 'transcript timing');
+    return [...identity, d.samples, d.rateHz, d.lastWordEnd];
+  }
+  requireValue(positive(d.width) && positive(d.height) && d.width * d.height * 3 === d.count
+    && d.count === arm.generatedBytes, 'decoded RGB size');
+  identity.push(d.width, d.height);
+  if (policy === 'checkpoint-replacement') {
+    requireValue(matches(d.replacementSha256, digest) && d.replacementSha256 !== arm.modelSha256
+      && matches(d.reference, digest) && d.reference !== d.rawSha256 && d.repeat === d.rawSha256
+      && d.replaced === (candidate ? d.reference : d.rawSha256), 'distinct replacement checkpoint and fresh-load reference');
+    return [...identity, d.replacementSha256, d.reference];
+  }
+  requireValue(d.retry1 === d.rawSha256 && d.retry2 === d.rawSha256, 'both decoded retries');
+  if (policy === 'device-sweep') {
+    twoCycles(d.events, e => positive(e.before) && (candidate ? e.after === 0 : positive(e.after))
+      && e.staleMarker === !candidate && e.deviceRetained === true && e.weights === 0
+      && e.WeightBytes === 0 && e.ActivationBytes === 0);
+  } else if (policy === 'lease-recovery') {
+    twoCycles(d.events, e => e.heldCount === 1 && e.heldResident === candidate && e.releasedCount === (candidate ? 0 : 1)
+      && e.releasedResident === false && e.samePipeline === !candidate && e.samePixels === true
+      && e.reportedWeightsMB === 0 && e.reportedActivationsMB === 0);
+  }
+  return identity;
+}

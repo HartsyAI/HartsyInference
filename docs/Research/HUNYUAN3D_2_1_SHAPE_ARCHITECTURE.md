@@ -1,8 +1,6 @@
-# Hunyuan3D-2.1 shape model: architecture, checkpoint and port
+# Hunyuan3D 2.1 shape
 
-Source spike read 2026-11-10, then the checkpoint keys were read and the DiT was ported the same day (sections marked "checked"). The
-status doc row is [MODEL_STATUS_3D.md](../Checklists/MODEL_STATUS_3D.md#hunyuan3d-21-shape). The 2.0 family is in
-[HUNYUAN3D_ARCHITECTURE.md](HUNYUAN3D_ARCHITECTURE.md).
+See [3D status](../Checklists/MODEL_STATUS_3D.md) for runs and [Paint](HUNYUAN3D_PAINT_ARCHITECTURE.md) for texturing.
 
 ## Pins
 
@@ -51,10 +49,6 @@ content, high-stakes automated decisions and the rest). The full terms are summa
 | MoE | the last 6 blocks (15 to 20): 8 experts, top 2, plus one shared expert |
 | Output | `LayerNorm`, drop the time token, `Linear(2048, 64)` |
 
-About 3.0 billion parameters by count (self-attention 16.8 M, cross-attention 12.6 M and skip 8.4 M per block, a 33.5 M MLP in 15
-blocks, nine 33.5 M GELU MLPs in each of the 6 MoE blocks). In F16 the DiT is about 6 GB, so a 12 GB card is plausible but
-tight with 4096 + 1370 tokens of activations.
-
 ### The MoE block (`moe_layers.py`)
 
 DeepSeek-style: a bias-free gate `Linear(2048, 8)`, softmax over the 8 scores, `top_k = 2` selected unsorted, **weights not
@@ -76,29 +70,9 @@ The config differs from the 2.0 decoder only in `num_latents: 4096`, `scale_fact
 16 heads, MLP ratio 4, `ln_post`, 8 Fourier octaves, no pi). `Hunyuan3DShapeVae` should run it from a `Hunyuan3DConfig` with those
 numbers; unverified.
 
-## Reuse map
+## Reference checks
 
-| Piece | Verdict |
-|---|---|
-| DINOv2-large conditioner, 518 px | `Dinov2Preset.Large` exists. Shared as is. |
-| ShapeVAE decoder, grid, marching cubes, `Hunyuan3DSurface` | Shared; `Hunyuan3DConfigFile` would need to read the new DiT keys. |
-| Sampler, schedule, CFG | `Hunyuan3DFlowSchedule` and `GuidedEulerStep` as is; the timestep is sigma without `time_factor`. |
-| DiT | **New model.** Nothing in `Hunyuan3DDit` applies: no double or single streams, no AdaLN, no joint attention, plus a time token, U-skips, cross-attention and head dim 128. |
-| MoE FFN | **Does not fit.** The LLM `MoeFeedForward` and `ExpertProgram` compute `down(act(gate(x)) * up(x))` (three matrices, no bias); these experts are two-matrix GELU MLPs with biases. The router part (softmax, top-k, no renormalisation, ungated shared expert) is expressible in `RouterDescriptor`, so the routing contract can be reused while the expert body is written for this model. At 4096 tokens a gathered per-expert `Linear` is enough; the LLM device-resident decode path is irrelevant. |
-| Checkpoint load | Safe pickle parse and one repack to safetensors. |
-
-## Port (checked 2026-11-10)
-
-`Hunyuan3DPlainDit` and `Hunyuan3DPlainBlock` implement the DiT; `Hunyuan3DConfigFile` reads the 2.1 config (including its YAML
-anchors); `Hunyuan3DShapePipeline` picks the denoiser and DINOv2-large from the config. The MoE routes on the host (softmax, top 2,
-unnormalised weights), gathers rows per expert with `GatherRows`, runs the GELU experts with `Linear`, and combines with
-`ScatterAddRows`; the shared expert runs on every token. Every GELU here (time embedder, dense MLPs, shared and routed experts) is the exact erf form, `backend.GeluErf`, as in torch's `nn.GELU()` and diffusers' `gelu` activation; the 2.0 Flux blocks keep the tanh form. Against the Python reference on the CPU in fp32 (see the status doc for the
-numbers) the DiT and the bundled VAE are compared by `Hunyuan3D21ShapeParityTests`, fed by `dump_shape21_reference.py`.
-
-## Open questions and risks
-
-- The file holds one set of weights (no EMA or optimizer copy was found); which training stage they are from is not stated.
-- Memory on the 12 GB card: about 6 GB of F16 weights plus the MoE gather buffers (the F32 CPU path needs about 12 GB for the DiT alone). This is an estimate: the DiT has only been run on the CPU backend (one forward), not on CUDA or Vulkan at scale.
-- `topk(sorted=False)` ordering and near-ties can flip an expert between backends; the combine is order-independent, but parity wants a
-  tolerance on the MoE outputs.
-- The 2.1 repository also ships a Paint pipeline (PBR texture) that this spike does not cover.
+Check the final velocity as well as the MoE paths. Host softmax selects the top two experts without
+renormalizing. Include the shared expert for all tokens. Near ties in `topk(sorted=False)` can change
+expert selection across backends, so compare selected sets alongside output error. The file contains
+one weight set with no recorded training stage.

@@ -1,19 +1,15 @@
-# Build a feature
+# Engine and consumer changes
 
-Use this file for any change to the engine, CLI, API or extension that is not a new model.
+<feature>
 
-`HartsyInference.Engine` owns model lifecycle and load and generate dispatch. The CLI, HTTP API and SwarmUI are
-consumers. Extend the service contract rather than copying orchestration into a consumer.
+Extend Engine first. Preserve published signatures with options or overloads. Coordinate intentional breaks
+with packaging and extension releases. Follow [video planning](ENGINE_PATTERNS.md#video-planning-contract)
+for checkpoint identity.
 
-- Keep public compatibility with published consumers. Prefer compatible overloads and options. Coordinate any
-  intentional break with packaging and extension updates.
-- Keep HTTP and SSE in `HartsyInference.API`. Native and compatibility endpoints should share the Engine handlers, and
-  the bounded default and long-running queue behaviour must stay intact.
-- Trace shape, dtype, device and ownership across each boundary. Thread cancellation through the work and its cleanup.
-  Keep three outcomes distinct: stream completion, cancellation and fault.
-- Use source-generated JSON metadata at serialization boundaries. Put backend-specific math behind `IBackend`.
-- Keep the CLI compiling, because it is the worked example for consumers. Verify the relevant API and engine behaviour,
-  including cleanup after partial failure. An ordinary request failure must never terminate the host process.
+Keep HTTP and SSE in API. Share Engine handlers between native and compatibility endpoints. Preserve bounded
+default and long-running queues. Trace shape, dtype, device, ownership and cancellation through cleanup.
 
-Video features must follow the planning and exact-checkpoint identity rules in
-[engine patterns](ENGINE_PATTERNS.md#video-planning-contract).
+Build the CLI and exercise the affected service and endpoints. Check completion, cancellation, faults and
+partial setup separately. An ordinary request failure must leave the host running.
+
+</feature>

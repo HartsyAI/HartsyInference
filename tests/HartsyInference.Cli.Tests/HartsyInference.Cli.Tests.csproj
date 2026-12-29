@@ -20,6 +20,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\HartsyInference.Cli\HartsyInference.Cli.csproj" />
     <ProjectReference Include="..\..\src\HartsyInference.ModelAssets\HartsyInference.ModelAssets.csproj" />
+    <ProjectReference Include="..\..\tools\GenCapture\GenCapture.csproj" />
   </ItemGroup>
 
   <ItemGroup>

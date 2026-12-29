@@ -340,6 +340,12 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
     /// <summary>Whether an attached Qwen4 cache can admit a whole expert from its own layers, including on reuse.</summary>
     internal bool? CanPrefetchExperts { get; init; }
 
+    /// <summary>Smallest complete expert the mapped Qwen4 cache can prefetch.</summary>
+    internal long? Qwen4PrefetchFloorBytes { get; init; }
+
+    /// <summary>A construction-time cache size must survive changes to the process knob.</summary>
+    internal bool Qwen4FixedCache { get; init; }
+
     /// <summary>A required prefetch executor was unavailable, distinct from an insufficient memory budget.</summary>
     internal bool PrefetchRejected { get; init; }
 

@@ -117,7 +117,9 @@ internal static class MusicBatchFile
     {
         string path = text.Replace('\\', '/');
         string stem = path.EndsWith(".wav", StringComparison.OrdinalIgnoreCase) ? path[..^4] : path;
-        if (Path.IsPathRooted(path) || path.StartsWith('/') || stem.Split('/').Any(part => part is ".." or "" or "."))
+        // Batch files move between hosts. Unix treats even C:/song.wav as relative.
+        bool drive = path.Length >= 2 && char.IsAsciiLetter(path[0]) && path[1] == ':';
+        if (drive || Path.IsPathRooted(path) || path.StartsWith('/') || stem.Split('/').Any(part => part is ".." or "" or "."))
         {
             throw new ArgumentException($"'{field}' must be a plain relative path inside the output folder, not '{text}'.");
         }

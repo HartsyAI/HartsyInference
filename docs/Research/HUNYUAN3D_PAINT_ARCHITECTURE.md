@@ -1,9 +1,6 @@
-# Hunyuan3D Paint (texturing): architecture, licence and reuse map
+# Hunyuan3D Paint
 
-Source spike read 2026-11-11. Research, not implementation status: the status row is
-[MODEL_STATUS_3D.md](../Checklists/MODEL_STATUS_3D.md#hunyuan3d-paint). Shape models are in
-[HUNYUAN3D_ARCHITECTURE.md](HUNYUAN3D_ARCHITECTURE.md) and [HUNYUAN3D_2_1_SHAPE_ARCHITECTURE.md](HUNYUAN3D_2_1_SHAPE_ARCHITECTURE.md);
-the bake toolkit is in [MESH_POSTPROCESS.md](MESH_POSTPROCESS.md).
+Source snapshot 2026-11-11. Use 2.0 for albedo and 2.1 for PBR. See [3D status](../Checklists/MODEL_STATUS_3D.md) for run scope.
 
 ## Pins
 
@@ -138,37 +135,6 @@ materials; the table keyed by sequence length selects the resolution, so the num
 - **Output:** the mr texture's R is metallic and G roughness (the writer packs glTF G = roughness, B = metallic); xatlas UV wrap; pymeshlab
   and trimesh decimation to 40,000 faces before painting.
 
-## Reuse map
-
-| Piece | Verdict |
-|---|---|
-| SD VAE (`VaeEncoder`, `VaeDecoder`, `VaeConfig.Sd15`, scale 0.18215) | Exists. The encoder returns the posterior mean (upstream samples); sampling needs the posterior std, which the encoder does not expose, so a mean-only run differs by the posterior noise (small). |
-| Real-ESRGAN x4plus (`RrdbNet`, `UpscalePipeline`, catalog `real-esrgan-x4plus`) | Exists; the weights are a pickle the safe loader reads. Not on disk here. |
-| DINOv2-giant (`Dinov2Preset.Giant`, `Dinov2VisionEncoder`) | Exists. Native image size is 518; 224 px goes through its bicubic position-embedding interpolation (`EncodeIntermediates`; `Encode` refuses a non-native size), to be checked against `Dinov2Model`. |
-| Scheduler | `DdimVPredScheduler` is the sigmoid schedule, not this one. The scaled-linear zero-SNR beta table, v-prediction and UniPC multistep (and Euler-ancestral for 2.0) are new for a discrete-time model; `UniPcSampler` is the flow-matching variant. |
-| SD UNet blocks (`UNet`, `CrossAttentionBlock`) | Do not fit: the transformer layer is sealed inside `CrossAttentionBlock`, and the 2.5D block needs three extra attentions, per-material weights and a capture mode. A hook would touch the SD1.5 and SDXL hot path, so `HunyuanPaintUnet` composes the public pieces (`UNetResNetBlock`, `TimestepEmbedding`, `AttentionLayer`) in its own block. |
-| Rasterizer, `TextureBaker`, `Inpainter` (Telea), `PbrGlbWriter`, `UvUnwrapper`, `MeshDecimator` | Exist (UV-space raster, post-process). The Paint bake needs a **screen-space depth-buffered rasterizer**, an alpha/normal/position renderer, view selection, the back-projection weights and the merge: new. |
-| Canny edges, Navier-Stokes inpaint | Not in the repo; replaced by a depth-gradient edge test and the Telea `Inpainter`, a documented difference. |
-| Vertex inpaint (`meshVerticeInpaint`, smooth) | Ported as `PaintVertexInpaint` (2026-11-15): seeds unpainted vertex texels before the 2D fill. Without it, a surface no view sees (a forehead under a hat brim) was filled from its UV chart alone and came out as coloured streaks. Differences: vertices at one position are one graph vertex, edges go both ways, painted texels are never overwritten. |
-| xatlas, pymeshlab | Replaced by `UvUnwrapper`, `MeshDecimator`, as for TRELLIS.2. |
-
-## Implementation notes
-
-Code: `HartsyInference.ThreeD/Paint` (camera, frame, rasterizer, maps, selection, bake) and `Models/Hunyuan3D/Paint` (UNet, block, rotary tables, schedule, samplers, pipeline, loader); results and the list of differences are in the status doc.
-
-- **Layout.** The UNet carries one activation per material (`[views, channels, h, w]`) instead of upstream's stacked `(batch, material, view)` tensor, and the three guidance branches run as separate passes. Both are the same arithmetic: only reference attention couples materials, and attention is per item.
-- **Reference-attention values.** Upstream concatenates the per-material value projections and views the result as `(heads, materials * headDim)`; the loader selects those rows once so each material is an ordinary attention (tested against a transcription of the concatenation).
-- **Rotary multiview attention** reuses the engine's interleaved-pair `Rotary` op with duplicated-pair tables, one row per token and one table per sequence length.
-- **Why not the stock UNet.** `CrossAttentionBlock` hides the transformer layer; the new UNet composes the public ResNet and timestep blocks and passes the stock UNet's outputs on identical weights when the added projections are zero.
-
-## Not yet checked
-
-The 2.1 `.bin` key layout (read the pickle after approval; expected `unet.*`, `unet_dual.*`, `attn1.processor.to_*_mr`, `attn_dino`,
-`image_proj_model_dino`, `learned_text_clip_{albedo,mr,ref}`); the 2.0 layout was read from the safetensors header: 849 `unet.*` and 686 `unet_dual.*`
-tensors, `unet.conv_in.weight` `[320, 12, 3, 3]`, `unet_dual.conv_in.weight` `[320, 4, 3, 3]`, `unet.class_embedding.weight` `[49, 1280]`,
-`unet.learned_text_clip_{gen,ref}` `[1, 77, 1024]`, attention keys under `transformer_blocks.N.{transformer.attn1,transformer.attn2,transformer.ff,
-transformer.norm1..3,attn_multiview,attn_refview}`, all F16. The attention inner dimensions are heads x 64 (`attention_head_dim` `[5, 10, 20, 20]` is a head count).
-
 ## Full Paint 2.1 run and the input mesh (2026-11-12)
 
 One process on the RTX 3060 (12 GB), bust photo 512 px, 512 px views, 15 UniPC steps, 2048 texture, DINOv2-giant, F32 activations (`HunyuanPaintOptions` defaults otherwise), per-stage log of the scratch runner (not committed):
@@ -184,8 +150,6 @@ One process on the RTX 3060 (12 GB), bust photo 512 px, 512 px views, 15 UniPC s
 | total | 116 s | 349 s |
 | peak VRAM (device, baseline 1.3 GB) | 9.99 GB | 10.10 GB |
 
-The upscaler (12 views through Real-ESRGAN x4) costs 232 s while the process is past the roughly 8 GiB the driver gives a 12 GB card on Windows (the CUDA backend warns about it), and the renders of that bust showed no visible gain from it, so it was first off by default. Since alpha.434 it is on by default, as upstream runs it: on upstream's penguin demo, baking the same generated views with and without it, it visibly sharpens the sign's letters, the eyes and the outlines. `RealESRGAN_x4plus.pth` (`lllyasviel/Annotators`, 67,040,989 B, sha256 `4fa0d389...`) downloads with the model; the knob `numerics.paintUpscaleViews` (`--set numerics.paintUpscaleViews=false` on the CLI; construction scope, fixed when the pipeline loads) turns it off; the projection itself takes about 1 s and the inpaint 4 to 5 s per material. Looks, judged by eye from renders of the baked GLB and of the generated views (`paint21-results` in the session notes): the six generated views are coherent (front, sides, back, top, bottom, stone colour of the photo, hair and jacket detail), with a grey-blue stipple at the moustache in the side views; the baked bust is recognisable from four sides with a few coloured specks along chart seams. This is a first full run, not a parity result: nothing in it is compared with the Python reference.
-
 **Bake parity (2026-11-12).** `tests/python-reference/dump_paint_bake.py` runs upstream's `MeshRender` on the CPU (the CUDA rasterizer is replaced by a Python transcription of its kernel, whose CPU and GPU versions run the same algorithm; OpenCV 4.10.0 for `Canny`) and `PaintBakeParityTests` compares `PaintBackProjector` and `PaintTextureMerger` with it on the same mesh, UVs and six view images, texel by texel on the texels upstream rasterized from the UV map: colours agree to 1.3e-5, weights to 8e-5 (but for a few face-edge ties), the painted sets to 0 to 2 texels per view, the merged texture to 6e-4 on the texels every view paints alike. The comparison found one bug: `PaintImageFilters.Edges` had no non-maximum suppression, so its edge mask was thicker than OpenCV's and the bake left 28 % of a view's texels unpainted that upstream paints (more inpainting); it is now OpenCV's algorithm. One difference remains by design: upstream rasterizes UV space with texel `i` at `u = i / (W - 1)`, this repository at `(i + 0.5) / W` (the convention a viewer samples with), so 12 % of the covered texels differ at chart borders and positions differ by up to half a texel, i.e. 0.024 % of the texture width at 2048 (not compared by eye), so no upstream-compatible option is proposed without evidence that it matters.
 
 The normal and position maps match upstream's `render_normal` (`use_abs_coor`, flat face normals from the `face` shader, as `FaceNormals` computes them) and `render_position` to at most 0.006 % of the values (the same face-edge ties), compared at one resolution in the same test. The pipeline renders them at 2048 px and resizes to the model's 512 px: that render size and the resize filter are not compared.
@@ -200,3 +164,5 @@ The normal and position maps match upstream's `render_normal` (`use_abs_coor`, f
 
 The unwrapper grows charts across shared vertices only, so split vertices turn into one-face charts, an atlas that is mostly padding, and a bake that is mostly inpainting (star-shaped fills, coloured specks). The weld is necessary but not sufficient: that OBJ still has about 25k open boundary edges after welding (an artefact of my earlier decimation), so welding alone only takes it from 16,252 to 10,453 charts and leaves the bake mostly inpainted; the mesh that bakes well is one that is closed and clean to start with. The pipeline therefore merges vertices by position (`HunyuanPaintPipeline.WeldForUnwrap`: weld, degenerate and duplicate faces only, no hole filling or reorientation) before it unwraps a mesh that has no UVs. It does not decimate: upstream's texture pipeline expects a mesh of about 40,000 faces, so a caller with a dense mesh (a 1 M-face TRELLIS.2 output) decimates first (`MeshDecimator.DecimateStaged(mesh, 40000)`), which also keeps the unwrap and the bake short. `HunyuanPaintWeldTests` pin the weld and the chart and fill bounds on a synthetic soup.
 
+Compare the same geometry before drawing conclusions about texture quality.
+[Mesh processing](MESH_POSTPROCESS.md) covers the remesh and decimation trade-offs.

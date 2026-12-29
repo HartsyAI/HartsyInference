@@ -1,12 +1,11 @@
-# Idol, Idol-turbo and Budget3D reference dumps, on the CPU
+# Idol and Budget3D CPU references
 
-Upstream code is imported from clones, never copied: idol-sdk at `956439f5e664a7e8c5db25a8055e72d6365aafa5` (the commit
-Budget3D pins; later ones need diffusers 0.40) and Budget3D at `95bbeab46063375d560f9b20fa7b9d9fedb078f7`. Everything runs in
-float32 on the CPU with PyTorch SDPA. Outputs are safetensors files written outside the repository.
+Import idol-sdk `956439f5e664a7e8c5db25a8055e72d6365aafa5` and Budget3D `95bbeab46063375d560f9b20fa7b9d9fedb078f7`
+from local clones. Use PyTorch F32 SDPA. Save safetensors outside the repository.
 
 ## Setup
 
-A separate virtual environment with Budget3D's pinned versions (the CPU wheels are enough):
+Use Git Bash on Windows with the CPU wheels.
 
 ```
 python -m venv venv
@@ -21,7 +20,7 @@ The weights are the engine's own files: `idol/` (Comfy-Org/Idol repack plus `spe
 
 ## Order
 
-Each script reads the previous one's output folder. Run them with `python -I` from this folder.
+From this directory run each with `python -I` and pass the preceding output directories as shown.
 
 | Script | Reads | Writes |
 |---|---|---|
@@ -31,4 +30,4 @@ Each script reads the previous one's output folder. Run them with `python -I` fr
 | `dump_idol_sampler.py <den> <samp>` | denoiser inputs | short sampler runs: Idol 4 steps with guidance, the official turbo loop, Budget3D at a budget |
 | `dump_idol_decoders.py <samp> <dec>` | the turbo run's latent | octree logits per level on the recorded parents, Gaussian decoder features, activated Gaussians, PLY values |
 
-The anchor sampler draws from torch's RNG, so only its per-level logits are compared, not the anchors it picks.
+Compare anchor logits per level. Torch RNG determines selected anchors.

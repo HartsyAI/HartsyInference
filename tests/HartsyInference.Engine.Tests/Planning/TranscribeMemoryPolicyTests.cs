@@ -43,7 +43,7 @@ public sealed class TranscribeMemoryPolicyTests
             },
         };
         using ITranscriberLease lease = await runtime.OpenLeaseAsync(cpu, runtime.Stt, "test",
-            _ => Task.FromResult<ISttRunner>(runner), loaded => new TranscriberLease(runtime, "test", loaded, cpu, 16_000),
+            _ => Task.FromResult<ISttRunner>(runner), loaded => new TranscriberLease(runtime, "test", loaded, cpu, SttCatalog.Whisper),
             CancellationToken.None);
         float[] pcm = new float[1600];
         AudioRequest capped = Request(new() { RamLimit = "1 MiB" });

@@ -19,18 +19,14 @@ status is in [video status](../Checklists/MODEL_STATUS_VIDEO.md).
 
 The pair also ships as fp16, `int8_convrot` and `mxfp8`.
 
-## What differs from plain Wan
+## Wan conditioning and sampling
 
-**Weights: nothing.** Header comparison of the fp16 files against `Comfy-Org/Wan_2.1_ComfyUI_repackaged` (T2V-1.3B, 825
-tensors) and `Comfy-Org/Wan_2.2_ComfyUI_Repackaged` (T2V high and low, 1,095 tensors each): the same names and shapes. The
-1.3B file drops the `model.diffusion_model.` prefix, and `patch_embedding.*` is F32 instead of F16. The only marker is the
-metadata value `model_type`: `bernini_1.3b`, `bernini_high` or `bernini_low`. The text encoder is umT5-XXL and the VAE is the
-Wan 2.1 16-channel VAE.
+FP16 names and shapes match Wan T2V 2.1 1.3B (825 tensors) and 2.2 high/low (1095 each). The 1.3B drops
+`model.diffusion_model.` and keeps `patch_embedding.*` F32. Read metadata `model_type` for
+`bernini_1.3b`, `bernini_high` or `bernini_low`. Use umT5-XXL and Wan 2.1's 16-channel VAE.
 
-**In-context tokens.** Each source video, inserted video or reference image is encoded by the VAE, normalized, patch-embedded
-by the same convolution as the noisy target, and joined to the sequence. Every token takes the same timestep. Self-attention
-runs over all of them, and only the target's tokens leave the model. Upstream puts the target last and ComfyUI puts it first;
-the order does not change the result, because positions travel with the rotary table.
+Patch-embed normalized VAE conditions beside the noisy target at the same timestep. Only target tokens
+leave attention. Upstream puts them last, ComfyUI first. Keep rotary positions with each stream.
 
 **Source id rotation.** The target has source id 0; the conditions count 1, 2, 3, ... in the order video, inserted video,
 images. A token's rotary phase is the ordinary `(t, h, w)` phase plus `id * theta^(-2i/128)` for pair `i` of the whole head
@@ -66,27 +62,9 @@ image edit) the output takes that source's size.
 
 ## Memory
 
-The denoise reserve is `WanVideoPipeline.WanActivationReserveBytes` over the target's tokens and those of the largest condition. An 848x480 81-frame target is 33,390 tokens and a source
-video of the same size doubles that. At width 5120 with F32 branches the reserve is 7.0 GB for text to video and 12.5 GB for
-a video edit, beside a 14.4 GB fp8 expert. These are the planner's estimates. On a 24 GB RTX 4090 the active expert stayed
-fully on the card for 848x480 text to video and for 640x352 edits ([readings](../Checklists/MODEL_STATUS_VIDEO.md#bernini-r)); an 848x480 edit has not run.
-Where an expert does not fit, its blocks stream. One expert is on the card at a time, and the first is freed when the second takes over.
-
-The Wan 2.1 VAE decodes one latent frame at a time, so its memory depends on the size of the picture and not on the length of the clip:
-11.0 GB in F32 and 5.2 GB in BF16 at 848x480. Bernini-R uses BF16.
-
-## Engine surface
-
-| Part | Where |
-|---|---|
-| Context tokens and source ids | `WanVideoTransformer.ForwardInContext`, `WanRope.BuildSourceCosSin` |
-| Denoise loop, expert placement, decode | `WanVideoPipeline.GenerateInContext` |
-| Guidance chain | `ChainedGuidance`, described per task by `WanInContextGuidance` |
-| Sampler grid | `FlowUniPCMultistepScheduler.SetDiffusersTimesteps` |
-| Task, prompt sentence, sizes, frame sampling, refusals | `BerniniRequestRules` |
-| Detection and family | `WanVideoVariants.Bernini` routes to `BerniniRecipe` |
-
-A guidance scale of 1 or less runs the fully conditioned forward alone, for a guidance-distilled LoRA. No such LoRA has been run.
+At 848×480×81 the target has 33390 tokens. Planner estimates for width 5120 and F32 branches are
+7 GB for text, 12.5 GB with an equal source, plus the active 14.4 GB FP8 expert. BF16 VAE decode
+uses 5.2 GB at that size. See [resident sizes measured on the 4090](../Checklists/MODEL_STATUS_VIDEO.md#bernini-r).
 
 ## Swarm selection check
 

@@ -5185,15 +5185,26 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
     }
 
+    /// <summary>Checks the channel layout and float pointers consumed by the dense Conv3d kernel.</summary>
+    internal static void ValidateConv3dOperands(Tensor output, Tensor input, Tensor weight, Tensor? bias)
+    {
+        if (input.DType != DType.F32 || output.DType != DType.F32 || weight.DType != DType.F32
+            || (bias is not null && bias.DType != DType.F32))
+            throw new NotSupportedException("CUDA Conv3d requires F32 input, output, weight and optional bias.");
+        if (input.Shape.Rank != 5 || output.Shape.Rank != 5 || weight.Shape.Rank != 5)
+            throw new ArgumentException($"Conv3d requires 5D tensors; got input {input.Shape}, output {output.Shape}, weight {weight.Shape}.");
+        if (input.Shape[0] != output.Shape[0] || weight.Shape[0] != output.Shape[1] || weight.Shape[1] != input.Shape[1])
+            throw new ArgumentException($"CUDA Conv3d has incompatible input {input.Shape}, weight {weight.Shape} and output {output.Shape}.");
+        if (bias is not null && bias.ElementCount != output.Shape[1])
+            throw new ArgumentException($"CUDA Conv3d bias has {bias.ElementCount} elements, expected {output.Shape[1]}.", nameof(bias));
+    }
+
     /// <summary>Dense 3D convolution (gather form). Input/output [N,C,D,H,W], weight [Cout,Cin,kD,kH,kW] (F32).</summary>
     public unsafe void Conv3d(Tensor output, Tensor input, Tensor weight, Tensor? bias,
         int strideD, int strideH, int strideW, int padD, int padH, int padW)
     {
+        ValidateConv3dOperands(output, input, weight, bias);
         using NvtxRange _nvtx = NvtxRange.Push("Conv3d");
-        if (input.DType != DType.F32 || output.DType != DType.F32 || weight.DType != DType.F32)
-            throw new NotSupportedException("CUDA Conv3d supports F32 only.");
-        if (input.Shape.Rank != 5 || output.Shape.Rank != 5 || weight.Shape.Rank != 5)
-            throw new ArgumentException($"Conv3d requires 5D tensors; got input {input.Shape}, output {output.Shape}, weight {weight.Shape}.");
         using OpScope _op = EnterOp();
         EnsureKernels();
         int n = (int)input.Shape[0], cin = (int)input.Shape[1], iD = (int)input.Shape[2], iH = (int)input.Shape[3], iW = (int)input.Shape[4];

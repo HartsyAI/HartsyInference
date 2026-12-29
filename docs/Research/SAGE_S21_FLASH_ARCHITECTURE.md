@@ -1,6 +1,6 @@
 # Sage S2.1 Flash (`glm5_next`)
 
-Snapshot 2026-11-24. Huge MoE: no real-weight run is planned; the bar is tiny-config CPU parity and header-only loader tests.
+2026-11-24 reference. Keep index coverage separate from released-weight execution.
 
 ## Pins and licence
 
@@ -40,5 +40,5 @@ The scientific encoders are not part of the checkpoint. `Sage-SciPerception` shi
 
 Header-only: `Glm5NextWeightCoverageTests` proves every key of both real index key sets (38,770 BF16, 76,108 FP8; fixtures under `tests/HartsyInference.LLM.Tests/Fixtures/Glm5Next`) is named by `Glm5NextWeightNames`, and that FP8 differs only by the scale companions `IsFp8Weight` predicts. Tiny-config numerical evidence (decoder, vision tower, chat template, projectors) is in [PARITY_VERIFICATION.md](../Checklists/PARITY_VERIFICATION.md); the reference tools are `tools/parity/glm5_next_*.py` and `sciperception_reference.py`, run in the `hartsy-ref:cpu` container with transformers installed from `52bac5d0e0da56e26289c072f306877ff5870262`.
 
-Open: no real weights ran; the MTP layer, image and scientific input on the Text path, `reasoning_effort`, tool-call parsing, the real `tokenizer.json`, a memory guard, expert offload and GPU runs are not done. The `Glm5NextKpoolIndexer` rebuilds the pools from the cached keys on every call (host reference, cost grows with context).
-
+For release validation, check tokenizer, MTP, vision and scientific inputs separately.
+Measure context growth in `Glm5NextKpoolIndexer` and host expert residency. See [LLM status](../Checklists/MODEL_STATUS_LLM.md).

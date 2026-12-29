@@ -15,13 +15,8 @@ LongCat-Video's 720p refinement, head dim 128, sparsity 0.9375 and 4×4×4 block
 | 48×44×80 | 168,960 | 8 | 165 of 2640 | F32 | 3,478 ms | 31,828 ms | 9.2 |
 | 48×44×80 | 168,960 | 8 | 165 of 2640 | BF16 | 3,492 ms | 34,143 ms | 9.8 |
 
-The 48-frame grid runs 8 heads rather than the model's 32: four operands of 32 heads do not fit in 12 GB. Which dense kernel
-row served each call was not recorded.
-
-The block-sparse kernel computes in F32 whatever it reads. BF16 operands save memory; their times differ from F32 by 5
-percent or less. A query block reads 1/16 of the keys and the time falls 9 to 11 times; why not 16 was not measured.
-Its workspace beside the operands is the block means and the selection, 34 MiB at the 48-frame, 8-head size (computed from the
-shapes).
+The 48-frame case fits eight heads on 12 GB. Dense route IDs were unrecorded. Sparse uses F32 internally and an
+estimated 34 MiB workspace at this size. The timings do not establish output quality.
 
 ## CUDA tile layout
 
@@ -36,8 +31,7 @@ build of the kernel with other tile constants.
 | 64 × 32 | 32 | 257 ms |
 | 32 × 32 | 16 | 433 ms |
 
-Groups of 2 query rows instead of 4 gave 288 ms (64 × 64) and 320 ms (64 × 32). Head dim 16 keeps 16 threads a group, which is
-all its channels split into.
+Two query rows gave 288 ms at 64×64 and 320 ms at 64×32. Head dimension 16 uses groups of 16 threads.
 
 ## Vulkan
 
@@ -54,10 +48,7 @@ all its channels split into.
 | 12×44×80 | 42,240 | 8 | 41 of 660 | 795 ms | 784 ms |
 | 12×44×80 | 42,240 | 32 | 41 of 660 | 3,182 ms | 3,179 ms |
 
-At 12×44×80 with 32 heads Vulkan takes 3.6 times CUDA's time in the table above (CUDA measured at `c665f9ca8`); why was not
-measured. The attention pass goes in 14 submissions at 8 heads and 55 at 32 (computed from the submission budget), so a
-submission at 32 heads takes at most 58 ms on average. The driver logged no event during these runs. The outputs were not
-compared with the reference. The 48-frame grid was not timed.
+No reference comparison or 48-frame measurement. The 32-head Vulkan case was 3.6× the CUDA time. Cause unknown.
 
 ### Device losses in earlier runs
 
@@ -70,6 +61,5 @@ dense attention call.
 | `1feb4e55c` | 12×44×80, 8 | block-sparse F32 | dense, F32 operands |
 | `5d27c0979` | 4×44×80, 1 | block-sparse F32 and BF16, dense F32 | dense, BF16 operands |
 
-The cause is not established. Block-sparse attention had run in the same process just before both losses, at `1feb4e55c` as
-one unsplit dispatch (754 ms). No other grid or head count is reported to have lost the device. The timing test no longer calls
-dense attention on Vulkan.
+Both losses surfaced in dense calls after sparse execution. The cause remains unknown. Run isolated Vulkan sparse cases,
+smallest first, and check the driver log.
