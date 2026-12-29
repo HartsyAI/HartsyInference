@@ -9,12 +9,12 @@ namespace HartsyInference.LLM.Tests.Mistral5;
 
 public sealed class Mistral5TargetRollbackTests
 {
-    private const int Width = 8;
+    private const int Width = 32;
     private const int Vocabulary = 7;
     private const int SnapshotBytes = 128;
     private const string Params = """
         {
-          "dim": 8, "hidden_dim": 8, "vocab_size": 7,
+          "dim": 32, "hidden_dim": 32, "vocab_size": 7,
           "max_position_embeddings": 12, "n_layers": 2,
           "n_heads": 1, "n_kv_heads": 1, "head_dim": 2, "norm_eps": 0.00001,
           "layer_naming_convention": "megatron", "nope": "nope",
@@ -31,7 +31,12 @@ public sealed class Mistral5TargetRollbackTests
             "routed_scale": 3.16, "renorm_strategy": "NORMALIZED_SIGMOID", "experts_fake_quant": "mxfp4",
             "router_bias_space": "logit"
           },
-          "residual": {"wide_residual": {"num_residuals": 2, "retention": {"max_forget": 0.1}}}
+          "residual": {"wide_residual": {"num_residuals": 2, "retention": {"max_forget": 0.1}}},
+          "mtp": {
+            "n_layers": 1, "depth": 3, "target_activation_layers": "-1", "nope": "nope",
+            "norm_strategy": "megatron", "is_moe": true, "shortcut_moe": true,
+            "dsa": {"n_heads": 1, "head_dim": 2, "topk": 1, "fp8_indexer": false, "fp8_kv_cache": false}
+          }
         }
         """;
 
@@ -64,12 +69,15 @@ public sealed class Mistral5TargetRollbackTests
                 using Tensor original = decoder.Forward(prefix);
                 eager.Reset();
                 using Tensor originalEager = eager.Forward(prefix);
-                using Tensor allProposals = eager.Forward(proposed);
+                using Tensor allHidden = eager.Append(proposed, project: false, default);
+                using Tensor allProposals = new(new TensorShape(proposed.Length, Vocabulary), DType.F32);
+                eager.Project(allProposals, allHidden, default);
 
-                Assert.Equal(keep, decoder.AppendProvisional(proposed, logits =>
+                Assert.Equal(keep, decoder.AppendProvisional(proposed, (logits, hidden) =>
                 {
                     Assert.Equal(prefix.Length, decoder.Length);
                     AssertRows(allProposals, logits);
+                    AssertRows(allHidden, hidden);
                     return keep;
                 }, SnapshotBytes * proposed.Length));
                 Assert.Equal(prefix.Length + keep, decoder.Length);
@@ -89,10 +97,10 @@ public sealed class Mistral5TargetRollbackTests
             eager.Reset();
             using Tensor baseResult = decoder.Forward(prefix);
             using Tensor eagerBase = eager.Forward(prefix);
-            Assert.Throws<InvalidOperationException>(() => decoder.AppendProvisional(proposed, _ => 0,
+            Assert.Throws<InvalidOperationException>(() => decoder.AppendProvisional(proposed, (_, _) => 0,
                 SnapshotBytes * proposed.Length - 1));
             using CancellationTokenSource cancelled = new();
-            Assert.Throws<OperationCanceledException>(() => decoder.AppendProvisional(proposed, _ =>
+            Assert.Throws<OperationCanceledException>(() => decoder.AppendProvisional(proposed, (_, _) =>
             {
                 cancelled.Cancel();
                 return 2;
@@ -101,12 +109,109 @@ public sealed class Mistral5TargetRollbackTests
             // The first sparse projection follows the seven GDP projections.
             linearsUntilFault = 8;
             InvalidOperationException failure = Assert.Throws<InvalidOperationException>(() =>
-                decoder.AppendProvisional(proposed, _ => 0, SnapshotBytes * proposed.Length));
+                decoder.AppendProvisional(proposed, (_, _) => 0, SnapshotBytes * proposed.Length));
             Assert.Equal("Injected failure after the GDP block advanced.", failure.Message);
             Assert.Equal(prefix.Length, decoder.Length);
             using Tensor afterCancel = decoder.Forward(replacement);
             using Tensor expectedAfterCancel = eager.Forward(replacement);
             AssertRows(expectedAfterCancel, afterCancel);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Theory]
+    [Trait("Category", "SyntheticSmoke")]
+    [InlineData(0, 4, -1, 1)]
+    [InlineData(1, 4, -1, 2)]
+    [InlineData(2, 4, -1, 3)]
+    [InlineData(3, 4, -1, 4)]
+    [InlineData(3, 1, -1, 1)]
+    [InlineData(0, 4, 1, 1)]
+    [InlineData(3, 4, 2, 2)]
+    [InlineData(3, 4, 4, 4)]
+    public void GreedyRoundCommitsOnlyVerifiedInputs(int matches, int remaining, int stop, int count)
+    {
+        string root = Directory.CreateTempSubdirectory("mistral5-mtp-commit-").FullName;
+        try
+        {
+            using Mistral5Checkpoint checkpoint = Mistral5Checkpoint.Open(WriteCheckpoint(root, includeDraft: true));
+            using CpuBackend backend = new();
+            using Tensor embedding = checkpoint.GetTensor("tok_embeddings.weight");
+            using Tensor head = checkpoint.GetTensor("output.weight");
+            using CancellationTokenSource cancellation = new();
+            bool interrupt = false;
+            int proposals = 0;
+            // Intercept just the heads. Both recurrent and attention blocks run on the actual fixture.
+            IBackend draftBackend = ForwardingBackend.Create(backend, (output, _, weight, _) =>
+            {
+                if (weight.Shape != head.Shape)
+                {
+                    if (interrupt && proposals == 3)
+                        cancellation.Cancel();
+                    return false;
+                }
+                output.AsSpan<float>().Clear();
+                proposals++;
+                output.AsSpan<float>()[proposals <= matches ? proposals : 6] = 1;
+                return true;
+            });
+            IBackend targetBackend = ForwardingBackend.Create(backend, (output, _, weight, _) =>
+            {
+                if (weight.Shape != head.Shape)
+                    return false;
+                Span<float> scores = output.AsSpan<float>();
+                scores.Clear();
+                for (int row = 0; row < scores.Length / Vocabulary; row++)
+                    scores[row * Vocabulary + row + 1] = 1;
+                return true;
+            });
+            using Mistral5TextDecoder target = new(targetBackend, checkpoint, 12, 4, long.MaxValue);
+            using Mistral5TextDecoder eager = new(backend, checkpoint, 12, 4, long.MaxValue);
+            using Mistral5DraftDecoder draft = new(draftBackend, checkpoint, embedding, head, 12);
+            using Mistral5DraftDecoder teacher = new(backend, checkpoint, embedding, head, 12);
+            using Tensor hidden = target.Append([0], project: false, default);
+            using Tensor original = eager.Append([0], project: false, default);
+            HashSet<int> stops = stop < 0 ? [] : [stop];
+            if (count == 4 && stop == -1)
+            {
+                Assert.Throws<InvalidOperationException>(() => draft.GreedyRound(target, hidden, 5, remaining, stops, 0));
+                proposals = 0;
+                interrupt = true;
+                Assert.Throws<OperationCanceledException>(() =>
+                    draft.GreedyRound(target, hidden, 5, remaining, stops, 4 * SnapshotBytes, cancellation.Token));
+                Assert.Equal(1, target.Length);
+                Assert.Equal(0, draft.Length);
+                AssertRows(original, hidden);
+                proposals = 0;
+                interrupt = false;
+            }
+
+            int[] emitted = draft.GreedyRound(target, hidden, 5, remaining, stops, 4 * SnapshotBytes);
+            Assert.Equal(Enumerable.Range(1, count), emitted);
+            Assert.Equal(count + 1, target.Length);
+            Assert.Equal(count, draft.Length);
+            if (remaining == 1)
+                Assert.Equal(0, proposals);
+
+            int[] inputs = [5, 1, 2, 3];
+            using Tensor expected = eager.Append(inputs.AsSpan(0, count), project: false, default);
+            using Tensor last = expected.SliceRows(count - 1, 1);
+            AssertRows(last, hidden);
+            using Tensor first = teacher.Append([5], original);
+            if (count > 1)
+            {
+                using Tensor prefix = expected.SliceRows(0, count - 1);
+                using Tensor rest = teacher.Append(inputs.AsSpan(1, count - 1), prefix);
+            }
+            using Tensor expectedNext = teacher.Append([emitted[^1]], last);
+            using Tensor actualNext = draft.Append([emitted[^1]], hidden);
+            AssertRows(expectedNext, actualNext);
+            using Tensor eagerTail = eager.Append([emitted[^1]], project: false, default);
+            using Tensor actualTail = target.Append([emitted[^1]], project: false, default);
+            AssertRows(eagerTail, actualTail);
         }
         finally
         {
@@ -122,7 +227,7 @@ public sealed class Mistral5TargetRollbackTests
             Assert.InRange(MathF.Abs(left[i] - right[i]), 0, 2e-5f);
     }
 
-    private static string WriteCheckpoint(string root)
+    internal static string WriteCheckpoint(string root, bool includeDraft = false)
     {
         File.WriteAllText(Path.Combine(root, "params.json"), Params);
         const string delta = "layers.0.attention.";
@@ -166,6 +271,8 @@ public sealed class Mistral5TargetRollbackTests
             tensors.Add(layer + "writer.write_logit", Vector(2, 0f));
             tensors.Add(layer + "writer.discount.retention_logit", Vector(2, 0f));
         }
+        if (includeDraft)
+            Mistral5DraftDecoderTests.AddDraftWeights(tensors);
         string path = Path.Combine(root, "target.safetensors");
         try
         {

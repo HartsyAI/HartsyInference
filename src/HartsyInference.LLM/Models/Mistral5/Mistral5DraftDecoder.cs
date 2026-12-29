@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Sampling;
 using HartsyInference.LLM.Transformer;
 
 namespace HartsyInference.LLM.Models.Mistral5;
@@ -62,6 +63,98 @@ internal sealed class Mistral5DraftDecoder : IDisposable
 
     /// <summary>Number of positions currently visible to the draft's attention.</summary>
     internal int Length { get; private set; }
+
+    /// <summary>Verifies a greedy draft against the target, returning the accepted tokens and one pending prediction.</summary>
+    /// <remarks>
+    /// The target has consumed the prefix preceding <paramref name="pending"/>. The draft has consumed the same
+    /// prefix shifted by one token. The caller supplies its writable last target hidden row. On success that row
+    /// advances with both caches. The final returned token (possibly a stop) has not been consumed by either cache.
+    /// </remarks>
+    internal int[] GreedyRound(Mistral5TextDecoder target, Tensor previousHidden, int pending, int remaining,
+        IReadOnlySet<int> stops, long snapshotBudgetBytes, CancellationToken cancel = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(previousHidden);
+        ArgumentNullException.ThrowIfNull(stops);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(remaining);
+        ArgumentOutOfRangeException.ThrowIfNegative(snapshotBudgetBytes);
+        cancel.ThrowIfCancellationRequested();
+        if (Length != target.Length - 1 || stops.Contains(pending))
+            throw new InvalidOperationException("Mistral 5 MTP needs a shifted draft prefix and a nonterminal pending token.");
+        int rows = Math.Min(remaining, Math.Min(target.ProvisionalCapacity, _capacity - Length));
+        if (rows <= 0)
+            throw new InvalidOperationException("Mistral 5 MTP has no remaining context.");
+
+        int start = Length, width = _config.HiddenSize;
+        int[] inputs = new int[rows];
+        inputs[0] = pending;
+        int[] emitted = [];
+        float[] last = new float[width];
+        try
+        {
+            int count = Propose(inputs, previousHidden, stops, cancel);
+            // Keep the real pending token. Replace speculative K/V rows with target-conditioned rows below.
+            Rewind(start + 1);
+            target.AppendProvisional(inputs.AsSpan(0, count), (logits, hidden) =>
+            {
+                emitted = SelectGreedy(inputs.AsSpan(0, count), logits, stops);
+                int accepted = emitted.Length - 1;
+                if (accepted > 0)
+                {
+                    using Tensor prefix = hidden.SliceRows(0, accepted);
+                    using Tensor aligned = Append(emitted.AsSpan(0, accepted), prefix, cancel);
+                }
+                hidden.AsReadOnlySpan<float>().Slice(accepted * width, width).CopyTo(last);
+                return emitted.Length;
+            }, snapshotBudgetBytes, cancel);
+        }
+        catch
+        {
+            Rewind(start);
+            throw;
+        }
+        // The target can cancel after the selector returns. Publish the row only after its transaction commits.
+        last.AsSpan().CopyTo(previousHidden.AsSpan<float>());
+        return emitted;
+    }
+
+    private int Propose(Span<int> inputs, Tensor previousHidden, IReadOnlySet<int> stops, CancellationToken cancel)
+    {
+        using Tensor first = Append(inputs[..1], previousHidden, cancel);
+        if (inputs.Length == 1)
+            return 1;
+        using Tensor logits = new(new TensorShape(1, _config.VocabularySize), DType.F32);
+        Project(logits, first, cancel);
+        for (int i = 1; i < inputs.Length; i++)
+        {
+            int token = SamplerMath.ArgMax(logits.AsReadOnlySpan<float>());
+            if (stops.Contains(token))
+                return i;
+            inputs[i] = token;
+            if (i + 1 < inputs.Length)
+            {
+                using Tensor next = Append(inputs.Slice(i, 1), first, cancel);
+                Project(logits, next, cancel);
+                _backend.CopyTo(first, next);
+            }
+        }
+        return inputs.Length;
+    }
+
+    /// <summary>Row i predicts input i+1. A mismatch, stop or the bonus row always ends the round.</summary>
+    private static int[] SelectGreedy(ReadOnlySpan<int> inputs, Tensor logits, IReadOnlySet<int> stops)
+    {
+        int vocabulary = checked((int)logits.Shape[1]);
+        ReadOnlySpan<float> scores = logits.AsReadOnlySpan<float>();
+        for (int row = 0; row < inputs.Length; row++)
+        {
+            int token = SamplerMath.ArgMax(scores.Slice(row * vocabulary, vocabulary));
+            if (row + 1 == inputs.Length || token != inputs[row + 1] || stops.Contains(token))
+                return [.. inputs.Slice(1, row), token];
+        }
+        throw new ArgumentException("Mistral 5 verification requires a pending token.", nameof(inputs));
+    }
 
     /// <summary>Appends draft positions, pairing each hidden row with its next token ID. Returns caller-owned hidden rows.</summary>
     internal Tensor Append(ReadOnlySpan<int> nextTokens, Tensor previousHidden, CancellationToken cancel = default)

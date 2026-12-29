@@ -72,8 +72,11 @@ public sealed class Mistral5TextDecoder : IDisposable
         return AppendCore(tokens, project, null, cancel);
     }
 
-    /// <summary>Projects a bounded token batch and commits only the accepted prefix chosen from its borrowed logits.</summary>
-    internal int AppendProvisional(ReadOnlySpan<int> tokens, Func<Tensor, int> selectPrefix, long snapshotBudgetBytes,
+    /// <summary>Maximum number of inputs the next provisional append can consume, including the current token.</summary>
+    internal int ProvisionalCapacity => Math.Min(MaxProvisionalTokens, Math.Min(_maxChunk, _capacity - Length));
+
+    /// <summary>Projects a bounded batch and commits a prefix chosen from borrowed logits and normalized hidden rows.</summary>
+    internal int AppendProvisional(ReadOnlySpan<int> tokens, Func<Tensor, Tensor, int> selectPrefix, long snapshotBudgetBytes,
         CancellationToken cancel = default)
     {
         EnsureIdle();
@@ -102,8 +105,10 @@ public sealed class Mistral5TextDecoder : IDisposable
 
             try
             {
-                using Tensor logits = AppendCore(tokens, project: true, snapshots, cancel);
-                int accepted = selectPrefix(logits);
+                using Tensor hidden = AppendCore(tokens, project: false, snapshots, cancel);
+                using Tensor logits = new(new TensorShape(tokens.Length, _config.VocabularySize), DType.F32);
+                Project(logits, hidden, cancel);
+                int accepted = selectPrefix(logits, hidden);
                 cancel.ThrowIfCancellationRequested();
                 ArgumentOutOfRangeException.ThrowIfNegative(accepted);
                 ArgumentOutOfRangeException.ThrowIfGreaterThan(accepted, tokens.Length);

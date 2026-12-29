@@ -132,6 +132,124 @@ public sealed class Mistral5DraftDecoderTests(ITestOutputHelper output)
         }
     }
 
+    [Fact]
+    [Trait("Category", "SyntheticSmoke")]
+    public void GreedyRoundsMatchEagerTokensAndTeacherForcedDraftCache()
+    {
+        string root = Directory.CreateTempSubdirectory("mistral5-mtp-rounds-").FullName;
+        try
+        {
+            string weights = Mistral5TargetRollbackTests.WriteCheckpoint(root, includeDraft: true);
+            using Mistral5Checkpoint checkpoint = Mistral5Checkpoint.Open(weights);
+            using CpuBackend backend = new();
+            using Tensor embeddings = checkpoint.GetTensor("tok_embeddings.weight");
+            using Tensor head = checkpoint.GetTensor("output.weight");
+            const int capacity = 12;
+            const int maxRoundTokens = 4;
+            using Mistral5TextDecoder target = new(backend, checkpoint, capacity, maxRoundTokens, long.MaxValue);
+            using Mistral5TextDecoder eager = new(backend, checkpoint, capacity, maxRoundTokens, long.MaxValue);
+            using Mistral5DraftDecoder draft = new(backend, checkpoint, embeddings, head, capacity);
+            using Mistral5DraftDecoder teacher = new(backend, checkpoint, embeddings, head, capacity);
+            using Tensor logits = new(new TensorShape(1, checkpoint.Config.VocabularySize), DType.F32);
+            using Tensor eagerHidden = new(new TensorShape(1, Width), DType.F32);
+            HashSet<int> stops = [];
+            int[] prompt = [0, 1, 2];
+
+            double firstMs = Trace(report: true);
+            double[] warm = new double[25];
+            for (int i = 0; i < warm.Length; i++)
+                warm[i] = Trace(report: false);
+            output.WriteLine("Two rounds, cold {0:F3} ms. Warm trials in ms: [{1}].", firstMs,
+                string.Join(", ", warm.Select(static ms => ms.ToString("R", CultureInfo.InvariantCulture))));
+            Array.Sort(warm);
+            output.WriteLine("Warm median {0:F3} ms, p95 {1:F3} ms.", warm[warm.Length / 2],
+                warm[(int)Math.Ceiling(0.95 * warm.Length) - 1]);
+
+            double Trace(bool report)
+            {
+                target.Reset();
+                eager.Reset();
+                draft.Rewind(0);
+                teacher.Rewind(0);
+                using Tensor targetPrompt = target.Append(prompt, project: false, CancellationToken.None);
+                using Tensor eagerPrompt = eager.Append(prompt, project: false, CancellationToken.None);
+                using Tensor targetPrefix = targetPrompt.SliceRows(0, prompt.Length - 1);
+                using Tensor eagerPrefix = eagerPrompt.SliceRows(0, prompt.Length - 1);
+                using Tensor seeded = draft.Append(prompt.AsSpan(1), targetPrefix);
+                using Tensor teacherSeed = teacher.Append(prompt.AsSpan(1), eagerPrefix);
+                AssertMatchingRows(teacherSeed, seeded);
+                using Tensor previousHidden = targetPrompt.SliceRows(prompt.Length - 1, 1);
+                using Tensor eagerLast = eagerPrompt.SliceRows(prompt.Length - 1, 1);
+                AssertMatchingRows(eagerLast, previousHidden);
+                Assert.Equal(prompt.Length, target.Length);
+                Assert.Equal(prompt.Length - 1, draft.Length);
+                eagerLast.AsReadOnlySpan<float>().CopyTo(eagerHidden.AsSpan<float>());
+                eager.Project(logits, eagerHidden, CancellationToken.None);
+                int pending = GreedyToken(logits);
+                double elapsed = 0;
+
+                for (int round = 0; round < 2; round++)
+                {
+                    int targetLength = target.Length, draftLength = draft.Length;
+                    long started = Stopwatch.GetTimestamp();
+                    int[] actual = draft.GreedyRound(target, previousHidden, pending, maxRoundTokens, stops, long.MaxValue);
+                    elapsed += Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+                    Assert.InRange(actual.Length, 1, maxRoundTokens);
+
+                    int[] expected = new int[actual.Length];
+                    for (int i = 0; i < expected.Length; i++)
+                    {
+                        using Tensor draftRow = teacher.Append([pending], eagerHidden);
+                        using Tensor targetRow = eager.Append([pending], project: false, CancellationToken.None);
+                        targetRow.AsReadOnlySpan<float>().CopyTo(eagerHidden.AsSpan<float>());
+                        eager.Project(logits, eagerHidden, CancellationToken.None);
+                        pending = expected[i] = GreedyToken(logits);
+                    }
+                    if (report)
+                        output.WriteLine("Round {0} expected [{1}], actual [{2}].", round + 1,
+                            string.Join(", ", expected), string.Join(", ", actual));
+                    Assert.Equal(expected, actual);
+                    Assert.Equal(targetLength + actual.Length, target.Length);
+                    Assert.Equal(draftLength + actual.Length, draft.Length);
+                    Assert.Equal(eager.Length, target.Length);
+                    Assert.Equal(teacher.Length, draft.Length);
+                    AssertMatchingRows(eagerHidden, previousHidden);
+
+                    // Probe the next draft row without consuming the target's newly emitted token.
+                    using Tensor expectedDraft = teacher.Append([pending], eagerHidden);
+                    using Tensor actualDraft = draft.Append([pending], previousHidden);
+                    AssertMatchingRows(expectedDraft, actualDraft);
+                    teacher.Rewind(teacher.Length - 1);
+                    draft.Rewind(draft.Length - 1);
+                }
+                return elapsed;
+            }
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    private static int GreedyToken(Tensor logits)
+    {
+        ReadOnlySpan<float> scores = logits.AsReadOnlySpan<float>();
+        int best = 0;
+        for (int i = 1; i < scores.Length; i++)
+        {
+            if (scores[i] > scores[best]) best = i;
+        }
+        return best;
+    }
+
+    private static void AssertMatchingRows(Tensor expected, Tensor actual)
+    {
+        Assert.Equal(expected.Shape, actual.Shape);
+        ReadOnlySpan<float> left = expected.AsReadOnlySpan<float>(), right = actual.AsReadOnlySpan<float>();
+        for (int i = 0; i < left.Length; i++)
+            Assert.InRange(MathF.Abs(left[i] - right[i]), 0, 2e-5f);
+    }
+
     private static (double x, double y) Input(double e0, double e1, double h0, double h1)
     {
         (double x, double y) e = Rms((e0, e1));
@@ -171,41 +289,10 @@ public sealed class Mistral5DraftDecoderTests(ITestOutputHelper output)
     private static void WriteCheckpoint(string root)
     {
         File.WriteAllText(Path.Combine(root, "params.json"), Params);
-        Dictionary<string, Tensor> weights = new()
-        {
-            ["mtp_norm_e.weight"] = Vector(Width, 1, (1, 1.25f)),
-            ["mtp_norm_h.weight"] = Vector(Width, 1, (0, 1.5f)),
-            ["mtp_linear.weight"] = Matrix(Width, 2 * Width, (0, 0, 1), (0, Width + 1, 0.1f),
-                (1, 1, 1), (1, Width, 0.05f)),
-            [Layer + "attention_norm.weight"] = Vector(Width, 1),
-            [Layer + "attention.wq.weight"] = Matrix(2, Width, (0, 0, 1), (1, 1, 1)),
-            [Layer + "attention.wk.weight"] = Matrix(2, Width, (0, 0, 1), (1, 1, 1)),
-            [Layer + "attention.wv.weight"] = Matrix(2, Width, (0, 0, 0.1303f), (1, 1, 0.2401f)),
-            [Layer + "attention.wo.weight"] = Matrix(Width, 2, (0, 0, 0.2f), (1, 1, -0.4f)),
-            [Layer + "attention.indexer.q_input_norm.weight"] = Vector(Width, 0),
-            [Layer + "attention.indexer.q_input_norm.bias"] = Vector(Width, 0, (0, 1)),
-            [Layer + "attention.indexer.wq_b.weight"] = Matrix(2, Width, (0, 0, 1)),
-            [Layer + "attention.indexer.wk.weight"] = Matrix(2, Width, (0, 0, 1), (1, 1, 1)),
-            [Layer + "attention.indexer.k_norm.weight"] = Vector(2, 1),
-            [Layer + "attention.indexer.k_norm.bias"] = Vector(2, 0),
-            [Layer + "attention.indexer.weights_proj.weight"] = Matrix(1, Width, (0, 0, 1)),
-            [Layer + "ffn_norm.weight"] = Vector(Width, 1),
-            [Layer + "shortcut_moe_pre_norm.weight"] = Vector(Width, 1),
-            [Layer + "gate.weight"] = Matrix(2, Width),
-            [Layer + "router_biases"] = Vector(2, 0, (1, 1)),
-            [Layer + "routed_expert_down_proj.weight"] = Matrix(Width, Width, (0, 0, 0.07f)),
-            [Layer + "routed_expert_norm.weight"] = Vector(Width, 1),
-            [Layer + "routed_expert_up_proj.weight"] = Matrix(Width, Width, (0, 0, 0.2f)),
-            [Layer + "shared_experts.w1.weight"] = Matrix(Width, Width, (0, 1, 0.4f)),
-            [Layer + "shared_experts.w2.weight"] = Matrix(Width, Width, (1, 0, -0.3f)),
-            [Layer + "experts.1.w1.weight"] = Packed(Width, Width / 2, 0x02, 0),
-            [Layer + "experts.1.w2.weight"] = Packed(Width, Width / 2, 0x02, 0),
-            [Layer + "experts.1.w1.weight_scale"] = Packed(Width, 1, 127, 127),
-            [Layer + "experts.1.w2.weight_scale"] = Packed(Width, 1, 127, 127),
-            ["mtp_norm.weight"] = Vector(Width, 1, (0, 1.1f), (1, 0.75f)),
-        };
+        Dictionary<string, Tensor> weights = new();
         try
         {
+            AddDraftWeights(weights);
             SafeTensorsWriter.Save(Path.Combine(root, "draft.safetensors"), weights);
         }
         finally
@@ -213,6 +300,41 @@ public sealed class Mistral5DraftDecoderTests(ITestOutputHelper output)
             foreach (Tensor tensor in weights.Values)
                 tensor.Dispose();
         }
+    }
+
+    /// <summary>Adds the synthetic draft tensors to a checkpoint owned by the caller.</summary>
+    internal static void AddDraftWeights(Dictionary<string, Tensor> weights)
+    {
+        weights["mtp_norm_e.weight"] = Vector(Width, 1, (1, 1.25f));
+        weights["mtp_norm_h.weight"] = Vector(Width, 1, (0, 1.5f));
+        weights["mtp_linear.weight"] = Matrix(Width, 2 * Width, (0, 0, 1), (0, Width + 1, 0.1f),
+            (1, 1, 1), (1, Width, 0.05f));
+        weights[Layer + "attention_norm.weight"] = Vector(Width, 1);
+        weights[Layer + "attention.wq.weight"] = Matrix(2, Width, (0, 0, 1), (1, 1, 1));
+        weights[Layer + "attention.wk.weight"] = Matrix(2, Width, (0, 0, 1), (1, 1, 1));
+        weights[Layer + "attention.wv.weight"] = Matrix(2, Width, (0, 0, 0.1303f), (1, 1, 0.2401f));
+        weights[Layer + "attention.wo.weight"] = Matrix(Width, 2, (0, 0, 0.2f), (1, 1, -0.4f));
+        weights[Layer + "attention.indexer.q_input_norm.weight"] = Vector(Width, 0);
+        weights[Layer + "attention.indexer.q_input_norm.bias"] = Vector(Width, 0, (0, 1));
+        weights[Layer + "attention.indexer.wq_b.weight"] = Matrix(2, Width, (0, 0, 1));
+        weights[Layer + "attention.indexer.wk.weight"] = Matrix(2, Width, (0, 0, 1), (1, 1, 1));
+        weights[Layer + "attention.indexer.k_norm.weight"] = Vector(2, 1);
+        weights[Layer + "attention.indexer.k_norm.bias"] = Vector(2, 0);
+        weights[Layer + "attention.indexer.weights_proj.weight"] = Matrix(1, Width, (0, 0, 1));
+        weights[Layer + "ffn_norm.weight"] = Vector(Width, 1);
+        weights[Layer + "shortcut_moe_pre_norm.weight"] = Vector(Width, 1);
+        weights[Layer + "gate.weight"] = Matrix(2, Width);
+        weights[Layer + "router_biases"] = Vector(2, 0, (1, 1));
+        weights[Layer + "routed_expert_down_proj.weight"] = Matrix(Width, Width, (0, 0, 0.07f));
+        weights[Layer + "routed_expert_norm.weight"] = Vector(Width, 1);
+        weights[Layer + "routed_expert_up_proj.weight"] = Matrix(Width, Width, (0, 0, 0.2f));
+        weights[Layer + "shared_experts.w1.weight"] = Matrix(Width, Width, (0, 1, 0.4f));
+        weights[Layer + "shared_experts.w2.weight"] = Matrix(Width, Width, (1, 0, -0.3f));
+        weights[Layer + "experts.1.w1.weight"] = Packed(Width, Width / 2, 0x02, 0);
+        weights[Layer + "experts.1.w2.weight"] = Packed(Width, Width / 2, 0x02, 0);
+        weights[Layer + "experts.1.w1.weight_scale"] = Packed(Width, 1, 127, 127);
+        weights[Layer + "experts.1.w2.weight_scale"] = Packed(Width, 1, 127, 127);
+        weights["mtp_norm.weight"] = Vector(Width, 1, (0, 1.1f), (1, 0.75f));
     }
 
     private static Tensor Matrix(int rows, int columns, params (int Row, int Column, float Value)[] values)
