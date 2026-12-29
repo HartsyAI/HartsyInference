@@ -186,6 +186,11 @@ try
         compared++;
     }
 }
+catch (Exception ex) when (command == "check" && ex is InvalidDataException or IOException or System.Text.Json.JsonException)
+{
+    Console.Error.WriteLine($"FAIL: invalid fixture: {ex.Message}");
+    return 1;
+}
 finally
 {
     host?.Dispose();
