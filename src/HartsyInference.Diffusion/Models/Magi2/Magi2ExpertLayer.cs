@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Experts;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Streaming;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -20,9 +21,24 @@ internal sealed class Magi2ExpertLayer
         _down = Magi2ExpertMatrix.Down(source, layer, packed);
     }
 
+    /// <summary>Resolve a stable set of gate, down and up tensors only for an admitted expert.</summary>
+    internal ExpertWeights Load(ExpertKey key, int head, List<Tensor> owned)
+    {
+        const int width = Magi2ExpertMatrix.Intermediate;
+        Tensor pair = _gateUp.ReadBf16(head, key.Expert);
+        owned.Add(pair);
+        Tensor gate = pair.SliceRows(0, width);
+        owned.Add(gate);
+        Tensor up = pair.SliceRows(width, width);
+        owned.Add(up);
+        Tensor down = _down.ReadBf16(head, key.Expert);
+        owned.Add(down);
+        return new ExpertWeights(key, new(gate), new(down), new(up));
+    }
+
     /// <summary>Project a nonempty BF16 [tokens, head width] batch into a caller-owned BF16 output.</summary>
     internal void Forward(IBackend backend, Tensor output, Tensor input, int head, int expert, CancellationToken cancel = default,
-        TensorReadAhead<Magi2ExpertRead>? reader = null, int nextExpert = -1)
+        TensorReadAhead<Magi2ExpertRead>? reader = null, int nextExpert = -1, ExpertWeights? cached = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(input);
@@ -36,28 +52,38 @@ internal sealed class Magi2ExpertLayer
         using Tensor hidden = new(new TensorShape(count, Magi2ExpertMatrix.Intermediate), DType.F32);
         Magi2ExpertRead gateRead = new(_gateUp, head, expert);
         Magi2ExpertRead downRead = new(_down, head, expert);
-        using (Tensor weights = reader is { Pending: true } ? reader.Take(gateRead) : gateRead.Load())
+        using (Tensor? weights = cached is not null ? null : reader is { Pending: true } ? reader.Take(gateRead) : gateRead.Load())
         using (Tensor rows = new(input.Shape, DType.F32))
         {
-            reader?.Start(downRead);
+            if (cached is null)
+                reader?.Start(downRead);
             backend.CastToF32(rows, input);
-            ProjectHidden(backend, hidden, rows, weights);
+            ProjectHidden(backend, hidden, rows, cached?.W1.Weight ?? weights!, cached?.W3.Weight);
         }
 
         cancel.ThrowIfCancellationRequested();
-        using Tensor down = reader is null ? downRead.Load() : reader.Take(downRead);
+        using Tensor? down = cached is not null ? null : reader is null ? downRead.Load() : reader.Take(downRead);
         if (nextExpert >= 0)
             reader?.Start(new Magi2ExpertRead(_gateUp, head, nextExpert));
         using Tensor projected = new(output.Shape, DType.F32);
-        backend.Linear(projected, hidden, down, null);
+        backend.Linear(projected, hidden, cached?.W2.Weight ?? down!, null);
         backend.CastToBf16(output, projected);
     }
 
     /// <summary>Project and gate an expert's rows with BF16 rounding at both boundaries.</summary>
-    internal static void ProjectHidden(IBackend backend, Tensor hidden, Tensor rows, Tensor weights)
+    internal static void ProjectHidden(IBackend backend, Tensor hidden, Tensor rows, Tensor weights, Tensor? upWeight = null)
     {
         using Tensor paired = new(new TensorShape(rows.Shape[0], 2 * hidden.Shape[1]), DType.F32);
-        backend.Linear(paired, rows, weights, null);
+        if (upWeight is null)
+            backend.Linear(paired, rows, weights, null);
+        else
+        {
+            using Tensor gate = new(hidden.Shape, DType.F32);
+            using Tensor up = new(hidden.Shape, DType.F32);
+            backend.Linear(gate, rows, weights, null);
+            backend.Linear(up, rows, upWeight, null);
+            backend.Concat(paired, [gate, up], 1);
+        }
         RoundInPlace(backend, paired);
         Activate(backend, hidden, paired);
         RoundInPlace(backend, hidden);
