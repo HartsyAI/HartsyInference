@@ -34,8 +34,8 @@ public sealed partial class TextService
                 long end = checked(range.Offset + range.Length);
                 while (end - offset >= page && Continue())
                 {
-                    long remaining = Math.Min(end - offset, Math.Min(scanLimit - scanned, trimLimit - exited));
-                    int pages = (int)Math.Min(MmapHandle.IdlePageBatch, remaining / page);
+                    long batchLimit = Math.Min(end - offset, Math.Min(scanLimit - scanned, trimLimit - exited));
+                    int pages = (int)Math.Min(MmapHandle.IdlePageBatch, batchLimit / page);
                     if (!range.Mapping.TryTrimIdlePages(offset, pages, out long removed))
                     {
                         Logs.Debug("[TextService] Windows could not verify the idle expert page trim. Stopping.");
