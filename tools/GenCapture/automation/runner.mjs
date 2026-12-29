@@ -1,5 +1,6 @@
 // Pure policy checks shared between local replay and the review workflow. No user-defined predicates or thresholds.
 import {digest, matches, positive, requireValue} from './validation.mjs';
+import {mappedIdentity} from './mapped-qwen4.mjs';
 
 const policies = new Map([
   ['image-repeat', 'control.rgb'],
@@ -7,13 +8,15 @@ const policies = new Map([
   ['lease-recovery', 'control.rgb'],
   ['checkpoint-replacement', 'original.rgb'],
   ['text-cancellation', 'reply.json'],
+  ['qwen4-mapped-trim', 'turns.json'],
+  ['qwen4-host-gather', 'turns.json'],
   ['timed-transcript', 'transcript.json'],
   ['occupancy-volume', 'occupancy.f32'],
 ]);
 
 export function runnerSummary(policy, count) {
   const units = {'control.rgb': 'RGB values', 'original.rgb': 'RGB values', 'reply.json': 'scored tokens',
-    'transcript.json': 'aligned words', 'occupancy.f32': 'voxel logits'};
+    'turns.json': 'cold and warm generated token IDs', 'transcript.json': 'aligned words', 'occupancy.f32': 'voxel logits'};
   const unit = units[policies.get(policy)];
   requireValue(unit && positive(count), 'direct generation comparison');
   return count + ' ' + unit + ', exact';
@@ -40,6 +43,7 @@ export function runnerIdentity(receipt, pair, name, builds, seen) {
   requireValue(pair.summary === runnerSummary(policy, d.count), 'runner count or summary');
   // Service runners have no shared CLI grammar. Use separate working directories and identical relative arguments.
   const identity = [d.runnerSha256, arm.commandSha256, d.count];
+  if (receipt.required === 'turns.json') return [...identity, ...mappedIdentity(arm, candidate ? pair.baseline.direct : null)];
   if (receipt.required === 'reply.json') {
     const e = d.events;
     requireValue(arm.generatedSha256 !== arm.outputSha256 && e?.callbacks === 0 && e.cancelled === true
