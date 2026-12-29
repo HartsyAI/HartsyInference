@@ -96,6 +96,34 @@ absolute error. No leases remained pinned. The OS can cache file reads.
 This checks one forward on prepared inputs. It excludes full CUDA denoising, unquantized weights, the prompt encoder,
 the sampling loop, media decoding and generation quality.
 
+### MAGI-2 joint sampling
+
+2026-12-29, noncommercial smoke checks on an RTX 3060 and the W4A8 checkpoint above. Set
+MAGI2_W4A8 and the following file variables for Magi2GenerationTests in HartsyInference.Engine.Tests.
+
+| Variable | File | Source revision |
+| --- | --- | --- |
+| MAGI2_TEXT | Qwen3.5-27B-Q4_K_M.gguf | [unsloth](https://huggingface.co/unsloth/Qwen3.5-27B-GGUF/tree/3221f178a6b842d04f1fb42f1c413534adcc0a6a) |
+| MAGI2_WAN | Wan2.2_VAE.pth | [Wan-AI](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B/tree/921dbaf3f1674a56f47e83fb80a34bac8a8f203e) |
+| MAGI2_EAR | ear_vae_44k.pyt | [earlab](https://huggingface.co/earlab/EAR_VAE/tree/5950873f1bca6d105fb873af8b68f43b05380093) |
+| MAGI2_STATS | audio_latent_stats.safetensors | [sand-ai](https://huggingface.co/sand-ai/MAGI-2/tree/b2622a9d6c127c66ca73d28a73fdd7050f9e171c) |
+
+The staged test used prompt Rain, seed 42, one step, 32×32 and 0.24 seconds. Set MAGI2_ARTIFACTS
+to an output directory. EncodeText returned three 5120-wide rows from layer 61. Set MAGI2_FEATURES
+to text.safetensors in that directory for Sample. A CPU step through 40 blocks with 128 MiB of host
+expert cache took 21 min 34 s. Set MAGI2_CLIP to the same directory and MAGI2_FFMPEG to the
+encoder executable for DecodeMedia. Without MAGI2_CLIP the decoder test uses zero latents.
+
+Wan returned five distinct frames before the repeated sixth. The EAR WAV held 10,584 samples per
+channel at 44.1 kHz. An independent PyTorch F32 decode of those audio latents compared with
+the PCM16 WAV gave 0.002822 relative L2 and 0.00001570 max absolute error. This includes PCM
+rounding. The one-call GenerateClip check also passed at 16×16 for two frames and 3,528 samples
+per channel in 16 min 47 s before the shared packing and attention refactor.
+
+These small runs check execution and timing. They do not establish quality, full-resolution performance,
+text parity with upstream W4A8, or a GPU speedup. A single step does not exercise warm expert reuse.
+See ThreeTiersMatchReference above for measured CUDA hits.
+
 ## PixRenderer streaming
 
 partial
