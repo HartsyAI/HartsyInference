@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Moe;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Magi2;
@@ -63,6 +64,51 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         VideoGenerationResult result = await engine.Video.GenerateMagi2Async(request);
         CheckMedia(result);
         Assert.False(result.Frames[0].Rgb.SequenceEqual(result.Frames[4].Rgb));
+    }
+
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_FEATURES")]
+    [Trait("Category", "GpuIntegration")]
+    public void ReusesExpertsBetweenSteps()
+    {
+        string path = PathFor("W4A8");
+        using ShardedSafeTensorSet source = ShardedSafeTensorSet.OpenFiles([path],
+            new ShardSetOptions { PreadOnlyShards = [Path.GetFileName(path)] });
+        using ShardedSafeTensorSet features = ShardedSafeTensorSet.OpenFiles([PathFor("FEATURES")]);
+        using Tensor text = features.ReadTensor("text");
+        using CpuBackend host = new();
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        cuda.CacheWeightCasts = false;
+        const long budget = 32 * Magi2Residency.ExpertBytes;
+        MoeExpertOffload device = CudaMoeOffload.CreateDeviceOnly(cuda, budget, []);
+        using Magi2Residency residency = new(host, budget * 4, device, cuda);
+        using Tensor video = new(new TensorShape([1, 48, 1, 1, 1]), DType.F32);
+        using Tensor audio = new(new TensorShape(4, 64), DType.F32);
+        long firstHits = 0;
+        int completed = 0;
+        Magi2Sampler.Sample(host, source, text, video, audio, 42, steps: 2, residency, progress: step =>
+        {
+            completed++;
+            Assert.Equal(completed, step);
+            log.WriteLine($"Step {step} device {device.Cache.Stats}, host {residency.Stats}, routes {device.Stats}");
+            Assert.Equal(budget, device.Cache.Stats.ResidentBytes);
+            Assert.Equal(budget * 4, residency.Stats.ResidentBytes);
+            Assert.Equal(0, device.Cache.Stats.PinnedExperts);
+            Assert.Equal(0, residency.Stats.PinnedExperts);
+            Assert.Equal(0, source.MappedShardCount);
+            if (step == 1)
+            {
+                Assert.Equal(0, device.Stats.ResidentRows);
+                firstHits = residency.Stats.Hits;
+            }
+            else
+            {
+                Assert.True(device.Cache.Stats.Hits > 0 && device.Stats.ResidentRows > 0);
+                Assert.True(residency.Stats.Hits > firstHits);
+            }
+        }, transformerBackend: cuda);
+        Assert.Equal(2, completed);
+        Assert.True(video.AsReadOnlySpan<float>().ToArray().All(float.IsFinite));
+        Assert.True(audio.AsReadOnlySpan<float>().ToArray().All(float.IsFinite));
     }
 
     [RealWeightsFact("MAGI2_TEXT")]
