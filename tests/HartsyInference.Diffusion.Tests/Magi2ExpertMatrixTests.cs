@@ -35,7 +35,7 @@ public sealed class Magi2ExpertMatrixTests
     public void ReadsOnlyRequestedMatrixAndOwnsCopy(bool packed)
     {
         string path = Path.Combine(Path.GetTempPath(), $"magi2-{Guid.NewGuid():N}.safetensors");
-        DType dtype = packed ? DType.U8 : DType.BF16;
+        DType dtype = packed ? DType.I8 : DType.BF16;
         string key = packed ? "block.layers.2.mlp.moe_mlp.W_down.weight" : "block.layers.2.mlp.moe_mlp.W_down";
         try
         {
@@ -51,7 +51,7 @@ public sealed class Magi2ExpertMatrixTests
             Magi2ExpertMatrix matrix = new(source, key, 2, 3, dtype);
             using Tensor first = matrix.Read(0, 255);
             using Tensor second = matrix.Read(1, 0);
-            using Tensor last = matrix.Read(15, 255);
+            using Tensor last = packed ? matrix.Read(15, 255) : matrix.ReadBf16(15, 255);
             Assert.Equal(0, source.MappedShardCount);
             Assert.Throws<InvalidDataException>(() => Magi2ExpertMatrix.Down(source, 2, packed));
             Assert.Throws<InvalidDataException>(() => Magi2ExpertMatrix.GateUp(source, 2, packed));
@@ -65,6 +65,65 @@ public sealed class Magi2ExpertMatrixTests
             Assert.False(first.AsSpan<byte>().ContainsAnyExcept((byte)17));
             Assert.False(second.AsSpan<byte>().ContainsAnyExcept((byte)42));
             Assert.False(last.AsSpan<byte>().ContainsAnyExcept((byte)99));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Theory]
+    [InlineData(256, 4096, true)]
+    [InlineData(128, 4096, false)]
+    [InlineData(256, 256, false)]
+    public void PackedExpertUsesItsOwnScalesAndRotation(int rotation, int count, bool valid)
+    {
+        const string key = "block.layers.37.mlp.moe_mlp.W_gate_up";
+        string path = Path.Combine(Path.GetTempPath(), $"magi2-{Guid.NewGuid():N}.safetensors");
+        byte[] json = System.Text.Encoding.UTF8.GetBytes(
+            $$"""{"format":"asym_w4a8_int8","group_size":16,"convrot_groupsize":{{rotation}},"num_experts":{{count}}}""");
+        try
+        {
+            using Tensor codes = new(new TensorShape(4096, 2, 128), DType.I8);
+            using Tensor relative = new(new TensorShape(4096, 2, 16), DType.F8E4M3);
+            using Tensor channel = new(new TensorShape(4096, 2), DType.F32);
+            using Tensor book = new(new TensorShape(16), DType.F32);
+            using Tensor descriptor = new(new TensorShape(json.Length), DType.U8);
+            json.CopyTo(descriptor.AsSpan<byte>());
+            book.AsSpan<float>()[1] = 8;
+            codes.AsSpan<byte>()[^256] = 0x01;
+            codes.AsSpan<byte>()[^1] = 0x10;
+            relative.AsSpan<byte>()[^32] = 0x38;
+            relative.AsSpan<byte>()[^1] = 0x40;
+            channel.AsSpan<float>()[^2] = 2;
+            channel.AsSpan<float>()[^1] = 3;
+            SafeTensorsWriter.Save(path, new Dictionary<string, Tensor>
+            {
+                [key + ".weight"] = codes,
+                [key + ".weight_s_rel"] = relative,
+                [key + ".weight_s_channel"] = channel,
+                [key + ".weight_codebook"] = book,
+                [key + ".comfy_quant"] = descriptor,
+            });
+            using ShardedSafeTensorSet source = ShardedSafeTensorSet.OpenFiles([path],
+                new ShardSetOptions { PreadOnlyShards = [Path.GetFileName(path)] });
+            if (!valid)
+            {
+                Assert.Throws<InvalidDataException>(() => new Magi2ExpertMatrix(source, key, 2, 128, DType.I8, packed: true));
+                return;
+            }
+
+            Magi2ExpertMatrix matrix = new(source, key, 2, 128, DType.I8, packed: true);
+            using Tensor result = matrix.ReadBf16(15, 255);
+            Assert.Equal(DType.BF16, result.DType);
+            Assert.Equal(new TensorShape(2, 256), result.Shape);
+            using Tensor floats = result.CastTo(DType.F32);
+            ReadOnlySpan<float> values = floats.AsReadOnlySpan<float>();
+            Assert.Equal(1f, values[0]);
+            Assert.Equal(-1f, values[3]);
+            Assert.Equal(3f, values[256]);
+            Assert.Equal(-3f, values[257]);
+            Assert.Equal(0, source.MappedShardCount);
         }
         finally
         {

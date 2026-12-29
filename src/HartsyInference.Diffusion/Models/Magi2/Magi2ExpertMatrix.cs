@@ -1,4 +1,6 @@
+using System.Text.Json;
 using HartsyInference.Core.Tensors;
+using HartsyInference.ModelAssets.Quant;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Diffusion.Models.Magi2;
@@ -8,6 +10,9 @@ internal sealed class Magi2ExpertMatrix
 {
     private const int HeadCount = 16;
     private const int ExpertsPerHead = 256;
+    private const int Slots = HeadCount * ExpertsPerHead;
+    private const int ScaleGroup = 16;
+    private const int RotationGroup = 256;
     private const int HeadWidth = 8192 / HeadCount;
     private const int Intermediate = 2048;
 
@@ -15,19 +20,30 @@ internal sealed class Magi2ExpertMatrix
     private readonly string _key;
     private readonly TensorShape _shape;
     private readonly long _stride;
+    private readonly string? _relative;
+    private readonly string? _channel;
+    private readonly string? _codebook;
 
     /// <summary>Validate the stored matrix dimensions and scalar type before any payload reads.</summary>
-    internal Magi2ExpertMatrix(ShardedSafeTensorSet source, string key, int rows, int columns, DType dtype)
+    internal Magi2ExpertMatrix(ShardedSafeTensorSet source, string key, int rows, int columns, DType dtype, bool packed = false)
     {
         ArgumentNullException.ThrowIfNull(source);
-        if (!source.Inventory.TryGetValue(key, out TensorLocation? location))
-            throw new InvalidDataException($"Missing MAGI-2 expert tensor '{key}' in {source.Source}.");
-
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rows);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(columns);
-        TensorShape expected = new(HeadCount * ExpertsPerHead, rows, columns);
-        if (location.Shape != expected || location.DType != dtype)
-            throw new InvalidDataException($"Expected '{key}' {expected} {dtype}, found {location.Shape} {location.DType}.");
+        if (packed)
+        {
+            if (dtype != DType.I8 || columns % (RotationGroup / 2) != 0)
+                throw new InvalidDataException($"Invalid MAGI-2 W4A8 storage for '{key}'.");
+            _relative = key + ".weight_s_rel";
+            _channel = key + ".weight_s_channel";
+            _codebook = key + ".weight_codebook";
+            Require(source, _relative, new TensorShape(Slots, rows, columns * 2 / ScaleGroup), DType.F8E4M3);
+            Require(source, _channel, new TensorShape(Slots, rows), DType.F32);
+            Require(source, _codebook, new TensorShape(16), DType.F32);
+            ValidateDescriptor(source, key + ComfyQuantDescriptor.Suffix);
+            key += ".weight";
+        }
+        Require(source, key, new TensorShape(Slots, rows, columns), dtype);
 
         _source = source;
         _key = key;
@@ -50,6 +66,26 @@ internal sealed class Magi2ExpertMatrix
         return _source.ReadCopy(_key, offset, _shape);
     }
 
+    /// <summary>Return a caller-owned dense BF16 expert for reference execution.</summary>
+    internal Tensor ReadBf16(int head, int expert)
+    {
+        if (_relative is null)
+        {
+            if (_source.Inventory[_key].DType != DType.BF16)
+                throw new InvalidOperationException($"No MAGI-2 decoder bound for '{_key}'.");
+            return Read(head, expert);
+        }
+
+        int rows = checked((int)_shape[0]);
+        int groups = checked((int)_shape[1] * 2 / ScaleGroup);
+        long row = ByteOffset(head, expert, rows);
+        using Tensor packed = Read(head, expert);
+        using Tensor relative = _source.ReadCopy(_relative, row * groups, new TensorShape(rows, groups));
+        using Tensor channel = _source.ReadCopy(_channel!, row * sizeof(float), new TensorShape(rows));
+        using Tensor codebook = _source.ReadTensor(_codebook!);
+        return W4A8ConvRotCodec.DequantToBf16(packed, relative, channel, codebook, null, ScaleGroup, RotationGroup);
+    }
+
     /// <summary>Compute the relative offset in the head-major expert bank.</summary>
     internal static long ByteOffset(int head, int expert, long stride)
     {
@@ -67,13 +103,45 @@ internal sealed class Magi2ExpertMatrix
         ArgumentOutOfRangeException.ThrowIfLessThan(layer, 2);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(layer, 37);
         string key = $"block.layers.{layer}.mlp.moe_mlp.{projection}";
-        if (!packed)
-            return new Magi2ExpertMatrix(source, key, rows, columns, DType.BF16);
-
-        ArgumentNullException.ThrowIfNull(source);
-        key += ".weight";
-        DType storage = source.Inventory.TryGetValue(key, out TensorLocation? entry) && entry.DType == DType.I8
-            ? DType.I8 : DType.U8;
-        return new Magi2ExpertMatrix(source, key, rows, columns / 2, storage);
+        return packed
+            ? new Magi2ExpertMatrix(source, key, rows, columns / 2, DType.I8, packed: true)
+            : new Magi2ExpertMatrix(source, key, rows, columns, DType.BF16);
     }
+
+    private static void Require(ShardedSafeTensorSet source, string key, TensorShape shape, DType dtype)
+    {
+        if (!source.Inventory.TryGetValue(key, out TensorLocation? location))
+            throw new InvalidDataException($"Missing MAGI-2 expert tensor '{key}' in {source.Source}.");
+        if (location.Shape != shape || location.DType != dtype)
+            throw new InvalidDataException($"Expected '{key}' {shape} {dtype}, found {location.Shape} {location.DType}.");
+    }
+
+    private static void ValidateDescriptor(ShardedSafeTensorSet source, string key)
+    {
+        if (!source.Inventory.TryGetValue(key, out TensorLocation? info) || info.DType != DType.U8 ||
+            info.Shape.Rank != 1 || info.ByteLength is <= 0 or > 4096)
+            throw new InvalidDataException($"Missing or invalid MAGI-2 descriptor '{key}'.");
+
+        using Tensor data = source.ReadTensor(key);
+        try
+        {
+            // This repack declares the rotation width without the generic convrot flag.
+            using JsonDocument json = JsonDocument.Parse(data.AsReadOnlySpan<byte>().ToArray());
+            JsonElement root = json.RootElement;
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("format", out JsonElement format) ||
+                format.ValueKind != JsonValueKind.String || !format.ValueEquals(W4A8ConvRotCodec.Format) ||
+                !Matches(root, "group_size", ScaleGroup) || !Matches(root, "num_experts", Slots) ||
+                !Matches(root, "convrot_groupsize", RotationGroup) ||
+                (root.TryGetProperty("convrot", out JsonElement enabled) && enabled.ValueKind != JsonValueKind.True))
+                throw new InvalidDataException($"Unsupported MAGI-2 quantization in '{key}'.");
+        }
+        catch (JsonException error)
+        {
+            throw new InvalidDataException($"Invalid JSON in MAGI-2 descriptor '{key}'.", error);
+        }
+    }
+
+    private static bool Matches(JsonElement root, string name, int expected) =>
+        root.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.Number &&
+        value.TryGetInt32(out int actual) && actual == expected;
 }

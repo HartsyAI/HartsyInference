@@ -25,8 +25,22 @@ by expert and bound staging independently of token count. Use 64-bit offsets thr
 
 The [community W4A8 index](https://huggingface.co/Alissonerdx/MAGI-2-ComfyUI/blob/098d548a3ddcf06e2c4fa88df053d32ccf7730b2/w4a8_sharded/model.safetensors.index.json)
 adds .weight, .weight_s_channel, .weight_s_rel, .weight_codebook and .comfy_quant per matrix.
-Check packed headers and compare unpacked rows with the [reference](https://github.com/alisson-anjos/MAGI-2-ComfyUI)
-before selecting a codec. The W4A8 name alone does not establish compatibility with ConvRot.
+The single-file transformer header (293160 bytes) has 36 banks of each shape. For each projection
+the stored shapes below start with 4096 slots. A slot is a complete matrix for one expert.
+
+| Projection | I8 packed matrix | F8_E4M3 relative scales | F32 row scales |
+| --- | --- | --- | --- |
+| Gate and up | 4096 × 256 | 4096 × 32 | 4096 |
+| Down | 512 × 1024 | 512 × 128 | 512 |
+
+Each projection shares a 16-entry F32 codebook across its slots. Both layer 2 descriptors specify
+`asym_w4a8_int8`, group_size 16, convrot_groupsize 256 and num_experts 4096. They omit the
+convrot flag, which the generic Comfy reader requires for rotation. Keep that interpretation local.
+The [community decoder](https://github.com/alisson-anjos/MAGI-2-ComfyUI/blob/1c3e9d2c3246bc332a4f85fb1e9d73ad475780c8/backend/w4a8_ops.py)
+has a rotated fast path. Compare the engine's dense BF16 reference with the unrotated dequantization
+path, or apply the same rotation to the inputs before comparing projections. The header and descriptor
+ranges establish storage layout only. Real expert values and throughput remain unverified.
+
 Single-file inventories from the same revision (bytes and SHA-256 from HF LFS metadata):
 
 - magi2_w4a8_int.safetensors 274977049816 `da912b3ceae85f69dbb1f2897d39e1770710ed9ee41a944ba807a184dfe97815`
