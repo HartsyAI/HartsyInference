@@ -157,7 +157,7 @@ public sealed partial class TextService
         List<TextDeviceBudget> costs = [];
         string? refusal = null;
         string? missing = null;
-        long committed = 0;
+        long committed = plan.Qwen4MappedRun?.Commit ?? 0;
         for (int i = 0; i < plan.Devices.Count; i++)
         {
             string key = plan.Devices[i];
@@ -191,12 +191,28 @@ public sealed partial class TextService
         };
     }
 
+    internal static TextPlacement CheckQwen4Window(TextPlacement run, long? host, long reserve, bool windows)
+    {
+        if (!run.Feasible || run.Qwen4MappedRun is not { } mapped) return run;
+        long need = checked(mapped.Window + reserve);
+        run = run with { HostRequiredBytes = need, HostAvailableBytes = host };
+        if (!host.HasValue || (windows && !run.CommitAvailableBytes.HasValue))
+            return run with { Feasible = false, TelemetryMissing = true, Reason = "Cannot verify host RAM or commit for mapped Qwen4." };
+        if (host.Value >= need) return run;
+        return run with
+        {
+            Feasible = false,
+            Reason = $"Qwen4 prefill needs {MemoryReservation.Size(need)} host RAM. {MemoryReservation.Size(host.Value)} available. "
+                + $"Free {MemoryReservation.Size(need - host.Value)} or wait for other work to finish.",
+        };
+    }
+
     private static TextPlacement Qwen4RunContext(TextDeviceSlot slot, SsmLanguageModel ssm, Qwen4SsmModel model,
         TextPlacement loaded, TextRequest request, bool preview, List<MemoryClaim> claims, bool requireLive = false)
     {
         if (loaded.Mode == TextPlacementMode.Cpu) return loaded;
         // An unsupported prefetch request still needs a new snapshot, even without a hard VRAM cap.
-        if (request.Memory?.ConstrainsVram != true && !(preview && requireLive)) return loaded;
+        if (loaded.Qwen4MappedRun is null && request.Memory?.ConstrainsVram != true && !(preview && requireLive)) return loaded;
         TextPlacement run = Qwen4ReuseContextForAdmission(loaded, request, ssm.Tokenizer, ssm.Template,
             model.ContextWindow, model.Trunk.ReservedContextTokens, preview, out IReadOnlyList<int>? prompt);
         if (!run.Feasible || prompt is null) return run;
@@ -228,6 +244,12 @@ public sealed partial class TextService
         }
         long? commit = HostMemoryInfo.AvailableCommitBytes();
         run = ForecastQwen4Run(run, stages, request.Memory?.VramReserveBytes ?? 0, MemoryReservation.Available("commit", commit));
+        if (run.Qwen4MappedRun.HasValue)
+        {
+            long? host = HostMemoryInfo.LoadRoomBytes();
+            run = CheckQwen4Window(run, MemoryReservation.Available("host", host), request.Memory?.RamReserveBytes ?? 0, OperatingSystem.IsWindows());
+            if (run.Feasible) claims.Add(new("host", run.HostRequiredBytes!.Value, host));
+        }
         if (run.Feasible)
         {
             for (int i = 0; i < room.Length; i++)

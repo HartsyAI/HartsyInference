@@ -19,7 +19,7 @@ internal static class Qwen4GgufWeights
     private const string Prefix = "model.language_model.";
 
     /// <exception cref="InvalidDataException">A tensor is missing, or the layout does not match <paramref name="cfg"/>.</exception>
-    internal static unsafe Qwen4Weights Load(string ggufPath, Qwen4Config cfg)
+    internal static unsafe Qwen4Weights Load(string ggufPath, Qwen4Config cfg, bool readTablesOnDemand = false)
     {
         ArgumentException.ThrowIfNullOrEmpty(ggufPath);
         GgufModelLoader.LoadedGgufModel handle = GgufModelLoader.Load(ggufPath);
@@ -33,11 +33,16 @@ internal static class Qwen4GgufWeights
             Convert(t, cfg, w, m, owned);
             Tensor? pleTable = cfg.PleLayers.Length == 0 ? null : Raw(t, "per_layer_token_embd.weight");
             Dictionary<string, IRowTable> rows = PleRows(handle.Metadata, pleTable, cfg);
-            // After the mapping in the list, so the LIFO release stops the warm-up thread before it unmaps.
-            if (pleTable is not null) owned.Add(Qwen4PleWarmup.Begin((byte*)pleTable.DataPointer, pleTable.DType.ComputeByteCount(pleTable.ElementCount), rows.Values.First().MarkResident));
-            // The token embedding is read one random row per step; a cold page there costs a disk read inside the step.
-            Tensor embedding = Raw(t, "token_embd.weight");
-            owned.Add(Qwen4PleWarmup.Begin((byte*)embedding.DataPointer, embedding.DType.ComputeByteCount(embedding.ElementCount), label: "token embedding"));
+            if (!readTablesOnDemand)
+            {
+                // LIFO release stops the warm-up threads before unmapping their tables.
+                if (pleTable is not null)
+                    owned.Add(Qwen4PleWarmup.Begin((byte*)pleTable.DataPointer, pleTable.DType.ComputeByteCount(pleTable.ElementCount),
+                        rows.Values.First().MarkResident));
+                Tensor embedding = Raw(t, "token_embd.weight");
+                owned.Add(Qwen4PleWarmup.Begin((byte*)embedding.DataPointer, embedding.DType.ComputeByteCount(embedding.ElementCount),
+                    label: "token embedding"));
+            }
             return Qwen4ReferenceModel.Assemble(cfg, w, m, rows, owned);
         }
         catch

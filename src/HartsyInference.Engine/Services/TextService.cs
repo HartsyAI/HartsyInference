@@ -2695,7 +2695,8 @@ public sealed partial class TextService : ITextService, IDisposable
                     ? SsmLanguageModel.LoadQwen4Gguf(path, backend, new Qwen4LoadOptions
                     {
                         ReservedContextTokens = reservedContext, ContextSetByUser = ContextSetByUser,
-                        HostExpertMissesOnly = policy.ConstrainsVram,
+                        HostExpertMissesOnly = policy.ConstrainsVram || placement?.Qwen4MappedRun is not null,
+                        ReadTablesOnDemand = placement?.Qwen4MappedRun is not null,
                     })
                     : SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend);
             }
@@ -2932,12 +2933,17 @@ public sealed partial class TextService : ITextService, IDisposable
         plan.DeviceBudgets is [var stage] && stage.ReserveBytes > TextPlacementPlanner.ReserveBytes
             ? Math.Max(0, (policy.VramReserveBytes ?? 0) - stage.ReserveBytes) : AdditionalReserve(policy);
 
-    private static MemoryReservation ReserveSingle(TextPlacement plan, MemoryPolicy policy, IBackend backend, CancellationToken cancel) =>
-        MemoryReservation.Acquire([
-            new MemoryClaim("host", plan.HostRequiredBytes ?? 0, HostMemoryInfo.LoadRoomBytes()),
-            new MemoryClaim("commit", OperatingSystem.IsWindows() ? plan.CommitBytes : 0, HostMemoryInfo.AvailableCommitBytes()),
+    private static MemoryReservation ReserveSingle(TextPlacement plan, MemoryPolicy policy, IBackend backend, CancellationToken cancel)
+    {
+        long? host = HostMemoryInfo.LoadRoomBytes(), commit = HostMemoryInfo.AvailableCommitBytes();
+        if (plan.Qwen4MappedRun.HasValue && (!host.HasValue || (OperatingSystem.IsWindows() && !commit.HasValue)))
+            throw new HartsyInferenceException("Cannot verify host RAM or commit for mapped Qwen4.");
+        return MemoryReservation.Acquire([
+            new MemoryClaim("host", plan.HostRequiredBytes ?? 0, host),
+            new MemoryClaim("commit", OperatingSystem.IsWindows() ? plan.CommitBytes : 0, commit),
             new MemoryClaim(backend.DeviceKey, backend.Device.IsCpu ? 0 : checked(plan.RequiredBytes + UnpricedReserve(plan, policy)), AdmissionRoom(backend, plan)),
         ], cancel);
+    }
 
     private static MoeExpertOffload AttachPlannedExperts(IBackend backend, IExpertOffloadTarget target,
         IEnumerable<IReadOnlyList<Tensor>> dense, TextPlacement plan, CancellationToken cancel)

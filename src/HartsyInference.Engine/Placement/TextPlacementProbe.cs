@@ -148,8 +148,22 @@ public static class TextPlacementProbe
                 contextTokens = checked((int)finalRows);
             }
         }
-        bool cappedQwen4 = !cpu && arch == SsmLanguageModel.Qwen4GgufArchitecture && policy.ConstrainsVram;
-        if (cappedQwen4 && request is not null)
+        bool qwen4 = !cpu && arch == SsmLanguageModel.Qwen4GgufArchitecture;
+        bool cappedQwen4 = qwen4 && policy.ConstrainsVram;
+        (long? host, long? commit) = HostRoom();
+        long residentHost = 0, expandedHost = 0;
+        long? hostCapacity = host is long measured ? Math.Min(measured, policy.RamLimitBytes ?? long.MaxValue) : null;
+        long reserve = policy.RamReserveBytes ?? 0;
+        GgufTensorDescriptor[]? trunk = null;
+        if (qwen4)
+        {
+            trunk = [.. TextService.Qwen4TrunkDescriptors(probe.Descriptors.Values, Qwen4MtpLayout.TrunkLayers(probe.Metadata))];
+            residentHost = checked((long)Math.Ceiling(TextService.Qwen4HostRamBytes(trunk, out _, out double expanded, probe.Metadata)));
+            expandedHost = checked((long)expanded);
+        }
+        bool mapped = qwen4 && !images && request?.SpeculativeDecode != true && !requireAllDevices
+            && CanMapQwen4(policy, mode, hostCapacity, residentHost, EngineKnobs.Qwen4PleWarmup.Value);
+        if ((cappedQwen4 || mapped) && request is not null)
         {
             (int? actual, int rows) = TextService.Qwen4ContextForAdmission(probe.Metadata, request, contextTokens);
             assumed = !actual.HasValue;
@@ -214,6 +228,9 @@ public static class TextPlacementProbe
             return CpuTransformerAdmission.Plan(weights, cpuContext with { PlannedRetentionCopyBytes = retention }, policy,
                 cpuRam, cpuCommit, assumed ? null : prompt, reply, request?.AutoFallbackReason, retention, request, vision);
         }
+        long mappedHost = 0, runWindow = 0, extraCommit = 0;
+        if (mapped)
+            mappedHost = Qwen4MappedProfile.RequiredBytes(trunk!, probe.Metadata, 1, contextTokens, out runWindow, out extraCommit);
         TextPlacementDemand demand = TextPlacementDemandReader.FromProbe(probe, contextTokens,
             includeRedundantSplits, !cpu && KvCaches.F16ForCudaPlacement) with
         {
@@ -238,7 +255,6 @@ public static class TextPlacementProbe
             transformer = context with { PlannedRetentionCopyBytes = copy };
         }
         long hostCopyMb = EngineKnobs.MoeExpertHostCopyMb.Value;
-        (long? host, long? commit) = HostRoom();
         BackendCapabilities capabilities = singleBackend?.Capabilities
             ?? new BackendCapabilities { Name = cpu ? "cpu" : "cuda", SupportsQuantized = !cpu };
         HybridMemoryProfile? profile = hybrid ? HybridMemoryProfile.Read(probe, capabilities, contextTokens, projector, image,
@@ -317,29 +333,17 @@ public static class TextPlacementProbe
             && (liveCudaF16 ?? (singleBackend is not null && singleBackend.DeviceKey == deviceKey
                 ? singleBackend.SupportsF16KvCache
                 : CudaBackend.CanLoadF16KvCache(BackendFactory.KernelDir(BackendFactory.PtxDirName), CudaArch.Sm(first.CcMajor, first.CcMinor))));
-        // Keep the existing unprofiled-transformer host guard in both callers. Account for every part
-        // when the first GGUF is just one shard, and never add mapped weights a second time for misses.
-        long residentHost = 0, expandedHost = 0;
-        if (!hybrid)
+        if (!hybrid && !qwen4)
         {
-            if (arch == SsmLanguageModel.Qwen4GgufArchitecture)
-            {
-                IEnumerable<GgufTensorDescriptor> tensors = TextService.Qwen4TrunkDescriptors(probe.Descriptors.Values,
-                    Qwen4MtpLayout.TrunkLayers(probe.Metadata));
-                residentHost = checked((long)Math.Ceiling(TextService.Qwen4HostRamBytes(tensors, out _, out double expanded, probe.Metadata)));
-                expandedHost = checked((long)expanded);
-            }
-            else
-            {
-                long packed = Math.Max(LinkedFileLength.Of(path),
-                    probe.Descriptors.Values.Sum(static d => d.DType.ComputeByteCount(d.Shape.ElementCount)));
-                expandedHost = checked((long)TextService.DequantizedHostBytes(probe.Descriptors.Values));
-                residentHost = checked((long)Math.Ceiling(packed * TextService.QuantizedResidentHeadroomMultiplier) + expandedHost);
-            }
+            long packed = Math.Max(LinkedFileLength.Of(path),
+                probe.Descriptors.Values.Sum(static d => d.DType.ComputeByteCount(d.Shape.ElementCount)));
+            expandedHost = checked((long)TextService.DequantizedHostBytes(probe.Descriptors.Values));
+            residentHost = checked((long)Math.Ceiling(packed * TextService.QuantizedResidentHeadroomMultiplier) + expandedHost);
         }
         if (arch == SsmLanguageModel.Qwen4GgufArchitecture)
         {
             demand = ForQwen4Cache(demand, mode, policy, EngineKnobs.Qwen4ExpertCacheMb.Value);
+            if (runWindow > 0) demand = demand with { MappedExperts = true };
             demand = Qwen4StagePlacement.ForResidentLoader(demand, devices[0]);
         }
 
@@ -373,17 +377,19 @@ public static class TextPlacementProbe
                 result = result with { ExpertHostBudgetBytes = Math.Min(policy.ExpertCacheRamBytes ?? long.MaxValue, policy.PinnedRamLimitBytes ?? long.MaxValue) };
             if (result is { Mode: TextPlacementMode.Split, Stages: null, Feasible: true } && arch != SsmLanguageModel.Qwen4GgufArchitecture)
                 return result with { Feasible = false, Reason = $"The {arch} header has no complete layer map for a safe split." };
-            long reserve = policy.RamReserveBytes ?? 0;
-            long needed = checked(residentHost + reserve);
-            long commitNeed = checked(expandedHost + GraphicsCommit(result, commit));
-            long? capacity = host is long measured ? Math.Min(measured, policy.RamLimitBytes ?? long.MaxValue) : null;
+            bool onDemand = runWindow > 0 && result is { Feasible: true, Mode: TextPlacementMode.Offload, Devices.Count: 1 };
+            long needed = checked((onDemand ? mappedHost : residentHost) + reserve);
+            long commitNeed = checked(expandedHost + GraphicsCommit(result, commit) + (onDemand ? extraCommit : 0));
             result = result with
             {
-                HostAvailableBytes = capacity, HostRequiredBytes = needed, HostPeakPhase = "load", CommitBytes = commitNeed, CommitAvailableBytes = commit,
+                HostAvailableBytes = hostCapacity, HostRequiredBytes = needed, HostPeakPhase = "load",
+                CommitBytes = commitNeed, CommitAvailableBytes = commit,
             };
-            if (!capacity.HasValue && policy.RamLimitBytes.HasValue)
+            if (onDemand)
+                return AdmitMappedQwen4(result, runWindow, extraCommit, OperatingSystem.IsWindows(), policy.RamLimitBytes);
+            if (!hostCapacity.HasValue && policy.RamLimitBytes.HasValue)
                 return result with { Feasible = false, TelemetryMissing = true, Reason = "Cannot check the RAM limit without free host RAM." };
-            if (capacity is long room && needed > room)
+            if (hostCapacity is long room && needed > room)
                 return result with { Feasible = false, Reason = $"Load needs {GiB(needed)} host RAM, {GiB(room)} available. Free {GiB(needed - room)}." };
             if (result.Feasible && commit is long availableCommit && commitNeed > availableCommit)
                 return result with { Feasible = false, Reason = $"Upload needs {GiB(commitNeed)} commit, {GiB(availableCommit)} available. Free {GiB(commitNeed - availableCommit)}." };
@@ -412,6 +418,7 @@ public static class TextPlacementProbe
                 devices.Add(Read(gpu));
         }
         TextPlacement multiDevice = IncludeCpuRejection(Evaluate(), request?.CpuRejection);
+        if (single.Qwen4MappedRun.HasValue && single.Feasible && !multiDevice.Feasible) return single;
         // Individually tiny stage caches cannot be pooled. Keep a viable single-device route
         // when the optional split cannot meet the prefetch requirement or its full phase costs.
         if (mode == TextPlacementMode.Auto && !requireAllDevices && policy.Prefetch == "on"
@@ -430,6 +437,33 @@ public static class TextPlacementProbe
                 TotalBytes = gpu.TotalMemoryBytes,
             };
         }
+    }
+
+    internal static bool CanMapQwen4(MemoryPolicy policy, TextPlacementMode mode, long? capacity, long resident, string? warmup) =>
+        mode is TextPlacementMode.Auto or TextPlacementMode.Offload && policy.AllowsStorage && policy.AllowsCpuOffload
+        && policy.AllowsCpuCompute && policy.SplitMode != "layer" && policy.SplitRatios is null
+        && !string.Equals(warmup, "on", StringComparison.OrdinalIgnoreCase)
+        && capacity is long room && checked(resident + (policy.RamReserveBytes ?? 0)) > room;
+
+    internal static TextPlacement AdmitMappedQwen4(TextPlacement plan, long window, long extraCommit, bool windows, long? limit)
+    {
+        if (plan.HostAvailableBytes is not long room || plan.HostRequiredBytes is not long needed
+            || (windows && !plan.CommitAvailableBytes.HasValue))
+            return plan with { Feasible = false, TelemetryMissing = true, Reason = "Cannot verify host RAM or commit for mapped Qwen4." };
+        if (needed > room)
+        {
+            string change = limit == room ? "Raise the RAM limit by" : "Free";
+            string reason = $"Mapped load needs {GiB(needed)} host RAM, {GiB(room)} available. {change} {GiB(needed - room)}.";
+            return plan with { Feasible = false, Reason = reason };
+        }
+        if (plan.CommitAvailableBytes is long commit && plan.CommitBytes > commit)
+            return plan with { Feasible = false, Reason = $"Upload needs {GiB(plan.CommitBytes)} commit, {GiB(commit)} available. "
+                + $"Free {GiB(plan.CommitBytes - commit)}." };
+        return plan with
+        {
+            StorageBacked = true, ExpertHostBudgetBytes = 0, Qwen4MappedRun = (window, extraCommit),
+            Reason = plan.Reason + " Read embedding rows and cold experts from the checkpoint on demand. Storage reads may slow replies.",
+        };
     }
 
     /// <summary>The Qwen4 construction knob applies only to a single-device load. Auto may try another
