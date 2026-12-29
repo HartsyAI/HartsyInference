@@ -1,25 +1,10 @@
 // This module receives bounded JSON only. It never reads a PR checkout, runs candidate code or opens a supplied path.
+import {requireValue, digest, label, matches, positive} from './validation.mjs';
+import {runnerIdentity} from './runner.mjs';
 const commit = /^[0-9a-f]{40}$/;
-const digest = /^[0-9a-f]{64}$/;
-
-function requireValue(valid, field) {
-  if (!valid) throw new Error('Missing, inconsistent or invalid ' + field);
-}
-
-function matches(value, pattern) {
-  return typeof value === 'string' && pattern.test(value) && !/^0+$/.test(value);
-}
-
-function label(value) {
-  return typeof value === 'string' && value.trim().length > 0 && value.length <= 512 && !/[\x00-\x1f]/.test(value);
-}
-
-function positive(value) {
-  return Number.isSafeInteger(value) && value > 0;
-}
 
 // Discard only the launcher, build path and per-run capture paths. Keep every generation setting, in order.
-export function commandSettings(args, backend, required) {
+export function commandSettings(args, backend, required, manifest) {
   requireValue(Array.isArray(args) && args.every(arg => typeof arg === 'string'), 'CLI argument array');
   const verbs = {tsv: ['text'], png: ['image'], wav: ['speak', 'music', 'live-music']};
   const commands = verbs[required.split('.').at(-1).toLowerCase()];
@@ -37,6 +22,10 @@ export function commandSettings(args, backend, required) {
     const arg = args[i];
     if (['--set', '--profile', '--settings-file'].includes(arg)) {
       requireValue(label(args[i + 1]), 'value for ' + arg);
+      if (arg === '--settings-file') {
+        requireValue(args[i + 1] === manifest?.settingsFile && matches(manifest.settingsSha256, digest),
+          'CLI settings file in the capture manifest');
+      }
       knobs.push(arg, args[++i]);
     } else {
       command.push(arg);
@@ -96,7 +85,13 @@ export function measuredCount(required, summary) {
 
 export function validateReceipt(receipt, pr) {
   requireValue(pr?.state === 'open' && pr.base?.ref === 'main', 'open PR targeting main');
-  requireValue(receipt?.version === 1 && label(receipt.evidence), 'receipt version or evidence location');
+  requireValue(receipt?.version === 2 && label(receipt.evidence), 'receipt version or evidence location');
+  const coverage = receipt.coverage;
+  requireValue(label(coverage?.exercise) && label(coverage.limits) && label(coverage.policy)
+    && matches(coverage.proofSha256, digest), 'affected behavior, limits and proof');
+  const paths = coverage.paths;
+  requireValue(Array.isArray(paths) && paths.length > 0 && paths.every(label) && new Set(paths).size === paths.length,
+    'affected paths');
   requireValue(matches(receipt.baseline, commit) && matches(receipt.candidate, commit)
     && receipt.baseline !== receipt.candidate && receipt.baseline === pr.base.sha && receipt.candidate === pr.head?.sha, 'PR commits');
   requireValue(matches(receipt.modelSha256, digest) && matches(receipt.inputsSha256, digest), 'checkpoint or input digest');
@@ -104,13 +99,15 @@ export function validateReceipt(receipt, pr) {
     'required output');
   requireValue(Array.isArray(receipt.pairs) && receipt.pairs.length >= 2 && receipt.pairs.length <= 16, 'pair count');
 
+  const runner = coverage.policy !== 'cli-exact';
   let lastTime = 0n;
   let reference;
   const seen = new Set();
+  const builds = new Map();
   const text = receipt.required.toLowerCase().endsWith('.tsv');
   let freeCandidate = false;
   for (const pair of receipt.pairs) {
-    const count = measuredCount(receipt.required, pair?.summary);
+    const count = runner ? undefined : measuredCount(receipt.required, pair?.summary);
     for (const name of ['baseline', 'candidate']) {
       const arm = pair[name];
       requireValue(arm?.commit === receipt[name] && arm.modelSha256 === receipt.modelSha256 && arm.inputsSha256 === receipt.inputsSha256,
@@ -121,7 +118,10 @@ export function validateReceipt(receipt, pr) {
       requireValue(matches(arm.commandSha256, digest) && matches(arm.commandSettingsSha256, digest), 'command or CLI settings');
       requireValue(matches(arm.outputSha256, digest) && matches(arm.manifestSha256, digest), 'output or manifest digest');
       requireValue(positive(arm.generatedBytes) && matches(arm.generatedSha256, digest), 'generated output');
-      if (text) {
+      let comparison;
+      if (runner) {
+        comparison = runnerIdentity(receipt, pair, name, builds, seen);
+      } else if (text) {
         requireValue(arm.outputSha256 !== arm.generatedSha256, 'distinct decoded reply');
         requireValue(arm.decode === 'free' || (name === 'candidate' && arm.decode === 'teacher'), 'text decode mode');
         if (name === 'candidate' && arm.decode === 'free') freeCandidate = true;
@@ -137,12 +137,27 @@ export function validateReceipt(receipt, pr) {
       lastTime = time;
       // Exact mode also requires repeatability across pairs of this same workload.
       const identity = JSON.stringify([arm.backend, arm.backendKind, arm.device, arm.settingsSha256, arm.outputSha256, count,
-        arm.generatedBytes, arm.generatedSha256, arm.commandSettingsSha256]);
+        arm.generatedBytes, arm.generatedSha256, arm.commandSettingsSha256, comparison]);
       reference ??= identity;
       requireValue(identity === reference, 'repeatable output, counts, settings and device');
     }
   }
   requireValue(!text || freeCandidate, 'independent candidate generation');
+}
+
+// A PR can touch multiple devices or endpoints. Check all workloads in a single review, never overwrite one with another.
+export function workloads(data) {
+  const entries = Array.isArray(data) ? data : [data];
+  requireValue(entries.length > 0 && entries.length <= 8, 'workload count');
+  return entries;
+}
+
+function validateCoverage(data, pr) {
+  const entries = workloads(data);
+  for (const receipt of entries) validateReceipt(receipt, pr);
+  const paths = new Set(entries.flatMap(receipt => receipt.coverage.paths));
+  requireValue(Array.isArray(pr.files) && pr.files.length === paths.size && pr.files.every(path => paths.delete(path)),
+    'coverage of all changed files');
 }
 
 export const context = 'generation-evidence-reviewed';
@@ -166,13 +181,13 @@ export function review(pr, reviewed, json, current, publish, save) {
     requireValue(reviewed === 'true', 'explicit maintainer output review');
     requireValue(typeof json === 'string' && Buffer.byteLength(json) <= 48000, 'bounded receipt');
     const receipt = JSON.parse(json);
-    validateReceipt(receipt, pr);
+    for (const entry of workloads(receipt)) validateReceipt(entry, pr);
     save(receipt);
     // Validate again before posting. In particular, a later push must never inherit a successful status.
-    validateReceipt(receipt, current());
-    publish(head, 'success', reviewedAgainst(receipt.baseline));
+    validateCoverage(receipt, current());
+    publish(head, 'success', reviewedAgainst(pr.base.sha));
     // A main push can invalidate the old review during the status POST. Never leave that late success in place.
-    validateReceipt(receipt, current());
+    validateCoverage(receipt, current());
   } catch (error) {
     publish(head, 'failure', 'Generation evidence is missing, stale or invalid');
     throw error;

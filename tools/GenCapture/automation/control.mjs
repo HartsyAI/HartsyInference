@@ -2,7 +2,7 @@
 import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {appendFileSync, readFileSync, writeFileSync} from 'node:fs';
-import {context, needsReview, review, withLiveBase} from './receipt.mjs';
+import {context, needsReview, review, withLiveBase, workloads} from './receipt.mjs';
 
 const repository = 'HartsyAI/HartsyInference';
 const {GITHUB_REPOSITORY, GITHUB_REF, GITHUB_EVENT_NAME, GITHUB_EVENT_PATH, GITHUB_RUN_ID, GITHUB_STEP_SUMMARY} = process.env;
@@ -19,9 +19,14 @@ function publish(sha, state, description) {
     JSON.stringify({context, state, description, target_url: url}));
 }
 
-function pull(number) {
+function pull(number, withFiles = false) {
   if (!/^[1-9]\d*$/.test(String(number))) throw new Error('Invalid PR number.');
   const pr = api('/pulls/' + number);
+  if (withFiles) {
+    const names = gh([root + '/pulls/' + number + '/files?per_page=100', '--paginate', '--jq', '.[].filename | @json']);
+    pr.files = names.trim().split(/\r?\n/).map(name => JSON.parse(name));
+    if (pr.files.length !== pr.changed_files) throw new Error('Incomplete changed file list.');
+  }
   return withLiveBase(pr, api('/git/ref/heads/main').object.sha);
 }
 
@@ -32,14 +37,17 @@ function invalidate(pr) {
   if (needsReview(latest, pr.base.sha)) publish(sha, 'pending', 'Awaiting matched generations and output review');
 }
 
-function record(receipt) {
-  const json = JSON.stringify(receipt);
+function record(data) {
+  const json = JSON.stringify(data);
   const hash = createHash('sha256').update(json).digest('hex');
   if (readFileSync('generation-receipt.json', 'utf8') !== json) throw new Error('Archived receipt mismatch.');
+  const entries = workloads(data);
   appendFileSync(GITHUB_STEP_SUMMARY, [
-    '## Generation review', '', 'Baseline ' + receipt.baseline, '', 'Candidate ' + receipt.candidate,
-    '', 'Checkpoint SHA-256 ' + receipt.modelSha256, '', 'Inputs SHA-256 ' + receipt.inputsSha256,
-    '', 'Receipt SHA-256 ' + hash, '', ...receipt.pairs.map((pair, i) => '- Pair ' + (i + 1) + ' — ' + pair.summary),
+    '## Generation review', '', 'Baseline ' + entries[0].baseline, '', 'Candidate ' + entries[0].candidate,
+    '', 'Receipt SHA-256 ' + hash,
+    ...entries.flatMap(receipt => ['', '### ' + receipt.coverage.policy, '', 'Checkpoint SHA-256 ' + receipt.modelSha256,
+      '', 'Inputs SHA-256 ' + receipt.inputsSha256, '', 'Affected path evidence SHA-256 ' + receipt.coverage.proofSha256,
+      '', ...receipt.pairs.map((pair, i) => '- Pair ' + (i + 1) + ' — ' + pair.summary)]),
   ].join('\n') + '\n');
 }
 
@@ -61,7 +69,7 @@ switch (GITHUB_EVENT_NAME) {
       if (Buffer.byteLength(event.inputs.receipt) > 48000) throw new Error('Oversized receipt.');
       writeFileSync('generation-receipt.json', JSON.stringify(JSON.parse(event.inputs.receipt)), {flag: 'wx'});
     } else {
-      review(current(), event.inputs.outputs_reviewed, event.inputs.receipt, current, publish, record);
+      review(current(), event.inputs.outputs_reviewed, event.inputs.receipt, () => pull(event.inputs.pr, true), publish, record);
     }
     break;
   }

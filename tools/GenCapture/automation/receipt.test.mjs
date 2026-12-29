@@ -3,7 +3,7 @@ import test from 'node:test';
 import {commandSettings, context, measuredCount, needsReview, review, validateReceipt, withLiveBase} from './receipt.mjs';
 
 const baseline = 'a'.repeat(40), candidate = 'b'.repeat(40);
-const pr = {state: 'open', base: {ref: 'main', sha: baseline}, head: {sha: candidate}};
+const pr = {state: 'open', base: {ref: 'main', sha: baseline}, head: {sha: candidate}, files: ['path.cs']};
 const summary = '7 tokens, forced-id mismatches 0, top-id mismatches 0, max |Δlogprob| 0.00E+000 (tol 0.0E+000)';
 
 function fixture() {
@@ -17,7 +17,10 @@ function fixture() {
     wallMs: 12, peakRamBytes: 100, peakVramBytes: null,
   });
   const pair = n => ({baseline: arm(baseline, n), candidate: arm(candidate, n + 1), summary});
-  return {version: 1, baseline, candidate, required: 'text.tsv', evidence: 'bench/run', modelSha256, inputsSha256, pairs: [pair(1), pair(3)]};
+  const coverage = {paths: [...pr.files], policy: 'cli-exact', exercise: 'Generate scored text', limits: 'CPU only',
+    proofSha256: '9'.repeat(64)};
+  return {version: 2, baseline, candidate, required: 'text.tsv', evidence: 'bench/run', coverage, modelSha256, inputsSha256,
+    pairs: [pair(1), pair(3)]};
 }
 
 test('the command records settings independently of build and output paths', () => {
@@ -44,7 +47,10 @@ test('global knobs are recorded in order on either side of the CLI command', () 
   const launcher = ['dotnet', 'HartsyInference.Cli.dll'];
   const command = ['text', 'hello', '--backend', 'cpu', '--scores-out', 'text.tsv'];
   const knobs = ['--profile', 'image', '--settings-file', 'settings.json', '--set', 'threads=2', '--set', 'threads=3'];
-  const parse = args => commandSettings([...launcher, ...args], 'cpu', 'text.tsv').settings;
+  const parse = args => commandSettings([...launcher, ...args], 'cpu', 'text.tsv',
+    {settingsFile: args[args.indexOf('--settings-file') + 1], settingsSha256: '9'.repeat(64)}).settings;
+  for (const manifest of [{settingsFile: 'settings.json', settingsSha256: null}, {settingsFile: 'other', settingsSha256: '9'.repeat(64)}])
+    assert.throws(() => commandSettings([...knobs, ...command], 'cpu', 'text.tsv', manifest), /settings file/);
   const expected = parse([...knobs, ...command]);
   assert.deepEqual(expected, parse([...command, ...knobs]));
   assert.deepEqual(expected, parse([...knobs.slice(0, 4), ...command, ...knobs.slice(4)]));
@@ -176,6 +182,29 @@ test('review binds success to the exact head and invalidates on a baseline advan
   assert.equal(needsReview(statuses[1], baseline), false);
   assert.equal(needsReview(statuses[1], 'c'.repeat(40)), true);
   assert.equal(needsReview(undefined, baseline), true);
+});
+
+test('a receipt must cover every changed path and explain the workload and limits', () => {
+  for (const change of [{paths: []}, {paths: ['other.cs']}, {paths: ['path.cs', 'path.cs']}, {paths: [...pr.files, 'other.cs']},
+    {exercise: '  '}, {limits: null}, {policy: 'custom'}, {proofSha256: ''}]) {
+    const receipt = fixture();
+    Object.assign(receipt.coverage, change);
+    const states = [];
+    assert.throws(() => review(pr, 'true', JSON.stringify(receipt), () => pr, (_, state) => states.push(state), () => {}));
+    assert.deepEqual(states, ['pending', 'failure']);
+  }
+});
+
+test('multiple workloads must cover the whole change and all pass together', () => {
+  const a = fixture(), b = fixture();
+  b.coverage.paths = ['other.cs'];
+  const check = entries => review(pr, 'true', JSON.stringify(entries), () => ({...pr, files: ['other.cs', 'path.cs']}),
+    () => {}, () => {});
+  check([a, b]);
+  assert.throws(() => check(a), /coverage/);
+  assert.throws(() => check([]), /workload/);
+  b.pairs.pop();
+  assert.throws(() => check([a, b]), /pair count/);
 });
 
 test('failed or stale reviews cannot post success', () => {

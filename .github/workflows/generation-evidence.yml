@@ -14,7 +14,7 @@ on:
         description: JSON produced locally by GenCapture automation
         required: true
       outputs_reviewed:
-        description: I checked the real weights, commands, numerical comparisons, output quality and resource measurements
+        description: I verified all affected paths, limits, real weights, commands, numerical results, output quality and resource measurements
         type: boolean
         default: false
         required: true
@@ -37,7 +37,7 @@ jobs:
           ref: refs/heads/main
           persist-credentials: false
           sparse-checkout: tools/GenCapture/automation
-      - run: node --test tools/GenCapture/automation/receipt.test.mjs
+      - run: node --test tools/GenCapture/automation/receipt.test.mjs tools/GenCapture/automation/runner.test.mjs
       - name: Prepare the receipt for archival
         if: github.event_name == 'workflow_dispatch'
         env:
