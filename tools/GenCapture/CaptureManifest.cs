@@ -31,6 +31,9 @@ internal sealed record CaptureManifest
     {
         string dir = opts["dir"];
         string selector = opts.GetValueOrDefault("backend", "auto");
+        // CPU backend creation need not resolve any knob. Load the same settings file as a fresh CLI process.
+        KnobFile.Reload();
+        string? settings = KnobFile.LoadedFrom;
         string kind = BackendFactory.Resolve(selector);
         string device;
         using (IBackend backend = BackendFactory.Create(selector))
@@ -45,8 +48,8 @@ internal sealed record CaptureManifest
             Backend = selector,
             BackendKind = kind,
             Device = device,
-            SettingsFile = KnobFile.LoadedFrom,
-            SettingsSha256 = KnobFile.LoadedFrom is string path ? Hash(path) : null,
+            SettingsFile = settings,
+            SettingsSha256 = settings is null ? null : Hash(settings),
             Note = opts.GetValueOrDefault("note"),
             ModelSha256 = InputHash(opts, "model"),
             InputsSha256 = InputHash(opts, "inputs"),

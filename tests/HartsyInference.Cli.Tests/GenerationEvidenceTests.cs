@@ -1,5 +1,6 @@
 using System.Text;
 using HartsyInference.Audio.Io;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.Tests.Shared;
@@ -8,7 +9,12 @@ using Capture = HartsyInference.GenCapture.Program;
 
 namespace HartsyInference.Cli.Tests;
 
+/// <summary>Manifest commands reload the process-wide settings file.</summary>
+[CollectionDefinition("GenerationCaptures", DisableParallelization = true)]
+public sealed class GenerationCaptureCollection;
+
 /// <summary>Runs the generation evidence commands against tiny local captures.</summary>
+[Collection("GenerationCaptures")]
 public sealed class GenerationEvidenceTests : IDisposable
 {
     private const string Header = "index\ttoken_id\tlogprob\ttop_id\ttop_logprob\n";
@@ -29,6 +35,30 @@ public sealed class GenerationEvidenceTests : IDisposable
         _inputs = Path.Combine(_root, "request");
         File.WriteAllText(_model, "checkpoint");
         File.WriteAllText(_inputs, "prompt, seed 1");
+    }
+
+    [Fact]
+    public void CpuManifestReadsSettingsBeforeRecordingEachCapture()
+    {
+        string? previous = KnobFile.ExplicitPath;
+        try
+        {
+            string settings = Path.Combine(_root, "settings.json");
+            KnobFile.ExplicitPath = settings;
+            File.WriteAllText(settings, """{"settings":{"numerics.cpuThreads":1}}""");
+            Pair("text.tsv", Encoding.UTF8.GetBytes(Scores));
+            Assert.Equal(0, Compare("text.tsv"));
+            Assert.Contains(HartsyInference.GenCapture.CaptureManifest.Hash(settings),
+                File.ReadAllText(Path.Combine(_baseline, "manifest.json")));
+            File.WriteAllText(settings, """{"settings":{"numerics.cpuThreads":2}}""");
+            Record(_candidate, CandidateCommit);
+            Assert.NotEqual(0, Compare("text.tsv"));
+        }
+        finally
+        {
+            KnobFile.ExplicitPath = previous;
+            KnobFile.Reload();
+        }
     }
 
     [Fact]
