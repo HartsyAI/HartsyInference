@@ -148,7 +148,7 @@ static (bool, string) CompareRawF32(string b, string c, double maxAbs, double ma
 {
     byte[] bb = File.ReadAllBytes(b), cb = File.ReadAllBytes(c);
     if (bb.Length != cb.Length) return (false, $"length {cb.Length} vs {bb.Length} bytes");
-    if (bb.Length % 4 != 0) return (bb.AsSpan().SequenceEqual(cb), "not a multiple of 4 bytes; compared as bytes");
+    if (bb.Length == 0 || bb.Length % sizeof(float) != 0) return (false, $"invalid F32 payload of {bb.Length} bytes");
     (double a, double r, string? bad) = Diff(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(bb), System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(cb));
     if (bad is not null) return (false, bad);
     bool pass = a <= maxAbs || r <= maxRel;
@@ -163,9 +163,7 @@ static (double, double, string?) Diff(ReadOnlySpan<float> e, ReadOnlySpan<float>
         float ev = e[i], av = a[i];
         if (!float.IsFinite(av) || !float.IsFinite(ev))
         {
-            if (float.IsNaN(ev) && float.IsNaN(av)) continue;
-            if (ev == av) continue;
-            return (double.NaN, double.NaN, $"non-finite mismatch at [{i}]: {av} vs {ev}");
+            return (double.NaN, double.NaN, $"non-finite value at [{i}]: {av} vs {ev}");
         }
         double d = Math.Abs((double)av - ev);
         maxAbs = Math.Max(maxAbs, d);
@@ -192,6 +190,7 @@ static (bool, string) ComparePng(string b, string c, int levels)
 static (bool, string) CompareWav(string b, string c, int lsb)
 {
     WavFile.DecodedAudio ab = WavFile.Read(b), ac = WavFile.Read(c);
+    if (ab.Length == 0 || ab.Channels.Length == 0) return (false, "no audio samples");
     if (ab.SampleRate != ac.SampleRate || ab.Channels.Length != ac.Channels.Length || ab.Length != ac.Length)
         return (false, $"format {ac.SampleRate}Hz x{ac.Channels.Length} {ac.Length} samples vs {ab.SampleRate}Hz x{ab.Channels.Length} {ab.Length}");
     double worst = 0;
@@ -204,22 +203,34 @@ static (bool, string) CompareWav(string b, string c, int lsb)
 static (bool, string) CompareScores(string b, string c, double tol)
 {
     string[] lb = File.ReadAllLines(b), lc = File.ReadAllLines(c);
-    if (lb.Length == 0 || !lb[0].StartsWith("index\ttoken_id", StringComparison.Ordinal)) return CompareHash(b, c);
+    const string header = "index\ttoken_id\tlogprob\ttop_id\ttop_logprob";
+    if (lb.Length < 2 || lc.Length < 2) return (false, "no token scores");
+    if (lb[0] != header || lc[0] != header) return (false, "expected a --scores-out TSV in both captures");
     if (lb.Length != lc.Length) return (false, $"{lc.Length - 1} rows vs {lb.Length - 1}");
     int idMismatch = 0, topMismatch = 0; double worst = 0;
     for (int i = 1; i < lb.Length; i++)
     {
-        string[] fb = lb[i].Split('\t'), fc = lc[i].Split('\t');
-        if (fb.Length < 5 || fc.Length < 5) return (false, $"row {i} malformed");
-        if (fb[1] != fc[1]) idMismatch++;
-        if (fb[3] != fc[3]) topMismatch++;
-        // Column 2 is the forced token's log-probability, column 4 the top token's: both are under the tolerance.
-        double forced = Math.Abs(double.Parse(fb[2], CultureInfo.InvariantCulture) - double.Parse(fc[2], CultureInfo.InvariantCulture));
-        double top = Math.Abs(double.Parse(fb[4], CultureInfo.InvariantCulture) - double.Parse(fc[4], CultureInfo.InvariantCulture));
-        worst = Math.Max(worst, Math.Max(forced, top));
+        if (!ReadScore(lb[i], i - 1, out int id, out int top, out double score, out double best)
+            || !ReadScore(lc[i], i - 1, out int actualId, out int actualTop, out double actualScore, out double actualBest))
+            return (false, $"row {i} malformed or non-finite");
+        if (id != actualId) idMismatch++;
+        if (top != actualTop) topMismatch++;
+        worst = Math.Max(worst, Math.Max(Math.Abs(score - actualScore), Math.Abs(best - actualBest)));
     }
     bool pass = idMismatch == 0 && topMismatch == 0 && worst <= tol;
     return (pass, $"{lb.Length - 1} tokens, forced-id mismatches {idMismatch}, top-id mismatches {topMismatch}, max |Δlogprob| {worst:E2} (tol {tol:E1})");
+}
+
+static bool ReadScore(string row, int index, out int id, out int top, out double score, out double best)
+{
+    id = top = 0;
+    score = best = 0;
+    string[] fields = row.Split('\t');
+    return fields.Length == 5 && fields[0] == index.ToString(CultureInfo.InvariantCulture)
+        && int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out id)
+        && int.TryParse(fields[3], NumberStyles.None, CultureInfo.InvariantCulture, out top)
+        && double.TryParse(fields[2], NumberStyles.Float, CultureInfo.InvariantCulture, out score) && double.IsFinite(score)
+        && double.TryParse(fields[4], NumberStyles.Float, CultureInfo.InvariantCulture, out best) && double.IsFinite(best);
 }
 
 static (bool, string) CompareHash(string b, string c)
