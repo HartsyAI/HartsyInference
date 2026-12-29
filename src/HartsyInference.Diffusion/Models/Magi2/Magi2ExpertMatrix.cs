@@ -83,7 +83,8 @@ internal sealed class Magi2ExpertMatrix
         using Tensor relative = _source.ReadCopy(_relative, row * groups, new TensorShape(rows, groups));
         using Tensor channel = _source.ReadCopy(_channel!, row * sizeof(float), new TensorShape(rows));
         using Tensor codebook = _source.ReadTensor(_codebook!);
-        return W4A8ConvRotCodec.DequantToBf16(packed, relative, channel, codebook, null, ScaleGroup, RotationGroup);
+        return W4A8ConvRotCodec.DequantToBf16(packed, relative, channel, codebook, null,
+            ScaleGroup, RotationGroup, roundToNearestEven: true);
     }
 
     /// <summary>Compute the relative offset in the head-major expert bank.</summary>

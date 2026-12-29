@@ -2,6 +2,25 @@
 
 [Parity index and scope](../PARITY_VERIFICATION.md)
 
+## MAGI-2 W4A8 expert decode
+
+2026-12-29, CPU. [Checkpoint and layouts](../../Research/MAGI_2_ARCHITECTURE.md#expert-storage).
+Read only the header and the two projections and companions for layer 2, head 15, expert 255
+from the pinned single-file W4A8 checkpoint via HTTP ranges at original offsets.
+The comparison covers individual BF16 matrices, excluding routing, inference and generation.
+
+| Projection | Values | Max absolute error | Relative L2 |
+| --- | ---: | ---: | ---: |
+| Gate and up | 2,097,152 | 0.000244141 | 1.674e-5 |
+| Down | 1,048,576 | 0.000061036 | 6.320e-6 |
+
+The PyTorch 2.6.0 CPU reference multiplies the INT8 grid by a dense 256-wide rotation before scaling.
+The engine scales before the radix-4 butterflies. Truncating to BF16 gave 0.00405 relative L2 on gate/up.
+Rounding to nearest even passed both original bounds (max absolute 0.001 and relative L2 0.0001).
+To reproduce, run [magi2_expert.py](../../../tests/python-reference/magi2_expert.py) with the
+checkpoint and a fresh output path. Set MAGI2_W4A8 and MAGI2_REFERENCE to those files and run
+Magi2ExpertParityTests with HARTSY_REQUIRE_REAL_WEIGHTS=1.
+
 ## PixRenderer streaming
 
 partial

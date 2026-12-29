@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Numerics;
 
 namespace HartsyInference.Core.Tensors;
@@ -48,7 +49,12 @@ public static unsafe class W4A8ConvRotCodec
     /// <summary>Decodes a W4A8/W6A8 weight to dense BF16 <c>[N, K]</c>.</summary>
     /// <param name="convRotGroupSize">0 for a weight quantized without rotation.</param>
     public static Tensor DequantToBf16(Tensor weight, Tensor sRel, Tensor sChannel, Tensor? codebook, Tensor? correction,
-        int groupSize, int convRotGroupSize)
+        int groupSize, int convRotGroupSize) =>
+        DequantToBf16(weight, sRel, sChannel, codebook, correction, groupSize, convRotGroupSize, roundToNearestEven: false);
+
+    /// <summary>Decode with explicit BF16 rounding. Existing checkpoint conversions use truncation.</summary>
+    public static Tensor DequantToBf16(Tensor weight, Tensor sRel, Tensor sChannel, Tensor? codebook, Tensor? correction,
+        int groupSize, int convRotGroupSize, bool roundToNearestEven)
     {
         ArgumentNullException.ThrowIfNull(sChannel);
         using Tensor grid = DecodeToInt8(weight, sRel, codebook, groupSize);
@@ -81,7 +87,20 @@ public static unsafe class W4A8ConvRotCodec
             if (convRotGroupSize > 0)
                 Int8ConvRotCodec.ApplyRotationInPlace(outRow, convRotGroupSize);
         }
-        return dense.CastTo(DType.BF16);
+        if (!roundToNearestEven)
+            return dense.CastTo(DType.BF16);
+
+        Tensor rounded = new(dense.Shape, DType.BF16);
+        try
+        {
+            IBackend.CastToBf16Reference(rounded, dense);
+            return rounded;
+        }
+        catch
+        {
+            rounded.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Decodes the packed codes to the INT8 grid the format multiplies on, <c>q = clamp(round(level·s_rel), −127, 127)</c>,

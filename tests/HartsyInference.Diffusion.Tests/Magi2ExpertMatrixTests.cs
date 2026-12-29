@@ -95,7 +95,7 @@ public sealed class Magi2ExpertMatrixTests
             codes.AsSpan<byte>()[^1] = 0x10;
             relative.AsSpan<byte>()[^32] = 0x38;
             relative.AsSpan<byte>()[^1] = 0x40;
-            channel.AsSpan<float>()[^2] = 2;
+            channel.AsSpan<float>()[^2] = 2.012f;
             channel.AsSpan<float>()[^1] = 3;
             SafeTensorsWriter.Save(path, new Dictionary<string, Tensor>
             {
@@ -119,8 +119,8 @@ public sealed class Magi2ExpertMatrixTests
             Assert.Equal(new TensorShape(2, 256), result.Shape);
             using Tensor floats = result.CastTo(DType.F32);
             ReadOnlySpan<float> values = floats.AsReadOnlySpan<float>();
-            Assert.Equal(1f, values[0]);
-            Assert.Equal(-1f, values[3]);
+            Assert.Equal(1.0078125f, values[0]);
+            Assert.Equal(-1.0078125f, values[3]);
             Assert.Equal(3f, values[256]);
             Assert.Equal(-3f, values[257]);
             Assert.Equal(0, source.MappedShardCount);
