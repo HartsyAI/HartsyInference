@@ -150,6 +150,7 @@ public sealed class TextGenerationPipeline
         {
             bool stopped;
             int next;
+            Span<float> scoreScratch;
             // Logits for the LAST prompt position only: sampling reads a single row (see GenericTransformerModel.Prefill).
             // reusedLen is always < promptIds.Length (AcquireCache clamps it), so this chunk is never empty.
             Tensor ProjectLast(Tensor hidden) => interruptible?.ProjectLogits(hidden, 1, ct) ?? _model!.ProjectLogits(hidden, 1);
@@ -157,7 +158,9 @@ public sealed class TextGenerationPipeline
             using (Tensor logits = ProjectLast(hidden))
             {
                 Span<float> lastRow = LastRow(logits, 1, vocab);
-                next = NextToken(lastRow, sampler, generated, forced, 0, scores);
+                // Only sampled scores need to preserve a raw row. Allocate after prefill and reuse it for this reply.
+                scoreScratch = scores is not null && forced is null ? new float[vocab] : default;
+                next = NextToken(lastRow, sampler, generated, forced, 0, scores, scoreScratch);
             }
             firstPrefillDone = true;
             prefillMs = clock.Elapsed.TotalMilliseconds;
@@ -239,7 +242,7 @@ public sealed class TextGenerationPipeline
                     Span<float> row = LastRow(logits, 1, vocab);
                     // The last forced token is committed like any other, but nothing follows it to score.
                     if (forced is not null && step + 1 == forced.Count) continue;
-                    next = NextToken(row, sampler, generated, forced, step + 1, scores);
+                    next = NextToken(row, sampler, generated, forced, step + 1, scores, scoreScratch);
                 }
             }
 
@@ -457,7 +460,7 @@ public sealed class TextGenerationPipeline
     /// <summary>The next completion token: the forced id at <paramref name="index"/>, else the sampler's pick. With
     /// <paramref name="scores"/> it also records that token's log-probability and the top token's from the raw row.</summary>
     private static int NextToken(Span<float> row, SamplerChain sampler, List<int> generated, IReadOnlyList<int>? forced, int index,
-        List<TokenScore>? scores)
+        List<TokenScore>? scores, Span<float> scoreScratch)
     {
         if (scores is null) return forced is null ? sampler.Next(row, generated) : forced[index];
         int top = 0;
@@ -476,10 +479,10 @@ public sealed class TextGenerationPipeline
         }
         else
         {
-            // The sampler rewrites the row in place, so the raw logits are copied first.
-            float[] raw = row.ToArray();
+            // The sampler rewrites the row in place. Score the selected token under its original logit.
+            row.CopyTo(scoreScratch);
             next = sampler.Next(row, generated);
-            picked = raw[next];
+            picked = scoreScratch[next];
         }
         scores.Add(new TokenScore(next, (float)(picked - logSumExp), top, (float)(max - logSumExp)));
         return next;

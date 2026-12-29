@@ -3,8 +3,8 @@
 [Legend](MODEL_STATUS.md) · [Catalog](../SUPPORTED_MODELS.md) · [Evidence](Parity/World.md)
 
 `WorldService` loads Oasis, DIAMOND and the two SANA-WM variants. Matrix-Game 2/3 and
-Hunyuan-GameCraft stop before generation. For Cosmos-Predict1 see [video](MODEL_STATUS_VIDEO.md#cosmos-predict1-v2w).
-Component results below leave catalog validation pending.
+Hunyuan-GameCraft are structural. The planner refuses these sessions before queueing or loading weights.
+For Cosmos-Predict1 see [video](MODEL_STATUS_VIDEO.md#cosmos-predict1-v2w).
 
 ### Oasis-500m
 

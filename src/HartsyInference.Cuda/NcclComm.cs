@@ -223,24 +223,33 @@ public sealed class NcclComm : ICollectiveComm
         {
             // A nonblocking GroupEnd can return before kernels have been enqueued. No CUDA
             // stream calls are safe until every communicator reports successful submission.
-            int pending = -1;
+            int pending = -1, count = 0;
             for (int i = 0; i < ranks; i++)
             {
                 int status = readStatus(i);
-                if (status == NcclApi.InProgress) pending = i;
+                if (status == NcclApi.InProgress)
+                {
+                    pending = i;
+                    count++;
+                }
                 else CheckStatus(status, operation);
             }
-            if (pending < 0 && streamComplete is not null)
+            bool submitting = pending >= 0;
+            if (!submitting && streamComplete is not null)
             {
                 for (int i = 0; i < ranks; i++)
                 {
-                    if (!streamComplete(i)) pending = i;
+                    if (streamComplete(i)) continue;
+                    pending = i;
+                    count++;
                 }
             }
             if (pending < 0) return;
             if (Stopwatch.GetElapsedTime(start) >= timeout)
             {
-                throw new TimeoutException($"NCCL {operation} timed out after {timeout.TotalSeconds:g} s waiting for rank {pending}.");
+                string phase = submitting ? "NCCL submission" : "CUDA stream completion";
+                throw new TimeoutException($"NCCL {operation} timed out after {timeout.TotalSeconds:g} s waiting for {phase}. "
+                    + $"{count}/{ranks} ranks pending, including rank {pending}.");
             }
             wait.SpinOnce();
         }

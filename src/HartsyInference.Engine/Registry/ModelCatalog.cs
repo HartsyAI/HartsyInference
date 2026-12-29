@@ -3979,9 +3979,9 @@ public static class ModelCatalog
             HairDeck(),
 
             // Interactive / world models
-            E("hunyuan-gamecraft", act, "Hunyuan-GameCraft 1.0", "HunyuanVideo MM-DiT", vp),
-            E("matrix-game-3", act, "Matrix-Game 3.0", "5B (+28B MoE) memory-augmented", vp),
-            E("matrix-game-2", act, "Matrix-Game 2.0", "Wan2.1-lineage 1.8B", vp),
+            E("hunyuan-gamecraft", act, "Hunyuan-GameCraft 1.0", "HunyuanVideo MM-DiT", st),
+            E("matrix-game-3", act, "Matrix-Game 3.0", "5B (+28B MoE) memory-augmented", st),
+            E("matrix-game-2", act, "Matrix-Game 2.0", "Wan2.1-lineage 1.8B", st),
             E("oasis", act, "Oasis-500m", "axial-attention DiT", vp, cli: true) with { World = OasisWorld },
             E("diamond", act, "DIAMOND (Atari-100k)", "EDM diffusion U-Net", vp, cli: true) with { World = DiamondWorld },
             E("sana-wm", act, "SANA-WM (stage 1)", "2.6B GDN/softmax camera DiT + LTX-2 VAE", vp, cli: true)

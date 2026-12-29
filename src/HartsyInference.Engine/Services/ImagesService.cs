@@ -38,6 +38,7 @@ public sealed class ImagesService : IImagesService
         request = ResolveAutoInitMode(request, supported);
         if (request.Memory is not null || _engine.MemoryPolicy is not null)
         {
+            using InferenceEngine.RecipeOperation validation = _engine.BeginRecipeOperation();
             _engine.ResolvePrimaryMemory(request.Memory);
             request = request with { Vram = RecipeMemoryAdmission.Overrides(_engine.MemoryPolicy, request.Memory, request.Vram) };
         }
@@ -49,6 +50,9 @@ public sealed class ImagesService : IImagesService
         return Task.Run(
             () =>
             {
+                using InferenceEngine.RecipeOperation opening = _engine.BeginRecipeOperation();
+                // A switch may have completed since the caller's synchronous validation.
+                if (request.Memory is not null || _engine.MemoryPolicy is not null) _engine.ResolvePrimaryMemory(request.Memory);
                 // A generic-refiner request keeps the refiner checkpoint cached across generations too — see
                 // EvictOtherCheckpointPipelines' alsoKeepPath doc for the ping-pong this prevents.
                 // In force for the whole generation, including the refiner and segment passes nested below, so a
@@ -259,19 +263,5 @@ public sealed class ImagesService : IImagesService
         {
             throw new NotSupportedException(violation);
         }
-    }
-
-    /// <summary>A pipeline lease that can be given back before the generation block ends, once and safely twice.</summary>
-    private sealed class ReleasableLease(IDisposable inner) : IDisposable
-    {
-        private int _released;
-
-        public void Release()
-        {
-            if (Interlocked.Exchange(ref _released, 1) == 0)
-                inner.Dispose();
-        }
-
-        public void Dispose() => Release();
     }
 }

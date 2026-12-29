@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
@@ -45,6 +46,39 @@ public sealed class TextSchedulerAdmissionTests
             TextRequest warm = TextService.ResolveMemory(Ordinary with { MaxTokens = 16384, Memory = new() }, budget, "cuda:0");
             Assert.False(TextService.ScheduledRouteAllowed(cold, false));
             Assert.False(TextService.ScheduledRouteAllowed(warm, false));
+        }
+    }
+
+    [Fact]
+    public async Task CancellingAReplacementReleasesTheSlotWhileTheOriginalLeaseIsStillActive()
+    {
+        using InferenceEngine engine = new("cpu");
+        TextService service = (TextService)engine.Text;
+        TextDeviceSlot slot = service.EnsureSlot("cpu");
+        slot.LoadedPath = "serving.gguf";
+        slot.EnterLease();
+        try
+        {
+            using CancellationTokenSource cancel = new();
+            DeploymentRequest request = new()
+            {
+                DeploymentId = "replacement",
+                Device = "cpu",
+                Model = new ModelSpec { Requested = "other", LocalPath = "other.gguf", Modality = Modality.Text },
+            };
+            Task<DeploymentStatus> replacement = service.DeployAsync(request, cancel.Token);
+            Assert.Equal(0, slot.Lock.CurrentCount);
+            cancel.CancelAfter(TimeSpan.FromMilliseconds(100));
+            OperationCanceledException error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                replacement.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Equal(cancel.Token, error.CancellationToken);
+            Assert.Equal(1, slot.Lock.CurrentCount);
+            Assert.True(slot.HasLeases);
+            Assert.Equal("serving.gguf", slot.LoadedPath);
+        }
+        finally
+        {
+            slot.ExitLease();
         }
     }
 

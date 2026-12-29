@@ -65,6 +65,14 @@ public sealed class CpuTransformerAdmissionTests
         TextPlacement decode = Warm(request with { Temperature = 0.7 }, GiB);
         Assert.Equal("decode", decode.HostPeakPhase);
         Assert.Equal(3 * Row + MiB + vocabulary * sizeof(float) + sizeof(int), decode.CommitBytes);
+        // Sampled scores overlap the next layer's scratch. Teacher forcing reads the original row directly.
+        const long scoredDecode = 3 * Row + MiB + vocabulary * sizeof(float) + sizeof(int) + 2 * 16;
+        TextPlacement scoredWarm = Warm(scored, scoredDecode);
+        Assert.Equal("decode", scoredWarm.HostPeakPhase);
+        Assert.True(scoredWarm.Feasible, scoredWarm.Reason);
+        Assert.Equal(scoredDecode, scoredWarm.CommitBytes);
+        Assert.False(Warm(scored, scoredDecode - 1).Feasible);
+        Assert.Equal(3 * Row + MiB + sizeof(int) + 16, Warm(scored with { ForcedTokenIds = [1] }, GiB).CommitBytes);
     }
 
     [Fact]

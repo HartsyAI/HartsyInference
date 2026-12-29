@@ -4,6 +4,7 @@ using HartsyInference.Tests;
 using Xunit.Abstractions;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Generation;
@@ -280,6 +281,40 @@ public sealed class Hy4FlashTextPathTests(ITestOutputHelper output) : IDisposabl
         Temperature = 0,
         MaxTokens = 2,
     };
+
+    [Fact]
+    public async Task CancellationAtThePipelineGatePrecedesImageScoreValidationAndHonorsUnload()
+    {
+        using IDisposable knobs = KnobProfile.Create("pipeline-cancel").With(EngineKnobs.ContinuousBatching, true).Push();
+        using CancellationTokenSource cancel = new();
+        using InferenceEngine engine = new("cpu");
+        string dir = Synthetic();
+        ModelSpec spec = new() { Requested = dir, Modality = Modality.Text, LocalPath = dir };
+        TextRequest request = Prompt() with
+        {
+            Messages = [new TextMessage
+            {
+                Role = TextRole.User, Content = "Describe",
+                Images = [new ImageData { Width = 8, Height = 8, Rgb = new byte[192] }],
+            }],
+            ReturnTokenScores = true,
+            Memory = new MemoryPolicy { Retention = "unload" },
+        };
+        engine.PipelineGate = work =>
+        {
+            cancel.Cancel();
+            work();
+            return Task.CompletedTask;
+        };
+
+        OperationCanceledException error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            engine.Text.GenerateAsync(spec, request, cancel.Token));
+        Assert.Equal(cancel.Token, error.CancellationToken);
+        TextDeviceSlot slot = ((TextService)engine.Text).SlotFor("cpu")!;
+        Assert.Null(slot.LoadedPath);
+        Assert.Null(slot.HostReference);
+        Assert.Equal(1, slot.Lock.CurrentCount);
+    }
 
     [Fact]
     public async Task CancellationAfterLoadHonorsUnloadWithoutReleasingAnUnrelatedSlot()

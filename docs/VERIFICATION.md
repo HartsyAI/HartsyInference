@@ -11,6 +11,8 @@ hartsy-opparity list --op all
 hartsy-opparity record --op attention --backend cuda --fixtures /data/fixtures
 # On the final candidate
 hartsy-opparity check --op attention --backend cuda --fixtures /data/fixtures --require cuda
+# For device cases, also check the recorded inputs against the CPU implementation or case oracle
+hartsy-opparity check --op qkvdecode --backend cuda --fixtures /data/fixtures --also-host
 ```
 
 [Cases](../tools/OpParity/Cases/) supply seeded inputs and a rule. Record stores input and output
@@ -23,6 +25,15 @@ The manifest identifies commit, device, kernel hashes, settings, fixture hashes 
   corrections and document expected differences. Only `MayBeNonFinite` outputs may contain non-finites.
 - Still unsupported cases skip or fail when required via `RequiredBackends` or `--require`.
   Inspect counts and changed kernel hashes. Report omissions explicitly.
+- Add `--also-host` to an explicit device check for shuffle, rotary, qkvdecode, normmod, gating, guidance, point
+  and neighborhood. Record that family first. Both the original fixture comparison and the host
+  comparison must pass. The host receives a fresh copy of the same saved inputs, including in-place
+  operands. Cases judged solely against a host reference use those same saved inputs when available
+  and run that check once. A CPU case without a separate oracle fails when this flag is set.
+- Match the numerical settings on both sides. For the F32 gating projections, record and check with
+  `numerics.noTf32=true`, `numerics.gemmF16=false` and `numerics.highPrecisionGemm=true`. Confirm
+  `Tf32Gemm=False` and `HighPrecisionGemm=True` in both CUDA logs. Default TF32 can exceed the host
+  error limits even when the device fixture matches exactly. Report default-precision results separately.
 
 ## Generation captures
 

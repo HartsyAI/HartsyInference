@@ -1,5 +1,6 @@
 using HartsyInference.Audio.Cache;
 using HartsyInference.Core.Backends;
+using HartsyInference.Engine.Requests;
 
 namespace HartsyInference.Engine.Audio;
 
@@ -17,6 +18,18 @@ internal sealed class SttModelDescriptor
 
     /// <summary>Rate the input is decoded to before transcription (Whisper/Moonshine 16 kHz; Kyutai 24 kHz).</summary>
     internal int InputSampleRate { get; init; } = 16_000;
+
+    /// <summary>Name to report when a caller asks a transcription-only runner to translate.</summary>
+    internal string? TranscriptionOnlyName { get; init; }
+
+    /// <summary>Check the task before loading a batch runner or decoding with a leased runner.</summary>
+    internal void ValidateTask(AudioRequest request, string parameterName)
+    {
+        if (request.Translate && TranscriptionOnlyName is { } name)
+        {
+            throw new ArgumentException($"{name} cannot translate speech to English. Use multilingual Whisper for translation.", parameterName);
+        }
+    }
 
     /// <summary>The files this model pulls, or null for a family whose weight list is still implicit in its
     /// load path. Set it and the model becomes pre-downloadable; leave it and prefetch reports the family as

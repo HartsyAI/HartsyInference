@@ -18,7 +18,8 @@ public static class GuidanceCases
 
     /// <summary>The update is a handful of multiplies and adds in a fixed order; the norms sum in F64 sequentially on the host and
     /// through the same block reduction on CUDA.</summary>
-    private static readonly Acceptance Exact = Acceptance.Exact;
+    private static readonly Acceptance Exact = new(AcceptanceKind.BitIdentical, 1e-6, 1e-5,
+        "Keep recorded bytes exact. The host may round a multiply and add separately from the device FMA.");
 
     public static IReadOnlyList<OpCase> Cases()
     {

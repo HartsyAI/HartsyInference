@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFrameworks></TargetFrameworks>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../tests/HartsyInference.Core.Tests/HartsyInference.Core.Tests.csproj" />
+    <ProjectReference Include="../../tests/HartsyInference.LLM.Tests/HartsyInference.LLM.Tests.csproj" />
+    <None Update="check.py" CopyToPublishDirectory="Always" />
+  </ItemGroup>
+  <!-- Kimi writes its synthetic checkpoint locally. Leave unrelated test assets on the build host. -->
+  <Target Name="ExcludeFixtures" AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)"
+          Condition="$([System.String]::Copy('%(ResolvedFileToPublish.RelativePath)').StartsWith('Fixtures'))" />
+    </ItemGroup>
+  </Target>
+</Project>

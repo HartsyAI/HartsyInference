@@ -136,7 +136,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 // A load that replaces the device's model waits for scheduled requests on it first, as a request does (see PrepareSlot).
                 // The wait blocks, so it runs on the pool rather than on this async method's thread; the timeout is the one tests can shorten.
                 if (slot.HasLeases && ReplacesLoadedModel(slot, request.Model.LocalPath)
-                    && !await Task.Run(() => slot.WaitForLeases(UnloadLeaseWait), cancel).ConfigureAwait(false))
+                    && !await Task.Run(() => slot.WaitForLeases(UnloadLeaseWait, cancel), cancel).ConfigureAwait(false))
                 {
                     throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadLeaseWait.TotalSeconds:0}s; retry the deployment.");
                 }
@@ -553,7 +553,7 @@ public sealed partial class TextService : ITextService, IDisposable
         // A load that replaces the model waits for the scheduled requests running on it. This wait happens before the device gate is taken,
         // because those requests' rounds need the gate to finish: waiting under it would deadlock.
         if (slot.HasLeases && ReplacesLoadedModel(slot, spec.LocalPath)
-            && !slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds)))
+            && !slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds), cancel))
         {
             throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadWaitSeconds}s; retry the request.");
         }
@@ -578,7 +578,7 @@ public sealed partial class TextService : ITextService, IDisposable
     private GenOutcome RunPipeline(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
-        if (!slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds)))
+        if (!slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds), cancel))
         {
             throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadWaitSeconds}s; retry the request.");
         }
@@ -593,6 +593,8 @@ public sealed partial class TextService : ITextService, IDisposable
             bool started = false;
             try
             {
+                // PipelineGate may have waited even when the device gate has no GPU ordinals.
+                cancel.ThrowIfCancellationRequested();
                 ImageData? image = LastImage(request);
                 // A text-only request after a quiet period gives back the room an image tower reserved, before it generates, so the cache
                 // refills into it. It runs under the device gate because the release trims the device's pool, which other backends share.
@@ -1291,7 +1293,8 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         if (!rawCompletion && genRequest.EffectiveMessages() is not null && MuseSparkOutputParser.Handles(template, tokenizer))
         {
-            return new MuseSparkOutputParser(tokenizer, genRequest.Tools);
+            bool direct = template is MuseGlimmerChatTemplate && MuseGlimmerChatTemplate.DirectAnswer(genRequest.EnableThinking, genRequest.Tools);
+            return new MuseSparkOutputParser(tokenizer, genRequest.Tools, startsInContent: direct);
         }
         if (!rawCompletion && genRequest.EffectiveMessages() is { } controlMessages && template.ResponseMarkers is { } markers && ControlTokenOutputParser.Handles(markers, tokenizer))
         {
@@ -2267,6 +2270,7 @@ public sealed partial class TextService : ITextService, IDisposable
 
     private void LoadInto(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
         MemoryPolicy policy = request.Memory ?? MemoryPolicy.Resolve(_engine.MemoryPolicy, null);
         request = request with { Memory = policy };
         foreach (string key in ResolveShardDevices(deviceKey)) MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(key), policy);
