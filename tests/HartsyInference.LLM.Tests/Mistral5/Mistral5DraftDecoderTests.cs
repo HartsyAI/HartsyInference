@@ -134,6 +134,34 @@ public sealed class Mistral5DraftDecoderTests(ITestOutputHelper output)
 
     [Fact]
     [Trait("Category", "SyntheticSmoke")]
+    public void DraftInputKeepsEmbeddingDirectionWhenSquaresExceedFloatRange()
+    {
+        string root = Directory.CreateTempSubdirectory("mistral5-mtp-norm-").FullName;
+        try
+        {
+            WriteCheckpoint(root);
+            using Mistral5Checkpoint checkpoint = Mistral5Checkpoint.Open(Path.Combine(root, "draft.safetensors"));
+            using CpuBackend backend = new();
+            // Both rows are finite in BF16. Scaling by a power of two preserves their direction exactly.
+            float scale = MathF.ScaleB(1f, 70);
+            using Tensor values = Matrix(3, Width, (0, 0, 1024f), (0, 1, 3072f), (1, 0, scale), (1, 1, 3 * scale));
+            using Tensor embeddings = values.CastTo(DType.BF16);
+            using Tensor head = Matrix(3, Width, (0, 0, 1f));
+            using Tensor hidden = Matrix(1, Width, (0, 0, 1f), (0, 1, 2f));
+            using Mistral5DraftDecoder draft = new(backend, checkpoint, embeddings, head, 1);
+            using Tensor expected = draft.Append([0], hidden);
+            draft.Rewind(0);
+            using Tensor actual = draft.Append([1], hidden);
+            AssertMatchingRows(expected, actual);
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "SyntheticSmoke")]
     public void GreedyRoundsMatchEagerTokensAndTeacherForcedDraftCache()
     {
         string root = Directory.CreateTempSubdirectory("mistral5-mtp-rounds-").FullName;

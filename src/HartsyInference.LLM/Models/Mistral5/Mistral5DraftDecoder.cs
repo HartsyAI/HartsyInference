@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Host;
+using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Sampling;
 using HartsyInference.LLM.Transformer;
@@ -181,7 +182,8 @@ internal sealed class Mistral5DraftDecoder : IDisposable
 
         float epsilon = _config.NormEpsilon;
         RowIndexReference.Gather(embed, _embedding, indices);
-        _backend.RmsNorm(embed, embed, _embedNorm, epsilon);
+        // Sum the gathered embedding's squares in F64 before the draft input projection amplifies rounding error.
+        _backend.NormModulate(NormModulateCall.Rows(embed, embed, NormKind.RmsNorm, epsilon).WithAffine(_embedNorm, null));
         _backend.RmsNorm(normed, previousHidden, _hiddenNorm, epsilon);
         _backend.Concat(joined, [embed, normed], 1);
         _input.Forward(_backend, residual, joined);
