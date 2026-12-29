@@ -161,6 +161,50 @@ public sealed record Mistral5Config
         return config;
     }
 
+    /// <summary>Reads the single native MTP layer settings while retaining target projection and MoE dimensions.</summary>
+    internal static Mistral5Config ParseDraft(string json, Mistral5Config target)
+    {
+        using JsonDocument document = JsonDocument.Parse(json);
+        JsonElement mtp = Member(document.RootElement, "mtp");
+        Require(mtp, "norm_strategy", "megatron");
+        Require(mtp, "target_activation_layers", "-1");
+        Require(mtp, "nope", "nope");
+        if (Positive(mtp, "n_layers") != 1 || Positive(mtp, "depth") != 3
+            || !Member(mtp, "is_moe").GetBoolean() || !Member(mtp, "shortcut_moe").GetBoolean()
+            || HasValue(mtp, "dspark") || HasValue(mtp, "ragged_attention") || Enabled(mtp, "index_share_for_mtp_iteration"))
+        {
+            throw new NotSupportedException("Mistral 5 MTP requires one sequential shortcut MoE layer at draft depth three.");
+        }
+
+        JsonElement sparse = Member(mtp, "dsa");
+        if (HasValue(sparse, "sharing") || Enabled(sparse, "fp8_kv_cache") || Enabled(sparse, "ssmax_scaling")
+            || (sparse.TryGetProperty("rope_head_dim", out JsonElement rope) && rope.GetInt32() != 0))
+        {
+            throw new NotSupportedException("Mistral 5 MTP requires unshared NoPE attention with a 16-bit main K/V cache.");
+        }
+
+        float normEpsilon = sparse.TryGetProperty("norm_eps", out JsonElement epsilon) ? Finite(epsilon, "norm_eps") : 1e-6f;
+        if (normEpsilon <= 0)
+            throw new InvalidDataException("Mistral 5 MTP indexer norm epsilon must be positive.");
+        return target with
+        {
+            IndexHeads = Positive(sparse, "n_heads"),
+            IndexHeadSize = Positive(sparse, "head_dim"),
+            IndexTopK = Positive(sparse, "topk"),
+            IndexNormEpsilon = normEpsilon,
+            IndexUsesFp8 = !sparse.TryGetProperty("fp8_indexer", out JsonElement fp8) || fp8.GetBoolean(),
+            KeyValueUsesFp8 = false,
+            ResidualStreams = 1,
+            Blocks = Array.AsReadOnly(new Mistral5Block[] { new(0, 0, false, true, true) }),
+        };
+    }
+
+    private static bool HasValue(JsonElement parent, string name)
+        => parent.TryGetProperty(name, out JsonElement value) && value.ValueKind != JsonValueKind.Null;
+
+    private static bool Enabled(JsonElement parent, string name)
+        => parent.TryGetProperty(name, out JsonElement value) && value.GetBoolean();
+
     private static Mistral5Block[] ParseBlocks(string pattern, string[] sharing)
     {
         List<Mistral5Block> blocks = new();
