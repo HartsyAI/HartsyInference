@@ -246,7 +246,7 @@ public sealed partial class TextService
             // here. Take every admission reading below after any page release, before claiming it.
             if (OperatingSystem.IsWindows() && run.Qwen4MappedRun.HasValue)
             {
-                TrimIdleQwen4Pages(run, request.Memory?.RamReserveBytes ?? 0, model.Trunk.EnumerateExpertWeights(),
+                TrimIdleQwen4Pages(run, request.Memory, model.Trunk.EnumerateExpertWeights(), slot.ExpertOffloads,
                     HostMemoryInfo.LoadRoomBytes, cancel);
                 cancel.ThrowIfCancellationRequested();
             }

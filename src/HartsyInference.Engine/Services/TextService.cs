@@ -619,7 +619,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     freed = ReleaseSlotModel(slot);
                 else if (started && OperatingSystem.IsWindows() && slot.PlannedPlacement is { Qwen4MappedRun: not null } mapped
                     && slot.SsmModel?.Model is Qwen4SsmModel qwen4)
-                    TrimIdleQwen4Pages(mapped, request.Memory?.RamReserveBytes ?? 0, qwen4.Trunk.EnumerateExpertWeights(),
+                    TrimIdleQwen4Pages(mapped, request.Memory, qwen4.Trunk.EnumerateExpertWeights(), slot.ExpertOffloads,
                         HostMemoryInfo.LoadRoomBytes, cancel);
                 else if (started && slot.PlannedPlacement is { Hybrid: not null } admitted && slot.SsmModel?.Model is Qwen35Model hybrid)
                 {
