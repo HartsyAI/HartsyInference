@@ -246,9 +246,10 @@ internal static class SttCatalog
         },
     };
 
-    /// <summary>Useful Sensors Moonshine (tiny/base). No language/task tokens — those request fields are ignored.</summary>
+    /// <summary>Useful Sensors Moonshine (tiny/base). No language or task tokens.</summary>
     internal static SttModelDescriptor Moonshine { get; } = new SttModelDescriptor
     {
+        TranscriptionOnlyName = "Moonshine",
         ResolveRepo = ResolveMoonshineRepo,
         ResolveFiles = (_, _) => Task.FromResult(MoonshinePipeline.ModelFiles),
         LoadAsync = async (repo, cancel) =>
@@ -261,9 +262,10 @@ internal static class SttCatalog
         },
     };
 
-    /// <summary>Useful Sensors 2nd-gen streaming Moonshine (tiny/small/medium) — a distinct architecture from the original (sliding-window encoder, untied LM head), driven full-utterance through the same greedy decode as <see cref="Moonshine"/>. No language/task tokens — those request fields are ignored.</summary>
+    /// <summary>Useful Sensors 2nd-gen streaming Moonshine (tiny/small/medium) — a distinct architecture from the original (sliding-window encoder, untied LM head), driven full-utterance through the same greedy decode as <see cref="Moonshine"/>. No language or task tokens.</summary>
     internal static SttModelDescriptor MoonshineStreaming { get; } = new SttModelDescriptor
     {
+        TranscriptionOnlyName = "Moonshine Streaming",
         ResolveRepo = ResolveMoonshineStreamingRepo,
         ResolveFiles = (_, _) => Task.FromResult(MoonshineStreamingPipeline.ModelFiles),
         LoadAsync = async (repo, cancel) =>
@@ -279,6 +281,7 @@ internal static class SttCatalog
     /// <summary>Kyutai delayed-streams STT — Helium LM + Mimi codec → text token ids, decoded by the SentencePiece tokenizer. Input audio is 24 kHz; the architecture has no language/task tokens.</summary>
     internal static SttModelDescriptor Kyutai { get; } = new SttModelDescriptor
     {
+        TranscriptionOnlyName = "Kyutai STT",
         InputSampleRate = 24_000,
         // The engine loader expects the HF Transformers ("-trfs") key layout.
         ResolveRepo = variant =>
