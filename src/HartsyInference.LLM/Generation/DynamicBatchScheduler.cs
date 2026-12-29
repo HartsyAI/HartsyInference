@@ -30,6 +30,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     private readonly Task _loopTask;
     private readonly Func<Action, Task>? _gpuGate;
     private int _disposed;
+    private volatile bool _closing;
     private readonly int _maxQueued;
     private readonly int _maxActive;
 
@@ -139,11 +140,35 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
             TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
     }
 
-    /// <summary>True while the background loop is running; goes false cleanly on <see cref="Dispose"/> or if it faults — callers tracking serving health should treat <c>false</c> after successful construction as "this model's chat traffic is dead and won't recover without reloading the model."</summary>
+    /// <summary>True until the background loop finishes, including its cleanup of active sequences.</summary>
     public bool IsLoopAlive => !_loopTask.IsCompleted;
+
+    /// <summary>Completes after the last sequence is released, propagating any failure of the loop.</summary>
+    internal Task Completion => _loopTask;
 
     /// <summary>Shutdown is irreversible even when the loop outlives the bounded wait.</summary>
     internal bool IsStopping => Volatile.Read(ref _disposed) != 0;
+
+    /// <summary>The queue can close before the loop finishes releasing its last active sequences.</summary>
+    internal bool IsClosed => IsStopping || _closing || !IsLoopAlive;
+
+    /// <summary>Starts an independent worker with the same model, admission limits and device gate after a loop failure.</summary>
+    internal DynamicBatchScheduler CreateReplacement(out PagedKvPool? pool)
+    {
+        if (IsLoopAlive || IsStopping)
+            throw new InvalidOperationException("Only a failed scheduler can be replaced.");
+        pool = _pool is null ? null : new PagedKvPool(_pool.NumLayers, _pool.NumKvHeads, [.. _pool.HeadDimPerLayer],
+            _pool.PageSize, _pool.MaxPages);
+        try
+        {
+            return new DynamicBatchScheduler(_model, _tokenizer, pool, _template, _gpuGate, _maxQueued, _maxActive);
+        }
+        catch
+        {
+            pool?.Dispose();
+            throw;
+        }
+    }
 
     /// <summary>Sequences decoding now (a snapshot the loop refreshes between rounds).</summary>
     public int ActiveCount => Volatile.Read(ref _activeCount);
@@ -328,6 +353,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
         finally
         {
             // Closed first: a submit after the loop stops fails with SchedulerStoppedException instead of waiting for a loop that will never read it.
+            _closing = true;
             _incoming.Writer.TryComplete();
             FailQueued();
             if (active.Count > 0)

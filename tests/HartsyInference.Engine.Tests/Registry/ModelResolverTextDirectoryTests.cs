@@ -37,6 +37,29 @@ public sealed class ModelResolverTextDirectoryTests : IDisposable
     }
 
     [Fact]
+    public void Qwen35ListingAndLookupSelectOneTextCheckpointWithItsVisionSidecar()
+    {
+        CatalogEntry entry = Assert.Single(ModelCatalog.ForModality(Modality.Text),
+            row => string.Equals(row.Id, "qwen35", StringComparison.OrdinalIgnoreCase));
+        Assert.Same(entry, ModelCatalog.Find("QWEN35"));
+        Assert.True(entry.CliDrivable);
+        Assert.Equal(ModelStatus.Verified, entry.Status);
+        ModelAsset transformer = Assert.Single(entry.Assets, asset => asset.Role == "transformer");
+        ModelAsset projection = Assert.Single(entry.Assets, asset => asset.Role == "mmproj");
+        Assert.Same(transformer, ModelDownloader.PrimaryAsset(entry));
+        Assert.Equal("Qwen3.5-0.8B-Q4_K_M.gguf", transformer.FileName);
+        Assert.Equal("mmproj-F16.gguf", projection.FileName);
+        Assert.Equal(transformer.TargetSubdir, projection.TargetSubdir);
+
+        string directory = NewDirectory("qwen35");
+        string gguf = WriteGguf(directory, transformer.FileName);
+        WriteGguf(directory, projection.FileName);
+        ModelSpec spec = ModelResolver.Resolve("QwEn35", directory, Modality.Text);
+        Assert.Same(entry, spec.Catalog);
+        Assert.Equal(Path.GetFullPath(gguf), spec.LocalPath);
+    }
+
+    [Fact]
     public void TextModelArgumentDirectoryWithOneGguf_ResolvesToTheFile()
     {
         string directory = NewDirectory("one-gguf");

@@ -1,22 +1,26 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Dispatch;
+using HartsyInference.Engine.Services;
+using HartsyInference.LLM.Decision;
+using HartsyInference.LLM.Decision.Nemotron;
 using HartsyInference.Tests;
 using Xunit.Abstractions;
 
 namespace HartsyInference.Engine.Tests.Services;
 
-/// <summary>Real-checkpoint runs of the decision service on a named device, for a machine that has the weights and the card. Both tests go through <see cref="InferenceEngine.Decisions"/>
-/// (the path <c>/v1/systemone</c> takes) and print what they measured; neither asserts a probability, only that a request that must answer does and one that must be refused is refused
-/// with its text printed. Environment: <c>HARTSY_DECISION_MODEL</c> names the checkpoint file (Nemotron Decision's <c>model.safetensors</c> next to its <c>config.json</c> and
+/// <summary>Real-checkpoint runs through <see cref="InferenceEngine.Decisions"/> (the path <c>/v1/systemone</c> takes).
+/// <c>HARTSY_DECISION_MODEL</c> names the checkpoint file (Nemotron Decision's <c>model.safetensors</c> next to its <c>config.json</c> and
 /// <c>decision.json</c>, or a <c>.gguf</c>), <c>HARTSY_DECISION_DEVICE</c> the backend selector (default <c>cuda:0</c>); <c>HARTSY_DECISION_REQUESTS</c> optionally names a JSON file of requests
 /// (a <c>cases</c> array of <c>name</c> and <c>request</c>, or one object with a <c>request</c>), by default the three saved Nemotron requests.</summary>
 [Trait("Category", "GpuIntegration")]
 public sealed class DecisionServiceDeviceRunTests(ITestOutputHelper output)
 {
     private const string ModelVariable = "HARTSY_DECISION_MODEL", DeviceVariable = "HARTSY_DECISION_DEVICE", RequestsVariable = "HARTSY_DECISION_REQUESTS";
+    private const string NemotronModel = "NEMOTRON_DECISION_MODEL";
 
     // One sentence, repeated; the padding word is one token in this tokenizer, which the run checks from the usage it gets back.
     private const string Sentence = "The service is down and all users are affected. ";
@@ -65,6 +69,90 @@ public sealed class DecisionServiceDeviceRunTests(ITestOutputHelper output)
             string response = await engine.Decisions.DecideAsync(Spec(), cases[i].Request);
             output.WriteLine($"{cases[i].Name}: {clock.Elapsed.TotalSeconds:F1} s{(i == 0 ? " (includes opening the checkpoint)" : "")}");
             output.WriteLine($"  answers: {Compact(response)}");
+        }
+    }
+
+    /// <summary>Run the saved mixed request on real Nemotron weights, then start a free after its first question
+    /// on both a warm cache and a reload. Set NEMOTRON_DECISION_MODEL to the checkpoint's model.safetensors.</summary>
+    [RealWeightsFact(NemotronModel)]
+    public async Task FreeMemoryBetweenQuestions_PreservesNemotronAnswers()
+    {
+        string file = Path.Combine(AppContext.BaseDirectory, "Fixtures", "Nemotron", "nemotron_decision_reference.json");
+        using JsonDocument saved = JsonDocument.Parse(File.ReadAllText(file));
+        JsonElement mixed = saved.RootElement.GetProperty("cases").EnumerateArray()
+            .Single(c => c.GetProperty("name").GetString() == "score_mixed");
+        string request = mixed.GetProperty("request").GetRawText();
+        ModelSpec spec = Spec() with { LocalPath = Environment.GetEnvironmentVariable(NemotronModel)! };
+        string device = Device();
+        Assert.StartsWith("cuda", device, StringComparison.OrdinalIgnoreCase);
+        using InferenceEngine engine = new(device);
+        DecisionService service = (DecisionService)engine.Decisions;
+        Func<string, IBackend, IDecisionPipeline> open = service.Opener;
+        int loads = 0, releases = 0;
+        Action? interrupt = null;
+        service.Opener = (path, backend) =>
+        {
+            loads++;
+            NemotronDecisionPipeline pipeline = Assert.IsType<NemotronDecisionPipeline>(open(path, backend));
+            return new ObservedDecision(pipeline, () => interrupt?.Invoke(), () => releases++);
+        };
+
+        Stopwatch clock = Stopwatch.StartNew();
+        string baseline = await service.DecideAsync(spec, request);
+        using JsonDocument response = JsonDocument.Parse(baseline);
+        AssertReference(mixed.GetProperty("answers"), response.RootElement.GetProperty("answers"));
+        output.WriteLine($"{device} control {clock.Elapsed.TotalSeconds:F2}s, {engine.Backend.GetDeviceMemoryUsage().Describe()}, {baseline}");
+        for (int run = 1; run <= 2; run++)
+        {
+            Task? free = null;
+            interrupt = () =>
+            {
+                free = DecisionLifecycleTests.StartRelease(engine.FreeMemory);
+                Assert.Equal(run - 1, releases);
+            };
+            clock.Restart();
+            string actual = await service.DecideAsync(spec, request);
+            TimeSpan elapsed = clock.Elapsed;
+            Assert.NotNull(free);
+            await free.WaitAsync(TimeSpan.FromMinutes(3));
+            Assert.Equal(run, loads);
+            Assert.Equal(run, releases);
+            Assert.Equal(baseline, actual);
+            output.WriteLine($"run {run} {elapsed.TotalSeconds:F2}s, after free {engine.Backend.GetDeviceMemoryUsage().Describe()}, {actual}");
+        }
+    }
+
+    // Match every scored field with the same CPU-reference tolerance as NemotronDecisionParityTests on CUDA.
+    private static void AssertReference(JsonElement expected, JsonElement actual)
+    {
+        Assert.Equal(expected.ValueKind, actual.ValueKind);
+        if (expected.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty field in expected.EnumerateObject())
+                AssertReference(field.Value, actual.GetProperty(field.Name));
+        }
+        else if (expected.ValueKind == JsonValueKind.Number)
+        {
+            Assert.InRange(Math.Abs(expected.GetDouble() - actual.GetDouble()), 0, 1e-4);
+        }
+        else
+        {
+            Assert.Equal(expected.GetString(), actual.GetString());
+        }
+    }
+
+    private sealed class ObservedDecision(NemotronDecisionPipeline pipeline, Action interrupt, Action released) : IDecisionPipeline
+    {
+        public string Decide(IBackend backend, string requestJson, CancellationToken cancel = default) =>
+            pipeline.Decide(backend, requestJson, cancel, index =>
+            {
+                if (index == 0) interrupt();
+            });
+
+        public void Dispose()
+        {
+            pipeline.Dispose();
+            released();
         }
     }
 

@@ -448,6 +448,9 @@ ByT5 despite a CLIP parameter in the pipeline.
   the backend description. `/ready?model=…` checks text deployments for an exact deployment ID
   or model name. It returns 200 when a match is Ready and 503 otherwise. An alias or equivalent
   path need not match. See [HealthEndpoints](../../src/HartsyInference.API/Endpoints/HealthEndpoints.cs).
+- **Batch worker stopped.** A deployment with a closed worker reports `degraded` and zero serving
+  capacity. After the worker exits, a retry or redeployment starts a new worker with fresh KV storage.
+  A failed request is never replayed automatically.
 - **Requests stop completing.** Trace queue wait, decode loop, cancellation and exception paths.
   Check that a failed round completes or fails its sequences. For per-token slowdowns measure host
   routing readbacks and repeated scratch growth in `PagedKvCache.Gather`.
