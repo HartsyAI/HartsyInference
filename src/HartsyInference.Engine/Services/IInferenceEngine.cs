@@ -12,6 +12,7 @@ public interface IInferenceEngine : IDisposable
     string BackendDescription { get; }
 
     /// <summary>Switches the compute backend, disposing every loaded model bound to the old device.</summary>
+    /// <exception cref="RecipeInUseException">An image or video pipeline is in use. The engine keeps its current backend.</exception>
     void SetBackend(string selector);
 
     /// <summary>Drops every loaded model across all modalities and returns their device memory, leaving the engine usable — the next request reloads. For a host's "free memory" control; <see cref="IDisposable.Dispose"/> is the full teardown that also releases the backend.</summary>

@@ -14,7 +14,7 @@ using Xunit;
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
 
 /// <summary>CPU probes exercise the real recipe cache, lease accounting and eviction without loading a checkpoint.</summary>
-public sealed class RecipeRetentionTests : IDisposable
+public sealed partial class RecipeRetentionTests : IDisposable
 {
     private const string ImageName = "retention-test-image";
     private const string VideoName = "retention-test-video";
@@ -389,6 +389,7 @@ public sealed class RecipeRetentionTests : IDisposable
     private sealed class Probe : IRecipePipeline, IVideoRecipePipeline
     {
         public int Disposals { get; private set; }
+        public Action? OnDispose { get; set; }
 
         public ImageResult Generate(ImageRequest request, ImageEffectiveSettings settings, IProgress<StepPreview>? progress,
             CancellationToken cancel) => throw new NotSupportedException();
@@ -396,6 +397,10 @@ public sealed class RecipeRetentionTests : IDisposable
         public VideoGenerationResult Generate(VideoRequest request, VideoEffectiveSettings settings, IProgress<StepPreview>? progress,
             CancellationToken cancel) => throw new NotSupportedException();
 
-        public void Dispose() => Disposals++;
+        public void Dispose()
+        {
+            Disposals++;
+            OnDispose?.Invoke();
+        }
     }
 }

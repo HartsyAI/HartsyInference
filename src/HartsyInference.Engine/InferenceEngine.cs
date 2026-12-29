@@ -65,6 +65,11 @@ public sealed class InferenceEngine : IInferenceEngine
 
     private readonly object _resetGate = new();
     private CancellationTokenSource? _decisionShutdown = new();
+    // Guarded by _pipelineCacheLock. Cover the gaps before a lease starts and after its count falls
+    // to zero, including a construction, a failed open and a last user's device cleanup.
+    private int _recipeOperations;
+    private bool _resettingRecipes;
+    private TaskCompletionSource? _recipeDrain;
 
     /// <summary>Reject work admitted during a backend change or after final disposal.</summary>
     internal void CheckDecisionAdmission()
@@ -363,9 +368,11 @@ public sealed class InferenceEngine : IInferenceEngine
     {
         string selected = MemoryDevices.Primary(selector, MemoryPolicy);
         if (MemoryPolicy is not null && !_placement.IsSingle) MemoryDevices.ValidatePlacement(MemoryPolicy, selected, _placement);
-        RequestedBackend = selector;
-        _backendSelector = selected;
-        DisposeLoaded();
+        ResetLoaded(() =>
+        {
+            RequestedBackend = selector;
+            _backendSelector = selected;
+        });
     }
 
     /// <summary>This engine's multi-device placement. <see cref="PlacementConfig.Single"/> unless configured.</summary>
@@ -386,6 +393,7 @@ public sealed class InferenceEngine : IInferenceEngine
 
     /// <summary>Replaces the placement and drops loaded pipelines (their weights live on the old devices).
     /// The all-defaults config restores exact single-device behavior.</summary>
+    /// <exception cref="RecipeInUseException">An image or video pipeline is in use. The engine keeps the original placement.</exception>
     public void SetPlacement(PlacementConfig placement)
     {
         ArgumentNullException.ThrowIfNull(placement);
@@ -395,8 +403,7 @@ public sealed class InferenceEngine : IInferenceEngine
         {
             return;
         }
-        _placement = placement;
-        DisposeLoaded();
+        ResetLoaded(() => _placement = placement);
     }
 
     /// <summary>The compute backend, constructed on first use. Used by the typed services that drive pipelines directly
@@ -429,6 +436,7 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <summary>Like <see cref="GetOrConstructRecipe"/>, but the pipeline stays leased until the caller disposes the lease.</summary>
     internal LeasedRecipe GetOrConstructRecipeLeased(ModelSpec spec, ImageRequest? request = null, string? alsoKeepPath = null, CancellationToken cancel = default)
     {
+        using RecipeOperation opening = BeginRecipeOperation();
         if (string.IsNullOrEmpty(spec.LocalPath))
         {
             throw NoCheckpoint(spec);
@@ -689,6 +697,7 @@ public sealed class InferenceEngine : IInferenceEngine
     /// activations are copied to the host, so a sweep inside <paramref name="generate"/> cannot lose them.</summary>
     internal T GenerateWithIdlePipelinesReleased<T>(Func<T> generate, CancellationToken cancel)
     {
+        using RecipeOperation operation = BeginRecipeOperation();
         // The turn comes before the device gate, as in a construction. It keeps a pipeline that is built but not cached yet out of the sweep.
         using IDisposable turn = AcquireConstructionTurn(cancel);
         return GenerateWithVramCleanup(() =>
@@ -926,6 +935,7 @@ public sealed class InferenceEngine : IInferenceEngine
     internal LeasedVideoRecipe GetOrConstructVideoRecipeLeased(ModelSpec spec, VideoRequest? request = null,
         VideoPlan? plan = null, CancellationToken cancel = default)
     {
+        using RecipeOperation opening = BeginRecipeOperation();
         if (string.IsNullOrEmpty(spec.LocalPath))
         {
             throw NoCheckpoint(spec);
@@ -1620,6 +1630,38 @@ public sealed class InferenceEngine : IInferenceEngine
         return backend.FreeMemoryBytes();
     }
 
+    private readonly struct RecipeOperation(InferenceEngine engine) : IDisposable
+    {
+        public void Dispose() => engine.EndRecipeOperation();
+    }
+
+    private bool RecipesBusyUnderLock => _recipeOperations != 0 || _pipelineLeases.Count != 0;
+
+    private RecipeOperation BeginRecipeOperation(bool releasing = false)
+    {
+        lock (_pipelineCacheLock)
+        {
+            // A live lease already protects a release. It must be able to finish during shutdown.
+            if (!releasing)
+            {
+                ObjectDisposedException.ThrowIf(_decisionShutdown is null, this);
+                if (_resettingRecipes)
+                    throw new ModelUnloadedException("The engine is changing devices. Retry after the switch.");
+            }
+            _recipeOperations++;
+            return new RecipeOperation(this);
+        }
+    }
+
+    private void EndRecipeOperation()
+    {
+        lock (_pipelineCacheLock)
+        {
+            _recipeOperations--;
+            if (!RecipesBusyUnderLock) _recipeDrain?.TrySetResult();
+        }
+    }
+
     /// <summary>Takes a lease on a cached pipeline. Runs under <see cref="_pipelineCacheLock"/>.</summary>
     private IDisposable AcquireLeaseUnderLock(string key, string? retention)
     {
@@ -1630,6 +1672,7 @@ public sealed class InferenceEngine : IInferenceEngine
 
     private void ReleasePipelineLease(string key)
     {
+        using RecipeOperation release = BeginRecipeOperation(releasing: true);
         lock (_pipelineCacheLock)
         {
             ReleaseLeaseUnderLock(key);
@@ -1640,6 +1683,7 @@ public sealed class InferenceEngine : IInferenceEngine
     /// as a switch does, so a new upload cannot race the outgoing pipeline's device cleanup.</summary>
     private void ReleaseAndUnloadPipeline(string key)
     {
+        using RecipeOperation release = BeginRecipeOperation(releasing: true);
         using IDisposable turn = AcquireConstructionTurn(CancellationToken.None);
         EvictedPipelines victims;
         lock (_pipelineCacheLock)
@@ -1763,25 +1807,66 @@ public sealed class InferenceEngine : IInferenceEngine
         ReleaseLoaded(disposeBackend: false, disposePipelines: false);
     }
 
-    private void DisposeLoaded(bool final = false)
+    /// <summary>Switches an idle engine or closes admission permanently when <paramref name="change"/> is null.</summary>
+    private void ResetLoaded(Action? change)
     {
-        // A decision waiting on another job's device owns the decision slot. Cancel admission before draining
-        // that slot so every reset can reach the bounded teardown. Reopen only after the old backend is gone.
         lock (_resetGate)
         {
-            using CancellationTokenSource? shutdown = _decisionShutdown;
-            if (shutdown is null) return;
-            if (final) Volatile.Write(ref _decisionShutdown, null);
-            shutdown.Cancel();
+            CancellationTokenSource? shutdown = _decisionShutdown;
+            if (shutdown is null)
+            {
+                ObjectDisposedException.ThrowIf(change is not null, this);
+                return;
+            }
+            lock (_pipelineCacheLock)
+            {
+                if (change is null)
+                {
+                    Volatile.Write(ref _decisionShutdown, null);
+                    if (RecipesBusyUnderLock)
+                        _recipeDrain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                }
+                else
+                {
+                    if (RecipesBusyUnderLock || _resettingRecipes) throw new RecipeInUseException();
+                    _resettingRecipes = true;
+                }
+            }
+            // Cancel a decision waiting on a device before trying to drain its slot. A refused
+            // switch leaves the old admission token, selector and placement completely intact.
+            using CancellationTokenSource previous = shutdown;
             try
             {
-                ReleaseLoaded(disposeBackend: true);
+                previous.Cancel();
+                if (change is not null)
+                {
+                    change();
+                    ReleaseLoaded(disposeBackend: true);
+                }
+                else if (_recipeDrain is null) FinishShutdown();
+                else _ = FinishShutdownAfterRecipesAsync(_recipeDrain.Task);
             }
             finally
             {
-                if (!final) Volatile.Write(ref _decisionShutdown, new CancellationTokenSource());
+                if (change is not null)
+                {
+                    lock (_pipelineCacheLock)
+                    {
+                        Volatile.Write(ref _decisionShutdown, new CancellationTokenSource());
+                        _resettingRecipes = false;
+                    }
+                }
             }
         }
+    }
+
+    // A conversation can hold a lease between requests and release it from inside a device gate.
+    // Never wait for it in Dispose or run teardown inline on the last lease owner's thread.
+    private async Task FinishShutdownAfterRecipesAsync(Task drained)
+    {
+        await drained.ConfigureAwait(ConfigureAwaitOptions.ForceYielding);
+        try { FinishShutdown(); }
+        catch (Exception ex) { Logs.Error("[Engine] Deferred shutdown after the last recipe failed.", ex); }
     }
 
     /// <summary>Drops every loaded model across all modalities. With <paramref name="disposeBackend"/> the device goes
@@ -1976,12 +2061,14 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
-    /// <inheritdoc/>
-    public void Dispose()
+    /// <summary>Closes admission. A running recipe or open session keeps its model and backend until the last lease ends.</summary>
+    public void Dispose() => ResetLoaded(null);
+
+    private void FinishShutdown()
     {
         try
         {
-            DisposeLoaded(final: true);
+            ReleaseLoaded(disposeBackend: true);
         }
         finally
         {
