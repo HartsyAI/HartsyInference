@@ -69,28 +69,29 @@ public static unsafe class W4A8ConvRotCodec
         if (convRotGroupSize > 0 && (!Int8ConvRotCodec.IsValidGroupSize(convRotGroupSize) || k % convRotGroupSize != 0))
             throw new ArgumentException($"ConvRot group {convRotGroupSize} does not fit {k} columns.");
 
+        if (roundToNearestEven && correction is null)
+        {
+            using Tensor? scale = sChannel.DType == DType.F32 ? null : sChannel.CastTo(DType.F32);
+            return Int8ConvRotCodec.DequantToBf16(grid, scale ?? sChannel, convRotGroupSize, referenceRounding: false, scaleAfterRotation: true);
+        }
+
         float[] chan = Floats(sChannel);
         float[]? corr = correction is null ? null : Floats(correction);
         ReadOnlySpan<sbyte> codes = grid.AsReadOnlySpan<sbyte>();
         using Tensor dense = new Tensor(new TensorShape(n, k), DType.F32);
         Span<float> output = dense.AsSpan<float>();
-        // Rotate the exact integer grid before scaling to avoid perturbing BF16 rounding at routing boundaries.
-        bool scaleAfter = roundToNearestEven && corr is null && convRotGroupSize > 0;
         for (int r = 0; r < n; r++)
         {
             Span<float> outRow = output.Slice(r * k, k);
             for (int col = 0; col < k; col++)
             {
-                float value = scaleAfter ? codes[r * k + col] : codes[r * k + col] * chan[r];
+                float value = codes[r * k + col] * chan[r];
                 if (corr is not null)
                     value += corr[(col / groupSize) * n + r];
                 outRow[col] = value;
             }
             if (convRotGroupSize > 0)
                 Int8ConvRotCodec.ApplyRotationInPlace(outRow, convRotGroupSize);
-            if (scaleAfter)
-                for (int col = 0; col < k; col++)
-                    outRow[col] *= chan[r];
         }
         if (!roundToNearestEven)
             return dense.CastTo(DType.BF16);

@@ -60,7 +60,11 @@ public static unsafe class Int8ConvRotCodec
     /// <param name="convRotGroupSize">0 for a weight quantized without rotation.</param>
     /// <param name="referenceRounding">When true, dequantize as the reference's bf16 <c>QuantizedLinear.forward</c> does (LongCat-Video @ 58eb336,
     /// quantization.py lines 27-31): the scale rounds to BF16, the product of the level and that scale rounds to nearest-even. Unrotated only.</param>
-    public static Tensor DequantToBf16(Tensor weight, Tensor rowScale, int convRotGroupSize, bool referenceRounding = false)
+    public static Tensor DequantToBf16(Tensor weight, Tensor rowScale, int convRotGroupSize, bool referenceRounding = false) =>
+        DequantToBf16(weight, rowScale, convRotGroupSize, referenceRounding, scaleAfterRotation: false);
+
+    /// <summary>For exact integer grids rotate before applying the full-precision scale and rounding to nearest even.</summary>
+    internal static Tensor DequantToBf16(Tensor weight, Tensor rowScale, int convRotGroupSize, bool referenceRounding, bool scaleAfterRotation)
     {
         if (referenceRounding && convRotGroupSize != 0)
             throw new ArgumentException("The reference rounding is defined for unrotated weights only.", nameof(convRotGroupSize));
@@ -107,7 +111,7 @@ public static unsafe class Int8ConvRotCodec
                 }
                 for (long column = 0; column < inFeatures; column++)
                 {
-                    scratch[column] = sourceRow[column] * scale;
+                    scratch[column] = scaleAfterRotation ? sourceRow[column] : sourceRow[column] * scale;
                 }
                 if (convRotGroupSize > 0)
                 {
@@ -119,7 +123,9 @@ public static unsafe class Int8ConvRotCodec
                 ushort* destinationRow = destination + row * inFeatures;
                 for (long column = 0; column < inFeatures; column++)
                 {
-                    destinationRow[column] = TensorCasts.F32ToBf16Bits(scratch[column]);
+                    destinationRow[column] = scaleAfterRotation
+                        ? BFloat16Bits.FromFloat(scratch[column] * scale)
+                        : TensorCasts.F32ToBf16Bits(scratch[column]);
                 }
             }
             finally
