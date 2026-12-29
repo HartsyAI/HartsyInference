@@ -23,12 +23,16 @@ public sealed partial class TextService
             if (readRoom() is not long before || before >= target) return;
             // The slot becomes available before the next request tokenizes and samples memory.
             // Leave a margin for that drift only after an actual shortage, within the same trim cap.
-            target = checked(target + (128L << 20));
+            const long drift = 128L << 20;
+            target = checked(target + drift);
             long start = Stopwatch.GetTimestamp();
             IReadOnlyList<MappedFileRange> ranges = MappedFilePages.Of(experts);
             long? room = readRoom();
             long scanned = 0, exited = 0;
-            const long scanLimit = 8L << 30, trimLimit = 1L << 30;
+            // One measured working window plus the drift margin can cover an empty host budget.
+            // Never try to recover an arbitrary user reserve by paging out the entire checkpoint.
+            const long scanLimit = 8L << 30;
+            long trimLimit = Math.Min(2L << 30, checked(mapped.Window + drift));
             int page = Environment.SystemPageSize;
             foreach (MappedFileRange range in ranges)
             {
@@ -57,8 +61,8 @@ public sealed partial class TextService
                 + $"{MemoryReservation.Size(exited)} left the working set. Host available {MemoryReservation.Size(before)} "
                 + $"to {remaining} in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms.");
 
-            bool Continue() => room < target && !cancel.IsCancellationRequested && exited < trimLimit
-                && scanned < scanLimit && Stopwatch.GetElapsedTime(start).TotalMilliseconds < 250;
+            bool Continue() => room < target && !cancel.IsCancellationRequested && trimLimit - exited >= page
+                && scanned < scanLimit && Stopwatch.GetElapsedTime(start).TotalMilliseconds < 500;
         }
         catch (Exception ex)
         {

@@ -13,9 +13,7 @@ jobs:
       matrix:
         include:
           - os: windows-2025
-            revision: db871395f30ec6b5ba44f1ae9c6bb59b590dff60
-          - os: windows-2025
-            revision: 51c7840574ffa2cb6edcf46a5f89c00e57165d5e
+            revision: ${{ github.event.pull_request.head.sha }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 55
     env:
