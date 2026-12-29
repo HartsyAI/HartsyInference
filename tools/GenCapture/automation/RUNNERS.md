@@ -146,10 +146,13 @@ constructs all 4,704 expected bytes independently. Include `input.rgb`,
    `Mistral 5 preview accepts text turns without images or tools.` On the candidate,
    record the exact five fields `Text`, `Stop`, `PromptTokens`, `CachedPromptTokens`
    and `CompletionTokens` from the successful result. Require `Left: red. Right: blue.`,
-   natural `Stop`, 23 uncached prompt tokens and a positive completion count below
-   the limit that repeats across candidate runs. Exclude private reasoning.
+   natural `Stop`, 23 uncached prompt tokens and the reference count of 76 completion
+   tokens. The count comes from the earlier trained Nano run of this fixture.
+   Exclude private reasoning. Leave retention and `AlwaysFreeMemory` unset. Allow at
+   least 45 minutes for the image turn on a two-worker CPU.
 3. Under the idle slot lock, observe the loaded decoder before and after the image
-   request. Record the actual build SHA as `revision` and the measured `sameEngine`,
+   request. Compare host model object identity, since the slot itself is reused.
+   Record the 40-character build SHA as `revision` and the measured `sameEngine`,
    `initial`, `after`, `sameDecoder` and `unloaded` in `events.json`. Both arms must
    start with `widened`. Main retains that decoder after refusing the image.
    The candidate replaces it with a `mapped` decoder. Check cleanup after the

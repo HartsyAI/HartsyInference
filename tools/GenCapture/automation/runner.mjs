@@ -47,7 +47,7 @@ export function runnerIdentity(receipt, pair, name, builds, seen) {
   // Service runners have no shared CLI grammar. Use separate working directories and identical relative arguments.
   const identity = [d.runnerSha256, arm.commandSha256, d.count];
   if (policy === 'mistral5-vision') {
-    visionIdentity(arm, candidate, builds);
+    visionIdentity(arm, candidate);
     return identity;
   }
   if (receipt.required === 'turns.json') return [...identity, ...mappedIdentity(arm, candidate ? pair.baseline.direct : null)];

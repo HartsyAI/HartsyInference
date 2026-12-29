@@ -167,6 +167,8 @@ test('Mistral 5 rejects incorrect source pixels, scored text, refusal, reply and
   assert.throws(() => nanoVision(t, undefined, undefined, wrongInput));
   assert.throws(() => nanoVision(t, files => { files['vision.json'].text.TokenScores[0].TopTokenId++; }));
   assert.throws(() => nanoVision(t, files => { files['vision.json'].text.TokenScores[1].LogProb -= 0.1; }));
+  assert.throws(() => nanoVision(t, files => { files['vision.json'].text.TokenIds = [5, 6]; }));
+  assert.throws(() => nanoVision(t, files => { files['vision.json'].text.error = 'failed'; }));
   for (const change of [{Text: 'Left: blue. Right: red.'}, {Stop: 'Length'}, {CompletionTokens: 0},
     {CompletionTokens: 96}, {CachedPromptTokens: 1}, {PromptTokens: 22}]) {
     assert.throws(() => nanoVision(t, files => Object.assign(files['vision.json'].image, change)));
@@ -183,7 +185,15 @@ test('Mistral 5 rejects incorrect source pixels, scored text, refusal, reply and
 
 test('Mistral 5 requires repeatable image token counts and validates receipt claims', t => {
   assert.throws(() => nanoVision(t, files => { files['vision.json'].image.CompletionTokens = 77; }));
+  assert.throws(() => nanoVision(t, undefined, changed => {
+    const files = nanoVisionOutputs(changed);
+    if (changed) files['vision.json'].image.CompletionTokens = 1;
+    return files;
+  }));
   const receipt = nanoVision(t);
+  const sameWrongCount = structuredClone(receipt);
+  for (const pair of sameWrongCount.pairs) pair.candidate.direct.imageTokens = 77;
+  assert.throws(() => validateReceipt(sameWrongCount, pr));
   for (const change of [{imageTokens: 77}, {imageTokens: 0}, {imageTokens: 96}, {imageSha256: hash('different answer')}]) {
     const bad = structuredClone(receipt);
     Object.assign(bad.pairs[1].candidate.direct, change);
