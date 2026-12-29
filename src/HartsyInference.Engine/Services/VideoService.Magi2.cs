@@ -64,7 +64,7 @@ public sealed partial class VideoService
                 if (device is not null)
                     ExpertOffloadSetup.ApplyPrefetch(device, memory);
                 Magi2Sampler.Sample(host, source, text, video, audio, request.Seed, request.Steps, residency,
-                    cancel, step => progress?.Report(step), memory.Prefetch != "off");
+                    cancel, step => progress?.Report(step), memory.Prefetch != "off", cuda);
             }
             finally
             {

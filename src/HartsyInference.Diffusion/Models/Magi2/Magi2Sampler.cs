@@ -27,7 +27,7 @@ internal static class Magi2Sampler
     /// <summary>Fill owned F32 [1,48,T,H,W] and [A,64] latent buffers. Inputs and checkpoint are borrowed.</summary>
     public static void Sample(IBackend host, ShardedSafeTensorSet source, Tensor text, Tensor video, Tensor audio,
         long seed, int steps = 16, Magi2Residency? residency = null, CancellationToken cancel = default,
-        Action<int>? progress = null, bool prefetch = true)
+        Action<int>? progress = null, bool prefetch = true, IBackend? transformerBackend = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(steps);
         if (video.DType != DType.F32 || video.Shape.Rank != 5 || video.Shape[0] != 1 || video.Shape[1] != 48 ||
@@ -70,7 +70,7 @@ internal static class Magi2Sampler
             DiTUtils.SinusoidalTimestepEmbedding(audioTime, audioSchedule.SigmaAt(step) * 1000, a, 64);
             host.CopyStrided(rows, video, StridedCopySpec.Scatter(slots));
             audio.AsReadOnlySpan<float>().CopyTo(rows.AsSpan<float>()[(v * 64)..]);
-            transformer.Forward(host, prediction, rows, text, coords, types, time, count, cancel, prefetch ? Magi2ExpertLayer.ReadAheadBytes : 0);
+            transformer.Forward(transformerBackend ?? host, prediction, rows, text, coords, types, time, count, cancel, prefetch ? Magi2ExpertLayer.ReadAheadBytes : 0);
             host.CopyStrided(velocity, prediction, StridedCopySpec.Gather(slots));
             vs.Step(video, velocity, video, step);
             audioSchedule.Step(audio, audioVelocity, audio, step);

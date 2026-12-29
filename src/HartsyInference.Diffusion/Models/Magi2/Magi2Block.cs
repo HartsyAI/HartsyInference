@@ -119,18 +119,17 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
         Prepare(k, Query, KvHeads, "k");
         Prepare(v, Query + Kv, KvHeads, null);
         using Tensor sinks = source.ReadTensor(_prefix + "attention.sinks");
-        using Tensor result = new(q.Shape, DType.F32);
+        using Tensor rows = new(new TensorShape(count, Query), DType.F32);
         // FlashAttention rounds its output before the sink takes softmax mass. Fusing the sink loses that BF16 boundary.
         using Tensor mass = new(new TensorShape(1, Heads, count), DType.F32);
-        backend.Attention(AttentionCall.FromFlashAttention(result, q, k, v, count, false, 0, 1f / MathF.Sqrt(Dim),
-            0, null, 0, null) with { Lse = mass });
-        RoundInPlace(backend, result);
+        backend.Attention(AttentionCall.FromDecodeWithLengths(rows, q, k, v, [count], false, 1f / MathF.Sqrt(Dim), mass));
+        RoundInPlace(backend, rows);
         backend.Scale(sinks, sinks, -1);
         backend.BroadcastAdd(mass, sinks, Heads, count);
         backend.Sigmoid(mass, mass);
-        backend.GroupScale(result, result, mass, GroupScaleSpec.PerRow());
-        using Tensor rows = new(new TensorShape(count, Query), DType.F32);
-        backend.Permute0213(rows, result, Heads, count, Dim);
+        using Tensor perHead = new(gates.Shape, DType.F32);
+        backend.Transpose2D(perHead, mass, Heads, count);
+        backend.GroupScale(rows, rows, perHead, GroupScaleSpec.PerGroup(Dim, Heads, GateFunction.Identity));
         RoundInPlace(backend, rows);
         backend.Sigmoid(gates, gates);
         backend.GroupScale(rows, rows, gates, GroupScaleSpec.PerGroup(Dim, Heads, GateFunction.Identity));

@@ -1,3 +1,5 @@
+using HartsyInference.Core.Backends;
+using HartsyInference.Tests.Shared;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Magi2;
@@ -44,14 +46,21 @@ public sealed class Magi2TransformerTests(ITestOutputHelper log)
     [Trait("Category", "Integration")]
     public void EachBlockFromReferenceInput() => Compare(isolated: true);
 
-    private void Compare(bool isolated)
+    [Magi2Fact("MAGI2_TRANSFORMER_REFERENCE")]
+    [Trait("Category", "GpuIntegration")]
+    public void CudaBlocks() => Compare(isolated: true, cuda: true);
+
+    private void Compare(bool isolated, bool cuda = false)
     {
         string path = Environment.GetEnvironmentVariable("MAGI2_W4A8")!;
         string reference = Environment.GetEnvironmentVariable("MAGI2_TRANSFORMER_REFERENCE")!;
         using ShardedSafeTensorSet source = ShardedSafeTensorSet.OpenFiles([path],
             new ShardSetOptions { PreadOnlyShards = [Path.GetFileName(path)] });
         using ShardedSafeTensorSet expected = ShardedSafeTensorSet.OpenFiles([reference]);
-        using CpuBackend backend = new();
+        using CpuBackend host = new();
+        using IBackend? gpu = cuda ? GpuDevices.OpenCuda() : null;
+        IBackend backend = gpu ?? host;
+        backend.CacheWeightCasts = false;
         using Tensor latents = expected.ReadTensor("latents");
         using Tensor text = expected.ReadTensor("text");
         using Tensor coords = expected.ReadTensor("coords");
@@ -70,6 +79,7 @@ public sealed class Magi2TransformerTests(ITestOutputHelper log)
 
         void Check(string key, Tensor value)
         {
+            backend.OffloadActivation(value);
             Assert.True(stages.Add(key));
             using Tensor stored = expected.ReadTensor(key);
             using Tensor target = stored.CastTo(DType.F32);
@@ -86,7 +96,7 @@ public sealed class Magi2TransformerTests(ITestOutputHelper log)
             using Tensor sin = new(cos.Shape, DType.F32);
             Magi2Transformer.BuildRope(coords, [1, 2, 0], cos, sin);
             using TensorReadAhead<Magi2ExpertRead> reader = new(static request => request.Load());
-            using Magi2Residency residency = new(backend, 2 * Magi2Residency.ExpertBytes);
+            using Magi2Residency residency = new(host, 2 * Magi2Residency.ExpertBytes);
             for (int i = 0; i < 40; i++)
             {
                 using Tensor input = expected.ReadTensor(i == 0 ? "embedded" : $"layer.{i - 1}");
