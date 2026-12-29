@@ -23,8 +23,15 @@ export function commandSettings(args, backend, required) {
   requireValue(Array.isArray(args) && args.every(arg => typeof arg === 'string'), 'CLI argument array');
   const verbs = {tsv: ['text'], png: ['image'], wav: ['speak', 'music', 'live-music']};
   const commands = verbs[required.split('.').at(-1).toLowerCase()];
-  const start = args.findIndex(arg => commands?.includes(arg));
-  requireValue(start >= 0 && !args.slice(0, start).some(arg => arg.startsWith('-')), 'generation command');
+  const launcher = args[0]?.split(/[\\/]/).at(-1);
+  let start = 0;
+  if (/^dotnet(?:\.exe)?$/i.test(launcher)) {
+    requireValue(/(?:^|[\\/])HartsyInference\.Cli\.dll$/i.test(args[1]), 'CLI assembly');
+    start = 2;
+  } else if (/^HartsyInference\.Cli(?:\.exe)?$/i.test(launcher)) {
+    start = 1;
+  }
+  requireValue(commands?.includes(args[start]), 'generation command');
   const settings = [args[start]];
   let selected, scored = false, teacher = false;
   for (let i = start + 1; i < args.length; i++) {

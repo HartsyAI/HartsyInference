@@ -21,10 +21,10 @@ function fixture() {
 }
 
 test('the command records settings independently of build and output paths', () => {
-  const args = ['dotnet', 'a.dll', 'text', '-b', 'cpu', '--seed', '1', '--set', 'threads=2', '-o', 'a', '--scores-out=a.tsv'];
+  const args = ['dotnet', 'a/HartsyInference.Cli.dll', 'text', '-b', 'cpu', '--seed', '1', '--set', 'threads=2', '-o', 'a', '--scores-out=a.tsv'];
   const parse = command => commandSettings(command, 'cpu', 'text.tsv');
   const base = parse(args);
-  const forced = parse(['dotnet', 'b.dll', ...args.slice(2, 9), '--output=b', '--scores-out', 'b.tsv', '--teacher-force=a.tsv']);
+  const forced = parse(['b\\HartsyInference.Cli.exe', ...args.slice(2, 9), '--output=b', '--scores-out', 'b.tsv', '--teacher-force=a.tsv']);
   assert.equal(base.decode, 'free');
   assert.equal(forced.decode, 'teacher');
   assert.deepEqual(base.settings, forced.settings);
@@ -38,6 +38,13 @@ test('the command records settings independently of build and output paths', () 
   assert.throws(() => commandSettings(args, 'cuda', 'text.tsv'));
   assert.throws(() => commandSettings(args, 'cpu', 'image.png'));
   assert.equal(commandSettings(['image', '--backend=cpu'], 'cpu', 'image.png').decode, undefined);
+});
+
+test('a prompt matching a different command cannot substitute for the CLI verb', () => {
+  for (const prefix of [[], ['HartsyInference.Cli'], ['dotnet', '/a/HartsyInference.Cli.dll']]) {
+    const args = [...prefix, 'text', 'image', '--backend', 'cpu'];
+    assert.throws(() => commandSettings(args, 'cpu', 'image.png'), /generation command/);
+  }
 });
 
 test('the backend and effective CLI settings must be explicit on every run', () => {
