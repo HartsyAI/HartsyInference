@@ -46,6 +46,8 @@ public sealed class InferenceEngine : IInferenceEngine
     // One miss at a time chooses victims, builds and publishes, so no choice is made from a cache another miss is about to change.
     private readonly SemaphoreSlim _constructionGate = new(1, 1);
     private const string ConstructionTurnKey = "construction-turn";
+    // Set under the cache lock. A busy construction or device gate defers the sweep to another safe boundary.
+    private volatile bool _pendingGenerationSweep;
     private readonly Dictionary<string, int> _pipelineLeases = new(FileSystemPathIdentity.Comparer);
     // Explicit keep survives automatic eviction until the caller frees memory or disposes the engine.
     private readonly HashSet<string> _keptPipelines = new(FileSystemPathIdentity.Comparer);
@@ -429,6 +431,7 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <summary>Like <see cref="GetOrConstructRecipe"/>, but the pipeline stays leased until the caller disposes the lease.</summary>
     internal LeasedRecipe GetOrConstructRecipeLeased(ModelSpec spec, ImageRequest? request = null, string? alsoKeepPath = null, CancellationToken cancel = default)
     {
+        if (_pendingGenerationSweep) RecoverGenerationMemory(ownsDevices: false);
         if (string.IsNullOrEmpty(spec.LocalPath))
         {
             throw NoCheckpoint(spec);
@@ -590,8 +593,8 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
-    /// <summary>Runs a generation and, when it fails for lack of VRAM, releases every device buffer the engine holds
-    /// before rethrowing — so the failure costs one request, not the process.</summary>
+    /// <summary>Runs a generation and attempts to reclaim idle device memory on allocation failure.
+    /// A held recipe defers the sweep until the last lease ends. The host must resolve the pipeline again on retry.</summary>
     /// <remarks>A pipeline uploads its components phase by phase (text encoder, then DiT, then VAE) and only frees them
     /// on the success path. An <see cref="OutOfVramException"/> partway through therefore leaves every earlier phase
     /// resident with nothing running — the measured symptom was ~11.5 GB held after a failed request, which then made a
@@ -616,29 +619,65 @@ public sealed class InferenceEngine : IInferenceEngine
         }
         catch (Exception ex) when (NeedsVramCleanup(ex))
         {
-            Logs.Error("[Engine] Generation ran out of VRAM — releasing device memory held by the partially-loaded pipeline.", ex);
-            try
-            {
-                // Unlike EvictOtherCheckpointPipelines (which falls back to a pool trim while any recipe pipeline is
-                // still cached, to avoid nuking a healthy resident model), the full sweep is the right call here: the
-                // failing pipeline IS cached, so the guarded branch would never fire, and leaving a half-loaded
-                // pipeline's phases resident is the whole defect. Eviction is recoverable — weights re-upload from
-                // their host tensors on next use, the same cycle QwenImagePipeline.EvictResidentTransformer relies on.
-                // A kept recipe or audio runner can own weights on this device independently of the failed job.
-                bool protectedRecipe;
-                lock (_pipelineCacheLock)
-                {
-                    protectedRecipe = _keptPipelines.Count > 0;
-                }
-                if (HasResidentAudio || protectedRecipe) _backend?.TrimMemoryPool();
-                else _backend?.FreeAllDeviceMemory();
-            }
-            catch (Exception cleanupEx)
-            {
-                Logs.Error("[Engine] Post-OOM device cleanup itself failed — the process may still be holding VRAM.", cleanupEx);
-            }
+            Logs.Error("[Engine] Generation ran out of VRAM. Reclaiming idle pipelines and device memory.", ex);
+            RecoverGenerationMemory(ownsDevices: true);
             throw;
         }
+    }
+
+    // A device sweep drops weights without clearing a pipeline's own residency flags. Remove those instances
+    // from both caches first. If a lease survives the failed generation, its release retries outside the gate.
+    private void RecoverGenerationMemory(bool ownsDevices)
+    {
+        try
+        {
+            if (!TrySweepGeneration(ownsDevices) && ownsDevices) _backend?.TrimMemoryPool();
+        }
+        catch (Exception error)
+        {
+            Logs.Error("[Engine] Post-OOM device cleanup failed. The process may still be holding VRAM.", error);
+        }
+    }
+
+    private bool TrySweepGeneration(bool ownsDevices)
+    {
+        if (HasResidentAudio) return false;
+        lock (_pipelineCacheLock)
+        {
+            if (ownsDevices && _keptPipelines.Count == 0) _pendingGenerationSweep = true;
+            if (DeferSweepUnderLock()) return false;
+        }
+        // A construction can be between uploading and publishing. Never wait for its turn from inside
+        // a device gate, or for a device that the owner of a long-lived lease might still hold.
+        if (!_constructionGate.Wait(0)) return false;
+        try
+        {
+            IDisposable? gate = null;
+            if (!ownsDevices && !DeviceGate.TryAcquireAll(OwnedBackends(), TimeSpan.Zero, out gate)) return false;
+            using (gate)
+            {
+                if (HasResidentAudio) return false;
+                EvictedPipelines idle;
+                lock (_pipelineCacheLock)
+                {
+                    if (DeferSweepUnderLock()) return false;
+                    idle = RemoveVictims([.. _recipePipelines.Keys], [.. _videoRecipePipelines.Keys]);
+                }
+                if (idle.Count > 0) ReleaseEvicted(idle);
+                else _backend?.FreeAllDeviceMemory();
+                return true;
+            }
+        }
+        finally
+        {
+            _constructionGate.Release();
+        }
+    }
+
+    private bool DeferSweepUnderLock()
+    {
+        // A concurrent release or model switch may have completed recovery while we acquired the gates.
+        return !_pendingGenerationSweep || _keptPipelines.Count > 0 || _pipelineLeases.Count > 0;
     }
 
     internal PlacementConfig RecipePlacement =>
@@ -719,19 +758,6 @@ public sealed class InferenceEngine : IInferenceEngine
     internal static bool NeedsVramCleanup(Exception error) =>
         error is OutOfVramException { IsAdmissionRefusal: false }
         || error is AggregateException aggregate && aggregate.InnerExceptions.Any(NeedsVramCleanup);
-
-    /// <summary>Escalating a VRAM policy and retrying CANNOT live here, despite this being the engine's OOM boundary.</summary>
-    /// <remarks>Two independent reasons, both learned by producing corrupted output rather than by reading:
-    /// <list type="number">
-    /// <item>The cleanup above wipes device memory but leaves every cached pipeline alive still believing its
-    /// weights are resident (<c>_ditResident</c> and friends). A retry then skips the preload and computes against
-    /// freed memory — the generation SUCCEEDS and returns garbage, which is strictly worse than the OOM it
-    /// replaced. Only <see cref="FreeMemory"/> is safe to retry after, because it disposes the pipelines first.</item>
-    /// <item><paramref name="generate"/> is a closure over an ALREADY-RESOLVED pipeline. Disposing pipelines here
-    /// would leave that closure holding a disposed one, and re-resolving is impossible from inside it.</item>
-    /// </list>
-    /// So the retry belongs at a layer that can re-resolve the pipeline — the host, which already frees correctly
-    /// before its own retry.</remarks>
 
     /// <summary>Runs a recipe's <c>Construct</c> and, on <b>any</b> failure, releases every device buffer it allocated
     /// before rethrowing.</summary>
@@ -926,6 +952,7 @@ public sealed class InferenceEngine : IInferenceEngine
     internal LeasedVideoRecipe GetOrConstructVideoRecipeLeased(ModelSpec spec, VideoRequest? request = null,
         VideoPlan? plan = null, CancellationToken cancel = default)
     {
+        if (_pendingGenerationSweep) RecoverGenerationMemory(ownsDevices: false);
         if (string.IsNullOrEmpty(spec.LocalPath))
         {
             throw NoCheckpoint(spec);
@@ -1541,6 +1568,9 @@ public sealed class InferenceEngine : IInferenceEngine
             _residentBytes.Remove(victim);
             _keptPipelines.Remove(victim);
         }
+        // Consume the pending recovery only once all old instances have left the caches. A failed gate
+        // attempt leaves it set so the next lookup or final lease release can try again.
+        if (_recipePipelines.Count == 0 && _videoRecipePipelines.Count == 0) _pendingGenerationSweep = false;
         return new EvictedPipelines(images, videos);
     }
 
@@ -1630,10 +1660,13 @@ public sealed class InferenceEngine : IInferenceEngine
 
     private void ReleasePipelineLease(string key)
     {
+        bool recover;
         lock (_pipelineCacheLock)
         {
             ReleaseLeaseUnderLock(key);
+            recover = !DeferSweepUnderLock();
         }
+        if (recover) RecoverGenerationMemory(ownsDevices: false);
     }
 
     /// <summary>Only the last user can remove the pipeline. Take the construction turn before the device gate,
@@ -1642,11 +1675,13 @@ public sealed class InferenceEngine : IInferenceEngine
     {
         using IDisposable turn = AcquireConstructionTurn(CancellationToken.None);
         EvictedPipelines victims;
+        bool audio = HasResidentAudio;
         lock (_pipelineCacheLock)
         {
             if (!ReleaseLeaseUnderLock(key)) return;
-            victims = RemoveVictims(_recipePipelines.ContainsKey(key) ? [key] : [],
-                _videoRecipePipelines.ContainsKey(key) ? [key] : []);
+            victims = !DeferSweepUnderLock() && !audio
+                ? RemoveVictims([.. _recipePipelines.Keys], [.. _videoRecipePipelines.Keys])
+                : RemoveVictims(_recipePipelines.ContainsKey(key) ? [key] : [], _videoRecipePipelines.ContainsKey(key) ? [key] : []);
         }
         if (victims.Count == 0) return;
         using IDisposable gate = DeviceGate.AcquireAll(GateBackends());
@@ -1802,6 +1837,7 @@ public sealed class InferenceEngine : IInferenceEngine
             _videoRecipePipelines.Clear();
             _residentBytes.Clear();
             _keptPipelines.Clear();
+            _pendingGenerationSweep = false;
         }
         // IsValueCreated throughout, so releasing memory never forces a service (and its caches) into existence.
         if (_vision.IsValueCreated)

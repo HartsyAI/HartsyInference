@@ -1,3 +1,6 @@
+using System.Reflection;
+using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Engine.Dispatch;
@@ -8,6 +11,7 @@ using HartsyInference.Engine.Recipes.Image;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.Engine.Tests.Services;
 using HartsyInference.ModelAssets.Metadata;
 using Xunit;
 
@@ -313,6 +317,163 @@ public sealed class RecipeRetentionTests : IDisposable
     }
 
     [Fact]
+    public void DeferredOomSweepDoesNotRetireTheReplacementCheckpoint()
+    {
+        using InferenceEngine engine = new("cpu") { PipelineLeaseWait = TimeSpan.Zero };
+        LeasedRecipe active = engine.GetOrConstructRecipeLeased(_image);
+        Probe original = Assert.IsType<Probe>(active.Pipeline);
+        using (active.Lease)
+        {
+            Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw new OutOfVramException(4096, 0)));
+            File.WriteAllBytes(_image.LocalPath!, [1]);
+            HartsyInferenceException busy = Assert.Throws<HartsyInferenceException>(() => engine.GetOrConstructRecipe(_image));
+            Assert.Contains("still serving", busy.Message);
+            Assert.Equal(0, original.Disposals);
+        }
+        LeasedRecipe next = engine.GetOrConstructRecipeLeased(_image);
+        Probe replacement = Assert.IsType<Probe>(next.Pipeline);
+        next.Lease.Dispose();
+        Assert.Equal(1, original.Disposals);
+        Assert.NotSame(original, replacement);
+        Assert.Same(replacement, engine.GetOrConstructRecipe(_image));
+        Assert.Equal(0, replacement.Disposals);
+    }
+
+    [Fact]
+    public void DriverOomRetiresTheCacheBeforeSweepingAfterTheFinalLease()
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, AudioRuntimeRetryTests.SweepBackend>();
+        using InferenceEngine engine = new(backend, "cpu");
+        AudioRuntimeRetryTests.SweepBackend device = (AudioRuntimeRetryTests.SweepBackend)backend;
+        LeasedRecipe first = engine.GetOrConstructRecipeLeased(_image);
+        LeasedRecipe other = engine.GetOrConstructRecipeLeased(_image);
+        Probe model = Assert.IsType<Probe>(first.Pipeline);
+        Assert.Same(model, other.Pipeline);
+        OutOfVramException failure = new(4096, 0);
+        Assert.Same(failure, Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw failure)));
+        first.Lease.Dispose();
+        Assert.Equal(0, model.Disposals);
+        Assert.Equal(0, device.Sweeps);
+        other.Lease.Dispose();
+        Assert.Equal(1, model.Disposals);
+        Assert.Equal(1, device.Sweeps);
+        Assert.Empty(engine.LoadedPipelineKeys);
+        LeasedRecipe retry = engine.GetOrConstructRecipeLeased(_image);
+        Assert.NotSame(model, retry.Pipeline);
+        retry.Lease.Dispose();
+        Assert.Equal(1, device.Sweeps);
+    }
+
+    [Fact]
+    public void LastReleaseWhileTheDeviceIsBusyRetriesOnTheNextLookup()
+    {
+        using IDisposable profile = KnobProfileScope.Push(KnobProfile.Create("recovery").With(EngineKnobs.SameGpuConcurrent, false));
+        IBackend backend = DispatchProxy.Create<IBackend, AudioRuntimeRetryTests.SweepBackend>();
+        using InferenceEngine engine = new(backend, "cpu");
+        AudioRuntimeRetryTests.SweepBackend device = (AudioRuntimeRetryTests.SweepBackend)backend;
+        LeasedRecipe first = engine.GetOrConstructRecipeLeased(_image);
+        Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw new OutOfVramException(4096, 0)));
+        device.Device = DeviceKind.Cuda(61249);
+        using (DeviceGate.Acquire(backend))
+        {
+            first.Lease.Dispose();
+            Assert.Equal(0, device.Sweeps);
+            Assert.Equal(0, Assert.IsType<Probe>(first.Pipeline).Disposals);
+        }
+        device.Device = DeviceKind.Cpu;
+        LeasedRecipe retry = engine.GetOrConstructRecipeLeased(_image);
+        Assert.NotSame(first.Pipeline, retry.Pipeline);
+        Assert.Equal(1, device.Sweeps);
+        retry.Lease.Dispose();
+        Assert.Equal(1, device.Sweeps);
+    }
+
+    [Fact]
+    public void LastReleaseDuringConstructionRetriesBeforeReusingVideo()
+    {
+        using InferenceEngine engine = new("cpu");
+        LeasedVideoRecipe first = engine.GetOrConstructVideoRecipeLeased(_video);
+        Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw new OutOfVramException(4096, 0)));
+        // The idle-pipeline path owns the construction turn here. Abort before it removes any victims.
+        engine.ActivationCopyFailureForTests = () =>
+        {
+            first.Lease.Dispose();
+            throw new InvalidOperationException("injected copy failure");
+        };
+        Assert.Throws<InvalidOperationException>(() => engine.GenerateWithIdlePipelinesReleased(static () => true, default));
+        engine.ActivationCopyFailureForTests = null;
+        Assert.Equal(0, Assert.IsType<Probe>(first.Pipeline).Disposals);
+        LeasedVideoRecipe retry = engine.GetOrConstructVideoRecipeLeased(_video);
+        Assert.NotSame(first.Pipeline, retry.Pipeline);
+        Assert.Equal(1, Assert.IsType<Probe>(first.Pipeline).Disposals);
+        retry.Lease.Dispose();
+        Assert.Equal(0, Assert.IsType<Probe>(retry.Pipeline).Disposals);
+    }
+
+    [Fact]
+    public void ABackendResetCannotCarryRecoveryIntoTheReplacementCache()
+    {
+        using InferenceEngine engine = new("cpu");
+        LeasedRecipe failed = engine.GetOrConstructRecipeLeased(_image);
+        Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw new OutOfVramException(4096, 0)));
+        engine.SetBackend("cpu");
+        LeasedRecipe fresh = engine.GetOrConstructRecipeLeased(_image);
+        Assert.NotSame(failed.Pipeline, fresh.Pipeline);
+        failed.Lease.Dispose();
+        fresh.Lease.Dispose();
+        Assert.Single(engine.LoadedPipelineKeys);
+        Assert.Equal(0, Assert.IsType<Probe>(fresh.Pipeline).Disposals);
+    }
+
+    [Fact]
+    public void OomEvictsAnIdleVideoEvenWhenDisposalFailsAndPreservesTheGenerationError()
+    {
+        using InferenceEngine engine = new("cpu");
+        LeasedVideoRecipe video = engine.GetOrConstructVideoRecipeLeased(_video);
+        Probe model = Assert.IsType<Probe>(video.Pipeline);
+        video.Lease.Dispose();
+        model.FailDispose = true;
+        AggregateException failure = new(new OutOfVramException(4096, 0));
+        Assert.Same(failure, Assert.Throws<AggregateException>(() => engine.GenerateWithVramCleanup<int>(() => throw failure)));
+        Assert.Equal(1, model.Disposals);
+        Assert.Empty(engine.LoadedPipelineKeys);
+        LeasedVideoRecipe retry = engine.GetOrConstructVideoRecipeLeased(_video);
+        Assert.NotSame(model, retry.Pipeline);
+        retry.Lease.Dispose();
+    }
+
+    [Fact]
+    public void ExplicitKeepBlocksOomSweepAndWarmRequestsRemainUsable()
+    {
+        IBackend backend = DispatchProxy.Create<IBackend, AudioRuntimeRetryTests.SweepBackend>();
+        using InferenceEngine engine = new(backend, "cpu");
+        ImageRequest request = new() { Prompt = "", Memory = new MemoryPolicy { Retention = "keep" } };
+        LeasedRecipe image = engine.GetOrConstructRecipeLeased(_image, request);
+        Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw new OutOfVramException(4096, 0)));
+        image.Lease.Dispose();
+        LeasedRecipe next = engine.GetOrConstructRecipeLeased(_image, request);
+        Assert.Same(image.Pipeline, next.Pipeline);
+        next.Lease.Dispose();
+        Assert.Equal(0, ((AudioRuntimeRetryTests.SweepBackend)backend).Sweeps);
+        Assert.Equal(0, Assert.IsType<Probe>(image.Pipeline).Disposals);
+    }
+
+    [Fact]
+    public void UnloadOnTheLastLeaseCompletesPendingOomRecoveryOnce()
+    {
+        using InferenceEngine engine = new("cpu");
+        VideoRequest request = new() { Prompt = "", Memory = new MemoryPolicy { Retention = "unload" } };
+        LeasedVideoRecipe video = engine.GetOrConstructVideoRecipeLeased(_video, request);
+        Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw new OutOfVramException(4096, 0)));
+        video.Lease.Dispose();
+        Assert.Equal(1, Assert.IsType<Probe>(video.Pipeline).Disposals);
+        Assert.Empty(engine.LoadedPipelineKeys);
+        LeasedRecipe next = engine.GetOrConstructRecipeLeased(_image);
+        next.Lease.Dispose();
+        Assert.Equal(0, Assert.IsType<Probe>(next.Pipeline).Disposals);
+    }
+
+    [Fact]
     public void EngineUnloadAppliesToVideoAfterFailedGeneration()
     {
         using InferenceEngine engine = new("cpu", new EngineOptions { Memory = new MemoryPolicy { Retention = "unload" } });
@@ -389,6 +550,7 @@ public sealed class RecipeRetentionTests : IDisposable
     private sealed class Probe : IRecipePipeline, IVideoRecipePipeline
     {
         public int Disposals { get; private set; }
+        internal bool FailDispose { get; set; }
 
         public ImageResult Generate(ImageRequest request, ImageEffectiveSettings settings, IProgress<StepPreview>? progress,
             CancellationToken cancel) => throw new NotSupportedException();
@@ -396,6 +558,10 @@ public sealed class RecipeRetentionTests : IDisposable
         public VideoGenerationResult Generate(VideoRequest request, VideoEffectiveSettings settings, IProgress<StepPreview>? progress,
             CancellationToken cancel) => throw new NotSupportedException();
 
-        public void Dispose() => Disposals++;
+        public void Dispose()
+        {
+            Disposals++;
+            if (FailDispose) throw new IOException("Injected release failure.");
+        }
     }
 }
