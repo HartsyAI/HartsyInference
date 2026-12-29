@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Diffusion.Models.Magi2;
@@ -7,6 +8,9 @@ namespace HartsyInference.Diffusion.Models.Magi2;
 /// <summary>Runs the rows assigned to one expert. The layer borrows the checkpoint for its lifetime.</summary>
 internal sealed class Magi2ExpertLayer
 {
+    /// <summary>Storage for the larger of the two decoded matrices, excluding transient codec workspace.</summary>
+    internal const int ReadAheadBytes = 2 * Magi2ExpertMatrix.Intermediate * Magi2ExpertMatrix.HeadWidth * sizeof(ushort);
+
     private readonly Magi2ExpertMatrix _gateUp;
     private readonly Magi2ExpertMatrix _down;
 
@@ -17,7 +21,8 @@ internal sealed class Magi2ExpertLayer
     }
 
     /// <summary>Project a nonempty BF16 [tokens, head width] batch into a caller-owned BF16 output.</summary>
-    internal void Forward(IBackend backend, Tensor output, Tensor input, int head, int expert, CancellationToken cancel = default)
+    internal void Forward(IBackend backend, Tensor output, Tensor input, int head, int expert, CancellationToken cancel = default,
+        TensorReadAhead<Magi2ExpertRead>? reader = null, int nextExpert = -1)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(input);
@@ -29,15 +34,20 @@ internal sealed class Magi2ExpertLayer
         cancel.ThrowIfCancellationRequested();
         int count = checked((int)input.Shape[0]);
         using Tensor hidden = new(new TensorShape(count, Magi2ExpertMatrix.Intermediate), DType.F32);
-        using (Tensor weights = _gateUp.ReadBf16(head, expert))
+        Magi2ExpertRead gateRead = new(_gateUp, head, expert);
+        Magi2ExpertRead downRead = new(_down, head, expert);
+        using (Tensor weights = reader is { Pending: true } ? reader.Take(gateRead) : gateRead.Load())
         using (Tensor rows = new(input.Shape, DType.F32))
         {
+            reader?.Start(downRead);
             backend.CastToF32(rows, input);
             ProjectHidden(backend, hidden, rows, weights);
         }
 
         cancel.ThrowIfCancellationRequested();
-        using Tensor down = _down.ReadBf16(head, expert);
+        using Tensor down = reader is null ? downRead.Load() : reader.Take(downRead);
+        if (nextExpert >= 0)
+            reader?.Start(new Magi2ExpertRead(_gateUp, head, nextExpert));
         using Tensor projected = new(output.Shape, DType.F32);
         backend.Linear(projected, hidden, down, null);
         backend.CastToBf16(output, projected);
@@ -79,4 +89,11 @@ internal sealed class Magi2ExpertLayer
         backend.CastToBf16(rounded, tensor);
         backend.CastToF32(tensor, rounded);
     }
+}
+
+/// <summary>Identity of a decoded projection, including its source bank and routing head.</summary>
+internal readonly record struct Magi2ExpertRead(Magi2ExpertMatrix Matrix, int Head, int Expert)
+{
+    /// <summary>Read and decode one owned projection without calling the compute backend.</summary>
+    internal Tensor Load() => Matrix.ReadBf16(Head, Expert);
 }

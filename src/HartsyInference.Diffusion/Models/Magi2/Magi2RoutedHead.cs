@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Routing;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Diffusion.Models.Magi2;
@@ -33,7 +34,7 @@ internal sealed class Magi2RoutedHead
 
     /// <summary>Route BF16 rows, run each selected expert once, and combine into BF16 rows.</summary>
     internal void Forward(IBackend backend, Tensor output, Tensor input, CancellationToken cancel = default,
-        Action<int, Tensor>? observeIds = null)
+        Action<int, Tensor>? observeIds = null, TensorReadAhead<Magi2ExpertRead>? reader = null)
     {
         if (input.Shape.Rank != 2 || input.Shape[0] < 1 || input.Shape[1] != Width || output.Shape != input.Shape ||
             input.DType != DType.BF16 || output.DType != DType.BF16)
@@ -71,7 +72,14 @@ internal sealed class Magi2RoutedHead
             using Tensor batch = new(gathered.Shape, DType.BF16);
             backend.CastToBf16(batch, gathered);
             using Tensor projected = new(batch.Shape, DType.BF16);
-            _layer.Forward(backend, projected, batch, _head, expert, cancel);
+            int next = -1;
+            if (reader is not null)
+            {
+                next = expert + 1;
+                while (next < Experts && starts[next] == starts[next + 1])
+                    next++;
+            }
+            _layer.Forward(backend, projected, batch, _head, expert, cancel, reader, next == Experts ? -1 : next);
             using Tensor destination = results.SliceRows(start, length);
             backend.CastToF32(destination, projected);
             backend.OffloadActivation(destination);

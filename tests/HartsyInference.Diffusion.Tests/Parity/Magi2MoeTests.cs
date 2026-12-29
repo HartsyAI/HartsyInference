@@ -110,6 +110,10 @@ public sealed class Magi2MoeTests(ITestOutputHelper output)
         Assert.Equal(["normalized", "split", "heads", "routed", "shared", "specific", "output"], stages);
         Assert.Equal(16, heads);
         Assert.Equal(0, mismatches);
+
+        using Tensor prefetched = new(result.Shape, result.DType);
+        layer.Forward(backend, prefetched, input, [1, 1, 1], readAheadBytes: Magi2ExpertLayer.ReadAheadBytes);
+        Assert.True(result.AsReadOnlySpan<ushort>().SequenceEqual(prefetched.AsReadOnlySpan<ushort>()));
         Assert.Equal(0, source.MappedShardCount);
     }
 

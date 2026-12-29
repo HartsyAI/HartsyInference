@@ -19,6 +19,8 @@ with maximum absolute error 0.015625 and relative L2 0.00057327.
 
 Layer 2, one saved random BF16 token for each of the three modality groups. All 384 top-eight
 selections across the 16 heads matched. Stage limits were 0.25 maximum absolute and 0.01 relative L2.
+The sequential run and a run allowing 4 MiB for one decoded projection ahead returned identical
+BF16 output bytes. This allowance excludes working tensors and transient decoder buffers.
 
 | Stage | Maximum absolute | Relative L2 |
 | --- | ---: | ---: |
