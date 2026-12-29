@@ -18,7 +18,7 @@ using Xunit;
 namespace HartsyInference.Engine.Tests.MemoryAdmission;
 
 /// <summary>CPU probes exercise the real recipe cache, lease accounting and eviction without loading a checkpoint.</summary>
-public sealed class RecipeRetentionTests : IDisposable
+public sealed partial class RecipeRetentionTests : IDisposable
 {
     private const string ImageName = "retention-test-image";
     private const string VideoName = "retention-test-video";
@@ -416,10 +416,13 @@ public sealed class RecipeRetentionTests : IDisposable
         using InferenceEngine engine = new("cpu");
         LeasedRecipe failed = engine.GetOrConstructRecipeLeased(_image);
         Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw new OutOfVramException(4096, 0)));
+        Assert.Throws<RecipeInUseException>(() => engine.SetBackend("cpu"));
+        Assert.Equal(0, Assert.IsType<Probe>(failed.Pipeline).Disposals);
+        failed.Lease.Dispose();
+        Assert.Equal(1, Assert.IsType<Probe>(failed.Pipeline).Disposals);
         engine.SetBackend("cpu");
         LeasedRecipe fresh = engine.GetOrConstructRecipeLeased(_image);
         Assert.NotSame(failed.Pipeline, fresh.Pipeline);
-        failed.Lease.Dispose();
         fresh.Lease.Dispose();
         Assert.Single(engine.LoadedPipelineKeys);
         Assert.Equal(0, Assert.IsType<Probe>(fresh.Pipeline).Disposals);
@@ -550,6 +553,7 @@ public sealed class RecipeRetentionTests : IDisposable
     private sealed class Probe : IRecipePipeline, IVideoRecipePipeline
     {
         public int Disposals { get; private set; }
+        public Action? OnDispose { get; set; }
         internal bool FailDispose { get; set; }
 
         public ImageResult Generate(ImageRequest request, ImageEffectiveSettings settings, IProgress<StepPreview>? progress,
@@ -561,6 +565,7 @@ public sealed class RecipeRetentionTests : IDisposable
         public void Dispose()
         {
             Disposals++;
+            OnDispose?.Invoke();
             if (FailDispose) throw new IOException("Injected release failure.");
         }
     }

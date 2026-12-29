@@ -45,6 +45,7 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
         ArgumentNullException.ThrowIfNull(spec);
         ArgumentNullException.ThrowIfNull(request);
         // Planning may probe sparse attention or checkpoint-specific backend capabilities.
+        using InferenceEngine.RecipeOperation planning = _engine.BeginRecipeOperation();
         if (request.Memory is not null || _engine.MemoryPolicy is not null) _engine.ResolvePrimaryMemory(request.Memory);
         VideoRequestExecutionBinding binding = VideoRequestExecutionBinding.Create(spec, request);
         ModelSpec plannedSpec = binding.Model;
@@ -410,6 +411,7 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
     public async Task<VideoGenerationResult> GenerateAsync(ModelSpec spec, VideoRequest request, IProgress<StepPreview>? progress = null,
         CancellationToken cancel = default)
     {
+        using InferenceEngine.RecipeOperation opening = _engine.BeginRecipeOperation();
         VideoPlan plan = await PlanAsync(spec, request, cancel).ConfigureAwait(false);
         return await GenerateAsync(plan, request, progress, cancel).ConfigureAwait(false);
     }
@@ -420,6 +422,7 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
     {
         ArgumentNullException.ThrowIfNull(plan);
         ArgumentNullException.ThrowIfNull(request);
+        using InferenceEngine.RecipeOperation opening = _engine.BeginRecipeOperation();
         VideoPlan executionPlan = VideoRequestExecutionBinding.RequirePlannedState(plan);
         VideoRequest executionRequest = VideoRequestExecutionBinding.RequireUnchanged(executionPlan, request);
         LogPlan(executionPlan);
@@ -498,6 +501,7 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
     public async IAsyncEnumerable<VideoFrame> GenerateFramesAsync(ModelSpec spec, VideoRequest request,
         IProgress<StepPreview>? progress = null, [EnumeratorCancellation] CancellationToken cancel = default)
     {
+        using ReleasableLease opening = new(_engine.BeginRecipeOperation());
         VideoPlan plan = await PlanAsync(spec, request, cancel).ConfigureAwait(false);
         VideoPlan executionPlan = VideoRequestExecutionBinding.RequirePlannedState(plan);
         VideoRequest executionRequest = VideoRequestExecutionBinding.RequireUnchanged(executionPlan, request);
@@ -518,6 +522,7 @@ public sealed class VideoService : IVideoService, IVideoPlanningService
             resolved.Vram is null ? null : VramPolicyRegistry.Resolve(_engine.Backend, resolved.Vram));
         using IDisposable settingsScope = KnobProfileScope.Push(resolved.Settings?.Resolve());
         LeasedVideoRecipe leased = _engine.GetOrConstructVideoRecipeLeased(executionPlan.Model, resolved, executionPlan, cancel);
+        opening.Release();
         // The stream takes the lease: its producer releases it when it finishes, so eviction waits for the whole stream.
         IDisposable videoLease = leased.Lease;
         IVideoRecipePipeline pipeline = leased.Pipeline;
