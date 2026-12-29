@@ -83,8 +83,10 @@ multiples of 16. Duration rounds up to a complete group of Wan frames plus the r
 streams. See [the integration tests](../../tests/HartsyInference.Engine.Tests/Parity/Magi2GenerationTests.cs)
 and [measured limits](../Checklists/Parity/Video.md#magi-2-joint-sampling).
 
-The encoder runs on CUDA, then releases its model before denoising. Dense transformer work,
-cold experts and both decoders run on CPU. Set `MemoryPolicy.ExpertCacheRam` and
+The encoder releases its weights before the CUDA transformer runs. The CPU handles the
+scheduler, packed weight decode and both media decoders. With no expert caches the transformer
+streams expert projections to CUDA. With a host cache, experts outside the CUDA cache run
+on the CPU. Set `MemoryPolicy.ExpertCacheRam` and
 `ExpertCacheVram` for decoded BF16 experts. Both default to zero. A GPU slot needs a matching
 RAM slot. For example 12 MiB RAM and 6 MiB VRAM hold two host experts and one device expert.
 Reused experts can hit CUDA on subsequent passes. Set `Prefetch` to `off` to disable speculative
