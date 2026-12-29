@@ -1,6 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Gating;
-using HartsyInference.Core.Backends.Rotary;
+using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 
@@ -33,32 +33,21 @@ public static class EarVae
             Tensor W(string name) => weights[prefix + name];
             using Tensor norm = new(x.Shape, DType.F32);
             backend.LayerNorm(norm, x, W("pre_norm.gamma"), W("pre_norm.beta"), 1e-5f);
-            using Tensor packed = new(new TensorShape(n, 192), DType.F32);
-            backend.Linear(packed, norm, W("self_attn.to_qkv.weight"), null);
-            using Tensor q = new(x.Shape, DType.F32);
-            using Tensor k = new(x.Shape, DType.F32);
-            using Tensor v = new(x.Shape, DType.F32);
-            backend.Split([q, k, v], packed, 1);
-            backend.Rotary(RotaryCall.Rows(q, cos, sin, n, 2, 32, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf));
-            backend.Rotary(RotaryCall.Rows(k, cos, sin, n, 2, 32, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf));
-            using Tensor hq = new(new TensorShape(1, 2, n, 32), DType.F32);
-            using Tensor hk = new(hq.Shape, DType.F32);
-            using Tensor hv = new(hq.Shape, DType.F32);
-            using Tensor result = new(hq.Shape, DType.F32);
-            backend.Permute0213(hq, q, n, 2, 32);
-            backend.Permute0213(hk, k, n, 2, 32);
-            backend.Permute0213(hv, v, n, 2, 32);
-            backend.ScaledDotProductAttention(result, hq, hk, hv, null, 1 / MathF.Sqrt(32), allowF16: true);
-            backend.Permute0213(norm, result, 2, n, 32);
-            backend.Linear(q, norm, W("self_attn.to_out.weight"), null);
-            backend.Add(x, x, q);
+            AttentionLayer attention = new(
+                new AttentionLayerConfig { Heads = 2, KvHeads = 2, HeadDim = 32, Projection = AttentionProjection.FusedSlice, AllowF16 = true },
+                new AttentionLayerWeights { Qkv = W("self_attn.to_qkv.weight"), Output = W("self_attn.to_out.weight") });
+            QkRotation rotation = new(QkRotationKind.RotateHalf, cos, sin);
+            using Tensor rows = norm.Reshape(new TensorShape(1, n, 64));
+            using Tensor attended = attention.Forward(backend, rows, rows, new AttentionCallContext { QueryRotation = rotation, KeyRotation = rotation });
+            using Tensor residual = attended.Reshape(x.Shape);
+            backend.Add(x, x, residual);
             backend.LayerNorm(norm, x, W("ff_norm.gamma"), W("ff_norm.beta"), 1e-5f);
             using Tensor proj = new(new TensorShape(n, 512), DType.F32);
             using Tensor hidden = new(new TensorShape(n, 256), DType.F32);
             backend.Linear(proj, norm, W("ff.ff.0.proj.weight"), W("ff.ff.0.proj.bias"));
             backend.Glu(hidden, proj, new GluSpec(GluActivation.Silu, GluGateHalf.Second));
-            backend.Linear(q, hidden, W("ff.ff.2.weight"), W("ff.ff.2.bias"));
-            backend.Add(x, x, q);
+            backend.Linear(norm, hidden, W("ff.ff.2.weight"), W("ff.ff.2.bias"));
+            backend.Add(x, x, norm);
         }
         using Tensor channels = new(new TensorShape(1, 64, n), DType.F32);
         backend.Transpose2D(channels, x, n, 64);
