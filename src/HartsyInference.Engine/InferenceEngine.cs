@@ -64,8 +64,8 @@ public sealed class InferenceEngine : IInferenceEngine
     internal SemaphoreSlim DecisionExecution { get; } = new(1, 1);
 
     /// <summary>Queued requests must not recreate a backend after final disposal.</summary>
-    internal bool IsDisposed => _disposed;
-    private volatile bool _disposed;
+    internal bool IsDisposed => Volatile.Read(ref _decisionShutdown) is null;
+    private CancellationTokenSource? _decisionShutdown = new();
 
     /// <summary>False after an observer failure or when diagnostics were not requested.</summary>
     internal bool DiagnosticsEnabled => _options?.Diagnostics is not null && _diagnosticsFailed == 0;
@@ -565,8 +565,21 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
-    /// <summary>Acquires every placement device without sweeping another model's weights or activations.</summary>
-    internal Task<IDisposable> AcquireDeviceGateAsync(CancellationToken cancel) => DeviceGate.AcquireAllAsync(GateBackends(), cancel);
+    /// <summary>Acquire every placement device. Shutdown interrupts admission, never a decision already scoring.</summary>
+    internal async Task<IDisposable> AcquireDecisionDevicesAsync(CancellationToken cancel)
+    {
+        CancellationTokenSource? shutdown = Volatile.Read(ref _decisionShutdown);
+        ObjectDisposedException.ThrowIf(shutdown is null, this);
+        using CancellationTokenSource waiting = CancellationTokenSource.CreateLinkedTokenSource(cancel, shutdown.Token);
+        try
+        {
+            return await DeviceGate.AcquireAllAsync(GateBackends(), waiting.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (IsDisposed && !cancel.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(InferenceEngine));
+        }
+    }
 
     /// <summary>Runs a generation and, when it fails for lack of VRAM, releases every device buffer the engine holds
     /// before rethrowing — so the failure costs one request, not the process.</summary>
@@ -1919,7 +1932,10 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <inheritdoc/>
     public void Dispose()
     {
-        _disposed = true;
+        // A decision waiting for another job's device still owns the decision slot. Wake that waiter before
+        // draining the slot so shutdown can reach the bounded device teardown even when the other job stalls.
+        using CancellationTokenSource? shutdown = Interlocked.Exchange(ref _decisionShutdown, null);
+        shutdown?.Cancel();
         try
         {
             DisposeLoaded();

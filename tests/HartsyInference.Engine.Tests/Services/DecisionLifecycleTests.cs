@@ -83,6 +83,21 @@ public sealed class DecisionLifecycleTests
     }
 
     [Fact]
+    public async Task ShutdownCancelsDeviceAdmissionBeforeTeardown()
+    {
+        using IDisposable profile = KnobProfileScope.Push(KnobProfile.Create("decision").With(EngineKnobs.SameGpuConcurrent, false));
+        IBackend backend = DispatchProxy.Create<IBackend, TestDevice>();
+        InferenceEngine engine = new(backend, "cuda:61248") { DeviceReleaseWait = TimeSpan.Zero };
+        DecisionService service = (DecisionService)engine.Decisions;
+        service.Opener = (_, _) => throw new InvalidOperationException("The request must never open the model.");
+        using IDisposable occupied = DeviceGate.Acquire(backend);
+        Task queued = service.DecideAsync(Spec, "{}");
+        Assert.False(queued.IsCompleted);
+        await Task.Run(engine.Dispose).WaitAsync(Deadline);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => queued.WaitAsync(Deadline));
+    }
+
+    [Fact]
     public async Task RequestDuringDeviceSweepWaitsAndOpensANewModel()
     {
         using IDisposable profile = KnobProfileScope.Push(KnobProfile.Create("decision").With(EngineKnobs.SameGpuConcurrent, true));
@@ -270,7 +285,7 @@ public sealed class DecisionLifecycleTests
             {
                 "get_Device" => DeviceKind.Cuda(61248),
                 "get_DeviceKey" => "cuda:61248",
-                "Dispose" or "FreeAllDeviceMemory" or "TrimMemoryPool" => null,
+                "Dispose" or "FreeAllDeviceMemory" or "TrimMemoryPool" or "RefuseNewOps" => null,
                 _ => throw new NotSupportedException(targetMethod?.Name),
             };
         }
