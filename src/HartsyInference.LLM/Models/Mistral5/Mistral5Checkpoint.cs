@@ -25,6 +25,11 @@ public sealed class Mistral5Checkpoint : IDisposable
     /// <summary>The architecture read from the params file beside the weights.</summary>
     public Mistral5Config Config { get; }
 
+    /// <summary>Resolves the token embedding key, preferring the primary key when present.</summary>
+    internal string EmbeddingKey => Contains("tok_embeddings.weight")
+        ? "tok_embeddings.weight"
+        : "mm_embeddings.tok_embeddings.weight";
+
     /// <summary>Keep eligible dense weights mapped instead of keeping widened copies resident.</summary>
     internal bool MapDenseProjections { get; set; }
 
@@ -79,7 +84,7 @@ public sealed class Mistral5Checkpoint : IDisposable
     {
         TensorShape vocabulary = new(Config.VocabularySize, Config.HiddenSize);
         return _vision.ValueKind == JsonValueKind.Object
-            && (Has("tok_embeddings.weight", vocabulary) || Has("mm_embeddings.tok_embeddings.weight", vocabulary))
+            && Has(EmbeddingKey, vocabulary)
             && Has("output.weight", vocabulary) && VisionTower().HasWeights(Has);
 
         bool Has(string name, TensorShape shape) => _weights.Inventory.TryGetValue(name, out TensorLocation? entry)

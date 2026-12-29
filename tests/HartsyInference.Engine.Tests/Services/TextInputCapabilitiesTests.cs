@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
@@ -62,6 +63,51 @@ public sealed class TextInputCapabilitiesTests : IDisposable
     [InlineData(false, false)]
     public void NativeMistral5AdvertisesStillImagesOnlyForACompleteTower(bool indexed, bool complete)
     {
+        string path = WriteMistral5VisionCheckpoint(indexed, complete);
+        Assert.Equal(new TextInputCapabilities(complete, Video: false, RealtimeSession: false),
+            TextService.InputCapabilities(path));
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, null, true)]
+    [InlineData(false, null, true)]
+    public void NativeMistral5VisionUsesTheSameEmbeddingPrecedenceAsTheDecoder(bool indexed, bool? primary, bool supportsImages)
+    {
+        string path = WriteMistral5VisionCheckpoint(indexed, complete: true, primary: primary);
+        Assert.Equal(new TextInputCapabilities(supportsImages, Video: false, RealtimeSession: false),
+            TextService.InputCapabilities(path));
+    }
+
+    [Theory]
+    [InlineData(true, 1, 1, 3)]
+    [InlineData(false, 0, 1, 0)]
+    [InlineData(false, 1, -1, 0)]
+    [InlineData(false, 2, 1, 5)]
+    [InlineData(false, 1, 1, 4)]
+    [InlineData(false, 1, 1, -1)]
+    [InlineData(false, int.MaxValue, int.MaxValue, 0)]
+    public async Task NativeMistral5RejectsMalformedImageBeforeLoading(bool nullImage, int width, int height, int length)
+    {
+        string path = WriteMistral5VisionCheckpoint(indexed: false, complete: true);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, LocalPath = path, Modality = Modality.Text };
+        ImageData image = new() { Width = width, Height = height, Rgb = length < 0 ? null! : new byte[length] };
+        TextRequest request = new()
+        {
+            Device = "cpu",
+            Messages = [new TextMessage { Role = TextRole.User, Content = "Describe the image.", Images = [nullImage ? null! : image] }],
+        };
+
+        ArgumentException error = await Assert.ThrowsAsync<ArgumentException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Contains("RGB24", error.Message);
+        Assert.Equal("request", error.ParamName);
+        Assert.Empty(engine.Text.LoadedResidency);
+    }
+
+    private string WriteMistral5VisionCheckpoint(bool indexed, bool complete, bool? primary = true)
+    {
         File.WriteAllText(Path.Combine(_root, "params.json"), """
             {
               "dim":32,"hidden_dim":32,"vocab_size":297,"max_position_embeddings":32,"n_layers":4,"n_heads":2,
@@ -94,7 +140,6 @@ public sealed class TextInputCapabilitiesTests : IDisposable
         const string layer = "vision_encoder.transformer.layers.0.";
         Dictionary<string, Tensor> tensors = new()
         {
-            ["tok_embeddings.weight"] = vocabulary,
             ["output.weight"] = vocabulary,
             ["vision_encoder.patch_conv.weight"] = patch,
             ["vision_encoder.ln_pre.weight"] = norm,
@@ -111,6 +156,8 @@ public sealed class TextInputCapabilitiesTests : IDisposable
             ["patch_merger.merging_layer.weight"] = merge,
             ["vision_language_adapter.w_in.weight"] = adapterIn,
         };
+        if (primary.HasValue) tensors["tok_embeddings.weight"] = primary.Value ? vocabulary : attention;
+        if (primary != true) tensors["mm_embeddings.tok_embeddings.weight"] = vocabulary;
         if (complete) tensors["vision_language_adapter.w_out.weight"] = adapterOut;
         SafeTensorsWriter.Save(path, tensors);
         if (indexed)
@@ -118,8 +165,7 @@ public sealed class TextInputCapabilitiesTests : IDisposable
             Dictionary<string, string> index = tensors.Keys.ToDictionary(static key => key, static _ => file);
             File.WriteAllText(Path.Combine(_root, "consolidated.safetensors.index.json"), JsonSerializer.Serialize(new { weight_map = index }));
         }
-        Assert.Equal(new TextInputCapabilities(complete, Video: false, RealtimeSession: false),
-            TextService.InputCapabilities(indexed ? _root : path));
+        return indexed ? _root : path;
     }
 
     // A Kimi K3.1 folder: the decoder's config with the vision keys, the processor config, and the tower's tensors in its index. The index holds

@@ -16,6 +16,10 @@ namespace HartsyInference.Engine.Services;
 
 public sealed partial class TextService
 {
+    // Adding an image can require mapped projections even when the cached decoder has enough context.
+    internal static bool CanReuseMistral5(int needed, int capacity, long workingBytes, long mediaBytes, MemoryPolicy policy) =>
+        needed <= capacity && (policy.RamLimitBytes is not long cap || checked(workingBytes + mediaBytes + (policy.RamReserveBytes ?? 0)) <= cap);
+
     private void LoadMistral5(TextDeviceSlot slot, string deviceKey, string path, MemoryPolicy policy, TextRequest request, CancellationToken cancel)
     {
         if (deviceKey != "cpu" || ResolveShardDevices(deviceKey).Length > 1 || _engine.Placement.TensorParallelDegree > 1
@@ -38,12 +42,9 @@ public sealed partial class TextService
         {
             Mistral5VisionTower? vision = image is null ? null : loaded.VisionTower();
             int needed = Mistral5Positions(request, loaded.Tokenizer, loaded.Template, image, vision);
-            if (needed <= loaded.MaxTokens)
-            {
-                long media = image is null ? 0 : loaded.EstimateVisionBytes(image.Width, image.Height);
-                ValidateMistral5Budget(checked(loaded.WorkingBytes + media), policy);
+            long media = image is null ? 0 : loaded.EstimateVisionBytes(image.Width, image.Height);
+            if (CanReuseMistral5(needed, loaded.MaxTokens, loaded.WorkingBytes, media, policy))
                 return;
-            }
         }
 
         IBackend backend = CreateBackendFor("cpu");
@@ -130,7 +131,13 @@ public sealed partial class TextService
         TextMessage? last = request.Messages.LastOrDefault(static message => message.Role == TextRole.User);
         if (count != 1 || last?.Images is not { Count: 1 } || request.RawTokenIds is not null)
             throw new NotSupportedException("Mistral 5 image input requires one image on the last user turn and a chat prompt.");
-        return last.Images[0];
+        if (last.Images[0] is not ImageData image || image.Width <= 0 || image.Height <= 0)
+            throw new ArgumentException("Mistral 5 requires an RGB24 image with positive dimensions.", nameof(request));
+
+        long pixels = (long)image.Width * image.Height;
+        if (pixels > int.MaxValue / 3 || image.Rgb is null || image.Rgb.Length != pixels * 3)
+            throw new ArgumentException("Mistral 5 requires an RGB24 buffer that matches the image dimensions.", nameof(request));
+        return image;
     }
 
     private static (int[] Tokens, int[] Positions) Mistral5ImageTokens(GenerationRequest request, ILlmTokenizer tokenizer,

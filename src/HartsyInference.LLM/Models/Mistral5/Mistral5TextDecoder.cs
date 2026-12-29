@@ -41,9 +41,8 @@ public sealed class Mistral5TextDecoder : IDisposable
         cancel.ThrowIfCancellationRequested();
         try
         {
-            string embedding = checkpoint.Contains("tok_embeddings.weight") ? "tok_embeddings.weight" : "mm_embeddings.tok_embeddings.weight";
             TensorShape matrix = new(_config.VocabularySize, _config.HiddenSize);
-            _embedding = Read(checkpoint, embedding, matrix);
+            _embedding = Read(checkpoint, checkpoint.EmbeddingKey, matrix);
             _head = Read(checkpoint, "output.weight", matrix);
             Tensor gamma = Read(checkpoint, "norm.weight", new TensorShape(_config.HiddenSize));
             _norm = Own(gamma.CastTo(DType.F32));
