@@ -60,6 +60,20 @@ public sealed class InferenceEngine : IInferenceEngine
     /// <summary>Engine-wide resource restrictions applied to every supported planner.</summary>
     internal MemoryPolicy? MemoryPolicy { get; }
 
+    /// <summary>Hold from decision setup through scoring, or from cache release through backend teardown.</summary>
+    internal SemaphoreSlim DecisionExecution { get; } = new(1, 1);
+
+    private readonly object _resetGate = new();
+    private CancellationTokenSource? _decisionShutdown = new();
+
+    /// <summary>Reject work admitted during a backend change or after final disposal.</summary>
+    internal void CheckDecisionAdmission()
+    {
+        CancellationTokenSource? shutdown = Volatile.Read(ref _decisionShutdown);
+        ObjectDisposedException.ThrowIf(shutdown is null, this);
+        shutdown.Token.ThrowIfCancellationRequested();
+    }
+
     /// <summary>False after an observer failure or when diagnostics were not requested.</summary>
     internal bool DiagnosticsEnabled => _options?.Diagnostics is not null && _diagnosticsFailed == 0;
 
@@ -558,13 +572,20 @@ public sealed class InferenceEngine : IInferenceEngine
         }
     }
 
-    /// <summary>Runs <paramref name="work"/> with the device gate of every backend this engine owns held, as a generation does, and nothing else: no sweep, no eviction.</summary>
-    /// <remarks>For a call that must not run inside another job's op but has no business freeing what other models hold (a typed decision: <c>FreeAllDeviceMemory</c> goes through
-    /// the residency cache's activations too, which a running sequence's K/V is not safe from). The caller takes <see cref="Backend"/> first, so a backend built by the call is gated.</remarks>
-    internal T RunUnderDeviceGate<T>(Func<T> work)
+    /// <summary>Acquire every placement device. Shutdown interrupts admission, never a decision already scoring.</summary>
+    internal async Task<IDisposable> AcquireDecisionDevicesAsync(CancellationToken cancel)
     {
-        using IDisposable gate = DeviceGate.AcquireAll(GateBackends());
-        return work();
+        CancellationTokenSource? shutdown = Volatile.Read(ref _decisionShutdown);
+        ObjectDisposedException.ThrowIf(shutdown is null, this);
+        using CancellationTokenSource waiting = CancellationTokenSource.CreateLinkedTokenSource(cancel, shutdown.Token);
+        try
+        {
+            return await DeviceGate.AcquireAllAsync(GateBackends(), waiting.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (Volatile.Read(ref _decisionShutdown) is null && !cancel.IsCancellationRequested)
+        {
+            throw new ObjectDisposedException(nameof(InferenceEngine));
+        }
     }
 
     /// <summary>Runs a generation and, when it fails for lack of VRAM, releases every device buffer the engine holds
@@ -1703,8 +1724,8 @@ public sealed class InferenceEngine : IInferenceEngine
     {
         // A free between jobs never waits on a recipe request and never disposes a pipeline one holds. While any pipeline is leased, the
         // free is skipped and logged; the next free after that request finishes releases everything. The device release below
-        // keeps its own timed gate, so a job that outlasts that wait keeps its device memory. The 3D service is the exception: it
-        // waits for its own running generations before it disposes their pipelines (see MeshService.Free).
+        // keeps its own timed gate, so a job that outlasts that wait keeps its device memory. Services such as mesh and
+        // decisions drain their own running work before disposing pipelines.
         EvictedPipelines taken;
         lock (_pipelineCacheLock)
         {
@@ -1721,7 +1742,26 @@ public sealed class InferenceEngine : IInferenceEngine
         ReleaseLoaded(disposeBackend: false, disposePipelines: false);
     }
 
-    private void DisposeLoaded() => ReleaseLoaded(disposeBackend: true);
+    private void DisposeLoaded(bool final = false)
+    {
+        // A decision waiting on another job's device owns the decision slot. Cancel admission before draining
+        // that slot so every reset can reach the bounded teardown. Reopen only after the old backend is gone.
+        lock (_resetGate)
+        {
+            using CancellationTokenSource? shutdown = _decisionShutdown;
+            if (shutdown is null) return;
+            if (final) Volatile.Write(ref _decisionShutdown, null);
+            shutdown.Cancel();
+            try
+            {
+                ReleaseLoaded(disposeBackend: true);
+            }
+            finally
+            {
+                if (!final) Volatile.Write(ref _decisionShutdown, new CancellationTokenSource());
+            }
+        }
+    }
 
     /// <summary>Drops every loaded model across all modalities. With <paramref name="disposeBackend"/> the device goes
     /// too (teardown / backend switch); without it the backend survives and just has its device memory released, which
@@ -1764,8 +1804,6 @@ public sealed class InferenceEngine : IInferenceEngine
         // being torn down/switched — same reasoning as TextService above.
         if (_embeddings.IsValueCreated)
             ReleaseLogged("the embedding service", _embeddings.Value.Dispose, ref failures);
-        if (_decisions.IsValueCreated)
-            ReleaseLogged("the decision service", _decisions.Value.Dispose, ref failures);
         if (_signals.IsValueCreated)
             ReleaseLogged("the signal service", _signals.Value.Dispose, ref failures);
         // Audio pipelines are cached per-engine by the audio runtime; drop THIS engine's so none outlives the backend
@@ -1776,6 +1814,30 @@ public sealed class InferenceEngine : IInferenceEngine
         // holding the gate would deadlock with it.
         if (disposeBackend && _restore.IsValueCreated)
             ReleaseLogged("the restore devices", _restore.Value.DisposeDeviceBackends, ref failures);
+        // A decision admitted between clearing the cache and releasing the device would reopen on the old backend.
+        if (disposeBackend)
+        {
+            DecisionExecution.Wait();
+        }
+        else if (!DecisionExecution.Wait(DeviceReleaseWait))
+        {
+            Logs.Warning("[Engine] A decision is still running. Skipped releasing its models and device memory.");
+            return;
+        }
+        try
+        {
+            if (_decisions.IsValueCreated)
+                ReleaseLogged("the decision service", _decisions.Value.ReleaseCached, ref failures);
+            ReleaseBackends(disposeBackend, failures);
+        }
+        finally
+        {
+            DecisionExecution.Release();
+        }
+    }
+
+    private void ReleaseBackends(bool disposeBackend, List<Exception>? failures)
+    {
         if (disposeBackend)
         {
             using (IDisposable gate = AcquireForTeardown())
@@ -1898,7 +1960,7 @@ public sealed class InferenceEngine : IInferenceEngine
     {
         try
         {
-            DisposeLoaded();
+            DisposeLoaded(final: true);
         }
         finally
         {
