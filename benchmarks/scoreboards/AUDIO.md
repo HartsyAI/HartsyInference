@@ -1,36 +1,9 @@
-# Audio (TTS / STT / Music / VC / Fx) — canonical scoreboard
+# Audio performance
 
-Consolidates the audio-modality benchmark data scattered across `README.md`, `docs/Checklists/AUDIO_THROUGHPUT_BENCHMARK.md`,
-`benchmarks/results/audio_tts_stt_2026-07-12.md`, and 14 dated per-model result files into one place. For methodology
-(warm/cold definition, GPU pinning, profiler flags) see [`README.md`](README.md).
-
-**GPUs.** RTX 3060 (primary; audio is usually pinned here via `HARTSY_AUDIO_CUDA_DEVICE=1`) and RTX 4090 where noted.
-A couple of CPU baselines exist (Kyutai TTS). Most rows have only one GPU measured, not both.
-
-**Baselines.** Audio has no shared engine like ComfyUI (image) or `llama-cpp-python` (LLM) — each architecture has
-its own bespoke upstream Python package, or none published at all. Where a real, timed Python reference exists
-(`moshi` for Kyutai, official `qwen_tts`, a `CAMPAIGN_SCORECARD.md` harness), it's cited in the Baseline column.
-Everywhere else, "Baseline" is **self-comparison** (this repo's own before→after perf-pass number) — there is no
-external ground truth to compare against, only whether the model got faster than it used to be.
-
-**RTF convention (important — sources disagree).** This file reports **RTF = generated-audio-seconds ÷
-wall-clock-seconds (higher is faster; RTF > 1× means faster than real time)**, matching `README.md`'s definition.
-Several source files (`AUDIO_THROUGHPUT_BENCHMARK.md`'s own tables, `vibevoice_tts`, `cosyvoice2_tts`, `bark_tts`,
-`chatterbox_tts`, `qwen3_tts_perf`, `fishspeech_tts`, `neutts_tts`, the 2026-07-26 Dia/MusicGen/AudioGen/ACE-Step
-table) instead report the inverse, standard ASR-style **RTF = wall ÷ audio (lower is faster)**. Where a row's number
-was converted, the cell shows the computed ×-value **and** the raw wall/audio pair it was derived from, so it can be
-re-derived independently. Two autoregressive-decode models (HeartMuLa, Zonos) use a third, genuinely different unit
-(**ms/frame**, lower is better) because they're judged frame-by-frame, not clip-by-clip — see the second table.
-
-**Deploy-path column.** Several perf-pass fixes are explicitly **engine-only, not yet packed/deployed to the Swarm
-extension** as of the date of this file (Qwen3-TTS, Kyutai TTS, Kyutai STT). Others were measured in a **standalone
-harness** driving the pipeline directly, not through Swarm (Bark, Chatterbox, Fish-Speech, NeuTTS, Zonos, VibeVoice,
-CosyVoice2). This matters: the full-fleet Tier-3 Swarm sweep (2026-07-25, `AUDIO_THROUGHPUT_BENCHMARK.md`) still
-shows several of these models at their *old, pre-fix* speed because the fix hadn't shipped to Swarm yet by that
-date — e.g. Kyutai STT reads ~0.82× in the Tier-3 sweep vs. 6.6–10.1× in its dedicated engine-level perf pass, same
-day range. Both numbers are real; they measure different things.
-
----
+RTF here means audio seconds divided by elapsed seconds. Higher is faster. Some original reports invert this,
+so keep raw pairs with converted values. Autoregressive rows use ms/frame, lower is faster.
+Compare only the same GPU and deployment path. Warm unless stated. The July 25 Swarm sweep includes model load
+and predates some engine changes. Self-comparisons have no external baseline.
 
 ## One-shot / streaming TTS + STT + Music + VC + Fx
 
@@ -136,11 +109,7 @@ Two traps worth keeping:
   `5L − 1`, and the 64× of upsampling above it makes every decode exactly 64 samples short. Tiling that assumes a
   round multiple overruns the last tile.
 
-## Autoregressive decode models (ms/frame — a different shape, don't compare to the RTF table above)
-
-HeartMuLa and Zonos decode codec frames one at a time; the meaningful unit is **milliseconds per frame**
-(lower is better), not a clip-level RTF. Mirrors the two tables already in
-[`README.md`](README.md).
+## Autoregressive decode
 
 | Model | GPU | Config | ms/frame | Ratio vs baseline | Date | Source |
 |---|---|---|---:|---:|---|---|
@@ -153,28 +122,9 @@ HeartMuLa and Zonos decode codec frames one at a time; the meaningful unit is **
 
 ---
 
-## Notes / caveats
+## Comparison limits
 
-- **RTF-direction conflicts across sources are real, not a sign of a wrong number** — see the convention note above.
-  Every converted cell in the main table carries its raw wall/audio pair so the direction can be checked.
-- **Kyutai STT and Kyutai TTS both lose to their Python baseline** (moshi 2.25× vs our 1.09–1.47× for TTS; no
-  Python STT baseline was measured) despite large *self*-speedups — don't read "self-improved 5×" as "beats the
-  reference."
-- **Tier-3 Swarm-sweep numbers (`AUDIO_THROUGHPUT_BENCHMARK.md`, 2026-07-25) conflate model-load time with steady-state
-  generation** — the file says so explicitly ("time to a working generation today, not a clean steady-state RTF").
-  Used here only for models with no dedicated perf-pass file; treat these as pessimistic lower bounds, not clean RTF.
-- **Engine-only fixes not yet in Swarm**: Qwen3-TTS, Kyutai TTS, Kyutai STT perf passes are explicitly unshipped to
-  the extension as of their write-up date — this is *why* the Tier-3 sweep still shows old, slower numbers for
-  Kyutai STT (~0.82×) despite a 6.6–10.1× engine-level fix landing the same week.
-- **NeuTTS Air and GPT-SoVITS v2** were unregistered/unselectable in the Tier-3 sweep (Issue #H) but that
-  registration bug was reported fixed 2026-07-25/26 — no fresh speed number has been taken since the fix, so the
-  rows above still cite the last real measurement (standalone harness for NeuTTS, stale Tier-2 for GPT-SoVITS).
-- **F5-TTS vs. Python**: `CAMPAIGN_SCORECARD.md` cites a Python reference RTF of 0.729 (its own wall÷audio
-  convention). No ratio is computed against our number here — different harness, different GPU, and our own
-  post-fix number wasn't captured in that same table, so a computed ratio would be fabricated.
-- **HeartMuLa's two AR-decode rows are different GPUs** (3060 vs 4090) at different points in a multi-round perf
-  campaign — not a contradiction, but not directly comparable either.
-- Two models are separation/enhancement tools, not fixed-duration generators (**Demucs**, and a source-audio-in
-  case for **Resemble-Enhance**) — RTF doesn't apply; wall time only.
-- Every number in this file is a **warm** number unless stated otherwise; cold/first-load numbers are cited only
-  where a source made the warm number unavailable.
+- Kyutai TTS measured 1.09–1.47× against moshi 2.25×. There was no Python STT control.
+- NeuTTS Air and GPT-SoVITS v2 lacked fresh Swarm timings after registration fixes.
+- F5-TTS used different hardware and harnesses. HeartMuLa rows span two GPUs.
+- Demucs and source-driven Resemble-Enhance report elapsed time only.
