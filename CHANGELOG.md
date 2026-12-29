@@ -3,6 +3,11 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.573
+
+- On Windows, idle Qwen4 models can release mapped expert pages when the next turn needs more RAM.
+- Auto can keep a dense CUDA model loaded for longer prompts by releasing redundant copies of fused projections.
+
 ## alpha.572
 
 - Added automatic GPU expert cache reduction so longer Qwen4 prompts can fit while the mapped model stays loaded.

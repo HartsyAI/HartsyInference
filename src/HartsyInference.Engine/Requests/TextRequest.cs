@@ -188,8 +188,8 @@ public sealed record TextRequest
     /// needs the original Q and K matrices for multi-token prefill. Those matrices are included in both modes
     /// and on their owning split stage. An explicit choice takes effect at load time, like
     /// <see cref="CacheWeightCasts"/> — a later request on an already-loaded slot does not change it without a
-    /// reload. Measured on Qwen3-4B-Q4_K_M: the split originals are ~1.21 GiB of the ~3.53 GiB default single-device
-    /// upload (file is 2.33 GiB); only the sharded and tensor-parallel load paths already exclude them by default.</summary>
+    /// reload. Only the fully redundant resident originals count toward a warm release. The sharded and
+    /// tensor-parallel load paths already exclude those copies by default.</summary>
     public bool? PreloadRedundantWeightSplits { get; init; }
 
     /// <summary>Frames sampled per second from an attached <see cref="TextMessage.Video"/>; null keeps the model's own setting

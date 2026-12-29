@@ -28,6 +28,17 @@ cannot validate the full mixed-quant MoE. [Fixture assumptions and upstream comp
 - An allowlist can still permit primary selection with multi-GPU off. Honor pinned primaries, explicit splits and
   fallback restrictions. [Detailed replacement cases](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/tools/MemoryCampaign/AUTO_PLACEMENT.md#L23-L45).
 
+## Longer prompts on a loaded model
+
+On one CUDA device, the engine checks the next turn against current free memory and existing reservations.
+It rechecks actual capacity after a release and can still refuse the request. The Windows RTX 3060 tests
+below used local Q4_K_M weights. Ledger claims simulate competing requests without allocating memory.
+
+| Path | Recovery and evidence | Limits |
+|---|---|---|
+| Mapped Qwen4 MoE | [GPU cache](https://github.com/HartsyAI/HartsyInference/pull/2096) shrank by 512 MiB twice under a simulated 212 MiB shortfall. On Windows, [idle mapping cleanup](https://github.com/HartsyAI/HartsyInference/pull/2097) also recovered two follow-ups with 6.25 GiB of host headroom. | CPU misses read the mapping through the OS page cache. There is no separate SSD cache on this path. Locked pages stay resident. Fixed GPU cache budgets are preserved. |
+| Dense GGUF | [Qwen3 4B](https://github.com/HartsyAI/HartsyInference/pull/2098) released 1.09 GiB of optional GPU copies for a 10,218-token prompt plus a 2,048-token reply budget under a simulated 463 MiB shortfall. | Auto only, with an idle slot and default split preload. Required QK matrices stay resident. Explicit keep, split, scheduled and vision slots are excluded. |
+
 ## Executor and coverage limits
 
 These are the December 2026 campaign boundaries. Check the [original matrix](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/tools/MemoryCampaign/AUTO_PLACEMENT.md#L47-L92) for
