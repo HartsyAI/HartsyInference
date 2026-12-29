@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Core.Exceptions;
@@ -25,6 +26,107 @@ public sealed class TransformerContextTests
         Transformer = new TransformerContext(131072, 4, 8192, Row, Scratch, Prompt * Scratch),
         DeviceBudgets = [new("cuda:0", 4 * GiB + Before + Reserve, 12 * GiB, Reserve)],
     };
+
+    [Fact]
+    public void Qwen3ToolRoundFitsAfterReleasingOnlyRedundantWeightsAndRecheckingLiveRoom()
+    {
+        const int prompt = 10218, reply = 2048;
+        const long free = 511299L * (1L << 20) / 100;
+        List<TextTensorInfo> tensors = [];
+        for (int i = 0; i < 36; i++)
+        {
+            tensors.Add(new($"blk.{i}.ffn_gate.weight", DType.Q4_K, 9728 * 2560));
+            tensors.Add(new($"blk.{i}.ffn_up.weight", DType.Q4_K, 9728 * 2560));
+            tensors.Add(new($"blk.{i}.attn_q.weight", DType.Q4_K, 4096 * 2560));
+            tensors.Add(new($"blk.{i}.attn_k.weight", DType.Q4_K, 1024 * 2560));
+            tensors.Add(new($"blk.{i}.attn_v.weight", i % 2 == 0 ? DType.Q4_K : DType.Q6_K, 1024 * 2560));
+        }
+        TextPlacementDemand Header(bool redundant) => TextPlacementDemandReader.FromHeader(tensors, key => key switch
+        {
+            "block_count" => 36, "embedding_length" => 2560, "feed_forward_length" => 9728,
+            "attention.head_count" => 32, "attention.head_count_kv" => 8, "attention.key_length" => 128,
+            "attention.value_length" => 128, _ => null,
+        }, 8192, redundant, kvF16: true, architecture: "qwen3");
+        TextPlacementDemand demand = Header(true);
+        long optional = demand.DenseBytes - Header(false).DenseBytes;
+        Assert.Equal(144L << 10, demand.KvBytesPerToken);
+        Assert.Equal(232L << 10, demand.PrefillBytesPerToken);
+        TextPlacement loaded = TextPlacementPlanner.Plan(demand, [new("cuda:0", 10 * GiB)], null, TextPlacementMode.Auto) with
+        {
+            Transformer = new TransformerContext(40960, 36, 8192, demand.KvBytesPerToken, demand.PrefillBytesPerToken, demand.PrefillBytes),
+        };
+        Assert.True(loaded.Feasible, loaded.Reason);
+        TextRequest work = new() { Messages = [], MaxTokens = reply, PrefixCacheKey = "conversation" };
+        DeviceMemoryUsage before = new(free, 12 * GiB, 0, 0, demand.DenseBytes, 0);
+        TextPlacement Assess(TextPlacement model, DeviceMemoryUsage usage, long commit = 8 * GiB) =>
+            TextService.ForecastTransformerRun(model, work, prompt, 0, [TextService.UsableDeviceBytes(usage)], commit,
+                retainedBytes: GiB, usage: [usage], prefixHeadroom: 256, prefixLimit: 1536L << 20);
+
+        TextPlacement refused = Assess(loaded, before);
+        Assert.False(refused.Feasible);
+        Assert.Contains("Prefill on cuda:0", refused.Reason);
+        Assert.Equal(5576L * (1L << 20) + 65536, refused.RequiredBytes);
+        Assert.Equal(free, refused.AvailableBytes);
+        Assert.True(optional > refused.RequiredBytes - free);
+        (TextPlacement smaller, DeviceMemoryUsage provisional) = TextService.WithoutProjectionSplits(loaded, before, optional)!.Value;
+        Assert.Equal(loaded.RequiredBytes - optional, smaller.RequiredBytes);
+        Assert.Equal(smaller.RequiredBytes, Assert.Single(smaller.DeviceBudgets!).RequiredBytes);
+        Assert.Equal(Header(false).DenseBytes, provisional.WeightBytes);
+        TextPlacement preview = Assess(smaller, provisional);
+        Assert.True(preview.Feasible, preview.Reason);
+        Assert.Equal(prompt + reply + 1, preview.ContextTokens);
+        Assert.Equal(refused.RequiredBytes, preview.RequiredBytes);
+        Assert.False(Assess(smaller, provisional, 0).Feasible);
+        Assert.False(Assess(smaller, provisional with { FreeBytes = preview.RequiredBytes - 1 }).Feasible);
+        Assert.True(Assess(smaller, provisional with { FreeBytes = preview.RequiredBytes }).Feasible);
+        Assert.Null(TextService.WithoutProjectionSplits(loaded, before, 0));
+        Assert.Null(TextService.WithoutProjectionSplits(loaded, before with { FreeBytes = -1 }, optional));
+        Assert.Null(TextService.WithoutProjectionSplits(loaded, before with { WeightBytes = optional - 1 }, optional));
+    }
+
+    [Fact]
+    public void ProjectionCleanupRequiresAnIdleUnpinnedAutoSlotAndKnownDevicePressure()
+    {
+        TextDeviceSlot slot = new() { AutomaticProjectionSplits = true, PreloadRedundantWeightSplitsApplied = true };
+        TextRequest auto = Request with { Placement = "auto" };
+        TextPlacement shortfall = Loaded with { Feasible = false, AvailableBytes = Loaded.RequiredBytes - 1 };
+        bool CanTrim(TextRequest request) => TextService.CanTrimProjectionSplits(slot, request, shortfall);
+        Assert.False(CanTrim(auto));
+        Assert.True(slot.Lock.Wait(0));
+        try
+        {
+            Assert.True(CanTrim(auto));
+            Assert.False(CanTrim(auto with { Placement = "gpu" }));
+            Assert.False(CanTrim(auto with { PreloadRedundantWeightSplits = true }));
+            Assert.False(CanTrim(auto with { PreloadRedundantWeightSplits = false }));
+            Assert.False(CanTrim(auto with { AlwaysFreeMemory = false }));
+            Assert.False(CanTrim(auto with { Memory = new MemoryPolicy { Retention = "keep" } }));
+            Assert.False(CanTrim(auto with { Memory = new MemoryPolicy { AllowFallback = false } }));
+            Assert.False(TextService.CanTrimProjectionSplits(slot, auto, Loaded));
+            Assert.False(TextService.CanTrimProjectionSplits(slot, auto, shortfall with { TelemetryMissing = true }));
+            Assert.False(TextService.CanTrimProjectionSplits(slot, auto, shortfall with { AssumedContext = true }));
+            Assert.False(TextService.CanTrimProjectionSplits(slot, auto, shortfall with { AvailableBytes = Loaded.RequiredBytes }));
+            Assert.False(TextService.CanTrimProjectionSplits(slot, auto, shortfall with { Mode = TextPlacementMode.Offload }));
+            slot.EnterLease();
+            try
+            {
+                Assert.False(CanTrim(auto));
+            }
+            finally
+            {
+                slot.ExitLease();
+            }
+            slot.AutomaticProjectionSplits = false;
+            Assert.False(CanTrim(auto));
+            slot.AutomaticProjectionSplits = true;
+            slot.KeepUntilUnload = true;
+            Assert.False(CanTrim(auto));
+        }
+        finally
+        {
+            slot.Lock.Release();
+        }
+    }
 
     [Fact]
     public void CapacityMatchesTeacherForcingExtraRowAndFreshPrefixAllocation()

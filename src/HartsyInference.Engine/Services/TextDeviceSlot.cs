@@ -173,8 +173,11 @@ internal sealed class TextDeviceSlot
     /// <summary>The effective <c>includeRedundantSplits</c> value <see cref="TextService.LoadInto"/> preloaded
     /// weights with for this slot (the single-device path's own <c>TextRequest.PreloadRedundantWeightSplits</c>
     /// decision, or <c>false</c> unconditionally for the sharded/tensor-parallel paths, which never read that
-    /// field). Same read-only-after-creation caveat as <see cref="CacheWeightCastsApplied"/>.</summary>
+    /// field). Auto may release redundant originals between runs.</summary>
     public bool? PreloadRedundantWeightSplitsApplied { get; set; }
+
+    /// <summary>Only an automatic preload can be reclaimed from an idle slot.</summary>
+    internal bool AutomaticProjectionSplits { get; set; }
 
     /// <summary>The placement the planner chose for the loaded model; null when the planner did not decide the load.</summary>
     public HartsyInference.Engine.Placement.TextPlacement? PlannedPlacement { get; set; }
