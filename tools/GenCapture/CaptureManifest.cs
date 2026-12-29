@@ -32,6 +32,11 @@ internal sealed record CaptureManifest
         string dir = opts["dir"];
         string selector = opts.GetValueOrDefault("backend", "auto");
         // CPU backend creation need not resolve any knob. Load the same settings file as a fresh CLI process.
+        if (opts.TryGetValue("settings-file", out string? settingsFile))
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(settingsFile);
+            KnobFile.ExplicitPath = settingsFile;
+        }
         KnobFile.Reload();
         string? settings = KnobFile.LoadedFrom;
         string kind = BackendFactory.Resolve(selector);

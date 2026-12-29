@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 using HartsyInference.Audio.Io;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
@@ -53,6 +54,33 @@ public sealed class GenerationEvidenceTests : IDisposable
             File.WriteAllText(settings, """{"settings":{"numerics.cpuThreads":2}}""");
             Record(_candidate, CandidateCommit);
             Assert.NotEqual(0, Compare("text.tsv"));
+        }
+        finally
+        {
+            KnobFile.ExplicitPath = previous;
+            KnobFile.Reload();
+        }
+    }
+
+    [Fact]
+    public void ManifestLoadsTheSpecifiedSettingsFileAndRejectsAnUnreadableSelection()
+    {
+        string? previous = KnobFile.ExplicitPath;
+        try
+        {
+            string settings = Path.Combine(_root, "isolated settings.json");
+            string[] args = ["manifest", "--dir", _baseline, "--commit", BaseCommit, "--backend", "cpu",
+                "--model", _model, "--inputs", _inputs, "--settings-file", settings];
+            File.WriteAllText(Path.Combine(_baseline, "text.tsv"), Scores);
+            Assert.NotEqual(0, Capture.Main(args));
+            File.WriteAllText(settings, """{"settings":{"numerics.cpuThreads":1}}""");
+            Assert.Equal(0, Capture.Main(args));
+            using JsonDocument recorded = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(_baseline, "manifest.json")));
+            Assert.Equal(settings, recorded.RootElement.GetProperty("settingsFile").GetString());
+            Assert.Equal(HartsyInference.GenCapture.CaptureManifest.Hash(settings),
+                recorded.RootElement.GetProperty("settingsSha256").GetString());
+            Assert.NotEqual(0, Capture.Main([.. args[..^1], " "]));
+            Assert.NotEqual(0, Capture.Main([.. args, "--settings-file", settings]));
         }
         finally
         {

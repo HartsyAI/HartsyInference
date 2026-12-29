@@ -37,10 +37,17 @@ The manifest identifies commit, device, kernel hashes, settings, fixture hashes 
 
 ## Generation captures
 
+For a PR, use the [generation review procedure](../tools/GenCapture/automation/README.md) to
+record changed paths, coverage limits, timing, memory and the supporting evidence before
+requesting review. A direct service runner can capture the actual model output and state
+transitions for operations the CLI does not expose.
+
 Use [matched A/B runs](Agents/AGENTS.md#generation-ab). Keep an empty directory for each arm
 of each pair. Alternate baseline and candidate at least twice. Before running, pin both full
 commit IDs, the checkpoint, the input file and the numerical limits. Save timings and resource
 measurements alongside the directories. Keep only the outputs to compare inside them.
+If the generator uses `--settings-file FILE`, pass that same option and path to
+`hartsy-gencapture manifest` so the capture records the isolated settings digest.
 
 ```bash
 # BASE_CLI and CAP_CLI are fresh executables from BASE_SHA and CAP_SHA. MODEL is a checkpoint file.
