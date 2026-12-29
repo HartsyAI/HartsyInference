@@ -128,13 +128,13 @@ try
             failures++;
             continue;
         }
-        if (!hostByRule && recorded is null)
+        if ((!hostByRule || alsoHost) && recorded is null)
         {
             failures++;
             Console.WriteLine($"  {c.Family}/{c.Name}: FAIL (no recorded fixture; run record on the baseline first)");
             continue;
         }
-        if (!hostByRule && recorded!.Status is not ("recorded" or "unsupported"))
+        if ((!hostByRule || alsoHost) && recorded!.Status is not ("recorded" or "unsupported"))
         {
             failures++;
             Console.WriteLine($"  {c.Family}/{c.Name}: FAIL (fixture status '{recorded.Status}' is not a recorded result)");
@@ -145,6 +145,13 @@ try
             // Newly supported, or judged against the host by rule: the case's host oracle, else the CPU backend, is the independent reference.
             using OpTensors mine = c.Build(seed);
             using OpTensors theirs = c.Build(seed);
+            // A host-only acceptance rule can replace obsolete outputs. Keep the baseline inputs when replaying.
+            if (alsoHost && recorded?.Status == "recorded")
+            {
+                using OpTensors saved = FixtureStore.LoadCase(dir, recorded);
+                mine.RestoreInputs(saved.Inputs);
+                theirs.RestoreInputs(saved.Inputs);
+            }
             c.Run(backend, mine);
             backend.Sync();
             RunHost(c, theirs);

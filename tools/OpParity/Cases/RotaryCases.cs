@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends.Rotary;
@@ -126,17 +127,30 @@ public static class RotaryCases
         // LTX-2 fused QK path: full-row RMS norm, split rotation with per-head tables, head-major or token-major emit; and the no-rotation form.
         foreach ((string suffix, DType dtype, Func<IBackend, bool> serves, string[] required) in new (string, DType, Func<IBackend, bool>, string[])[] { ("f32", DType.F32, _ => true, All), ("f16", DType.F16, be => be.Device.IsCuda, Cuda) })
         {
+            Action<OpTensors>? reference = dtype == DType.F16 ? HalfNormRotaryReference : null;
             cases.Add(new(Family, "ltx2_qknorm_rope_headmajor_" + suffix, seed => new Operands(seed, dtype).In("x", new TensorShape(3, 16)).In("w", new TensorShape(16), DType.F32).In("cos", new TensorShape(3, 8), DType.F32).In("sin", new TensorShape(3, 8), DType.F32).Out("out", new TensorShape(1, 2, 3, 8)).Tensors,
-                (be, t) => be.RmsNormRotary(t.Outputs["out"], t.Inputs["x"], t.Inputs["w"], 1e-6f, t.Inputs["cos"], t.Inputs["sin"], RotaryViews.SplitRows(3, 2, 8)), serves, required, NormRotation));
+                (be, t) => be.RmsNormRotary(t.Outputs["out"], t.Inputs["x"], t.Inputs["w"], 1e-6f, t.Inputs["cos"], t.Inputs["sin"], RotaryViews.SplitRows(3, 2, 8)), serves, required, NormRotation, reference));
             cases.Add(new(Family, "ltx2_qknorm_rope_tokenmajor_" + suffix, seed => new Operands(seed, dtype).In("x", new TensorShape(3, 16)).In("w", new TensorShape(16), DType.F32).In("cos", new TensorShape(3, 8), DType.F32).In("sin", new TensorShape(3, 8), DType.F32).Out("out", new TensorShape(3, 16)).Tensors,
-                (be, t) => be.RmsNormRotary(t.Outputs["out"], t.Inputs["x"], t.Inputs["w"], 1e-6f, t.Inputs["cos"], t.Inputs["sin"], RotaryViews.SplitRows(3, 2, 8)), serves, required, NormRotation));
+                (be, t) => be.RmsNormRotary(t.Outputs["out"], t.Inputs["x"], t.Inputs["w"], 1e-6f, t.Inputs["cos"], t.Inputs["sin"], RotaryViews.SplitRows(3, 2, 8)), serves, required, NormRotation, reference));
         }
         cases.Add(new(Family, "ltx2_qknorm_norope_headmajor", seed => new Operands(seed).In("x", new TensorShape(3, 16)).In("w", new TensorShape(16)).Out("out", new TensorShape(1, 2, 3, 8)).Tensors,
             (be, t) => be.RmsNormRotary(t.Outputs["out"], t.Inputs["x"], t.Inputs["w"], 1e-6f, null, null, RotaryViews.SplitRows(3, 2, 8)), _ => true, All, NormRotation));
         return cases;
     }
 
-    /// <summary>Copies the recorded contents of in-place operand <paramref name="name"/> (input <c>{name}_init</c>) into its output before the op runs.</summary>
+    /// <summary>The host RMS kernel accepts F32 rows. Compose in F32 and narrow once after rotation and layout conversion.</summary>
+    private static void HalfNormRotaryReference(OpTensors t)
+    {
+        using IBackend cpu = new CpuBackend();
+        using Tensor input = t.Inputs["x"].CastTo(DType.F32);
+        Tensor output = t.Outputs["out"];
+        using Tensor rows = new(output.Shape, DType.F32);
+        IBackend.ComposeRmsNormRotary(cpu, rows, input, t.Inputs["w"], 1e-6f, t.Inputs["cos"], t.Inputs["sin"],
+            RotaryViews.SplitRows(3, 2, 8));
+        using Tensor narrowed = rows.CastTo(output.DType);
+        narrowed.AsReadOnlySpan<byte>().CopyTo(output.AsSpan<byte>());
+    }
+
     /// <summary>Table row the decode-step cases rotate by: the query offset their device position buffer carries.</summary>
     private const int DecodeRow = 2;
 
