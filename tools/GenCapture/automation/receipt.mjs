@@ -103,6 +103,8 @@ export function review(pr, reviewed, json, current, publish, save) {
     // Validate again before posting. In particular, a later push must never inherit a successful status.
     validateReceipt(receipt, current());
     publish(head, 'success', reviewedAgainst(receipt.baseline));
+    // A main push can invalidate the old review during the status POST. Never leave that late success in place.
+    validateReceipt(receipt, current());
   } catch (error) {
     publish(head, 'failure', 'Generation evidence is missing, stale or invalid');
     throw error;

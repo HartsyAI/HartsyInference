@@ -100,3 +100,14 @@ test('failed or stale reviews cannot post success', () => {
     assert.deepEqual(states, [[candidate, 'pending'], [candidate, 'failure']]);
   }
 });
+
+test('a concurrent main advance cannot leave a late success in place', () => {
+  let latest = pr;
+  const states = [];
+  const publish = (sha, state) => {
+    states.push([sha, state]);
+    if (state === 'success') latest = {...pr, base: {ref: 'main', sha: 'd'.repeat(40)}};
+  };
+  assert.throws(() => review(pr, 'true', JSON.stringify(fixture()), () => latest, publish, () => {}), /PR commits/);
+  assert.deepEqual(states, [[candidate, 'pending'], [candidate, 'success'], [candidate, 'failure']]);
+});
