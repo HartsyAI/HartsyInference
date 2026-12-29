@@ -59,12 +59,21 @@ public sealed class Magi2TransformerTests(ITestOutputHelper log)
         using Tensor output = new(latents.Shape, DType.F32);
         Magi2Transformer model = new(source, packed: true);
         HashSet<string> stages = [];
+        List<string> failures = [];
+        void CompareTensor(string key, Tensor value, Tensor target, double limit, double max)
+        {
+            // A late mismatch must not discard evidence for either output or any subsequent block.
+            Exception? error = Record.Exception(() => Magi2Parity.Check(log, key, value, target, limit, max));
+            if (error is not null)
+                failures.Add($"{key} {error.Message}");
+        }
+
         void Check(string key, Tensor value)
         {
             Assert.True(stages.Add(key));
             using Tensor stored = expected.ReadTensor(key);
             using Tensor target = stored.CastTo(DType.F32);
-            Magi2Parity.Check(log, key, value, target, key == "embedded" ? 0.001 : isolated ? 0.01 : 0.05, double.MaxValue);
+            CompareTensor(key, value, target, key == "embedded" ? 0.001 : isolated ? 0.01 : 0.05, double.MaxValue);
         }
         if (isolated)
         {
@@ -84,6 +93,7 @@ public sealed class Magi2TransformerTests(ITestOutputHelper log)
                 block.Forward(residual, scratch, cos, sin, default, reader, Check);
             }
             Assert.Equal(80, stages.Count);
+            Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
             Assert.Equal(0, source.MappedShardCount);
             return;
         }
@@ -95,8 +105,9 @@ public sealed class Magi2TransformerTests(ITestOutputHelper log)
         {
             using Tensor actual = output.SliceRows(i, 1);
             using Tensor baseline = target.SliceRows(i, 1);
-            Magi2Parity.Check(log, i == 1 ? "video" : "audio", actual, baseline, 0.05, 0.25);
+            CompareTensor(i == 1 ? "video" : "audio", actual, baseline, 0.05, 0.25);
         }
+        Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
         Assert.True(output.AsReadOnlySpan<float>()[..64].IndexOfAnyExcept(0f) < 0);
         Assert.True(output.AsReadOnlySpan<float>().Slice(112, 16).IndexOfAnyExcept(0f) < 0);
         Assert.Equal(0, source.MappedShardCount);
