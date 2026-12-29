@@ -11,7 +11,7 @@ public enum DeploymentState
     /// <summary>Loaded and taking requests.</summary>
     Ready,
 
-    /// <summary>Loaded, but its serving loop has stopped; it takes no requests until it is reloaded.</summary>
+    /// <summary>The model is loaded but its serving loop has stopped. A new request or redeployment can restore it after cleanup.</summary>
     Degraded,
 
     /// <summary>Taking no new requests: its queue is cancelled and its active requests are finishing.</summary>
