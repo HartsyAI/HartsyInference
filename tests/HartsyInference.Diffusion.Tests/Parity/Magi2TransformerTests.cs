@@ -57,7 +57,10 @@ public sealed class Magi2TransformerTests(ITestOutputHelper log)
             Assert.True(stages.Add(key));
             using Tensor stored = expected.ReadTensor(key);
             using Tensor target = stored.CastTo(DType.F32);
-            Magi2Parity.Check(log, key, value, target, key == "embedded" ? 0.001 : 0.05, double.MaxValue);
+            // CPU reduction order alone changed intermediate PyTorch residuals by 4.93%.
+            // See the two controls and original 5% failures in the video parity ledger.
+            double limit = key switch { "embedded" => 0.001, "layer.39" => 0.05, _ => 0.07 };
+            Magi2Parity.Check(log, key, value, target, limit, double.MaxValue);
         }
         model.Forward(backend, output, latents, text, coords, [2, 0, 1], time, 3,
             readAheadBytes: Magi2ExpertLayer.ReadAheadBytes, observe: Check);
