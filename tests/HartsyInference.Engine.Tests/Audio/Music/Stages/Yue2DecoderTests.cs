@@ -41,8 +41,11 @@ public sealed class Yue2DecoderTests
         Assert.Null(problem);
     }
 
-    [Fact]
-    public void AFileWithAMissingExtraOrReshapedTensorIsRefusedAndNamesTheFileAndTheTensor()
+    [Theory]
+    [InlineData(@"C:\private\folder\vae.safetensors")]
+    [InlineData(@"/private/folder/vae.safetensors")]
+    [InlineData(@"\\host\private\folder/vae.safetensors")]
+    public void AFileWithAMissingExtraOrReshapedTensorIsRefusedAndNamesTheFileAndTheTensor(string path)
     {
         Dictionary<string, Tensor> expected = Weights(("a", [2, 3]), ("b", [4]));
         Dictionary<string, Tensor> missing = Weights(("a", [2, 3]));
@@ -50,13 +53,14 @@ public sealed class Yue2DecoderTests
         Dictionary<string, Tensor> reshaped = Weights(("a", [2, 3]), ("b", [5]));
         try
         {
-            Assert.Contains("missing 'b'", Yue2DecoderCache.Compare(@"C:\private\folder\vae.safetensors", expected, missing));
+            string? problem = Yue2DecoderCache.Compare(path, expected, missing);
+            Assert.Contains("missing 'b'", problem);
+            Assert.Contains("'vae.safetensors'", problem);
+            Assert.DoesNotContain("private", problem);
             Assert.Contains("extra 'c'", Yue2DecoderCache.Compare("vae.safetensors", expected, extra));
             string? shape = Yue2DecoderCache.Compare("vae.safetensors", expected, reshaped);
             Assert.Contains("'b'", shape);
             Assert.Contains("vae.safetensors", shape);
-            // The file's name is named, never its folder.
-            Assert.DoesNotContain("private", Yue2DecoderCache.Compare(@"C:\private\folder\vae.safetensors", expected, missing));
         }
         finally
         {
