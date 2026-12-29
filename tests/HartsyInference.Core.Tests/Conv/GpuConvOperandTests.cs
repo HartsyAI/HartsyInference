@@ -65,6 +65,16 @@ public sealed class GpuConvOperandTests(ITestOutputHelper output)
     {
         using VulkanBackend backend = GpuDevices.OpenVulkan();
         CheckConv1d(backend, DType.F32, DType.F32, DType.F32);
+        if (!backend.Vk.ShaderInt16 || !backend.Vk.Storage16Bit)
+        {
+            using Tensor x = new(new TensorShape(1, 2, 3), DType.F32);
+            using Tensor y = new(x.Shape, DType.F32);
+            using Tensor w = new(new TensorShape(2, 1, 1), DType.BF16);
+            NotSupportedException error = Assert.Throws<NotSupportedException>(() => backend.Conv1d(y, x, w, null, 1, 0, 0, 1, 2));
+            Assert.Contains("shaderInt16", error.Message);
+            output.WriteLine(error.Message);
+            return;
+        }
         CheckConv1d(backend, DType.F32, DType.BF16, DType.BF16);
     }
 

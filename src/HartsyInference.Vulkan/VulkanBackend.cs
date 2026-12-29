@@ -2700,6 +2700,10 @@ public sealed partial class VulkanBackend : GpuBackendBase, IBackend
         int stride, int padLeft, int padRight, int dilation, int groups)
     {
         ValidateConv1dOperands(output, input, weight, bias, groups);
+        if ((input.DType == DType.F16 || weight.DType == DType.F16 || bias?.DType == DType.F16) && !Capabilities.SupportsF16)
+            throw new NotSupportedException("Vulkan Conv1d requires FP16 storage and arithmetic for F16 operands.");
+        if ((weight.DType == DType.BF16 || bias?.DType == DType.BF16) && (!Vk.ShaderInt16 || !Vk.Storage16Bit))
+            throw new NotSupportedException("Vulkan Conv1d requires shaderInt16 and 16-bit storage for BF16 parameters.");
         using OpScope _op = EnterOp();
         int batch = (int)input.Shape[0], cIn = (int)input.Shape[1], tIn = (int)input.Shape[2];
         int cOut = (int)weight.Shape[0], kernel = (int)weight.Shape[2];
