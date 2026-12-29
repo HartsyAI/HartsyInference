@@ -76,6 +76,25 @@ public sealed class Mistral5DecoderBlock : IDisposable
 
     /// <summary>Applies the decoder block to [streams, tokens, hidden] in place.</summary>
     public void Forward(Tensor streams)
+        => Forward(streams, null);
+
+    /// <summary>Byte count of one recurrent snapshot. Sparse layers only track an append cursor.</summary>
+    internal long SnapshotBytes => _delta?.SnapshotBytes ?? 0;
+
+    /// <summary>Captures the base of a provisional chunk for a recurrent mixer.</summary>
+    internal Mistral5DeltaMixer.Rollback? Capture(int slots) => _delta?.Capture(slots);
+
+    /// <summary>Restores the recurrent prefix or rewinds the sparse cache visibility.</summary>
+    internal void Restore(Mistral5DeltaMixer.Rollback? rollback, int accepted, int length)
+    {
+        if (rollback is not null)
+            rollback.Restore(accepted);
+        else
+            _sparse!.Rewind(length);
+    }
+
+    /// <summary>Runs the full block over a batch while retaining GDP prefix states when requested.</summary>
+    internal void Forward(Tensor streams, Mistral5DeltaMixer.Rollback? rollback)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (streams.Shape.Rank != 3 || streams.Shape[0] != _config.ResidualStreams || streams.Shape[1] <= 0
@@ -96,7 +115,7 @@ public sealed class Mistral5DecoderBlock : IDisposable
         }
         _attention.Read(_backend, input, streams, scratch);
         _backend.RmsNorm(input, input, _attentionNorm, _config.NormEpsilon);
-        if (_delta is not null) _delta.Forward(output, input);
+        if (_delta is not null) _delta.Forward(output, input, rollback);
         else _sparse!.Forward(output, input);
         _attention.Write(_backend, streams, output, scratch);
         if (_feedForward is null) return;

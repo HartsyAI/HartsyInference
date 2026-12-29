@@ -88,6 +88,17 @@ public sealed class Mistral5DeltaMixer : IDisposable
 
     /// <summary>Projects normalized input [tokens, hidden] and appends to the carried sequence.</summary>
     public void Forward(Tensor output, Tensor input)
+        => Forward(output, input, null);
+
+    /// <summary>Byte count of one F32 snapshot of the recurrent state and all three histories.</summary>
+    internal long SnapshotBytes => checked((_state.ElementCount + _qHistory.ElementCount
+        + _kHistory.ElementCount + _vHistory.ElementCount) * sizeof(float));
+
+    /// <summary>Reserves and captures the base state before a provisional block runs.</summary>
+    internal Rollback Capture(int slots) => new(this, slots);
+
+    /// <summary>Appends one batch and records prefix states when a rollback buffer is supplied.</summary>
+    internal void Forward(Tensor output, Tensor input, Rollback? rollback)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (input.Shape.Rank != 2 || input.Shape[1] != _config.HiddenSize || output.Shape != input.Shape
@@ -99,9 +110,9 @@ public sealed class Mistral5DeltaMixer : IDisposable
 
         int tokens = checked((int)input.Shape[0]), heads = _config.DeltaValueHeads, updates = _config.DeltaUpdates;
         int valueSize = _config.DeltaValueHeadSize, keySize = _config.DeltaQueryHeadSize;
-        using Tensor q = Convolve(input, _q, _qTaps, _qHistory, tokens);
-        using Tensor k = Convolve(input, _k, _kTaps, _kHistory, tokens);
-        using Tensor v = Convolve(input, _v, _vTaps, _vHistory, tokens);
+        using Tensor q = Convolve(input, _q, _qTaps, _qHistory, tokens, rollback?.QueryHistory);
+        using Tensor k = Convolve(input, _k, _kTaps, _kHistory, tokens, rollback?.KeyHistory);
+        using Tensor v = Convolve(input, _v, _vTaps, _vHistory, tokens, rollback?.ValueHistory);
         using Tensor qView = q.Reshape(new TensorShape(tokens, _config.DeltaQueryHeads, keySize));
         using Tensor kView = k.Reshape(new TensorShape(tokens, _config.DeltaQueryHeads, updates, keySize));
         using Tensor vView = v.Reshape(new TensorShape(tokens, heads, updates, valueSize));
@@ -117,7 +128,8 @@ public sealed class Mistral5DeltaMixer : IDisposable
             _backend.Clamp(decay, decay, floor, 0f);
         _backend.Sigmoid(beta, beta);
         using Tensor betaView = beta.Reshape(new TensorShape(tokens, heads, updates));
-        GatedDeltaProductReference.Apply(intermediate, _state, qView, kView, vView, decay, betaView);
+        Span<float> prefixStates = rollback is null ? [] : rollback.PrefixStates;
+        GatedDeltaProductReference.Apply(intermediate, _state, qView, kView, vView, decay, betaView, prefixStates);
 
         using Tensor outputFlat = intermediate.Reshape(new TensorShape(tokens, _outputColumns));
         using Tensor gate = new(outputFlat.Shape, DType.F32);
@@ -139,7 +151,8 @@ public sealed class Mistral5DeltaMixer : IDisposable
         _backend.Linear(output, outputFlat, _output, null);
     }
 
-    private Tensor Convolve(Tensor input, Tensor weight, Tensor taps, Tensor history, int tokens)
+    private Tensor Convolve(Tensor input, Tensor weight, Tensor taps, Tensor history, int tokens,
+        Tensor? historySnapshots)
     {
         int historyRows = _config.DeltaConvolutionSize - 1, columns = checked((int)weight.Shape[0]);
         using Tensor combined = new(new TensorShape(historyRows + tokens, columns), DType.F32);
@@ -155,6 +168,15 @@ public sealed class Mistral5DeltaMixer : IDisposable
             _config.DeltaConvolutionSize, historyRows);
         if (historyRows > 0)
         {
+            if (historySnapshots is not null)
+            {
+                for (int prefix = 1; prefix < tokens; prefix++)
+                {
+                    using Tensor source = combined.SliceRows(prefix, historyRows);
+                    using Tensor destination = historySnapshots.SliceRows(prefix * historyRows, historyRows);
+                    _backend.CopyTo(destination, source);
+                }
+            }
             using Tensor tail = combined.SliceRows(tokens, historyRows);
             _backend.CopyTo(history, tail);
         }
@@ -184,5 +206,75 @@ public sealed class Mistral5DeltaMixer : IDisposable
         _disposed = true;
         foreach (Tensor tensor in _owned)
             tensor.Dispose();
+    }
+
+    /// <summary>Owns base and intermediate prefix copies for one mixer and one provisional block.</summary>
+    internal sealed class Rollback : IDisposable
+    {
+        private readonly Mistral5DeltaMixer _mixer;
+        private readonly Tensor _states;
+        private readonly List<Tensor> _owned = [];
+
+        internal Rollback(Mistral5DeltaMixer mixer, int slots)
+        {
+            _mixer = mixer;
+            try
+            {
+                _states = new(new TensorShape(slots, mixer._state.ElementCount), DType.F32);
+                _owned.Add(_states);
+                mixer._state.AsReadOnlySpan<float>().CopyTo(_states.AsSpan<float>());
+                QueryHistory = CaptureHistory(mixer._qHistory, slots);
+                KeyHistory = CaptureHistory(mixer._kHistory, slots);
+                ValueHistory = CaptureHistory(mixer._vHistory, slots);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        internal Tensor? QueryHistory { get; }
+        internal Tensor? KeyHistory { get; }
+        internal Tensor? ValueHistory { get; }
+        internal Span<float> PrefixStates => _states.AsSpan<float>()[(int)_mixer._state.ElementCount..];
+
+        /// <summary>Restores recurrence and raw convolution frames for the accepted prefix.</summary>
+        internal void Restore(int accepted)
+        {
+            using Tensor row = _states.SliceRows(accepted, 1);
+            row.AsReadOnlySpan<float>().CopyTo(_mixer._state.AsSpan<float>());
+            RestoreHistory(_mixer._qHistory, QueryHistory, accepted);
+            RestoreHistory(_mixer._kHistory, KeyHistory, accepted);
+            RestoreHistory(_mixer._vHistory, ValueHistory, accepted);
+        }
+
+        private Tensor? CaptureHistory(Tensor history, int slots)
+        {
+            long rows = history.Shape[0];
+            if (rows == 0)
+                return null;
+            Tensor snapshots = new(new TensorShape(slots * rows, history.Shape[1]), DType.F32);
+            _owned.Add(snapshots);
+            using Tensor first = snapshots.SliceRows(0, rows);
+            _mixer._backend.CopyTo(first, history);
+            return snapshots;
+        }
+
+        private void RestoreHistory(Tensor history, Tensor? snapshots, int accepted)
+        {
+            if (snapshots is null)
+                return;
+            long rows = history.Shape[0];
+            using Tensor source = snapshots.SliceRows(accepted * rows, rows);
+            _mixer._backend.CopyTo(history, source);
+        }
+
+        /// <inheritdoc/>
+        public void Dispose()
+        {
+            foreach (Tensor value in _owned)
+                value.Dispose();
+        }
     }
 }

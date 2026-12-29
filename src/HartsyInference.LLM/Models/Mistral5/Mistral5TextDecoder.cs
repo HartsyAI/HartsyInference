@@ -8,6 +8,7 @@ namespace HartsyInference.LLM.Models.Mistral5;
 /// <summary>Local CPU text decoder for one Mistral 5 sequence, from token IDs to logits.</summary>
 public sealed class Mistral5TextDecoder : IDisposable
 {
+    private const int MaxProvisionalTokens = 4;
     private readonly IBackend _backend;
     private readonly Mistral5Config _config;
     private readonly List<IDisposable> _owned = [];
@@ -15,7 +16,7 @@ public sealed class Mistral5TextDecoder : IDisposable
     private readonly Mistral5WideResidual _readout;
     private readonly Tensor _embedding, _head, _norm;
     private readonly int _capacity, _maxChunk;
-    private bool _disposed, _needsReset;
+    private bool _disposed, _needsReset, _provisional;
 
     /// <summary>Number of tokens successfully appended since the last reset.</summary>
     public int Length { get; private set; }
@@ -66,16 +67,69 @@ public sealed class Mistral5TextDecoder : IDisposable
 
     internal Tensor Append(ReadOnlySpan<int> tokens, bool project, CancellationToken cancel)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        cancel.ThrowIfCancellationRequested();
-        if (_needsReset)
-            throw new InvalidOperationException("Reset the Mistral 5 sequence after a failed append.");
-        if (tokens.IsEmpty || tokens.Length > _maxChunk || tokens.Length > _capacity - Length)
-            throw new ArgumentException("Token chunk exceeds the planned chunk size or remaining context.", nameof(tokens));
-        foreach (int token in tokens)
-            if ((uint)token >= (uint)_config.VocabularySize)
-                throw new ArgumentOutOfRangeException(nameof(tokens), "The token is outside the Mistral 5 vocabulary.");
+        EnsureIdle();
+        ValidateAppend(tokens, cancel);
+        return AppendCore(tokens, project, null, cancel);
+    }
 
+    /// <summary>Projects a bounded token batch and commits only the accepted prefix chosen from its borrowed logits.</summary>
+    internal int AppendProvisional(ReadOnlySpan<int> tokens, Func<Tensor, int> selectPrefix, long snapshotBudgetBytes,
+        CancellationToken cancel = default)
+    {
+        EnsureIdle();
+        ArgumentNullException.ThrowIfNull(selectPrefix);
+        ArgumentOutOfRangeException.ThrowIfNegative(snapshotBudgetBytes);
+        ValidateAppend(tokens, cancel);
+        if (tokens.Length > MaxProvisionalTokens)
+            throw new ArgumentException("A provisional Mistral 5 append accepts at most four tokens.", nameof(tokens));
+
+        long required = 0;
+        foreach (Mistral5DecoderBlock block in _blocks)
+            required = checked(required + tokens.Length * block.SnapshotBytes);
+        if (required > snapshotBudgetBytes)
+            throw new InvalidOperationException($"Mistral 5 provisional append requires {required} snapshot bytes.");
+
+        int baseLength = Length;
+        Mistral5DeltaMixer.Rollback?[] snapshots = new Mistral5DeltaMixer.Rollback?[_blocks.Length];
+        _provisional = true;
+        try
+        {
+            for (int i = 0; i < _blocks.Length; i++)
+            {
+                cancel.ThrowIfCancellationRequested();
+                snapshots[i] = _blocks[i].Capture(tokens.Length);
+            }
+
+            try
+            {
+                using Tensor logits = AppendCore(tokens, project: true, snapshots, cancel);
+                int accepted = selectPrefix(logits);
+                cancel.ThrowIfCancellationRequested();
+                ArgumentOutOfRangeException.ThrowIfNegative(accepted);
+                ArgumentOutOfRangeException.ThrowIfGreaterThan(accepted, tokens.Length);
+                if (accepted < tokens.Length)
+                    RestorePrefix(snapshots, baseLength, accepted);
+                else
+                    Length = baseLength + accepted;
+                return accepted;
+            }
+            catch
+            {
+                RestorePrefix(snapshots, baseLength, 0);
+                throw;
+            }
+        }
+        finally
+        {
+            foreach (Mistral5DeltaMixer.Rollback? snapshot in snapshots)
+                snapshot?.Dispose();
+            _provisional = false;
+        }
+    }
+
+    private Tensor AppendCore(ReadOnlySpan<int> tokens, bool project, Mistral5DeltaMixer.Rollback?[]? snapshots,
+        CancellationToken cancel)
+    {
         int dim = _config.HiddenSize;
         TensorShape rows = new(tokens.Length, dim);
         using Tensor embed = new(rows, DType.F32);
@@ -93,10 +147,10 @@ public sealed class Mistral5TextDecoder : IDisposable
         try
         {
             _needsReset = true;
-            foreach (Mistral5DecoderBlock block in _blocks)
+            for (int i = 0; i < _blocks.Length; i++)
             {
                 cancel.ThrowIfCancellationRequested();
-                block.Forward(streams);
+                _blocks[i].Forward(streams, snapshots?[i]);
             }
 
             using Tensor scratch = new(rows, DType.F32);
@@ -105,7 +159,8 @@ public sealed class Mistral5TextDecoder : IDisposable
             if (project) Project(result, embed, cancel);
             else _backend.CopyTo(result, embed);
             cancel.ThrowIfCancellationRequested();
-            Length += tokens.Length;
+            if (snapshots is null)
+                Length += tokens.Length;
             _needsReset = false;
             return result;
         }
@@ -122,11 +177,40 @@ public sealed class Mistral5TextDecoder : IDisposable
     /// <summary>Clears the sequence state for a new request.</summary>
     public void Reset()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        EnsureIdle();
         foreach (Mistral5DecoderBlock block in _blocks)
             block.Reset();
         Length = 0;
         _needsReset = false;
+    }
+
+    private void ValidateAppend(ReadOnlySpan<int> tokens, CancellationToken cancel)
+    {
+        cancel.ThrowIfCancellationRequested();
+        if (_needsReset)
+            throw new InvalidOperationException("Reset the Mistral 5 sequence after a failed append.");
+        if (tokens.IsEmpty || tokens.Length > _maxChunk || tokens.Length > _capacity - Length)
+            throw new ArgumentException("Token chunk exceeds the planned chunk size or remaining context.", nameof(tokens));
+        foreach (int token in tokens)
+            if ((uint)token >= (uint)_config.VocabularySize)
+                throw new ArgumentOutOfRangeException(nameof(tokens), "The token is outside the Mistral 5 vocabulary.");
+    }
+
+    private void RestorePrefix(Mistral5DeltaMixer.Rollback?[] snapshots, int baseLength, int accepted)
+    {
+        _needsReset = true;
+        int length = baseLength + accepted;
+        for (int i = 0; i < _blocks.Length; i++)
+            _blocks[i].Restore(snapshots[i], accepted, length);
+        Length = length;
+        _needsReset = false;
+    }
+
+    private void EnsureIdle()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (_provisional)
+            throw new InvalidOperationException("The Mistral 5 decoder already has a provisional append.");
     }
 
     private Tensor Read(Mistral5Checkpoint checkpoint, string name, TensorShape shape)
@@ -148,6 +232,7 @@ public sealed class Mistral5TextDecoder : IDisposable
     public void Dispose()
     {
         if (_disposed) return;
+        EnsureIdle();
         _disposed = true;
         foreach (IDisposable value in _owned)
             value.Dispose();
