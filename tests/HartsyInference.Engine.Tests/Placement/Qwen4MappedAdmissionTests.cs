@@ -236,6 +236,68 @@ public sealed class Qwen4MappedAdmissionTests
         Assert.False(TextService.ForecastQwen4Run(loaded, [stage with { Available = device }], 0, commit - 1).Feasible);
     }
 
+    private static TextPlacement ShortTurn => Admit(Cold) with
+    {
+        ContextTokens = 8192, PromptTokens = 484, MaxNewTokens = 16,
+        Qwen4PrefillBytes = 1248 * MiB, Qwen4PrefillBytesPerToken = 159_744,
+    };
+
+    private static long RunScratch(TextPlacement plan, int pendingRows = 2051) =>
+        Qwen4MappedProfile.RunScratch(plan, 16, pendingRows, 8192, 2048, 9);
+
+    [Fact]
+    public void ShortMappedTurnFitsAfterContextResetWithoutSpendingTheReserve()
+    {
+        TextPlacement loaded = ShortTurn;
+        const long reserve = 2 * GiB, release = 512 * MiB;
+        const long growth = GiB + 128 * MiB;
+        const long deficit = (long)(38.87 * MiB);
+        long device = reserve + growth + loaded.Qwen4PrefillBytes - deficit;
+        long commit = Scratch + growth + loaded.Qwen4PrefillBytes;
+        TextService.Qwen4StageUsage stage = new(GiB, 0, 128 * MiB, device);
+        TextPlacement Preview(TextPlacement plan) =>
+            TextService.ForecastQwen4Reset(plan, stage, reserve, device - release, commit - release, release);
+
+        TextPlacement full = Preview(loaded);
+        Assert.False(full.Feasible);
+        Assert.Equal(deficit, full.RequiredBytes - full.AvailableBytes);
+
+        long scratch = RunScratch(loaded);
+        // 312 MiB of pass activations plus the larger per-layer embedding window.
+        Assert.Equal(531_660_800L, scratch);
+        TextPlacement turn = loaded with { Qwen4PrefillBytes = scratch };
+        TextPlacement preview = Preview(turn);
+        Assert.True(preview.Feasible, preview.Reason);
+        TextPlacement run = TextService.ForecastQwen4Run(turn, [stage], reserve, commit);
+        Assert.True(run.Feasible, run.Reason);
+        Assert.Equal(reserve + growth + scratch, run.RequiredBytes);
+        Assert.Equal(preview.RequiredBytes, run.RequiredBytes);
+        Assert.Equal(Scratch + growth + scratch, run.CommitBytes);
+        Assert.Equal(reserve, run.DeviceBudgets![0].ReserveBytes);
+        Assert.Equal(8192, run.ContextTokens);
+        Assert.Equal(1248 * MiB, loaded.Qwen4PrefillBytes);
+    }
+
+    [Fact]
+    public void UnverifiedOrMultiPassTurnsKeepTheFullWorkspace()
+    {
+        TextPlacement loaded = ShortTurn;
+        long full = loaded.Qwen4PrefillBytes;
+        Assert.Equal(full, RunScratch(loaded with { PromptTokens = null }));
+        Assert.Equal(full, RunScratch(loaded with { PromptTokens = 0 }));
+        Assert.Equal(full, RunScratch(loaded with { MaxNewTokens = null }));
+        Assert.Equal(full, RunScratch(loaded with { MaxNewTokens = 0 }));
+        Assert.Equal(full, RunScratch(loaded with { AssumedContext = true }));
+        Assert.Equal(full, RunScratch(loaded with { Qwen4PrefillBytesPerToken = 0 }));
+        Assert.Equal(full, RunScratch(loaded with { Qwen4PrefillBytesPerToken = -1 }));
+        Assert.Equal(full, RunScratch(loaded with { Qwen4MappedRun = null }));
+        Assert.Equal(full, RunScratch(loaded with { Devices = ["cuda:0", "cuda:1"] }));
+        Assert.Equal(full, RunScratch(loaded with { PromptTokens = 2033 }, pendingRows: 4096));
+        // The 484-token prompt and 16-token reply also need eight padding rows.
+        Assert.Equal(full, RunScratch(loaded, pendingRows: 507));
+        Assert.Equal(RunScratch(loaded), RunScratch(loaded, pendingRows: 508));
+    }
+
     [Fact]
     public void OrdinaryOffloadRetainsItsOwnWarmChecks()
     {
