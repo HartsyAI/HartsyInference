@@ -4,8 +4,10 @@ import argparse
 import hashlib
 import json
 import struct
+from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
 import torch
 from safetensors.torch import save_file
 
@@ -29,19 +31,33 @@ def decode(stream, index, base, projection, expert, head=15, layer=2):
     return unpack(read("weight"), read("weight_codebook"), read("weight_s_rel"), read("weight_s_channel"))
 
 
-def unpack(packed, levels, relative, channels):
-    packed = packed.view(torch.uint8)
-    codes = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(1).long()
-    scales = relative.float().repeat_interleave(16, dim=-1)
+@lru_cache(maxsize=8)
+def grid_table(levels):
+    scales = torch.arange(256, dtype=torch.uint8).view(torch.float8_e4m3fn).float()
+    levels = torch.tensor(levels)
+    byte = torch.arange(256)
+    pairs = levels[torch.stack((byte & 15, byte >> 4), -1)]
+    grid = (scales[:, None, None] * pairs).round().clamp(-127, 127).to(torch.int8)
+    return grid.numpy().view(np.uint16).squeeze(-1)
+
+
+def unpack(packed, levels, relative, channels, *, allow_zero=False):
+    # Each FP8 scale and packed byte determine a pair of int8 values. Tabulate all combinations
+    # once per codebook instead of expanding the entire scale matrix into int64 indices.
+    if not relative.float().isfinite().all() or not levels.isfinite().all() or not channels.isfinite().all():
+        raise ValueError("Non-finite quantization metadata")
+    table = grid_table(tuple(levels.tolist()))
+    codes = packed.view(torch.uint8).numpy().reshape(*relative.shape, 8)
+    scales = relative.view(torch.uint8).numpy()[..., None]
+    grid = torch.from_numpy(table[scales, codes].view(np.int8).reshape(len(packed), -1)).float()
     rows = channels.float().unsqueeze(1)
-    grid = (levels[codes] * scales).round().clamp(-127, 127)
 
     # Apply the full orthogonal matrix independently of the engine's radix-4 butterflies.
     seed = torch.ones(4, 4) - 2 * torch.eye(4).flip(0)
     h16 = torch.kron(seed, seed)
     rotation = torch.kron(h16, h16) / 16
     dense = ((grid.reshape(-1, 256) @ rotation).reshape(grid.shape) * rows).bfloat16()
-    if not dense.isfinite().all() or not dense.count_nonzero():
+    if not dense.isfinite().all() or (not allow_zero and not dense.count_nonzero()):
         raise ValueError("Empty or non-finite expert matrix")
     return dense
 
