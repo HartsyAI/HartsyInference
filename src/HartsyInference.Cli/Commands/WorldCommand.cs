@@ -199,6 +199,11 @@ public sealed class WorldCommand : Command<WorldCommand.Settings>
     /// <inheritdoc/>
     public override int Execute(CommandContext context, Settings settings)
     {
+        if (WorldPlanResolver.SessionUnavailableReason(settings.Model) is string reason)
+        {
+            AnsiConsole.MarkupLineInterpolated($"[red]{reason}[/]");
+            return 1;
+        }
         if (settings.Image is not null && settings.ImageOption is not null)
         {
             AnsiConsole.MarkupLine("[red]Give the first-frame image once: as the argument or with[/] [#2ea5e0]--image[/][red].[/]");
