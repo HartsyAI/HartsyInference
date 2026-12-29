@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using Hartsy.ModelSpec;
 
 namespace HartsyInference.ModelAssets.Metadata;
 
@@ -15,22 +16,20 @@ public sealed record PromptProfile
 {
     private static readonly Regex _guidePath = new(@"^docs/prompting/[a-z0-9][a-z0-9_.-]*\.md$", RegexOptions.CultureInvariant);
 
-    private const string KeyPrefix = "modelspec.prompt_";
-
     /// <summary>Header key for <see cref="Format"/>.</summary>
-    public const string FormatKey = KeyPrefix + "format";
+    public const string FormatKey = MetadataKeys.PromptFormat;
 
     /// <summary>Header key for <see cref="Negative"/>.</summary>
-    public const string NegativeKey = KeyPrefix + "negative";
+    public const string NegativeKey = MetadataKeys.NegativeMode;
 
     /// <summary>Header key for <see cref="Supports"/>, a comma list.</summary>
-    public const string SupportsKey = KeyPrefix + "supports";
+    public const string SupportsKey = MetadataKeys.PromptCapability;
 
     /// <summary>Header key for <see cref="Boxes"/>.</summary>
-    public const string BoxesKey = KeyPrefix + "boxes";
+    public const string BoxesKey = MetadataKeys.BoxOrder;
 
     /// <summary>Header key for <see cref="Encoders"/>, a comma list.</summary>
-    public const string EncoderKey = KeyPrefix + "encoder";
+    public const string EncoderKey = MetadataKeys.TextEncoder;
 
     /// <summary>Whether this is an image or a video model: one of <see cref="PromptVocabulary.Kinds"/>.</summary>
     public required string Kind { get; init; }
@@ -100,6 +99,9 @@ public sealed record PromptProfile
         }
         return keys;
     }
+
+    /// <summary>Read the portable declarations exactly as a consumer of the written header would.</summary>
+    public PromptFacts ToPromptFacts() => ModelSpecDocument.FromHeader(ToModelSpecKeys()).Prompt;
 
     /// <summary>Every way this profile leaves the vocabulary or contradicts itself; empty when it is valid.</summary>
     public IReadOnlyList<string> Problems()

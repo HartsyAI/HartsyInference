@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Hartsy.ModelSpec;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 
@@ -14,7 +15,7 @@ namespace HartsyInference.ModelAssets.SafeTensors;
 /// PyTorch-based repack made from the same source. The engine's host cast truncates and must not be used for this.</para></summary>
 public static class SafeTensorsMerger
 {
-    private const string HashKey = "modelspec.hash_sha256";
+    private const string HashKey = MetadataKeys.Sha256;
     private const int ChunkElements = 1 << 22;
 
     /// <summary>Whether <paramref name="dtype"/> is a float the merger can cast between (F32, BF16, F16).</summary>

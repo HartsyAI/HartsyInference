@@ -3,9 +3,13 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
-## alpha.570
+## alpha.571
 
 - Added local CPU text generation for Mistral 5 Flash with bounded memory-mapped projections.
+
+## alpha.570
+
+- Added request-sized prefill memory planning for short Qwen4 chats with mapped experts on CUDA.
 
 ## alpha.569
 
