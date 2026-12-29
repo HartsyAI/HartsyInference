@@ -1,4 +1,5 @@
 using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 
 namespace HartsyInference.Engine.Tests.Services;
@@ -30,6 +31,37 @@ public sealed class Mistral5WarmReuseTests
         Assert.False(TextService.FitsMistral5Host(exact with { AvailableCommitBytes = 767 }, scratch + media, policy));
         Assert.False(TextService.FitsMistral5Host(exact with { AnonymousRoomBytes = 895 }, scratch + media, policy));
         Assert.False(TextService.FitsMistral5Host(default, scratch + media, policy));
+    }
+
+    [Fact]
+    public void MappedReplacementReclaimsOnlyAnIdleUnpinnedSlotWhenBothModelsCannotFit()
+    {
+        TextDeviceSlot slot = new();
+        TextRequest request = new() { Messages = [] };
+        MemoryPolicy policy = new() { RamReserve = "128" };
+        HostMemoryReading room = new(4096, 895, 768);
+        try
+        {
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy, room, 768));
+            Assert.True(slot.Lock.Wait(0));
+            Assert.True(TextService.CanReleaseMistral5(slot, request, policy, room, 768));
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy, room with { AvailableBytes = 896 }, 768));
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy, room with { TotalBytes = 895 }, 768));
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy, default, 768));
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy with { RamLimit = "895" }, room, 768));
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy with { Retention = "keep" }, room, 768));
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy with { AllowFallback = false }, room, 768));
+            Assert.False(TextService.CanReleaseMistral5(slot, request with { AlwaysFreeMemory = false }, policy, room, 768));
+            slot.EnterLease();
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy, room, 768));
+            slot.ExitLease();
+            slot.KeepUntilUnload = true;
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy, room, 768));
+        }
+        finally
+        {
+            slot.Lock.Dispose();
+        }
     }
 
     [Fact]

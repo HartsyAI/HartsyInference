@@ -28,6 +28,15 @@ public sealed partial class TextService
         room.LoadRoom(allowStorage: true) is long free && checked(bytes + (policy.RamReserveBytes ?? 0)) <= free
         && (room.AvailableCommitBytes is not long commit || bytes <= commit);
 
+    // Only reclaim a replaceable cache when both decoders cannot coexist. Never count expected savings as free RAM.
+    internal static bool CanReleaseMistral5(TextDeviceSlot slot, TextRequest request, MemoryPolicy policy,
+        HostMemoryReading room, long required) =>
+        slot.Lock.CurrentCount == 0 && !slot.HasLeases && !slot.KeepUntilUnload && slot.RetainedKvBytes == 0
+        && slot.Scheduler is null && slot.SchedulerPool is null && request.AlwaysFreeMemory != false
+        && policy.Retention != "keep" && policy.AllowFallback != false && FitsMistral5Budget(required, policy)
+        && room.LoadRoom(allowStorage: true).HasValue && !FitsMistral5Host(room, required, policy)
+        && (room.TotalBytes is not long total || checked(required + (policy.RamReserveBytes ?? 0)) <= total);
+
     private void LoadMistral5(TextDeviceSlot slot, string deviceKey, string path, MemoryPolicy policy, TextRequest request, CancellationToken cancel)
     {
         if (deviceKey != "cpu" || ResolveShardDevices(deviceKey).Length > 1 || _engine.Placement.TensorParallelDegree > 1
@@ -46,6 +55,7 @@ public sealed partial class TextService
         }
         ImageData? image = Mistral5Image(request);
 
+        bool replaceWidened = false;
         if (KeepsLoadedModel(slot, path, hfDirectory: Directory.Exists(path)) && slot.HostReference is Mistral5TextModel loaded)
         {
             Mistral5VisionTower? vision = image is null ? null : loaded.VisionTower();
@@ -57,6 +67,7 @@ public sealed partial class TextService
             {
                 return;
             }
+            replaceWidened = image is not null && !loaded.MapsDenseProjections;
         }
 
         IBackend backend = CreateBackendFor("cpu");
@@ -78,8 +89,6 @@ public sealed partial class TextService
             long media = image is null ? 0 : checkpoint.EstimateVisionBytes(image.Width, image.Height);
             long required = checked(checkpoint.EstimateHostBytes(capacity, maxChunk) + media);
             HostMemoryReading room = MemoryReservation.SampleHost(_engine.HostMemoryProbe, cancel).Available;
-            long free = room.LoadRoom(allowStorage: true)
-                ?? throw new NotSupportedException("Mistral 5 preview needs a physical RAM reading for CPU admission.");
             if (!FitsMistral5Host(room, required, policy) || !FitsMistral5Budget(required, policy))
             {
                 checkpoint.MapDenseProjections = true;
@@ -87,6 +96,17 @@ public sealed partial class TextService
                 Logs.Info($"[TextService] Mistral 5 preview will read mapped CPU projections with {required} working bytes.");
             }
             ValidateMistral5Budget(required, policy);
+            bool releaseFirst = replaceWidened && checkpoint.MapDenseProjections && CanReleaseMistral5(slot, request, policy, room, required)
+                && !DeploymentUses(deviceKey);
+            if (releaseFirst)
+            {
+                cancel.ThrowIfCancellationRequested();
+                UnloadSlot(slot, reclaim: true);
+                DisposeSlotBackends(slot);
+                room = MemoryReservation.SampleHost(_engine.HostMemoryProbe, cancel).Available;
+            }
+            long free = room.LoadRoom(allowStorage: true)
+                ?? throw new NotSupportedException("Mistral 5 preview needs a physical RAM reading for CPU admission.");
             long scratch = checked(checkpoint.EstimateScratchBytes(capacity, maxChunk) + media);
             using MemoryReservation claim = ReserveMistral5Host(required, policy, cancel);
             (long dense, long experts) = checkpoint.EstimateMappedBytes();
@@ -107,8 +127,11 @@ public sealed partial class TextService
             model = new Mistral5TextModel(backend, checkpoint, tokenizer, capacity, maxChunk, required, cancel);
             checkpoint = null;
             cancel.ThrowIfCancellationRequested();
-            UnloadSlot(slot, reclaim: true);
-            DisposeSlotBackends(slot);
+            if (!releaseFirst)
+            {
+                UnloadSlot(slot, reclaim: true);
+                DisposeSlotBackends(slot);
+            }
         }
         catch
         {
