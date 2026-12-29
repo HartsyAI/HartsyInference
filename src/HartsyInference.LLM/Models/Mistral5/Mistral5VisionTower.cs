@@ -98,15 +98,16 @@ internal sealed class Mistral5VisionTower
             throw new ArgumentException("Invalid Mistral 5 RGB input.", nameof(rgb));
         int targetWidth = checked(columns * _patch * _merge), targetHeight = checked(rows * _patch * _merge);
         int plane = checked(targetWidth * targetHeight);
-        float[] resized = new float[checked(plane * 3)];
-        Resample.AreaHwc8OpenCv(rgb, width, height, 3, resized, targetWidth, targetHeight);
+        using Tensor resized = F32(targetHeight, targetWidth, 3);
+        Span<float> resizedPixels = resized.AsSpan<float>();
+        Resample.AreaHwc8OpenCv(rgb, width, height, 3, resizedPixels, targetWidth, targetHeight);
         Tensor pixels = F32(1, 3, targetHeight, targetWidth);
         Span<float> data = pixels.AsSpan<float>();
         ReadOnlySpan<float> mean = [0.48145466f, 0.4578275f, 0.40821073f];
         ReadOnlySpan<float> dev = [0.26862954f, 0.26130258f, 0.27577711f];
         for (int channel = 0; channel < 3; channel++)
         for (int i = 0; i < plane; i++)
-            data[channel * plane + i] = (resized[i * 3 + channel] / 255f - mean[channel]) / dev[channel];
+            data[channel * plane + i] = (resizedPixels[i * 3 + channel] / 255f - mean[channel]) / dev[channel];
         return pixels;
     }
 
