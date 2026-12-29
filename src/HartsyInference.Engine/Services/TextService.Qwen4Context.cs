@@ -242,6 +242,14 @@ public sealed partial class TextService
         {
             model.ReleaseExpandedContext();
             slot.Qwen4Tower?.ReleaseForCappedText();
+            // Host room can fall after the previous turn's idle cleanup. The slot is still drained
+            // here. Take every admission reading below after any page release, before claiming it.
+            if (OperatingSystem.IsWindows() && run.Qwen4MappedRun.HasValue)
+            {
+                TrimIdleQwen4Pages(run, request.Memory?.RamReserveBytes ?? 0, model.Trunk.EnumerateExpertWeights(),
+                    HostMemoryInfo.LoadRoomBytes, cancel);
+                cancel.ThrowIfCancellationRequested();
+            }
         }
         PrefixCacheScope.TrySsmKey(slot, request, out string? key);
         static long? LiveDeviceRoom(IBackend backend)

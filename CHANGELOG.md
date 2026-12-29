@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.574
+
+- Recheck idle mapped Qwen4 expert pages before prefill on Windows when available RAM drops between messages.
+
 ## alpha.573
 
 - On Windows, idle Qwen4 models can release mapped expert pages when the next turn needs more RAM.
