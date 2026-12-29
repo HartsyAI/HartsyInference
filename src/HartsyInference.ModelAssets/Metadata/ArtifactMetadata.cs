@@ -1,4 +1,5 @@
 using System.Globalization;
+using Hartsy.ModelSpec;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
 
@@ -26,7 +27,7 @@ public static class ArtifactMetadata
     public const string Implementation = "https://github.com/HartsyAI/HartsyInference";
 
     /// <summary>Key whose value SwarmUI treats as the tensor-payload digest, <c>0x</c>-prefixed.</summary>
-    public const string HashKey = "modelspec.hash_sha256";
+    public const string HashKey = MetadataKeys.Sha256;
 
     /// <summary>Metadata for a file written through <see cref="PyTorch.PickleCheckpointRepacker"/>, which fills the
     /// hash slot from the payload it is already streaming. The slot is left empty here on purpose — that is the
@@ -68,15 +69,15 @@ public static class ArtifactMetadata
         bool isPrimary = string.Equals(provenance.Component, ArtifactProvenance.MainComponent, StringComparison.Ordinal);
         Dictionary<string, string> metadata = new(StringComparer.Ordinal)
         {
-            ["modelspec.sai_model_spec"] = SpecVersion,
-            ["modelspec.implementation"] = Implementation,
-            ["modelspec.title"] = Title(identity, provenance, isPrimary),
+            [MetadataKeys.Version] = SpecVersion,
+            [MetadataKeys.Implementation] = Implementation,
+            [MetadataKeys.Title] = Title(identity, provenance, isPrimary),
             // When this artifact was packed, not when the model was released — the one field here that makes
             // Build non-deterministic, and deliberately so: two packs of the same weights are different artifacts
             // and their headers should say when each was produced.
-            ["modelspec.date"] = DateTime.UtcNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
-            ["hartsy.engine_id"] = identity.EngineId,
-            ["hartsy.component"] = provenance.Component,
+            [MetadataKeys.Date] = DateTime.UtcNow.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
+            [MetadataKeys.EngineId] = identity.EngineId,
+            [MetadataKeys.Component] = provenance.Component,
             ["hartsy.converter"] = provenance.Converter,
         };
         if (isPrimary)
@@ -88,18 +89,18 @@ public static class ArtifactMetadata
                     + "architecture classifies as null, which hides every parameter the model would offer.",
                     nameof(identity));
             }
-            metadata["modelspec.architecture"] = identity.SwarmClassId;
-            metadata["modelspec.author"] = identity.Author;
-            metadata["modelspec.license"] = identity.License;
+            metadata[MetadataKeys.Architecture] = identity.SwarmClassId;
+            metadata[MetadataKeys.Author] = identity.Author;
+            metadata[MetadataKeys.License] = identity.License;
             // Emitted only when the class declares one: a resolution that disagrees makes SwarmUI clone the class
             // with its matcher disabled, and audio classes declare none at all.
             if (!string.IsNullOrWhiteSpace(identity.StandardResolution))
             {
-                metadata["modelspec.resolution"] = identity.StandardResolution;
+                metadata[MetadataKeys.Resolution] = identity.StandardResolution;
             }
             if (identity.Tags.Count > 0)
             {
-                metadata["modelspec.tags"] = string.Join(",", identity.Tags);
+                metadata[MetadataKeys.Tags] = string.Join(",", identity.Tags);
             }
             if (identity.Prompt is not null)
             {
@@ -109,9 +110,9 @@ public static class ArtifactMetadata
                 }
             }
         }
-        Put(metadata, "hartsy.provider_id", identity.ProviderId);
-        Put(metadata, "hartsy.model_id", provenance.ModelId);
-        Put(metadata, "modelspec.description", provenance.Description);
+        Put(metadata, MetadataKeys.ProviderId, identity.ProviderId);
+        Put(metadata, MetadataKeys.ModelId, provenance.ModelId);
+        Put(metadata, MetadataKeys.Description, provenance.Description);
         Put(metadata, "hartsy.source_repo", provenance.SourceRepo ?? identity.UpstreamRepo);
         Put(metadata, "hartsy.source_file", provenance.SourceFile);
         Put(metadata, "hartsy.source_sha256", provenance.SourceSha256);
