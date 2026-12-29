@@ -34,10 +34,15 @@ public sealed class Magi2DeviceTests(ITestOutputHelper log)
         using Tensor target = expected.ReadTensor("combined");
         using Tensor baseline = target.CastTo(DType.F32);
         Magi2RoutedHead head = new(source, 2, 15, packed: true);
+        using Tensor ids = expected.ReadTensor("ids");
         for (int pass = 0; pass < 2; pass++)
         {
             using Tensor result = new(rows.Shape, DType.BF16);
-            head.Forward(cuda, result, rows, reader: reader, residency: residency);
+            head.Forward(cuda, result, rows, observeIds: (_, selected) =>
+            {
+                cuda.OffloadActivation(selected);
+                Assert.True(selected.AsReadOnlySpan<int>().SequenceEqual(ids.AsReadOnlySpan<int>()));
+            }, reader: reader, residency: residency);
             cuda.OffloadActivation(result);
             using Tensor actual = result.CastTo(DType.F32);
             Magi2Parity.Check(log, $"pass {pass}", actual, baseline, 0.01, 0.025);
@@ -48,7 +53,11 @@ public sealed class Magi2DeviceTests(ITestOutputHelper log)
             Assert.Equal(0, residency.Stats.PinnedExperts);
             Assert.False(reader.Pending);
         }
-        Assert.True(device.Stats.ResidentRows > 0);
+        // Fifteen different experts cannot fit in two host slots. Both passes must read cold experts.
+        Assert.Equal(15, ids.AsReadOnlySpan<int>().ToArray().Distinct().Count());
+        Assert.Equal(1, device.Cache.Stats.Hits);
+        Assert.Equal(3, residency.Stats.Hits);
+        Assert.Equal(1, device.Stats.ResidentRows);
         Assert.Equal(32, device.Stats.HostRows + device.Stats.ResidentRows);
         Assert.Equal(0, source.MappedShardCount);
     }

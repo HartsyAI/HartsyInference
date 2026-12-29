@@ -86,7 +86,14 @@ RoutingHeadMatchesReference compared the direct disk path with cold and warm pas
 12 MiB of host residency and a 6 MiB HostExpertCache standing in for the device. All BF16
 output bytes matched and both caches had zero pinned experts after each pass.
 
-This checks one forward on prepared inputs. It excludes CUDA, unquantized weights, the prompt encoder,
+ThreeTiersMatchReference used a physical RTX 3060 and the single file on an NVMe SSD,
+layer 2 head 15. Both passes selected the same 15 distinct experts as PyTorch.
+One expert fit on CUDA, two in the host cache. The cold pass ran 16 pairs on the host.
+The warm pass hit one GPU expert and one host cache entry, reading the rest through
+the unmapped shard. Both passes measured 0.00057326 relative L2 and 0.015625 maximum
+absolute error. No leases remained pinned. The OS can cache file reads.
+
+This checks one forward on prepared inputs. It excludes full CUDA denoising, unquantized weights, the prompt encoder,
 the sampling loop, media decoding and generation quality.
 
 ## PixRenderer streaming
