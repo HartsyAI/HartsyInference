@@ -4,7 +4,7 @@ using HartsyInference.ModelAssets.Tokenizers;
 
 namespace HartsyInference.LLM.Models.Mistral5;
 
-/// <summary>Renders text-only chat turns using the checkpoint's native Tekken controls.</summary>
+/// <summary>Renders chat turns using the checkpoint's native Tekken controls.</summary>
 internal sealed class Mistral5ChatTemplate : IChatTemplate
 {
     public string Name => "mistral5-tekken";
@@ -43,8 +43,20 @@ internal sealed class Mistral5ChatTemplate : IChatTemplate
     {
         ArgumentNullException.ThrowIfNull(tokenizer);
         ArgumentNullException.ThrowIfNull(messages);
-        if (tools is { Count: > 0 } || enableThinking == false || reasoningEffort.HasValue)
-            throw new NotSupportedException("Mistral 5 text chat currently uses default model settings without tools.");
+        if (tools is { Count: > 0 })
+            throw new NotSupportedException("Mistral 5 chat does not support tools.");
+        if (enableThinking == false)
+            throw new NotSupportedException("Mistral 5 chat does not support disabling reasoning.");
+
+        string? effort = reasoningEffort switch
+        {
+            null => null,
+            >= 1 and <= EncodeOptions.LowReasoningEffort => "low",
+            > EncodeOptions.LowReasoningEffort and <= EncodeOptions.HighReasoningEffort => "high",
+            > EncodeOptions.HighReasoningEffort and <= EncodeOptions.MaxReasoningEffort => "max",
+            _ => throw new ArgumentOutOfRangeException(nameof(reasoningEffort), reasoningEffort,
+                $"Reasoning effort must be between 1 and {EncodeOptions.MaxReasoningEffort}."),
+        };
 
         List<int> tokens = [Control("<s>")];
         ChatMessage? imageTurn = imagePositions is null ? null : messages.LastOrDefault(static m => m.Role == "user");
@@ -62,6 +74,12 @@ internal sealed class Mistral5ChatTemplate : IChatTemplate
                     AddDelimited("[SYSTEM_PROMPT]", message.Content, "[/SYSTEM_PROMPT]");
                     break;
                 case "user":
+                    if (effort is not null)
+                    {
+                        // Tekken v15 places settings before the first user turn and uses Python JSON spacing.
+                        AddDelimited("[MODEL_SETTINGS]", $"{{\"reasoning_effort\": \"{effort}\"}}", "[/MODEL_SETTINGS]");
+                        effort = null;
+                    }
                     tokens.Add(Control("[INST]"));
                     if (imagePositions is not null && ReferenceEquals(message, imageTurn))
                     {

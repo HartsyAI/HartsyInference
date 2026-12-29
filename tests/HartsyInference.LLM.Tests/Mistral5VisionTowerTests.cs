@@ -90,6 +90,39 @@ public sealed class Mistral5VisionTowerTests
         Assert.Equal(new float[] { -1, -1, 5, 6, 7, 8, -1, -1 }, second.AsSpan<float>().ToArray());
     }
 
+    [Theory]
+    [InlineData(1, "low")]
+    [InlineData(50, "low")]
+    [InlineData(51, "high")]
+    [InlineData(75, "high")]
+    [InlineData(76, "max")]
+    [InlineData(100, "max")]
+    [Trait("Category", "SyntheticSmoke")]
+    public void NativeReasoningEffortPrecedesTheFirstUserTurnAndShiftsImageRows(int effort, string grade)
+    {
+        string[] controls = ["<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+            "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[IMG]", "[IMG_BREAK]", "[IMG_END]"];
+        string[] ordinary = [.. "{\"reasoning_effort\":Ġ\"lowhighmax\"}X".Distinct().Select(c => c.ToString()), "XX"];
+        GgufTokenizer tokenizer = new([.. controls, .. ordinary], ["X X"],
+            [.. Enumerable.Repeat(3, controls.Length), .. Enumerable.Repeat(1, ordinary.Length)], bosId: 0, eosId: 1);
+        Mistral5ChatTemplate template = new();
+        ChatMessage[] turns = [ChatMessage.System("X"), ChatMessage.User("X"), ChatMessage.Assistant("X"), ChatMessage.User("XX")];
+        int[] setting = [6, .. tokenizer.EncodeOrdinary($"{{\"reasoning_effort\": \"{grade}\"}}"), 7];
+        Assert.Equal($"{{\"reasoning_effort\": \"{grade}\"}}", tokenizer.Decode(setting[1..^1]));
+
+        (int[] unchanged, int[] originalPositions) = template.EncodeImage(tokenizer, turns, null, null, 1, 2);
+        Assert.Equal(new[] { 10, 11 }, originalPositions);
+        (int[] image, int[] positions) = template.EncodeImage(tokenizer, turns, true, effort, 1, 2);
+        Assert.Equal((int[])[.. unchanged[..4], .. setting, .. unchanged[4..]], image);
+        Assert.Equal(originalPositions.Select(position => position + setting.Length), positions);
+
+        int[] text = template.Encode(tokenizer, turns, true);
+        Assert.Equal((int[])[.. text[..4], .. setting, .. text[4..]],
+            template.Encode(tokenizer, turns, true, true, null, effort));
+        Assert.Throws<ArgumentOutOfRangeException>(() => template.Encode(tokenizer, turns, true, null, null, 0));
+        Assert.Throws<NotSupportedException>(() => template.Encode(tokenizer, turns, true, false, null, effort));
+    }
+
     private static Tensor FixtureWeight(string name)
     {
         if (name.EndsWith("norm.weight", StringComparison.Ordinal) || name == "vision_encoder.ln_pre.weight")
