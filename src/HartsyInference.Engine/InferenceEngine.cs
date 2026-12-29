@@ -1776,6 +1776,7 @@ public sealed class InferenceEngine : IInferenceEngine
             _videoRecipePipelines.Clear();
             _residentBytes.Clear();
             _keptPipelines.Clear();
+            _pendingGenerationSweep = false;
         }
         // IsValueCreated throughout, so releasing memory never forces a service (and its caches) into existence.
         if (_vision.IsValueCreated)

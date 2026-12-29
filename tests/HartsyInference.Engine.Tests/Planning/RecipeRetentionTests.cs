@@ -159,6 +159,21 @@ public sealed class RecipeRetentionTests : IDisposable
     }
 
     [Fact]
+    public void ABackendResetCannotCarryRecoveryIntoTheReplacementCache()
+    {
+        using InferenceEngine engine = new("cpu");
+        LeasedRecipe failed = engine.GetOrConstructRecipeLeased(_image);
+        Assert.Throws<OutOfVramException>(() => engine.GenerateWithVramCleanup<int>(() => throw new OutOfVramException(4096, 0)));
+        engine.SetBackend("cpu");
+        LeasedRecipe fresh = engine.GetOrConstructRecipeLeased(_image);
+        Assert.NotSame(failed.Pipeline, fresh.Pipeline);
+        failed.Lease.Dispose();
+        fresh.Lease.Dispose();
+        Assert.Single(engine.LoadedPipelineKeys);
+        Assert.Equal(0, Assert.IsType<Probe>(fresh.Pipeline).Disposals);
+    }
+
+    [Fact]
     public void OomEvictsAnIdleVideoEvenWhenDisposalFailsAndPreservesTheGenerationError()
     {
         using InferenceEngine engine = new("cpu");
