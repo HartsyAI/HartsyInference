@@ -27,6 +27,9 @@ public sealed record Qwen4LoadOptions
     /// and only admissions within the expert cache budget can upload weights.</summary>
     public bool HostExpertMissesOnly { get; init; }
 
+    /// <summary>The admitted host window covers table rows on demand only.</summary>
+    internal bool ReadTablesOnDemand { get; init; }
+
     /// <summary>Tokens each new state's attention caches are allocated for up front (<see cref="Qwen4Model.ReservedContextTokens"/>); the
     /// load charges them to each stage's budget and to the expert-cache budget. 0 starts the caches small and grows them by doubling.</summary>
     public int ReservedContextTokens

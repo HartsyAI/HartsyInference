@@ -85,7 +85,54 @@ public sealed class Mistral5ConfigTests
     }
 
     [Fact]
-    public void ResidentFp8ProjectionMatchesRepeatedBlockWidening()
+    public void MappedProjectionPreservesPartialWindowAndReducesBudget()
+    {
+        const int width = 32;
+        const int rows = 517;
+        const string prefix = "layers.0.shared_experts.w1";
+        DirectoryInfo folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            string checkpointPath = Path.Combine(folder.FullName, "model.safetensors");
+            File.WriteAllText(Path.Combine(folder.FullName, "params.json"),
+                Params.Replace("BIAS", "logit", StringComparison.Ordinal).Replace("DECAY", "-20", StringComparison.Ordinal));
+            using Tensor original = new(new TensorShape(rows, width), DType.F32);
+            Span<float> values = original.AsSpan<float>();
+            for (int i = 0; i < values.Length; i++)
+                values[i] = (i % 21 - 10) / 32f;
+            using Tensor bf16 = original.CastTo(DType.BF16);
+            SafeTensorsMerger.Write(checkpointPath, [new(prefix + ".weight", bf16)]);
+
+            using Mistral5Checkpoint checkpoint = Mistral5Checkpoint.Open(checkpointPath);
+            using Mistral5Projection resident = Mistral5Projection.Load(checkpoint, prefix, rows, width);
+            long residentBytes = checkpoint.EstimateHostBytes(32, 2);
+            checkpoint.MapDenseProjections = true;
+            using Mistral5Projection mapped = Mistral5Projection.Load(checkpoint, prefix, rows, width);
+            long mappedBytes = checkpoint.EstimateHostBytes(32, 2);
+            Assert.Equal((rows * width - Mistral5Checkpoint.ProjectionWindowRows * (width + 2)) * sizeof(float),
+                residentBytes - mappedBytes);
+
+            using CpuBackend backend = new();
+            using Tensor input = new(new TensorShape(2, width), DType.F32);
+            using Tensor expected = new(new TensorShape(2, rows), DType.F32);
+            using Tensor actual = new(expected.Shape, DType.F32);
+            Span<float> inputs = input.AsSpan<float>();
+            for (int i = 0; i < inputs.Length; i++)
+                inputs[i] = (i % 17 - 8) / 16f;
+            resident.Forward(backend, expected, input);
+            mapped.Forward(backend, actual, input);
+            Assert.Equal(expected.AsReadOnlySpan<float>().ToArray(), actual.AsReadOnlySpan<float>().ToArray());
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResidentFp8ProjectionMatchesRepeatedBlockWidening(bool mapDenseProjections)
     {
         const string prefix = "layers.0.attention.wq";
         const string quantization = """
@@ -108,6 +155,7 @@ public sealed class Mistral5ConfigTests
             SafeTensorsMerger.Write(path, [new(prefix + ".weight", weight), new(prefix + ".qscale_weight", scale)]);
 
             using Mistral5Checkpoint checkpoint = Mistral5Checkpoint.Open(path);
+            checkpoint.MapDenseProjections = mapDenseProjections;
             using Mistral5Projection projection = Mistral5Projection.Load(checkpoint, prefix, 4, 64);
             using Tensor packed = new(weight.Shape, DType.F8E4M3);
             using Tensor exponents = new(scale.Shape, DType.U8);
