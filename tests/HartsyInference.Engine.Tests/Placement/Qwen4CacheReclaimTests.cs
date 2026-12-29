@@ -49,6 +49,38 @@ public sealed class Qwen4CacheReclaimTests
     }
 
     [Fact]
+    public void LateHostClaimCanRequireASecondTrimAndIsNeverCreditedAsReleased()
+    {
+        int scans = 0;
+        IEnumerable<Tensor> Experts()
+        {
+            scans++;
+            yield break;
+        }
+        const long reserve = 512 * MiB, physical = Window + reserve + 32 * MiB;
+        long? Probe() => physical;
+        TextPlacement plan = Loaded;
+        TextService.TrimIdleQwen4Pages(plan, reserve, Experts(), Probe, default);
+        Assert.Equal(0, scans);
+        using (MemoryReservation other = MemoryReservation.Acquire([new("host", 319 * MiB, physical)]))
+        {
+            // A forecast cannot evict pages or assume they will be released. Even after a real
+            // attempt, only the physical reading minus the pending claim authorizes admission.
+            TextPlacement Check(long room) => TextService.CheckQwen4Window(plan,
+                MemoryReservation.Available("host", room), reserve, windows: false);
+            Assert.False(Check(physical).Feasible);
+            Assert.Equal(0, scans);
+            TextService.TrimIdleQwen4Pages(plan, reserve, Experts(), Probe, default);
+            Assert.Equal(1, scans);
+            Assert.False(Check(physical).Feasible);
+            Assert.False(Check(physical + 287 * MiB - 1).Feasible);
+            Assert.True(Check(physical + 287 * MiB).Feasible);
+            Assert.Equal(physical - 319 * MiB, MemoryReservation.Available("host", physical));
+        }
+        Assert.Equal(physical, MemoryReservation.Available("host", physical));
+    }
+
+    [Fact]
     public void IdleTrimSkipsOtherPlacementsAndToleratesProbeFailures()
     {
         int probes = 0;

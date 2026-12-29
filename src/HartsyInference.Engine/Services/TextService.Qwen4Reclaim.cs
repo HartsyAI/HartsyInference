@@ -12,7 +12,7 @@ public sealed partial class TextService
     /// <summary>The caller holds the slot and device gates with all leases drained. Only mapped CPU experts
     /// are idle here. Leave the plan, claims, GPU cache and every admission reading untouched.</summary>
     internal static void TrimIdleQwen4Pages(TextPlacement plan, long reserve, IEnumerable<Tensor> experts,
-        Func<long?> readRoom, CancellationToken cancel)
+        Func<long?> readPhysicalRoom, CancellationToken cancel)
     {
         if (cancel.IsCancellationRequested || plan is not { Feasible: true, Mode: TextPlacementMode.Offload,
             CpuExperts: true, StorageBacked: true, ExpertHostBudgetBytes: 0, Qwen4MappedRun: { } mapped, Devices.Count: 1 }
@@ -20,14 +20,15 @@ public sealed partial class TextService
         try
         {
             long target = checked(mapped.Window + reserve);
-            if (readRoom() is not long before || before >= target) return;
+            long? ReadRoom() => MemoryReservation.Available("host", readPhysicalRoom());
+            if (ReadRoom() is not long before || before >= target) return;
             // The slot becomes available before the next request tokenizes and samples memory.
             // Leave a margin for that drift only after an actual shortage, within the same trim cap.
             const long drift = 128L << 20;
             target = checked(target + drift);
             long start = Stopwatch.GetTimestamp();
             IReadOnlyList<MappedFileRange> ranges = MappedFilePages.Of(experts);
-            long? room = readRoom();
+            long? room = ReadRoom();
             long scanned = 0, exited = 0;
             // One measured working window plus the drift margin can cover an empty host budget.
             // Never try to recover an arbitrary user reserve by paging out the entire checkpoint.
@@ -46,19 +47,19 @@ public sealed partial class TextService
                     if (!range.Mapping.TryTrimIdlePages(offset, pages, out long removed))
                     {
                         Logs.Debug("[TextService] Windows could not verify the idle expert page trim. Stopping.");
-                        room = readRoom();
+                        room = ReadRoom();
                         break;
                     }
                     exited += removed;
                     offset += pages * page;
                     scanned += pages * page;
-                    room = readRoom();
+                    room = ReadRoom();
                 }
                 if (end - offset >= page || !Continue()) break;
             }
             string remaining = room is long after ? MemoryReservation.Size(after) : "unknown";
             Logs.Debug($"[TextService] Idle Qwen4 scanned {MemoryReservation.Size(scanned)} of mapped experts. "
-                + $"{MemoryReservation.Size(exited)} left the working set. Host available {MemoryReservation.Size(before)} "
+                + $"{MemoryReservation.Size(exited)} left the working set. Host room after claims {MemoryReservation.Size(before)} "
                 + $"to {remaining} in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms.");
 
             bool Continue() => room < target && !cancel.IsCancellationRequested && trimLimit - exited >= page
