@@ -31,6 +31,8 @@ Keep adds retained UNet weights during VAE decode. Both CPU checks refused a 1 M
 
 ## December 28 transport and integration
 
+To distinguish peer failure from managed dispatch, run the [two-device probe](../NcclProbe/README.md).
+
 - [A40 setup and Kimi rank loading](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/tools/MemoryCampaign/CUDA.md#L245-L276). Communicator creation alone missed a first-exchange hang.
 - [Nine synthetic transport checks](https://github.com/HartsyAI/HartsyInference/blob/9ba64c308a17b8f0d1a5b3143074dfe28283d119/tools/MemoryCampaign/CUDA.md#L277-L303) passed. Direct probe timeouts fell back to host staging
   after rank aborts. `NCCL_P2P_DISABLE=1` was a per-process shared-memory control. Healthy direct links, eight ranks and
