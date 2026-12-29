@@ -13,7 +13,7 @@ They supplement the December 28 snapshot. They do not alter its counts.
 
 | Case | Execution and output | Peak working set |
 |---|---|---:|
-| LiveMusic, Magenta RT3 base + SpectroStream | The [two-frame recipe](README.md) completed in 25.980 s under its 28 GiB RAM, 32 GiB commit launch guards and 22 GiB process cap. | 16.98 GiB |
+| LiveMusic, Magenta RT3 base + SpectroStream | The [two-frame recipe](README.md) completed in 25.980 s with a 28 GiB RAM launch guard and a 22 GiB process cap. The configured 32 GiB commit guard did not apply on Linux. | 16.98 GiB |
 | Decision, Nemotron NVFP4 | Three different saved requests through `DecideAsync` took 55.498 s cold, then 35.534 and 134.705 s with the same engine. | 22.75 GiB |
 | Text, Nanbeige4.3 3B Q8_0 | Returned the expected five-character city name in 27.857 s. Greedy, thinking off, 96-token ceiling and 40 GiB RAM limit. The earlier short CUDA trials remain separate. | 27.30 GiB |
 | Speech, Haru 4B duplex | Completed in 164.112 s with speak-first, a 24-frame cap and seed 42. The 24 kHz mono PCM16 output had 54,400 samples, with a range of −11,413 to 21,751. Speech content was not graded. | 15.53 GiB |
