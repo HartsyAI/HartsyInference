@@ -39,12 +39,26 @@ convrot flag, which the generic Comfy reader requires for rotation. Keep that in
 The [community decoder](https://github.com/alisson-anjos/MAGI-2-ComfyUI/blob/1c3e9d2c3246bc332a4f85fb1e9d73ad475780c8/backend/w4a8_ops.py)
 has a rotated fast path. Compare the engine's dense BF16 reference with the unrotated dequantization
 path, or apply the same rotation to the inputs before comparing projections. The header and descriptor
-ranges establish storage layout only. [CPU evidence](../Checklists/Parity/Video.md#magi-2-w4a8-expert-decode) covers the layer 2 feed-forward branch.
+ranges establish storage layout only. [CPU evidence](../Checklists/Parity/Video.md#magi-2-w4a8-expert-decode) records checkpoint comparisons.
 
 Single-file inventories from the same revision (bytes and SHA-256 from HF LFS metadata):
 
 - magi2_w4a8_int.safetensors 274977049816 `da912b3ceae85f69dbb1f2897d39e1770710ed9ee41a944ba807a184dfe97815`
 - qwen3.5_27b_w4a8_int.safetensors 18253926187 `418b9f9d3cf36605cb4c2b25449d2e8dc68c3f8ea404d7acbf0622a75dd9c9cb`
+
+## Transformer boundary
+
+Magi2Transformer consumes compact text features, latent rows, four-axis coordinates, modality labels
+and time features. It returns audio and video predictions in original row order. Text padding is
+excluded before attention. The time features replace the first 64 channels after input projection.
+
+- The four outer blocks (0, 1, 38, 39) use per-modality attention, residual projections and dense MLPs.
+  Interior attention and residual projections are shared. The interior MLP still normalizes by modality.
+- The RoPE table uses 6144 / 64 = 96 channels. Rotate two halves of 48, leaving 32 of each head's
+  128 channels alone. Attention uses 64 query heads and eight KV heads. The BF16 result takes
+  the sink probability adjustment before the learned output gate.
+- The shared hyper-connection mixer ends Sinkhorn on columns. Complete the final row normalization
+  and transpose to the mixer's source-first layout before spreading the branch back to four streams.
 
 ## Integration and evidence needed
 
@@ -58,4 +72,4 @@ The [pipeline](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b41
 uses 16 steps without CFG, shifts 7 (video) and 3 (audio), 540p or 720p, Turbo-VAED or Wan decoding
 and stereo 44.1 kHz ear-VAE. At 25 fps duplicate the last decoded frame once. At 12.5 fps keep the
 decoded frame count. Ten seconds gives 249+1 or 125 frames respectively. Check timestamps and audio
-length through SwarmUI before comparing CLI and API output. No generation or weight parity claim yet.
+length through SwarmUI before comparing CLI and API output. Full media generation remains unverified.

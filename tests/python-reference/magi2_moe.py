@@ -24,7 +24,9 @@ def reader(stream, index, base, prefix):
         book = read(name + ".weight_codebook")
         scales = read(name + ".weight_s_rel")
         rows = read(name + ".weight_s_channel")
-        return torch.cat([unpack(q[i:i+256], book, scales[i:i+256], rows[i:i+256]) for i in range(0, len(q), 256)])
+        # A dense chunk can be zero, e.g. the final block's text up projection.
+        return torch.cat([unpack(q[i:i+256], book, scales[i:i+256], rows[i:i+256], allow_zero=True)
+                          for i in range(0, len(q), 256)])
 
     return read, dense
 

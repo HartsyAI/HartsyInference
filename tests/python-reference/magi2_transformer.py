@@ -96,6 +96,8 @@ def forward(stream, index, base):
 
         s = mix(s, read, "mhc_mlp", groups, mlp)
         data[f"layer.{i}"] = s
+        if not torch.isfinite(s).all():
+            raise ValueError(f"Non-finite residual after block {i}")
         print(i, s.float().norm().item(), flush=True)
     read, _ = reader(stream, index, base, "post_adapter.")
     out = torch.zeros(3, 64)
