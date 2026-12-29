@@ -424,11 +424,26 @@ public sealed class MemoryEndpointTests
         Assert.False(dto.CacheWeightCasts);
         Assert.Equal(4, dto.ExpertUploadBytes);
         Assert.Equal(8, dto.ExpertHostBudgetBytes);
+        Assert.Null(dto.MappedRunHostBytes);
         Assert.Equal(15, dto.HostRequiredBytes);
         Assert.Equal(21, dto.HostAvailableBytes);
         Assert.Equal("load", dto.HostPeakPhase);
         Assert.True(dto.StorageBacked);
         Assert.Equal(12288, dto.ContextTokens);
+    }
+
+    [Fact]
+    public void AdminReportSeparatesTheMappedRunWindowFromOwnedExpertCopies()
+    {
+        TextPlacement placement = new(TextPlacementMode.Offload, true, ["cuda:0"], 6, 10, 15, "mapped")
+        {
+            StorageBacked = true, CpuExperts = true, ExpertHostBudgetBytes = 0,
+            HostRequiredBytes = 12, Qwen4MappedRun = (8, 3),
+        };
+        LoadedModelPlacementDto dto = LoadedModelPlacementDto.For(new LoadedModelPlacement(placement.DeviceKey, "model", placement));
+        Assert.Equal(8, dto.MappedRunHostBytes);
+        Assert.Equal(0, dto.ExpertHostBudgetBytes);
+        Assert.Equal(12, dto.HostRequiredBytes);
     }
 
     [Fact]

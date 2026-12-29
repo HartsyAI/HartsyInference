@@ -61,6 +61,8 @@ public sealed class Qwen4MappedAdmissionTests
         Assert.Contains("Storage", loaded.Reason);
         Assert.Equal(0, loaded.ExpertHostBudgetBytes);
         Assert.Equal(GiB, loaded.ExpertBudgetBytes);
+        Assert.Null(Cold.MappedRunHostBytes);
+        Assert.Equal(Window, loaded.MappedRunHostBytes);
         Assert.Equal(Window, loaded.Qwen4MappedRun?.Window);
         Assert.Equal(Scratch, loaded.Qwen4MappedRun?.Commit);
         Assert.Equal(ColdRam, loaded.HostRequiredBytes);
