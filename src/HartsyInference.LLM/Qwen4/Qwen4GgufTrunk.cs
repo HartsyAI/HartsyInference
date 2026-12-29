@@ -36,7 +36,7 @@ internal static class Qwen4GgufTrunk
         }
         LlmPlacement placement = placementFor(cfg.NumLayers);
         Qwen4Model.RequirePlacement(placement, options, cfg.NumLayers);
-        Qwen4Weights loaded = Qwen4GgufWeights.Load(path, cfg);
+        Qwen4Weights loaded = Qwen4GgufWeights.Load(path, cfg, options.ReadTablesOnDemand);
         try
         {
             Qwen4Model model = Qwen4Model.FromWeights(placement, loaded, options);
