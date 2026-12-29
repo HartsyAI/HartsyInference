@@ -13,6 +13,8 @@ overrides the generic split width with 8192. Dividing the residual width (6144) 
 Layers 2 through 37 each have 16 routing heads with 256 experts per head. The first axis is
 `head * 256 + localExpert`. Each head selects eight experts by biased sigmoid scores, then normalizes
 the original scores over the selected set and scales by 5.16.
+The reference uses max(sum, 1e-12) as the denominator. The shared MoeRouteArgs.RenormEpsilon
+is additive. Test near-zero and saturated scores separately before reusing that path.
 
 The [official index](https://huggingface.co/sand-ai/MAGI-2/blob/b2622a9d6c127c66ca73d28a73fdd7050f9e171c/model.safetensors.index.json)
 uses `block.layers.{layer}.mlp.moe_mlp.`. From the
