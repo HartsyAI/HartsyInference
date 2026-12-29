@@ -18,6 +18,17 @@ function positive(value) {
   return Number.isSafeInteger(value) && value > 0;
 }
 
+function recordedTime(value) {
+  // Date.parse alone normalizes invalid calendar dates. Keep .NET's optional seven fractional digits.
+  const match = label(value) && /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,7}))?Z$/.exec(value);
+  requireValue(match, 'capture timestamp');
+  const fraction = (match[2] ?? '').padEnd(7, '0');
+  const iso = match[1] + '.' + fraction.slice(0, 3) + 'Z';
+  const time = Date.parse(iso);
+  requireValue(Number.isFinite(time) && new Date(time).toISOString() === iso, 'UTC capture date');
+  return BigInt(time) * 10000n + BigInt(fraction.slice(3));
+}
+
 // Use the comparator's own typed summary. A hash-only pass or a missing numerical comparison cannot satisfy this gate.
 export function measuredCount(required, summary) {
   requireValue(label(required) && label(summary), 'numerical output');
@@ -25,13 +36,14 @@ export function measuredCount(required, summary) {
     tsv: /^([1-9]\d*) tokens, forced-id mismatches 0, top-id mismatches 0, max \|Δlogprob\| 0[.,]00E\+000 \(tol 0[.,]0E\+000\)$/,
     bin: /^([1-9]\d*) floats, maxAbs 0[.,]00E\+000 maxRel 0[.,]00E\+000$/,
     safetensors: /^([1-9]\d*) tensor\(s\), worst maxAbs 0[.,]00E\+000 maxRel 0[.,]00E\+000$/,
-    png: /^[1-9]\d*x[1-9]\d*, max level diff 0, mean 0[.,]0000, 0 of ([1-9]\d*) channel values differ$/,
+    png: /^([1-9]\d*)x([1-9]\d*), max level diff 0, mean 0[.,]0000, 0 of ([1-9]\d*) channel values differ$/,
     wav: /^([1-9]\d*) samples, max 0[.,]00 LSB \(16-bit\)$/,
   };
   const extension = required.split('.').at(-1).toLowerCase();
   const match = Object.hasOwn(patterns, extension) && patterns[extension].exec(summary);
-  requireValue(match && positive(Number(match[1])), 'exact comparison result');
-  return Number(match[1]);
+  requireValue(match && positive(Number(match.at(-1))), 'exact comparison result');
+  if (extension === 'png') requireValue(Number(match[1]) * Number(match[2]) * 3 === Number(match[3]), 'RGB value count');
+  return Number(match.at(-1));
 }
 
 export function validateReceipt(receipt, pr) {
@@ -44,7 +56,7 @@ export function validateReceipt(receipt, pr) {
     'required output');
   requireValue(Array.isArray(receipt.pairs) && receipt.pairs.length >= 2 && receipt.pairs.length <= 16, 'pair count');
 
-  let lastTime = 0;
+  let lastTime = 0n;
   let reference;
   const seen = new Set();
   for (const pair of receipt.pairs) {
@@ -60,8 +72,8 @@ export function validateReceipt(receipt, pr) {
       seen.add(arm.manifestSha256);
       requireValue(positive(arm.wallMs) && positive(arm.peakRamBytes)
         && (arm.backendKind === 'cpu' ? arm.peakVramBytes === null : positive(arm.peakVramBytes)), 'timing or peak memory');
-      const time = Date.parse(arm.recordedUtc);
-      requireValue(label(arm.recordedUtc) && arm.recordedUtc.endsWith('Z') && time > lastTime, 'alternating capture times');
+      const time = recordedTime(arm.recordedUtc);
+      requireValue(time > lastTime, 'alternating capture times');
       lastTime = time;
       // Exact mode also requires repeatability across pairs of this same workload.
       const identity = JSON.stringify([arm.backend, arm.backendKind, arm.device, arm.settingsSha256, arm.outputSha256, count]);

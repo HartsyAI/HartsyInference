@@ -22,12 +22,25 @@ test('read counts only from typed, successful numerical comparisons', () => {
   assert.equal(measuredCount('text.tsv', summary), 7);
   assert.equal(measuredCount('audio.wav', '10 samples, max 0.00 LSB (16-bit)'), 10);
   assert.equal(measuredCount('frame.png', '2x3, max level diff 0, mean 0.0000, 0 of 18 channel values differ'), 18);
+  assert.throws(() => measuredCount('frame.png', '2x3, max level diff 0, mean 0.0000, 0 of 17 channel values differ'));
   assert.equal(measuredCount('x.bin', '3 floats, maxAbs 0.00E+000 maxRel 0.00E+000'), 3);
   assert.equal(measuredCount('x.safetensors', '2 tensor(s), worst maxAbs 0.00E+000 maxRel 0.00E+000'), 2);
   for (const invalid of ['SKIP', 'identical bytes', summary.replace('7 tokens', '0 tokens'), summary.replace('mismatches 0', 'mismatches 1'),
     summary.replace('0.00E+000', '1.00E-001'), summary.replace('0.00E+000', 'NaN'), '']) {
     assert.throws(() => measuredCount('text.tsv', invalid));
   }
+});
+
+test('timestamps must identify actual UTC dates, including the precision of a captured manifest', () => {
+  const r = fixture();
+  for (const invalid of ['2028-02-31T00:00:00Z', '2028-02-29 00:00:00Z', '2028-02-29T24:00:00Z',
+    '2028-01-01T01:00:00+01:00', '2028-01-01T00:00:00.00000001Z']) {
+    r.pairs[1].candidate.recordedUtc = invalid;
+    assert.throws(() => validateReceipt(r, pr));
+  }
+  r.pairs[1].baseline.recordedUtc = '2028-02-29T00:00:00.1234567Z';
+  r.pairs[1].candidate.recordedUtc = '2028-02-29T00:00:00.1234568Z';
+  validateReceipt(r, pr);
 });
 
 test('fail closed on absent, stale, duplicated or inconsistent evidence', () => {
