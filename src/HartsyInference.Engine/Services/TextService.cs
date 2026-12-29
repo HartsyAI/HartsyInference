@@ -620,6 +620,10 @@ public sealed partial class TextService : ITextService, IDisposable
                     : image is not null && (slot.SpliceVision is not null || slot.MllamaVision is not null || slot.Qwen4Tower is not null)
                     ? RunVision(slot, request, image, sink, cancel)
                     : RunText(slot, request, sink, diagnosticId, cancel);
+                if (Logs.MinLevel <= LogLevel.Debug && slot.PlannedPlacement?.MappedRunHostBytes is long window
+                    && slot.ExpertOffloads is [var routed])
+                    Logs.Debug($"[TextService] The host forecast includes {MemoryReservation.Size(window)} for mapped reads and scratch. "
+                        + $"The CPU reads experts missing from the GPU through the OS file cache. Since load, {DescribeOffload(routed)}");
             }
             finally
             {
@@ -629,7 +633,7 @@ public sealed partial class TextService : ITextService, IDisposable
                     freed = ReleaseSlotModel(slot);
                 else if (started && OperatingSystem.IsWindows() && slot.PlannedPlacement is { Qwen4MappedRun: not null } mapped
                     && slot.SsmModel?.Model is Qwen4SsmModel qwen4)
-                    TrimIdleQwen4Pages(mapped, request.Memory?.RamReserveBytes ?? 0, qwen4.Trunk.EnumerateExpertWeights(),
+                    TrimIdleQwen4Pages(mapped, request.Memory, qwen4.Trunk.EnumerateExpertWeights(), slot.ExpertOffloads,
                         HostMemoryInfo.LoadRoomBytes, cancel);
                 else if (started && slot.PlannedPlacement is { Hybrid: not null } admitted && slot.SsmModel?.Model is Qwen35Model hybrid)
                 {

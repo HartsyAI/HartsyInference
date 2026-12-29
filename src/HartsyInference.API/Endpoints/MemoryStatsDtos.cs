@@ -52,6 +52,7 @@ public sealed record LoadedModelPlacementDto
     [JsonPropertyName("device_budgets")] public IReadOnlyList<TextDeviceBudget>? DeviceBudgets { get; init; }
     [JsonPropertyName("telemetry_missing")] public bool TelemetryMissing { get; init; }
     [JsonPropertyName("expert_host_budget_bytes")] public long? ExpertHostBudgetBytes { get; init; }
+    [JsonPropertyName("mapped_run_host_bytes")] public long? MappedRunHostBytes { get; init; }
     [JsonPropertyName("commit_bytes")] public long CommitBytes { get; init; }
     [JsonPropertyName("commit_available_bytes")] public long? CommitAvailableBytes { get; init; }
     [JsonPropertyName("device_budget_estimated")] public bool DeviceBudgetEstimated { get; init; }
@@ -88,6 +89,7 @@ public sealed record LoadedModelPlacementDto
         DeviceBudgets = loaded.Placement.DeviceBudgets,
         TelemetryMissing = loaded.Placement.TelemetryMissing,
         ExpertHostBudgetBytes = loaded.Placement.ExpertHostBudgetBytes,
+        MappedRunHostBytes = loaded.Placement.MappedRunHostBytes,
         CommitBytes = loaded.Placement.CommitBytes,
         CommitAvailableBytes = loaded.Placement.CommitAvailableBytes,
         SharesHostMemory = loaded.Placement.SharesHostMemory,

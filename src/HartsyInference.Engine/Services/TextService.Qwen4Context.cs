@@ -204,9 +204,11 @@ public sealed partial class TextService
 
     internal static TextPlacement CheckQwen4Window(TextPlacement run, long? host, long reserve, bool windows)
     {
-        if (!run.Feasible || run.Qwen4MappedRun is not { } mapped) return run;
+        if (run.Qwen4MappedRun is not { } mapped) return run;
         long need = checked(mapped.Window + reserve);
         run = run with { HostRequiredBytes = need, HostAvailableBytes = host };
+        // Report the mapped window even when device memory or commit already blocked this turn.
+        if (!run.Feasible) return run;
         if (!host.HasValue || (windows && !run.CommitAvailableBytes.HasValue))
             return run with { Feasible = false, TelemetryMissing = true, Reason = "Cannot verify host RAM or commit for mapped Qwen4." };
         if (host.Value >= need) return run;
@@ -246,7 +248,7 @@ public sealed partial class TextService
             // here. Take every admission reading below after any page release, before claiming it.
             if (OperatingSystem.IsWindows() && run.Qwen4MappedRun.HasValue)
             {
-                TrimIdleQwen4Pages(run, request.Memory?.RamReserveBytes ?? 0, model.Trunk.EnumerateExpertWeights(),
+                TrimIdleQwen4Pages(run, request.Memory, model.Trunk.EnumerateExpertWeights(), slot.ExpertOffloads,
                     HostMemoryInfo.LoadRoomBytes, cancel);
                 cancel.ThrowIfCancellationRequested();
             }

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using HartsyInference.Core.Logging;
 using HartsyInference.Core.Memory.Host;
+using HartsyInference.Core.Moe;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
@@ -11,15 +12,15 @@ public sealed partial class TextService
 {
     /// <summary>The caller holds the slot and device gates with all leases drained. Only mapped CPU experts
     /// are idle here. Leave the plan, claims, GPU cache and every admission reading untouched.</summary>
-    internal static void TrimIdleQwen4Pages(TextPlacement plan, long reserve, IEnumerable<Tensor> experts,
-        Func<long?> readPhysicalRoom, CancellationToken cancel)
+    internal static void TrimIdleQwen4Pages(TextPlacement plan, MemoryPolicy? policy, IEnumerable<Tensor> experts,
+        IReadOnlyList<MoeExpertOffload> offloads, Func<long?> readPhysicalRoom, CancellationToken cancel)
     {
         if (cancel.IsCancellationRequested || plan is not { Feasible: true, Mode: TextPlacementMode.Offload,
             CpuExperts: true, StorageBacked: true, ExpertHostBudgetBytes: 0, Qwen4MappedRun: { } mapped, Devices.Count: 1 }
             || !plan.Devices[0].StartsWith("cuda:", StringComparison.Ordinal)) return;
         try
         {
-            long target = checked(mapped.Window + reserve);
+            long target = checked(mapped.Window + (policy?.RamReserveBytes ?? 0));
             long? ReadRoom() => MemoryReservation.Available("host", readPhysicalRoom());
             if (ReadRoom() is not long before || before >= target) return;
             // The slot becomes available before the next request tokenizes and samples memory.
@@ -27,12 +28,14 @@ public sealed partial class TextService
             const long drift = 128L << 20;
             target = checked(target + drift);
             long start = Stopwatch.GetTimestamp();
-            IReadOnlyList<MappedFileRange> ranges = MappedFilePages.Of(experts);
+            long limit = Qwen4ExpertPages.PriorityLimit(mapped.Window, plan.AdmissionPolicy, policy);
+            IReadOnlyList<MappedFileRange> ranges = Qwen4ExpertPages.Order(MappedFilePages.Of(experts), offloads,
+                limit, out long deferred, cancel);
             long? room = ReadRoom();
             long scanned = 0, exited = 0;
             // One measured working window plus the drift margin can cover an empty host budget.
             // Never try to recover an arbitrary user reserve by paging out the entire checkpoint.
-            const long scanLimit = 8L << 30;
+            const long scanLimit = Qwen4ExpertPages.ScanLimit;
             long trimLimit = Math.Min(2L << 30, checked(mapped.Window + drift));
             int page = Environment.SystemPageSize;
             foreach (MappedFileRange range in ranges)
@@ -59,6 +62,7 @@ public sealed partial class TextService
             }
             string remaining = room is long after ? MemoryReservation.Size(after) : "unknown";
             Logs.Debug($"[TextService] Idle Qwen4 scanned {MemoryReservation.Size(scanned)} of mapped experts. "
+                + $"Placed {MemoryReservation.Size(deferred)} of recently routed CPU expert pages last. "
                 + $"{MemoryReservation.Size(exited)} left the working set. Host room after claims {MemoryReservation.Size(before)} "
                 + $"to {remaining} in {Stopwatch.GetElapsedTime(start).TotalMilliseconds:F0} ms.");
 
