@@ -442,7 +442,7 @@ public static class TextPlacementProbe
     internal static bool CanMapQwen4(MemoryPolicy policy, TextPlacementMode mode, long? capacity, long resident, string? warmup) =>
         mode is TextPlacementMode.Auto or TextPlacementMode.Offload && policy.AllowsStorage && policy.AllowsCpuOffload
         && policy.AllowsCpuCompute && policy.SplitMode != "layer" && policy.SplitRatios is null
-        && !string.Equals(warmup, "on", StringComparison.OrdinalIgnoreCase)
+        && warmup?.Trim().ToLowerInvariant() is null or "" or "auto" or "off"
         && capacity is long room && checked(resident + (policy.RamReserveBytes ?? 0)) > room;
 
     internal static TextPlacement AdmitMappedQwen4(TextPlacement plan, long window, long extraCommit, bool windows, long? limit)
@@ -453,12 +453,12 @@ public static class TextPlacementProbe
         if (needed > room)
         {
             string change = limit == room ? "Raise the RAM limit by" : "Free";
-            string reason = $"Mapped load needs {GiB(needed)} host RAM, {GiB(room)} available. {change} {GiB(needed - room)}.";
+            string reason = $"Mapped load needs {Size(needed)} host RAM, {Size(room)} available. {change} {Size(needed - room)}.";
             return plan with { Feasible = false, Reason = reason };
         }
         if (plan.CommitAvailableBytes is long commit && plan.CommitBytes > commit)
             return plan with { Feasible = false, Reason = $"Upload needs {GiB(plan.CommitBytes)} commit, {GiB(commit)} available. "
-                + $"Free {GiB(plan.CommitBytes - commit)}." };
+                + $"Free {Size(plan.CommitBytes - commit)}." };
         return plan with
         {
             StorageBacked = true, ExpertHostBudgetBytes = 0, Qwen4MappedRun = (window, extraCommit),

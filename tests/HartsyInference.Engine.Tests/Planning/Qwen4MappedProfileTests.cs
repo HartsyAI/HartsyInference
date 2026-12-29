@@ -4,7 +4,7 @@ using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.Gguf;
 
-namespace HartsyInference.Engine.Tests.Planning;
+namespace HartsyInference.Engine.Tests.MemoryAdmission;
 
 public sealed class Qwen4MappedProfileTests
 {

@@ -1,0 +1,163 @@
+using HartsyInference.Core.Exceptions;
+using HartsyInference.Engine.Placement;
+using HartsyInference.Engine.Planning.Memory;
+using HartsyInference.Engine.Requests;
+using HartsyInference.Engine.Services;
+
+namespace HartsyInference.Engine.Tests.Placement;
+
+public sealed class Qwen4MappedAdmissionTests
+{
+    private const long MiB = 1L << 20, GiB = 1L << 30;
+    private const long Window = 2 * GiB, Scratch = 512 * MiB;
+    private const long ColdRam = 6 * GiB, ColdCommit = 14 * GiB;
+
+    private static TextPlacement Cold => new(TextPlacementMode.Offload, true, ["cuda:0"], GiB, 10 * GiB, 12 * GiB, "Offload")
+    {
+        CpuExperts = true, ExpertHostBudgetBytes = GiB, Qwen4PrefillBytes = 128 * MiB,
+        HostRequiredBytes = ColdRam, HostAvailableBytes = ColdRam, HostPeakPhase = "load",
+        CommitBytes = ColdCommit, CommitAvailableBytes = ColdCommit,
+    };
+
+    [Fact]
+    public void MappingRequiresAKnownResidentShortfallIncludingTheReserve()
+    {
+        MemoryPolicy policy = new() { RamReserve = "1GiB" };
+        bool CanMap(long? free) => TextPlacementProbe.CanMapQwen4(policy, TextPlacementMode.Auto, free, 32 * GiB, "auto");
+
+        Assert.False(CanMap(null));
+        Assert.False(CanMap(33 * GiB));
+        Assert.True(CanMap(33 * GiB - 1));
+        Assert.True(CanMap(0));
+    }
+
+    [Fact]
+    public void SingleDeviceMappingHonorsForcedPlacementAndPermissions()
+    {
+        static bool CanMap(MemoryPolicy policy, TextPlacementMode mode = TextPlacementMode.Auto, string? warmup = null) =>
+            TextPlacementProbe.CanMapQwen4(policy, mode, ColdRam, 32 * GiB, warmup);
+
+        Assert.True(CanMap(new() { CpuFallback = "off", MultiGpu = "off" }, TextPlacementMode.Offload, "off"));
+        Assert.False(CanMap(new(), TextPlacementMode.Gpu));
+        Assert.False(CanMap(new(), TextPlacementMode.Split));
+        Assert.False(CanMap(new(), TextPlacementMode.Cpu));
+        Assert.False(CanMap(new(), warmup: "ON"));
+        Assert.False(CanMap(new() { CpuCompute = "off" }));
+        Assert.False(CanMap(new() { CpuOffload = "off" }));
+        Assert.False(CanMap(new() { StorageOffload = "off" }, TextPlacementMode.Offload));
+        Assert.False(CanMap(new() { SplitMode = "layer" }));
+        Assert.False(CanMap(new() { Devices = ["cuda:0", "cuda:1"], SplitRatios = [1, 2] }));
+    }
+
+    [Fact]
+    public void ExactColdFitKeepsTheDeviceCacheWithoutPinnedMissCopies()
+    {
+        TextPlacement loaded = Admit(Cold, limit: ColdRam);
+        Assert.True(loaded.Feasible, loaded.Reason);
+        Assert.True(loaded.StorageBacked);
+        Assert.True(loaded.CpuExperts);
+        Assert.Contains("Storage", loaded.Reason);
+        Assert.Equal(0, loaded.ExpertHostBudgetBytes);
+        Assert.Equal(GiB, loaded.ExpertBudgetBytes);
+        Assert.Equal(Window, loaded.Qwen4MappedRun?.Window);
+        Assert.Equal(Scratch, loaded.Qwen4MappedRun?.Commit);
+        Assert.Equal(ColdRam, loaded.HostRequiredBytes);
+        Assert.Equal(ColdCommit, loaded.CommitBytes);
+
+        MemoryPolicy limits = new() { PinnedRamLimit = "0", ExpertCacheRam = "0", RamLimit = "6GiB" };
+        TextRequest request = new() { Messages = [], Placement = "auto" };
+        TextService.ValidateReuse(loaded, limits, request);
+        Assert.Throws<HartsyInferenceException>(() => TextService.ValidateReuse(loaded, limits with { StorageOffload = "off" }, request));
+        Assert.Throws<HartsyInferenceException>(() => TextService.ValidateReuse(loaded, limits with { RamLimit = "5GiB" }, request));
+    }
+
+    [Fact]
+    public void ColdShortfallsIdentifyTheLimitingBudgetBeforeEnablingStorage()
+    {
+        TextPlacement shortRam = Cold with { HostAvailableBytes = ColdRam - 1 };
+        Reject(Admit(shortRam), "Free");
+        Reject(Admit(shortRam, limit: ColdRam - 1), "Raise the RAM limit");
+        Reject(Admit(Cold with { CommitAvailableBytes = ColdCommit - 1 }), "commit");
+
+        static void Reject(TextPlacement result, string reason)
+        {
+            Assert.False(result.Feasible);
+            Assert.False(result.TelemetryMissing);
+            Assert.Contains(reason, result.Reason);
+            Assert.Null(result.Qwen4MappedRun);
+        }
+    }
+
+    [Fact]
+    public void MissingAndExhaustedReadingsStayDistinctOnColdAndWarmRequests()
+    {
+        TextPlacement loaded = Admit(Cold);
+        TextService.Qwen4StageUsage stage = new(0, 0, 0, 4 * GiB);
+        TextPlacement Run(long? host, long? commit, bool windows = true) => TextService.CheckQwen4Window(
+            TextService.ForecastQwen4Run(loaded, [stage], 0, commit), host, 0, windows);
+
+        foreach (long? reading in new long?[] { null, 0 })
+        {
+            Check(Admit(Cold with { HostAvailableBytes = reading }), reading is null);
+            Check(Admit(Cold with { CommitAvailableBytes = reading }), reading is null);
+            Check(Run(reading, ColdCommit), reading is null);
+            Check(Run(ColdRam, reading), reading is null);
+        }
+        Assert.True(Admit(Cold with { CommitAvailableBytes = null }, windows: false).Feasible);
+        Assert.True(Run(ColdRam, null, windows: false).Feasible);
+
+        static void Check(TextPlacement plan, bool missing)
+        {
+            Assert.False(plan.Feasible);
+            Assert.Equal(missing, plan.TelemetryMissing);
+        }
+    }
+
+    [Fact]
+    public void WarmChecksKeepTheReadWindowAndChargeOnlyNewAllocations()
+    {
+        TextPlacement loaded = Admit(Cold);
+        // A GiB of context and 128 MiB each of cache growth, pending parameters and prefill remain.
+        const long growth = GiB + 384 * MiB;
+        const long host = Window + GiB;
+        const long commit = Scratch + growth;
+        const long device = growth + TextPlacementPlanner.ReserveBytes;
+        TextService.Qwen4StageUsage stage = new(3 * GiB, 2 * GiB, 128 * MiB, device, 128 * MiB);
+        TextPlacement Run(long? free, long ram, long availableCommit) => TextService.CheckQwen4Window(
+            TextService.ForecastQwen4Run(loaded, [stage with { Available = free }], 0, availableCommit), ram, GiB, windows: true);
+
+        TextPlacement fit = Run(device, host, commit);
+        Assert.True(fit.Feasible, fit.Reason);
+        Assert.Equal(host, fit.HostRequiredBytes);
+        Assert.Equal(host, fit.HostAvailableBytes);
+        Assert.Equal(commit, fit.CommitBytes);
+        Assert.Equal(device, fit.RequiredBytes);
+        Assert.Equal("prefill", fit.HostPeakPhase);
+        Assert.Equal(0, fit.ExpertHostBudgetBytes);
+        Assert.True(fit.StorageBacked);
+
+        TextPlacement shortRam = Run(device, host - 1, commit);
+        Assert.False(shortRam.Feasible);
+        Assert.Contains("host RAM", shortRam.Reason);
+        Assert.False(Run(device, host, commit - 1).Feasible);
+        Assert.Contains("host commit", Run(device, 0, commit - 1).Reason);
+        TextPlacement shortDevice = Run(device - 1, 0, commit);
+        Assert.False(shortDevice.Feasible);
+        Assert.Contains("cuda:0", shortDevice.Reason);
+        Assert.True(Run(null, host, commit).TelemetryMissing);
+        Assert.False(Run(0, host, commit).TelemetryMissing);
+        Assert.Equal(ColdRam, loaded.HostRequiredBytes);
+    }
+
+    [Fact]
+    public void OrdinaryOffloadRetainsItsOwnWarmChecks()
+    {
+        TextPlacement run = TextService.ForecastQwen4Run(Cold, [new(0, 0, 0, 4 * GiB)], 0, 128 * MiB);
+        Assert.True(run.Feasible, run.Reason);
+        Assert.Equal(128 * MiB, run.CommitBytes);
+        Assert.Same(run, TextService.CheckQwen4Window(run, null, GiB, windows: true));
+    }
+
+    private static TextPlacement Admit(TextPlacement plan, bool windows = true, long? limit = null) =>
+        TextPlacementProbe.AdmitMappedQwen4(plan, Window, Scratch, windows, limit);
+}
