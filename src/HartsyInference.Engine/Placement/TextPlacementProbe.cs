@@ -456,7 +456,7 @@ public static class TextPlacementProbe
         TextPlacement plan = Plan();
         if (!plan.Feasible || demand.FixedExpertCache.HasValue) return plan;
         // Leave half a cache step for driver initialization and desktop activity between probe and admission.
-        const long drift = 128L << 20;
+        const long drift = TextService.ExpertBudgetStepBytes / 2;
         long deviceRoom = device.FreeBytes - (plan.RequiredBytes - plan.ExpertBudgetBytes) - drift;
         long commitRoom = commit is long available
             ? available - owned - (GraphicsCommit(plan, commit) - plan.ExpertBudgetBytes) : long.MaxValue;

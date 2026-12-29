@@ -2429,17 +2429,18 @@ public sealed partial class TextService : ITextService, IDisposable
     internal static MemoryPolicy? SmallerExpertCache(TextPlacement? plan, MemoryPolicy policy, Exception error)
     {
         if (policy.AllowFallback == false || policy.ExpertCacheVram is not null
-            || plan is not { Mode: TextPlacementMode.Offload, Feasible: true }
-            || plan.ExpertBudgetBytes <= TextPlacementPlanner.MinExpertBudgetBytes) return null;
+            || plan is not { Mode: TextPlacementMode.Offload, Feasible: true }) return null;
         if (plan.Qwen4MappedRun.HasValue && error is OutOfVramException { IsAdmissionRefusal: true } admission)
         {
             // Repeating the same claim cannot help. Only retry a smaller claim that can cover the shortfall.
             long deficit = admission.RequestedBytes - admission.AvailableBytes;
             if (deficit <= 0 || deficit > plan.ExpertBudgetBytes) return null;
-            long reduced = StableExpertBudget(plan.ExpertBudgetBytes - deficit);
+            // Mapped Qwen4 can give up its last cache step and execute all experts on the host.
+            long room = plan.ExpertBudgetBytes - deficit;
+            long reduced = room - room % ExpertBudgetStepBytes;
             return policy with { ExpertCacheVram = reduced.ToString(CultureInfo.InvariantCulture) };
         }
-        if (!RecoverableUpload(error)) return null;
+        if (plan.ExpertBudgetBytes <= TextPlacementPlanner.MinExpertBudgetBytes || !RecoverableUpload(error)) return null;
         long limit = Math.Max(TextPlacementPlanner.MinExpertBudgetBytes, plan.ExpertBudgetBytes / 2);
         return policy with { ExpertCacheVram = limit.ToString(CultureInfo.InvariantCulture) };
     }
@@ -3079,12 +3080,11 @@ public sealed partial class TextService : ITextService, IDisposable
             transformer.EnumerateWeightGroups(preloadRedundantSplits, includeExperts: false), placement, cancel);
     }
 
-    /// <summary>Rounds an expert cache size down to a multiple of 256 MiB so two loads of one model split experts between device and host alike.</summary>
-    internal static long StableExpertBudget(long bytes)
-    {
-        const long Step = 256L << 20;
-        return bytes < Step ? bytes : bytes - bytes % Step;
-    }
+    internal const long ExpertBudgetStepBytes = 256L << 20;
+
+    /// <summary>Keep small caches intact and round larger ones down to a 256 MiB step for repeatable placement.</summary>
+    internal static long StableExpertBudget(long bytes) =>
+        bytes < ExpertBudgetStepBytes ? bytes : bytes - bytes % ExpertBudgetStepBytes;
 
     /// <summary>Whether a single-device qwen4exp load keeps every weight, routed experts included, resident on the device with no expert offload: the planner
     /// chose <see cref="TextPlacementMode.Gpu"/> (the whole model fits) on a CUDA device and <c>vram.qwen4ExpertCacheMb</c> is unset (negative). Without an offload the

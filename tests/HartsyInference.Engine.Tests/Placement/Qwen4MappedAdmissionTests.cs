@@ -115,6 +115,25 @@ public sealed class Qwen4MappedAdmissionTests
     }
 
     [Fact]
+    public void MappedAutoCanGiveUpTheLastCacheStepButCannotSpendTheReserve()
+    {
+        const long cache = 256 * MiB;
+        TextPlacement plan = Admit(Cold) with { ExpertBudgetBytes = cache };
+        MemoryPolicy? Retry(long deficit, MemoryPolicy? policy = null)
+        {
+            long free = plan.RequiredBytes - deficit;
+            Exception error = MemoryReservation.Refusal(new("cuda:0", plan.RequiredBytes, free), free, 0);
+            return TextService.SmallerExpertCache(plan, policy ?? new(), error);
+        }
+
+        Assert.Equal(0, Retry(1)?.ExpertCacheVramBytes);
+        Assert.Equal(0, Retry(cache)?.ExpertCacheVramBytes);
+        Assert.Null(Retry(cache + 1));
+        Assert.Null(Retry(1, new() { ExpertCacheVram = "256MiB" }));
+        Assert.Null(Retry(1, new() { AllowFallback = false }));
+    }
+
+    [Fact]
     public void ColdShortfallsIdentifyTheLimitingBudgetBeforeEnablingStorage()
     {
         TextPlacement shortRam = Cold with { HostAvailableBytes = ColdRam - 1 };
