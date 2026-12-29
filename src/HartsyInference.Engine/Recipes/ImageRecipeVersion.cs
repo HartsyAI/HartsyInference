@@ -3,6 +3,7 @@ using HartsyInference.Core.Runtime;
 using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
+using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Registry;
 
 namespace HartsyInference.Engine.Recipes;
@@ -13,7 +14,7 @@ internal readonly record struct ImageRecipeVersion(string Checkpoint, string Dep
     /// <summary>Tracks the primary checkpoint, effective LoRAs and explicitly selected side files.</summary>
     internal static ImageRecipeVersion Capture(string path, ImageRequest? request, string? referenceAdapter)
     {
-        string checkpoint = Stamp(path);
+        string checkpoint = CheckpointStamp(path);
         if (request?.Loras is null && request?.Components is null && string.IsNullOrEmpty(referenceAdapter))
             return new(checkpoint, "");
 
@@ -30,7 +31,7 @@ internal readonly record struct ImageRecipeVersion(string Checkpoint, string Dep
         if (request?.Components is { } components)
         {
             files.Append(Stamp(ModelFileLocator.Find(components.Vae, "VAE", "vae")));
-            files.Append(Stamp(Directory.Exists(components.Qwen) ? components.Qwen
+            files.Append(CheckpointStamp(Directory.Exists(components.Qwen) ? components.Qwen
                 : ModelFileLocator.Find(components.Qwen, "text_encoders", "clip", "LLM")));
             files.Append(Stamp(components.T5Xxl)).Append(Stamp(components.ClipL)).Append(Stamp(components.ClipG))
                 .Append(Stamp(components.ClipVision)).Append(Stamp(components.TextEncoderVision))
@@ -46,27 +47,60 @@ internal readonly record struct ImageRecipeVersion(string Checkpoint, string Dep
             throw new InvalidOperationException("Image checkpoint or side file changed during loading. Retry the request.");
     }
 
-    private static string Stamp(string? path)
+    private static string Stamp(string? path) => File.Exists(path) ? FileStamp(path) : "-";
+
+    private static string CheckpointStamp(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return "-";
-        if (File.Exists(path)) return FileStamp(path);
-        if (!Directory.Exists(path)) return "-";
+        bool directory = Directory.Exists(path);
+        if (!directory && !File.Exists(path)) return "-";
+        if (!directory && !path.EndsWith(".safetensors", StringComparison.OrdinalIgnoreCase)) return FileStamp(path);
 
-        string target = FileSystemPathIdentity.Identity(path);
-        StringBuilder directory = new($"dir:{target.Length}:{target};");
+        string folder = directory ? Path.GetFullPath(path) : Path.GetDirectoryName(Path.GetFullPath(path))!;
+        // A pipeline opened via its transformer (or any shard of it) can also load the adjacent VAE, encoder and tokenizer.
+        string? root = Path.GetFileName(Path.TrimEndingDirectorySeparator(folder)) == "transformer"
+            ? Directory.GetParent(folder)?.FullName : null;
+        if (!directory && root is null)
+        {
+            IReadOnlyList<string> parts = HfCheckpointDirectory.CheckpointFiles(path);
+            if (parts.Count == 1) return FileStamp(path);
+            StringBuilder shards = new();
+            foreach (string part in parts) shards.Append(FileStamp(part));
+            AppendMetadata(shards, folder);
+            return shards.Append(';').ToString();
+        }
+
+        folder = root ?? folder;
+        string target = FileSystemPathIdentity.Identity(folder);
+        StringBuilder files = new($"dir:{target.Length}:{target};");
+        AppendMetadata(files, folder);
+        files.Append(Stamp(Path.Combine(folder, "tokenizer", HfCheckpointDirectory.TokenizerFileName)));
         ModelLayout layout;
         try
         {
-            layout = ModelLayoutResolver.Resolve(path);
+            layout = ModelLayoutResolver.Resolve(folder);
         }
         catch (InvalidOperationException)
         {
             // Some recipes accept a custom directory without a safetensors layout. Leave validation to the loader.
-            return directory.ToString();
+            return files.ToString();
         }
         foreach (string file in layout.SafeTensorsFiles.Order(StringComparer.Ordinal))
-            directory.Append(FileStamp(file));
-        return directory.Append(';').ToString();
+            files.Append(FileStamp(file));
+        foreach (string? component in layout.SafeTensorsFiles.Select(Path.GetDirectoryName).Distinct(FileSystemPathIdentity.Comparer))
+        {
+            if (component is not null && !FileSystemPathIdentity.Comparer.Equals(folder, component))
+                AppendMetadata(files, component);
+        }
+        return files.Append(';').ToString();
+    }
+
+    private static void AppendMetadata(StringBuilder files, string folder)
+    {
+        files.Append(Stamp(Path.Combine(folder, HfCheckpointDirectory.ConfigFileName)));
+        files.Append(Stamp(Path.Combine(folder, HfCheckpointDirectory.TokenizerFileName)));
+        foreach (string index in Directory.EnumerateFiles(folder, "*.safetensors.index.json").Order(StringComparer.Ordinal))
+            files.Append(FileStamp(index));
     }
 
     private static string FileStamp(string path)

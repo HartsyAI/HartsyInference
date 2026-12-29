@@ -49,28 +49,56 @@ public sealed class RecipeRetentionTests : IDisposable
         Assert.Equal(0, replacement.Disposals);
     }
 
-    [Fact]
-    public void ReplacingANonRepresentativeShardInvalidatesTheFolder()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReplacingANonRepresentativeShardInvalidatesTheCheckpoint(bool openedByShard)
     {
         string folder = Directory.CreateTempSubdirectory("hartsy-image-shards-").FullName;
         try
         {
             using InferenceEngine engine = new("cpu");
-            ModelSpec spec = _image with { LocalPath = folder };
-            File.WriteAllBytes(Path.Combine(folder, "model-00001-of-00002.safetensors"), [1]);
+            string first = Path.Combine(folder, "model-00001-of-00002.safetensors");
+            string selected = openedByShard ? first : folder;
+            ModelSpec spec = _image with { LocalPath = selected };
+            File.WriteAllBytes(first, [1]);
             string second = Path.Combine(folder, "model-00002-of-00002.safetensors");
             File.WriteAllBytes(second, [2]);
             ImageRequest request = new() { Prompt = "" };
             Probe original = Assert.IsType<Probe>(engine.GetOrConstructRecipe(spec, request));
-            ImageRecipeVersion before = ImageRecipeVersion.Capture(folder, request, null);
+            ImageRecipeVersion before = ImageRecipeVersion.Capture(selected, request, null);
             File.WriteAllBytes(second, [3, 4]);
-            Assert.Throws<InvalidOperationException>(() => before.RequireUnchanged(folder, request, null));
+            Assert.Throws<InvalidOperationException>(() => before.RequireUnchanged(selected, request, null));
             Assert.NotSame(original, engine.GetOrConstructRecipe(spec, request));
             Assert.Equal(1, original.Disposals);
         }
         finally
         {
             Directory.Delete(folder, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ComponentSelectionTracksTheSiblingTokenizerAndIndex()
+    {
+        string root = Directory.CreateTempSubdirectory("hartsy-image-components-").FullName;
+        try
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(root, "transformer")).FullName;
+            string file = Path.Combine(folder, "model.safetensors");
+            File.WriteAllBytes(file, [1]);
+            string tokenizer = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "tokenizer")).FullName, "tokenizer.json");
+            File.WriteAllText(tokenizer, "{}");
+            ImageRecipeVersion original = ImageRecipeVersion.Capture(file, null, null);
+            File.WriteAllText(tokenizer, "{ }");
+            ImageRecipeVersion changed = ImageRecipeVersion.Capture(file, null, null);
+            Assert.NotEqual(original, changed);
+            File.WriteAllText(Path.Combine(folder, "model.safetensors.index.json"), """{"weight_map":{"x":"model.safetensors"}}""");
+            Assert.NotEqual(changed, ImageRecipeVersion.Capture(file, null, null));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
         }
     }
 
