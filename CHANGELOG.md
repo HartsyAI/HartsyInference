@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.569
+
+- Added on-demand expert and embedding reads for Qwen4 GGUF text when a single CUDA GPU and host RAM cannot hold the full model.
+
 ## alpha.568
 
 - Added local CPU text generation for Mistral 5 Nano from indexed or consolidated safetensors.

@@ -1,5 +1,6 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Experts;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Host;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
@@ -157,7 +158,7 @@ public sealed partial class TextService
         List<TextDeviceBudget> costs = [];
         string? refusal = null;
         string? missing = null;
-        long committed = 0;
+        long committed = plan.Qwen4MappedRun?.Commit ?? 0;
         for (int i = 0; i < plan.Devices.Count; i++)
         {
             string key = plan.Devices[i];
@@ -191,12 +192,40 @@ public sealed partial class TextService
         };
     }
 
+    /// <summary>A prefix miss replaces the device context and its graphics commit. Add the potential
+    /// release to raw readings before subtracting competing claims. Execution always remeasures both.</summary>
+    internal static TextPlacement ForecastQwen4Reset(TextPlacement plan, Qwen4StageUsage stage, long reserve,
+        long? device, long? commit, long discardable)
+    {
+        long? free = MemoryReservation.Available(plan.Devices[0], checked(device + discardable));
+        long? room = MemoryReservation.Available("commit", checked(commit + discardable));
+        return ForecastQwen4Run(plan, [stage with { Held = 0, Available = free }], reserve, room);
+    }
+
+    internal static TextPlacement CheckQwen4Window(TextPlacement run, long? host, long reserve, bool windows)
+    {
+        if (!run.Feasible || run.Qwen4MappedRun is not { } mapped) return run;
+        long need = checked(mapped.Window + reserve);
+        run = run with { HostRequiredBytes = need, HostAvailableBytes = host };
+        if (!host.HasValue || (windows && !run.CommitAvailableBytes.HasValue))
+            return run with { Feasible = false, TelemetryMissing = true, Reason = "Cannot verify host RAM or commit for mapped Qwen4." };
+        if (host.Value >= need) return run;
+        return run with
+        {
+            Feasible = false,
+            Reason = $"Qwen4 prefill needs {MemoryReservation.Size(need)} host RAM. {MemoryReservation.Size(host.Value)} available. "
+                + $"Free {MemoryReservation.Size(need - host.Value)} or wait for other work to finish.",
+        };
+    }
+
     private static TextPlacement Qwen4RunContext(TextDeviceSlot slot, SsmLanguageModel ssm, Qwen4SsmModel model,
         TextPlacement loaded, TextRequest request, bool preview, List<MemoryClaim> claims, bool requireLive = false)
     {
         if (loaded.Mode == TextPlacementMode.Cpu) return loaded;
+        if (loaded.Qwen4MappedRun.HasValue && (!EngineKnobs.Qwen4DeviceNgramRows.Value || request.SpeculativeDecode == true))
+            return loaded with { Feasible = false, Reason = "The mapped Qwen4 plan requires device n-gram rows and no draft model." };
         // An unsupported prefetch request still needs a new snapshot, even without a hard VRAM cap.
-        if (request.Memory?.ConstrainsVram != true && !(preview && requireLive)) return loaded;
+        if (loaded.Qwen4MappedRun is null && request.Memory?.ConstrainsVram != true && !(preview && requireLive)) return loaded;
         TextPlacement run = Qwen4ReuseContextForAdmission(loaded, request, ssm.Tokenizer, ssm.Template,
             model.ContextWindow, model.Trunk.ReservedContextTokens, preview, out IReadOnlyList<int>? prompt);
         if (!run.Feasible || prompt is null) return run;
@@ -206,14 +235,19 @@ public sealed partial class TextService
             slot.Qwen4Tower?.ReleaseForCappedText();
         }
         PrefixCacheScope.TrySsmKey(slot, request, out string? key);
+        static long? LiveDeviceRoom(IBackend backend)
+        {
+            DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
+            return UsableDeviceBytes(usage with { FreeBytes = MemoryDeviceInventory.ConstrainFree(backend, usage.FreeBytes) });
+        }
+
         List<Qwen4StageUsage> stages = [];
         long?[] room = new long?[run.Devices.Count];
         int offload = 0;
         for (int i = 0; i < room.Length; i++)
         {
             IBackend backend = slot.Placement?.Stages[i].Backend ?? slot.Backend!;
-            DeviceMemoryUsage usage = backend.GetDeviceMemoryUsage();
-            room[i] = UsableDeviceBytes(usage with { FreeBytes = MemoryDeviceInventory.ConstrainFree(backend, usage.FreeBytes) });
+            room[i] = LiveDeviceRoom(backend);
             int first = run.Qwen4Stages?.Ranges[i].StartLayer ?? 0;
             int end = run.Qwen4Stages?.Ranges[i].EndLayer ?? model.Trunk.Config.NumLayers;
             (long required, long held) = model.ContextStorageBytes(first, end, prompt, key);
@@ -224,16 +258,46 @@ public sealed partial class TextService
                 if (cache.BudgetBytes > HostOnlyExpertCacheBytes) growth = Math.Max(0, cache.BudgetBytes - cache.ResidentBytes);
             }
             stages.Add(new(required, held, growth, MemoryReservation.Available(run.Devices[i], room[i]),
-                model.Trunk.PendingParameterBytes(first, end)));
+                run.Qwen4MappedRun.HasValue ? model.Trunk.PendingDenseBytes(first, end) : model.Trunk.PendingParameterBytes(first, end)));
         }
+        long reserve = request.Memory?.VramReserveBytes ?? 0;
         long? commit = HostMemoryInfo.AvailableCommitBytes();
-        run = ForecastQwen4Run(run, stages, request.Memory?.VramReserveBytes ?? 0, MemoryReservation.Available("commit", commit));
-        if (run.Feasible)
+        long? host = run.Qwen4MappedRun.HasValue ? HostMemoryInfo.LoadRoomBytes() : null;
+        TextPlacement Assess(long discardable = 0) => CheckQwen4Window(
+            discardable > 0 ? ForecastQwen4Reset(run, stages[0], reserve, room[0], commit, discardable)
+                : ForecastQwen4Run(run, stages, reserve, MemoryReservation.Available("commit", commit)),
+            MemoryReservation.Available("host", host), request.Memory?.RamReserveBytes ?? 0, OperatingSystem.IsWindows());
+
+        TextPlacement result = Assess();
+        bool shortCommit = result.CommitAvailableBytes is long remaining && result.CommitBytes > remaining;
+        if (!result.Feasible && run.Qwen4MappedRun.HasValue && stages.Count == 1 && stages[0].Available is long available
+            && (shortCommit || result.DeviceBudgets![0].RequiredBytes > available))
         {
-            for (int i = 0; i < room.Length; i++)
-                claims.Add(new(run.Devices[i], run.DeviceBudgets![i].RequiredBytes, room[i]));
-            claims.Add(new("commit", run.CommitBytes, commit));
+            // A different chat starts from an empty state. Forecast the release without touching the slot.
+            // Only execution may drop the old state, and it must claim against a fresh reading afterwards.
+            long discardable = model.DiscardableContextBytes(prompt, key);
+            if (discardable > 0)
+            {
+                TextPlacement afterReset = Assess(discardable);
+                if (preview || !afterReset.Feasible) return afterReset;
+                model.ResetState();
+                IBackend backend = slot.Placement?.Stages[0].Backend ?? slot.Backend!;
+                if (shortCommit) backend.TrimMemoryPool();
+                else backend.Sync();
+                room[0] = LiveDeviceRoom(backend);
+                stages[0] = stages[0] with { Held = 0, Available = MemoryReservation.Available(run.Devices[0], room[0]) };
+                commit = HostMemoryInfo.AvailableCommitBytes();
+                host = HostMemoryInfo.LoadRoomBytes();
+                result = Assess();
+            }
         }
-        return run;
+        if (result.Feasible)
+        {
+            if (result.Qwen4MappedRun.HasValue) claims.Add(new("host", result.HostRequiredBytes!.Value, host));
+            for (int i = 0; i < room.Length; i++)
+                claims.Add(new(result.Devices[i], result.DeviceBudgets![i].RequiredBytes, room[i]));
+            claims.Add(new("commit", result.CommitBytes, commit));
+        }
+        return result;
     }
 }

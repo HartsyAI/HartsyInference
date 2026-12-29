@@ -631,6 +631,16 @@ public sealed partial class Qwen4Model : IDisposable, IExpertOffloadTarget
         return StageParameterBytes(startLayer, endLayer, endLayer == _cfg.NumLayers, _layerBackends[startLayer].IsWeightResident);
     }
 
+    /// <summary>A preload can skip individual matrices when device headroom changes during upload.</summary>
+    internal long PendingDenseBytes(int startLayer, int endLayer)
+    {
+        long bytes = PendingParameterBytes(startLayer, endLayer);
+        IBackend backend = _layerBackends[startLayer];
+        foreach ((_, Tensor weight) in StageMatrices(startLayer, endLayer, endLayer == _cfg.NumLayers, includeExperts: false))
+            if (!backend.IsWeightResident(weight)) bytes = checked(bytes + Tensor.ComputeByteSize(weight.Shape, weight.DType));
+        return bytes;
+    }
+
     /// <summary>The matrices of decoder layers [<paramref name="start"/>, <paramref name="end"/>), plus lm_head when <paramref name="last"/>.
     /// With <paramref name="includeExperts"/> false the routed-expert projections are left out — an offloaded stage's experts never
     /// reach the device budget.</summary>

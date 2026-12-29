@@ -122,6 +122,21 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
         int kept = ReusablePrefixLength(promptIds);
         if (kept == 0) return (required, 0);
 
+        return (required, AllocatedContextBytes(startLayer, endLayer, kept, resident));
+    }
+
+    /// <summary>On a prefix miss the pipeline resets the whole conversation before prefill. Forecast only
+    /// its device buffers, never the logical reserve or a prefix that the next request can still use.</summary>
+    internal long DiscardableContextBytes(IReadOnlyList<int> promptIds, string? reuseKey, Func<Tensor, bool>? resident = null)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (!ExpandedContext && reuseKey is not null && CanReuseState(reuseKey) && ReusablePrefixLength(promptIds) > 0)
+            return 0;
+        return AllocatedContextBytes(0, _state.Layers.Length, int.MaxValue, resident ?? (static tensor => !tensor.HostBytesCurrent));
+    }
+
+    private long AllocatedContextBytes(int startLayer, int endLayer, int kept, Func<Tensor, bool> resident)
+    {
         long Held(Tensor? t) => t is not null && resident(t) ? Tensor.ComputeByteSize(t.Shape, t.DType) : 0;
         long allocated = 0;
         for (int i = startLayer; i < endLayer; i++)
@@ -136,7 +151,7 @@ public sealed class Qwen4SsmModel : ISsmModel, ISsmPrefixReuse
             foreach (Qwen4Model.StateMark mark in _marks)
                 if (mark.Length <= kept) allocated += Held(mark.Conv[i]) + Held(mark.Recurrent[i]);
         }
-        return (required, allocated);
+        return allocated;
     }
 
     /// <summary>Makes <paramref name="next"/> the carried state and disposes the one it replaces, releasing first the step graphs captured
