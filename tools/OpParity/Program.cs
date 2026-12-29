@@ -8,7 +8,7 @@ using HartsyInference.OpParity;
 using HartsyInference.OpParity.Cases;
 
 // hartsy-opparity record|check|list --op <family|all> [--case <substring>] [--backend cpu|cuda[:n]|vulkan[:n]]
-//                 --fixtures <dir> [--seed N] [--commit <sha>] [--require cpu,cuda,vulkan]
+//                 --fixtures <dir> [--seed N] [--commit <sha>] [--require cpu,cuda,vulkan] [--also-host]
 //
 // record runs the CURRENT implementation on seeded inputs and writes the inputs, outputs and a manifest. It is run on
 // the baseline commit before that implementation is modified. check re-runs the current implementation on the
@@ -18,7 +18,13 @@ using HartsyInference.OpParity.Cases;
 Dictionary<string, string> args_ = ParseArgs(args);
 if (args.Length == 0 || !args_.TryGetValue("command", out string? command))
 {
-    Console.Error.WriteLine("usage: hartsy-opparity record|check|list --op <family|all> --fixtures <dir> [--backend cpu] [--case <substring>] [--seed 1234] [--commit <sha>] [--require cpu,cuda]");
+    Console.Error.WriteLine("usage: hartsy-opparity record|check|list --op <family|all> --fixtures <dir> [--backend cpu] [--case <substring>] [--seed 1234] [--commit <sha>] [--require cpu,cuda] [--also-host]");
+    return 2;
+}
+bool alsoHost = args_.TryGetValue("also-host", out string? hostFlag);
+if (alsoHost && (command != "check" || hostFlag != "true"))
+{
+    Console.Error.WriteLine("--also-host is a flag for check only.");
     return 2;
 }
 string family = args_.GetValueOrDefault("op", "all");
@@ -104,6 +110,12 @@ try
         // A fixture check needs its recorded manifest. Only a case judged against the host by rule, or one the baseline
         // recorded as unsupported, may take the host path; a missing or unknown manifest must not pass silently.
         bool hostByRule = c.Acceptance.Kind == AcceptanceKind.HostReference;
+        if (alsoHost && kind == "cpu" && c.HostRun is null)
+        {
+            Console.WriteLine($"  {c.Family}/{c.Name}: FAIL comparing the CPU backend to itself supplies no independent reference");
+            failures++;
+            continue;
+        }
         if (!hostByRule && recorded is null)
         {
             failures++;
@@ -123,16 +135,7 @@ try
             using OpTensors theirs = c.Build(seed);
             c.Run(backend, mine);
             backend.Sync();
-            if (c.HostRun is { } oracle)
-            {
-                oracle(theirs);
-            }
-            else
-            {
-                host ??= BackendFactory.Create("cpu");
-                c.Run(host, theirs);
-                host.Sync();
-            }
+            RunHost(c, theirs);
             Acceptance rule = hostByRule ? c.Acceptance : Acceptance.AgainstHost(c.Acceptance.MaxAbs, c.Acceptance.MaxRel, "newly supported path, judged against the host reference");
             string why = recorded is null ? "no fixture" : recorded.Status == "unsupported" ? "unsupported on the baseline" : "host-reference rule";
             failures += Report(c, mine, theirs.Outputs, rule, $"vs host ({why})");
@@ -146,15 +149,9 @@ try
             string changedList = string.Join(", ", changed);
             if (changedList.Length > 0) Console.WriteLine($"  {c.Family}/{c.Name}: kernel artifacts changed since record: {changedList}");
         }
-        Dictionary<string, Tensor> inputs = FixtureStore.Load(Path.Combine(dir, "inputs.safetensors"));
-        Dictionary<string, Tensor> expected = FixtureStore.Load(Path.Combine(dir, "outputs.safetensors"));
+        using OpTensors fixture = FixtureStore.LoadCase(dir, recorded);
         using OpTensors run = c.Build(seed);
-        foreach ((string name, Tensor fixture) in inputs)
-        {
-            run.Inputs[name].Dispose();
-            run.Inputs[name] = fixture;
-        }
-        foreach (Tensor o in run.Outputs.Values) o.AsSpan<byte>().Clear();
+        run.RestoreInputs(fixture.Inputs);
         c.Run(backend, run);
         backend.Sync();
         // The case's declared acceptance judges the check. The fixture's outputs stay the recorded ones; the tolerance a case declares
@@ -162,9 +159,19 @@ try
         Acceptance recordedAcceptance = new(Enum.Parse<AcceptanceKind>(recorded.AcceptanceKind), recorded.MaxAbs, recorded.MaxRel, recorded.Reason);
         if (recordedAcceptance.Kind != c.Acceptance.Kind || recordedAcceptance.MaxAbs != c.Acceptance.MaxAbs || recordedAcceptance.MaxRel != c.Acceptance.MaxRel)
             Console.WriteLine($"  {c.Family}/{c.Name}: acceptance changed since record: recorded {recordedAcceptance.Kind} ({recordedAcceptance.MaxAbs:E1} / {recordedAcceptance.MaxRel:E1}), judged {c.Acceptance.Kind} ({c.Acceptance.MaxAbs:E1} / {c.Acceptance.MaxRel:E1}): {c.Acceptance.Reason}");
-        failures += Report(c, run, expected, c.Acceptance, "vs fixture", recorded.MayBeNonFinite);
+        failures += Report(c, run, fixture.Outputs, c.Acceptance, "vs fixture", recorded.MayBeNonFinite);
+        if (alsoHost)
+        {
+            using OpTensors reference = c.Build(seed);
+            reference.RestoreInputs(fixture.Inputs);
+            RunHost(c, reference);
+            // Keep the original fixture rule, including bit equality. Some cases declare separate host bounds.
+            Acceptance rule = c.Acceptance.Kind == AcceptanceKind.BitIdentical && (c.Acceptance.MaxAbs > 0 || c.Acceptance.MaxRel > 0)
+                ? Acceptance.AgainstHost(c.Acceptance.MaxAbs, c.Acceptance.MaxRel, c.Acceptance.Reason)
+                : c.Acceptance;
+            failures += Report(c, run, reference.Outputs, rule, "vs host (recorded inputs)");
+        }
         compared++;
-        foreach (Tensor e in expected.Values) e.Dispose();
     }
 }
 finally
@@ -181,6 +188,18 @@ if (command == "check" && compared == 0)
 }
 Console.WriteLine(failures == 0 ? "PASS" : $"FAIL: {failures} output(s) outside acceptance");
 return failures == 0 ? 0 : 1;
+
+void RunHost(OpCase c, OpTensors operands)
+{
+    if (c.HostRun is { } oracle)
+    {
+        oracle(operands);
+        return;
+    }
+    host ??= BackendFactory.Create("cpu");
+    c.Run(host, operands);
+    host.Sync();
+}
 
 static int Report(OpCase c, OpTensors run, IReadOnlyDictionary<string, Tensor> expected, Acceptance acceptance, string how, IReadOnlyCollection<string>? mayBeNonFinite = null)
 {

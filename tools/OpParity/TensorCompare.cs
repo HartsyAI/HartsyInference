@@ -22,15 +22,16 @@ public static class TensorCompare
             (double byteAbs, double byteRel) = Deviation(expected, actual);
             return new(name, false, double.IsNaN(byteAbs) ? "bytes differ" : $"bytes differ: maxAbs {byteAbs:E2} maxRel {byteRel:E2}", byteAbs, byteRel);
         }
-        using Tensor e32 = expected.DType == DType.F32 ? expected : expected.CastTo(DType.F32);
-        using Tensor a32 = actual.DType == DType.F32 ? actual : actual.CastTo(DType.F32);
-        ReadOnlySpan<float> e = e32.AsReadOnlySpan<float>();
-        ReadOnlySpan<float> a = a32.AsReadOnlySpan<float>();
+        // Callers can compare the same result to both a fixture and a host output.
+        using Tensor? e32 = expected.DType == DType.F32 ? null : expected.CastTo(DType.F32);
+        using Tensor? a32 = actual.DType == DType.F32 ? null : actual.CastTo(DType.F32);
+        ReadOnlySpan<float> e = (e32 ?? expected).AsReadOnlySpan<float>();
+        ReadOnlySpan<float> a = (a32 ?? actual).AsReadOnlySpan<float>();
         double maxAbs = 0, maxRel = 0, squaredError = 0, squaredNorm = 0;
         for (int i = 0; i < e.Length; i++)
         {
             float ev = e[i], av = a[i];
-            if (!float.IsFinite(av))
+            if (!float.IsFinite(av) || !float.IsFinite(ev))
             {
                 if (!mayBeNonFinite) return new(name, false, $"non-finite value at [{i}]", double.NaN, double.NaN);
                 if (float.IsNaN(ev) && float.IsNaN(av)) continue;
@@ -57,10 +58,10 @@ public static class TensorCompare
     private static (double MaxAbs, double MaxRel) Deviation(Tensor expected, Tensor actual)
     {
         if (expected.DType != DType.F32 && expected.DType != DType.F16 && expected.DType != DType.BF16) return (double.NaN, double.NaN);
-        using Tensor e32 = expected.DType == DType.F32 ? expected : expected.CastTo(DType.F32);
-        using Tensor a32 = actual.DType == DType.F32 ? actual : actual.CastTo(DType.F32);
-        ReadOnlySpan<float> e = e32.AsReadOnlySpan<float>();
-        ReadOnlySpan<float> a = a32.AsReadOnlySpan<float>();
+        using Tensor? e32 = expected.DType == DType.F32 ? null : expected.CastTo(DType.F32);
+        using Tensor? a32 = actual.DType == DType.F32 ? null : actual.CastTo(DType.F32);
+        ReadOnlySpan<float> e = (e32 ?? expected).AsReadOnlySpan<float>();
+        ReadOnlySpan<float> a = (a32 ?? actual).AsReadOnlySpan<float>();
         double maxAbs = 0, maxRel = 0;
         for (int i = 0; i < e.Length; i++)
         {
@@ -75,8 +76,9 @@ public static class TensorCompare
     private static bool AllFinite(Tensor t, out string where)
     {
         where = "";
-        if (t.DType != DType.F32) return true;
-        ReadOnlySpan<float> s = t.AsReadOnlySpan<float>();
+        if (t.DType is not (DType.F32 or DType.F16 or DType.BF16)) return true;
+        using Tensor? cast = t.DType == DType.F32 ? null : t.CastTo(DType.F32);
+        ReadOnlySpan<float> s = (cast ?? t).AsReadOnlySpan<float>();
         for (int i = 0; i < s.Length; i++)
         {
             if (!float.IsFinite(s[i])) { where = $"at [{i}]"; return false; }

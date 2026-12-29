@@ -17,17 +17,39 @@ public static class FixtureStore
         return FixtureManifest.HashFile(path);
     }
 
-    /// <summary>Reads every tensor of a safetensors file into owned host copies.</summary>
-    public static Dictionary<string, Tensor> Load(string path)
+    /// <summary>Read the recorded operands only after verifying the two files in the manifest.</summary>
+    public static OpTensors LoadCase(string dir, FixtureManifest manifest)
+    {
+        const string inputs = "inputs.safetensors", outputs = "outputs.safetensors";
+        foreach (string file in new[] { inputs, outputs })
+        {
+            if (!manifest.FileHashes.TryGetValue(file, out string? hash) || FixtureManifest.HashFile(Path.Combine(dir, file)) != hash)
+            {
+                throw new InvalidDataException($"Missing or incorrect digest for {file} in {dir}.");
+            }
+        }
+        OpTensors tensors = new();
+        try
+        {
+            Load(Path.Combine(dir, inputs), tensors.Inputs);
+            Load(Path.Combine(dir, outputs), tensors.Outputs);
+            return tensors;
+        }
+        catch
+        {
+            tensors.Dispose();
+            throw;
+        }
+    }
+
+    private static void Load(string path, Dictionary<string, Tensor> owned)
     {
         using SafeTensorsLoader loader = new();
         loader.Load(path);
-        Dictionary<string, Tensor> owned = new(StringComparer.Ordinal);
         foreach ((string name, Tensor view) in loader.GetAllTensors())
         {
             owned[name] = view.To(view.Device);
             view.Dispose();
         }
-        return owned;
     }
 }
