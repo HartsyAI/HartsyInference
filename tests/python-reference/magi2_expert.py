@@ -53,6 +53,13 @@ def main():
             raise ValueError("Invalid safetensors header length")
         index = json.loads(stream.read(size))
         result = {key: decode(stream, index, size + 8, key) for key in ("W_gate_up", "W_down")}
+    generator = torch.Generator().manual_seed(42)
+    inputs = torch.randn(4, 512, generator=generator).bfloat16()
+    gate, up = (inputs @ result["W_gate_up"].T).float().chunk(2, dim=1)
+    gate = gate.clamp(max=7)
+    hidden = gate * torch.sigmoid(1.702 * gate) * (up.clamp(-7, 7) + 1)
+    result["input"] = inputs
+    result["output"] = hidden.bfloat16() @ result["W_down"].T
     save_file(result, str(args.output))
 
 

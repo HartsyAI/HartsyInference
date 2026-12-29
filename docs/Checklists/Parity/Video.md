@@ -21,6 +21,14 @@ To reproduce, run [magi2_expert.py](../../../tests/python-reference/magi2_expert
 checkpoint and a fresh output path. Set MAGI2_W4A8 and MAGI2_REFERENCE to those files and run
 Magi2ExpertParityTests with HARTSY_REQUIRE_REAL_WEIGHTS=1.
 
+### MAGI-2 single expert forward
+
+2026-12-29, same CPU ranges and reproduction command as above. PyTorch seeded a CPU generator
+with 42 and saved four BF16 rows of width 512. The C# reference ran the real gate/up projection,
+asymmetrically clamped SwiGLU and down projection with BF16 rounding between stages.
+21 of 2,048 output values differed. Maximum absolute error 0.001953125 and relative L2 0.00016847
+passed the 0.025 and 0.01 limits. This measures the selected expert before routing and mixing.
+
 ## PixRenderer streaming
 
 partial
