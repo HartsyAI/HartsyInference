@@ -57,22 +57,12 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
     [Trait("Category", "GpuIntegration")]
     public async Task GenerateClip()
     {
-        static string PathFor(string key) => Environment.GetEnvironmentVariable("MAGI2_" + key)!;
         using InferenceEngine engine = new("cuda");
         Magi2Request request = new(PathFor("W4A8"), PathFor("TEXT"), PathFor("WAN"), PathFor("EAR"), PathFor("STATS"),
-            "Rain", 16, 16, 0.08, 42, Steps: 1, Memory: new() { ExpertCacheRam = "12MiB", ExpertCacheVram = "6MiB" });
+            "Rain", 32, 32, 0.24, 42, Steps: 1, Memory: new() { ExpertCacheRam = "12MiB", ExpertCacheVram = "6MiB" });
         VideoGenerationResult result = await engine.Video.GenerateMagi2Async(request);
-        Assert.Equal(25, result.Fps);
-        Assert.Equal(2, result.Frames.Count);
-        Assert.Equal(16 * 16 * 3, result.Frames[0].Rgb.Length);
-        Assert.NotNull(result.Audio);
-        Assert.Equal(2, result.Audio.ChannelCount);
-        Assert.Equal(3528, result.Audio.FrameCount);
-        foreach (float[] samples in result.Audio.Channels)
-        {
-            Assert.True(samples.All(float.IsFinite));
-            Assert.Contains(samples, sample => sample != 0);
-        }
+        CheckMedia(result);
+        Assert.False(result.Frames[0].Rgb.SequenceEqual(result.Frames[4].Rgb));
     }
 
     [RealWeightsFact("MAGI2_TEXT")]
@@ -119,6 +109,25 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         using Tensor video = Load("video", new TensorShape([1, 48, 2, 2, 2]));
         using Tensor audio = Load("audio", new TensorShape(11, 64));
         VideoGenerationResult result = Magi2Media.Decode(backend, video, audio, PathFor("WAN"), PathFor("EAR"), PathFor("STATS"), default);
+        CheckMedia(result);
+
+        static Tensor Load(string name, TensorShape shape)
+        {
+            if (Environment.GetEnvironmentVariable("MAGI2_CLIP") is { } dir)
+            {
+                using ShardedSafeTensorSet source = ShardedSafeTensorSet.OpenFiles([Path.Combine(dir, name + ".safetensors")]);
+                return source.ReadTensor(name);
+            }
+            Tensor zero = new(shape, DType.F32);
+            zero.AsSpan<float>().Clear();
+            return zero;
+        }
+    }
+
+    private static string PathFor(string key) => Environment.GetEnvironmentVariable("MAGI2_" + key)!;
+
+    private void CheckMedia(VideoGenerationResult result)
+    {
         Assert.Equal(25, result.Fps);
         Assert.Equal(6, result.Frames.Count);
         Assert.Equal(result.Frames[^2].Rgb, result.Frames[^1].Rgb);
@@ -138,20 +147,6 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
             VideoOutputWriter.Written written = VideoOutputWriter.Finish(dir, result.Audio, 25, PathFor("FFMPEG"));
             log.WriteLine(dir);
             Assert.NotNull(written.Mp4Path);
-        }
-
-        static string PathFor(string key) => Environment.GetEnvironmentVariable("MAGI2_" + key)!;
-
-        static Tensor Load(string name, TensorShape shape)
-        {
-            if (Environment.GetEnvironmentVariable("MAGI2_CLIP") is { } dir)
-            {
-                using ShardedSafeTensorSet source = ShardedSafeTensorSet.OpenFiles([Path.Combine(dir, name + ".safetensors")]);
-                return source.ReadTensor(name);
-            }
-            Tensor zero = new(shape, DType.F32);
-            zero.AsSpan<float>().Clear();
-            return zero;
         }
     }
 
