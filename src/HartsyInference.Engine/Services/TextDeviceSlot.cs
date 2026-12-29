@@ -88,19 +88,27 @@ internal sealed class TextDeviceSlot
         }
     }
 
-    /// <summary>Waits until no scheduled request holds a lease, for up to <paramref name="timeout"/>. Returns whether the slot is free.</summary>
-    public bool WaitForLeases(TimeSpan timeout)
+    /// <summary>Waits up to <paramref name="timeout"/> for the slot to become free. Cancelling the wait leaves the leases intact.</summary>
+    public bool WaitForLeases(TimeSpan timeout, CancellationToken cancel = default)
     {
         DateTime deadline = DateTime.UtcNow + timeout;
+        // Register and dispose outside the lock. A cancellation racing the wait must take the
+        // same lock so its pulse cannot slip between the token check and Monitor.Wait.
+        using CancellationTokenRegistration wake = cancel.UnsafeRegister(static state =>
+        {
+            object gate = state!;
+            lock (gate) Monitor.PulseAll(gate);
+        }, _leaseGate);
         lock (_leaseGate)
         {
-            while (_leases > 0)
+            while (true)
             {
+                cancel.ThrowIfCancellationRequested();
+                if (_leases == 0) return true;
                 TimeSpan remaining = deadline - DateTime.UtcNow;
                 if (remaining <= TimeSpan.Zero) return false;
                 Monitor.Wait(_leaseGate, remaining);
             }
-            return true;
         }
     }
 
@@ -173,8 +181,11 @@ internal sealed class TextDeviceSlot
     /// <summary>The effective <c>includeRedundantSplits</c> value <see cref="TextService.LoadInto"/> preloaded
     /// weights with for this slot (the single-device path's own <c>TextRequest.PreloadRedundantWeightSplits</c>
     /// decision, or <c>false</c> unconditionally for the sharded/tensor-parallel paths, which never read that
-    /// field). Same read-only-after-creation caveat as <see cref="CacheWeightCastsApplied"/>.</summary>
+    /// field). Auto may release redundant originals between runs.</summary>
     public bool? PreloadRedundantWeightSplitsApplied { get; set; }
+
+    /// <summary>Only an automatic preload can be reclaimed from an idle slot.</summary>
+    internal bool AutomaticProjectionSplits { get; set; }
 
     /// <summary>The placement the planner chose for the loaded model; null when the planner did not decide the load.</summary>
     public HartsyInference.Engine.Placement.TextPlacement? PlannedPlacement { get; set; }

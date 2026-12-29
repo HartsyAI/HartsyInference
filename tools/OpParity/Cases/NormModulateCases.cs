@@ -21,7 +21,8 @@ public static class NormModulateCases
     private static readonly string[] Cuda = ["cuda"];
 
     /// <summary>Pure elementwise forms: the same products and sums on every backend.</summary>
-    private static readonly Acceptance Exact = Acceptance.Exact;
+    private static readonly Acceptance Exact = new(AcceptanceKind.BitIdentical, 1e-6, 1e-5,
+        "Require the recorded affine bytes. The host multiply-add and a device FMA can differ by an F32 rounding.");
 
     /// <summary>A norm reduces its row in an order that differs per backend and per kernel generation.</summary>
     private static readonly Acceptance Norm = Acceptance.Within(1e-5, 1e-4, "the row reduction order differs per backend and kernel");

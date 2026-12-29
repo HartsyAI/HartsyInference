@@ -1,9 +1,7 @@
-# TRELLIS.2 stage parity against upstream, on the CPU
+# TRELLIS.2 stage parity
 
-One real run of the C# pipeline is captured stage by stage; the same inputs go through upstream's own code on the CPU (fp32, naive
-attention) and the outputs are compared. Nothing from upstream is copied here: you point the scripts at a clone.
-
-## What runs
+Capture one real GPU run, then replay identical inputs through upstream CPU F32 code.
+Use a local TRELLIS.2 clone, Torch, NumPy and safetensors. Run from this folder.
 
 | Stage | C# side | Upstream side |
 |---|---|---|
@@ -13,10 +11,8 @@ attention) and the outputs are compared. Nothing from upstream is copied here: y
 | Texture flow, one forward | `Trellis2TextureFlow.Forward` on the captured shape latent and conditioning, seeded noise, t = 500 | `SLatFlowModel` with `concat_cond` |
 | Texture decode | `Trellis2TextureDecoderStage` | `SparseUnetVaeDecoder` with `guide_subs` from the upstream shape decode, `* 0.5 + 0.5` |
 
-The CUDA-only libraries are replaced by stand-ins in `shims/`: `flex_gemm` (a gather-GEMM submanifold sparse conv), `flash_attn`
-(per-sequence softmax attention), `o_voxel` (upstream's `flexible_dual_grid_to_mesh`, read from the clone at import, with its hashmap
-swapped for a sorted-key lookup) and an empty `cumesh`. The sparse conv stand-in assumes the kernel index runs (kd, kh, kw) with kd along
-x, as the C# engine does, so the axis convention is not independently checked.
+[CPU substitutes](shims/) implement sparse convolution, softmax attention and sorted-key mesh lookup.
+`cumesh` is empty. Sparse convolution assumes kd along x on both sides, so axis order lacks independent validation.
 
 ## How to run
 
@@ -29,7 +25,6 @@ x, as the C# engine does, so the axis convention is not independently checked.
    `python -I run_stage_parity.py <TRELLIS.2 clone> <models/3D/trellis2> <shape decoder path without extension> <capture dir>` and
    `python -I run_forward_parity.py <same four arguments> [--flow-only] [--bf16]`.
 
-The capture reads each stage's tensors back to the host to write them, which offloads the device copies of the conditioning and the shape latent the next stage still uses, so a stage time can include one re-upload (milliseconds at 2,634 tokens). `run_stage_parity.py` takes the grid resolution from `mesh.tns`; for the 1024 and 1536 cascades check it against the decoder's grid before trusting the comparison.
-
-Needs `torch`, `numpy`, `safetensors`. The shape and texture decodes of a 700k-voxel field take about 1 to 2 minutes each on 8 threads.
-Results and the numbers measured on 2026-11-12 are in `docs/Checklists/MODEL_STATUS_3D.md` (TRELLIS.2, stage parity).
+Readbacks can cause reuploads in the next stage. Treat capture times accordingly.
+For 1024 and 1536 cascades cross-check `mesh.tns` resolution against the decoder grid.
+See [3D status](../../../docs/Checklists/MODEL_STATUS_3D.md) for evidence.

@@ -55,12 +55,12 @@ public static class WorldComponentResolver
     private const string SanaWmRefinerTransformerRelative = "../refiner_diffusers/transformer/diffusion_pytorch_model.safetensors";
     private const string SanaWmRefinerConnectorsRelative = "../refiner_diffusers/connectors/diffusion_pytorch_model.safetensors";
 
-    /// <summary>The world models the service can load, by catalog id.</summary>
+    /// <summary>Catalog ids with a known checkpoint layout. Check <see cref="WorldPlanResolver.SessionUnavailableReason"/>
+    /// for unfinished sessions such as GameCraft.</summary>
     public static IReadOnlyList<string> KnownIds { get; } = ["oasis", "diamond", "hunyuan-gamecraft", "sana-wm", "sana-wm-streaming"];
 
-    /// <summary>The architecture a catalog id loads with.</summary>
-    /// <exception cref="NotSupportedException">The id is not a world model this service loads; a catalog-less spec has no id
-    /// and is refused too.</exception>
+    /// <summary>The component layout for a catalog id.</summary>
+    /// <exception cref="NotSupportedException">There is no component layout for the supplied id.</exception>
     public static WorldArchitecture ArchitectureOf(string? catalogId) => catalogId?.ToLowerInvariant() switch
     {
         "oasis" => WorldArchitecture.Oasis,
@@ -69,7 +69,7 @@ public static class WorldComponentResolver
         "sana-wm" => WorldArchitecture.SanaWm,
         "sana-wm-streaming" => WorldArchitecture.SanaWmStreaming,
         _ => throw new NotSupportedException(
-            $"'{catalogId ?? "(no catalog id)"}' is not a world model this engine can load; known: {string.Join(", ", KnownIds)}."),
+            $"'{catalogId ?? "(no catalog id)"}' is not a world model this engine can load. Known layouts include {string.Join(", ", KnownIds)}."),
     };
 
     /// <summary>Resolves the checkpoint files <paramref name="spec"/> needs for its architecture.</summary>

@@ -3,6 +3,23 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.575
+
+- Protect image and video models from eviction during memory recovery or device resets while a generation or session still needs them.
+
+## alpha.574
+
+- Recheck idle mapped Qwen4 expert pages before prefill on Windows when available RAM drops between messages.
+
+## alpha.573
+
+- On Windows, idle Qwen4 models can release mapped expert pages when the next turn needs more RAM.
+- Auto can keep a dense CUDA model loaded for longer prompts by releasing redundant copies of fused projections.
+
+## alpha.572
+
+- Added automatic GPU expert cache reduction so longer Qwen4 prompts can fit while the mapped model stays loaded.
+
 ## alpha.571
 
 - Added local CPU text generation for Mistral 5 Flash with bounded memory-mapped projections.

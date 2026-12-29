@@ -108,6 +108,51 @@ public sealed class CpuReplacementTests
         Assert.Same(model, AssertLoadedWeights(engine, separate));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedSchedulerReportsNoCapacityUntilGenerationOrRedeployRecoversIt(bool redeploy)
+    {
+        using IDisposable knobs = KnobProfile.Create("cpu-scheduler-fault").With(EngineKnobs.ContinuousBatching, true)
+            .With(EngineKnobs.AllowDownloads, false).Push();
+        using Fixture fixture = new(false, true, checkpointOnly: true);
+        using InferenceEngine engine = new("cpu", new EngineOptions { KvPageSize = 16, KvPoolBytesBudget = 16 * 1024 });
+        ModelSpec spec = new() { Requested = "tiny", LocalPath = fixture.Path, Modality = Modality.Text };
+        DeploymentRequest deployment = new() { DeploymentId = "worker", Model = spec };
+        TextService service = (TextService)engine.Text;
+        Assert.Equal(DeploymentState.Ready, (await service.DeployAsync(deployment)).State);
+        TextRequest work = new() { Messages = [], RawTokenIds = [65, 66], MaxTokens = 3, Temperature = 0 };
+        TextResult before = await service.GenerateAsync(spec, work);
+        TextDeviceSlot slot = service.SlotFor("cpu")!;
+        DynamicBatchScheduler failed = Assert.IsType<DynamicBatchScheduler>(slot.Scheduler);
+        PagedKvPool oldPool = Assert.IsType<PagedKvPool>(slot.SchedulerPool);
+        failed.BeforeRemoveHeadForTests = () => throw new InvalidOperationException("injected admission loop failure");
+        await Assert.ThrowsAsync<SchedulerStoppedException>(() => service.GenerateAsync(spec, work).WaitAsync(TimeSpan.FromSeconds(10)));
+
+        DeploymentCapacity unavailable = new(DeploymentState.Degraded, 0, 0, 0, null, null);
+        Assert.Equal(unavailable, service.Capacity(deployment.DeploymentId));
+        DeploymentStatus status = Assert.Single(service.Deployments);
+        Assert.Equal(DeploymentState.Degraded, status.State);
+        Assert.Contains("scheduler", status.Problem);
+        if (redeploy)
+            Assert.Equal(DeploymentState.Ready, (await service.DeployAsync(deployment)).State);
+
+        TextResult after = await service.GenerateAsync(spec, work).WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(before.Text, after.Text);
+        Assert.Equal(before.CompletionTokens, after.CompletionTokens);
+        Assert.False(failed.IsLoopAlive);
+        Assert.NotSame(failed, slot.Scheduler);
+        Assert.True(slot.Scheduler!.IsLoopAlive);
+        Assert.Throws<ObjectDisposedException>(() => oldPool.AllocatePage());
+        Assert.Equal(DeploymentState.Ready, Assert.Single(service.Deployments).State);
+        Assert.Null(Assert.Single(service.Deployments).Problem);
+        DeploymentCapacity recovered = service.Capacity(deployment.DeploymentId)!;
+        Assert.Equal(DeploymentState.Ready, recovered.State);
+        Assert.True(recovered.MaxConcurrent > 0);
+        Assert.Equal(oldPool.MaxPages, recovered.KvPagesFree);
+        Assert.Equal(DeploymentUnloadOutcome.Unloaded, service.UnloadDeployment(deployment.DeploymentId));
+    }
+
     [Fact]
     public async Task StoppingSchedulerKeepsTheEntireSlotUntilItsLoopHasExited()
     {

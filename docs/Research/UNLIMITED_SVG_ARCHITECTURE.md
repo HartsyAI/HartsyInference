@@ -53,25 +53,12 @@ import under 5.25.1, so the F32 reference decoder is a standalone transcription 
 Not run: speed against upstream on the same card (upstream's 2048 px global attention does not fit the 3060), the 20-gram guard,
 the released decoder in F32 (about 15 GB), Vulkan end to end, two requests in a row on 12 GB, a reply that reaches the token limit.
 
-### Time and memory
+## Visual limits
 
-Three pictures through the CLI (`hartsy text -m unlimited-svg --image pic.png -b cuda`) on the RTX 3060: about 30 s each, peak VRAM
-**8.34 GiB** (the weights plus the tower's transient rows; the tower leaves the card before the long decode).
-
-## What the pictures show
-
-The pictures are drawn from scratch by `tools/parity/make_unlimited_svg_pictures.py` (Pillow's bundled font, no outside image; 1024 px,
-white background). The prompt is fixed and decoding is greedy, so there is no seed: the same picture and weights give the same text on
-the same device.
-
-| Picture | What it holds | Result |
-|---|---|---|
-| `icon` | rounded blue badge, white check mark, orange dot | near exact |
-| `logo` | green circle with a white triangle, the word "Nordic", the line "BAKERY & CAFE" | "Nordic" right; "&" came out as "S"; the circle became a blob |
-| `curves` | yellow sun, a brown Bezier branch with four green leaves, a teal sine wave | shapes and positions right; the brown branch came out green |
-
-**Limits stated in the product:** shapes and large text come out close to exact. Circles in logos can bend, "&" can become "S", and a
-shape next to another can take over its colour. Do not rely on a logo, a small text or a colour being exact.
+The generated 1024 px fixtures from `tools/parity/make_unlimited_svg_pictures.py` use greedy
+decoding. Inspect curves, small glyphs and neighbouring colours separately. A circle bent,
+an ampersand became S and a brown branch borrowed its leaves' green. Large-text agreement
+alone cannot establish fidelity.
 
 ## Open items
 

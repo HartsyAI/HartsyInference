@@ -1,10 +1,10 @@
-using System.Collections.Concurrent;
-using HartsyInference.Core.Exceptions;
-using HartsyInference.Engine.Dispatch;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Moe;
+using HartsyInference.Core.Runtime;
 using HartsyInference.Cuda;
+using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.LLM.Decision;
@@ -21,7 +21,8 @@ namespace HartsyInference.Engine.Services;
 public sealed class DecisionService : IDecisionService, IDisposable
 {
     private readonly InferenceEngine _engine;
-    private readonly ConcurrentDictionary<string, Lazy<IDecisionPipeline>> _models = new(StringComparer.OrdinalIgnoreCase);
+    private sealed record CachedDecision(IDecisionPipeline Model, DecisionCheckpointFile[] Files);
+    private readonly Dictionary<string, CachedDecision> _models = new(FileSystemPathIdentity.Comparer);
 
     internal DecisionService(InferenceEngine engine)
     {
@@ -33,30 +34,33 @@ public sealed class DecisionService : IDecisionService, IDisposable
     internal Func<string, IBackend, IDecisionPipeline> Opener { get; set; }
 
     /// <inheritdoc/>
-    public Task<string> DecideAsync(ModelSpec spec, string requestJson, CancellationToken cancel = default)
+    public async Task<string> DecideAsync(ModelSpec spec, string requestJson, CancellationToken cancel = default)
     {
+        ArgumentNullException.ThrowIfNull(spec);
         ArgumentException.ThrowIfNullOrWhiteSpace(requestJson);
         string? path = spec.LocalPath;
         if (string.IsNullOrEmpty(path))
         {
             throw new HartsyInferenceException($"No checkpoint found for model '{spec.Requested}'. Pass the release directory via the model spec.");
         }
-        // A GGUF file is the checkpoint itself; any other file names the directory it sits in.
-        string dir = Directory.Exists(path) || IsGguf(path) ? path : Path.GetDirectoryName(path)!;
-        cancel.ThrowIfCancellationRequested();
-        // Under the device gate, like a generation, so neither a load nor a decision runs inside another job's op. A card that is full answers OutOfVramException (a 503) and
-        // nothing is swept or evicted: other models' device buffers include state that does not come back from a checkpoint, and the caller can try again when the card has room.
-        MemoryPolicy? policy = _engine.MemoryPolicy is null ? null : _engine.ResolvePrimaryMemory(null);
-        IBackend backend = _engine.Backend;
-        if (policy is not null)
+        path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        await _engine.DecisionExecution.WaitAsync(cancel).ConfigureAwait(false);
+        try
         {
-            MemoryDevices.ValidateBackend(backend, policy);
-            ValidateMemory(policy, backend.Device, IsGguf(dir));
-        }
-        return Task.FromResult(_engine.RunUnderDeviceGate(() =>
-        {
+            _engine.CheckDecisionAdmission();
             cancel.ThrowIfCancellationRequested();
-            if (policy?.Retention != "unload") return Open(dir).Decide(backend, requestJson, cancel);
+            MemoryPolicy? policy = _engine.MemoryPolicy is null ? null : _engine.ResolvePrimaryMemory(null);
+            IBackend backend = _engine.Backend;
+            if (policy is not null)
+            {
+                MemoryDevices.ValidateBackend(backend, policy);
+                ValidateMemory(policy, backend.Device, IsGguf(path));
+            }
+            using IDisposable device = await _engine.AcquireDecisionDevicesAsync(cancel).ConfigureAwait(false);
+            _engine.CheckDecisionAdmission();
+            cancel.ThrowIfCancellationRequested();
+            string dir = ReleasePath(path, backend);
+            if (policy?.Retention != "unload") return Open(dir, backend, cancel).Decide(backend, requestJson, cancel);
 
             // An unload request never publishes an entry that another caller could still be using.
             // A preload may outlive its tensors on a shared GPU backend. CUDA GGUF already owns a private backend.
@@ -66,6 +70,7 @@ public sealed class DecisionService : IDecisionService, IDisposable
             bool completed = false;
             try
             {
+                cancel.ThrowIfCancellationRequested();
                 string result = transient.Decide(backend, requestJson, cancel);
                 completed = true;
                 return result;
@@ -75,7 +80,11 @@ public sealed class DecisionService : IDecisionService, IDisposable
                 try { transient.Dispose(); }
                 catch (Exception) when (!completed) { /* Preserve the decision failure or cancellation. */ }
             }
-        }));
+        }
+        finally
+        {
+            _engine.DecisionExecution.Release();
+        }
     }
 
     /// <summary>Decisions use a single device. Only CUDA Clef-2 GGUF attaches a bounded expert cache.</summary>
@@ -104,43 +113,71 @@ public sealed class DecisionService : IDecisionService, IDisposable
             throw new NotSupportedException("This decision model cannot guarantee GPU-resident weights with CPU offload disabled.");
     }
 
-    /// <summary>The cached pipeline of <paramref name="dir"/>.</summary>
-    private IDecisionPipeline Open(string dir)
+    private string ReleasePath(string path, IBackend backend)
     {
-        // One load per directory, even when two requests arrive together; a load that fails is not kept, so the next request tries again.
-        Lazy<IDecisionPipeline> entry = _models.GetOrAdd(dir, d => new Lazy<IDecisionPipeline>(() => Opener(d, _engine.Backend), LazyThreadSafetyMode.ExecutionAndPublication));
+        if (IsGguf(path) || Directory.Exists(path) || Path.GetDirectoryName(path) is not string parent) return path;
+        if (File.Exists(path)) return parent;
+        // A removed file still belongs to its release. A missing nested directory must never select its parent.
+        if (_models.TryGetValue(parent, out CachedDecision? cached)
+            && cached.Files.Any(file => FileSystemPathIdentity.Comparer.Equals(file.Source, path)))
+        {
+            Retire(parent, backend);
+            throw new FileNotFoundException($"Decision release file '{path}' was removed.", path);
+        }
+        return path;
+    }
+
+    private IDecisionPipeline Open(string dir, IBackend backend, CancellationToken cancel)
+    {
+        DecisionCheckpointFile[] files;
+        try { files = DecisionCheckpointFile.Capture(dir); }
+        catch
+        {
+            // A corrupt replacement must not leave the previous release resident.
+            try { Retire(dir, backend); }
+            catch (Exception) { /* Preserve the release inspection failure. */ }
+            throw;
+        }
+        cancel.ThrowIfCancellationRequested();
+        if (_models.TryGetValue(dir, out CachedDecision? cached))
+        {
+            if (files.AsSpan().SequenceEqual(cached.Files)) return cached.Model;
+            Retire(dir, backend);
+        }
+        IDecisionPipeline loaded = Opener(dir, backend);
         try
         {
-            return entry.Value;
+            cancel.ThrowIfCancellationRequested();
+            if (!files.AsSpan().SequenceEqual(DecisionCheckpointFile.Capture(dir)))
+                throw new InvalidOperationException("Decision checkpoint changed during loading. Retry the request.");
+            cancel.ThrowIfCancellationRequested();
+            _models.Add(dir, new(loaded, files));
+            return loaded;
         }
         catch
         {
-            _models.TryRemove(new KeyValuePair<string, Lazy<IDecisionPipeline>>(dir, entry));
+            try { loaded.Dispose(); }
+            catch (Exception) { /* Preserve the cancellation or failure publishing the checkpoint. */ }
             throw;
         }
     }
 
-    /// <summary>Releases every cached pipeline and the checkpoint mappings behind it.</summary>
-    public void Dispose()
+    // The caller holds both the decision slot and device lease. Drop only this release's explicit preload.
+    private void Retire(string dir, IBackend backend)
     {
-        foreach (Lazy<IDecisionPipeline> entry in _models.Values)
+        if (!_models.Remove(dir, out CachedDecision? cached)) return;
+        try
         {
-            if (entry.IsValueCreated) entry.Value.Dispose();
+            if (backend.Device.IsGpu && cached.Model is NemotronDecisionPipeline nemotron) nemotron.ReleasePreload(backend);
         }
-        _models.Clear();
-    }
-
-    private static bool IsNemotron(string dir)
-    {
-        string configPath = Path.Combine(dir, "config.json");
-        string[] architectures = File.Exists(configPath) ? HfCheckpointDirectory.ReadArchitectures(File.ReadAllText(configPath)) : [];
-        return architectures.Contains(NemotronDecisionConfig.Architecture, StringComparer.Ordinal);
+        finally { cached.Model.Dispose(); }
     }
 
     /// <summary>Nemotron Decision preloads the trunk for each read. Clef releases keep mapped weights.</summary>
     private static IDecisionPipeline Load(string dir, IBackend backend)
     {
-        if (IsNemotron(dir))
+        string config = Path.Combine(dir, "config.json");
+        if (DecisionCheckpointFile.IsNemotron(File.Exists(config) ? File.ReadAllText(config) : null))
         {
             // The host widens NVFP4 groups and per-tensor FP8 weights to F16. A device that can hold an NVFP4 group packed keeps it packed and unpacks it per GEMM to the
             // same dense weight (exact), which on the RTX 3060 fits the 8B trunk in under 9 GB; a device that cannot keeps the F16 widening. Nothing is re-quantised at load:
@@ -151,7 +188,7 @@ public sealed class DecisionService : IDecisionService, IDisposable
         return ClefDecisionPipeline.Open(dir, backend);
     }
 
-    private static bool IsGguf(string path) => path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && File.Exists(path);
+    internal static bool IsGguf(string path) => path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase) && !Directory.Exists(path);
 
     private IDecisionPipeline OpenCheckpoint(string path, IBackend backend) => IsGguf(path) ? LoadGguf(path, backend) : Load(path, backend);
 
@@ -230,4 +267,25 @@ public sealed class DecisionService : IDecisionService, IDisposable
     // The Qwen4 loader's one-byte sentinel admits no experts and keeps the CPU miss path attached.
     internal static long ExpertBudget(long liveBytes, int fixedMb, MemoryPolicy? policy) =>
         Math.Max(1, Math.Min(TextService.Qwen4ExpertCacheBudget(liveBytes, fixedMb), policy?.ExpertCacheVramBytes ?? long.MaxValue));
+
+    /// <summary>Releases all decision pipelines while the caller holds the engine's decision slot.</summary>
+    internal void ReleaseCached()
+    {
+        List<Exception>? failures = null;
+        foreach (CachedDecision cached in _models.Values)
+        {
+            try { cached.Model.Dispose(); }
+            catch (Exception error) { (failures ??= []).Add(error); }
+        }
+        _models.Clear();
+        if (failures is not null) throw new AggregateException("Failed to release one or more decision models.", failures);
+    }
+
+    /// <summary>Drains active work and releases the cache. The engine can reuse this service after a free.</summary>
+    public void Dispose()
+    {
+        _engine.DecisionExecution.Wait();
+        try { ReleaseCached(); }
+        finally { _engine.DecisionExecution.Release(); }
+    }
 }

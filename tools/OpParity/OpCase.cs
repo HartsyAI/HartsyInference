@@ -46,6 +46,27 @@ public sealed class OpTensors : IDisposable
     /// <summary>Names of outputs where the contract allows non-finite values (masked logits, LSE of an excluded row).</summary>
     public HashSet<string> MayBeNonFinite { get; } = new(StringComparer.Ordinal);
 
+    /// <summary>Give each executor its own copy before either can mutate an in-place operand.</summary>
+    public void RestoreInputs(IReadOnlyDictionary<string, Tensor> recorded)
+    {
+        if (recorded.Count != Inputs.Count)
+        {
+            throw new InvalidDataException("The fixture and case have different input counts.");
+        }
+        foreach ((string name, Tensor target) in Inputs)
+        {
+            if (!recorded.TryGetValue(name, out Tensor? source) || source.DType != target.DType || !source.Shape.Equals(target.Shape))
+            {
+                throw new InvalidDataException($"Missing or incompatible fixture input '{name}'.");
+            }
+            source.AsReadOnlySpan<byte>().CopyTo(target.AsSpan<byte>());
+        }
+        foreach (Tensor output in Outputs.Values)
+        {
+            output.AsSpan<byte>().Clear();
+        }
+    }
+
     public void Dispose()
     {
         foreach (Tensor t in Inputs.Values) t.Dispose();

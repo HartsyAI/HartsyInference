@@ -196,6 +196,16 @@ public sealed class MusicStagesCliTests : IDisposable
         Assert.Null(songs[2].Request.Seed);
     }
 
+    [Theory]
+    [InlineData("""{"output":"C:\\take.wav"}""")]
+    [InlineData("""{"output":"z:take.wav"}""")]
+    [InlineData("""{"id":"D:take"}""")]
+    public void DriveQualifiedNamesAreRefusedOnEveryHost(string line)
+    {
+        Assert.Empty(Parse([line], out IReadOnlyList<string> errors));
+        Assert.Contains("relative path", Assert.Single(errors));
+    }
+
     [Fact]
     public void EveryBadLineIsReportedWithItsNumberAndTheGoodOnesAreStillRead()
     {

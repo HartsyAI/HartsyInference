@@ -132,10 +132,11 @@ public sealed partial class TextService : ITextService, IDisposable
             }
             if (latest)
             {
+                await WaitForFailedSchedulerAsync(slot, cancel).ConfigureAwait(false);
                 // A load that replaces the device's model waits for scheduled requests on it first, as a request does (see PrepareSlot).
                 // The wait blocks, so it runs on the pool rather than on this async method's thread; the timeout is the one tests can shorten.
                 if (slot.HasLeases && ReplacesLoadedModel(slot, request.Model.LocalPath)
-                    && !await Task.Run(() => slot.WaitForLeases(UnloadLeaseWait), cancel).ConfigureAwait(false))
+                    && !await Task.Run(() => slot.WaitForLeases(UnloadLeaseWait, cancel), cancel).ConfigureAwait(false))
                 {
                     throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadLeaseWait.TotalSeconds:0}s; retry the deployment.");
                 }
@@ -190,8 +191,7 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <inheritdoc/>
-    /// <remarks>A plain read of the records. Unloading is recorded where the model is freed (<see cref="UnloadSlot"/>), so this and <see cref="Capacity"/> report the
-    /// same state.</remarks>
+    /// <remarks>Read worker health under the registry lock without waiting for the device or its slot.</remarks>
     public IReadOnlyList<DeploymentStatus> Deployments
     {
         get
@@ -226,22 +226,18 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <inheritdoc/>
     public DeploymentCapacity? Capacity(string deploymentId)
     {
-        DeploymentState state;
-        string deviceKey;
         lock (_deploymentsGate)
         {
             DeploymentRecord? record = _deployedList.Find(r => r.DeploymentId == deploymentId);
             if (record is null) return null;
-            state = record.State;
-            deviceKey = record.DeviceKey;
+            DeploymentState state = ServingState(record, out TextDeviceSlot? slot);
+            if (state is not (DeploymentState.Ready or DeploymentState.Draining))
+                return new DeploymentCapacity(state, 0, 0, 0, null, null);
+            DynamicBatchScheduler? scheduler = slot?.Scheduler;
+            PagedKvPool? pool = slot?.SchedulerPool;
+            return new DeploymentCapacity(state, scheduler?.ActiveCount ?? 0, scheduler?.QueuedCount ?? 0,
+                scheduler?.MaxActive ?? 0, pool?.FreePageCount, pool?.MaxPages);
         }
-        // A deployment that serves no model reports no figures: its device's scheduler belongs to whichever model the device holds now, which may be another deployment's.
-        if (state is not (DeploymentState.Ready or DeploymentState.Degraded or DeploymentState.Draining))
-            return new DeploymentCapacity(state, 0, 0, 0, null, null);
-        _slots.TryGetValue(deviceKey, out TextDeviceSlot? slot);
-        DynamicBatchScheduler? scheduler = slot?.Scheduler;
-        PagedKvPool? pool = slot?.SchedulerPool;
-        return new DeploymentCapacity(state, scheduler?.ActiveCount ?? 0, scheduler?.QueuedCount ?? 0, scheduler?.MaxActive ?? 0, pool?.FreePageCount, pool?.MaxPages);
     }
 
     /// <summary>Records a deployment's load of <paramref name="spec"/> under <paramref name="deploymentId"/>, and returns the record it completes and, in
@@ -367,8 +363,19 @@ public sealed partial class TextService : ITextService, IDisposable
         record.State = to;
     }
 
-    private static DeploymentStatus Snapshot(DeploymentRecord record) =>
-        new(record.DeploymentId, record.Spec.Requested, record.DeviceKey, record.State, record.Problem);
+    private DeploymentState ServingState(DeploymentRecord record, out TextDeviceSlot? slot)
+    {
+        _slots.TryGetValue(record.DeviceKey, out slot);
+        return record.State == DeploymentState.Ready && slot?.Scheduler is { IsClosed: true }
+            ? DeploymentState.Degraded : record.State;
+    }
+
+    private DeploymentStatus Snapshot(DeploymentRecord record)
+    {
+        DeploymentState state = ServingState(record, out _);
+        string? problem = state == DeploymentState.Degraded ? "The batch scheduler has stopped. Retry or redeploy the model." : record.Problem;
+        return new DeploymentStatus(record.DeploymentId, record.Spec.Requested, record.DeviceKey, state, problem);
+    }
 
     /// <inheritdoc/>
     public async Task<TextResult> GenerateAsync(ModelSpec spec, TextRequest request, CancellationToken cancel = default)
@@ -475,6 +482,7 @@ public sealed partial class TextService : ITextService, IDisposable
         DynamicBatchScheduler? scheduler;
         try
         {
+            await WaitForFailedSchedulerAsync(slot, cancel).ConfigureAwait(false);
             // Pick a route under the slot lock. Finish request setup before taking a scheduler lease.
             scheduler = await Task.Run(() => PrepareSlot(slot, deviceKey, spec, request, diagnosticId, cancel), cancel).ConfigureAwait(false);
             // The loaded model decides what an unset thinking switch means; the text and image routes both render the request filled in here.
@@ -545,7 +553,7 @@ public sealed partial class TextService : ITextService, IDisposable
         // A load that replaces the model waits for the scheduled requests running on it. This wait happens before the device gate is taken,
         // because those requests' rounds need the gate to finish: waiting under it would deadlock.
         if (slot.HasLeases && ReplacesLoadedModel(slot, spec.LocalPath)
-            && !slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds)))
+            && !slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds), cancel))
         {
             throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadWaitSeconds}s; retry the request.");
         }
@@ -570,7 +578,7 @@ public sealed partial class TextService : ITextService, IDisposable
     private GenOutcome RunPipeline(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
-        if (!slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds)))
+        if (!slot.WaitForLeases(TimeSpan.FromSeconds(UnloadWaitSeconds), cancel))
         {
             throw new HartsyInferenceException($"Scheduled requests on '{slot.LoadedPath}' did not finish within {UnloadWaitSeconds}s; retry the request.");
         }
@@ -585,6 +593,8 @@ public sealed partial class TextService : ITextService, IDisposable
             bool started = false;
             try
             {
+                // PipelineGate may have waited even when the device gate has no GPU ordinals.
+                cancel.ThrowIfCancellationRequested();
                 ImageData? image = LastImage(request);
                 // A text-only request after a quiet period gives back the room an image tower reserved, before it generates, so the cache
                 // refills into it. It runs under the device gate because the release trims the device's pool, which other backends share.
@@ -617,6 +627,10 @@ public sealed partial class TextService : ITextService, IDisposable
                 // the caller holds the slot lock.
                 if (request.AlwaysFreeMemory == true)
                     freed = ReleaseSlotModel(slot);
+                else if (started && OperatingSystem.IsWindows() && slot.PlannedPlacement is { Qwen4MappedRun: not null } mapped
+                    && slot.SsmModel?.Model is Qwen4SsmModel qwen4)
+                    TrimIdleQwen4Pages(mapped, request.Memory?.RamReserveBytes ?? 0, qwen4.Trunk.EnumerateExpertWeights(),
+                        HostMemoryInfo.LoadRoomBytes, cancel);
                 else if (started && slot.PlannedPlacement is { Hybrid: not null } admitted && slot.SsmModel?.Model is Qwen35Model hybrid)
                 {
                     // Keep the cold plan intact. A warm request can change precision or stop before
@@ -686,6 +700,31 @@ public sealed partial class TextService : ITextService, IDisposable
         // A pool-less model has nothing else to bound its sequences by; a pooled one is bounded by its pages.
         return new DynamicBatchScheduler(model, tokenizer, pool, template, gate,
             maxActiveSequences: pool is null ? PoolLessMaxActive : int.MaxValue);
+    }
+
+    // A queued request can fail before the worker releases its active sequences. Wait before taking the device gate that release needs.
+    private async Task WaitForFailedSchedulerAsync(TextDeviceSlot slot, CancellationToken cancel)
+    {
+        if (slot.Scheduler is not { IsClosed: true, IsStopping: false, IsLoopAlive: true } failed) return;
+        await failed.Completion.WaitAsync(UnloadLeaseWait, cancel).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        cancel.ThrowIfCancellationRequested();
+        if (failed.IsLoopAlive) throw new HartsyInferenceException(slot.SchedulerBusy);
+    }
+
+    // The slot and device gates exclude other loads. A failed worker owns its pages until its loop has exited.
+    private void RecoverScheduler(TextDeviceSlot slot)
+    {
+        if (slot.Scheduler is not { IsLoopAlive: false, IsStopping: false } failed) return;
+        PagedKvPool? oldPool = slot.SchedulerPool;
+        DynamicBatchScheduler replacement = failed.CreateReplacement(out PagedKvPool? pool);
+        lock (_deploymentsGate)
+        {
+            slot.SchedulerPool = pool;
+            slot.Scheduler = replacement;
+        }
+        failed.Dispose();
+        oldPool?.Dispose();
+        Logs.Warning("[TextService] Replaced a failed batch scheduler and reset its KV storage.");
     }
 
     /// <summary>Runs one unit of device work through the engine's round gate, or directly when the engine has none.</summary>
@@ -1254,7 +1293,8 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         if (!rawCompletion && genRequest.EffectiveMessages() is not null && MuseSparkOutputParser.Handles(template, tokenizer))
         {
-            return new MuseSparkOutputParser(tokenizer, genRequest.Tools);
+            bool direct = template is MuseGlimmerChatTemplate && MuseGlimmerChatTemplate.DirectAnswer(genRequest.EnableThinking, genRequest.Tools);
+            return new MuseSparkOutputParser(tokenizer, genRequest.Tools, startsInContent: direct);
         }
         if (!rawCompletion && genRequest.EffectiveMessages() is { } controlMessages && template.ResponseMarkers is { } markers && ControlTokenOutputParser.Handles(markers, tokenizer))
         {
@@ -2230,6 +2270,7 @@ public sealed partial class TextService : ITextService, IDisposable
 
     private void LoadInto(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, CancellationToken cancel)
     {
+        cancel.ThrowIfCancellationRequested();
         MemoryPolicy policy = request.Memory ?? MemoryPolicy.Resolve(_engine.MemoryPolicy, null);
         request = request with { Memory = policy };
         foreach (string key in ResolveShardDevices(deviceKey)) MemoryDevices.RequireAllowed(BackendFactory.CanonicalDeviceKey(key), policy);
@@ -2259,6 +2300,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 }
             }
         }
+        MemoryPolicy originalPolicy = policy;
         string? retryReason = null;
         for (int attempt = 0; ; attempt++)
         {
@@ -2267,8 +2309,9 @@ public sealed partial class TextService : ITextService, IDisposable
             {
                 cancel.ThrowIfCancellationRequested();
                 LoadCore(slot, deviceKey, spec, request, policy, cancel, ref attempted);
+                RecoverScheduler(slot);
                 if (retryReason is not null && slot.PlannedPlacement is { } actual)
-                    slot.PlannedPlacement = actual with { UploadRetryReason = retryReason };
+                    slot.PlannedPlacement = PublishUploadRetry(actual, originalPolicy, retryReason);
                 return;
             }
             catch (Exception error)
@@ -2307,6 +2350,14 @@ public sealed partial class TextService : ITextService, IDisposable
             }
         }
     }
+
+    /// <summary>The retry ceiling sizes the actual cache. Only the original user or deployment policy
+    /// can lock a mapped cache against later reclamation.</summary>
+    internal static TextPlacement PublishUploadRetry(TextPlacement actual, MemoryPolicy originalPolicy, string reason) => actual with
+    {
+        UploadRetryReason = reason,
+        AdmissionPolicy = actual.Qwen4MappedRun.HasValue ? originalPolicy : actual.AdmissionPolicy,
+    };
 
     /// <summary>Resolve before choosing a slot, and use the same selection for request-aware previews.</summary>
     internal static TextRequest ResolveMemory(TextRequest request, MemoryPolicy? server, string primary)
@@ -2788,6 +2839,7 @@ public sealed partial class TextService : ITextService, IDisposable
             backend.PreloadWeightGroups(slot.Model.Transformer.EnumerateWeightGroups(preloadRedundantSplits));
         }
         slot.PreloadRedundantWeightSplitsApplied = preloadRedundantSplits;
+        slot.AutomaticProjectionSplits = placement?.Mode == TextPlacementMode.Gpu && AllowsProjectionTrim(request);
         slot.Pipeline = new TextGenerationPipeline(slot.Model.Transformer, slot.Model.Tokenizer, backend, slot.Model.Template);
         slot.PlannedPlacement = placement;
         slot.PlacementRequested = placement is null ? null : request.Placement;
@@ -3615,7 +3667,7 @@ public sealed partial class TextService : ITextService, IDisposable
         // Stopped before the model it drives is freed: its loop must not touch a freed model.
         if (slot.Scheduler?.TryStop() == false)
             throw new HartsyInferenceException(slot.SchedulerBusy);
-        slot.Scheduler = null;
+        // Keep the closed worker visible to readiness probes until the deployment is retired.
         slot.SchedulerPool?.Dispose();
         slot.SchedulerPool = null;
         // Disposed BEFORE FreeAllDeviceMemory below: a retained entry's KV Tensors reference this backend's
@@ -3686,6 +3738,7 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.SsmModel = null;
         slot.CacheWeightCastsApplied = null;
         slot.PreloadRedundantWeightSplitsApplied = null;
+        slot.AutomaticProjectionSplits = false;
         slot.LoggedSettingMismatches.Clear();
         bool hadModel = slot.LoadedPath is not null;
         slot.LoadedPath = null;
@@ -3693,6 +3746,7 @@ public sealed partial class TextService : ITextService, IDisposable
         // Every path that frees a model comes here (an unload, a reload, AlwaysFreeMemory), so the deployments it served are recorded once, here.
         if (hadModel)
             RetireDeploymentsOn(slot);
+        slot.Scheduler = null;
         return hadModel;
     }
 

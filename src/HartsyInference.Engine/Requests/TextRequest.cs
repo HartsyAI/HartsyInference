@@ -183,13 +183,13 @@ public sealed record TextRequest
     /// <summary>Overrides whether a single-device load's initial weight upload includes the load-time-fused
     /// Q/K/V and gate/up projections' ORIGINAL split tensors, on top of their fused replacements — see
     /// <see cref="HartsyInference.LLM.Transformer.GenericTransformer.EnumerateWeights"/>'s <c>includeRedundantSplits</c>.
-    /// Null preserves the existing default (included, matching every other caller of this request type historically).
+    /// Null includes them initially. Auto may release redundant GPU originals if a later prompt cannot fit.
     /// False excludes the optional copies of fully fused projections. When only Q and K can fuse, the model still
     /// needs the original Q and K matrices for multi-token prefill. Those matrices are included in both modes
-    /// and on their owning split stage. Takes effect when the slot's backend is first created for this device, like
+    /// and on their owning split stage. An explicit choice takes effect at load time, like
     /// <see cref="CacheWeightCasts"/> — a later request on an already-loaded slot does not change it without a
-    /// reload. Measured on Qwen3-4B-Q4_K_M: the split originals are ~1.21 GiB of the ~3.53 GiB default single-device
-    /// upload (file is 2.33 GiB); only the sharded and tensor-parallel load paths already exclude them by default.</summary>
+    /// reload. Only the fully redundant resident originals count toward a warm release. The sharded and
+    /// tensor-parallel load paths already exclude those copies by default.</summary>
     public bool? PreloadRedundantWeightSplits { get; init; }
 
     /// <summary>Frames sampled per second from an attached <see cref="TextMessage.Video"/>; null keeps the model's own setting

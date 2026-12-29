@@ -60,18 +60,25 @@ internal sealed record Qwen4StagePlacement(IReadOnlyList<LlmStagePlan> Ranges, b
     }
 
     /// <summary>Keep the single cache's ability to admit an expert for subsequent warm requests.</summary>
-    internal static TextPlacement WithPrefetchCapacity(TextPlacement plan, long[] experts, int count) =>
-        plan with { CanPrefetchExperts = FitsExpert(experts, count, plan.ExpertBudgetBytes) };
+    internal static TextPlacement WithPrefetchCapacity(TextPlacement plan, long[] experts, int count)
+    {
+        long? floor = SmallestExpert(experts, count);
+        return plan with { CanPrefetchExperts = plan.ExpertBudgetBytes >= floor, Qwen4PrefetchFloorBytes = floor };
+    }
 
     /// <summary>A packed layer has equally sized experts, but the quantization can differ across layers.
     /// Both seeding and later admission need room for one complete gate, up and down projection set.</summary>
-    private static bool FitsExpert(ReadOnlySpan<long> layers, int count, long budget)
+    private static long? SmallestExpert(ReadOnlySpan<long> layers, int count)
     {
-        if (count <= 0 || budget <= 1) return false;
+        if (count <= 0) return null;
+        long? floor = null;
         foreach (long bytes in layers)
-            if (bytes > 0 && bytes % count == 0 && bytes / count <= budget) return true;
-        return false;
+            if (bytes > 0 && bytes % count == 0)
+                floor = Math.Min(floor ?? long.MaxValue, Math.Max(2, bytes / count));
+        return floor;
     }
+
+    private static bool FitsExpert(ReadOnlySpan<long> layers, int count, long budget) => budget >= SmallestExpert(layers, count);
 
     /// <summary>Use existing stage caches first. If explicitly required, a resident stage can instead
     /// cache its own experts within its existing allocation. Keep all layer cuts and other stages intact.</summary>

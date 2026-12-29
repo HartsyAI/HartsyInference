@@ -1,7 +1,7 @@
-# CoLa3D geometry decoder: scoping
+# CoLa3D geometry decoder
 
-Scope: `Models/CoLa3D/geometry_decoder.pt`, read with `PytorchPickleLoader` (no pickle execution). Shapes are the loader's
-view of the file. The key map and shapes are checked by `CoLa3DGeometryDecoderKeyMapTests` (Integration).
+`CoLa3DGeometryDecoderKeyMapTests` compares `Models/CoLa3D/geometry_decoder.pt` with the
+pretrained TRELLIS.2 decoder. Matching keys allow reuse, but substituting weights changes geometry.
 
 ## Top-level key groups
 
@@ -26,31 +26,12 @@ Stage 4 (64 channels) has no blocks in this checkpoint, matching `num_blocks = [
 - The reference demo (`scripts/inference/demo.py`) passes `geometry_decoder.pt` as `--geo-ckpt`. The alternative is
   `--pretrained-geo`, which loads the pretrained shape-VAE safetensors.
 
-## Consequence for the C# pipeline (not changed here)
+## Open comparisons
 
-`CoLa3DCheckpointConverter` loads `shape_dec_next_dc_f16c32_fp16.safetensors`, and `CoLa3DPipeline` decodes object latents
-with it. That is the pretrained decoder, not the finetuned geometry decoder the reference demo uses by default. The
-no-prompt output is therefore not the reference's object geometry. This predates the prompt work.
+`CoLa3DCheckpointConverter` selects the pretrained file. Before changing the default, compare fixed
+latents with Python's `DecomposableVaeDecoder`. The 12-voxel shape VAE check excludes the fine-tuned
+weights. Measure CPU cost at real 1024-grid occupancy. F32 weights alone take about 1.9 GB.
 
-## What remains
-
-1. Decide whether to decode with `geometry_decoder.pt`. The change is in the loader only: the same `ShapeVaeDecoder` takes
-   these tensors, since names and shapes match. It changes the no-prompt output, so it needs a decision.
-2. No reference decode fixture exists. The parity record covers the shape VAE decoder on 12 voxels and does not cover
-   the geometry decoder's forward. A Python dump of `DecomposableVaeDecoder` decode on fixed latents is needed before
-   claiming parity.
-3. CPU cost is unmeasured. Real object latents at the 1024 grid can have far more voxels than the 12-voxel parity case,
-   and the decoder is 474M parameters in F32 (about 1.9 GB in memory after load).
-
-## Prompt inputs: not verified
-
-No Python reference for the prompt paths is in this repository, so these are not checked against it:
-
-- Mask view. The camera, image size and framing the mask checkpoints were trained on are unknown here. Masks are read
-  as coverage at the size given, with no camera or resize applied. They are only meaningful if rendered from the
-  training view.
-- Mask size. Masks are used at full size, so memory scales with mask area times query count. Whether the reference
-  resizes masks is unknown.
-- Point snap. `CoLa3DPromptInputs` snaps a point to the nearest occupied latent voxel by L1 distance, with the first
-  row winning ties. The reference's metric is unknown.
-- Mask channel. Only the red channel is read. A mask stored in alpha is not supported.
+For prompts, verify the training camera, framing, mask size and resize policy. The engine reads full-size
+red coverage, ignores alpha and allocates by area × query count. Point prompts snap to the nearest
+occupied voxel by L1 distance, first row on ties. No upstream prompt comparison establishes those choices.

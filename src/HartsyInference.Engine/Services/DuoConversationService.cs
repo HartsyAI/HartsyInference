@@ -101,6 +101,7 @@ public sealed class DuoConversationService(InferenceEngine engine) : IDuoConvers
         // Snapshot caller-owned lists before any await. The Realization's recipe sees neither the
         // speech pair nor the Intent split, so validate their combined placement before opening either.
         string[] intentDevicesToOpen = [.. request.IntentExtraDevices];
+        using InferenceEngine.RecipeOperation opening = engine.BeginRecipeOperation();
         if (engine.MemoryPolicy is { } memory)
         {
             PrimaryModelAdmission.Validate(engine, Modality.Video, request: null);

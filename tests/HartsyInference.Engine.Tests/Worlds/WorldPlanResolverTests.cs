@@ -16,6 +16,45 @@ public sealed class WorldPlanResolverTests
 
     private static CatalogEntry Fixture => WorldTestFixtures.FixtureEntry(WorldTestFixtures.SanaShaped());
 
+    [Theory]
+    [InlineData("hunyuan-gamecraft", "VAE encoder")]
+    [InlineData("matrix-game-2", "OpenCLIP")]
+    [InlineData("matrix-game-3", "Wan2.2")]
+    public void UnfinishedWorldsAreRefusedBeforeQueueingOrResolvingCheckpoints(string id, string missing)
+    {
+        CatalogEntry entry = Assert.IsType<CatalogEntry>(ModelCatalog.Find(id));
+        Assert.Equal(ModelStatus.Structural, entry.Status);
+        Assert.False(entry.CliDrivable);
+        Assert.Null(entry.World);
+        string upper = id.ToUpperInvariant();
+        ModelSpec raw = WorldTestFixtures.Spec(null, upper) with { LocalPath = null };
+        WorldRequest request = new() { InitImage = WorldTestFixtures.Image() };
+        NotSupportedException refusal = Assert.Throws<NotSupportedException>(() => WorldPlanResolver.Resolve(raw, request, "cpu"));
+        Assert.Contains(missing, refusal.Message);
+        Assert.Equal(WorldPlanResolver.SessionUnavailableReason(id), refusal.Message);
+
+        using InferenceEngine engine = new("cpu");
+        int loads = 0;
+        WorldService service = new(engine, _ => loads++);
+        ModelSpec resolved = WorldTestFixtures.Spec(entry, "alias");
+        Assert.Equal(refusal.Message, Assert.Throws<NotSupportedException>(() => service.Open(resolved, request)).Message);
+        Assert.Equal(0, loads);
+    }
+
+    [Theory]
+    [InlineData("oasis")]
+    [InlineData("diamond")]
+    [InlineData("sana-wm")]
+    [InlineData("sana-wm-streaming")]
+    public void ImplementedWorldsRetainTheirSessionCapabilities(string id)
+    {
+        CatalogEntry entry = Assert.IsType<CatalogEntry>(ModelCatalog.Find(id));
+        Assert.NotEqual(ModelStatus.Structural, entry.Status);
+        Assert.True(entry.CliDrivable);
+        Assert.NotNull(entry.World);
+        Assert.Null(WorldPlanResolver.SessionUnavailableReason(id));
+    }
+
     private static WorldRequest SanaRequest(int frames, int poses, WorldIntrinsics? intrinsics = null, long seed = 7) => new WorldRequest
     {
         InitImage = WorldTestFixtures.Image(),

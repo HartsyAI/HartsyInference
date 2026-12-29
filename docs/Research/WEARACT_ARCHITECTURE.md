@@ -6,12 +6,9 @@ accepts a local copy of the original 480p checkpoint, a Wan 2.2 VAE and a Wan um
 The [original release](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p/tree/d2548274eb0c05e4fd96fc7572f617a56b3de994)
 is CC BY-NC-ND 4.0. Keep it out of packages and use the original checkpoint for local noncommercial research.
 
-The engine verifies the exact original file hash, plans the target grid, and runs text encoding, VAE encoding,
-denoising and VAE decoding with independent model lifetimes. The VAE reads and widens only the tensors for the
-active half. The shared denoiser placement scope reserves space for the rolling attention cache and streams any
-remaining blocks on supported GPUs. The existing whole-clip Wan encoder bounds admission by the product of padded source frames and
-pixel area. Use shorter prefixes or smaller dimensions within the 480p grid when that buffer would be too large.
-The output is silent RGB24 at the detected source frame rate.
+Preserve the original checkpoint hash. Whole-clip VAE admission depends on padded
+frame count × pixel area. Shorten the prefix or reduce dimensions on the 480p grid.
+Output is silent RGB24 at source frame rate.
 
 ## Frame mapping
 

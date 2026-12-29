@@ -9,6 +9,55 @@ namespace HartsyInference.LLM.Tests;
 // Apart from the unsafe part, which cannot await.
 public sealed partial class GenericTransformerModelTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationWhileWaitingForTheDeviceSkipsPrefill(bool stopWorker)
+    {
+        using Fixture f = new(0xA5A5u);
+        int[] prompt = Prompt(3, 0xA5A5u, f.Cfg.VocabSize);
+        StubTokenizer tokenizer = new();
+        GenerationRequest request = Req(prompt, 16);
+        GenerationResult control = new TextGenerationPipeline(f.Adapter, tokenizer).Generate(request);
+        using PagedKvPool pool = new(f.Cfg.NumLayers, f.Cfg.NumKvHeads, f.Cfg.HeadDim, pageSize: 4, maxPages: 64);
+        using CancellationTokenSource cancel = new();
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
+        TaskCompletionSource waiting = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task Gate(Action work)
+        {
+            waiting.TrySetResult();
+            await resume.Task.WaitAsync(deadline.Token);
+            work();
+        }
+
+        using DynamicBatchScheduler scheduler = new(f.Adapter, tokenizer, pool, gpuGate: Gate, maxQueued: 1);
+        int prefill = 0;
+        Task<GenerationResult> pending = scheduler.SubmitAsync(request with { OnPrefillCompleted = n => prefill = n }, null, cancel.Token);
+        await waiting.Task.WaitAsync(deadline.Token);
+        if (stopWorker)
+        {
+            Task<bool> stopping = Task.Run(scheduler.TryStop, deadline.Token);
+            while (!scheduler.IsStopping) await Task.Delay(1, deadline.Token);
+            resume.SetResult();
+            await Assert.ThrowsAsync<SchedulerStoppedException>(() => pending.WaitAsync(deadline.Token));
+            Assert.True(await stopping);
+        }
+        else
+        {
+            cancel.Cancel();
+            resume.SetResult();
+            OperationCanceledException error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(deadline.Token));
+            Assert.Equal(cancel.Token, error.CancellationToken);
+        }
+        Assert.Equal(0, prefill);
+        Assert.Equal(0, scheduler.QueuedCount);
+        Assert.Equal(pool.MaxPages, pool.FreePageCount);
+        if (stopWorker) return;
+        GenerationResult next = await scheduler.SubmitAsync(request, null, deadline.Token).WaitAsync(deadline.Token);
+        Assert.Equal(control.TokenIds, next.TokenIds);
+    }
+
     [Fact]
     public async Task TheScheduler_EndsAHaltedReplyWithItsResult_EvenWhenItsCallerAlsoCancelled()
     {

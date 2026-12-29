@@ -21,6 +21,7 @@ namespace HartsyInference.Engine.Tests.HostMemory;
 
 /// <summary>The host-memory term: what a run holds on the host, how it is judged against a machine given as plain numbers, and that
 /// the check refuses before any weight loads, warns when tight, and claims nothing when the machine's memory is unknown.</summary>
+[Collection(HartsyInference.Engine.Tests.Services.HostMemoryCountersCollection.Name)]
 public sealed class HostMemoryPlanningTests : IDisposable
 {
     private const long GiB = 1L << 30;

@@ -204,31 +204,6 @@ present remains untested.
 | Live input and latency | Separate performance claim | File workflow | Unverified | Defer until measured |
 | Text-only, mask, multi-reference, ControlNet, LoRA, regional or style controls, upscale, audio | No such driver controls | No such sampler inputs | Generic features do not imply compatibility | Refuse unsupported inputs |
 
-- Follow [BerniniRecipe](../../src/HartsyInference.Engine/Recipes/Video/BerniniRecipe.cs) for separate
-  request and sampling rules over Wan loading. Use VideoService.PlanAsync before model or device work.
-  Bind both expert identities, context, codec, frame grid, size, cache estimate and supported controls
-  to the plan. Do not infer identity from the t2v label.
-  [LoxiEditPlan](../../src/HartsyInference.Engine/Planning/LoxiEditPlan.cs) checks these rules
-  against inspected metadata before registration. It preserves the probed frame rate, uses source
-  dimensions unless specified, and reports the completed prefix and the unused part of the requested
-  range. The estimate covers retained F32 K/V alone. The two experts and VAE use the Soul-AILab
-  digests. The context matched the original Git blob. The service uses VideoCheckpointHashCache
-  for both experts and the codec, hashes the context directly and rechecks file stamps. A successful metadata check alone cannot authorize model loading.
-- Inspect Wan21VaeEncoder, Wan21VaeDecoder and Wan21VaeLatentNorm against the codec at the first
-  one-frame input and each four-frame continuation. Validate normalization and causal padding.
-- Reuse [WanRope](../../src/HartsyInference.Diffusion/Models/Denoisers/DiTBlocks/WanRope.cs).
-  BuildSourceCosSin on a 30 by 52 grid for six G times, six D times and one R frame matched
-  an independent NumPy complex F64 calculation within 5.88e-8 over 5,191,680 F32 entries,
-  including duplicated pair components. This isolates table construction from slot selection.
-- [WanVideoBlock](../../src/HartsyInference.Diffusion/Models/Denoisers/DiTBlocks/WanVideoBlock.cs)
-  rotates only Q when given a [Loxi window](../../src/HartsyInference.Diffusion/Models/Denoisers/DiTBlocks/LoxiAttentionCache.cs).
-  The rewrite receives normalized, unrotated K from [AttentionLayer](../../src/HartsyInference.Core/Layers/Attention/AttentionLayer.cs)
-  and rotates the gathered keys at their current positions. One cache serves one layer of one clip.
-  Both steps of each expert read the same previous history. Storing only the later step's G rows
-  implements the copy-back rule without retaining the temporary D rows. Four independent two-frame
-  anchors and two four-frame histories take 16 persistent frame pairs per layer. This excludes the
-  active window and its temporary tensors. F16 uses the same bytes per element as BF16 and F32 uses twice as many.
-
 ## Open checks
 
 Confirm tensor names, layout and dtype on disk. Compare the model input, each step's predicted velocity,

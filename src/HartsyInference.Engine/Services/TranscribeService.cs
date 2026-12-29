@@ -42,6 +42,7 @@ public sealed class TranscribeService : ITranscribeService
         ArgumentNullException.ThrowIfNull(request);
         request = ResolveMemory(request);
         (SttModelDescriptor descriptor, string repo) = ResolveTarget(spec);
+        descriptor.ValidateTask(request, nameof(request));
         IBackend backend = _engine.Backend;
         if (MissingProfile(backend.Device.IsGpu, request.Memory, request.Diarization, descriptor.WritesScore) is string reason)
             throw new NotSupportedException(reason);
@@ -205,7 +206,7 @@ public sealed class TranscribeService : ITranscribeService
     public async Task<ITranscriberLease> OpenTranscriberAsync(ModelSpec spec, CancellationToken cancel = default)
     {
         (SttModelDescriptor descriptor, string repo) = ResolveTarget(spec);
-        return await OpenRunnerAsync(BatchJob(spec, repo), descriptor.InputSampleRate,
+        return await OpenRunnerAsync(BatchJob(spec, repo), descriptor,
             token => descriptor.LoadAsync(repo, token), cancel).ConfigureAwait(false);
     }
 
@@ -221,14 +222,14 @@ public sealed class TranscribeService : ITranscribeService
             ReadProfile = () => WhisperWeightInventory.TryReadFolder(folder, modelName, out WhisperWeightInventory? weights, out _)
                 ? WhisperProfile(weights) : null,
         };
-        return await OpenRunnerAsync(job, IDuoUserSpeechTranscriber.SampleRate,
+        return await OpenRunnerAsync(job, SttCatalog.Whisper,
             token => Task.Run(() => SttCatalog.WhisperRunner(WhisperPipeline.LoadFromDirectory(folder, modelName)), token),
             cancel).ConfigureAwait(false);
     }
 
     /// <summary>Publish the full runner inventory even when a lease opens it first. Pinning allocates
     /// the weights only. A later batch request or lease call must reacquire its own decoder window.</summary>
-    internal async Task<ITranscriberLease> OpenRunnerAsync(AudioJob job, int sampleRate,
+    internal async Task<ITranscriberLease> OpenRunnerAsync(AudioJob job, SttModelDescriptor descriptor,
         Func<CancellationToken, Task<ISttRunner>> load, CancellationToken cancel)
     {
         IBackend backend = _engine.Backend;
@@ -237,7 +238,7 @@ public sealed class TranscribeService : ITranscribeService
         AudioHostWindow? window = job.ReadProfile is null ? null
             : new AudioHostWindow(probe, static weights => weights with { DecodeCacheBytes = 0 }, supportsGpu: true);
         return await runtime.OpenLeaseAsync(backend, runtime.Stt, job.Key, load,
-            runner => new TranscriberLease(runtime, job.Key, runner, backend, sampleRate, window is null ? null : probe,
+            runner => new TranscriberLease(runtime, job.Key, runner, backend, descriptor, window is null ? null : probe,
                 window?.Weights?.DecodeCacheBytes ?? 0), cancel, estimateWeightBytes: job.EstimateWeightBytes,
             memory: job.Memory, readProfile: job.ReadProfile, hostWindow: window).ConfigureAwait(false);
     }
