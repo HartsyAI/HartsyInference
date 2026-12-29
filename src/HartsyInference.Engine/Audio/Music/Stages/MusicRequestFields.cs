@@ -143,6 +143,6 @@ internal static class MusicRequestFields
             : null;
 
     /// <summary>The decoder as a name: <c>standard</c> and <c>legacy</c> as written, a path as its file name.</summary>
-    private static string? DecoderName(string? decoder)
+    internal static string? DecoderName(string? decoder)
         => string.IsNullOrWhiteSpace(decoder) ? null : Path.GetFileName(decoder.Trim().Replace('\\', '/'));
 }
