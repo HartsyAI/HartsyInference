@@ -22,7 +22,8 @@ if (args.Length == 0 || !args_.TryGetValue("command", out string? command))
     return 2;
 }
 bool alsoHost = args_.TryGetValue("also-host", out string? hostFlag);
-if (alsoHost && (command != "check" || hostFlag != "true"))
+if (args.Any(a => a.StartsWith("--also-host=", StringComparison.OrdinalIgnoreCase))
+    || alsoHost && (command != "check" || hostFlag != "true"))
 {
     Console.Error.WriteLine("--also-host is a flag for check only.");
     return 2;
@@ -45,6 +46,11 @@ if (!args_.TryGetValue("fixtures", out string? root))
 string selector = args_.GetValueOrDefault("backend", "cpu");
 int seed = int.Parse(args_.GetValueOrDefault("seed", "1234"), CultureInfo.InvariantCulture);
 string kind = BackendFactory.Kind(selector);
+if (alsoHost && kind == "auto")
+{
+    Console.Error.WriteLine("--also-host needs an explicit backend so the fixture and host comparison use known devices.");
+    return 2;
+}
 string[] requireOverride = args_.TryGetValue("require", out string? req) ? req.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [];
 using IBackend backend = BackendFactory.Create(selector);
 string device = string.IsNullOrEmpty(backend.Capabilities.DeviceName) ? backend.Capabilities.Name : backend.Capabilities.DeviceName;
@@ -98,6 +104,12 @@ try
         // check
         string manifestPath = FixtureStore.ManifestPath(dir);
         FixtureManifest? recorded = File.Exists(manifestPath) ? FixtureManifest.Load(manifestPath) : null;
+        if (recorded is not null && (recorded.Family != c.Family || recorded.Case != c.Name || recorded.Backend != kind))
+        {
+            Console.WriteLine($"  {c.Family}/{c.Name}: FAIL fixture manifest belongs to {recorded.Family}/{recorded.Case} on {recorded.Backend}");
+            failures++;
+            continue;
+        }
         bool servedNow = c.SupportedOn(backend);
         if (!servedNow)
         {
@@ -203,6 +215,11 @@ void RunHost(OpCase c, OpTensors operands)
 
 static int Report(OpCase c, OpTensors run, IReadOnlyDictionary<string, Tensor> expected, Acceptance acceptance, string how, IReadOnlyCollection<string>? mayBeNonFinite = null)
 {
+    if (expected.Count == 0 || expected.Count != run.Outputs.Count || !expected.Keys.All(run.Outputs.ContainsKey))
+    {
+        Console.WriteLine($"  {c.Family}/{c.Name}: FAIL missing or inconsistent output names {how}");
+        return 1;
+    }
     int failed = 0;
     foreach ((string name, Tensor actual) in run.Outputs)
     {

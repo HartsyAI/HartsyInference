@@ -25,7 +25,7 @@ The manifest identifies commit, device, kernel hashes, settings, fixture hashes 
   corrections and document expected differences. Only `MayBeNonFinite` outputs may contain non-finites.
 - Still unsupported cases skip or fail when required via `RequiredBackends` or `--require`.
   Inspect counts and changed kernel hashes. Report omissions explicitly.
-- Add `--also-host` to a device check for shuffle, rotary, qkvdecode, normmod, gating, guidance, point
+- Add `--also-host` to an explicit device check for shuffle, rotary, qkvdecode, normmod, gating, guidance, point
   and neighborhood. Record that family first. Both the original fixture comparison and the host
   comparison must pass. The host receives a fresh copy of the same saved inputs, including in-place
   operands. Cases already checked against a host reference run that check once. A CPU case without
