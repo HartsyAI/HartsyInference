@@ -140,6 +140,15 @@ public sealed class Qwen4PrefixReuseTests
         int[] miss = [.. second];
         miss[0]++;
         Assert.Equal((required, 0L), model.ContextStorageBytes(0, layers, miss, scope, static _ => true));
+        // A miss may release the previous conversation before measuring free memory again. These are
+        // disposable bytes, never permission to use a different conversation's cached tokens.
+        long disposable = kv + pending + 2 * oneState;
+        Assert.Equal(0, model.DiscardableContextBytes(miss, scope));
+        Assert.Equal(disposable, model.DiscardableContextBytes(miss, scope, static _ => true));
+        Assert.Equal(disposable, model.DiscardableContextBytes(second, "other", static _ => true));
+        Assert.Equal(disposable, model.DiscardableContextBytes(second, null, static _ => true));
+        Assert.Equal(0, model.DiscardableContextBytes(second, scope, static _ => true));
+        Assert.Equal(0, model.DiscardableContextBytes(first, scope, static _ => true));
         Assert.Equal((required, kv + pending + 2 * oneState), model.ContextStorageBytes(0, layers, second, scope, static _ => true));
         Assert.Equal((kv + pending + keys, kv + pending), model.ContextStorageBytes(linear, layers, second, scope, static _ => true));
         Assert.Equal(((Qwen4SsmModel.MaxMarks + 2) * oneState, 2 * oneState),

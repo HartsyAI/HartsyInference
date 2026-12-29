@@ -1659,10 +1659,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 _fusedOnDevice[ex] = device;
                 if (!device) _offHostPlan[hostExperts++] = i;
             }
-            // A miss is uploaded for this call and runs with the cached experts: one expert's upload costs a fraction of computing it on the
-            // CPU. The cache and its admissions do not see it.
+            // Host-only misses have no temporary upload budget outside the expert cache.
             _fusedStreamed.Clear();
-            if (hostExperts > 0 && HartsyInference.Core.Configuration.EngineKnobs.MoeFusedStreamMisses.Value)
+            if (hostExperts > 0 && !HostExpertMissesOnly && HartsyInference.Core.Configuration.EngineKnobs.MoeFusedStreamMisses.Value)
             {
                 for (int j = 0; j < hostExperts; j++)
                 {

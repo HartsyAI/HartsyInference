@@ -2,6 +2,7 @@ using System.Globalization;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Host;
 using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Transformer;
 
 namespace HartsyInference.LLM.Models.Mistral5;
 
@@ -108,8 +109,8 @@ public sealed class Mistral5DeltaMixer : IDisposable
         using Tensor decay = new(new TensorShape(tokens, heads), DType.F32);
         using Tensor beta = new(new TensorShape(tokens, heads * updates), DType.F32);
         using Tensor intermediate = new(new TensorShape(tokens, heads, valueSize), DType.F32);
-        _backend.Linear(decay, input, _decay, null);
-        _backend.Linear(beta, input, _beta, null);
+        Project(decay, input, _decay);
+        Project(beta, input, _beta);
         _backend.AffineBroadcastLastDim(decay, decay, _ones, _dtBias);
         _backend.Softplus(decay, decay);
         _backend.AffineBroadcastLastDim(decay, decay, _negativeExpA, null);
@@ -121,7 +122,7 @@ public sealed class Mistral5DeltaMixer : IDisposable
 
         using Tensor outputFlat = intermediate.Reshape(new TensorShape(tokens, _outputColumns));
         using Tensor gate = new(outputFlat.Shape, DType.F32);
-        _backend.Linear(gate, input, _gate, null);
+        Project(gate, input, _gate);
         _backend.Silu(gate, gate);
         _backend.Mul(outputFlat, outputFlat, gate);
         using Tensor groups = intermediate.Reshape(new TensorShape(tokens * heads, valueSize));
@@ -136,7 +137,7 @@ public sealed class Mistral5DeltaMixer : IDisposable
                 _backend.RmsNorm(row, row, gammaVector, _config.NormEpsilon);
             }
         }
-        _backend.Linear(output, outputFlat, _output, null);
+        Project(output, outputFlat, _output);
     }
 
     private Tensor Convolve(Tensor input, Tensor weight, Tensor taps, Tensor history, int tokens)
@@ -149,7 +150,7 @@ public sealed class Mistral5DeltaMixer : IDisposable
             _backend.CopyTo(prefix, history);
         }
         using Tensor projected = combined.SliceRows(historyRows, tokens);
-        _backend.Linear(projected, input, weight, null);
+        Project(projected, input, weight);
         using Tensor convolved = new(combined.Shape, DType.F32);
         _backend.DepthwiseConvFrames(convolved, combined, taps, historyRows + tokens, 1, columns,
             _config.DeltaConvolutionSize, historyRows);
@@ -165,10 +166,25 @@ public sealed class Mistral5DeltaMixer : IDisposable
 
     private Tensor Load(Mistral5Checkpoint checkpoint, string key, TensorShape shape)
     {
-        using Tensor mapped = checkpoint.GetTensor(key);
+        Tensor mapped = checkpoint.GetTensor(key);
         if (mapped.Shape != shape || (mapped.DType != DType.BF16 && mapped.DType != DType.F32))
+        {
+            mapped.Dispose();
             throw new InvalidDataException($"Mistral 5 weight '{key}' must be BF16 or F32 {shape}, got {mapped.DType} {mapped.Shape}.");
-        return Own(mapped.CastTo(DType.F32));
+        }
+        if (checkpoint.MapsProjection(key, shape, mapped.DType))
+            return Own(mapped);
+
+        using (mapped)
+            return Own(mapped.CastTo(DType.F32));
+    }
+
+    private void Project(Tensor output, Tensor input, Tensor weight)
+    {
+        if (weight.DType == DType.BF16)
+            ProjectionOps.ProjectHostHead(_backend, output, input, weight, Mistral5Checkpoint.ProjectionWindowRows);
+        else
+            _backend.Linear(output, input, weight, null);
     }
 
     private Tensor Own(Tensor tensor)

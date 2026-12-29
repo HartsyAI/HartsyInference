@@ -64,10 +64,17 @@ public sealed partial class TextService
             int maxChunk = Math.Min(32, capacity);
             long media = image is null ? 0 : checkpoint.EstimateVisionBytes(image.Width, image.Height);
             long required = checked(checkpoint.EstimateHostBytes(capacity, maxChunk) + media);
-            long scratch = checked(checkpoint.EstimateScratchBytes(capacity, maxChunk) + media);
-            ValidateMistral5Budget(required, policy);
             long free = MemoryReservation.SampleHost(_engine.HostMemoryProbe, cancel).Available.LoadRoom(allowStorage: true)
                 ?? throw new NotSupportedException("Mistral 5 preview needs a physical RAM reading for CPU admission.");
+            long limit = Math.Min(policy.RamLimitBytes ?? long.MaxValue, free);
+            if (checked(required + (policy.RamReserveBytes ?? 0)) > limit)
+            {
+                checkpoint.MapDenseProjections = true;
+                required = checked(checkpoint.EstimateHostBytes(capacity, maxChunk) + media);
+                Logs.Info($"[TextService] Mistral 5 preview will read mapped CPU projections with {required} working bytes.");
+            }
+            ValidateMistral5Budget(required, policy);
+            long scratch = checked(checkpoint.EstimateScratchBytes(capacity, maxChunk) + media);
             using MemoryReservation claim = ReserveMistral5Host(required, policy, cancel);
             (long dense, long experts) = checkpoint.EstimateMappedBytes();
             long sequence = checkpoint.EstimateSequenceBytes(capacity);
