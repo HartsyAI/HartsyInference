@@ -1,0 +1,69 @@
+// This module receives bounded JSON only. It never reads a PR checkout, runs candidate code or opens a supplied path.
+const commit = /^[0-9a-f]{40}$/;
+const digest = /^[0-9a-f]{64}$/;
+
+function requireValue(valid, field) {
+  if (!valid) throw new Error('Missing, inconsistent or invalid ' + field);
+}
+
+function matches(value, pattern) {
+  return typeof value === 'string' && pattern.test(value) && !/^0+$/.test(value);
+}
+
+function label(value) {
+  return typeof value === 'string' && value.trim().length > 0 && value.length <= 512 && !/[\x00-\x1f]/.test(value);
+}
+
+function positive(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+// Use the comparator's own typed summary. A hash-only pass or a missing numerical comparison cannot satisfy this gate.
+export function measuredCount(required, summary) {
+  requireValue(label(required) && label(summary), 'numerical output');
+  const patterns = {
+    tsv: /^([1-9]\d*) tokens, forced-id mismatches 0, top-id mismatches 0, max \|Δlogprob\| 0[.,]00E\+000 \(tol 0[.,]0E\+000\)$/,
+    bin: /^([1-9]\d*) floats, maxAbs 0[.,]00E\+000 maxRel 0[.,]00E\+000$/,
+    safetensors: /^([1-9]\d*) tensor\(s\), worst maxAbs 0[.,]00E\+000 maxRel 0[.,]00E\+000$/,
+    png: /^[1-9]\d*x[1-9]\d*, max level diff 0, mean 0[.,]0000, 0 of ([1-9]\d*) channel values differ$/,
+    wav: /^([1-9]\d*) samples, max 0[.,]00 LSB \(16-bit\)$/,
+  };
+  const extension = required.split('.').at(-1).toLowerCase();
+  const match = Object.hasOwn(patterns, extension) && patterns[extension].exec(summary);
+  requireValue(match && positive(Number(match[1])), 'exact comparison result');
+  return Number(match[1]);
+}
+
+export function validateReceipt(receipt, pr) {
+  requireValue(pr?.state === 'open' && pr.base?.ref === 'main', 'open PR targeting main');
+  requireValue(receipt?.version === 1 && label(receipt.evidence), 'receipt version or evidence location');
+  requireValue(matches(receipt.baseline, commit) && matches(receipt.candidate, commit)
+    && receipt.baseline !== receipt.candidate && receipt.baseline === pr.base.sha && receipt.candidate === pr.head?.sha, 'PR commits');
+  requireValue(matches(receipt.modelSha256, digest) && matches(receipt.inputsSha256, digest), 'checkpoint or input digest');
+  requireValue(label(receipt.required) && receipt.required.includes('.') && !receipt.required.split('/').some(p => !p || p === '..'),
+    'required output');
+  requireValue(Array.isArray(receipt.pairs) && receipt.pairs.length >= 2 && receipt.pairs.length <= 16, 'pair count');
+
+  let lastTime = 0;
+  let reference;
+  for (const pair of receipt.pairs) {
+    const count = measuredCount(receipt.required, pair?.summary);
+    for (const name of ['baseline', 'candidate']) {
+      const arm = pair[name];
+      requireValue(arm?.commit === receipt[name] && arm.modelSha256 === receipt.modelSha256 && arm.inputsSha256 === receipt.inputsSha256,
+        'recorded model, inputs or revision');
+      requireValue(label(arm.backend) && label(arm.device) && ['cpu', 'cuda', 'vulkan'].includes(arm.backendKind), 'backend and device');
+      requireValue(arm.settingsSha256 === null || matches(arm.settingsSha256, digest), 'settings digest');
+      requireValue(matches(arm.outputSha256, digest) && matches(arm.manifestSha256, digest), 'output or manifest digest');
+      requireValue(positive(arm.wallMs) && positive(arm.peakRamBytes)
+        && (arm.backendKind === 'cpu' ? arm.peakVramBytes === null : positive(arm.peakVramBytes)), 'timing or peak memory');
+      const time = Date.parse(arm.recordedUtc);
+      requireValue(label(arm.recordedUtc) && arm.recordedUtc.endsWith('Z') && time > lastTime, 'alternating capture times');
+      lastTime = time;
+      // Exact mode also requires repeatability across pairs of this same workload.
+      const identity = JSON.stringify([arm.backend, arm.backendKind, arm.device, arm.settingsSha256, arm.outputSha256, count]);
+      reference ??= identity;
+      requireValue(identity === reference, 'repeatable output, counts and device');
+    }
+  }
+}
