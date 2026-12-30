@@ -35,7 +35,7 @@ internal static class Magi2Media
         List<VideoFrame> frames = [];
         using (DecoderWeights wan = new(wanPath, "conv2.", cancel))
         {
-            Wan22VaeDecoder decoder = new(computeDtype: VaePrecisionHelper.PreferredVaeDtype(backend));
+            Wan22VaeDecoder decoder = new(computeDtype: VaePrecisionHelper.PreferredVaeDtype(backend)) { OffloadHistory = true };
             decoder.LoadWeights(wan.Weights);
             Tensor[] weights = decoder.EnumerateWeights().ToArray();
             try

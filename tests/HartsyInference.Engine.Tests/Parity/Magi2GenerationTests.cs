@@ -133,11 +133,11 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
     {
         using CpuBackend host = new();
         using CudaBackend cuda = GpuDevices.OpenCuda();
-        using Tensor video = new(new TensorShape([1, 48, 2, 2, 2]), DType.F32);
+        using Tensor video = new(new TensorShape([1, 48, 3, 2, 2]), DType.F32);
         new TorchCompatibleNoise.Stream(42).Fill(video.AsSpan<float>());
         List<VideoFrame> baseline = Magi2Media.DecodeVideo(host, video, PathFor("WAN"), default);
         List<VideoFrame> frames = Magi2Media.DecodeVideo(cuda, video, PathFor("WAN"), default);
-        Assert.Equal(6, frames.Count);
+        Assert.Equal(10, frames.Count);
         for (int i = 0; i < frames.Count; i++)
         {
             double error = frames[i].Rgb.Zip(baseline[i].Rgb, (x, y) => Math.Abs(x - y)).Average();
