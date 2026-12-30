@@ -70,16 +70,29 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
     public Task FullSchedule720p() =>
         Generate(1280, 720, new() { ExpertCacheRam = "3GiB", ExpertCacheVram = "3GiB" }, steps: 16);
 
-    private async Task Generate(int width, int height, MemoryPolicy? memory, int steps = 1)
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS", "MAGI2_FFMPEG")]
+    [Trait("Category", "GpuIntegration")]
+    [Trait("Duration", "Long")]
+    public Task LongerSchedule720p() => LongerClip(10, 16);
+
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS", "MAGI2_FFMPEG")]
+    [Trait("Category", "GpuIntegration")]
+    [Trait("Duration", "Long")]
+    public Task LongerSmoke720p() => LongerClip(18, 1);
+
+    private Task LongerClip(int frames, int steps) =>
+        Generate(1280, 720, new() { ExpertCacheRam = "1GiB", ExpertCacheVram = "1GiB" }, steps, frames);
+
+    private async Task Generate(int width, int height, MemoryPolicy? memory, int steps = 1, int frames = 6)
     {
         using InferenceEngine engine = new("cuda");
         Magi2Request request = new(PathFor("W4A8"), PathFor("TEXT"), PathFor("WAN"), PathFor("EAR"), PathFor("STATS"),
-            "Rain", width, height, 0.24, 42, Steps: steps, Memory: memory);
+            "Rain", width, height, frames / 25d, 42, Steps: steps, Memory: memory);
         StepCounter progress = new();
         VideoGenerationResult result = await engine.Video.GenerateMagi2Async(request, progress);
         Assert.Equal(steps, progress.Completed);
-        CheckMedia(result, width, height);
-        Assert.False(result.Frames[0].Rgb.SequenceEqual(result.Frames[4].Rgb));
+        CheckMedia(result, width, height, frames);
+        Assert.False(result.Frames[0].Rgb.SequenceEqual(result.Frames[^2].Rgb));
     }
 
     [RealWeightsFact("MAGI2_W4A8", "MAGI2_FEATURES")]
@@ -232,10 +245,10 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
 
     private static string PathFor(string key) => Environment.GetEnvironmentVariable("MAGI2_" + key)!;
 
-    private void CheckMedia(VideoGenerationResult result, int width = 32, int height = 32)
+    private void CheckMedia(VideoGenerationResult result, int width = 32, int height = 32, int frames = 6)
     {
         Assert.Equal(25, result.Fps);
-        Assert.Equal(6, result.Frames.Count);
+        Assert.Equal(frames, result.Frames.Count);
         Assert.Equal(result.Frames[^2].Rgb, result.Frames[^1].Rgb);
         Assert.All(result.Frames, frame =>
         {
@@ -246,7 +259,7 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         Assert.NotNull(result.Audio);
         Assert.Equal(44100, result.Audio.SampleRate);
         Assert.Equal(2, result.Audio.ChannelCount);
-        Assert.Equal(10584, result.Audio.FrameCount);
+        Assert.Equal(frames * (44100 / 25), result.Audio.FrameCount);
         foreach (float[] channel in result.Audio.Channels)
         {
             Assert.True(channel.All(float.IsFinite));
