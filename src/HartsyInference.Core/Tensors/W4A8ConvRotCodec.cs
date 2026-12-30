@@ -140,6 +140,8 @@ public static unsafe class W4A8ConvRotCodec
             sRel.DType == DType.F8E4M3 && sRel.Fp8ScaleFactor == 1f && grid.ElementCount is >= 65536 and <= int.MaxValue)
         {
             DecodeFp8Groups(weight, sRel, grid, Floats(codebook));
+            GC.KeepAlive(weight);
+            GC.KeepAlive(sRel);
             return grid;
         }
         // Rows decode independently into disjoint output rows, so the fan-out is byte-identical to a serial pass. A full
