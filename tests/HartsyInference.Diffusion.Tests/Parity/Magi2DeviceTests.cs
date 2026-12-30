@@ -62,6 +62,25 @@ public sealed class Magi2DeviceTests(ITestOutputHelper log)
         // The one slot should hold the only expert selected twice.
         Assert.Equal(2, device.Stats.ResidentRows);
         Assert.Equal(32, device.Stats.HostRows + device.Stats.ResidentRows);
+        // Repeat the same routes at the shared streaming threshold. The 13 cold experts must stay transient.
+        int repeats = device.StreamRowThreshold;
+        using Tensor batch = new(new TensorShape(2 * repeats, rows.Shape[1]), rows.DType);
+        for (int i = 0; i < repeats; i++)
+        {
+            using Tensor pair = batch.SliceRows(i * 2, 2);
+            rows.AsReadOnlySpan<ushort>().CopyTo(pair.AsSpan<ushort>());
+        }
+        using Tensor output = new(batch.Shape, DType.BF16);
+        head.Forward(cuda, output, batch, reader: reader, residency: residency);
+        cuda.OffloadActivation(output);
+        using Tensor projected = output.CastTo(DType.F32);
+        using Tensor referenceBatch = new(batch.Shape, DType.F32);
+        host.Concat(referenceBatch, Enumerable.Repeat(baseline, repeats).ToArray(), 0);
+        Magi2Parity.Check(log, "streamed", projected, referenceBatch, 0.01, 0.025);
+        Assert.Equal(13 * repeats, device.Stats.StreamedRows);
+        Assert.Equal(13 * bytes, device.Stats.StreamedBytes);
+        Assert.Equal(bytes, device.Cache.Stats.ResidentBytes);
+        Assert.Equal(2 * bytes, residency.Stats.ResidentBytes);
         Assert.Equal(0, source.MappedShardCount);
     }
 }
