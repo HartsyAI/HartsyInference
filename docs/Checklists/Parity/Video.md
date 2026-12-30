@@ -163,6 +163,13 @@ The process peak working set was 26,030 MiB. Process reads reached about 218 GB 
 audio decoding. These figures include setup and filesystem caching. They are not per-model
 allocation limits or physical disk bandwidth.
 
+### MAGI-2 Wan CUDA decoding
+
+On the same RTX 3060, WanCudaMatchesHost used the real Wan checkpoint and identical seeded
+latents at 32×32. The largest per-frame mean absolute RGB difference against CPU was 0.819
+on a 0–255 scale (limit 5). WanCuda720p decoded six 1280×720 frames including the repeated
+tail in 25 s. The 720p check used noise latents and checked dimensions and variation only.
+
 ## PixRenderer streaming
 
 partial
