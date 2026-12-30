@@ -145,6 +145,24 @@ These small runs check execution and timing. They do not establish quality, full
 text parity with upstream W4A8, or a GPU speedup. A single step does not exercise warm expert reuse.
 See ThreeTiersMatchReference above for measured CUDA hits.
 
+### MAGI-2 720p smoke test
+
+2026-12-29, RTX 3060 12 GiB, Release. Generate720p used the same five files as the joint sampling
+test above. Set MAGI2_FFMPEG to the executable and MAGI2_CLIP to a fresh output directory.
+The engine encoded Rain, sampled one step with seed 42 at 1280×720 and 25 fps, decoded
+both latents and wrote an MP4 in 56 min 43 s. This run used no persistent expert cache.
+The two-step cache test above uses smaller inputs.
+
+FFprobe reported six H.264 frames, stereo AAC at 44.1 kHz, and 0.240 s on both streams.
+The WAV had 10,584 samples per channel. Five PNGs had distinct hashes and the last frame
+repeated the fifth. FFmpeg decoded both streams with no errors. The first frame showed
+a repeating texture. A single step cannot establish prompt fidelity or quality at 16 steps.
+
+Total device usage peaked at 4,910 MiB in ten-second samples, including other desktop use.
+The process peak working set was 26,030 MiB. Process reads reached about 218 GB before
+audio decoding. These figures include setup and filesystem caching. They are not per-model
+allocation limits or physical disk bandwidth.
+
 ## PixRenderer streaming
 
 partial
