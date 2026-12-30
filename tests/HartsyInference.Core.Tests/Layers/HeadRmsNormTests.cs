@@ -1,7 +1,9 @@
+using System.Reflection;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Layers;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Core.Tests.Residency;
 using Xunit;
 
 namespace HartsyInference.Core.Tests.Layers;
@@ -10,6 +12,53 @@ public sealed class HeadRmsNormTests
 {
     private const int Heads = 4, HeadDim = 8, Tokens = 5;
     private static readonly IBackend Backend = new CpuBackend();
+
+    [Fact]
+    public void Apply_FlatGammaReusesTheNormalizedDeviceBuffer()
+    {
+        using ArrayResidency device = new();
+        IBackend backend = DispatchProxy.Create<IBackend, ResidentNormBackend>();
+        ResidentNormBackend recorder = (ResidentNormBackend)backend;
+        recorder.Device = device;
+        using HeadRmsNorm norm = new(HeadDim);
+        using Tensor heads = new(new TensorShape(1, Tokens, Heads, HeadDim), DType.F32);
+        using Tensor gamma = new(new TensorShape(Heads * HeadDim), DType.F32);
+        TensorShape flat = new(1, Tokens, Heads * HeadDim);
+
+        using Tensor result = norm.Apply(backend, heads, gamma, flat);
+
+        Assert.Equal(flat, recorder.AffineShape);
+        Assert.Equal(0, device.D2hSyncCount);
+        Assert.Same(recorder.Normalized, recorder.AffineInput);
+        Assert.Equal(1, device.Freed);
+    }
+
+    /// <summary>Records the buffer passed between the two operations using the shared residency cache.</summary>
+    public class ResidentNormBackend : DispatchProxy
+    {
+        internal ArrayResidency Device { get; set; } = null!;
+        internal float[]? Normalized { get; private set; }
+        internal float[]? AffineInput { get; private set; }
+        internal TensorShape AffineShape { get; private set; }
+
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args)
+        {
+            switch (targetMethod!.Name)
+            {
+                case nameof(IBackend.RmsNorm):
+                    Normalized = Device.Produce((Tensor)args![0]!, new float[Tokens * Heads * HeadDim]);
+                    break;
+                case nameof(IBackend.AffineBroadcastLastDim):
+                    Tensor input = (Tensor)args![1]!;
+                    AffineShape = input.Shape;
+                    AffineInput = Device.CopyToDevice(input);
+                    break;
+                default:
+                    throw new NotSupportedException(targetMethod.Name);
+            }
+            return null;
+        }
+    }
 
     [Fact]
     public void Apply_IsNormalizeTimesSqrtDimTimesGamma_OnAFlatGamma()

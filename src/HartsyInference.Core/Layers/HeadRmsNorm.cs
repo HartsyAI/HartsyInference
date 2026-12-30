@@ -44,10 +44,13 @@ public sealed class HeadRmsNorm : IDisposable
         {
             backend.RmsNorm(rms, heads, Ones, _eps);
             heads.Dispose();
+            // The original head layout is dead. Transfer ownership so device data stays resident.
+            if (!shape.Equals(rms.Shape))
+                rms = rms.IntoShape(shape);
             Tensor o = new(shape, DType.F32);
             try
             {
-                backend.AffineBroadcastLastDim(o, shape.Equals(rms.Shape) ? rms : rms.Reshape(shape), gamma, null);
+                backend.AffineBroadcastLastDim(o, rms, gamma, null);
             }
             catch
             {
