@@ -132,10 +132,14 @@ public sealed class MoeExpertOffload : IDisposable
     public void RecordGroupedDecline() => Interlocked.Increment(ref _groupedDeclines);
 
     /// <summary>Counts one expert served by a copy uploaded for this call, and its bytes.</summary>
-    public void RecordStreamedExpert(ExpertKey key)
+    public void RecordStreamedExpert(ExpertKey key) => RecordStreamedExpertBytes(ExpertBytes(key));
+
+    /// <summary>Count a transient projection pair without resolving and retaining an expert in its bank.</summary>
+    public void RecordStreamedExpertBytes(long bytes)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(bytes);
         Interlocked.Increment(ref _streamedExperts);
-        Interlocked.Add(ref _streamedBytes, ExpertBytes(key));
+        Interlocked.Add(ref _streamedBytes, bytes);
     }
 
     /// <summary>Adds host time spent waiting inside a call that served per-call uploads, in <see cref="System.Diagnostics.Stopwatch"/> ticks.</summary>

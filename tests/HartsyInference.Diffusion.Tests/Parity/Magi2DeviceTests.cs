@@ -59,7 +59,8 @@ public sealed class Magi2DeviceTests(ITestOutputHelper log)
         Assert.Equal(15, ids.AsReadOnlySpan<int>().ToArray().Distinct().Count());
         Assert.Equal(1, device.Cache.Stats.Hits);
         Assert.Equal(3, residency.Stats.Hits);
-        Assert.Equal(1, device.Stats.ResidentRows);
+        // The one slot should hold the only expert selected twice.
+        Assert.Equal(2, device.Stats.ResidentRows);
         Assert.Equal(32, device.Stats.HostRows + device.Stats.ResidentRows);
         Assert.Equal(0, source.MappedShardCount);
     }
