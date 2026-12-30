@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Moe;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Magi2;
@@ -118,6 +119,38 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         Assert.True(audio.AsReadOnlySpan<float>().ToArray().All(float.IsFinite));
     }
 
+    [RealWeightsFact("MAGI2_WAN")]
+    [Trait("Category", "GpuIntegration")]
+    public void WanCudaMatchesHost()
+    {
+        using CpuBackend host = new();
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        using Tensor video = new(new TensorShape([1, 48, 2, 2, 2]), DType.F32);
+        new TorchCompatibleNoise.Stream(42).Fill(video.AsSpan<float>());
+        List<VideoFrame> baseline = Magi2Media.DecodeVideo(host, video, PathFor("WAN"), default);
+        List<VideoFrame> frames = Magi2Media.DecodeVideo(cuda, video, PathFor("WAN"), default);
+        Assert.Equal(6, frames.Count);
+        for (int i = 0; i < frames.Count; i++)
+        {
+            double error = frames[i].Rgb.Zip(baseline[i].Rgb, (x, y) => Math.Abs(x - y)).Average();
+            log.WriteLine($"Frame {i} mean absolute RGB difference {error:F3}");
+            Assert.InRange(error, 0, 5);
+        }
+    }
+
+    [RealWeightsFact("MAGI2_WAN")]
+    [Trait("Category", "GpuIntegration")]
+    public void WanCuda720p()
+    {
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        using Tensor video = new(new TensorShape([1, 48, 2, 45, 80]), DType.F32);
+        new TorchCompatibleNoise.Stream(42).Fill(video.AsSpan<float>());
+        List<VideoFrame> frames = Magi2Media.DecodeVideo(cuda, video, PathFor("WAN"), default);
+        Assert.Equal(6, frames.Count);
+        Assert.All(frames, frame => Assert.Equal(1280 * 720 * 3, frame.Rgb.Length));
+        Assert.False(frames[0].Rgb.SequenceEqual(frames[4].Rgb));
+    }
+
     [RealWeightsFact("MAGI2_TEXT")]
     [Trait("Category", "GpuIntegration")]
     public void EncodeText()
@@ -161,7 +194,7 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         using CpuBackend backend = new();
         using Tensor video = Load("video", new TensorShape([1, 48, 2, 2, 2]));
         using Tensor audio = Load("audio", new TensorShape(11, 64));
-        VideoGenerationResult result = Magi2Media.Decode(backend, video, audio, PathFor("WAN"), PathFor("EAR"), PathFor("STATS"), default);
+        VideoGenerationResult result = Magi2Media.Decode(backend, backend, video, audio, PathFor("WAN"), PathFor("EAR"), PathFor("STATS"), default);
         CheckMedia(result);
 
         static Tensor Load(string name, TensorShape shape)
