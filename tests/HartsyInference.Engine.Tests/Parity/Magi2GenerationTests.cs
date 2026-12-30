@@ -64,12 +64,20 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
     [Trait("Category", "GpuIntegration")]
     public Task Generate720p() => Generate(1280, 720, null);
 
-    private async Task Generate(int width, int height, MemoryPolicy? memory)
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS", "MAGI2_FFMPEG")]
+    [Trait("Category", "GpuIntegration")]
+    [Trait("Duration", "Long")]
+    public Task FullSchedule720p() =>
+        Generate(1280, 720, new() { ExpertCacheRam = "3GiB", ExpertCacheVram = "3GiB" }, steps: 16);
+
+    private async Task Generate(int width, int height, MemoryPolicy? memory, int steps = 1)
     {
         using InferenceEngine engine = new("cuda");
         Magi2Request request = new(PathFor("W4A8"), PathFor("TEXT"), PathFor("WAN"), PathFor("EAR"), PathFor("STATS"),
-            "Rain", width, height, 0.24, 42, Steps: 1, Memory: memory);
-        VideoGenerationResult result = await engine.Video.GenerateMagi2Async(request);
+            "Rain", width, height, 0.24, 42, Steps: steps, Memory: memory);
+        StepCounter progress = new();
+        VideoGenerationResult result = await engine.Video.GenerateMagi2Async(request, progress);
+        Assert.Equal(steps, progress.Completed);
         CheckMedia(result, width, height);
         Assert.False(result.Frames[0].Rgb.SequenceEqual(result.Frames[4].Rgb));
     }
@@ -207,6 +215,18 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
             Tensor zero = new(shape, DType.F32);
             zero.AsSpan<float>().Clear();
             return zero;
+        }
+    }
+
+    private sealed class StepCounter : IProgress<int>
+    {
+        public int Completed { get; private set; }
+
+        public void Report(int step)
+        {
+            Assert.Equal(Completed + 1, step);
+            Completed = step;
+            Console.WriteLine($"MAGI-2 completed step {step} at {DateTime.UtcNow:O}");
         }
     }
 
