@@ -85,6 +85,9 @@ internal sealed class Magi2Residency(IBackend host, long hostBytes, MoeExpertOff
             for (int i = 0; i < _active; i++)
                 _resident[_assignments[i].Key.Expert] = device is not null && _assignments[i].Placement == ExpertPlacement.Gpu;
 
+            // A full host pool skips the fill sort above. Rank only its eligible hits.
+            if (device is not null && slots == 0 && _misses.Count > 1)
+                CollectionsMarshal.AsSpan(_misses).Sort(new Demand(_counts));
             if (device is { PrefetchEnabled: true } && _misses.Count > 0 && _counts[_misses[0].Expert] >= device.StreamRowThreshold)
             {
                 // Pin successful uploads before execution. A declined admission stays on the host.
