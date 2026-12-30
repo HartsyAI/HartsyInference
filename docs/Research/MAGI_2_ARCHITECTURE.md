@@ -83,8 +83,9 @@ multiples of 16. Duration rounds up to a complete group of Wan frames plus the r
 streams. See [the integration tests](../../tests/HartsyInference.Engine.Tests/Parity/Magi2GenerationTests.cs)
 and [measured limits](../Checklists/Parity/Video.md#magi-2-joint-sampling).
 
-The encoder releases its weights before the CUDA transformer runs. The CPU handles the
-scheduler, packed weight decode and both media decoders. With no expert caches the transformer
+The encoder releases its weights before the CUDA transformer runs. Expert caches are released
+before the streaming Wan 2.2 decoder runs on CUDA with the shared VAE precision setting.
+The CPU handles scheduling, packed weight decode and EAR audio. With no expert caches the transformer
 streams expert projections to CUDA. With a host cache, experts outside the CUDA cache run
 on the CPU. Set `MemoryPolicy.ExpertCacheRam` and
 `ExpertCacheVram` for decoded BF16 experts. Both default to zero. A GPU slot needs a matching
