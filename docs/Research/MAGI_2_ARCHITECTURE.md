@@ -86,8 +86,10 @@ and [measured limits](../Checklists/Parity/Video.md#magi-2-joint-sampling).
 The encoder releases its weights before the CUDA transformer runs. Expert caches are released
 before the streaming Wan 2.2 decoder runs on CUDA with the shared VAE precision setting.
 The CPU handles scheduling, packed weight decode and EAR audio. With no expert caches the transformer
-streams expert projections to CUDA. With a host cache, experts outside the CUDA cache run
-on the CPU. Set `MemoryPolicy.ExpertCacheRam` and
+streams expert projections to CUDA. With RAM and VRAM caches, each routing head fills
+available slots in descending order of routed rows, subject to the shared per-layer cap.
+Cold experts stream to CUDA at the offload row threshold. Smaller misses and host-only
+residents run on CPU. With RAM alone, all expert computation stays on CPU. Set `MemoryPolicy.ExpertCacheRam` and
 `ExpertCacheVram` for decoded BF16 experts. Both default to zero. A GPU slot needs a matching
 RAM slot. For example 12 MiB RAM and 6 MiB VRAM hold two host experts and one device expert.
 Reused experts can hit CUDA on subsequent passes. Set `Prefetch` to `off` to disable speculative

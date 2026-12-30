@@ -106,6 +106,10 @@ The warm pass hit one GPU expert and one host cache entry, reading the rest thro
 the unmapped shard. Both passes measured 0.00057326 relative L2 and 0.015625 maximum
 absolute error. No leases remained pinned. The OS can cache file reads.
 
+Row-ranked admission served the repeated expert's two rows from one GPU slot. Repeating
+the pair 16 times streamed 13 cold experts (78 MiB) through CUDA while retaining the same
+one GPU and two RAM slots. Relative L2 was 0.00003355 and maximum absolute error 0.000977.
+
 This checks one forward on prepared inputs. It excludes full CUDA denoising, unquantized weights, the prompt encoder,
 the sampling loop, media decoding and generation quality.
 
@@ -140,6 +144,11 @@ tokens over two steps. The shared scheduler admitted 32 CUDA experts and 128 hos
 ran on CPU, including cold positional reads. No shard was mapped or expert left pinned after
 either step. Elapsed time was 10 min 5 s. Host hits include the first acquisition of a newly
 loaded weight. Expert hits and routed rows count different things.
+
+With row-ranked admission on the same two-step input and budgets, step two served 45 rows
+from 24 CUDA hits and recorded 66 additional host hits. Both pools stayed within budget with
+no pins at either step boundary. Elapsed time was 17 min 20 s. The GPU served more rows
+but total expert hits were unchanged and this run was slower.
 
 These small runs check execution and timing. They do not establish quality, full-resolution performance,
 text parity with upstream W4A8, or a GPU speedup. A single step does not exercise warm expert reuse.
