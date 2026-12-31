@@ -86,8 +86,117 @@ RoutingHeadMatchesReference compared the direct disk path with cold and warm pas
 12 MiB of host residency and a 6 MiB HostExpertCache standing in for the device. All BF16
 output bytes matched and both caches had zero pinned experts after each pass.
 
-This checks one forward on prepared inputs. It excludes CUDA, unquantized weights, the prompt encoder,
+On the RTX 3060, CudaBlocks replayed the 40 reference-fed blocks in 10 min 9 s. All 80
+comparisons passed the same 1% limit. The maximum relative L2 was 0.70634% after block 29.
+The original head-major attention call did not admit CUDA LSE. The shared sequence-length
+attention call returns token-major output and head-major LSE, so only the small per-head
+sink factors need transposition.
+
+CudaContinuous with the parallel ConvRot decoder ran one uninterrupted forward in 3 min 9 s.
+Relative L2 peaked at 5.89914% on block 37, with 4.50595% final residual, 4.20547% video and
+2.16054% audio. Video and audio maximum absolute errors were 0.06843 and 0.13008. Limits
+were unchanged. The sampled gate/up and down tensors for expert 255 in head 15 of all 36
+routed blocks still matched all 72 PyTorch BF16 hashes. Replay and continuous timings cover
+different expert placements and cannot isolate decoder speedup.
+
+ThreeTiersMatchReference used a physical RTX 3060 and the single file on an NVMe SSD,
+layer 2 head 15. Both passes selected the same 15 distinct experts as PyTorch.
+One expert fit on CUDA, two in the host cache. The cold pass ran 16 pairs on the host.
+The warm pass hit one GPU expert and one host cache entry, reading the rest through
+the unmapped shard. Both passes measured 0.00057326 relative L2 and 0.015625 maximum
+absolute error. No leases remained pinned. The OS can cache file reads.
+
+Row-ranked admission served the repeated expert's two rows from one GPU slot. Repeating
+the pair 16 times streamed 13 cold experts (78 MiB) through CUDA while retaining the same
+one GPU and two RAM slots. Relative L2 was 0.00003355 and maximum absolute error 0.000977.
+
+This checks one forward on prepared inputs. It excludes full CUDA denoising, unquantized weights, the prompt encoder,
 the sampling loop, media decoding and generation quality.
+
+### MAGI-2 joint sampling
+
+2026-12-29, noncommercial smoke checks on an RTX 3060 and the W4A8 checkpoint above. Set
+MAGI2_W4A8 and the following file variables for Magi2GenerationTests in HartsyInference.Engine.Tests.
+
+| Variable | File | Source revision |
+| --- | --- | --- |
+| MAGI2_TEXT | Qwen3.5-27B-Q4_K_M.gguf | [unsloth](https://huggingface.co/unsloth/Qwen3.5-27B-GGUF/tree/3221f178a6b842d04f1fb42f1c413534adcc0a6a) |
+| MAGI2_WAN | Wan2.2_VAE.pth | [Wan-AI](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B/tree/921dbaf3f1674a56f47e83fb80a34bac8a8f203e) |
+| MAGI2_EAR | ear_vae_44k.pyt | [earlab](https://huggingface.co/earlab/EAR_VAE/tree/5950873f1bca6d105fb873af8b68f43b05380093) |
+| MAGI2_STATS | audio_latent_stats.safetensors | [sand-ai](https://huggingface.co/sand-ai/MAGI-2/tree/b2622a9d6c127c66ca73d28a73fdd7050f9e171c) |
+
+The staged test used prompt Rain, seed 42, one step, 32×32 and 0.24 seconds. Set MAGI2_ARTIFACTS
+to an output directory. EncodeText returned three 5120-wide rows from layer 61. Set MAGI2_FEATURES
+to text.safetensors in that directory for Sample. A CPU step through 40 blocks with 128 MiB of host
+expert cache took 21 min 34 s. Set MAGI2_CLIP to the same directory and MAGI2_FFMPEG to the
+encoder executable for DecodeMedia. Without MAGI2_CLIP the decoder test uses zero latents.
+
+Wan returned five distinct frames before the repeated sixth. The EAR WAV held 10,584 samples per
+channel at 44.1 kHz. An independent PyTorch F32 decode of those audio latents compared with
+the PCM16 WAV gave 0.002822 relative L2 and 0.00001570 max absolute error. This includes PCM
+rounding. The one-call GenerateClip check also passed at 16×16 for two frames and 3,528 samples
+per channel in 16 min 47 s before the shared packing and attention refactor.
+
+ReusesExpertsBetweenSteps used the saved Rain features, seed 42, one video token and four audio
+tokens over two steps. The shared scheduler admitted 32 CUDA experts and 128 host experts
+(192 MiB and 768 MiB). Step one ran all 36,864 routed rows on the host. Step two served
+27 rows from 19 CUDA cache hits and recorded 71 additional host hits. The other 36,837 rows
+ran on CPU, including cold positional reads. No shard was mapped or expert left pinned after
+either step. Elapsed time was 10 min 5 s. Host hits include the first acquisition of a newly
+loaded weight. Expert hits and routed rows count different things.
+
+With row-ranked admission on the same two-step input and budgets, step two served 45 rows
+from 24 CUDA hits and recorded 66 additional host hits. Both pools stayed within budget with
+no pins at either step boundary. Elapsed time was 17 min 20 s. The GPU served more rows
+but total expert hits were unchanged and this run was slower.
+
+These small runs check execution and timing. They do not establish quality, full-resolution performance,
+text parity with upstream W4A8, or a GPU speedup. A single step does not exercise warm expert reuse.
+See ThreeTiersMatchReference above for measured CUDA hits.
+
+### MAGI-2 720p smoke test
+
+2026-12-29, RTX 3060 12 GiB, Release. Generate720p used the same five files as the joint sampling
+test above. Set MAGI2_FFMPEG to the executable and MAGI2_CLIP to a fresh output directory.
+The engine encoded Rain, sampled one step with seed 42 at 1280×720 and 25 fps, decoded
+both latents and wrote an MP4 in 56 min 43 s. This run used no persistent expert cache.
+The two-step cache test above uses smaller inputs.
+
+FFprobe reported six H.264 frames, stereo AAC at 44.1 kHz, and 0.240 s on both streams.
+The WAV had 10,584 samples per channel. Five PNGs had distinct hashes and the last frame
+repeated the fifth. FFmpeg decoded both streams with no errors. The first frame showed
+a repeating texture. A single step cannot establish prompt fidelity or quality at 16 steps.
+
+Total device usage peaked at 4,910 MiB in ten-second samples, including other desktop use.
+The process peak working set was 26,030 MiB. Process reads reached about 218 GB before
+audio decoding. These figures include setup and filesystem caching. They are not per-model
+allocation limits or physical disk bandwidth.
+
+### MAGI-2 Wan CUDA decoding
+
+On the same RTX 3060, WanCudaMatchesHost used the real Wan checkpoint and identical seeded
+latents at 32×32. The largest per-frame mean absolute RGB difference against CPU was 0.819
+on a 0–255 scale (limit 5). WanCuda720p decoded six 1280×720 frames including the repeated
+tail in 25 s. The 720p check used noise latents and checked dimensions and variation only.
+
+### MAGI-2 full 16-step schedule at 720p
+
+On December 29–30, 2026, FullSchedule720p passed on the RTX 3060 in 7 h 40 min. It used
+the same files, Rain prompt, seed and output settings as Generate720p, including the
+Qwen3.5-27B Q4_K_M GGUF. The service reported steps 1 through 16 in order with 3 GiB
+each for the RAM and CUDA expert caches. Wan ran on CUDA and EAR on CPU.
+
+FFmpeg decoded the MP4 without errors. Both streams lasted 0.240 s. FFprobe reported
+six H.264 frames at 1280×720 and 25 fps, and stereo AAC at 44.1 kHz. The WAV contained
+10,584 samples per channel. The first five PNG hashes differed and the sixth matched the
+fifth. The first frame showed a kitchen with a rain pattern across the image. This short
+test does not establish long-clip consistency, audio fidelity or upstream prompt parity.
+
+Ten-second samples of total device usage peaked at 12,090 MiB including other desktop use.
+The process peak working set was 22,813 MiB. During step nine CUDA reported no free memory
+after a successful allocation. Windows may have backed allocations with system memory.
+The cache budgets bound expert storage only. Treat them as test settings, not recommended
+defaults for 12 GiB devices.
 
 ## PixRenderer streaming
 

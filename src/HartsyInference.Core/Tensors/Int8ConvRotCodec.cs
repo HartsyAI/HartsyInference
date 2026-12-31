@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using HartsyInference.Core.Numerics;
 
 namespace HartsyInference.Core.Tensors;
@@ -60,7 +61,11 @@ public static unsafe class Int8ConvRotCodec
     /// <param name="convRotGroupSize">0 for a weight quantized without rotation.</param>
     /// <param name="referenceRounding">When true, dequantize as the reference's bf16 <c>QuantizedLinear.forward</c> does (LongCat-Video @ 58eb336,
     /// quantization.py lines 27-31): the scale rounds to BF16, the product of the level and that scale rounds to nearest-even. Unrotated only.</param>
-    public static Tensor DequantToBf16(Tensor weight, Tensor rowScale, int convRotGroupSize, bool referenceRounding = false)
+    public static Tensor DequantToBf16(Tensor weight, Tensor rowScale, int convRotGroupSize, bool referenceRounding = false) =>
+        DequantToBf16(weight, rowScale, convRotGroupSize, referenceRounding, scaleAfterRotation: false);
+
+    /// <summary>For exact integer grids rotate before applying the full-precision scale and rounding to nearest even.</summary>
+    internal static Tensor DequantToBf16(Tensor weight, Tensor rowScale, int convRotGroupSize, bool referenceRounding, bool scaleAfterRotation)
     {
         if (referenceRounding && convRotGroupSize != 0)
             throw new ArgumentException("The reference rounding is defined for unrotated weights only.", nameof(convRotGroupSize));
@@ -107,7 +112,7 @@ public static unsafe class Int8ConvRotCodec
                 }
                 for (long column = 0; column < inFeatures; column++)
                 {
-                    scratch[column] = sourceRow[column] * scale;
+                    scratch[column] = scaleAfterRotation ? sourceRow[column] : sourceRow[column] * scale;
                 }
                 if (convRotGroupSize > 0)
                 {
@@ -119,7 +124,9 @@ public static unsafe class Int8ConvRotCodec
                 ushort* destinationRow = destination + row * inFeatures;
                 for (long column = 0; column < inFeatures; column++)
                 {
-                    destinationRow[column] = TensorCasts.F32ToBf16Bits(scratch[column]);
+                    destinationRow[column] = scaleAfterRotation
+                        ? BFloat16Bits.FromFloat(scratch[column] * scale)
+                        : TensorCasts.F32ToBf16Bits(scratch[column]);
                 }
             }
             finally
@@ -205,6 +212,24 @@ public static unsafe class Int8ConvRotCodec
                 int span = stride * 4;
                 for (int blockStart = 0; blockStart < groupSize; blockStart += span)
                 {
+                    // All strides after the first are multiples of four. Keep scalar addition order.
+                    if (Vector128.IsHardwareAccelerated && stride >= 4)
+                    {
+                        for (int i = 0; i < stride; i += 4)
+                        {
+                            float* p = group + blockStart + i;
+                            Vector128<float> x = Vector128.Load(p);
+                            Vector128<float> y = Vector128.Load(p + stride);
+                            Vector128<float> z = Vector128.Load(p + 2 * stride);
+                            Vector128<float> w = Vector128.Load(p + 3 * stride);
+                            Vector128<float> total = x + y + z + w;
+                            ((total - w * 2f) * 0.5f).Store(p);
+                            ((total - z * 2f) * 0.5f).Store(p + stride);
+                            ((total - y * 2f) * 0.5f).Store(p + 2 * stride);
+                            ((total - x * 2f) * 0.5f).Store(p + 3 * stride);
+                        }
+                        continue;
+                    }
                     for (int lane = 0; lane < stride; lane++)
                     {
                         float* a = group + blockStart + lane;
