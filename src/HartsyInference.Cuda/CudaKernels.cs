@@ -42,6 +42,7 @@ public sealed partial class CudaKernels : IDisposable
     private readonly CudaModule? _convRotModule;
     private readonly nint _convRotRotateF16;
     private readonly nint _convRotRotateF32;
+    private readonly nint _convRotW4A8;
     private readonly nint _convRotQuantF16;
     private readonly nint _convRotQuantGatedF16;
     private readonly nint _convRotQuantF32;
@@ -720,6 +721,7 @@ public sealed partial class CudaKernels : IDisposable
         {
             _convRotModule = LoadOwnedModule(convRotPath);
             _convRotRotateF16 = _convRotModule.GetFunction("convrot_rotate_f16");
+            _convRotW4A8 = _convRotModule.TryGetFunction("convrot_w4a8_bf16");
             _convRotRotateF32 = _convRotModule.GetFunction("convrot_rotate_f32");
             _convRotQuantF16 = _convRotModule.GetFunction("convrot_quant_rowwise_f16");
             _convRotQuantGatedF16 = _convRotModule.GetFunction("convrot_quant_rowwise_gated_f16");
@@ -1972,6 +1974,22 @@ public sealed partial class CudaKernels : IDisposable
 
     /// <summary>Dynamic shared bytes one rotate block stages — what decides whether a group fits under the device's no-opt-in limit.</summary>
     public static uint ConvRotRotateSharedBytes(int group) => group <= 0 ? 0u : (uint)((long)ConvRotGroupsPerBlock(group) * group * sizeof(float));
+
+    /// <summary>One 256-thread block expands one ConvRot weight group to BF16.</summary>
+    internal unsafe void LaunchW4A8ConvRot(ulong output, ulong packed, ulong relative, ulong channel, ulong codebook,
+        uint blocks, uint groupsPerRow, nint stream)
+    {
+        void** args = stackalloc void*[6];
+        args[0] = &packed;
+        args[1] = &relative;
+        args[2] = &channel;
+        args[3] = &codebook;
+        args[4] = &output;
+        args[5] = &groupsPerRow;
+        CudaDriverApi.cuLaunchKernel(_convRotW4A8, blocks, 1, 1, 256, 1, 1, 0, stream, (nint)args, 0).ThrowOnError();
+    }
+
+    internal bool HasW4A8ConvRot => _convRotW4A8 != 0;
 
     /// <summary>ConvRot rotation — out = x @ H per contiguous <paramref name="group"/>-wide slice, over <c>count</c> elements (a multiple of <paramref name="group"/>). Out-of-place; <paramref name="output"/> may not alias x.</summary>
     public unsafe void LaunchConvRotRotate(ulong output, ulong x, long count, int group, nint stream, bool srcF16)

@@ -189,7 +189,7 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
             Magi2ExpertMatrix.Require(source, key + ".weight", new TensorShape(_groups * rows, columns), DType.F32);
         Groups(backend, output, input, _groups == 1 ? [checked((int)input.Shape[0])] : sizes, (target, x, group) =>
         {
-            using Tensor w = projection?.Read(group) ??
+            using Tensor w = projection?.Read(group, backend) ??
                 source.ReadCopy(key + ".weight", (long)group * rows * columns * sizeof(float), new TensorShape(rows, columns));
             backend.Linear(target, x, w, null);
         });
