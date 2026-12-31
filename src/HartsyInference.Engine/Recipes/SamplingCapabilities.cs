@@ -82,6 +82,7 @@ public static class SamplingCapabilities
         // Fused or bespoke update rules the pair contract cannot express — see each pipeline's refusal for why.
         ["ideogram4"] = SolverOwned,
         ["lumina2"] = SolverOwned,
+        ["dreamlite2"] = SolverOwned,
         ["lance-image"] = SolverOwned,
     };
 

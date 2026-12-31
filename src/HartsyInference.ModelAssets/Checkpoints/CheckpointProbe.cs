@@ -58,6 +58,8 @@ public sealed record CheckpointProbe(IReadOnlySet<string> Keys, IReadOnlyDiction
                 AddContainerNames(path, fileNames);
             foreach (string file in files)
                 ReadFileInto(file, keys, shapes, metadata);
+            if (files.Count == 1 && keys.Contains("dl2_patch_embed.weight") && keys.Contains("dl2_unpatch.weight"))
+                AddContainerNames(path, fileNames);
             string full = Path.GetFullPath(path);
             string? folder = Path.GetDirectoryName(full);
             return new CheckpointProbe(keys, shapes, metadata, fileNames)

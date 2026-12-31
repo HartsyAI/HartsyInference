@@ -97,8 +97,17 @@ public sealed unsafe class TaesdDecoder : IDisposable
             loader.Load(path);
             dec._loader = loader;
 
-            dec._convInW = loader.GetTensor("1.weight");
-            dec._convInB = loader.GetTensor("1.bias");
+            bool diffusers = loader.Descriptors.ContainsKey("decoder.layers.0.weight");
+            Tensor Read(string key)
+            {
+                if (!diffusers) return loader.GetTensor(key);
+                int dot = key.IndexOf('.');
+                int index = int.Parse(key.AsSpan(0, dot), System.Globalization.CultureInfo.InvariantCulture);
+                return loader.GetTensor($"decoder.layers.{index - 1}{key[dot..]}");
+            }
+
+            dec._convInW = Read("1.weight");
+            dec._convInB = Read("1.bias");
 
             // Sanity-check the conv_in weight: [64, latent_C, 3, 3]. Wrong arch ↔ wrong file
             // mismatch is the most common user error here — fail fast with a clear message.
@@ -119,22 +128,22 @@ public sealed unsafe class TaesdDecoder : IDisposable
             for (int b = 0; b < _blockSeqIndices.Length; b++)
             {
                 int i = _blockSeqIndices[b];
-                dec._blockConv0W[b] = loader.GetTensor($"{i}.conv.0.weight");
-                dec._blockConv0B[b] = loader.GetTensor($"{i}.conv.0.bias");
-                dec._blockConv2W[b] = loader.GetTensor($"{i}.conv.2.weight");
-                dec._blockConv2B[b] = loader.GetTensor($"{i}.conv.2.bias");
-                dec._blockConv4W[b] = loader.GetTensor($"{i}.conv.4.weight");
-                dec._blockConv4B[b] = loader.GetTensor($"{i}.conv.4.bias");
+                dec._blockConv0W[b] = Read($"{i}.conv.0.weight");
+                dec._blockConv0B[b] = Read($"{i}.conv.0.bias");
+                dec._blockConv2W[b] = Read($"{i}.conv.2.weight");
+                dec._blockConv2B[b] = Read($"{i}.conv.2.bias");
+                dec._blockConv4W[b] = Read($"{i}.conv.4.weight");
+                dec._blockConv4B[b] = Read($"{i}.conv.4.bias");
             }
 
             dec._upsampleConvW = new Tensor[_upsampleConvSeqIndices.Length];
             for (int u = 0; u < _upsampleConvSeqIndices.Length; u++)
             {
-                dec._upsampleConvW[u] = loader.GetTensor($"{_upsampleConvSeqIndices[u]}.weight");
+                dec._upsampleConvW[u] = Read($"{_upsampleConvSeqIndices[u]}.weight");
             }
 
-            dec._convOutW = loader.GetTensor("19.weight");
-            dec._convOutB = loader.GetTensor("19.bias");
+            dec._convOutW = Read("19.weight");
+            dec._convOutB = Read("19.bias");
         }
         catch
         {
@@ -143,6 +152,59 @@ public sealed unsafe class TaesdDecoder : IDisposable
             throw;
         }
         return dec;
+    }
+
+    /// <summary>Encodes [0,1] RGB with the encoder in a complete Diffusers TAEF2 file. Returns unscaled latents.</summary>
+    public Tensor EncodeFlux2(IBackend backend, Tensor pixels)
+    {
+        ThrowIfDisposed();
+        if (_arch != LatentArchitecture.Flux2 || !_loader!.Descriptors.ContainsKey("encoder.layers.14.weight"))
+            throw new NotSupportedException("A complete TAEF2 checkpoint is required for encoding.");
+        if (pixels.DType != DType.F32 || pixels.Shape.Rank != 4 || pixels.Shape[0] != 1 || pixels.Shape[1] != 3
+            || pixels.Shape[2] % 8 != 0 || pixels.Shape[3] % 8 != 0)
+            throw new ArgumentException("Expected [1,3,H,W] F32 with dimensions divisible by eight.", nameof(pixels));
+        Tensor Conv(Tensor input, string key, int stride, bool bias)
+        {
+            string prefix = "encoder.layers." + key;
+            Tensor weight = _loader.GetTensor(prefix + ".weight");
+            Tensor output = new(new TensorShape(1, weight.Shape[0], input.Shape[2] / stride, input.Shape[3] / stride), DType.F32);
+            try
+            {
+                backend.Conv2D(output, input, weight, bias ? _loader.GetTensor(prefix + ".bias") : null, stride, stride, 1, 1);
+                return output;
+            }
+            catch
+            {
+                output.Dispose();
+                throw;
+            }
+        }
+        Tensor current = Conv(pixels, "0", 1, true);
+        try
+        {
+            for (int i = 1; i <= 13; i++)
+            {
+                if (i is 2 or 6 or 10)
+                {
+                    Tensor down = Conv(current, $"{i}", 2, false);
+                    current.Dispose();
+                    current = down;
+                    continue;
+                }
+                using Tensor first = Conv(current, $"{i}.conv.0", 1, true);
+                ReluInPlace(first);
+                using Tensor second = Conv(first, $"{i}.conv.2", 1, true);
+                ReluInPlace(second);
+                using Tensor third = Conv(second, $"{i}.conv.4", 1, true);
+                backend.Add(current, current, third);
+                ReluInPlace(current);
+            }
+            return Conv(current, "14", 1, true);
+        }
+        finally
+        {
+            current.Dispose();
+        }
     }
 
     /// <summary>Runs the tiny decoder over <paramref name="latent"/> and returns an RGB tensor <c>[1, 3, H*8, W*8]</c> in <c>[0, 1]</c>. The caller owns the result and must dispose it.</summary>

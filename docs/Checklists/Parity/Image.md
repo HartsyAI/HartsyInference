@@ -2,6 +2,30 @@
 
 [Parity index and scope](../PARITY_VERIFICATION.md)
 
+## DreamLite2 Base and Mobile
+
+[ByteDance weights](https://huggingface.co/ByteDance/DreamLite2/tree/416e6f2ef2136514d7bd036157ce6c31ea2767e6)
+are **CC BY-NC 4.0**. [Reference code](https://github.com/bytedance/DreamLite2/tree/14e693540c909b1487de277da860c56971ea0c47)
+ran on an i7-9700K with torch 2.6.0 and diffusers 0.44.0. Compared one FP32 forward per variant using
+the same saved CPU torch.randn tensors, seed 123, latent [1,32,8,12] then caption [1,7,1024], timestep 650.
+Relative L2 errors below are measured against the corresponding unquantized Python prediction.
+
+| Transformer | Base | Mobile |
+|---|---:|---:|
+| Original widened to F32 | 1.34e-6 | 1.28e-6 |
+| Scaled E4M3 | 0.0494 | 0.0488 |
+| NVFP4 | 0.1477 | 0.1618 |
+| Q4_K_M with F16 outside attention and FFN | 0.1077 | 0.1060 |
+| Generic Q4_K_M before exclusions | 0.3263 | 0.3080 |
+
+A second forward packed two ordered references (the latent and its negation) on the same grid. Original
+Base and Mobile each measured 1.29e-6 relative L2 against the matching Python edit forward.
+
+The CPU recipe widens packed weights on load. Disk savings do not imply resident memory or speed savings.
+Both original and all six selected conversions completed 64×64 CPU text-to-image smoke runs. Mobile also
+completed a 64×64 single-reference smoke run and a recognizable 256×256 red apple render. These are
+limited checks. Full image parity, edit fidelity, native resolution, GPU, SwarmUI and ComfyUI remain unverified.
+
 ## SD 1.5 / SDXL / SD3.5 / Flux (Dev/Schnell/Krea) / Z-Image / Flux.2 Klein
 
 ✅ Clean visual output verified end-to-end.
