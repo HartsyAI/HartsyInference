@@ -1236,28 +1236,68 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         using StageProfiler.Scope scope = StageProfiler.Begin(backend, "moe", "host_experts");
         ExpertProgram program = HostExpertProgram(_moe.Activation);
         IExpertHostRunner runner = offload.Host!;
-        for (int i = 0; i < distinct; i++)
+        ReadOnlySpan<ExpertAssignment> plan = _offPlan.AsSpan(0, distinct);
+        Span<HostChunk> chunks = stackalloc HostChunk[MoeExpertOffload.DefaultStreamRowThreshold];
+        Span<int> indices = stackalloc int[MoeExpertOffload.DefaultStreamRowThreshold];
+        int next = 0, first = 0;
+        while (next < plan.Length)
         {
-            ExpertAssignment assignment = _offPlan[i];
-            if (assignment.Placement != ExpertPlacement.Cpu) continue;
-            int ex = assignment.Key.Expert;
-            ReadOnlySpan<int> indices = CollectionsMarshal.AsSpan(expertTokens[ex]);
-            ReadOnlySpan<float> weights = CollectionsMarshal.AsSpan(expertWeights[ex]);
-            for (int at = 0; at < assignment.Rows; at += MoeExpertOffload.DefaultStreamRowThreshold)
+            int count = NextHostBatch(plan, chunks, ref next, ref first);
+            if (count == 0) break;
+            int rows = 0;
+            foreach (HostChunk chunk in chunks[..count])
             {
-                int rows = Math.Min(MoeExpertOffload.DefaultStreamRowThreshold, assignment.Rows - at);
-                ReadOnlySpan<int> slice = indices.Slice(at, rows);
-                using Tensor input = new(new TensorShape(1, rows, _hidden), DType.F32);
-                using Tensor raw = new(new TensorShape(rows, _hidden), DType.F32);
-                backend.GatherRows(input, x, slice);
-                runner.Run(program, assignment.Key, input.AsReadOnlySpan<float>(), rows, raw.AsSpan<float>());
-                using Tensor result = NormExpertRows(backend, raw);
-                backend.ScatterAddRows(output, result, slice, weights.Slice(at, rows));
+                int ex = plan[chunk.Assignment].Key.Expert;
+                CollectionsMarshal.AsSpan(expertTokens[ex]).Slice(chunk.First, chunk.Rows).CopyTo(indices[rows..]);
+                rows += chunk.Rows;
             }
-            offload.Record(ExpertPlacement.Cpu, streamed: false, assignment.Rows);
+
+            // One device readback can repeat a token across experts. Scatter-add needs distinct destinations per call.
+            using Tensor input = new(new TensorShape(1, rows, _hidden), DType.F32);
+            backend.GatherRows(input, x, indices[..rows]);
+            ReadOnlySpan<float> gathered = input.AsReadOnlySpan<float>();
+            int at = 0;
+            foreach (HostChunk chunk in chunks[..count])
+            {
+                ExpertAssignment assignment = plan[chunk.Assignment];
+                ReadOnlySpan<float> weights = CollectionsMarshal.AsSpan(expertWeights[assignment.Key.Expert]);
+                using Tensor raw = new(new TensorShape(chunk.Rows, _hidden), DType.F32);
+                runner.Run(program, assignment.Key, gathered.Slice(at * _hidden, chunk.Rows * _hidden), chunk.Rows, raw.AsSpan<float>());
+                using Tensor result = NormExpertRows(backend, raw);
+                backend.ScatterAddRows(output, result, indices.Slice(at, chunk.Rows), weights.Slice(chunk.First, chunk.Rows));
+                if (chunk.First + chunk.Rows == assignment.Rows)
+                    offload.Record(ExpertPlacement.Cpu, streamed: false, assignment.Rows);
+                at += chunk.Rows;
+            }
         }
     }
 
+    /// <summary>Packs whole CPU runner calls into one bounded gather without changing their row counts or plan order.</summary>
+    internal static int NextHostBatch(ReadOnlySpan<ExpertAssignment> plan, Span<HostChunk> chunks, ref int next, ref int first)
+    {
+        const int limit = MoeExpertOffload.DefaultStreamRowThreshold;
+        int count = 0, remaining = limit;
+        while (next < plan.Length && remaining > 0 && count < chunks.Length)
+        {
+            ExpertAssignment assignment = plan[next];
+            if (assignment.Placement != ExpertPlacement.Cpu)
+            {
+                next++;
+                continue;
+            }
+            int rows = Math.Min(limit, assignment.Rows - first);
+            if (rows > remaining) break;
+            chunks[count++] = new HostChunk(next, first, rows);
+            remaining -= rows;
+            first += rows;
+            if (first == assignment.Rows)
+            {
+                next++;
+                first = 0;
+            }
+        }
+        return count;
+    }
 
     /// <summary>True when the routed stage can run entirely on <paramref name="backend"/>: the experts' quant type has an indexed GEMV, the routing is
     /// one the device router reproduces, and no host runtime or offload owns the experts.</summary>
@@ -2374,6 +2414,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         }
         return r;
     }
+
+    /// <summary>One CPU runner call over a contiguous range of an expert's routed rows.</summary>
+    internal readonly record struct HostChunk(int Assignment, int First, int Rows);
 }
 
 /// <summary>A device-routed MoE output before its combine: the per-slot expert rows, their routing weights and the optional shared-expert

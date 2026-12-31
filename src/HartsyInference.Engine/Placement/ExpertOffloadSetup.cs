@@ -141,8 +141,9 @@ public static class ExpertOffloadSetup
             }
             cancel.ThrowIfCancellationRequested();
             Logs.Info($"{logTag} Expert offload: {ByteFormat.GbF1(budgetBytes)} cache, seeded {cache.Stats.ResidentExperts} of {totalExperts} experts "
-                + $"across {layers.Count} layers; misses upload from up to {ByteFormat.GbF1(hostCopies)} of page-locked host copies"
-                + (hostCopies > 0 ? "." : " (none: every miss reads the mapped file)."));
+                + $"across {layers.Count} layers."
+                + (hostCopies > 0 ? $" Device uploads can reuse up to {MemoryReservation.Size(hostCopies)} of host copies."
+                    : " No separate host copies for device uploads."));
             return offload;
         }
         catch

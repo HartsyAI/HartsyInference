@@ -312,9 +312,9 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
             Console.WriteLine("The GPU uses shared RAM. The host peak includes device allocations.");
         if (plan.HostRequiredBytes is long bytes)
             Console.WriteLine($"Host peak: {Size(bytes)} during {plan.HostPeakPhase}, {Size(plan.HostAvailableBytes)} available");
-        if (plan.ExpertBudgetBytes > 0 || plan.ExpertHostBudgetBytes > 0)
+        if (plan.ExpertBudgetBytes > 0 || plan.ExpertHostBudgetBytes > 0 || plan.MappedRunHostBytes.HasValue)
         {
-            Console.WriteLine($"Expert cache: {Size(plan.ExpertBudgetBytes)} VRAM and {Size(plan.ExpertHostBudgetBytes)} RAM");
+            Console.WriteLine(DescribeExpertBudget(plan));
             if (plan.ExpertUploadBytes > 0)
                 Console.WriteLine($"Temporary expert uploads add {Size(plan.ExpertUploadBytes)} at peak");
             Console.WriteLine($"CPU experts: {plan.CpuExperts}, storage-backed: {plan.StorageBacked}");
@@ -328,6 +328,14 @@ public sealed class MemoryPlanCommand : Command<MemoryPlanCommand.Settings>
         }
         foreach (LlmStagePlan stage in plan.Stages ?? [])
             Console.WriteLine($"{stage.Device}: layers [{stage.StartLayer}, {stage.EndLayer})");
+    }
+
+    internal static string DescribeExpertBudget(TextPlacement plan)
+    {
+        string budget = $"Expert cache limits are {Size(plan.ExpertBudgetBytes)} in VRAM and {Size(plan.ExpertHostBudgetBytes)} for host copies.";
+        return plan.MappedRunHostBytes is long window
+            ? $"{budget} The host forecast includes {Size(window)} for mapped reads and scratch. The OS can reclaim file pages."
+            : budget;
     }
 
     internal static string DescribeCandidate(TextPlacementCandidate candidate)

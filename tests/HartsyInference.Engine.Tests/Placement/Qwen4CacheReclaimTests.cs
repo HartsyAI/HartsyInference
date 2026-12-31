@@ -38,11 +38,12 @@ public sealed class Qwen4CacheReclaimTests
             yield break;
         }
         TextPlacement plan = Loaded;
-        TextService.TrimIdleQwen4Pages(plan, MiB, Experts(), () => Window + MiB, default);
-        TextService.TrimIdleQwen4Pages(plan, MiB, Experts(), () => null, default);
-        TextService.TrimIdleQwen4Pages(plan, MiB, Experts(), () => 0, new CancellationToken(true));
+        MemoryPolicy policy = new() { RamReserve = "1MiB" };
+        TextService.TrimIdleQwen4Pages(plan, policy, Experts(), [], () => Window + MiB, default);
+        TextService.TrimIdleQwen4Pages(plan, policy, Experts(), [], () => null, default);
+        TextService.TrimIdleQwen4Pages(plan, policy, Experts(), [], () => 0, new CancellationToken(true));
         Assert.Equal(0, enumerations);
-        TextService.TrimIdleQwen4Pages(plan, MiB, Experts(), () => Window, default);
+        TextService.TrimIdleQwen4Pages(plan, policy, Experts(), [], () => Window, default);
         Assert.Equal(1, enumerations);
         Assert.Equal(Loaded.ExpertBudgetBytes, plan.ExpertBudgetBytes);
         Assert.False(TextService.CheckQwen4Window(plan, Window, MiB, windows: false).Feasible);
@@ -60,7 +61,8 @@ public sealed class Qwen4CacheReclaimTests
         const long reserve = 512 * MiB, physical = Window + reserve + 32 * MiB;
         long? Probe() => physical;
         TextPlacement plan = Loaded;
-        TextService.TrimIdleQwen4Pages(plan, reserve, Experts(), Probe, default);
+        MemoryPolicy policy = new() { RamReserve = "512MiB" };
+        TextService.TrimIdleQwen4Pages(plan, policy, Experts(), [], Probe, default);
         Assert.Equal(0, scans);
         using (MemoryReservation other = MemoryReservation.Acquire([new("host", 319 * MiB, physical)]))
         {
@@ -70,7 +72,7 @@ public sealed class Qwen4CacheReclaimTests
                 MemoryReservation.Available("host", room), reserve, windows: false);
             Assert.False(Check(physical).Feasible);
             Assert.Equal(0, scans);
-            TextService.TrimIdleQwen4Pages(plan, reserve, Experts(), Probe, default);
+            TextService.TrimIdleQwen4Pages(plan, policy, Experts(), [], Probe, default);
             Assert.Equal(1, scans);
             Assert.False(Check(physical).Feasible);
             Assert.False(Check(physical + 287 * MiB - 1).Feasible);
@@ -90,13 +92,13 @@ public sealed class Qwen4CacheReclaimTests
             throw new IOException("Host telemetry unavailable");
         }
         TextPlacement plan = Loaded;
-        TextService.TrimIdleQwen4Pages(plan with { Qwen4MappedRun = null }, 0, [], Probe, default);
-        TextService.TrimIdleQwen4Pages(plan with { Devices = ["cuda:0", "cuda:1"] }, 0, [], Probe, default);
-        TextService.TrimIdleQwen4Pages(plan with { Devices = ["vulkan:0"] }, 0, [], Probe, default);
-        TextService.TrimIdleQwen4Pages(plan with { ExpertHostBudgetBytes = MiB }, 0, [], Probe, default);
-        TextService.TrimIdleQwen4Pages(plan with { CpuExperts = false }, 0, [], Probe, default);
+        TextService.TrimIdleQwen4Pages(plan with { Qwen4MappedRun = null }, null, [], [], Probe, default);
+        TextService.TrimIdleQwen4Pages(plan with { Devices = ["cuda:0", "cuda:1"] }, null, [], [], Probe, default);
+        TextService.TrimIdleQwen4Pages(plan with { Devices = ["vulkan:0"] }, null, [], [], Probe, default);
+        TextService.TrimIdleQwen4Pages(plan with { ExpertHostBudgetBytes = MiB }, null, [], [], Probe, default);
+        TextService.TrimIdleQwen4Pages(plan with { CpuExperts = false }, null, [], [], Probe, default);
         Assert.Equal(0, probes);
-        TextService.TrimIdleQwen4Pages(plan, 0, [], Probe, default);
+        TextService.TrimIdleQwen4Pages(plan, null, [], [], Probe, default);
         Assert.Equal(1, probes);
     }
 
