@@ -240,3 +240,32 @@ test('occupancy is a complete signed output volume, every logit must be finite a
   voxels.fill(0);
   assert.throws(run, /signed/);
 });
+
+test('MAGI-2 binds both modalities, all frames, repeated tail and the independent prediction', t => {
+  const config = {width: 16, height: 16, frames: 6, fps: 25, rateHz: 44100, steps: 1, seed: 42};
+  const outputs = candidate => {
+    const rgb = Buffer.alloc(16 * 16 * 3 * 6, 10);
+    rgb[0] = 2;
+    const pcm = Buffer.alloc(10584 * 8);
+    pcm.writeFloatLE(0.2);
+    pcm.writeFloatLE(-0.1, 4);
+    const reference = Buffer.alloc(192 * 4);
+    reference.writeFloatLE(1, 64 * 4);
+    reference.writeFloatLE(1, 128 * 4);
+    const prediction = Buffer.from(reference);
+    if (candidate) prediction.writeFloatLE(1.01, 64 * 4);
+    return {'frames.rgb': rgb, 'stereo.f32': pcm, 'pytorch.f32': reference, 'prediction.f32': prediction};
+  };
+  const run = (alter, policy = 'magi2-reference') => capture(t, policy, 'frames.rgb', outputs, alter, config);
+  run();
+  run(undefined, 'magi2-av');
+  assert.throws(() => run(f => { f['frames.rgb'][777]++; }), /differs/);
+  assert.throws(() => run(f => { f['frames.rgb'][4607]++; }), /tail/);
+  assert.throws(() => run(f => f['stereo.f32'].writeFloatLE(0.3), 'magi2-av'), /repeatable/);
+  assert.throws(() => run(f => f['stereo.f32'].writeFloatLE(NaN, 4)), /stereo/);
+  assert.throws(() => run(f => { f['stereo.f32'] = f['stereo.f32'].subarray(8); }), /duration/);
+  for (const row of [64, 128])
+    assert.throws(() => run(f => f['prediction.f32'].writeFloatLE(1.1, row * 4)), /PyTorch/);
+  assert.throws(() => run(f => f['prediction.f32'].writeFloatLE(1.02, 64 * 4)), /repeatable/);
+  assert.throws(() => run(f => f['prediction.f32'].writeFloatLE(0.1, 112 * 4)), /padding/);
+});

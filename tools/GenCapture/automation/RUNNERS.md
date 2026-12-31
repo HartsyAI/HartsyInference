@@ -173,3 +173,23 @@ the CUDA backend's device-to-host synchronization counter before and after each
 turn. For every pair the candidate must reduce cold readbacks and must not
 increase warm readbacks. Review the traces separately for latency and peak
 memory changes.
+
+## MAGI-2 video and audio
+
+Use `magi2-av` for matched text-to-video requests. Require `frames.rgb` (all RGB24 frames,
+including the repeated final frame) and hash `stereo.f32` (interleaved little-endian PCM).
+Set integer width, height, frames, fps (25), rateHz (44100), seed and steps in generation.
+Use complete groups of four after the two boundary frames, at least six frames total.
+Hash the complete model set, prompt and generation options. Compare every frame and both
+audio channels exactly across two alternating pairs on CUDA.
+
+For initial integration where main lacks the transformer, use `magi2-reference` with
+the same decoded checks on fixed real latents through both builds' shared Wan and Oobleck
+implementations. Retain the identical runner with any missing decoder adapters identified
+in the proof. In addition hash `pytorch.f32` and `prediction.f32`, each three rows of 64
+little-endian floats. The baseline replays the independent PyTorch prediction. The candidate
+runs the native transformer on the same inputs. Bind the checkpoint, trace generator, inputs
+and reference hashes before running. Require zero text and padding, per-modality relative L2
+at most 5% and maximum absolute error at most 0.25, and repeatable candidate predictions.
+Inspect the retained layer comparisons and real service output separately. This policy
+cannot establish end-to-end equivalence with upstream or replace subsequent service comparisons.
