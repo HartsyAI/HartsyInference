@@ -135,8 +135,10 @@ internal sealed class Inkling2Attention
                 return;
         }
         long work = 2L * rows * c.QueryWidth * columns;
-        int workers = rows < 8 || work < 2 * CpuParallel.MinWorkForParallel ? 1
-            : (int)Math.Min(Math.Min(rows, CpuParallel.MaxThreads), work / CpuParallel.MinWorkForParallel);
+        // Decode has one row. Split long histories by whole K/V heads so related queries stay together.
+        int partitions = rows == 1 && columns >= 256 ? Math.Min(4, c.KvHeads) : rows >= 8 ? rows : 1;
+        int workers = partitions == 1 || work < 2 * CpuParallel.MinWorkForParallel ? 1
+            : (int)Math.Min(Math.Min(partitions, CpuParallel.MaxThreads), work / CpuParallel.MinWorkForParallel);
         using Tensor scratch = new(new TensorShape(workers, columns), DType.F32);
         if (workers == 1)
         {
@@ -155,7 +157,7 @@ internal sealed class Inkling2Attention
     }
 
     private void AttendRows(Inkling2Sequence.Visit state, int start, Tensor q, Tensor rel, Tensor sinks, Tensor gate,
-        Tensor output, Span<float> scores, int firstRow, int rowStep, CancellationToken cancel)
+        Tensor output, Span<float> scores, int worker, int workers, CancellationToken cancel)
     {
         Inkling2Config c = _cfg;
         int rows = (int)q.Shape[0], d = c.HeadDim, r = c.RelativeDim;
@@ -165,11 +167,13 @@ internal sealed class Inkling2Attention
         ReadOnlySpan<float> queries = q.AsReadOnlySpan<float>(), relatives = rel.AsReadOnlySpan<float>();
         Span<float> results = output.AsSpan<float>();
         ReadOnlySpan<float> bias = _bias.AsReadOnlySpan<float>(), sink = sinks.AsReadOnlySpan<float>(), gates = gate.AsReadOnlySpan<float>();
-        for (int row = firstRow; row < rows; row += rowStep)
+        int firstHead = rows == 1 ? (int)((long)worker * c.KvHeads / workers) * groupSize : 0;
+        int endHead = rows == 1 ? (int)((long)(worker + 1) * c.KvHeads / workers) * groupSize : c.NumHeads;
+        for (int row = rows == 1 ? 0 : worker; row < rows; row += workers)
         {
             cancel.ThrowIfCancellationRequested();
             int position = start + row, first = _local ? Math.Max(0, position + 1 - c.Window) : 0;
-            for (int head = 0; head < c.NumHeads; head++)
+            for (int head = firstHead; head < endHead; head++)
             {
                 int index = row * c.NumHeads + head;
                 int channel = head / groupSize * d;

@@ -7,7 +7,7 @@ using HartsyInference.Tests.Shared;
 
 namespace HartsyInference.LLM.Tests.Parity;
 
-/// <summary>Check the fused CUDA distance bias, sink and gated value sum against the host computation.</summary>
+/// <summary>Check grouped decode and fused CUDA prefill against the host attention computation.</summary>
 public sealed class RelativePrefillParityTests
 {
     [CudaDeviceFact]
@@ -33,9 +33,19 @@ public sealed class RelativePrefillParityTests
         Compare(cpu, cuda, local: false, prefix: 8191, fallback: false);
     }
 
-    private static void Compare(CpuBackend cpu, CudaBackend cuda, bool local, int prefix, bool fallback)
+    [Theory]
+    [InlineData(false, 512)]
+    [InlineData(true, 2107)]
+    public void LongDecodeHeadGroupsMatchSerialAttentionBitForBit(bool local, int prefix)
     {
-        const int rows = 65, heads = 24, d = 128, r = 16;
+        using CpuBackend cpu = new();
+        Compare(cpu, null, local, prefix, fallback: false);
+    }
+
+    private static void Compare(CpuBackend cpu, CudaBackend? cuda, bool local, int prefix, bool fallback)
+    {
+        const int heads = 24, d = 128, r = 16;
+        int rows = cuda is null ? 2 : 65;
         Inkling2Config config = new()
         {
             HiddenSize = 1, HeadDim = d, NumHeads = heads, KvHeads = 8, RelativeDim = r, Sliding = [local],
@@ -85,9 +95,26 @@ public sealed class RelativePrefillParityTests
             using Tensor v = Matrix(rows, kvWidth);
             using Tensor sinks = Matrix(rows, heads);
             using Tensor gates = Matrix(rows, qWidth);
+            using Tensor expected = new(q.Shape, DType.F32);
+            if (cuda is null)
+            {
+                // A two-row call uses the serial path. Its first query cannot see the second token.
+                using Tensor oneQ = new(new TensorShape(1, qWidth), DType.F32);
+                using Tensor oneRel = new(new TensorShape(1, heads * r), DType.F32);
+                q.AsReadOnlySpan<float>()[..qWidth].CopyTo(oneQ.AsSpan<float>());
+                rel.AsReadOnlySpan<float>()[..(heads * r)].CopyTo(oneRel.AsSpan<float>());
+                using Tensor oneK = k.SliceRows(0, 1);
+                using Tensor oneV = v.SliceRows(0, 1);
+                using Tensor oneSink = sinks.SliceRows(0, 1);
+                using Tensor oneGate = gates.SliceRows(0, 1);
+                using Tensor decoded = new(oneQ.Shape, DType.F32);
+                attention.Attend(cpu, state, prefix, q, k, v, rel, sinks, gates, expected, default);
+                attention.Attend(cpu, state, prefix, oneQ, oneK, oneV, oneRel, oneSink, oneGate, decoded, default);
+                Assert.True(expected.AsReadOnlySpan<int>()[..qWidth].SequenceEqual(decoded.AsReadOnlySpan<int>()));
+                return;
+            }
             using Tensor residentQ = ProjectionOps.MakeResident(cuda, q);
             using Tensor residentRel = ProjectionOps.MakeResident(cuda, rel);
-            using Tensor expected = new(q.Shape, DType.F32);
             using Tensor actual = new(q.Shape, DType.F32);
             Assert.True(GpuTransferHelper.HasCachedActivation(residentQ));
             Assert.True(GpuTransferHelper.HasCachedActivation(residentRel));
