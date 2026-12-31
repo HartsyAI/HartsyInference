@@ -8,6 +8,20 @@ namespace HartsyInference.Audio.Tests.Music;
 public sealed class GroovaMusicAcousticsTests
 {
     [Fact]
+    public void EvictIdleVocoderBeforeReleasingOnlyEnoughLanguageWeights()
+    {
+        using Tensor idle = new(new TensorShape(8), DType.F32);
+        using Tensor small = new(new TensorShape(4), DType.F32);
+        using Tensor large = new(new TensorShape(32), DType.F16);
+        Tensor[] language = [small, large];
+
+        Assert.Equal([idle], GroovaMusicAcoustics.SelectEvictions([idle], language, 32));
+        Assert.Equal([idle, large], GroovaMusicAcoustics.SelectEvictions([idle], language, 96));
+        Assert.Equal([idle, large, small], GroovaMusicAcoustics.SelectEvictions([idle], language, 97));
+        Assert.Empty(GroovaMusicAcoustics.SelectEvictions([], [], 16));
+    }
+
+    [Fact]
     public void PatchAndFeedbackMatchIndependentDoublePrecisionCalculation()
     {
         Dictionary<string, Tensor> weights = new();

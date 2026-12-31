@@ -63,9 +63,9 @@ internal static class GroovaMusicModel
         try
         {
             Dictionary<string, Tensor> weights = Open(parts, path, decoder: false, cancel);
-            GroovaMusicProducer producer = parts.Add(new GroovaMusicProducer(weights, mean, std));
             Dictionary<string, Tensor> codec = Open(parts, decoderPath, decoder: true, cancel);
             GroovaMusicDecoder decoder = parts.Add(new GroovaMusicDecoder(codec));
+            GroovaMusicProducer producer = parts.Add(new GroovaMusicProducer(weights, mean, std) { VocoderWeights = decoder.Weights });
 
             MusicAudio Synth(IBackend backend, MusicRequest request, StagedProgress? progress, CancellationToken ct)
             {

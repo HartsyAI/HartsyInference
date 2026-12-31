@@ -206,6 +206,14 @@ The original took 141.5 s and stopped at 120.32 s. Neither file had a silent sec
 22 full-scale samples versus six originally. Precision changes can alter later patches and stopping time.
 Listening quality and numerical parity with upstream remain unverified.
 
+On a Windows RTX 3060 with 12 GB, eight warm requests in one process alternated the two placement
+policies in order A A B B B A A B. The previous policy evicted all resident language weights on a
+partial flow preload. The revised policy releases idle vocoder weights first and evicts language
+projections to cover the remaining shortfall. Median time for 2 s at 40 steps and seed 123 fell from
+12.03 s to 8.18 s. All float32 stereo buffers matched the previous optimized output byte for byte.
+Separate profiles with graph replay disabled showed prefill falling from 1.58 s to 0.24 s and
+residual LM feedback from 2.25 s to 0.98 s. Windows memory pressure still affects repeat times.
+
 ### ACE Music V1 Flash
 
 `hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"`

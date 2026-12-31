@@ -37,6 +37,9 @@ public sealed class GroovaMusicDecoder : IDisposable
         }
     }
 
+    /// <summary>Weights that can leave the device while producing latent patches.</summary>
+    internal IEnumerable<Tensor> Weights => _vocoder.Weights;
+
     /// <summary>Decodes F32 [frames, 64] to two channels in [-1, 1], retaining 1920 samples per frame.</summary>
     public (float[] Left, float[] Right) Decode(IBackend backend, Tensor latents, CancellationToken cancel)
     {

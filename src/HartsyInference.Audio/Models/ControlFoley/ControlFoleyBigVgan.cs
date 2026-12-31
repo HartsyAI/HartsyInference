@@ -44,6 +44,10 @@ public sealed class ControlFoleyBigVgan : IDisposable
     /// <summary>Samples produced per mel frame.</summary>
     public int HopLength => _cfg.HopLength;
 
+    /// <summary>Enumerates fused convolution weights and residual blocks for device cache management.</summary>
+    internal IEnumerable<Tensor> Weights => _owned.Concat(_resblocks.SelectMany(stage => stage)
+        .SelectMany(block => block.EnumerateWeights()));
+
     /// <summary>Loads the released generator keys (<c>conv_pre</c>, <c>ups.i.0</c>, <c>resblocks.n</c>, <c>activation_post</c>,
     /// <c>conv_post</c>), with weight norm either fused or still split into <c>weight_g</c>/<c>weight_v</c>.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix = "")

@@ -58,7 +58,7 @@ internal sealed class GroovaMusicAcoustics : IDisposable
     }
 
     // The velocity estimator runs at every flow step. Reserve its weights before the much less frequent LM.
-    internal void Prepare(IEnumerable<Tensor> languageWeights)
+    internal void Prepare(IEnumerable<Tensor> vocoderWeights, IEnumerable<Tensor> languageWeights)
     {
         if (!_half) return;
         _resident = _weights.Where(pair => pair.Key.StartsWith(Estimator, StringComparison.Ordinal))
@@ -70,17 +70,38 @@ internal sealed class GroovaMusicAcoustics : IDisposable
         // Prefer weights used on every solver step over LM weights used once per patch.
         if (!_resident.All(_backend.IsWeightResident))
         {
-            Tensor[] cached = languageWeights.Where(_backend.IsWeightResident).ToArray();
-            if (cached.Length > 0)
+            Tensor[] missing = _resident.Where(t => !_backend.IsWeightResident(t)).ToArray();
+            long headroom = OperatingSystem.IsWindows() ? EngineKnobs.PreloadHeadroomMb.Value << 20 : 0;
+            long needed = missing.Sum(Bytes) + Math.Max(0, headroom - _backend.GetDeviceMemoryUsage().FreeBytes);
+            List<Tensor> release = SelectEvictions(vocoderWeights.Where(_backend.IsWeightResident),
+                languageWeights.Where(_backend.IsWeightResident), needed);
+            if (release.Count > 0)
             {
-                _backend.FreeWeights(cached);
+                _backend.FreeWeights(release);
                 _backend.TrimMemoryPool();
-                _backend.PreloadWeights(_resident.Where(t => !_backend.IsWeightResident(t)).ToArray());
+                _backend.PreloadWeights(missing);
             }
         }
         // Stage profiling synchronizes inside attention. A streamed layer also cannot be replayed safely.
         _capture = !StageProfiler.Enabled && !EngineKnobs.Profile.Value && EngineKnobs.DitGraphDefaultOn.Value
             && _resident.All(_backend.IsWeightResident);
+    }
+
+    private static long Bytes(Tensor tensor) => Tensor.ComputeByteSize(tensor.Shape, tensor.DType);
+
+    /// <summary>Release idle vocoder weights before displacing any active language projections.</summary>
+    internal static List<Tensor> SelectEvictions(IEnumerable<Tensor> vocoder, IEnumerable<Tensor> language, long needed)
+    {
+        List<Tensor> release = vocoder.ToList();
+        needed -= release.Sum(Bytes);
+        if (needed <= 0) return release;
+        foreach (Tensor weight in language.OrderByDescending(Bytes))
+        {
+            release.Add(weight);
+            needed -= Bytes(weight);
+            if (needed <= 0) break;
+        }
+        return release;
     }
 
     private void Estimate(CancellationToken cancel)
