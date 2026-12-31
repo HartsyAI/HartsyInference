@@ -73,6 +73,31 @@ one decoded projection ahead. Those budgets exclude activations and codec scratc
 Keep the MAGI gate on both paths because the regular packed host runner does not implement
 the shifted linear term and the 1.702 sigmoid slope.
 
+## Experimental joint generation
+
+For local noncommercial text-to-video tests, call `engine.Video.GenerateMagi2Async` on a CUDA
+engine with a `Magi2Request`. Supply local paths to the W4A8 transformer, a Qwen3.5-27B GGUF,
+Wan2.2_VAE.pth, ear_vae_44k.pyt and audio_latent_stats.safetensors. Width and height are
+multiples of 16. Duration rounds up to a complete group of Wan frames plus the repeated tail at
+25 fps. The request defaults to 16 steps. The usual `VideoGenerationResult` carries both media
+streams. See [the integration tests](../../tests/HartsyInference.Engine.Tests/Parity/Magi2GenerationTests.cs)
+and [measured limits](../Checklists/Parity/Video.md#magi-2-joint-sampling).
+
+The encoder releases its weights before the CUDA transformer runs. Expert caches are released
+before the streaming Wan 2.2 decoder runs on CUDA with the shared VAE precision setting.
+The CPU handles scheduling, packed weight decode and EAR audio. With no expert caches the transformer
+streams expert projections to CUDA. With RAM and VRAM caches, each routing head fills
+available slots in descending order of routed rows, subject to the shared per-layer cap.
+Cold experts stream to CUDA at the offload row threshold. Smaller misses and host-only
+residents run on CPU. With RAM alone, all expert computation stays on CPU. Set `MemoryPolicy.ExpertCacheRam` and
+`ExpertCacheVram` for decoded BF16 experts. Both default to zero. A GPU slot needs a matching
+RAM slot. For example 12 MiB RAM and 6 MiB VRAM hold two host experts and one device expert.
+Reused experts can hit CUDA on subsequent passes. Set `Prefetch` to `off` to disable speculative
+admissions and the extra projection read. These settings bound the expert caches only.
+
+The engine entry point takes explicit files. Catalog discovery, CLI, HTTP, SwarmUI, reference
+conditioning, 12.5 fps and Turbo-VAED remain outside this path.
+
 ## Integration and evidence needed
 
 Use the engine video planner for ordered image, video and audio groups and first-frame conditioning.
@@ -85,4 +110,4 @@ The [pipeline](https://github.com/SandAI-org/MAGI-2/blob/7d76568cc97cae2c9788b41
 uses 16 steps without CFG, shifts 7 (video) and 3 (audio), 540p or 720p, Turbo-VAED or Wan decoding
 and stereo 44.1 kHz ear-VAE. At 25 fps duplicate the last decoded frame once. At 12.5 fps keep the
 decoded frame count. Ten seconds gives 249+1 or 125 frames respectively. Check timestamps and audio
-length through SwarmUI before comparing CLI and API output. Full media generation remains unverified.
+length through SwarmUI before comparing CLI and API output. Full-resolution quality remains unverified.
