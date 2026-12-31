@@ -30,9 +30,11 @@ extern "C" __global__ void dequant_iq4_nl_to_f16(
     }
 }
 
-// One warp per output row. Keep the signed codebook in lanes 0..15 so the inner
-// loop avoids divergent constant-memory reads. Each lane owns one input element.
-extern "C" __global__ void mul_mat_vec_iq4_nl_f32(
+// One warp per weight row. Keep the signed codebook in lanes 0..15 so the inner
+// loop avoids divergent constant-memory reads. Reuse each decoded value across
+// the routed tokens without changing any one token's F32 accumulation order.
+template<int Rows, int Unroll>
+__device__ __forceinline__ void iq4_nl_rows(
     float* __restrict__ output,
     const float* __restrict__ input,
     const unsigned char* __restrict__ weight,
@@ -42,25 +44,54 @@ extern "C" __global__ void mul_mat_vec_iq4_nl_f32(
     const int lane = threadIdx.x;
     const int n = blockIdx.x * blockDim.y + threadIdx.y;
     const int m = blockIdx.y;
-    if (n >= N || m >= M) return;
+    if (n >= N || m + Rows > M) return;
 
     const int blocks = K / BLOCK_ELEMS;
     const unsigned char* row = weight + (size_t)n * blocks * BLOCK_BYTES;
     const float* x = input + (size_t)m * K;
     const int code = kvalues_iq4nl[lane & 15];
     const int shift = (lane >> 4) * 4;
-    float sum = 0.0f;
-    #pragma unroll 4
+    float sum[Rows] = {};
+    #pragma unroll Unroll
     for (int b = 0; b < blocks; ++b) {
         const unsigned char* block = row + (size_t)b * BLOCK_BYTES;
         const float scale = __half2float(*(const __half*)block);
         const int index = (block[2 + (lane & 15)] >> shift) & 15;
         const int value = __shfl_sync(0xffffffffu, code, index);
-        sum += scale * (float)value * x[b * BLOCK_ELEMS + lane];
+        const float w = scale * (float)value;
+        #pragma unroll
+        for (int i = 0; i < Rows; ++i)
+            sum[i] += w * x[(size_t)i * K + b * BLOCK_ELEMS + lane];
     }
     #pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1)
-        sum += __shfl_down_sync(0xffffffffu, sum, offset);
-    if (lane == 0)
-        output[(size_t)m * N + n] = bias ? sum + bias[n] : sum;
+    for (int i = 0; i < Rows; ++i) {
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1)
+            sum[i] += __shfl_down_sync(0xffffffffu, sum[i], offset);
+        if (lane == 0)
+            output[(size_t)(m + i) * N + n] = bias ? sum[i] + bias[n] : sum[i];
+    }
+}
+
+// Keep a separate entry for decode so the batch's register footprint never limits it.
+extern "C" __global__ void mul_mat_vec_iq4_nl_f32(
+    float* output, const float* input, const unsigned char* weight, const float* bias, int N, int K, int M)
+{
+    iq4_nl_rows<1, 4>(output, input, weight, bias, N, K, M);
+}
+
+// Launch a single grid.y slice. M is uniform across the grid and each specialization
+// keeps exactly M accumulators in registers without a row mask in the inner loop.
+extern "C" __global__ void mul_mat_vec_iq4_nl_f32_mb(
+    float* output, const float* input, const unsigned char* weight, const float* bias, int N, int K, int M)
+{
+    switch (M) {
+        case 2: iq4_nl_rows<2, 2>(output, input, weight, bias, N, K, M); break;
+        case 3: iq4_nl_rows<3, 2>(output, input, weight, bias, N, K, M); break;
+        case 4: iq4_nl_rows<4, 2>(output, input, weight, bias, N, K, M); break;
+        case 5: iq4_nl_rows<5, 2>(output, input, weight, bias, N, K, M); break;
+        case 6: iq4_nl_rows<6, 2>(output, input, weight, bias, N, K, M); break;
+        case 7: iq4_nl_rows<7, 2>(output, input, weight, bias, N, K, M); break;
+        case 8: iq4_nl_rows<8, 2>(output, input, weight, bias, N, K, M); break;
+    }
 }

@@ -2614,10 +2614,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             // on offset pointers; the quantized ones go to the general GEMM.
             if (!rowRange && m <= 8 && input.DType == DType.F32 && output.DType == DType.F32)
             {
-                if (m == 1 && weight.DType == DType.IQ4_NL && k % 32 == 0 && weight.Fp8ScaleFactor == 1f
+                if (m >= 1 && weight.DType == DType.IQ4_NL && k % 32 == 0 && weight.Fp8ScaleFactor == 1f
                     && (bias is null || bias.DType == DType.F32) && !fuseGelu && preGate is null)
                 {
-                    _kernels!.LaunchMulMatVecIQ4NlF32(pOutput, pInput, pWeight, pBias, n, k, _stream.Handle);
+                    _kernels!.LaunchMulMatVecIQ4NlF32(pOutput, pInput, pWeight, pBias, n, k, m, _stream.Handle);
                     GpuTransferHelper.CacheActivation(output, pOutput, outBytes);
                     cachedOutput = true;
                     return;
