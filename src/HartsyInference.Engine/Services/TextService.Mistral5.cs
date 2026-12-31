@@ -172,6 +172,8 @@ public sealed partial class TextService
         long pixels = (long)image.Width * image.Height;
         if (pixels > int.MaxValue / 3 || image.Rgb is null || image.Rgb.Length != pixels * 3)
             throw new ArgumentException("Mistral 5 requires an RGB24 buffer that matches the image dimensions.", nameof(request));
+        if (request.ForcedTokenIds is not null || request.ReturnTokenScores)
+            throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
         return image;
     }
 

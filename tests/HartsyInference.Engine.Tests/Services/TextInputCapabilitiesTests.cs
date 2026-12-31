@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Placement;
@@ -103,6 +104,28 @@ public sealed class TextInputCapabilitiesTests : IDisposable
         ArgumentException error = await Assert.ThrowsAsync<ArgumentException>(() => engine.Text.GenerateAsync(spec, request));
         Assert.Contains("RGB24", error.Message);
         Assert.Equal("request", error.ParamName);
+        Assert.Empty(engine.Text.LoadedResidency);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NativeMistral5RejectsImageScoringBeforeLoading(bool force)
+    {
+        string path = WriteMistral5VisionCheckpoint(indexed: false, complete: true);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, LocalPath = path, Modality = Modality.Text };
+        ImageData image = new() { Width = 2, Height = 2, Rgb = new byte[12] };
+        TextRequest request = new()
+        {
+            Device = "cpu",
+            Messages = [new TextMessage { Role = TextRole.User, Content = "Describe the image.", Images = [image] }],
+            ForcedTokenIds = force ? [1] : null,
+            ReturnTokenScores = !force,
+        };
+
+        HartsyInferenceException error = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Contains("text-only", error.Message);
         Assert.Empty(engine.Text.LoadedResidency);
     }
 
