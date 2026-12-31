@@ -3,9 +3,13 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.580
+
+- Run Inkling 2 Mini GGUF and safetensors checkpoints with text and image inputs, reasoning effort, tools and configurable loop counts.
+
 ## alpha.579
 
-- Add Inkling 2 Mini text and image generation from mainline GGUF and official safetensors, with reasoning effort, tools and variable-loop checkpoints.
+- Add local GroovaMusic Producer inference for noncommercial academic research with user-supplied weights.
 
 ## alpha.578
 
