@@ -63,6 +63,8 @@ The eager executor uses one backend for projections and routed experts. Host cod
 and mixes residuals. CUDA can stage the active K/V rows for F32 distance-biased attention during prefill
 with at least 64 new queries, 256 available positions and at most 32768 staged rows. Shorter calls, wider
 histories and insufficient VRAM use host attention. Expert weights stay mapped and are decoded on demand.
+For mapped GGUF banks, CUDA can pipeline transfers through up to three pinned host buffers of at most
+6 MiB each. CPU execution on AVX2/FMA machines reads unit-scale IQ4_NL experts directly.
 Plan for host memory and data transfers even when using GPU projections. There is no tensor parallel,
 layer split, graph capture or continuous batching for this decoder. Long contexts allocate K/V pages as needed.
 The advertised 1048576-token limit is the checkpoint setting. At three passes the eight full-attention visits alone

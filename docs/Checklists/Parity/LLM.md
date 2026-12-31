@@ -196,11 +196,17 @@ Vulkan, batched requests and reads over 16,384 tokens.
   tool result. The copy answers agreed, but completion lengths differed (101 and 109 tokens).
 - In an isolated SwarmUI 0.9.8.4 with LLMAssistant 2.0.0-alpha.2 and the .NET 8 build, the chat
   WebSocket returned `HELLO` without reasoning when disabled, streamed reasoning and `221` for 17 × 13,
-  and answered `red, blue` for the two halves of an uploaded image.
+  and answered `red, blue` for the two halves of an uploaded image. With separate green and red uploads,
+  the first response used hexadecimal color names (`#00FF00, #FF0000`) and missed a word-only assertion.
+  With the 16 local tools offered, the model called `swarm_docs` once and returned `Basic Usage.md` after
+  receiving the result. This two-round test took 2,027 seconds before CUDA attention acceleration.
+- With the [Unsloth Q8_0 draft](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/8078d149286eec7193795413b9e0643da6d11fa1/dspark-Inkling-2-Mini-Q8_0.gguf),
+  two speculative runs matched the same 16 greedy llama.cpp token IDs for a 32-token counting prompt.
+  The draft was slower than ordinary generation for that prompt.
 - `Inkling2QuantFileTests` checks packed down projections through GGUF loading, prefill and cached
-  decode against their F32 expansion for all 26 registered codecs. These are synthetic files. Other
-  publisher quants, full native weights, the optional DSpark checkpoint and the maximum context
-  have no full-scale generation evidence here.
+  decode against their F32 expansion for all 26 registered codecs. The CUDA run included mixed
+  Q4_K/Q4_1 layers. The largest absolute error across these synthetic files was 0.005612.
+  Other full-size publisher quants, native weights and the maximum context remain untested.
   Set `HARTSY_INKLING2_WEIGHTS` to the full GGUF or native directory for the guarded CPU prefill and decode test.
 
 ## Nemotron Dory looped decoder
