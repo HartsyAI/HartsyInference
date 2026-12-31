@@ -193,3 +193,47 @@ and reference hashes before running. Require zero text and padding, per-modality
 at most 5% and maximum absolute error at most 0.25, and repeatable candidate predictions.
 Inspect the retained layer comparisons and real service output separately. This policy
 cannot establish end-to-end equivalence with upstream or replace subsequent service comparisons.
+
+## DeFormer stereo separation
+
+Use `deformer-stereo` and require `stems.f32`. Record separate plans for
+`deformer_s` and `deformer_m`. Pin the actual local checkpoint from
+`DeFormerPipeline.Release` and the same four-second stereo mixture before running.
+Keep checkpoints and all audio private. Use the same CUDA device, disable CPU fallback
+and verify the execution backend in each retained trace. Record the tested Audio assembly
+and retain the backend build and kernel inventory in the proof.
+
+`config.json` includes the following generation settings. Substitute the other variant
+for the second workload.
+
+```json
+{
+  "variant": "deformer_s",
+  "frames": 176400,
+  "rateHz": 44100,
+  "channels": 2,
+  "overlap": 0.5,
+  "layout": "source-channel-sample-f32le",
+  "cpuFallback": "off",
+  "sources": ["drums", "bass", "vocals", "piano", "ac_guitar", "e_guitar", "wind", "pitched_perc", "keys", "sitar", "sfx", "strings"]
+}
+```
+
+Each fresh process calls `FxService.SeparateLocal` twice on the same engine and input.
+Hash the original `input.f32` as `inputsSha256`. Store one complete left channel then
+one right channel as little-endian floats. Write `cold.f32` and the warm `stems.f32`
+as those two channels for each of the twelve sources in order, before WAV encoding.
+Hash all three buffers and `events.json` under `fileHashes` alongside the common files.
+
+Record the full tested `revision`, `variant`, actual `backend` including device index,
+`cpuFallback` (false), and positive non-overlapping `setupMs`, `coldMs` and `warmMs`
+in `events.json`. Also record `inputsSha256`, `modelSha256`, `binarySha256`, `coldSha256`
+and `warmSha256` in that file as measured by the runner. Include those intervals in
+total process wall time. Label device-wide
+GPU peaks as such in the proof. Choose an input with distinct left and right channels.
+All 24 output channels must be distinct, finite and contain at least one nonzero sample
+each. Cold and warm bytes must agree exactly within each
+process, between builds and across repeats. Inspect the real separated stems and timings
+before review. Submit the S and M receipts together as a compact JSON array. They must
+share the same input, indexed device, runner source and per-revision binaries. This
+workload does not cover overlap joins or agreement with an upstream implementation.

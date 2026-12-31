@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import path from 'node:path';
 import {runnerSummary} from './runner.mjs';
 import {mappedTurns} from './mapped-qwen4.mjs';
+import {deformerCapture} from './deformer.mjs';
 import {hash, positive, requireValue} from './validation.mjs';
 
 function cancellation(bytes, commit, d, values) {
@@ -86,14 +87,17 @@ function captureRunner(directory, policy, required) {
     && config.generation && typeof config.generation === 'object' && !Array.isArray(config.generation)
     && Object.keys(config.generation).length > 0, 'runner configuration');
   const traceSha256 = hash(read('trace.log'));
-  requireValue(['frames.rgb', 'control.rgb', 'original.rgb', 'transcript.json', 'reply.json', 'turns.json', 'occupancy.f32'].includes(required),
+  requireValue(['frames.rgb', 'control.rgb', 'original.rgb', 'transcript.json', 'reply.json', 'turns.json', 'occupancy.f32', 'stems.f32'].includes(required),
     'runner output');
   const bytes = read(required);
   const rawSha256 = hash(bytes);
   const d = {policy, runnerSha256, binarySha256, rawSha256, traceSha256};
   let values = [];
   let output = {generatedBytes: bytes.length, generatedSha256: rawSha256, outputSha256: rawSha256};
-  if (required === 'frames.rgb') {
+  if (required === 'stems.f32') {
+    deformerCapture(bytes, read, config, commit, d);
+    values = bytes;
+  } else if (required === 'frames.rgb') {
     magiCapture(bytes, read, config.generation, d);
     values = bytes;
   } else if (required === 'reply.json') output = cancellation(bytes, commit, d, values);
