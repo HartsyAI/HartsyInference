@@ -58,13 +58,26 @@ internal sealed class GroovaMusicAcoustics : IDisposable
     }
 
     // The velocity estimator runs at every flow step. Reserve its weights before the much less frequent LM.
-    internal void Prepare()
+    internal void Prepare(IEnumerable<Tensor> languageWeights)
     {
         if (!_half) return;
         _resident = _weights.Where(pair => pair.Key.StartsWith(Estimator, StringComparison.Ordinal))
             .Select(pair => pair.Value).Concat(_decoder.Tables).Append(_mask)
             .Where(t => !_backend.IsWeightResident(t)).OrderBy(t => t.ElementCount).ToArray();
+        // Windows counts the previous vocoder's idle pool against preload headroom.
+        if (OperatingSystem.IsWindows()) _backend.TrimMemoryPool();
         _backend.PreloadWeights(_resident);
+        // Prefer weights used on every solver step over LM weights used once per patch.
+        if (!_resident.All(_backend.IsWeightResident))
+        {
+            Tensor[] cached = languageWeights.Where(_backend.IsWeightResident).ToArray();
+            if (cached.Length > 0)
+            {
+                _backend.FreeWeights(cached);
+                _backend.TrimMemoryPool();
+                _backend.PreloadWeights(_resident.Where(t => !_backend.IsWeightResident(t)).ToArray());
+            }
+        }
         // Stage profiling synchronizes inside attention. A streamed layer also cannot be replayed safely.
         _capture = !StageProfiler.Enabled && !EngineKnobs.Profile.Value && EngineKnobs.DitGraphDefaultOn.Value
             && _resident.All(_backend.IsWeightResident);

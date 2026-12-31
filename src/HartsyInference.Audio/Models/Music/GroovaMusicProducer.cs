@@ -81,7 +81,7 @@ public sealed class GroovaMusicProducer : IDisposable
         int capacity = prefix.Length + patches;
         bool half = backend.Device.IsCuda && EngineKnobs.DitF16.Value && !EngineKnobs.HighPrecisionGemm.Value;
         using GroovaMusicAcoustics acoustic = new(backend, DecoderWeights(half), _historyMean, _historyStd);
-        acoustic.Prepare();
+        acoustic.Prepare(_residual.EnumerateWeights().Concat(_main.EnumerateWeights()));
         using IKvCache mainCache = KvCaches.ForDecode(_config.NumLayers, _config.NumKvHeads, _config.HeadDim, capacity);
         using IKvCache residualCache = KvCaches.ForDecode(_residualLayers, _config.NumKvHeads, _config.HeadDim, capacity);
         using Tensor hidden = new(new TensorShape(1, Hidden), DType.F32);
