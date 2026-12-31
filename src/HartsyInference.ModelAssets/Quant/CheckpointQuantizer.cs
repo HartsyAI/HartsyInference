@@ -108,6 +108,20 @@ public static class CheckpointQuantizer
         // wrong by whatever those scales were. Opening this way also lets a GGUF be re-quantized.
         using CheckpointSource source = CheckpointSource.Open(job.SourcePath);
         string architecture = job.Architecture ?? "unknown";
+        if (architecture == "dreamlite2" && job.Target.Kind == QuantizationTargetKind.Gguf
+            && job.Target.Policy is { } policy && policy.BackboneDType.IsQuantized)
+        {
+            // Keep spatial, time and caption projections dense. Only the attention/FFN matrices use GGUF quantization.
+            Func<string, Tensor, bool>? keep = policy.ShouldKeepF16;
+            policy = policy with
+            {
+                ShouldKeepF16 = (key, tensor) => tensor.Shape.Rank != 2 || !key.EndsWith(".weight", StringComparison.Ordinal)
+                    || !(key.StartsWith("transformer_blocks.", StringComparison.Ordinal)
+                        || key.StartsWith("full_attention_blocks_", StringComparison.Ordinal))
+                    || keep?.Invoke(key, tensor) == true,
+            };
+            job = job with { Target = job.Target with { Policy = policy } };
+        }
         string targetLabel = job.Target.Kind == QuantizationTargetKind.Gguf
             ? $"{job.Target.Policy!.BackboneDType.Name} GGUF (architecture '{architecture}')"
             : job.Target.Kind.ToString();

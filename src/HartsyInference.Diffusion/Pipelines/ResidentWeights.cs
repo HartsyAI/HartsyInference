@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Memory.Vram;
 using HartsyInference.Core.Tensors;
 
@@ -21,6 +22,11 @@ public sealed class ResidentWeights
 
     /// <summary>True between a <see cref="Preload"/> that returned and the release that freed the weights.</summary>
     public bool IsResident { get; private set; }
+
+    /// <summary>Explicit retention takes priority over releasing weights to make room for the next phase.</summary>
+    internal static bool RequiresRetention(VramPolicy policy) =>
+        VramLevers.KeepResident(policy)
+        && (policy.KeepResident == LeverState.On || KnobStore.SourceOf(EngineKnobs.KeepModels.Id) != "default");
 
     /// <summary>Uploads the weights as one bulk preload. A preload that throws may have uploaded some of them, so every weight is freed
     /// again before the exception propagates, and the model is left marked not resident. A failure while freeing is dropped so the

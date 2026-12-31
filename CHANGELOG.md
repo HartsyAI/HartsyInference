@@ -7,6 +7,10 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 
 - Add local GroovaMusic Producer inference for noncommercial academic research with user-supplied weights.
 
+## alpha.578
+
+- Generate and edit images with ByteDance DreamLite2 Base and Mobile, including quantized checkpoints.
+
 ## alpha.577
 
 - Accelerate MAGI-2 expert decoding and keep streamed W4A8 weights packed until CUDA expands them.

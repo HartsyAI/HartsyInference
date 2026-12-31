@@ -65,6 +65,14 @@ internal readonly record struct ImageRecipeVersion(string Checkpoint, string Dep
             }
             return files.ToString();
         }
+        if (recipe is DreamLite2Recipe)
+        {
+            (string pipeline, string model) = DreamLite2Recipe.ResolvePaths(path);
+            return "dreamlite2;" + FileStamp(model) + Stamp(Path.Combine(pipeline, "tokenizer", "tokenizer.json"))
+                + Stamp(Path.Combine(pipeline, "text_encoder", "model.safetensors"))
+                + Stamp(Path.Combine(pipeline, "text_encoder", "config.json"))
+                + Stamp(Path.Combine(pipeline, "vae", "diffusion_pytorch_model.safetensors"));
+        }
         if (recipe is MossImageRecipe && MossImageRecipe.PipelineRoot(path) is string root)
         {
             string selected = MossImageRecipe.TransformerPath(path, root);

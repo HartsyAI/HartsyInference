@@ -82,6 +82,35 @@ public sealed class CheckpointQuantizerOutputTests : IDisposable
     };
 
     [Fact]
+    public void DreamLite2GgufPreservesSpatialAndTimeProjections()
+    {
+        string source = Path.Combine(_dir, "dreamlite2.safetensors");
+        string output = Path.Combine(_dir, "dreamlite2.gguf");
+        using Tensor matrix = Bf16(Wave(256 * 256), 256, 256);
+        SafeTensorsWriter.Save(source, new Dictionary<string, Tensor>
+        {
+            ["dl2_down_blocks_L0.0.pw1.weight"] = matrix,
+            ["time_embed.linear.weight"] = matrix,
+            ["transformer_blocks.0.attn1.to_q.weight"] = matrix,
+            ["full_attention_blocks_before.0.ff.fc1.weight"] = matrix,
+        }, null);
+        foreach (GgufQuantPolicy policy in new[] { GgufQuantPolicy.Q4_K_S, GgufQuantPolicy.Q4_K_M,
+            GgufQuantPolicy.Q5_K_M, GgufQuantPolicy.Q6_K, GgufQuantPolicy.Q8_0 })
+        {
+            QuantizationReport report = CheckpointQuantizer.Quantize(new QuantizationJob
+            {
+                SourcePath = source, OutputPath = output, Architecture = "dreamlite2", Overwrite = true,
+                Target = new QuantizationTarget(QuantizationTargetKind.Gguf, policy, policy.BackboneDType.Name),
+            });
+            Assert.Equal(2, report.QuantizedCount);
+            using CheckpointSource opened = CheckpointSource.Open(output);
+            Assert.Equal(DType.F16, opened.Weights["dl2_down_blocks_L0.0.pw1.weight"].DType);
+            Assert.Equal(DType.F16, opened.Weights["time_embed.linear.weight"].DType);
+            Assert.Equal(policy.BackboneDType, opened.Weights["transformer_blocks.0.attn1.to_q.weight"].DType);
+        }
+    }
+
+    [Fact]
     public void Fp8ScaledCopyKeepsTheIdentityAndDigestsItsOwnPayload()
     {
         string source = WriteSource(Identity());

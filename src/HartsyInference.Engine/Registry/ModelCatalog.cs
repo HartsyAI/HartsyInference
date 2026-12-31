@@ -274,6 +274,42 @@ public static class ModelCatalog
             Sha256 = "61a7b147390c64585d6c3543dd6fc636906c9af3865a5548f27f31aee1d4c8e2" },
     ];
 
+    /// <summary>Official DreamLite2 layout, with each variant in its own component directory.</summary>
+    private static CatalogEntry DreamLite2(string variant, string sha)
+    {
+        const string repo = "ByteDance/DreamLite2";
+        string folder = $"DreamLite2-{variant}";
+        ModelAsset Asset(string role, string path, string hash) => new()
+        {
+            Role = role, Repo = repo, RepoPath = $"{folder}/{path}", TargetName = path,
+            TargetSubdir = $"diffusion_models/{folder}", Sha256 = hash, Revision = "416e6f2ef2136514d7bd036157ce6c31ea2767e6",
+        };
+        return new CatalogEntry
+        {
+            Id = $"dreamlite2-{variant}", DisplayName = variant == "mobile" ? "DreamLite2 Mobile" : "DreamLite2 Base",
+            Architecture = "Hybrid U-DiT, flow matching", Modality = Modality.Image, Status = ModelStatus.ValidationPending,
+            Licence = "CC BY-NC 4.0", HuggingFaceRepo = repo, CliDrivable = true,
+            Assets =
+            [
+                Asset("transformer", "transformer/diffusion_pytorch_model.safetensors", sha),
+                Asset("text encoder", "text_encoder/model.safetensors",
+                    "04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696"),
+                Asset("text config", "text_encoder/config.json",
+                    "b90b86f35c8e6925ef74ee04d0e758f0a845c83a42089ad82bbaa948de9b4204"),
+                Asset("tokenizer", "tokenizer/tokenizer.json",
+                    "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"),
+                Asset("vae", "vae/diffusion_pytorch_model.safetensors",
+                    "701d31c0ecbef3b609fe236e2e3a65ffb17f3a94237acdd771e8ea3194df557a"),
+                Asset("pipeline", "model_index.json",
+                    variant == "mobile"
+                    ? "2fd7e1455eb9e16b2f1cf30f7ff5c71dd93b4787f1150a5614ea2206cc293801"
+                    : "129a0f2b11fdccd3bc90405d6edc28308b640c4bfd96fa23694d98b700571a87"),
+                Asset("licence", "LICENSE",
+                    "db2e35513dbadcdc67f5819a3bfee2777786538dd3531620cd5fbd4b6ed6e538"),
+            ],
+        };
+    }
+
     /// <summary>One MOSS-Image build from Comfy-Org's export, with the side models <see cref="Recipes.Image.MossImageRecipe"/>
     /// falls back to outside an OpenMOSS folder.</summary>
     private static CatalogEntry MossImage(string id, string name, string file, string sha) => new CatalogEntry
@@ -1738,6 +1774,9 @@ public static class ModelCatalog
                     SideModels.Fibo2Vae,
                 },
             },
+            DreamLite2("base", "61c29353a0789cee962cc7f5c8acc0d0420269f8f234eb456225fa635377cbc5"),
+            DreamLite2("mobile", "f6c937379abffbf966cef8a56665aa27aa4d34a76ea6916d72f3aa2072e109c7"),
+
             // MOSS-Image (Apache-2.0) as Comfy-Org's single-file export: Base and SFT, each in bf16 and int8 ConvRot. The
             // side models are the ones MossImageRecipe falls back to when the checkpoint is not inside an OpenMOSS diffusers
             // folder: the bf16 Qwen3.5-9B (the Q8 GGUF's hidden states diverge), its tokenizer and the small-decoder VAE.
