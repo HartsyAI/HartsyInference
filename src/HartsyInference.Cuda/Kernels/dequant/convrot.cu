@@ -11,6 +11,8 @@
 // disjoint slots, so only the stage boundaries need a barrier.
 
 #include <cuda_fp16.h>
+#include <cuda_bf16.h>
+#include "block_scale.cuh"
 #include "row_int8.cuh"
 
 #define CONVROT_STAGE(SH, GROUP, QUARTER, WORK)                                        \
@@ -32,6 +34,23 @@
         }                                                                              \
         __syncthreads();                                                               \
     }
+
+// One block decodes a 256-column rotation group. Expand low nibble first,
+// round to the signed INT8 grid, rotate, then apply the full row scale.
+extern "C" __global__ void convrot_w4a8_bf16(
+    const unsigned char* packed, const unsigned char* relative, const float* channel,
+    const float* codebook, __nv_bfloat16* output, unsigned int groupsPerRow)
+{
+    __shared__ float values[256];
+    const unsigned int lane = threadIdx.x;
+    const unsigned long long index = (unsigned long long)blockIdx.x * 256 + lane;
+    const unsigned int code = (packed[index / 2] >> ((lane & 1) * 4)) & 15;
+    const float scaled = codebook[code] * nvfp4_e4m3_decode(relative[index / 16]);
+    values[lane] = isnan(scaled) ? 0.0f : fminf(127.0f, fmaxf(-127.0f, rintf(scaled)));
+    __syncthreads();
+    CONVROT_STAGE(values, 256, 64, 64)
+    output[index] = __float2bfloat16_rn(values[lane] * channel[blockIdx.x / groupsPerRow]);
+}
 
 extern "C" __global__ void convrot_rotate_f16(
     const __half* __restrict__ x, __half* __restrict__ out,

@@ -85,7 +85,7 @@ internal sealed class Magi2MoeLayer
         Action<string, Tensor>? observe, Action<int, Tensor>? observeIds, TensorReadAhead<Magi2ExpertRead>? reader, Magi2Residency? residency)
     {
         using Tensor split = new(new TensorShape(x.Shape[0], Heads * HeadWidth), DType.F32);
-        using (Tensor weights = _split.Read())
+        using (Tensor weights = _split.Read(backend: backend))
             backend.Linear(split, x, weights, null);
         Magi2ExpertLayer.RoundInPlace(backend, split);
         observe?.Invoke("split", split);
@@ -114,7 +114,7 @@ internal sealed class Magi2MoeLayer
         }
         observe?.Invoke("heads", split);
         cancel.ThrowIfCancellationRequested();
-        using Tensor merge = _merge.Read();
+        using Tensor merge = _merge.Read(backend: backend);
         backend.Linear(output, split, merge, null);
         Magi2ExpertLayer.RoundInPlace(backend, output);
     }
@@ -124,10 +124,10 @@ internal sealed class Magi2MoeLayer
     {
         cancel.ThrowIfCancellationRequested();
         using Tensor hidden = new(new TensorShape(x.Shape[0], down.Columns), DType.F32);
-        using (Tensor weights = up.Read(group))
+        using (Tensor weights = up.Read(group, backend))
             Magi2ExpertLayer.ProjectHidden(backend, hidden, x, weights);
         cancel.ThrowIfCancellationRequested();
-        using Tensor projection = down.Read(group);
+        using Tensor projection = down.Read(group, backend);
         backend.Linear(output, hidden, projection, null);
         Magi2ExpertLayer.RoundInPlace(backend, output);
     }
