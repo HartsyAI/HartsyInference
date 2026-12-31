@@ -63,6 +63,7 @@ public static class RecipeRegistry
         new Image.Flux1Recipe(),
         new Image.Flux2Recipe(),
         new Image.Flux3Recipe(),
+        new Image.DreamLite2Recipe(),
         new Image.MossImageRecipe(),
         new Image.Lumina2Recipe(),
         new Image.QwenImageRecipe(),

@@ -2,6 +2,114 @@
 
 [Parity index and scope](../PARITY_VERIFICATION.md)
 
+## DreamLite2 Base and Mobile
+
+[ByteDance weights](https://huggingface.co/ByteDance/DreamLite2/tree/416e6f2ef2136514d7bd036157ce6c31ea2767e6)
+are **CC BY-NC 4.0**. [Reference code](https://github.com/bytedance/DreamLite2/tree/14e693540c909b1487de277da860c56971ea0c47)
+ran on an i7-9700K with torch 2.6.0 and diffusers 0.44.0. Compared one FP32 forward per variant using
+the same saved CPU torch.randn tensors, seed 123, latent [1,32,8,12] then caption [1,7,1024], timestep 650.
+Relative L2 errors below are measured against the corresponding unquantized Python prediction.
+
+| Transformer | Base | Mobile |
+|---|---:|---:|
+| Original widened to F32 | 1.36e-6 | 1.35e-6 |
+| Scaled E4M3 | 0.0494 | 0.0488 |
+| NVFP4 | 0.1477 | 0.1618 |
+| Q4_K_M with F16 outside attention and FFN | 0.1077 | 0.1060 |
+| Generic Q4_K_M before exclusions | 0.3263 | 0.3080 |
+
+A second forward packed two ordered references (the latent and its negation) on the same grid. Original
+Base measured 1.29e-6 and Mobile 1.33e-6 relative L2 against the matching Python edit forward.
+The original-weight rows were rerun after moving linear attention reductions to the backend.
+The quantized rows are from the initial implementation.
+
+To check guidance, set `DREAMLITE2_BASE` to the original Base transformer safetensors file and run
+`DreamLite2GuidanceTests` in HartsyInference.Diffusion.Tests. It compares the shared down path with
+independent predictions for text-only CFG and three-branch editing on a rectangular grid.
+
+Against the first CUDA implementation (25a8fb8e2), the same 512×512 apple prompt and seed below
+gave RGB SSIM 0.99984 Base and 0.99960 Mobile on an RTX 3060 (mean over 8×8 blocks and channels).
+Attention reduction order changed. The decoder clamp and sharing the guidance down path each
+preserved the corresponding RGB bytes in isolation.
+
+On an RTX 5090, the dense CUDA path uses F16 projections, bias-free self-attention QKV packing,
+the backend's existing QKV split and norm, reduced-precision attention and F16 TAESD decode.
+The residual stream and linear attention reductions stay F32. Set `numerics.highPrecisionGemm=true`
+before loading to keep the previous F32 projections and decoder. CPU and packed checkpoints
+retain the existing load policy.
+
+Warm generation times in ms for "A red apple on a wooden table", seed 42, batch 1, square output.
+Mobile used four steps at CFG 1 and Base used 20 at CFG 7.5. Each cell is the median of two
+requests after two warmups, including prompt encoding, sampling and RGB decode. Python ran
+the pinned ByteDance pipeline in eager BF16 with torch 2.9.1+cu130. No CUDA graphs.
+The baseline is HartsyInference 40ee89406. Results are specific to this machine and prompt.
+
+| Variant | Side | Baseline | Mixed | Python | RGB SSIM vs baseline |
+|---|---:|---:|---:|---:|---:|
+| Mobile | 1024 | 147.1 | 117.4 | 91.5 | 0.99937 |
+| Mobile | 1536 | 317.0 | 256.5 | 155.4 | 0.99944 |
+| Mobile | 2048 | 600.0 | 482.3 | 258.6 | 0.99910 |
+| Base | 1024 | 952.5 | 737.5 | 515.5 | 0.99966 |
+| Base | 1536 | 2073.9 | 1560.3 | 1070.9 | 0.99934 |
+| Base | 2048 | 4171.4 | 2992.0 | 1965.0 | 0.99941 |
+
+A portrait and a coastal watercolor at 1024 on both variants also measured 0.99940–0.99979
+against F32 projections and decode. Across all ten images the largest mean absolute channel
+difference was 0.286 on a 0–255 scale, with individual differences up to 102. Python and C#
+use different noise generators, so these SSIM scores only compare C# paths. Higher resolutions
+completed successfully but have no training-resolution or general quality guarantee.
+
+The CPU recipe widens packed weights on load. CUDA uses the backend's resident quantization policy.
+Some operations still use host buffers. Disk savings do not guarantee memory or speed savings.
+
+On an RTX 3060, the CLI rendered "A red apple on a wooden table" at 256×256, seed 42, for both
+variants with original weights, scaled FP8, NVFP4 and all five GGUF presets (Q4_K_S, Q4_K_M,
+Q5_K_M, Q6_K and Q8_0). Mobile NVFP4 also completed 1024×1024. Use `quantize --arch dreamlite2`
+to keep spatial, time and caption projections dense in GGUF. Both NVFP4 variants rendered on an
+RTX 5090 via the CLI. These are generation checks, without kernel profiling in HartsyInference.
+
+A separate ComfyUI test on the RTX 5090 used the same NVFP4 transformer payloads in combined
+checkpoints and a locally adapted [community loader](https://huggingface.co/supermind/DreamLite2-comfyui/tree/ab8235faeffaaf1f16e09dee39e5bcf861e021a5/ComfyUI-DreamLite2).
+Both variants generated 256×256 images with successful comfy-kitchen NVFP4 matrix calls.
+This requires the loader changes outside this repository.
+
+Mobile completed a 64×64 single-reference CPU smoke run. Full image parity, edit fidelity and
+SwarmUI integration remain unverified.
+
+### Blackwell kernel and CUDA graph follow-up
+
+RTX 5090, driver 595.112.13, CUDA 13 libraries and cuDNN 9.21 for Hartsy,
+PyTorch 2.8.0+cu128 for the same upstream pipeline. All arms ran on one host.
+Use the same apple prompt, settings and seed as above. Times are medians of five
+warm requests after two warmups in ms. Graph replay is opt-in with
+`--set numerics.ditGraph=true` for dense text-to-image. Mobile has just one
+replay after two warmup steps and capture, so use eager for the four-step model.
+
+| Variant | Side | 9a2e9baf6 | Eager | Graph | Python |
+|---|---:|---:|---:|---:|---:|
+| Mobile | 512 | 50.3 | 50.6 | — | 69.7 |
+| Mobile | 1024 | 110.2 | 88.7 | — | 98.5 |
+| Mobile | 1536 | 229.3 | 188.7 | — | 164.7 |
+| Mobile | 2048 | 411.6 | 346.1 | — | 268.5 |
+| Base | 512 | 311.0 | — | 235.0 | 259.0 |
+| Base | 1024 | 701.7 | 608.4 | 548.9 | 512.5 |
+| Base | 1536 | 1338.2 | 1186.3 | 1123.9 | 1095.5 |
+| Base | 2048 | 2437.9 | 2168.4 | 2110.4 | 1999.8 |
+
+All measured outputs matched the corresponding original engine RGB bytes with the
+same cuDNN version. Both variants also matched at 1152×768 on a watercolor prompt,
+seed 159. This comparison excludes edits and quantized weights. Base graph runs
+at 1024, 1536 and 2048 reported 3493, 4037 and 5253 MiB of device memory in use
+respectively at the end of each of the five measured requests. Peak allocations were not sampled.
+
+CUDA event profiling on the baseline attributed 990 ms of Base 2048 to the 16
+linear-attention blocks, 600 ms to the up path and 332 ms to the down path.
+Guidance combined on the host took another 110 ms. On Mobile 2048, changing only
+the kernels cut the 48 depthwise calls from 19.8 to 8.2 ms and the 64 linear
+attention denominator dots from 7.5 to 4.7 ms. Stream events include idle gaps
+and instrumentation overhead. Python batches guidance while Hartsy shares the
+target's down path and runs the remaining branches separately.
+
 ## SD 1.5 / SDXL / SD3.5 / Flux (Dev/Schnell/Krea) / Z-Image / Flux.2 Klein
 
 ✅ Clean visual output verified end-to-end.

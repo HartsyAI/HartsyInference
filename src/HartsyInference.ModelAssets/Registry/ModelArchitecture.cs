@@ -64,4 +64,7 @@ public enum ModelArchitecture
     /// (<c>transformer.image_model = ming_image</c>) or the transformer folder's capability <c>config.json</c>, never by tensor
     /// names. Both capabilities and both releases share it; the package resolver picks capability and release.</summary>
     MingImage,
+
+    /// <summary>ByteDance DreamLite2 Base and Mobile hybrid image transformers.</summary>
+    DreamLite2,
 }

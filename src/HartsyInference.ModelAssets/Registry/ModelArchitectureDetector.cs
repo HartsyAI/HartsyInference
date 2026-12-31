@@ -17,6 +17,9 @@ public static class ModelArchitectureDetector
     /// <summary>Ordered (architecture, predicate) rules. First match wins.</summary>
     private static readonly (ModelArchitecture Arch, Signature Match)[] Rules =
     [
+        (ModelArchitecture.DreamLite2, k => k.HasPair("dl2_patch_embed.", "dl2_down_blocks_L0.")
+            && k.HasPair("transformer_blocks.", "dl2_unpatch.")),
+
         // ── MiniMax-H3 joint audio/video DiT ─────────────────────────────
         // Published component files are bare; bundled community repacks may add either diffusion wrapper.
         (ModelArchitecture.MiniMaxH3, k =>

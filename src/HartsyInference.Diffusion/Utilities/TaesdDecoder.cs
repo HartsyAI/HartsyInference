@@ -45,6 +45,8 @@ public sealed unsafe class TaesdDecoder : IDisposable
     // The safetensors loader keeps the file mmap'd. Disposing it invalidates every
     // borrowed Tensor below — keep it alive for the decoder's lifetime.
     private SafeTensorsLoader? _loader;
+    private readonly List<Tensor> _casts = [];
+    private bool _halfDecoder;
 
     // 1×1 conv_in: shape [64, latent_C, 3, 3] + bias [64]
     private Tensor? _convInW;
@@ -87,18 +89,36 @@ public sealed unsafe class TaesdDecoder : IDisposable
     };
 
     /// <summary>Loads a TAESD decoder from a safetensors file containing the decoder-only state dict (taesd_decoder.safetensors, taesdxl_decoder.safetensors, etc.); throws if the conv_in channel count doesn't match the architecture's expected latent channels (e.g. loading a 4-channel SD checkpoint for SD3 which expects 16).</summary>
-    public static TaesdDecoder LoadFromSafetensors(LatentArchitecture arch, string path)
+    public static TaesdDecoder LoadFromSafetensors(LatentArchitecture arch, string path) =>
+        LoadFromSafetensors(arch, path, false);
+
+    /// <summary>Optionally runs the Diffusers decoder in F16 while retaining F32 input and output.</summary>
+    public static TaesdDecoder LoadFromSafetensors(LatentArchitecture arch, string path, bool halfDecoder)
     {
         int expectedChannels = GetLatentChannels(arch);
         TaesdDecoder dec = new(arch, expectedChannels);
         SafeTensorsLoader loader = new();
         try
         {
-            loader.Load(path);
             dec._loader = loader;
+            loader.Load(path);
 
-            dec._convInW = loader.GetTensor("1.weight");
-            dec._convInB = loader.GetTensor("1.bias");
+            bool diffusers = loader.Descriptors.ContainsKey("decoder.layers.0.weight");
+            dec._halfDecoder = halfDecoder && diffusers;
+            Tensor Read(string key)
+            {
+                if (!diffusers) return loader.GetTensor(key);
+                int dot = key.IndexOf('.');
+                int index = int.Parse(key.AsSpan(0, dot), System.Globalization.CultureInfo.InvariantCulture);
+                Tensor tensor = loader.GetTensor($"decoder.layers.{index - 1}{key[dot..]}");
+                if (!halfDecoder || tensor.DType == DType.F16) return tensor;
+                Tensor half = tensor.CastTo(DType.F16);
+                dec._casts.Add(half);
+                return half;
+            }
+
+            dec._convInW = Read("1.weight");
+            dec._convInB = Read("1.bias");
 
             // Sanity-check the conv_in weight: [64, latent_C, 3, 3]. Wrong arch ↔ wrong file
             // mismatch is the most common user error here — fail fast with a clear message.
@@ -119,30 +139,82 @@ public sealed unsafe class TaesdDecoder : IDisposable
             for (int b = 0; b < _blockSeqIndices.Length; b++)
             {
                 int i = _blockSeqIndices[b];
-                dec._blockConv0W[b] = loader.GetTensor($"{i}.conv.0.weight");
-                dec._blockConv0B[b] = loader.GetTensor($"{i}.conv.0.bias");
-                dec._blockConv2W[b] = loader.GetTensor($"{i}.conv.2.weight");
-                dec._blockConv2B[b] = loader.GetTensor($"{i}.conv.2.bias");
-                dec._blockConv4W[b] = loader.GetTensor($"{i}.conv.4.weight");
-                dec._blockConv4B[b] = loader.GetTensor($"{i}.conv.4.bias");
+                dec._blockConv0W[b] = Read($"{i}.conv.0.weight");
+                dec._blockConv0B[b] = Read($"{i}.conv.0.bias");
+                dec._blockConv2W[b] = Read($"{i}.conv.2.weight");
+                dec._blockConv2B[b] = Read($"{i}.conv.2.bias");
+                dec._blockConv4W[b] = Read($"{i}.conv.4.weight");
+                dec._blockConv4B[b] = Read($"{i}.conv.4.bias");
             }
 
             dec._upsampleConvW = new Tensor[_upsampleConvSeqIndices.Length];
             for (int u = 0; u < _upsampleConvSeqIndices.Length; u++)
             {
-                dec._upsampleConvW[u] = loader.GetTensor($"{_upsampleConvSeqIndices[u]}.weight");
+                dec._upsampleConvW[u] = Read($"{_upsampleConvSeqIndices[u]}.weight");
             }
 
-            dec._convOutW = loader.GetTensor("19.weight");
-            dec._convOutB = loader.GetTensor("19.bias");
+            dec._convOutW = Read("19.weight");
+            dec._convOutB = Read("19.bias");
         }
         catch
         {
-            loader.Dispose();
-            dec._loader = null;
+            dec.Dispose();
             throw;
         }
         return dec;
+    }
+
+    /// <summary>Encodes [0,1] RGB with the encoder in a complete Diffusers TAEF2 file. Returns unscaled latents.</summary>
+    public Tensor EncodeFlux2(IBackend backend, Tensor pixels)
+    {
+        ThrowIfDisposed();
+        if (_arch != LatentArchitecture.Flux2 || !_loader!.Descriptors.ContainsKey("encoder.layers.14.weight"))
+            throw new NotSupportedException("A complete TAEF2 checkpoint is required for encoding.");
+        if (pixels.DType != DType.F32 || pixels.Shape.Rank != 4 || pixels.Shape[0] != 1 || pixels.Shape[1] != 3
+            || pixels.Shape[2] % 8 != 0 || pixels.Shape[3] % 8 != 0)
+            throw new ArgumentException("Expected [1,3,H,W] F32 with dimensions divisible by eight.", nameof(pixels));
+        Tensor Conv(Tensor input, string key, int stride, bool bias)
+        {
+            string prefix = "encoder.layers." + key;
+            Tensor weight = _loader.GetTensor(prefix + ".weight");
+            Tensor output = new(new TensorShape(1, weight.Shape[0], input.Shape[2] / stride, input.Shape[3] / stride), DType.F32);
+            try
+            {
+                backend.Conv2D(output, input, weight, bias ? _loader.GetTensor(prefix + ".bias") : null, stride, stride, 1, 1);
+                return output;
+            }
+            catch
+            {
+                output.Dispose();
+                throw;
+            }
+        }
+        Tensor current = Conv(pixels, "0", 1, true);
+        try
+        {
+            for (int i = 1; i <= 13; i++)
+            {
+                if (i is 2 or 6 or 10)
+                {
+                    Tensor down = Conv(current, $"{i}", 2, false);
+                    current.Dispose();
+                    current = down;
+                    continue;
+                }
+                using Tensor first = Conv(current, $"{i}.conv.0", 1, true);
+                backend.Clamp(first, first, 0f, float.PositiveInfinity);
+                using Tensor second = Conv(first, $"{i}.conv.2", 1, true);
+                backend.Clamp(second, second, 0f, float.PositiveInfinity);
+                using Tensor third = Conv(second, $"{i}.conv.4", 1, true);
+                backend.Add(current, current, third);
+                backend.Clamp(current, current, 0f, float.PositiveInfinity);
+            }
+            return Conv(current, "14", 1, true);
+        }
+        finally
+        {
+            current.Dispose();
+        }
     }
 
     /// <summary>Runs the tiny decoder over <paramref name="latent"/> and returns an RGB tensor <c>[1, 3, H*8, W*8]</c> in <c>[0, 1]</c>. The caller owns the result and must dispose it.</summary>
@@ -164,15 +236,33 @@ public sealed unsafe class TaesdDecoder : IDisposable
         // Sequential[0] = Clamp: x ← tanh(x/3) * 3. Done in-place on a fresh F32 copy of the
         // latent so we never mutate the caller's tensor.
         Tensor x = new(new TensorShape(batch, _latentChannels, h, w), dtype);
-        CopyLatentToF32(x, latent);
-        SoftClampInPlace(x);
+        if (_halfDecoder && latent.DType == DType.F32)
+        {
+            // Keep the host tanh rounding before the half cast and avoid a separate copy.
+            float* src = (float*)latent.DataPointer;
+            float* dst = (float*)x.DataPointer;
+            int plane = checked(h * w);
+            Parallel.For(0, batch * _latentChannels, channel =>
+            {
+                int end = (channel + 1) * plane;
+                for (int i = channel * plane; i < end; i++)
+                    dst[i] = MathF.Tanh(src[i] * (1f / 3f)) * 3f;
+            });
+        }
+        else
+        {
+            CopyLatentToF32(x, latent);
+            SoftClampInPlace(x);
+        }
 
         // Sequential[1] = conv_in (3×3 padding=1, latent_C → 64)
-        Tensor hidden = new(new TensorShape(batch, 64, h, w), dtype);
-        backend.Conv2D(hidden, x, _convInW!, _convInB, 1, 1, 1, 1);
+        using Tensor? half = !_halfDecoder ? null : new Tensor(x.Shape, DType.F16);
+        if (half != null) backend.CastToF16(half, x);
+        Tensor hidden = new(new TensorShape(batch, 64, h, w), half?.DType ?? dtype);
+        backend.Conv2D(hidden, half ?? x, _convInW!, _convInB, 1, 1, 1, 1);
         x.Dispose();
         // [2] ReLU
-        ReluInPlace(hidden);
+        backend.Clamp(hidden, hidden, 0f, float.PositiveInfinity);
 
         // [3..5] three blocks at native res, [6] upsample, [7] post-upsample conv (no bias)
         for (int b = 0; b < 3; b++) hidden = ApplyBlock(backend, hidden, b);
@@ -193,11 +283,13 @@ public sealed unsafe class TaesdDecoder : IDisposable
         int finalH = h * 8;
         int finalW = w * 8;
         Tensor rgb = new(new TensorShape(batch, 3, finalH, finalW), dtype);
-        backend.Conv2D(rgb, hidden, _convOutW!, _convOutB, 1, 1, 1, 1);
+        using Tensor? halfRgb = half == null ? null : new Tensor(rgb.Shape, DType.F16);
+        backend.Conv2D(halfRgb ?? rgb, hidden, _convOutW!, _convOutB, 1, 1, 1, 1);
         hidden.Dispose();
 
+        if (halfRgb != null) backend.CastToF32(rgb, halfRgb);
         // Decoder is trained against [0, 1] RGB targets — clamp residual overshoot for display.
-        ClampInPlace(rgb, 0f, 1f);
+        backend.Clamp(rgb, rgb, 0f, 1f);
         return rgb;
     }
 
@@ -210,12 +302,12 @@ public sealed unsafe class TaesdDecoder : IDisposable
         // conv.0 → ReLU
         Tensor c0 = new(shape, dtype);
         backend.Conv2D(c0, input, _blockConv0W[blockIdx], _blockConv0B[blockIdx], 1, 1, 1, 1);
-        ReluInPlace(c0);
+        backend.Clamp(c0, c0, 0f, float.PositiveInfinity);
         // conv.2 → ReLU
         Tensor c2 = new(shape, dtype);
         backend.Conv2D(c2, c0, _blockConv2W[blockIdx], _blockConv2B[blockIdx], 1, 1, 1, 1);
         c0.Dispose();
-        ReluInPlace(c2);
+        backend.Clamp(c2, c2, 0f, float.PositiveInfinity);
         // conv.4 (no activation; the post-skip "fuse" ReLU comes next)
         Tensor c4 = new(shape, dtype);
         backend.Conv2D(c4, c2, _blockConv4W[blockIdx], _blockConv4B[blockIdx], 1, 1, 1, 1);
@@ -226,7 +318,7 @@ public sealed unsafe class TaesdDecoder : IDisposable
         backend.Add(sum, c4, input);
         c4.Dispose();
         input.Dispose();
-        ReluInPlace(sum);
+        backend.Clamp(sum, sum, 0f, float.PositiveInfinity);
         return sum;
     }
 
@@ -281,30 +373,6 @@ public sealed unsafe class TaesdDecoder : IDisposable
         }
     }
 
-    /// <summary>In-place ReLU: <c>x ← max(x, 0)</c>. Implemented as a scalar loop rather than going through the backend because (a) <see cref="IBackend"/> has no ReLU primitive (it has SiLU / GELU but TAESD uses ReLU), and (b) the tensors here are small enough that the device→host round-trip cost would dwarf the work itself for GPU backends.</summary>
-    private static void ReluInPlace(Tensor t)
-    {
-        float* p = (float*)t.DataPointer;
-        long n = t.ElementCount;
-        for (long i = 0; i < n; i++)
-        {
-            if (p[i] < 0f) p[i] = 0f;
-        }
-    }
-
-    /// <summary>In-place clamp to <c>[min, max]</c> — used after the final conv to pin RGB output into the displayable range, since the decoder has no terminal activation.</summary>
-    private static void ClampInPlace(Tensor t, float min, float max)
-    {
-        float* p = (float*)t.DataPointer;
-        long n = t.ElementCount;
-        for (long i = 0; i < n; i++)
-        {
-            float v = p[i];
-            if (v < min) v = min; else if (v > max) v = max;
-            p[i] = v;
-        }
-    }
-
     /// <summary>Reads the <c>[0, 1]</c>-valued RGB tensor that <see cref="Forward"/> returned and emits HWC bytes (the layout <c>RgbToImage.FromHwcRgb</c> consumes on the SwarmUI side). Saves a redundant clamp+scale pass vs <see cref="ImagePostProcessor.TensorToRgbBytes"/> which expects <c>[-1, 1]</c> input.</summary>
     public static byte[] ToHwcRgbBytes(Tensor rgb01, out int width, out int height)
     {
@@ -330,6 +398,21 @@ public sealed unsafe class TaesdDecoder : IDisposable
         return result;
     }
 
+    /// <summary>Decodes the first image and transfers only packed RGB bytes for the half-precision CUDA decoder.</summary>
+    public byte[] DecodeRgb(IBackend backend, Tensor latent, out int width, out int height)
+    {
+        using Tensor rgb = Forward(backend, latent);
+        if (!_halfDecoder || !backend.Device.IsCuda) return ToHwcRgbBytes(rgb, out width, out height);
+        height = (int)rgb.Shape[2];
+        width = (int)rgb.Shape[3];
+        // Every clamped F16 value survives the image kernel's [-1,1] round trip exactly in F32.
+        backend.Scale(rgb, rgb, 2f);
+        backend.AddScalar(rgb, rgb, -1f);
+        using Tensor packed = new(new TensorShape(height, width, 3), DType.U8);
+        backend.ChwF32ToHwcU8(packed, rgb);
+        return packed.AsSpan<byte>().ToArray();
+    }
+
     private void ThrowIfDisposed()
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -338,9 +421,8 @@ public sealed unsafe class TaesdDecoder : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        // Weight tensors are borrowed from the mmap — they don't own memory, so dispose only
-        // the loader. The borrowed Tensor objects can be left for GC; they have no IDisposable
-        // resources beyond the data pointer which the loader is responsible for.
+        // Only converted tensors own their storage. All other weights borrow the loader's mapping.
+        foreach (Tensor cast in _casts) cast.Dispose();
         _loader?.Dispose();
         _loader = null;
     }
