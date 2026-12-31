@@ -81,6 +81,19 @@ public sealed class Magi2DeviceTests(ITestOutputHelper log)
         Assert.Equal(13 * bytes, device.Stats.StreamedBytes);
         Assert.Equal(bytes, device.Cache.Stats.ResidentBytes);
         Assert.Equal(2 * bytes, residency.Stats.ResidentBytes);
+        residency.Dispose();
+        MoeExpertOffload fresh = CudaMoeOffload.CreateDeviceOnly(cuda, bytes, []);
+        using Magi2Residency cold = new(host, bytes, fresh, cuda);
+        using Tensor first = new(batch.Shape, DType.BF16);
+        head.Forward(cuda, first, batch, reader: reader, residency: cold);
+        cuda.OffloadActivation(first);
+        using Tensor firstFloat = first.CastTo(DType.F32);
+        Magi2Parity.Check(log, "first admission", firstFloat, referenceBatch, 0.01, 0.025);
+        Assert.Equal(2 * repeats, fresh.Stats.ResidentRows);
+        Assert.Equal(14 * repeats, fresh.Stats.StreamedRows);
+        Assert.Equal(0, fresh.Stats.HostRows);
+        Assert.Equal(0, fresh.Cache.Stats.PinnedExperts);
+        Assert.Equal(0, cold.Stats.PinnedExperts);
         Assert.Equal(0, source.MappedShardCount);
     }
 }
