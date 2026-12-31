@@ -19,10 +19,13 @@ namespace HartsyInference.Engine.Recipes.Image;
 public sealed class DreamLite2Recipe : IArchitectureRecipe
 {
     private const string FileName = "diffusion_pytorch_model.safetensors";
-    private static readonly ModelVariant Base = new() { Id = "base", DisplayName = "DreamLite2 Base" };
+    private static readonly ModelVariant Base = new()
+    {
+        Id = "base", DisplayName = "DreamLite2 Base", HintAliases = ["dreamlite2-base"],
+    };
     private static readonly ModelVariant Mobile = new()
     {
-        Id = "mobile", DisplayName = "DreamLite2 Mobile", FilenameTokenSets = [["mobile"]],
+        Id = "mobile", DisplayName = "DreamLite2 Mobile", HintAliases = ["dreamlite2-mobile"], FilenameTokenSets = [["mobile"]],
     };
 
     /// <inheritdoc/>

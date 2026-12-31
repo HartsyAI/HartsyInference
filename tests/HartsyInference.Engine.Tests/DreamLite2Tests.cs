@@ -29,6 +29,19 @@ public sealed class DreamLite2Tests
     }
 
     [Fact]
+    public void ExplicitModelIdsResolveWithoutVariantFolderNames()
+    {
+        DreamLite2Recipe recipe = new();
+        CheckpointProbe probe = CheckpointProbe.Empty with { FileNames = ["diffusion_pytorch_model", "transformer"] };
+        foreach (string variant in new[] { "base", "mobile" })
+        {
+            ResolvedModelVariant resolved = ModelVariantResolver.Classify(recipe.Variants, probe, [$"dreamlite2-{variant}"]);
+            Assert.Equal(variant, resolved.Id);
+            Assert.Equal(ModelVariantSource.CallerHint, resolved.Source);
+        }
+    }
+
+    [Fact]
     public void DetectionRequiresBothWingsAndMiddle()
     {
         string[] keys = ["dl2_patch_embed.weight", "dl2_down_blocks_L0.0.dwconv.weight",
