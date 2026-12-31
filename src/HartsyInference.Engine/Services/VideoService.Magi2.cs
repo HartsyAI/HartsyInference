@@ -71,7 +71,7 @@ public sealed partial class VideoService
                 cuda.CacheWeightCasts = cacheCasts;
             }
             cancel.ThrowIfCancellationRequested();
-            return Magi2Media.Decode(host, video, audio, request.WanVae, request.EarVae, request.AudioStats, cancel);
+            return Magi2Media.Decode(host, cuda, video, audio, request.WanVae, request.EarVae, request.AudioStats, cancel);
         }
 
         Tensor Encode(IBackend backend)
