@@ -12,6 +12,55 @@ public sealed partial class GenericTransformerModelTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task ThrowingHaltCallbackDoesNotStrandAnEvictedPeer(bool cancelPeer)
+    {
+        using Fixture f = new(0xA5A5u);
+        StubTokenizer tokenizer = new();
+        GenerationRequest request = Req(Prompt(3, 0xA5A5u, f.Cfg.VocabSize), 16);
+        GenerationResult control = new TextGenerationPipeline(f.Adapter, tokenizer).Generate(request);
+        using PagedKvPool pool = new(f.Cfg.NumLayers, f.Cfg.NumKvHeads, f.Cfg.HeadDim, pageSize: 4, maxPages: 64);
+        using DynamicBatchScheduler scheduler = new(f.Adapter, tokenizer, pool);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
+        using CancellationTokenSource peer = new();
+        CancellationToken ct = deadline.Token;
+        InvalidOperationException failure = new("halt callback failed");
+        Task<GenerationResult>? continuing = null, finishing = null;
+        int seen = 0;
+        GenerationRequest faulty = request with { Halted = () => seen == 2 ? throw failure : false };
+        Task<GenerationResult> first = scheduler.SubmitAsync(faulty, _ =>
+        {
+            if (++seen != 1) return;
+            // Join the next round. The reverse scan retires the last peer before asking the first request to halt.
+            continuing = scheduler.SubmitAsync(request, null, ct);
+            finishing = scheduler.SubmitAsync(request with { MaxTokens = 1 }, _ =>
+            {
+                if (cancelPeer) peer.Cancel();
+            }, peer.Token);
+        }, ct);
+
+        Exception? error = await Record.ExceptionAsync(() => first.WaitAsync(ct));
+        Assert.NotNull(finishing);
+        Assert.NotNull(continuing);
+        await Task.WhenAny(finishing, scheduler.Completion).WaitAsync(ct);
+        Assert.True(finishing.IsCompleted, "The worker exited without completing the evicted peer.");
+        if (cancelPeer)
+        {
+            OperationCanceledException cancelled = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => finishing);
+            Assert.Equal(peer.Token, cancelled.CancellationToken);
+        }
+        else
+            Assert.Equal(control.TokenIds.Take(1), (await finishing).TokenIds);
+        Assert.Same(failure, error);
+        Assert.Equal(control.TokenIds, (await continuing.WaitAsync(ct)).TokenIds);
+        Assert.True(scheduler.IsLoopAlive);
+        Assert.Equal(0, scheduler.ActiveCount);
+        Assert.Equal(0, scheduler.QueuedCount);
+        Assert.Equal(pool.MaxPages, pool.FreePageCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task CancellationWhileWaitingForTheDeviceSkipsPrefill(bool stopWorker)
     {
         using Fixture f = new(0xA5A5u);

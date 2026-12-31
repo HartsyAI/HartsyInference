@@ -80,8 +80,9 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
         public int Next;
         public GraphDecodeSession? GraphSession;
 
-        /// <summary>The result the request completes with once this sequence is released; null for a cancelled request.</summary>
+        /// <summary>Outcome to publish after release. Both fields are null for a cancelled request.</summary>
         public GenerationResult? Result;
+        public Exception? Failure;
 
         /// <summary>Pages this sequence reserved at admission; returned to <see cref="_reservedPages"/> when it leaves the active set.</summary>
         public int ReservedPages;
@@ -268,26 +269,14 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                 for (int i = active.Count - 1; i >= 0; i--)
                 {
                     ActiveSeq seq = active[i];
-                    // A halted reply ends with its result, read before the cancellation its caller may also have raised.
-                    bool halted = seq.Pending.Request.IsHalted;
-                    if (!halted && seq.Pending.Ct.IsCancellationRequested)
+                    if (!TryFinish(seq))
                     {
-                        evicted.Add(seq);
-                        Retire(seq);
-                        active.RemoveAt(i);
+                        feeders.Add(seq);
                         continue;
                     }
-                    bool stoppedNow = halted || seq.Stops.Contains(seq.Next);
-                    bool atLimit = seq.Generated.Count >= seq.Pending.Request.MaxTokens;
-                    if (stoppedNow || atLimit)
-                    {
-                        seq.Result = BuildResult(seq, stoppedNow);
-                        evicted.Add(seq);
-                        Retire(seq);
-                        active.RemoveAt(i);
-                        continue;
-                    }
-                    feeders.Add(seq);
+                    evicted.Add(seq);
+                    Retire(seq);
+                    active.RemoveAt(i);
                 }
                 Volatile.Write(ref _activeCount, active.Count);
                 if (evicted.Count > 0)
@@ -300,7 +289,8 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                     // every other GPU-touching step here.
                     await ReleaseThenCompleteAsync(evicted, static seq =>
                     {
-                        if (seq.Result is { } result) seq.Pending.Completion.TrySetResult(result);
+                        if (seq.Failure is { } error) seq.Pending.Completion.TrySetException(error);
+                        else if (seq.Result is { } result) seq.Pending.Completion.TrySetResult(result);
                         else seq.Pending.Completion.TrySetCanceled(seq.Pending.Ct);
                     }).ConfigureAwait(false);
                 }
@@ -362,6 +352,25 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
             if (active.Count > 0)
                 await ReleaseThenCompleteAsync(active, static seq => seq.Pending.Completion.TrySetException(new SchedulerStoppedException())).ConfigureAwait(false);
         }
+    }
+
+    private bool TryFinish(ActiveSeq seq)
+    {
+        try
+        {
+            // A halt returns the reply even if the same callback also triggered cancellation.
+            bool halted = seq.Pending.Request.IsHalted;
+            if (!halted && seq.Pending.Ct.IsCancellationRequested) return true;
+            bool stopped = halted || seq.Stops.Contains(seq.Next);
+            if (!stopped && seq.Generated.Count < seq.Pending.Request.MaxTokens) return false;
+            seq.Result = BuildResult(seq, stopped);
+        }
+        catch (Exception error)
+        {
+            // A halt callback or tokenizer failure must not strand peers already removed from the active list.
+            seq.Failure = error;
+        }
+        return true;
     }
 
     /// <summary>Releases <paramref name="seqs"/> in one gated call, then completes each request with <paramref name="complete"/>, even when the release throws. A request
