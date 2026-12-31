@@ -178,6 +178,47 @@ HeartMuLa load-only fixes did not establish stable generation memory or error ha
 ControlFoley (CC BY-NC 4.0) produced audio. Check semantic fit and compare full output
 with Python.
 
+### GroovaMusic Producer
+
+Local academic research only under the [upstream licence](https://huggingface.co/inclusionAI/GroovaMusic/blob/51f5abf61b1aacc19c25e210f2d915931224c577/LICENSE.txt).
+The engine does not fetch this checkpoint. Preserve the release layout under `Models/audio/music/groovamusic/`
+with `groova/{model.safetensors,config.json,tokenizer.json,tokenizer_config.json}` and `msvae/model.safetensors`.
+A host may instead pass the full path to `groova/model.safetensors` as `ModelSpec.LocalPath`.
+
+`hartsy music "[Instrumental]" -m groovamusic -g "slow ambient, felt piano"` runs the direct Producer path.
+The prompt holds lyrics and the genre field holds style. The default budget is 30 seconds, 40 flow steps per
+patch and 1.5 guidance. Output is 48 kHz stereo. The model can stop early. Optional ABC planning is unsupported.
+A local RTX 3060 CUDA smoke test with release `51f5abf61b1aacc19c25e210f2d915931224c577`, seed 8675309,
+4 flow steps and an instrumental prompt wrote 48,000 stereo PCM16 frames in 64.82 seconds including load.
+Channel RMS was 0.0700 and 0.0561 with peak 0.3491 and no clipping. This checks execution and file integrity.
+AudioLab also generated 96,000 stereo frames through Swarm's GenerateLive path in a 75-second test.
+
+On an RTX 5090 with weights loaded, 40 steps, guidance 1.5 and matched initial noise, the CUDA decoder
+took 1.046 s for 2 s of audio and 4.752 s for 10 s. The previous path took 2.311 s and 11.503 s.
+Upstream BF16 PyTorch took 1.771 s and 9.231 s eager, or 1.134 s and 5.533 s compiled.
+These are medians of one to five warm runs with profiling disabled. Python computed one extra feedback step.
+The CUDA path packs the flow decoder projections in FP16 and replays the solver with CUDA graphs.
+Use `--set numerics.ditF16=false` to keep the original precision. That setting reproduced the original
+2 s WAV byte for byte. Graph replay also matched the optimized 2 s WAV with graphs disabled.
+
+A separate 180 s budget run including model load took 62.2 s and stopped at 124.8 s of stereo audio.
+The original took 141.5 s and stopped at 120.32 s. Neither had a full second of digital silence. The optimized file had
+22 full-scale samples versus six originally. Precision changes can alter later patches and stopping time.
+The upstream eager BF16 run stopped at 85.44 s with the same 45 prompt tokens, seed 350021, settings
+and noise regenerated from the engine RNG before casting. The full-track loudness values were −15.51 LUFS
+for Python, −15.70 for the original and −15.72 for FP16. Over the shared 85 s, the original and FP16
+runs had long-term spectral cosine similarities of 0.986 and 0.978 to Python. Their one-second RMS
+envelope correlations were 0.385 and 0.183. The arrangements diverged. This single example checks
+signal integrity and similarity only. Listening quality equivalence remains unverified.
+
+On a Windows RTX 3060 with 12 GB, eight warm requests in one process alternated the two placement
+policies in order A A B B B A A B. The previous policy evicted all resident language weights on a
+partial flow preload. The revised policy releases idle vocoder weights first and evicts language
+projections to cover the remaining shortfall. Median time for 2 s at 40 steps and seed 123 fell from
+12.03 s to 8.18 s. All float32 stereo buffers matched the previous optimized output byte for byte.
+Separate profiles with graph replay disabled showed prefill falling from 1.58 s to 0.24 s and
+residual LM feedback from 2.25 s to 0.98 s. Windows memory pressure still affects repeat times.
+
 ### ACE Music V1 Flash
 
 `hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"`

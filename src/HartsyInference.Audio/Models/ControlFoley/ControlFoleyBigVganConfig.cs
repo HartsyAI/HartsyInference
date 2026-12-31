@@ -5,6 +5,9 @@ public sealed record ControlFoleyBigVganConfig
 {
     public required int NumMels { get; init; }
 
+    /// <summary>Number of waveform channels, one for ControlFoley and two for GroovaMusic.</summary>
+    public int OutputChannels { get; init; } = 1;
+
     public required int UpsampleInitialChannel { get; init; }
 
     public required int[] UpsampleRates { get; init; }
