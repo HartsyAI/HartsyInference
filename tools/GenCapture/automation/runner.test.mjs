@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {compareRunner} from './runner-local.mjs';
+import {inklingInputs, inklingModel, inklingSettings} from './inkling2.mjs';
 import {hash} from './validation.mjs';
 import {validateReceipt} from './receipt.mjs';
 
@@ -12,10 +13,11 @@ const pr = {state: 'open', base: {ref: 'main', sha: baseline}, head: {sha: candi
 const modelSha256 = hash('model'), inputsSha256 = hash('input');
 const generation = {width: 1, height: 1, replacementSha256: hash('new model'), samples: 16000, rateHz: 16000};
 
-function capture(t, policy, required, outputs, alter = () => {}, options = generation) {
+function capture(t, policy, required, outputs, alter = () => {}, options = generation,
+  assets = {settingsSha256: null, modelSha256, inputsSha256}) {
   const root = mkdtempSync(path.join(tmpdir(), 'runner-replay-'));
   t.after(() => rmSync(root, {recursive: true}));
-  const config = {backend: 'cuda:0', device: 'GPU', settingsSha256: null, modelSha256, inputsSha256, generation: options};
+  const config = {backend: 'cuda:0', device: 'GPU', ...assets, generation: options};
   function write(n, commit) {
     const dir = path.join(root, String(n));
     mkdirSync(dir);
@@ -34,7 +36,7 @@ function capture(t, policy, required, outputs, alter = () => {}, options = gener
   }
   const pair = n => compareRunner(write(n, baseline), write(n + 1, candidate), policy, required);
   const coverage = {policy, exercise: 'Generate and compare', limits: 'One GPU', paths: ['path.cs'], proofSha256: hash('evidence')};
-  const receipt = {version: 2, coverage, evidence: 'run', baseline, candidate, required, modelSha256, inputsSha256,
+  const receipt = {version: 2, coverage, evidence: 'run', baseline, candidate, required, modelSha256: config.modelSha256, inputsSha256: config.inputsSha256,
     pairs: [pair(1), pair(3)]};
   validateReceipt(receipt, pr);
   return receipt;
@@ -296,6 +298,83 @@ test('occupancy is a complete signed output volume, every logit must be finite a
   assert.throws(() => run(files => files['occupancy.f32'].writeFloatLE(0.25, 40)), /value 10/);
   voxels.fill(0);
   assert.throws(run, /signed/);
+});
+
+// Fixed PNG bytes, independent of the host zlib version.
+function inkling(t, alter, override = {}) {
+  const reference = {
+    promptIds: [200002, 200004, 34182, 279, 154554, 150628, 25, 220, 15, 200010, 200000, 200004, 1775, 149884,
+      220, 68028, 150196, 220, 68169, 30, 154710, 149899, 149876, 150107, 150130, 13, 200010],
+    tokenIds: [200001, 200004, 68872, 200010], text: '42', textStop: 'stop', vision: 'Blue, red.', visionStop: 'stop',
+  };
+  const trace = Buffer.from('independent reference log');
+  const generation = {...inklingSettings, referenceSha256: hash(JSON.stringify(reference)),
+    referenceTraceSha256: hash(trace), ...override};
+  const assets = {modelSha256: inklingModel, inputsSha256: hash(inklingInputs), settingsSha256: hash('{}')};
+  const outputs = candidate => ({
+    'blue.png': Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAKAAAAB4CAIAAAD6wG44AAABc0lEQVR4nO3OAQkAMBDEsPNv+qeiFEYhArLt8jV/EJQ/CMofBOUPgvIHQfmD' +
+      'oPxBUP4gKH8QlD8Iyh8E5Q+C8gdB+YOg/EFQ/iAofxCUPwjKHwTlD4LyB0H5g6D8QVD+ICh/EJQ/CMofBOUPgvIHQfmDoPxBUP4gKH8QlD8I' +
+      'yh8E5Q+C8gdB+YOg/EFQ/iAofxCUPwjKHwTlD4LyB0H5g6D8QVD+ICh/EJQ/CMofBOUPgvIHQfmDoPxBUP4gKH8QlD8Iyh8E5Q+C8gdB+YOg' +
+      '/EFQ/iAofxCUPwjKHwTlD4LyB0H5g6D8QVD+ICh/EJQ/CMofBOUPgvIHQfmDoPxBUP4gKH8QlD8Iyh8E5Q+C8gdB+YOg/EFQ/iAofxCUPwjK' +
+      'HwTlD4LyB0H5g6D8QVD+ICh/EJQ/CMofBOUPgvIHQfmDoPxBUP4gKH8QlD8Iyh8E5Q+C8gdB+YOg/EFQ/iAofxCUPwjKHwTlD4LyB0H5g6D8' +
+      'QUAPq8i5V3KzndQAAAAASUVORK5CYII=', 'base64'),
+    'red.png': Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAHgAAAB4CAIAAAC2BqGFAAABRklEQVR4nO3OQQ0AIAADsfk3DS7o40gqoDvb94AfRPhBhB9E+EGEH0T4QYQf' +
+      'RPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E' +
+      '+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4' +
+      'QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhB' +
+      'hB9E+EGEH0T4QYQfRPhBhB9E+EGEH0T4QYQfRPhBhB9E+EGEH0RcQ9oLCbz1t3EAAAAASUVORK5CYII=', 'base64'),
+    'settings.json': {}, 'inputs.json': Buffer.from(inklingInputs),
+    'reference.json': reference, 'reference.log': trace,
+    'inkling2.json': {...structuredClone(reference), vision: candidate ? 'blue red' : reference.vision},
+    'events.json': candidate ? {mode: 'generate', refusal: null, visionCompletionTokens: 5}
+      : {mode: 'replay', refusal: 'Unsupported architecture inkling2_loop', visionCompletionTokens: 7},
+  });
+  return capture(t, 'inkling2-reference', 'inkling2.json', outputs, alter, generation, assets);
+}
+
+test('Inkling 2 requires the approved weights, isolated settings, fixed inputs and frozen llama.cpp evidence', t => {
+  inkling(t);
+  for (const path of ['red.png', 'blue.png', 'settings.json', 'inputs.json', 'reference.log', 'reference.json'])
+    assert.throws(() => inkling(t, files => { files[path] = Buffer.from('other'); }), /Inkling 2/);
+  for (const override of [{seed: 2}, {teacherForce: true}, {loops: 1}, {maxTokens: 64}, {speculativeDecode: true},
+    {temperature: 0.1}, {enableThinking: true}, {referenceBuild: 'other'}, {referenceBinarySha256: hash('other')},
+    {projectorSha256: hash('other')}, {referenceSha256: hash('other')}, {referenceTraceSha256: hash('other')}])
+    assert.throws(() => inkling(t, undefined, override), /Inkling 2/);
+});
+
+test('Inkling 2 checks every prompt and completion ID, natural stops and ordered colors', t => {
+  for (const delta of [{promptIds: [200000]}, {tokenIds: []}, {tokenIds: [200001, 200004, 68872, 200006]},
+    {tokenIds: [200001, 200004, 68873, 200010]}, {text: '43'}, {vision: 'red blue'}, {vision: 'blue blue red'},
+    {vision: 'blue red green'}, {vision: 'blue'}, {textStop: 'length'}, {visionStop: 'length'}])
+    assert.throws(() => inkling(t, files => Object.assign(files['inkling2.json'], delta)), /Inkling 2/);
+  assert.throws(() => inkling(t, files => { files['inkling2.json'].vision = 'BLUE RED'; }), /repeatable Inkling/);
+  assert.throws(() => inkling(t, files => { files['events.json'].visionCompletionTokens++; }), /repeatable Inkling/);
+  assert.throws(() => inkling(t, files => { files['events.json'].refusal = 'out of memory'; }), /architecture refusal/);
+  assert.throws(() => inkling(t, files => { files['events.json'].teacherForce = true; }), /generation events/);
+});
+
+test('Inkling 2 cannot swap the unsupported baseline and free-generation candidate or substitute a different build', t => {
+  const receipt = inkling(t);
+  const reject = mutate => {
+    const bad = structuredClone(receipt);
+    mutate(bad.pairs[0], bad);
+    assert.throws(() => validateReceipt(bad, pr));
+  };
+  reject(p => { p.baseline.direct.refusal = null; });
+  reject(p => { p.candidate.direct.mode = 'replay'; });
+  reject(p => { p.candidate.direct.refusal = 'unsupported'; });
+  reject(p => { p.candidate.direct.visionCompletionTokens = 128; });
+  reject(p => { p.candidate.direct.generation.referenceSha256 = hash('other'); });
+  reject(p => { p.candidate.direct.rawSha256 = hash('other'); });
+  reject(p => { p.candidate.direct.binarySha256 = inklingSettings.referenceBinarySha256; });
+  reject(p => { p.candidate.direct.traceSha256 = p.baseline.direct.traceSha256; });
+  reject((_, r) => { r.coverage.policy = 'text-cancellation'; });
+  for (const key of ['modelSha256', 'inputsSha256', 'settingsSha256', 'generatedSha256', 'backend'])
+    reject((_, r) => {
+      const other = key === 'backend' ? 'cuda' : hash('other');
+      r[key] = other;
+      for (const p of r.pairs) for (const arm of [p.baseline, p.candidate]) arm[key] = other;
+    });
 });
 
 test('MAGI-2 binds both modalities, all frames, repeated tail and the independent prediction', t => {
