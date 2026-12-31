@@ -15,6 +15,37 @@ namespace HartsyInference.Diffusion.Tests.Parity;
 /// <summary>Exercise a real device hit, a host-resident hit and uncached SSD reads on the same routing head.</summary>
 public sealed class Magi2DeviceTests(ITestOutputHelper log)
 {
+    [CudaDeviceFact]
+    [Trait("Category", "GpuIntegration")]
+    public void PackedRotationMatchesPortableDecoder()
+    {
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        Assert.True(cuda.SupportsW4A8ConvRot);
+        using Tensor book = new(new TensorShape(16), DType.F32);
+        for (int i = 0; i < 16; i++)
+            book.AsSpan<float>()[i] = (i - 7.5f) * 0.75f;
+        Random random = new(147);
+        foreach (int width in new[] { 256, 512, 768, 2048, 8192 })
+        {
+            using Tensor packed = new(new TensorShape(17, width / 2), DType.I8);
+            using Tensor relative = new(new TensorShape(17, width / 16), DType.F8E4M3);
+            using Tensor channel = new(new TensorShape(17), DType.F32);
+            random.NextBytes(packed.AsSpan<byte>());
+            for (int i = 0; i < relative.ElementCount; i++)
+                relative.AsSpan<byte>()[i] = (byte)(i & 255);
+            for (int i = 0; i < 17; i++)
+                channel.AsSpan<float>()[i] = (i - 8) * 0.0031f;
+
+            using Tensor expected = W4A8ConvRotCodec.DequantToBf16(packed, relative, channel, book, null, 16, 256, roundToNearestEven: true);
+            long before = cuda.GetD2hSyncCount();
+            using Tensor actual = cuda.DecodeW4A8ConvRot(packed, relative, channel, book);
+            Assert.Equal(before, cuda.GetD2hSyncCount());
+            cuda.OffloadActivation(actual);
+            Assert.True(expected.AsReadOnlySpan<ushort>().SequenceEqual(actual.AsReadOnlySpan<ushort>()), $"Width {width}");
+            Assert.Throws<ArgumentException>(() => cuda.DecodeW4A8ConvRot(packed, relative, book, channel));
+        }
+    }
+
     [Magi2Fact]
     [Trait("Category", "GpuIntegration")]
     public void ThreeTiersMatchReference()
@@ -99,6 +130,19 @@ public sealed class Magi2DeviceTests(ITestOutputHelper log)
         Assert.Equal(0, fresh.Stats.HostRows);
         Assert.Equal(0, fresh.Cache.Stats.PinnedExperts);
         Assert.Equal(0, cold.Stats.PinnedExperts);
+
+        // Drop one token so uncached experts alternate between host and device reads across the threshold.
+        int count = 2 * repeats - 1;
+        using Tensor mixed = batch.SliceRows(0, count);
+        using Tensor targetMixed = referenceBatch.SliceRows(0, count);
+        using Tensor resultMixed = new(mixed.Shape, DType.BF16);
+        long streamed = fresh.Stats.StreamedRows;
+        head.Forward(cuda, resultMixed, mixed, reader: reader, residency: cold);
+        cuda.OffloadActivation(resultMixed);
+        using Tensor actualMixed = resultMixed.CastTo(DType.F32);
+        Magi2Parity.Check(log, "mixed read-ahead", actualMixed, targetMixed, 0.01, 0.025);
+        Assert.True(fresh.Stats.StreamedRows > streamed);
+        Assert.True(fresh.Stats.HostRows > 0);
         Assert.Equal(0, source.MappedShardCount);
     }
 }
