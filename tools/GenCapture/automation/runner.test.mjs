@@ -3,6 +3,7 @@ import {mkdirSync, mkdtempSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import {idolCases} from './idol-cases.mjs';
 import {compareRunner} from './runner-local.mjs';
 import {hash} from './validation.mjs';
 import {validateReceipt} from './receipt.mjs';
@@ -11,6 +12,8 @@ const baseline = 'a'.repeat(40), candidate = 'b'.repeat(40);
 const pr = {state: 'open', base: {ref: 'main', sha: baseline}, head: {sha: candidate}};
 const modelSha256 = hash('model'), inputsSha256 = hash('input');
 const generation = {width: 1, height: 1, replacementSha256: hash('new model'), samples: 16000, rateHz: 16000};
+
+idolCases(capture, pr);
 
 function capture(t, policy, required, outputs, alter = () => {}, options = generation) {
   const root = mkdtempSync(path.join(tmpdir(), 'runner-replay-'));

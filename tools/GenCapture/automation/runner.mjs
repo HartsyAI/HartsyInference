@@ -1,9 +1,11 @@
 import {magiIdentity} from './magi2.mjs';
+import {idolIdentity} from './idol.mjs';
 // Pure policy checks shared between local replay and the review workflow. No user-defined predicates or thresholds.
 import {digest, matches, positive, requireValue} from './validation.mjs';
 import {mappedIdentity} from './mapped-qwen4.mjs';
 
 const policies = new Map([
+  ['idol-turbo-ply', 'idol-turbo-0001.ply'],
   ['magi2-reference', 'frames.rgb'],
   ['magi2-av', 'frames.rgb'],
   ['image-repeat', 'control.rgb'],
@@ -20,7 +22,7 @@ const policies = new Map([
 export function runnerSummary(policy, count) {
   const units = {'frames.rgb': 'RGB bytes with matched stereo', 'control.rgb': 'RGB values', 'original.rgb': 'RGB values', 'reply.json': 'scored tokens',
     'turns.json': 'cold and warm generated token IDs', 'transcript.json': 'aligned words', 'occupancy.f32': 'voxel logits'};
-  const unit = units[policies.get(policy)];
+  const unit = policy === 'idol-turbo-ply' ? 'Gaussian splats and four rendered views' : units[policies.get(policy)];
   requireValue(unit && positive(count), 'direct generation comparison');
   return count + ' ' + unit + ', exact';
 }
@@ -46,6 +48,8 @@ export function runnerIdentity(receipt, pair, name, builds, seen) {
   requireValue(pair.summary === runnerSummary(policy, d.count), 'runner count or summary');
   // Service runners have no shared CLI grammar. Use separate working directories and identical relative arguments.
   const identity = [d.runnerSha256, arm.commandSha256, d.count];
+  // Only the writer's embedded revision may differ. Preserve a full-file digest per build.
+  if (policy === 'idol-turbo-ply') return [...identity, ...idolIdentity(arm, builds)];
   if (receipt.required === 'turns.json') return [...identity, ...mappedIdentity(arm, candidate ? pair.baseline.direct : null)];
   if (receipt.required === 'reply.json') {
     const e = d.events;
