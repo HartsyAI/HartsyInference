@@ -110,7 +110,23 @@ function captureRunner(directory, policy, required) {
     };
     rgb(bytes);
     Object.assign(d, {width, height, count: bytes.length});
-    if (required === 'original.rgb') {
+    if (policy === 'vae-full-frame') {
+      const latent = read('latent.f32');
+      requireValue(latent.length === 4 * 32 * (width / 8) * (height / 8) && latent.length % 4 === 0,
+        'FLUX.2 latent size');
+      let nonzero = false;
+      for (let i = 0; i < latent.length; i += 4) {
+        const value = latent.readFloatLE(i);
+        requireValue(Number.isFinite(value), 'finite latent');
+        nonzero ||= value !== 0;
+      }
+      requireValue(nonzero, 'nonempty decode latent');
+      d.latent = hash(latent);
+      d.latentBytes = latent.length;
+      d.events = JSON.parse(read('events.json'));
+      d.tiled = rgb(read('tiled.rgb'));
+      d.automatic = rgb(read('automatic.rgb'));
+    } else if (required === 'original.rgb') {
       d.replacementSha256 = config.generation.replacementSha256;
       d.repeat = rgb(read('repeat.rgb'));
       d.reference = rgb(read('reference.rgb'));

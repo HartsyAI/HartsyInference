@@ -435,18 +435,22 @@ public sealed class VaeDecoder
     /// (<see cref="DecodeTiled"/> takes that shortcut before any memory check), so it is never blocked. A tiled decode is not the one-pass decode: GroupNorm and the mid-block attention see one tile
     /// instead of the picture, which lifts the black level of a Fibo 2.0 / RMBG 3.0 picture by about 0.014 (1.7 of 255 levels). A caller that needs
     /// the exact decode frees memory when this is true and decodes again. The pool is trimmed as a side effect, as the decode itself would.</summary>
-    public bool FullResolutionBlockedByMemory(IBackend backend, int batch, int latentH, int latentW, int tileLatentSize = DefaultTileLatentSize)
+    public bool FullResolutionBlockedByMemory(IBackend backend, int batch, int latentH, int latentW, int tileLatentSize = DefaultTileLatentSize) =>
+        FullResolutionShortfall(backend, batch, latentH, latentW, tileLatentSize) > 0;
+
+    /// <summary>Bytes to reclaim for a one-pass decode, or zero when freeing weights cannot change the route.</summary>
+    internal long FullResolutionShortfall(IBackend backend, int batch, int latentH, int latentW, int tileLatentSize = DefaultTileLatentSize)
     {
         ArgumentNullException.ThrowIfNull(backend);
         if (latentH <= tileLatentSize && latentW <= tileLatentSize)
-            return false;
+            return 0;
         DType weightDtype = Utilities.DtypeCastHelper.ActivationDtype(backend, EnumerateWeights());
         long workspace = FullResolutionWorkspaceBytes(backend, weightDtype, latentH, latentW);
         if (!FullResEnabled || (long)batch * latentH * latentW >= _fullResFailedArea || workspace > FullResWorkspaceCapBytes)
-            return false;
+            return 0;
         if (backend.FreeMemoryBytes() < workspace + FullResHeadroomBytes)
             backend.TrimMemoryPool();
-        return backend.FreeMemoryBytes() < workspace + FullResHeadroomBytes;
+        return Math.Max(0L, workspace + FullResHeadroomBytes - backend.FreeMemoryBytes());
     }
 
     /// <summary>Walks the decoder's conv plan (mid → up-blocks with 2× upsamples → conv_out) and returns the
