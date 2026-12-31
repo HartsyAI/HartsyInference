@@ -46,17 +46,44 @@ internal sealed class Inkling2Attention
     internal void Forward(IBackend backend, Inkling2Sequence.Visit state, int start, Tensor qInput, Tensor kInput, Tensor vInput,
         Tensor output, CancellationToken cancel = default)
     {
-        // Share a single upload across the query, distance, sink and gate projections.
-        using Tensor? resident = backend.Device.IsCuda ? ProjectionOps.MakeResident(backend, qInput) : null;
-        Tensor queryInput = resident ?? qInput;
-        using Tensor q = Linear(backend, queryInput, _q);
-        using Tensor k = Linear(backend, kInput, _k);
-        using Tensor v = Linear(backend, vInput, _v);
-        using Tensor rel = Linear(backend, queryInput, _rel);
-        using Tensor sinks = Linear(backend, queryInput, _sink);
-        using Tensor gate = Linear(backend, queryInput, _gate);
-        using Tensor? kt = _kDynamic is null ? null : Linear(backend, kInput, _kDynamic);
-        using Tensor? vt = _vDynamic is null ? null : Linear(backend, vInput, _vDynamic);
+        long rows = qInput.Shape[0];
+        using Tensor q = new(new TensorShape(rows, _q.Shape[0]), DType.F32);
+        using Tensor rel = new(new TensorShape(rows, _rel.Shape[0]), DType.F32);
+        using Tensor sinks = new(new TensorShape(rows, _sink.Shape[0]), DType.F32);
+        using Tensor gate = new(q.Shape, DType.F32);
+        // CUDA shares one Q8_1 activation quantization across up to four Q8_0 projections for short batches.
+        bool cuda = backend.Device.IsCuda, decode = cuda && rows <= 4;
+        if (decode && _q.DType == DType.Q8_0 && _rel.DType == DType.Q8_0 && _sink.DType == DType.Q8_0 && _gate.DType == DType.Q8_0)
+        {
+            backend.LinearMulti(qInput, [new(q, _q, null), new(rel, _rel, null), new(sinks, _sink, null), new(gate, _gate, null)]);
+        }
+        else
+        {
+            using Tensor? resident = cuda ? ProjectionOps.MakeResident(backend, qInput) : null;
+            Tensor queryInput = resident ?? qInput;
+            backend.Linear(q, queryInput, _q, null);
+            backend.Linear(rel, queryInput, _rel, null);
+            backend.Linear(sinks, queryInput, _sink, null);
+            backend.Linear(gate, queryInput, _gate, null);
+        }
+        using Tensor k = new(new TensorShape(rows, _k.Shape[0]), DType.F32);
+        using Tensor v = new(k.Shape, DType.F32);
+        using Tensor? kt = _kDynamic is null ? null : new(new TensorShape(rows, _kDynamic.Shape[0]), DType.F32);
+        using Tensor? vt = _vDynamic is null ? null : new(new TensorShape(rows, _vDynamic.Shape[0]), DType.F32);
+        if (decode && kt is not null && vt is not null && _k.DType == DType.Q8_0 && _v.DType == DType.Q8_0 &&
+            _kDynamic!.DType == DType.Q8_0 && _vDynamic!.DType == DType.Q8_0)
+        {
+            // K and V have distinct normalization and loop inputs. Only their own convolution taps share them.
+            backend.LinearMulti(kInput, [new(k, _k, null), new(kt, _kDynamic!, null)]);
+            backend.LinearMulti(vInput, [new(v, _v, null), new(vt, _vDynamic!, null)]);
+        }
+        else
+        {
+            backend.Linear(k, kInput, _k, null);
+            backend.Linear(v, vInput, _v, null);
+            if (kt is not null) backend.Linear(kt, kInput, _kDynamic!, null);
+            if (vt is not null) backend.Linear(vt, vInput, _vDynamic!, null);
+        }
         state.Convolve(k, _kConv, kt, start, 0, _cfg.HeadDim);
         state.Convolve(v, _vConv, vt, start, _cfg.KvWidth, _cfg.HeadDim);
         using Tensor heads = new(q.Shape, DType.F32);
