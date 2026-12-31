@@ -2614,6 +2614,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             // on offset pointers; the quantized ones go to the general GEMM.
             if (!rowRange && m <= 8 && input.DType == DType.F32 && output.DType == DType.F32)
             {
+                if (m == 1 && weight.DType == DType.IQ4_NL && k % 32 == 0 && weight.Fp8ScaleFactor == 1f
+                    && (bias is null || bias.DType == DType.F32) && !fuseGelu && preGate is null)
+                {
+                    _kernels!.LaunchMulMatVecIQ4NlF32(pOutput, pInput, pWeight, pBias, n, k, _stream.Handle);
+                    GpuTransferHelper.CacheActivation(output, pOutput, outBytes);
+                    cachedOutput = true;
+                    return;
+                }
                 // dp4a int8-activation paths (standard profile, kill-switch numerics.dp4aOn=false): quantize the
                 // activation to int8
                 // (Q8_1, per-32-block scale + int-sum) once per call, then run the GEMV as int8×int8 dot

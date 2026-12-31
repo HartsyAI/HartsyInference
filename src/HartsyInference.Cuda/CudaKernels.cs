@@ -357,6 +357,7 @@ public sealed partial class CudaKernels : IDisposable
     private readonly nint _mulMatVecQ5_0F32;
     private readonly CudaModule _mulMatVecQ4_0Module;
     private readonly nint _mulMatVecQ4_0F32;
+    private readonly nint _mulMatVecIQ4NlF32;
     private readonly CudaModule _mulMatVecQ5KModule;
     private readonly nint _mulMatVecQ5KF32;
     private readonly CudaModule _mulMatVecQ2KModule;
@@ -1053,7 +1054,8 @@ public sealed partial class CudaKernels : IDisposable
         BindGgufDequant(DType.Q5_K, "dequant_q5_k_to_f16", threadsPerBlock: 256);
         BindGgufDequant(DType.Q6_K, "dequant_q6_k_to_f16", threadsPerBlock: 64);
         BindGgufDequant(DType.IQ4_XS, "dequant_iq4_xs_to_f16", threadsPerBlock: 256);
-        BindGgufDequant(DType.IQ4_NL, "dequant_iq4_nl_to_f16", threadsPerBlock: 32);
+        _mulMatVecIQ4NlF32 = BindGgufDequant(DType.IQ4_NL, "dequant_iq4_nl_to_f16", threadsPerBlock: 32)
+            .GetFunction("mul_mat_vec_iq4_nl_f32");
         BindGgufDequant(DType.NVFP4, "dequant_nvfp4_gguf_to_f16", threadsPerBlock: 64);
         BindGgufDequant(DType.IQ2_XXS, "dequant_iq2_xxs_to_f16", threadsPerBlock: 256);
         BindGgufDequant(DType.IQ2_XS, "dequant_iq2_xs_to_f16", threadsPerBlock: 256);
@@ -3612,10 +3614,11 @@ public sealed partial class CudaKernels : IDisposable
 
     // ── GGUF Dequant Launches ────────────────────────────────────────────
 
-    private void BindGgufDequant(DType dtype, string kernel, int threadsPerBlock)
+    private CudaModule BindGgufDequant(DType dtype, string kernel, int threadsPerBlock)
     {
         CudaModule module = LoadOwnedModule(Ptx(kernel));
         _ggufDequant[dtype] = (module.GetFunction(kernel), threadsPerBlock);
+        return module;
     }
 
     /// <summary>The GGUF dtypes with a resident dequant kernel here — what <c>SupportsResidentQuant</c> answers from.</summary>
@@ -3675,6 +3678,10 @@ public sealed partial class CudaKernels : IDisposable
     /// <summary>Fused Q4_0 × F32 matrix-vector product for decode (M small). Same geometry as the Q5_0 GEMV. Q4_0 is a common legacy/baseline GGUF quant that previously missed every fused GEMV path.</summary>
     public void LaunchMulMatVecQ4_0F32(ulong output, ulong input, ulong weight, ulong bias, int N, int K, int M, nint stream)
         => LaunchMulMatVecImpl(_mulMatVecQ4_0F32, output, input, weight, bias, N, K, M, stream);
+
+    /// <summary>One F32 decode vector against IQ4_NL rows, with a warp sharing the nonlinear codebook.</summary>
+    public void LaunchMulMatVecIQ4NlF32(ulong output, ulong input, ulong weight, ulong bias, int N, int K, nint stream)
+        => LaunchMulMatVecImpl(_mulMatVecIQ4NlF32, output, input, weight, bias, N, K, 1, stream);
 
     /// <summary>Fused Q5_K × F32 matrix-vector product for decode (M small). Same geometry as the Q4_K GEMV, extended with Q5_K's extra high-bit plane.</summary>
     public void LaunchMulMatVecQ5KF32(ulong output, ulong input, ulong weight, ulong bias, int N, int K, int M, nint stream)
