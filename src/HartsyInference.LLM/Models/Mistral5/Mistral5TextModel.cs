@@ -40,7 +40,6 @@ public sealed class Mistral5TextModel : HostReplayGenerationModel, IHostReferenc
 
     internal long ScratchBytes { get; }
     internal long WorkingBytes { get; }
-    internal bool MapsDenseProjections => _checkpoint.MapDenseProjections;
 
     internal Mistral5VisionTower VisionTower() => _checkpoint.VisionTower();
 

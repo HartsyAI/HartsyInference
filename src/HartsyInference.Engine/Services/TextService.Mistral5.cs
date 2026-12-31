@@ -38,6 +38,17 @@ public sealed partial class TextService
         && (!FitsMistral5Host(room, required, policy) || !FitsMistral5Budget(checked(required + retained), policy))
         && (room.TotalBytes is not long total || checked(required + (policy.RamReserveBytes ?? 0)) <= total);
 
+    // A longer image prompt can require more context in either projection mode.
+    internal static bool ReleaseBeforeMistral5Load(TextDeviceSlot slot, TextRequest request, MemoryPolicy policy,
+        HostMemoryReading room, long required, long retained, bool deployed)
+    {
+        ValidateMistral5Budget(required, policy);
+        if (retained == 0) return false;
+        if (!deployed && CanReleaseMistral5(slot, request, policy, room, required, retained)) return true;
+        ValidateMistral5Budget(checked(required + retained), policy);
+        return false;
+    }
+
     private void LoadMistral5(TextDeviceSlot slot, string deviceKey, string path, MemoryPolicy policy, TextRequest request, CancellationToken cancel)
     {
         if (deviceKey != "cpu" || ResolveShardDevices(deviceKey).Length > 1 || _engine.Placement.TensorParallelDegree > 1
@@ -69,7 +80,7 @@ public sealed partial class TextService
                 return;
             }
             // Live free memory already excludes the resident decoder. The request's RAM limit does not.
-            if (image is not null && !loaded.MapsDenseProjections)
+            if (image is not null)
                 retained = checked(loaded.WorkingBytes - loaded.ScratchBytes);
         }
 
@@ -98,11 +109,8 @@ public sealed partial class TextService
                 required = checked(checkpoint.EstimateHostBytes(capacity, maxChunk) + media);
                 Logs.Info($"[TextService] Mistral 5 preview will read mapped CPU projections with {required} working bytes.");
             }
-            ValidateMistral5Budget(required, policy);
-            bool releaseFirst = retained > 0 && checkpoint.MapDenseProjections
-                && CanReleaseMistral5(slot, request, policy, room, required, retained) && !DeploymentUses(deviceKey);
-            if (!releaseFirst && retained > 0)
-                ValidateMistral5Budget(checked(required + retained), policy);
+            bool releaseFirst = ReleaseBeforeMistral5Load(slot, request, policy, room, required, retained,
+                deployed: retained > 0 && DeploymentUses(deviceKey));
             if (releaseFirst)
             {
                 cancel.ThrowIfCancellationRequested();

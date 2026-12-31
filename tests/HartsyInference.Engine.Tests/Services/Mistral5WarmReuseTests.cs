@@ -1,3 +1,4 @@
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
@@ -53,6 +54,37 @@ public sealed class Mistral5WarmReuseTests
             slot.ExitLease();
             slot.KeepUntilUnload = true;
             Assert.False(TextService.CanReleaseMistral5(slot, request, policy, room, 768, retained: 129));
+        }
+        finally
+        {
+            slot.Lock.Dispose();
+        }
+    }
+
+    [Theory]
+    [InlineData(24, 16, 20)] // Widened to widened.
+    [InlineData(20, 16, 12)] // Widened to mapped.
+    [InlineData(20, 9, 12)] // Mapped to mapped.
+    public void GrowingImageContextReplacesOnlyAnIdleDecoderWhenOverlapWouldExceedTheLimit(int cap, long previous, long next)
+    {
+        TextDeviceSlot slot = new();
+        TextRequest request = new() { Messages = [] };
+        HostMemoryReading room = new(64L << 30, 48L << 30, 48L << 30);
+        try
+        {
+            Assert.True(slot.Lock.Wait(0));
+            MemoryPolicy policy = new() { RamLimit = $"{cap}GiB", RamReserve = "2GiB" };
+            long retained = previous << 30, required = next << 30;
+            Assert.False(TextService.CanReuseMistral5(4098, 4097, retained, 0, policy));
+            Assert.True(TextService.ReleaseBeforeMistral5Load(slot, request, policy, room, required, retained, false));
+            Assert.False(TextService.ReleaseBeforeMistral5Load(slot, request, policy, room, required, 0, false));
+            Assert.Throws<HartsyInferenceException>(() =>
+                TextService.ReleaseBeforeMistral5Load(slot, request, policy, room, required, retained, true));
+            slot.EnterLease();
+            Assert.Throws<HartsyInferenceException>(() =>
+                TextService.ReleaseBeforeMistral5Load(slot, request, policy, room, required, retained, false));
+            Assert.True(slot.HasLeases);
+            slot.ExitLease();
         }
         finally
         {
