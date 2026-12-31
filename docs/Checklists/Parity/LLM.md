@@ -160,10 +160,13 @@ Vulkan, batched requests and reads over 16,384 tokens.
 
 ## Inkling 2 Mini
 
-2026-12-31, Windows CPU. [Formats and pins](../../Research/INKLING2_MINI.md).
+2026-12-31, Windows, Intel Core i7-9700K CPU. [Formats and pins](../../Research/INKLING2_MINI.md).
 
 - Real IQ4_NL GGUF metadata and the official tokenizer JSON matched the expected thinking-on and thinking-off
   prompt IDs for `Hello!` in `Inkling2ChatTests`. The GGUF check reads the header without loading weights.
+- A separate .NET 10 consumer restored the local Engine package `2.0.0-alpha.578.inkling2.1`. On the real GGUF
+  header, `BuildTokenizer`, `BuildTemplate` and `Encode` matched all 17 IDs with thinking on and all 15 with it off.
+  The package also generated three tokens from the tiny GGUF through `ITextService`.
 - `Inkling2ParityTests` uses `dump_inkling2_tiny.py` and Transformers 5.27.1, PyTorch 2.6.0 CPU F32.
   The 8-layer model runs its four core layers three times. All 348 logits for 12 tokens match to absolute
   error below 5e-5 with chunk sizes 12, 5 and 1. The test crosses the four-token window, three-token
