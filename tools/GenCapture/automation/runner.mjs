@@ -1,8 +1,11 @@
+import {magiIdentity} from './magi2.mjs';
 // Pure policy checks shared between local replay and the review workflow. No user-defined predicates or thresholds.
 import {digest, matches, positive, requireValue} from './validation.mjs';
 import {mappedIdentity} from './mapped-qwen4.mjs';
 
 const policies = new Map([
+  ['magi2-reference', 'frames.rgb'],
+  ['magi2-av', 'frames.rgb'],
   ['image-repeat', 'control.rgb'],
   ['device-sweep', 'control.rgb'],
   ['lease-recovery', 'control.rgb'],
@@ -15,7 +18,7 @@ const policies = new Map([
 ]);
 
 export function runnerSummary(policy, count) {
-  const units = {'control.rgb': 'RGB values', 'original.rgb': 'RGB values', 'reply.json': 'scored tokens',
+  const units = {'frames.rgb': 'RGB bytes with matched stereo', 'control.rgb': 'RGB values', 'original.rgb': 'RGB values', 'reply.json': 'scored tokens',
     'turns.json': 'cold and warm generated token IDs', 'transcript.json': 'aligned words', 'occupancy.f32': 'voxel logits'};
   const unit = units[policies.get(policy)];
   requireValue(unit && positive(count), 'direct generation comparison');
@@ -54,6 +57,8 @@ export function runnerIdentity(receipt, pair, name, builds, seen) {
     return [...identity, e.promptTokens, e.pages];
   }
   requireValue(arm.outputSha256 === d.rawSha256 && arm.generatedSha256 === arm.outputSha256, 'raw generated endpoint');
+  if (receipt.required === 'frames.rgb')
+    return [...identity, ...magiIdentity(arm, candidate ? pair.baseline.direct : null, builds)];
   if (policy === 'occupancy-volume') {
     requireValue(d.count === 64 ** 3 && arm.generatedBytes === d.count * 4 && positive(d.occupied)
       && d.occupied < d.count && Number.isFinite(d.min) && Number.isFinite(d.max) && d.min < 0 && d.max > 0,

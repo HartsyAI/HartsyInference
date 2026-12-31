@@ -1,3 +1,4 @@
+import {magiCapture} from './magi2.mjs';
 // Only the operator runs this module. File names come from the fixed endpoint contract.
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
@@ -85,14 +86,17 @@ function captureRunner(directory, policy, required) {
     && config.generation && typeof config.generation === 'object' && !Array.isArray(config.generation)
     && Object.keys(config.generation).length > 0, 'runner configuration');
   const traceSha256 = hash(read('trace.log'));
-  requireValue(['control.rgb', 'original.rgb', 'transcript.json', 'reply.json', 'turns.json', 'occupancy.f32'].includes(required),
+  requireValue(['frames.rgb', 'control.rgb', 'original.rgb', 'transcript.json', 'reply.json', 'turns.json', 'occupancy.f32'].includes(required),
     'runner output');
   const bytes = read(required);
   const rawSha256 = hash(bytes);
   const d = {policy, runnerSha256, binarySha256, rawSha256, traceSha256};
   let values = [];
   let output = {generatedBytes: bytes.length, generatedSha256: rawSha256, outputSha256: rawSha256};
-  if (required === 'reply.json') output = cancellation(bytes, commit, d, values);
+  if (required === 'frames.rgb') {
+    magiCapture(bytes, read, config.generation, d);
+    values = bytes;
+  } else if (required === 'reply.json') output = cancellation(bytes, commit, d, values);
   else if (required === 'turns.json') output = mappedTurns(bytes, read('events.json'), config.generation, d, values);
   else if (required === 'transcript.json') transcript(bytes, config.generation, d, values);
   else if (required === 'occupancy.f32') volume(bytes, d, values);
