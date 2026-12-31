@@ -1,9 +1,12 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Moe;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Magi2;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.Ssm;
@@ -17,6 +20,28 @@ namespace HartsyInference.Engine.Tests.Parity;
 
 public sealed class Magi2GenerationTests(ITestOutputHelper log)
 {
+    [Fact]
+    public void QueryTilesPreserveFullAttentionAndSinkMass()
+    {
+        using CpuBackend backend = new();
+        const int count = 13;
+        using Tensor q = new(new TensorShape(1, 64, count, 128), DType.F32);
+        using Tensor k = new(new TensorShape(1, 8, count, 128), DType.F32);
+        using Tensor v = new(k.Shape, DType.F32);
+        TorchCompatibleNoise.Stream noise = new(42);
+        noise.Fill(q.AsSpan<float>());
+        noise.Fill(k.AsSpan<float>());
+        noise.Fill(v.AsSpan<float>());
+        using Tensor rows = new(new TensorShape(count, 64 * 128), DType.F32);
+        using Tensor mass = new(new TensorShape(1, 64, count), DType.F32);
+        using Tensor tiled = new(rows.Shape, DType.F32);
+        using Tensor lse = new(mass.Shape, DType.F32);
+        Magi2Block.Attend(backend, rows, mass, q, k, v);
+        Magi2Block.Attend(backend, tiled, lse, q, k, v, queryLimit: 6);
+        Assert.True(rows.AsReadOnlySpan<float>().SequenceEqual(tiled.AsReadOnlySpan<float>()));
+        Assert.True(mass.AsReadOnlySpan<float>().SequenceEqual(lse.AsReadOnlySpan<float>()));
+    }
+
     [Fact]
     public void PacksVideoWithoutTouchingPaddingOrAudio()
     {
@@ -55,24 +80,105 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
 
     [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS")]
     [Trait("Category", "GpuIntegration")]
-    public async Task GenerateClip()
+    public Task GenerateClip() => Generate(32, 32, new() { ExpertCacheRam = "12MiB", ExpertCacheVram = "6MiB" });
+
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS", "MAGI2_FFMPEG")]
+    [Trait("Category", "GpuIntegration")]
+    public Task Generate720p() => Generate(1280, 720, null);
+
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS", "MAGI2_FFMPEG")]
+    [Trait("Category", "GpuIntegration")]
+    [Trait("Duration", "Long")]
+    public Task FullSchedule720p() =>
+        Generate(1280, 720, new() { ExpertCacheRam = "3GiB", ExpertCacheVram = "3GiB" }, steps: 16);
+
+    private async Task Generate(int width, int height, MemoryPolicy? memory, int steps = 1)
     {
-        static string PathFor(string key) => Environment.GetEnvironmentVariable("MAGI2_" + key)!;
         using InferenceEngine engine = new("cuda");
         Magi2Request request = new(PathFor("W4A8"), PathFor("TEXT"), PathFor("WAN"), PathFor("EAR"), PathFor("STATS"),
-            "Rain", 16, 16, 0.08, 42, Steps: 1, Memory: new() { ExpertCacheRam = "12MiB", ExpertCacheVram = "6MiB" });
-        VideoGenerationResult result = await engine.Video.GenerateMagi2Async(request);
-        Assert.Equal(25, result.Fps);
-        Assert.Equal(2, result.Frames.Count);
-        Assert.Equal(16 * 16 * 3, result.Frames[0].Rgb.Length);
-        Assert.NotNull(result.Audio);
-        Assert.Equal(2, result.Audio.ChannelCount);
-        Assert.Equal(3528, result.Audio.FrameCount);
-        foreach (float[] samples in result.Audio.Channels)
+            "Rain", width, height, 0.24, 42, Steps: steps, Memory: memory);
+        StepCounter progress = new();
+        VideoGenerationResult result = await engine.Video.GenerateMagi2Async(request, progress);
+        Assert.Equal(steps, progress.Completed);
+        CheckMedia(result, width, height);
+        Assert.False(result.Frames[0].Rgb.SequenceEqual(result.Frames[4].Rgb));
+    }
+
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_FEATURES")]
+    [Trait("Category", "GpuIntegration")]
+    public void ReusesExpertsBetweenSteps()
+    {
+        string path = PathFor("W4A8");
+        using ShardedSafeTensorSet source = ShardedSafeTensorSet.OpenFiles([path],
+            new ShardSetOptions { PreadOnlyShards = [Path.GetFileName(path)] });
+        using ShardedSafeTensorSet features = ShardedSafeTensorSet.OpenFiles([PathFor("FEATURES")]);
+        using Tensor text = features.ReadTensor("text");
+        using CpuBackend host = new();
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        cuda.CacheWeightCasts = false;
+        const long budget = 32 * Magi2Residency.ExpertBytes;
+        MoeExpertOffload device = CudaMoeOffload.CreateDeviceOnly(cuda, budget, []);
+        using Magi2Residency residency = new(host, budget * 4, device, cuda);
+        using Tensor video = new(new TensorShape([1, 48, 1, 1, 1]), DType.F32);
+        using Tensor audio = new(new TensorShape(4, 64), DType.F32);
+        long firstHits = 0;
+        int completed = 0;
+        Magi2Sampler.Sample(host, source, text, video, audio, 42, steps: 2, residency, progress: step =>
         {
-            Assert.True(samples.All(float.IsFinite));
-            Assert.Contains(samples, sample => sample != 0);
+            completed++;
+            Assert.Equal(completed, step);
+            log.WriteLine($"Step {step} device {device.Cache.Stats}, host {residency.Stats}, routes {device.Stats}");
+            Assert.Equal(budget, device.Cache.Stats.ResidentBytes);
+            Assert.Equal(budget * 4, residency.Stats.ResidentBytes);
+            Assert.Equal(0, device.Cache.Stats.PinnedExperts);
+            Assert.Equal(0, residency.Stats.PinnedExperts);
+            Assert.Equal(0, source.MappedShardCount);
+            if (step == 1)
+            {
+                Assert.Equal(0, device.Stats.ResidentRows);
+                firstHits = residency.Stats.Hits;
+            }
+            else
+            {
+                Assert.True(device.Cache.Stats.Hits > 0 && device.Stats.ResidentRows > 0);
+                Assert.True(residency.Stats.Hits > firstHits);
+            }
+        }, transformerBackend: cuda);
+        Assert.Equal(2, completed);
+        Assert.True(video.AsReadOnlySpan<float>().ToArray().All(float.IsFinite));
+        Assert.True(audio.AsReadOnlySpan<float>().ToArray().All(float.IsFinite));
+    }
+
+    [RealWeightsFact("MAGI2_WAN")]
+    [Trait("Category", "GpuIntegration")]
+    public void WanCudaMatchesHost()
+    {
+        using CpuBackend host = new();
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        using Tensor video = new(new TensorShape([1, 48, 3, 2, 2]), DType.F32);
+        new TorchCompatibleNoise.Stream(42).Fill(video.AsSpan<float>());
+        List<VideoFrame> baseline = Magi2Media.DecodeVideo(host, video, PathFor("WAN"), default);
+        List<VideoFrame> frames = Magi2Media.DecodeVideo(cuda, video, PathFor("WAN"), default);
+        Assert.Equal(10, frames.Count);
+        for (int i = 0; i < frames.Count; i++)
+        {
+            double error = frames[i].Rgb.Zip(baseline[i].Rgb, (x, y) => Math.Abs(x - y)).Average();
+            log.WriteLine($"Frame {i} mean absolute RGB difference {error:F3}");
+            Assert.InRange(error, 0, 5);
         }
+    }
+
+    [RealWeightsFact("MAGI2_WAN")]
+    [Trait("Category", "GpuIntegration")]
+    public void WanCuda720p()
+    {
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        using Tensor video = new(new TensorShape([1, 48, 2, 45, 80]), DType.F32);
+        new TorchCompatibleNoise.Stream(42).Fill(video.AsSpan<float>());
+        List<VideoFrame> frames = Magi2Media.DecodeVideo(cuda, video, PathFor("WAN"), default);
+        Assert.Equal(6, frames.Count);
+        Assert.All(frames, frame => Assert.Equal(1280 * 720 * 3, frame.Rgb.Length));
+        Assert.False(frames[0].Rgb.SequenceEqual(frames[4].Rgb));
     }
 
     [RealWeightsFact("MAGI2_TEXT")]
@@ -118,29 +224,8 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         using CpuBackend backend = new();
         using Tensor video = Load("video", new TensorShape([1, 48, 2, 2, 2]));
         using Tensor audio = Load("audio", new TensorShape(11, 64));
-        VideoGenerationResult result = Magi2Media.Decode(backend, video, audio, PathFor("WAN"), PathFor("EAR"), PathFor("STATS"), default);
-        Assert.Equal(25, result.Fps);
-        Assert.Equal(6, result.Frames.Count);
-        Assert.Equal(result.Frames[^2].Rgb, result.Frames[^1].Rgb);
-        Assert.All(result.Frames, frame => Assert.Equal(32 * 32 * 3, frame.Rgb.Length));
-        Assert.NotNull(result.Audio);
-        Assert.Equal(44100, result.Audio.SampleRate);
-        Assert.Equal(2, result.Audio.ChannelCount);
-        Assert.Equal(10584, result.Audio.FrameCount);
-        foreach (float[] channel in result.Audio.Channels)
-        {
-            Assert.True(channel.All(float.IsFinite));
-            Assert.Contains(channel, value => value != 0);
-        }
-        if (Environment.GetEnvironmentVariable("MAGI2_CLIP") is { } output)
-        {
-            string dir = FrameWriter.WriteFrames(result.Frames.Select(f => f.Rgb).ToArray(), 32, 32, output, "rain");
-            VideoOutputWriter.Written written = VideoOutputWriter.Finish(dir, result.Audio, 25, PathFor("FFMPEG"));
-            log.WriteLine(dir);
-            Assert.NotNull(written.Mp4Path);
-        }
-
-        static string PathFor(string key) => Environment.GetEnvironmentVariable("MAGI2_" + key)!;
+        VideoGenerationResult result = Magi2Media.Decode(backend, backend, video, audio, PathFor("WAN"), PathFor("EAR"), PathFor("STATS"), default);
+        CheckMedia(result);
 
         static Tensor Load(string name, TensorShape shape)
         {
@@ -152,6 +237,49 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
             Tensor zero = new(shape, DType.F32);
             zero.AsSpan<float>().Clear();
             return zero;
+        }
+    }
+
+    private sealed class StepCounter : IProgress<int>
+    {
+        public int Completed { get; private set; }
+
+        public void Report(int step)
+        {
+            Assert.Equal(Completed + 1, step);
+            Completed = step;
+            Console.WriteLine($"MAGI-2 completed step {step} at {DateTime.UtcNow:O}");
+        }
+    }
+
+    private static string PathFor(string key) => Environment.GetEnvironmentVariable("MAGI2_" + key)!;
+
+    private void CheckMedia(VideoGenerationResult result, int width = 32, int height = 32)
+    {
+        Assert.Equal(25, result.Fps);
+        Assert.Equal(6, result.Frames.Count);
+        Assert.Equal(result.Frames[^2].Rgb, result.Frames[^1].Rgb);
+        Assert.All(result.Frames, frame =>
+        {
+            Assert.Equal(width, frame.Width);
+            Assert.Equal(height, frame.Height);
+            Assert.Equal(width * height * 3, frame.Rgb.Length);
+        });
+        Assert.NotNull(result.Audio);
+        Assert.Equal(44100, result.Audio.SampleRate);
+        Assert.Equal(2, result.Audio.ChannelCount);
+        Assert.Equal(10584, result.Audio.FrameCount);
+        foreach (float[] channel in result.Audio.Channels)
+        {
+            Assert.True(channel.All(float.IsFinite));
+            Assert.Contains(channel, value => value != 0);
+        }
+        if (Environment.GetEnvironmentVariable("MAGI2_CLIP") is { } output)
+        {
+            string dir = FrameWriter.WriteFrames(result.Frames.Select(f => f.Rgb).ToArray(), width, height, output, "rain");
+            VideoOutputWriter.Written written = VideoOutputWriter.Finish(dir, result.Audio, 25, PathFor("FFMPEG"));
+            log.WriteLine(dir);
+            Assert.NotNull(written.Mp4Path);
         }
     }
 
