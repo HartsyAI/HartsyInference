@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using HartsyInference.Core.Numerics;
 
 namespace HartsyInference.Core.Tensors;
@@ -211,6 +212,24 @@ public static unsafe class Int8ConvRotCodec
                 int span = stride * 4;
                 for (int blockStart = 0; blockStart < groupSize; blockStart += span)
                 {
+                    // All strides after the first are multiples of four. Keep scalar addition order.
+                    if (Vector128.IsHardwareAccelerated && stride >= 4)
+                    {
+                        for (int i = 0; i < stride; i += 4)
+                        {
+                            float* p = group + blockStart + i;
+                            Vector128<float> x = Vector128.Load(p);
+                            Vector128<float> y = Vector128.Load(p + stride);
+                            Vector128<float> z = Vector128.Load(p + 2 * stride);
+                            Vector128<float> w = Vector128.Load(p + 3 * stride);
+                            Vector128<float> total = x + y + z + w;
+                            ((total - w * 2f) * 0.5f).Store(p);
+                            ((total - z * 2f) * 0.5f).Store(p + stride);
+                            ((total - y * 2f) * 0.5f).Store(p + 2 * stride);
+                            ((total - x * 2f) * 0.5f).Store(p + 3 * stride);
+                        }
+                        continue;
+                    }
                     for (int lane = 0; lane < stride; lane++)
                     {
                         float* a = group + blockStart + lane;
