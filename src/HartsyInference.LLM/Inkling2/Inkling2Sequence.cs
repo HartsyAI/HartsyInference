@@ -1,3 +1,4 @@
+using System.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Generation.Speculation;
 using HartsyInference.LLM.Transformer;
@@ -224,7 +225,7 @@ internal sealed class Inkling2Sequence : ISequenceState, ISpeculativeDraftProvid
         internal void Convolve(Tensor input, Tensor kernel, Tensor? taps, int start, int channelOffset, int headDim)
         {
             int channels = (int)input.Shape[1], rows = (int)input.Shape[0], size = (int)kernel.Shape[1];
-            int history = _history, heads = channels / headDim;
+            int history = _history, group = taps is null ? channels : headDim, heads = channels / group;
             int offset = channelOffset * history;
             ReadOnlySpan<float> weights = kernel.AsReadOnlySpan<float>();
             ReadOnlySpan<float> dynamicTaps = taps is null ? default : taps.AsReadOnlySpan<float>();
@@ -235,22 +236,57 @@ internal sealed class Inkling2Sequence : ISequenceState, ISpeculativeDraftProvid
             if (kept > 0) past[(rows * channels)..].CopyTo(next);
             data[^((history - kept) * channels)..].CopyTo(next[(kept * channels)..]);
             float scale = 1f / MathF.Sqrt((taps is null ? 1 : 2) * size + 1);
+            // Transpose once per prefill so a vector covers adjacent channels at the same lag.
+            int width = Vector<float>.Count;
+            using Tensor? packed = Vector.IsHardwareAccelerated && rows >= 8 && group >= width
+                ? new Tensor(new TensorShape(size, channels), DType.F32) : null;
+            Span<float> byLag = packed is null ? default : packed.AsSpan<float>();
+            if (packed is not null)
+            {
+                for (int lag = 0; lag < size; lag++)
+                    for (int i = 0; i < channels; i++)
+                        byLag[lag * channels + i] = weights[i * size + size - 1 - lag];
+            }
             // Reverse traversal keeps all earlier inputs raw until their last use.
             for (int row = rows - 1; row >= 0; row--)
             {
-                for (int i = 0; i < channels; i++)
+                int lags = Math.Min(size, start + row + 1);
+                for (int head = 0; head < heads; head++)
                 {
-                    float sum = data[row * channels + i];
-                    int dynamicOffset = (row * heads + i / headDim) * size;
-                    for (int lag = 0; lag < size && lag <= start + row; lag++)
+                    int dynamicOffset = (row * heads + head) * size;
+                    int i = head * group, end = i + group;
+                    if (packed is not null)
                     {
-                        int index = row - lag;
-                        float x = index >= 0 ? data[index * channels + i] : past[(history + index) * channels + i];
-                        float tap = weights[i * size + size - 1 - lag];
-                        if (taps is not null) tap += dynamicTaps[dynamicOffset + lag];
-                        sum += x * tap;
+                        for (; i <= end - width; i += width)
+                        {
+                            Span<float> target = data[(row * channels + i)..];
+                            Vector<float> sum = new(target);
+                            for (int lag = 0; lag < lags; lag++)
+                            {
+                                int index = row - lag;
+                                ReadOnlySpan<float> source = index >= 0 ? data[(index * channels + i)..]
+                                    : past[((history + index) * channels + i)..];
+                                Vector<float> tap = new(byLag[(lag * channels + i)..]);
+                                if (taps is not null) tap += new Vector<float>(dynamicTaps[dynamicOffset + lag]);
+                                sum += new Vector<float>(source) * tap;
+                            }
+                            (sum * scale).CopyTo(target);
+                        }
                     }
-                    data[row * channels + i] = sum * scale;
+                    // Short chunks and each head's tail retain the channel-major scalar path.
+                    for (; i < end; i++)
+                    {
+                        float sum = data[row * channels + i];
+                        for (int lag = 0; lag < lags; lag++)
+                        {
+                            int index = row - lag;
+                            float x = index >= 0 ? data[index * channels + i] : past[(history + index) * channels + i];
+                            float tap = weights[i * size + size - 1 - lag];
+                            if (taps is not null) tap += dynamicTaps[dynamicOffset + lag];
+                            sum += x * tap;
+                        }
+                        data[row * channels + i] = sum * scale;
+                    }
                 }
             }
         }
