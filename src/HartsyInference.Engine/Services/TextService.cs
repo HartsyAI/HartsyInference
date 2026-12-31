@@ -366,8 +366,10 @@ public sealed partial class TextService : ITextService, IDisposable
     private DeploymentState ServingState(DeploymentRecord record, out TextDeviceSlot? slot)
     {
         _slots.TryGetValue(record.DeviceKey, out slot);
-        return record.State == DeploymentState.Ready && slot?.Scheduler is { IsClosed: true }
-            ? DeploymentState.Degraded : record.State;
+        if (record.State != DeploymentState.Ready || slot?.Scheduler is not { } scheduler) return record.State;
+        if (scheduler.IsClosed) return DeploymentState.Degraded;
+        // The registry still owns the model. A timed-out unload resumes admission on this same worker.
+        return scheduler.IsDraining ? DeploymentState.Draining : DeploymentState.Ready;
     }
 
     private DeploymentStatus Snapshot(DeploymentRecord record)
