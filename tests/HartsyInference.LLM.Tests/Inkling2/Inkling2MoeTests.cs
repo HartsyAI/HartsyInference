@@ -1,8 +1,11 @@
+using System.Reflection;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Inkling2;
 using HartsyInference.ModelAssets.Gguf;
 using HartsyInference.ModelAssets.Gguf.Codecs;
+using HartsyInference.Tests.Shared;
 
 namespace HartsyInference.LLM.Tests.Inkling2;
 
@@ -108,6 +111,64 @@ public sealed class Inkling2MoeTests
             double value = actual.AsReadOnlySpan<float>()[0];
             Assert.True(Math.Abs(value - expected) < 2e-5 * Math.Max(1, Math.Abs(expected)), $"{dtype.Name} produced {value}, expected {expected}");
         }
+    }
+
+    [Fact]
+    public void PackedExpertViewsAreReusedAndScaledEvenWhenTheKernelHasNoAlpha()
+    {
+        const int width = 32;
+        foreach (DType type in new[] { DType.IQ4_NL, DType.Q8_0 })
+        {
+            using Fixture f = new();
+            f.Add(Router, new(2, width), DType.F32).AsSpan<float>()[width] = 1f;
+            foreach (string key in new[] { GateUp, Down })
+            {
+                int rows = key == GateUp ? width * 2 : width;
+                Tensor bank = f.Add(key + ".weight", new(2, rows, width), type);
+                Span<byte> selected = bank.AsSpan<byte>()[(bank.AsSpan<byte>().Length / 2)..];
+                int stride = selected.Length / rows;
+                // One nonzero gate/up pair and one down row. The input and the activated hidden row are one-hot.
+                for (int row = 0; row < rows; row += width)
+                {
+                    Span<byte> bytes = selected.Slice(row * stride, stride);
+                    bytes[1] = 0x3C;
+                    bytes[2] = type == DType.IQ4_NL ? (byte)0x88 : (byte)1;
+                }
+                f.Add(key + ".scale", new(2), 0f, key == GateUp ? 0.25f : 0.5f);
+            }
+            using Inkling2Moe moe = new(0, Config(width), f.Weights);
+            Tensor x = f.Add("input", new(1, width), DType.F32);
+            x.AsSpan<float>()[0] = 1f;
+            using Tensor expected = moe.Forward(f.Cpu, x);
+            Assert.True(expected.AsReadOnlySpan<float>()[0] > 0);
+            List<Tensor> calls = [];
+            IBackend device = ForwardingBackend.Create(f.Cpu, (output, input, weight, bias) =>
+            {
+                if (!weight.DType.IsQuantized) return false;
+                calls.Add(weight);
+                Assert.Equal(1f, weight.Fp8ScaleFactor);
+                using Tensor decoded = GgufDequantizer.Dequantize(weight, DType.F32);
+                f.Cpu.Linear(output, input, decoded, bias);
+                return true;
+            }, DispatchProxy.Create<IBackend, PackedSupport>(), new HashSet<string> { nameof(IBackend.SupportsResidentQuant) });
+            for (int i = 0; i < 2; i++)
+            {
+                using Tensor actual = moe.Forward(device, x);
+                Assert.Equal(expected.AsReadOnlySpan<float>().ToArray(), actual.AsReadOnlySpan<float>().ToArray());
+            }
+            Assert.Equal(4, calls.Count);
+            Assert.Equal(new TensorShape(2 * width, width), calls[0].Shape);
+            Assert.Equal(new TensorShape(width, width), calls[1].Shape);
+            Assert.Same(calls[0], calls[2]);
+            Assert.Same(calls[1], calls[3]);
+        }
+    }
+
+    /// <summary>Advertise quantized projections to a CPU test double that executes the packed-weight path.</summary>
+    public class PackedSupport : DispatchProxy
+    {
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) =>
+            targetMethod?.Name == nameof(IBackend.SupportsResidentQuant) ? true : throw new NotSupportedException();
     }
 
     [Fact]

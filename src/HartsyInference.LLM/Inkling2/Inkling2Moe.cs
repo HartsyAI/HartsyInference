@@ -82,6 +82,7 @@ internal sealed class Inkling2Moe : IDisposable
     private sealed class ExpertBank
     {
         private readonly Tensor _flat;
+        private readonly Tensor[] _views = [];
         private readonly Tensor? _outerScale;
         private readonly QuantRecipe? _recipe;
         private readonly bool _interleaved;
@@ -145,6 +146,17 @@ internal sealed class Inkling2Moe : IDisposable
             else if (bank.DType != DType.F32 && bank.DType != DType.F16 && bank.DType != DType.BF16
                 && (hf || !GgufCodecRegistry.Supports(bank.DType)))
                 throw new NotSupportedException($"Unsupported '{name}' dtype {bank.DType.Name}.");
+
+            if (_recipe is null && !_interleaved)
+            {
+                // Stable zero-copy views let the backend retain hot experts under its own residency budget.
+                _views = new Tensor[experts];
+                for (int i = 0; i < experts; i++)
+                {
+                    _views[i] = _flat.SliceRows((long)i * rows, rows);
+                    owned.Add(_views[i]);
+                }
+            }
         }
 
         private static void ValidateScales(Tensor tensor, int experts, string key)
@@ -156,17 +168,12 @@ internal sealed class Inkling2Moe : IDisposable
         }
 
         /// <summary>Returns one expert matrix. Only supported GGUF formats stay packed through the device projection.</summary>
-        internal Tensor Read(IBackend backend, int expert)
+        internal MoeFeedForward.StreamedProjection Read(IBackend backend, int expert)
         {
             long offset = (long)expert * _rows;
             float factor = _outerScale?.AsReadOnlySpan<float>()[expert] ?? 1f;
-            if (_recipe is null && !_interleaved &&
-                (_flat.DType.IsQuantized ? backend.SupportsResidentQuant(_flat) : factor == 1f))
-            {
-                Tensor view = _flat.SliceRows(offset, _rows);
-                view.Fp8ScaleFactor *= factor;
-                return view;
-            }
+            if (_views.Length > 0 && (!_flat.DType.IsQuantized || backend.SupportsResidentQuant(_views[expert])))
+                return new MoeFeedForward.StreamedProjection(_views[expert], factor, Borrowed: true);
 
             Tensor result = new(new TensorShape(_rows, _cols), DType.F32);
             try
@@ -192,7 +199,7 @@ internal sealed class Inkling2Moe : IDisposable
                     // The release stores [gate0,up0,gate1,up1,...] where GGUF concatenates the two projections.
                     _host.Permute0213(result, temporary, _rows / 2, 2, _cols);
                 }
-                return result;
+                return new MoeFeedForward.StreamedProjection(result);
             }
             catch
             {
