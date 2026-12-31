@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Generation.Speculation;
@@ -245,9 +246,32 @@ public sealed class Inkling2Transformer : IGenerationModel, ISequenceDraft
 
     public IEnumerable<Tensor> EnumerateWeights(bool includeRedundantSplits) => _weights.Values;
 
-    // Place the matrices every token uses before repeated routes compete for the same device memory.
-    internal IEnumerable<Tensor> DenseProjections() =>
-        _weights.Where(static entry => Inkling2LanguageModel.IsDeviceProjection(entry.Key)).Select(static entry => entry.Value);
+    // Prioritize dense projections, then whole banks in the repeated core. Contiguous views let the backend upload
+    // one bank per allocation. Leave other experts on demand, including native banks that require conversion.
+    internal void PreloadProjections()
+    {
+        IBackend backend = OutputBackend;
+        long headroom = Math.Max(0, EngineKnobs.PreloadHeadroomMb.Value) << 20;
+        long budget = backend.FreeMemoryBytes() - headroom;
+        List<Tensor> dense = [];
+        foreach ((string name, Tensor weight) in _weights)
+        {
+            if (!Inkling2LanguageModel.IsDeviceProjection(name)) continue;
+            long bytes = Tensor.ComputeByteSize(weight.Shape, weight.DType);
+            if (bytes > budget) continue;
+            dense.Add(weight);
+            budget -= bytes;
+        }
+        backend.PreloadWeights(dense);
+        for (int i = Config.CoreStart; i < Config.CoreEnd && Config.Passes > 1; i++)
+        {
+            IReadOnlyList<Tensor>[] groups = _layers[i].ExpertGroups;
+            if (groups.Any(g => g.Count == 0 || (g[0].DType.IsQuantized && !backend.SupportsResidentQuant(g[0])))) continue;
+            long bytes = groups.Sum(g => Tensor.ComputeByteSize(g[0].Shape, g[0].DType) * g.Count);
+            if (bytes > backend.FreeMemoryBytes() - headroom) break;
+            backend.PreloadWeightGroups(groups);
+        }
+    }
 
     public long EstimateSequenceBytes(int contextTokens)
     {

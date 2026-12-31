@@ -1028,7 +1028,7 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         Inkling2LanguageModel model = Inkling2LanguageModel.Load(path, backend);
         slot.Inkling2 = model;
-        if (backend.Device.IsCuda) backend.PreloadWeights(model.Transformer.DenseProjections());
+        if (backend.Device.IsCuda) model.Transformer.PreloadProjections();
         slot.Pipeline = new TextGenerationPipeline(model.Transformer, model.Tokenizer, model.Template)
         {
             Admission = (prompt, generated) => (long)prompt + generated > model.Config.MaxContext
@@ -2757,7 +2757,7 @@ public sealed partial class TextService : ITextService, IDisposable
         {
             // Expert banks remain mapped. The generic dense model's all-F32 expansion estimate does not apply.
             // Avoid filling a small card with duplicate widened copies of the first routed experts.
-            if (backend.Device.IsCuda && request.CacheWeightCasts is null && new FileInfo(path).Length > backend.GetVramInfo().Item1)
+            if (backend.Device.IsCuda && request.CacheWeightCasts is null && new FileInfo(path).Length > backend.FreeMemoryBytes())
                 request = request with { CacheWeightCasts = false };
             ApplySingleDeviceCasts(slot, backend, request, placement);
             LoadInkling2(slot, path, backend);
