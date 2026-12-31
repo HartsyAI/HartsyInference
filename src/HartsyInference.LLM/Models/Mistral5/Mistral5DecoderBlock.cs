@@ -75,7 +75,9 @@ public sealed class Mistral5DecoderBlock : IDisposable
     }
 
     /// <summary>Applies the decoder block to [streams, tokens, hidden] in place.</summary>
-    public void Forward(Tensor streams)
+    public void Forward(Tensor streams) => Forward(streams, null);
+
+    internal void Forward(Tensor streams, Mistral5ExpertWindow? expertWindow)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (streams.Shape.Rank != 3 || streams.Shape[0] != _config.ResidualStreams || streams.Shape[1] <= 0
@@ -105,7 +107,7 @@ public sealed class Mistral5DecoderBlock : IDisposable
         _backend.RmsNorm(input, input, _feedForwardNorm!, _config.NormEpsilon);
         if (_moe is not null)
         {
-            _moe.Forward(output, shortcut!, input);
+            _moe.Forward(output, shortcut!, input, expertWindow);
         }
         else
         {
