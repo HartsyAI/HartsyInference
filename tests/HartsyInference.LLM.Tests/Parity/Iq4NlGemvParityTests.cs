@@ -16,7 +16,7 @@ public sealed class Iq4NlGemvParityTests(ITestOutputHelper log)
     public void DecodeCoversBothNibbleHalvesBiasRowTailsAndExpertShapes()
     {
         using CudaBackend cuda = GpuDevices.OpenCuda();
-        foreach ((int rows, int width) in new[] { (1, 32), (17, 96), (2304, 1152), (2304, 2304) })
+        foreach ((int rows, int width) in new[] { (1, 32), (1, 64), (17, 96), (2304, 1152), (2304, 2304) })
         {
             using Tensor weight = Packed(rows, width);
             using Tensor bias = new(new TensorShape(rows), DType.F32);
@@ -121,6 +121,10 @@ public sealed class Iq4NlGemvParityTests(ITestOutputHelper log)
     {
         int rows = checked((int)weight.Shape[0]), width = checked((int)weight.Shape[1]);
         using Tensor dense = GgufDequantizer.Dequantize(weight, DType.F32);
+        // Larger batches expand four quant blocks per CTA. Check its F16 results separately
+        // from the packed F32 decode below, including the last one, two or three warps.
+        using Tensor expanded = cuda.DequantizeToF32(weight);
+        ReadOnlySpan<float> widened = expanded.AsReadOnlySpan<float>();
         using Tensor input = new(new TensorShape(1, 1, width), DType.F32);
         using Tensor output = new(new TensorShape(1, 1, rows), DType.F32);
         Span<float> x = input.AsSpan<float>();
@@ -135,6 +139,8 @@ public sealed class Iq4NlGemvParityTests(ITestOutputHelper log)
             double magnitude = Math.Abs(dot);
             for (int j = 0; j < width; j++)
             {
+                if (bias is null && widened[i * width + j] != (float)(Half)row[j])
+                    Assert.Fail($"IQ4_NL expansion mismatch at row {i}, column {j} of [{rows}, {width}].");
                 double value = (double)row[j] * x[j];
                 dot += value;
                 magnitude += Math.Abs(value);

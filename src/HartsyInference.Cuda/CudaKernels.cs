@@ -397,8 +397,8 @@ public sealed partial class CudaKernels : IDisposable
     /// <summary>The gated residual and affine FP8 kernels process one element per thread without a grid stride.</summary>
     internal const long MaxModulationElements = (long)int.MaxValue * BlockSize;
 
-    /// <summary>Every GGUF dequant kernel by its dtype: the function, and the threads one launch block runs (one block per quant block). Adding a type is one <see cref="BindGgufDequant"/> line.</summary>
-    private readonly Dictionary<DType, (nint Function, int ThreadsPerBlock)> _ggufDequant = new();
+    /// <summary>Each GGUF dequant kernel and the number of threads and quant blocks per CUDA block.</summary>
+    private readonly Dictionary<DType, (nint Function, int ThreadsPerBlock, int QuantBlocks)> _ggufDequant = new();
     private readonly List<CudaModule> _ownedModules = [];
     private int _disposed;
 
@@ -1055,7 +1055,7 @@ public sealed partial class CudaKernels : IDisposable
         BindGgufDequant(DType.Q5_K, "dequant_q5_k_to_f16", threadsPerBlock: 256);
         BindGgufDequant(DType.Q6_K, "dequant_q6_k_to_f16", threadsPerBlock: 64);
         BindGgufDequant(DType.IQ4_XS, "dequant_iq4_xs_to_f16", threadsPerBlock: 256);
-        CudaModule iq4Nl = BindGgufDequant(DType.IQ4_NL, "dequant_iq4_nl_to_f16", threadsPerBlock: 32);
+        CudaModule iq4Nl = BindGgufDequant(DType.IQ4_NL, "dequant_iq4_nl_to_f16", threadsPerBlock: 128, quantBlocks: 4);
         _mulMatVecIQ4NlF32 = iq4Nl.GetFunction("mul_mat_vec_iq4_nl_f32");
         _mulMatVecIQ4NlF32Batch = iq4Nl.GetFunction("mul_mat_vec_iq4_nl_f32_mb");
         BindGgufDequant(DType.NVFP4, "dequant_nvfp4_gguf_to_f16", threadsPerBlock: 64);
@@ -3617,25 +3617,25 @@ public sealed partial class CudaKernels : IDisposable
 
     // ── GGUF Dequant Launches ────────────────────────────────────────────
 
-    private CudaModule BindGgufDequant(DType dtype, string kernel, int threadsPerBlock)
+    private CudaModule BindGgufDequant(DType dtype, string kernel, int threadsPerBlock, int quantBlocks = 1)
     {
         CudaModule module = LoadOwnedModule(Ptx(kernel));
-        _ggufDequant[dtype] = (module.GetFunction(kernel), threadsPerBlock);
+        _ggufDequant[dtype] = (module.GetFunction(kernel), threadsPerBlock, quantBlocks);
         return module;
     }
 
     /// <summary>The GGUF dtypes with a resident dequant kernel here — what <c>SupportsResidentQuant</c> answers from.</summary>
     public IReadOnlyCollection<DType> GgufDequantTypes => _ggufDequant.Keys;
 
-    /// <summary>Launches the GGUF → F16 dequant for <paramref name="dtype"/>; one block per quant block, so <paramref name="elementCount"/> must be a multiple of the dtype's block size.</summary>
+    /// <summary>Expands whole GGUF quant blocks of <paramref name="dtype"/> to F16.</summary>
     public unsafe void LaunchGgufDequantToF16(DType dtype, ulong output, ulong input, int elementCount, nint stream)
     {
-        if (!_ggufDequant.TryGetValue(dtype, out (nint Function, int ThreadsPerBlock) kernel))
+        if (!_ggufDequant.TryGetValue(dtype, out (nint Function, int ThreadsPerBlock, int QuantBlocks) kernel))
             throw new NotSupportedException($"GPU dequant for {dtype} is not implemented. Supported: {string.Join(", ", _ggufDequant.Keys)}.");
         int blockElems = dtype.BlockElementCount;
         if (elementCount % blockElems != 0)
             throw new ArgumentException($"{dtype} element count must be a multiple of {blockElems}, got {elementCount}.");
-        LaunchDequantImpl(kernel.Function, output, input, elementCount / blockElems, kernel.ThreadsPerBlock, stream);
+        LaunchDequantImpl(kernel.Function, output, input, elementCount / blockElems, kernel.ThreadsPerBlock, kernel.QuantBlocks, stream);
     }
 
     /// <summary>Fused Q4_K × F32 matrix-vector product for decode (M small). Computes output[M,N] = input[M,K] × dequant(weight[N,K])^T (+ bias), reading the Q4_K bytes once and dequantizing inline — no F16 weight materialization. K must be a multiple of 256 (guaranteed for Q4_K). One CUDA block (256 threads) per output element; grid = (N, M).</summary>
@@ -3893,7 +3893,7 @@ public sealed partial class CudaKernels : IDisposable
             0, stream, (nint)args, 0).ThrowOnError();
     }
 
-    private unsafe void LaunchDequantImpl(nint func, ulong output, ulong input, int superBlockCount, int threadsPerBlock, nint stream)
+    private unsafe void LaunchDequantImpl(nint func, ulong output, ulong input, int superBlockCount, int threadsPerBlock, int quantBlocks, nint stream)
     {
         ulong outArg = output, inArg = input;
         uint countArg = (uint)superBlockCount;
@@ -3903,7 +3903,7 @@ public sealed partial class CudaKernels : IDisposable
         args[2] = &countArg;
         CudaDriverApi.cuLaunchKernel(
             func,
-            (uint)superBlockCount, 1, 1,
+            (uint)((superBlockCount + quantBlocks - 1) / quantBlocks), 1, 1,
             (uint)threadsPerBlock, 1, 1,
             0, stream, (nint)args, 0).ThrowOnError();
     }
