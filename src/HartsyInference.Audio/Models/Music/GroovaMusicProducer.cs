@@ -41,20 +41,20 @@ public sealed class GroovaMusicProducer : IDisposable
     {
         _config = config;
         _residualLayers = residualLayers;
-        _main = new(config);
-        _residual = new(config with { NumLayers = residualLayers, NoRopeOnGlobalLayers = true });
         _weights = weights;
         _packed = new(PackDecoder);
         _historyMean = historyMean;
         _historyStd = historyStd;
+        _main = GenericTransformer.LoadOwnedHeadless(config, weights, "base_lm._model", includeEmbedding: true);
         try
         {
-            _main.LoadWeightsNoLmHead(weights, "base_lm._model");
-            _residual.LoadWeightsHeadless(weights, "residual_lm._model");
+            _residual = GenericTransformer.LoadOwnedHeadless(
+                config with { NumLayers = residualLayers, NoRopeOnGlobalLayers = true },
+                weights, "residual_lm._model", includeEmbedding: false);
         }
         catch
         {
-            Dispose();
+            _main.Dispose();
             throw;
         }
     }

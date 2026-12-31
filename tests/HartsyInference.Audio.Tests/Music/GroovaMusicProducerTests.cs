@@ -1,11 +1,16 @@
 using HartsyInference.Audio.Models.Music;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using Xunit;
 
 namespace HartsyInference.Audio.Tests.Music;
 
+[CollectionDefinition(nameof(GroovaMusicProducerTests), DisableParallelization = true)]
+public sealed class GroovaMusicCounters;
+
+[Collection(nameof(GroovaMusicProducerTests))]
 public sealed class GroovaMusicProducerTests
 {
     [Fact]
@@ -91,6 +96,44 @@ public sealed class GroovaMusicProducerTests
     {
         GroovaMusicAcousticsTests.AddWeights(weights);
         AddLanguageWeights(weights);
+        return LoadProducer(weights);
+    }
+
+    [Fact]
+    public void BothStacksReleaseOwnedCastsOnDisposalAndPartialLoadFailure()
+    {
+        Dictionary<string, Tensor> weights = [];
+        try
+        {
+            AddLanguageWeights(weights);
+            foreach (string key in new[] { "base_lm._model.embed_tokens.weight", "residual_lm._model.norm.weight" })
+            {
+                using Tensor original = weights[key];
+                weights[key] = original.CastTo(DType.F16);
+            }
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            long before = NativeBuffer.LiveBytes;
+            using (GroovaMusicProducer model = LoadProducer(weights))
+            {
+                Assert.True(NativeBuffer.LiveBytes > before);
+            }
+            Assert.Equal(before, NativeBuffer.LiveBytes);
+            const string last = "residual_lm._model.layers.0.mlp.down_proj.weight";
+            using Tensor removed = weights[last];
+            weights.Remove(last);
+            Assert.Throws<KeyNotFoundException>(() => LoadProducer(weights));
+            Assert.Equal(before, NativeBuffer.LiveBytes);
+            Assert.Equal(512, weights["base_lm._model.embed_tokens.weight"].AsReadOnlySpan<Half>().Length);
+        }
+        finally
+        {
+            foreach (Tensor tensor in weights.Values) tensor.Dispose();
+        }
+    }
+
+    private static GroovaMusicProducer LoadProducer(Dictionary<string, Tensor> weights)
+    {
         TransformerConfig config = new()
         {
             HiddenSize = 32, NumHeads = 4, NumKvHeads = 2, HeadDim = 8, IntermediateSize = 64,
