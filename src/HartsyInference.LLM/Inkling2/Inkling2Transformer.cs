@@ -26,6 +26,11 @@ public sealed class Inkling2Transformer : IGenerationModel, ISequenceDraft
         Config = config;
         _weights = weights;
         OutputBackend = backend;
+        Capabilities = new GenerationCapabilities
+        {
+            CanSkipFinalForward = true, MaxPrefillChunk = ChunkSize, SupportsSpeculation = true,
+            MaxSpeculativeDepth = Inkling2Sequence.DraftLimit,
+        };
         int h = config.HiddenSize;
         Info = new GenerationModelInfo(Inkling2Config.Architecture, config.VocabSize, h, config.Sliding.Length, config.MaxContext);
         _embed = Weight(weights, "token_embd.weight", config.PaddedVocabSize, h);
@@ -51,11 +56,7 @@ public sealed class Inkling2Transformer : IGenerationModel, ISequenceDraft
     internal Tensor Head => _head;
     internal Func<Inkling2Transformer, IInkling2Draft?>? DraftFactory { get; set; }
     public GenerationModelInfo Info { get; }
-    public GenerationCapabilities Capabilities { get; } = new()
-    {
-        CanSkipFinalForward = true, MaxPrefillChunk = ChunkSize, SupportsSpeculation = true,
-        MaxSpeculativeDepth = Inkling2Sequence.DraftLimit,
-    };
+    public GenerationCapabilities Capabilities { get; }
     public IBackend OutputBackend { get; }
 
     ISpeculativeDraftProvider? ISequenceDraft.OpenDraft(ISequenceState state)
