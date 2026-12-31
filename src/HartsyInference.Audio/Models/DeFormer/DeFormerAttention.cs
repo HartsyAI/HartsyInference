@@ -80,7 +80,8 @@ internal sealed partial class DeFormerNetwork
         }
     }
 
-    private void FeedForward(string name, Tensor rows)
+    /// <summary>Applies a block's row-wise normalization, MLP and residual update without reordering rows.</summary>
+    internal void FeedForward(string name, Tensor rows)
     {
         using Tensor norm = new(rows.Shape, DType.F32);
         Normalize(name + ".norm", norm, rows);
