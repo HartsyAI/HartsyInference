@@ -1,6 +1,7 @@
 // This module receives bounded JSON only. It never reads a PR checkout, runs candidate code or opens a supplied path.
 import {requireValue, digest, kernelDigest, label, matches, positive} from './validation.mjs';
 import {runnerIdentity} from './runner.mjs';
+import {deformerCoverage} from './deformer.mjs';
 const commit = /^[0-9a-f]{40}$/;
 const noKernels = kernelDigest({});
 
@@ -167,6 +168,7 @@ function validateWorkloads(data, pr) {
   const entries = workloads(data);
   const seen = new Set();
   for (const receipt of entries) validateReceipt(receipt, pr, seen);
+  deformerCoverage(entries);
   return entries;
 }
 

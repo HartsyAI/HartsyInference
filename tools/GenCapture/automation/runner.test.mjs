@@ -5,8 +5,9 @@ import path from 'node:path';
 import test from 'node:test';
 import {compareRunner} from './runner-local.mjs';
 import {inklingInputs, inklingModel, inklingSettings} from './inkling2.mjs';
+import {deformerCapture} from './deformer.mjs';
 import {hash} from './validation.mjs';
-import {validateReceipt} from './receipt.mjs';
+import {review, validateReceipt} from './receipt.mjs';
 
 const baseline = 'a'.repeat(40), candidate = 'b'.repeat(40);
 const pr = {state: 'open', base: {ref: 'main', sha: baseline}, head: {sha: candidate}};
@@ -14,16 +15,16 @@ const modelSha256 = hash('model'), inputsSha256 = hash('input');
 const generation = {width: 1, height: 1, replacementSha256: hash('new model'), samples: 16000, rateHz: 16000};
 
 function capture(t, policy, required, outputs, alter = () => {}, options = generation,
-  assets = {settingsSha256: null, modelSha256, inputsSha256}) {
+  assets = {modelSha256, inputsSha256}) {
   const root = mkdtempSync(path.join(tmpdir(), 'runner-replay-'));
   t.after(() => rmSync(root, {recursive: true}));
-  const config = {backend: 'cuda:0', device: 'GPU', ...assets, generation: options};
+  const config = {backend: 'cuda:0', device: 'GPU', settingsSha256: null, ...assets, generation: options};
   function write(n, commit) {
     const dir = path.join(root, String(n));
     mkdirSync(dir);
     const run = {policy, commit, ...config, backendKind: 'cuda', recordedUtc: new Date(1750000000000 + n * 1000).toISOString(),
       peakRamBytes: 200, peakVramBytes: 100, wallMs: 300, binarySha256: hash(commit), runnerSha256: hash('source'), fileHashes: {}};
-    const files = {'config.json': config, 'command.json': ['dotnet', 'Runner.dll'], 'trace.log': 'trace ' + n,
+    const files = {'config.json': config, 'command.json': ['dotnet', 'Runner.dll'], 'trace.log': 'trace ' + config.modelSha256 + n,
       ...outputs(commit === candidate)};
     if (n === 4) alter(files, run);
     for (const [name, data] of Object.entries(files)) {
@@ -404,4 +405,123 @@ test('MAGI-2 binds both modalities, all frames, repeated tail and the independen
     assert.throws(() => run(f => f['prediction.f32'].writeFloatLE(1.1, row * 4)), /PyTorch/);
   assert.throws(() => run(f => f['prediction.f32'].writeFloatLE(1.02, 64 * 4)), /repeatable/);
   assert.throws(() => run(f => f['prediction.f32'].writeFloatLE(0.1, 112 * 4)), /padding/);
+});
+
+// Synthetic channel buffers check the validator only. Real S and M captures are separate workloads.
+function deformerFixture() {
+  const samples = 176400;
+  const plane = samples * 4;
+  const stems = Buffer.alloc(24 * plane);
+  for (let i = 0; i < 24; i++) stems.writeFloatLE((i + 1) / 32, i * plane);
+  const input = stems.subarray(0, 2 * plane);
+  const hashes = {modelSha256: '5f714a325c6203063590fa7da1ca8a4fbf872c2c594c7abdf2fd4d68d9068855', inputsSha256: hash(input)};
+  const options = {variant: 'deformer_s', rateHz: 44100, channels: 2, frames: samples, overlap: 0.5,
+    layout: 'source-channel-sample-f32le', cpuFallback: 'off',
+    sources: 'drums bass vocals piano ac_guitar e_guitar wind pitched_perc keys sitar sfx strings'.split(' ')};
+  const events = {variant: options.variant, backend: 'cuda:0', setupMs: 40, coldMs: 120, warmMs: 80, cpuFallback: false};
+  const files = changed => {
+    const revision = changed ? candidate : baseline;
+    return {'input.f32': input, 'cold.f32': stems, 'stems.f32': stems,
+      'events.json': {...events, ...hashes, revision, binarySha256: hash(revision), coldSha256: hash(stems), warmSha256: hash(stems)}};
+  };
+  return {files, options, hashes, stems, plane};
+}
+
+test('DeFormer checks the final sample and repeats cold and warm stems across both CUDA pairs', t => {
+  const {files, options, hashes} = deformerFixture();
+  const run = alter => capture(t, 'deformer-stereo', 'stems.f32', files, alter, options, hashes);
+  const receipt = run();
+  const arm = receipt.pairs[1].candidate;
+  assert.equal(arm.direct.count, 4233600);
+  assert.equal(arm.generatedBytes, 16934400);
+  assert.equal(new Set(arm.direct.planes).size, 24);
+  for (const [change, pattern] of [
+    [d => { d.planes[23] = d.planes[0]; }, /channel/],
+    [d => { d.count--; }, /summary|channel/],
+    [d => { d.coldSha256 = hash('unrelated'); }, /channel/],
+    [d => { d.generation.variant = 'deformer_m'; }, /checkpoint/],
+    [d => { d.events.cpuFallback = true; }, /CUDA/],
+    [d => { d.events.revision = baseline; }, /CUDA/],
+    [d => { d.events.warmMs = 0; }, /CUDA/],
+    [d => { d.events.coldMs = 400; }, /CUDA/],
+  ]) {
+    const copy = structuredClone(receipt);
+    change(copy.pairs[1].candidate.direct);
+    assert.throws(() => validateReceipt(copy, pr), pattern);
+  }
+  assert.throws(() => run(f => {
+    const changed = Buffer.from(f['stems.f32']);
+    changed.writeFloatLE(-0, changed.length - 4);
+    f['stems.f32'] = f['cold.f32'] = changed;
+    f['events.json'].coldSha256 = f['events.json'].warmSha256 = hash(changed);
+  }), /differs/);
+});
+
+test('DeFormer rejects changed input, reordered stems, silent channels, numeric errors and cold drift', () => {
+  const {files, options, hashes, stems, plane} = deformerFixture();
+  const config = {backend: 'cuda:0', generation: options, ...hashes};
+  function check(overrides = {}, settings = config) {
+    const all = {...files(false), ...overrides};
+    const read = key => Buffer.isBuffer(all[key]) ? all[key] : Buffer.from(JSON.stringify(all[key]));
+    deformerCapture(all['stems.f32'], read, settings, baseline, {binarySha256: hash(baseline)});
+  }
+  assert.throws(() => check({}, {...config, inputsSha256: hash('wrong')}), /input digest/);
+  assert.throws(() => check({}, {...config, generation: {...options, sources: [...options.sources].reverse()}}), /order/);
+  assert.throws(() => check({'cold.f32': stems.subarray(4)}), /cold and warm/);
+  const wrong = Buffer.from(stems);
+  const both = data => ({'cold.f32': data, 'stems.f32': data,
+    'events.json': {...files(false)['events.json'], coldSha256: hash(data), warmSha256: hash(data)}});
+  assert.throws(() => check({'events.json': {...files(false)['events.json'], binarySha256: hash(candidate)}}), /trace/);
+  assert.throws(() => check(both(wrong.subarray(0, -4))), /channel length/);
+  wrong.writeFloatLE(0, 23 * plane);
+  assert.throws(() => check(both(wrong)), /nonempty/);
+  wrong.writeFloatLE(0.25, 23 * plane);
+  wrong.writeFloatLE(NaN, wrong.length - 4);
+  assert.throws(() => check(both(wrong)), /finite/);
+  const variant = 'deformer_m';
+  const medium = {...config, modelSha256: '90bcc58bb99b35badee981a64f4ead06ebdcf261f164adbf1733e3557a777be3',
+    generation: {...options, variant}};
+  check({'events.json': {...files(false)['events.json'], variant, modelSha256: medium.modelSha256}}, medium);
+});
+
+test('DeFormer review requires both variants on the same input, device and builds', t => {
+  const {files, options, hashes, stems, plane} = deformerFixture();
+  function workload(modelSha256, variant) {
+    const outputs = changed => {
+      const f = files(changed);
+      f['events.json'].variant = variant;
+      f['events.json'].modelSha256 = modelSha256;
+      return f;
+    };
+    return capture(t, 'deformer-stereo', 'stems.f32', outputs, undefined, {...options, variant}, {...hashes, modelSha256});
+  }
+  const small = workload(hashes.modelSha256, 'deformer_s');
+  stems.writeFloatLE(0.25, stems.length - 4);
+  const medium = workload('71e7349625f591af13ecfb2a6dee3411f80609be7066bb278826ef0952d6f7ae', 'deformer_m');
+  const validate = data => {
+    const current = () => ({...pr, files: ['path.cs']});
+    const states = [];
+    review(pr, 'true', JSON.stringify(data), current, (_, state) => states.push(state), () => {});
+    assert.deepEqual(states, ['pending', 'success']);
+  };
+  validate([small, medium]);
+  assert.throws(() => validate(small), /one DeFormer/);
+  function alter(change) {
+    const copy = structuredClone(medium);
+    for (const pair of copy.pairs)
+      for (const arm of [pair.baseline, pair.candidate]) change(arm, copy);
+    return copy;
+  }
+  assert.throws(() => validate([small, alter((a, r) => {
+    a.modelSha256 = r.modelSha256 = hashes.modelSha256;
+    a.direct.events.variant = a.direct.generation.variant = 'deformer_s';
+  })]), /one DeFormer/);
+  assert.throws(() => validate([small, alter((a, r) => { a.inputsSha256 = r.inputsSha256 = hash('different'); })]), /fixture/);
+  assert.throws(() => validate([small, alter(a => { a.device = 'other GPU'; })]), /device/);
+  assert.throws(() => validate([small, alter(a => { a.direct.runnerSha256 = hash('other'); })]), /harness/);
+  assert.throws(() => validate([small, alter(a => { a.direct.binarySha256 = hash('other ' + a.commit); })]), /builds/);
+  assert.throws(() => validate([small, alter(a => { a.direct.planes.fill(a.direct.planes[0]); })]), /channel/);
+  assert.throws(() => validate([small, alter(a => { a.backend = a.direct.events.backend = 'cuda'; })]), /CUDA/);
+  stems.copy(stems, 23 * plane, 0, plane);
+  assert.throws(() => workload(hashes.modelSha256, 'deformer_s'), /channel/);
 });

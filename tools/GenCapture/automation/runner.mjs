@@ -3,6 +3,7 @@ import {magiIdentity} from './magi2.mjs';
 import {digest, matches, positive, requireValue} from './validation.mjs';
 import {mappedIdentity} from './mapped-qwen4.mjs';
 import {inklingIdentity} from './inkling2.mjs';
+import {deformerIdentity} from './deformer.mjs';
 
 const policies = new Map([
   ['inkling2-reference', 'inkling2.json'],
@@ -18,13 +19,15 @@ const policies = new Map([
   ['qwen4-host-gather', 'turns.json'],
   ['timed-transcript', 'transcript.json'],
   ['occupancy-volume', 'occupancy.f32'],
+  ['deformer-stereo', 'stems.f32'],
 ]);
 
 export function runnerSummary(policy, count) {
   if (policy === 'inkling2-reference' && positive(count))
     return count + ' exact text completion IDs and two ordered image colors';
   const units = {'frames.rgb': 'RGB bytes with matched stereo', 'control.rgb': 'RGB values', 'original.rgb': 'RGB values', 'reply.json': 'scored tokens',
-    'turns.json': 'cold and warm generated token IDs', 'transcript.json': 'aligned words', 'occupancy.f32': 'voxel logits'};
+    'turns.json': 'cold and warm generated token IDs', 'transcript.json': 'aligned words', 'occupancy.f32': 'voxel logits',
+    'stems.f32': 'cold and warm stem samples'};
   const unit = units[policies.get(policy)];
   requireValue(unit && positive(count), 'direct generation comparison');
   return count + ' ' + unit + ', exact';
@@ -63,6 +66,7 @@ export function runnerIdentity(receipt, pair, name, builds, seen) {
     return [...identity, e.promptTokens, e.pages];
   }
   requireValue(arm.outputSha256 === d.rawSha256 && arm.generatedSha256 === arm.outputSha256, 'raw generated endpoint');
+  if (receipt.required === 'stems.f32') return [...identity, ...deformerIdentity(arm)];
   if (receipt.required === 'frames.rgb')
     return [...identity, ...magiIdentity(arm, candidate ? pair.baseline.direct : null, builds)];
   if (policy === 'occupancy-volume') {
