@@ -11,17 +11,20 @@ internal sealed class Inkling2Sequence : ISequenceState, ISpeculativeDraftProvid
     private readonly Visit[] _visits;
     private bool _disposed;
 
-    internal Inkling2Sequence(Inkling2Config config, int capacity, int loops)
+    private readonly int _chunkSize;
+
+    internal Inkling2Sequence(Inkling2Config config, int capacity, int loops, int chunkSize)
     {
         if (capacity < 1) throw new ArgumentOutOfRangeException(nameof(capacity));
         Config = config;
         Capacity = Math.Min(capacity, config.MaxContext);
         Loops = loops;
+        _chunkSize = chunkSize;
         _visits = new Visit[config.Visits(loops)];
         for (int slot = 0; slot < _visits.Length; slot++)
         {
             int layer = slot < config.Sliding.Length ? slot : config.CoreStart + (slot - config.Sliding.Length) % (config.CoreEnd - config.CoreStart);
-            _visits[slot] = new Visit(config, config.Sliding[layer], Capacity);
+            _visits[slot] = new Visit(config, config.Sliding[layer], Capacity, chunkSize);
         }
     }
 
@@ -54,7 +57,7 @@ internal sealed class Inkling2Sequence : ISequenceState, ISpeculativeDraftProvid
     /// Save the parts of the old prefix it could overwrite. Initial prefill and single-chunk decode need no copies.</summary>
     internal IDisposable? ProtectPrefix(int count)
     {
-        if (Length == 0 || count <= Inkling2Transformer.ChunkSize) return null;
+        if (Length == 0 || count <= _chunkSize) return null;
         PrefixBackup backup = new(this, Length);
         try
         {
@@ -133,10 +136,10 @@ internal sealed class Inkling2Sequence : ISequenceState, ISpeculativeDraftProvid
         private Tensor _past;
         private Tensor _next;
 
-        internal Visit(Inkling2Config config, bool sliding, int capacity)
+        internal Visit(Inkling2Config config, bool sliding, int capacity, int chunkSize = Inkling2Transformer.HostChunkSize)
         {
             _width = checked(2 * config.KvWidth);
-            _limit = sliding ? Math.Min(capacity, checked(config.Window + Inkling2Transformer.ChunkSize + DraftLimit)) : capacity;
+            _limit = sliding ? Math.Min(capacity, checked(config.Window + chunkSize + DraftLimit)) : capacity;
             _kv = config.KvWidth;
             _hidden = config.HiddenSize;
             _history = config.ConvSize - 1 + DraftLimit;
@@ -182,6 +185,15 @@ internal sealed class Inkling2Sequence : ISequenceState, ISpeculativeDraftProvid
         {
             int offset = position % _limit;
             return _pages[offset / Page].AsReadOnlySpan<float>().Slice(offset % Page * _width + channel, width);
+        }
+
+        /// <summary>Contiguous K/V rows from a position up to the physical page edge or ring wrap.</summary>
+        internal ReadOnlySpan<float> ReadPage(int position, out int rows)
+        {
+            int offset = position % _limit, skip = offset % Page;
+            Tensor page = _pages[offset / Page];
+            rows = (int)page.Shape[0] - skip;
+            return page.AsReadOnlySpan<float>()[(skip * _width)..];
         }
 
         /// <summary>GGUF stores static taps oldest first. The projected per-head taps are in lag order, starting at the current token.</summary>

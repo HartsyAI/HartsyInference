@@ -1,4 +1,8 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using static HartsyInference.LLM.Inkling2.Inkling2Ops;
@@ -39,7 +43,8 @@ internal sealed class Inkling2Attention
         }
     }
 
-    internal void Forward(IBackend backend, Inkling2Sequence.Visit state, int start, Tensor qInput, Tensor kInput, Tensor vInput, Tensor output)
+    internal void Forward(IBackend backend, Inkling2Sequence.Visit state, int start, Tensor qInput, Tensor kInput, Tensor vInput,
+        Tensor output, CancellationToken cancel = default)
     {
         using Tensor q = Linear(backend, qInput, _q);
         using Tensor k = Linear(backend, kInput, _k);
@@ -52,66 +57,129 @@ internal sealed class Inkling2Attention
         state.Convolve(k, _kConv, kt, start, 0, _cfg.HeadDim);
         state.Convolve(v, _vConv, vt, start, _cfg.KvWidth, _cfg.HeadDim);
         using Tensor heads = new(q.Shape, DType.F32);
-        Attend(state, start, q, k, v, rel, sinks, gate, heads);
+        Attend(state, start, q, k, v, rel, sinks, gate, heads, cancel);
         using Tensor projected = Linear(backend, heads, _o);
         projected.AsReadOnlySpan<float>().CopyTo(output.AsSpan<float>());
         state.Convolve(output, _post, null, start, 2 * _cfg.KvWidth, _cfg.HiddenSize);
     }
 
-    private void Attend(Inkling2Sequence.Visit state, int start, Tensor q, Tensor k, Tensor v, Tensor rel, Tensor sinks, Tensor gate, Tensor output)
+    private void Attend(Inkling2Sequence.Visit state, int start, Tensor q, Tensor k, Tensor v, Tensor rel, Tensor sinks,
+        Tensor gate, Tensor output, CancellationToken cancel)
+    {
+        Inkling2Config c = _cfg;
+        int rows = (int)q.Shape[0], d = c.HeadDim, kvWidth = c.KvWidth;
+        ReadOnlySpan<float> keys = k.AsReadOnlySpan<float>(), values = v.AsReadOnlySpan<float>();
+        // The local ring holds a full chunk beyond the window, so the last write preserves the first query's keys.
+        for (int row = 0; row < rows; row++)
+        {
+            cancel.ThrowIfCancellationRequested();
+            Span<float> kv = state.Append(start + row);
+            for (int head = 0; head < c.KvHeads; head++)
+            {
+                int off = row * kvWidth + head * d;
+                Span<float> key = kv.Slice(head * d, d);
+                keys.Slice(off, d).CopyTo(key);
+                Clip(key, default, c.QkClip, 1f);
+                Normalize(values.Slice(off, d), kv.Slice(kvWidth + head * d, d), c.Epsilon);
+            }
+        }
+        int columns = _local ? Math.Min(start + rows, c.Window) : start + rows;
+        long work = 2L * rows * c.QueryWidth * columns;
+        int workers = rows < 8 || work < 2 * CpuParallel.MinWorkForParallel ? 1
+            : (int)Math.Min(Math.Min(rows, CpuParallel.MaxThreads), work / CpuParallel.MinWorkForParallel);
+        using Tensor scratch = new(new TensorShape(workers, columns), DType.F32);
+        if (workers == 1)
+        {
+            AttendRows(state, start, q, rel, sinks, gate, output, scratch.AsSpan<float>(), 0, 1, cancel);
+            return;
+        }
+        // Resolve lazy host storage and CUDA transfers on the calling thread before sharing the tensors.
+        _ = q.AsSpan<float>();
+        _ = rel.AsSpan<float>();
+        _ = sinks.AsReadOnlySpan<float>();
+        _ = gate.AsReadOnlySpan<float>();
+        _ = _qClip.AsReadOnlySpan<float>();
+        _ = _relClip.AsReadOnlySpan<float>();
+        _ = _bias.AsReadOnlySpan<float>();
+        _ = output.AsSpan<float>();
+        _ = scratch.AsSpan<float>();
+        CpuParallel.For(workers, work, (Owner: this, state, start, q, rel, sinks, gate, output, scratch, columns, workers, cancel),
+            static (worker, job) => job.Owner.AttendRows(job.state, job.start, job.q, job.rel, job.sinks, job.gate, job.output,
+                job.scratch.AsSpan<float>().Slice(worker * job.columns, job.columns), worker, job.workers, job.cancel));
+    }
+
+    private void AttendRows(Inkling2Sequence.Visit state, int start, Tensor q, Tensor rel, Tensor sinks, Tensor gate,
+        Tensor output, Span<float> scores, int firstRow, int rowStep, CancellationToken cancel)
     {
         Inkling2Config c = _cfg;
         int rows = (int)q.Shape[0], d = c.HeadDim, r = c.RelativeDim;
+        int kvWidth = c.KvWidth, stride = 2 * kvWidth, groupSize = c.NumHeads / c.KvHeads;
         int extent = _local ? c.Window : c.Extent;
         float factor = 1f / MathF.Sqrt(d);
-        using Tensor scratch = new(new TensorShape(_local ? Math.Min(start + rows, c.Window) : start + rows), DType.F32);
-        Span<float> scores = scratch.AsSpan<float>();
+        Span<float> queries = q.AsSpan<float>(), relatives = rel.AsSpan<float>(), results = output.AsSpan<float>();
         ReadOnlySpan<float> qScale = _qClip.AsReadOnlySpan<float>(), relScale = _relClip.AsReadOnlySpan<float>();
         ReadOnlySpan<float> bias = _bias.AsReadOnlySpan<float>(), sink = sinks.AsReadOnlySpan<float>(), gates = gate.AsReadOnlySpan<float>();
-        for (int row = 0; row < rows; row++)
+        for (int row = firstRow; row < rows; row += rowStep)
         {
+            cancel.ThrowIfCancellationRequested();
             int position = start + row, first = _local ? Math.Max(0, position + 1 - c.Window) : 0;
             float tau = _local ? 1f : 1f + c.ScaleAlpha * MathF.Log(MathF.Max(1, (position + 1f) / c.ScaleFloor));
-            Span<float> kv = state.Append(position);
-            for (int head = 0; head < c.KvHeads; head++)
-            {
-                int off = row * c.KvWidth + head * d;
-                Span<float> key = kv.Slice(head * d, d);
-                k.AsReadOnlySpan<float>().Slice(off, d).CopyTo(key);
-                Clip(key, default, c.QkClip, 1f);
-                Normalize(v.AsReadOnlySpan<float>().Slice(off, d), kv.Slice(c.KvWidth + head * d, d), c.Epsilon);
-            }
             for (int head = 0; head < c.NumHeads; head++)
             {
                 int index = row * c.NumHeads + head;
-                int channel = head / (c.NumHeads / c.KvHeads) * d;
-                Span<float> query = q.AsSpan<float>().Slice(index * d, d);
-                Span<float> relative = rel.AsSpan<float>().Slice(index * r, r);
+                int channel = head / groupSize * d;
+                Span<float> query = queries.Slice(index * d, d);
+                Span<float> relative = relatives.Slice(index * r, r);
                 Clip(query, qScale.Slice(head * d, d), c.QkClip, tau);
                 Clip(relative, relScale.Slice(head * r, r), c.RelativeClip, tau);
                 float max = sink[index];
-                for (int j = first; j <= position; j++)
+                for (int j = first; j <= position;)
                 {
-                    int distance = position - j;
-                    float logit = HostMath.Dot(query, state.Read(j, channel, d)) * factor;
-                    if (distance < extent) logit += HostMath.Dot(relative, bias.Slice(distance * r, r));
-                    scores[j - first] = logit;
-                    max = MathF.Max(max, logit);
+                    ReadOnlySpan<float> page = state.ReadPage(j, out int available);
+                    int count = Math.Min(available, position - j + 1);
+                    for (int i = 0; i < count; i++, j++)
+                    {
+                        int distance = position - j;
+                        float logit = HostMath.Dot(query, page.Slice(i * stride + channel, d)) * factor;
+                        if (distance < extent) logit += HostMath.Dot(relative, bias.Slice(distance * r, r));
+                        scores[j - first] = logit;
+                        max = MathF.Max(max, logit);
+                    }
                 }
                 float total = MathF.Exp(sink[index] - max);
-                Span<float> result = output.AsSpan<float>().Slice(index * d, d);
+                Span<float> result = results.Slice(index * d, d);
                 result.Clear();
-                for (int j = first; j <= position; j++)
+                for (int j = first; j <= position;)
                 {
-                    float p = MathF.Exp(scores[j - first] - max);
-                    total += p;
-                    ReadOnlySpan<float> value = state.Read(j, c.KvWidth + channel, d);
-                    for (int i = 0; i < d; i++) result[i] += p * value[i];
+                    ReadOnlySpan<float> page = state.ReadPage(j, out int available);
+                    int count = Math.Min(available, position - j + 1);
+                    for (int i = 0; i < count; i++, j++)
+                    {
+                        float p = MathF.Exp(scores[j - first] - max);
+                        total += p;
+                        AccumulateValue(result, page.Slice(i * stride + kvWidth + channel, d), p);
+                    }
                 }
                 for (int i = 0; i < d; i++)
                     result[i] = result[i] / total / (1 + MathF.Exp(-gates[index * d + i]));
             }
         }
+    }
+
+    /// <summary>Vectorize across head channels so each channel still sums tokens in causal order.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void AccumulateValue(Span<float> result, ReadOnlySpan<float> value, float probability)
+    {
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && result.Length >= Vector<float>.Count)
+        {
+            Span<Vector<float>> target = MemoryMarshal.Cast<float, Vector<float>>(result);
+            ReadOnlySpan<Vector<float>> source = MemoryMarshal.Cast<float, Vector<float>>(value);
+            Vector<float> scale = new(probability);
+            for (int block = 0; block < target.Length; block++) target[block] += scale * source[block];
+            i = target.Length * Vector<float>.Count;
+        }
+        for (; i < result.Length; i++) result[i] += probability * value[i];
     }
 
     private static void Clip(Span<float> data, ReadOnlySpan<float> weight, float clip, float tau)

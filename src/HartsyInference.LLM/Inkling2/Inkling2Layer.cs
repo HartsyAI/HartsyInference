@@ -53,7 +53,7 @@ internal sealed class Inkling2Layer : IDisposable
     }
 
     internal void Forward(IBackend backend, Inkling2Sequence.Visit state, int start, Tensor input, Tensor output,
-        Span<Tensor> blocks, int blockCount, bool boundary, ReadOnlySpan<Tensor> bank)
+        Span<Tensor> blocks, int blockCount, bool boundary, ReadOnlySpan<Tensor> bank, CancellationToken cancel)
     {
         using Tensor current = Normalize(input);
         using Tensor q = new(input.Shape, DType.F32);
@@ -63,7 +63,7 @@ internal sealed class Inkling2Layer : IDisposable
         Prepare(backend, q, _qNorm, _attnQuery, 0, 0, blocks[..blockCount], current, input, bank);
         Prepare(backend, k, _kNorm, _attnQuery, separate, 1, blocks[..blockCount], current, input, bank);
         Prepare(backend, v, _vNorm, _attnQuery, 2 * separate, 2, blocks[..blockCount], current, input, bank);
-        _attention.Forward(backend, state, start, q, k, v, output);
+        _attention.Forward(backend, state, start, q, k, v, output, cancel);
         if (boundary)
         {
             current.AsReadOnlySpan<float>().CopyTo(blocks[blockCount++].AsSpan<float>());

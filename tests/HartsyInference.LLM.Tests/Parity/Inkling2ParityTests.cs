@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Inkling2;
@@ -13,6 +14,55 @@ public sealed class Inkling2ParityTests
 {
     private static readonly int[] Tokens = [1, 8, 15, 4, 12, 20, 8, 10, 6, 3, 4, 2];
     private static string Fixture(string name) => Path.Combine(AppContext.BaseDirectory, "Fixtures", "Inkling2", name);
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(67)]
+    [InlineData(128)]
+    public void AttentionValuesMatchScalarTokenOrderBitForBit(int width)
+    {
+        float[] expected = new float[width], result = new float[width], value = new float[width];
+        Random random = new(42);
+        for (int row = 0; row < 513; row++)
+        {
+            float p = random.NextSingle();
+            for (int i = 0; i < width; i++)
+            {
+                value[i] = 2 * random.NextSingle() - 1;
+                expected[i] += p * value[i];
+            }
+            Inkling2Attention.AccumulateValue(result, value, p);
+        }
+        Assert.True(MemoryMarshal.AsBytes(expected.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(result.AsSpan())));
+    }
+
+    [Fact]
+    public void SlidingPagesKeepTheFirstQueryWindowAndRollbackAfterWholeChunkWrites()
+    {
+        const int chunk = Inkling2Transformer.CudaChunkSize;
+        Inkling2Config cfg = new() { HeadDim = 4, KvHeads = 2, HiddenSize = 16, ConvSize = 3, Window = 37 };
+        using Inkling2Sequence.Visit visit = new(cfg, sliding: true, capacity: 3 * chunk, chunkSize: chunk);
+        int stride = 2 * cfg.KvWidth;
+        for (int start = 0; start < 3 * chunk; start += chunk)
+        {
+            for (int j = start; j < start + chunk; j++)
+                visit.Append(j).Fill(j);
+            int first = Math.Max(0, start + 1 - cfg.Window - Inkling2Sequence.DraftLimit);
+            for (int pos = first; pos < start + chunk;)
+            {
+                ReadOnlySpan<float> page = visit.ReadPage(pos, out int available);
+                Assert.True(available > 0);
+                Assert.Equal(available * stride, page.Length);
+                int count = Math.Min(available, start + chunk - pos);
+                for (int i = 0; i < count; i++)
+                {
+                    Assert.Equal((float)(pos + i), page[i * stride]);
+                    Assert.Equal((float)(pos + i), page[(i + 1) * stride - 1]);
+                }
+                pos += count;
+            }
+        }
+    }
 
     [RealWeightsFact("HARTSY_INKLING2_WEIGHTS")]
     [Trait("Category", "Integration")]
@@ -76,6 +126,10 @@ public sealed class Inkling2ParityTests
         int[] tokens = [.. Enumerable.Range(0, 8).SelectMany(_ => Tokens)];
         using ISequenceState state = decoder.CreateSequenceState(new SequenceStateOptions(tokens.Length));
         using Tensor direct = decoder.Prefill(new PrefillChunk(tokens, 0, LastRowOnly: true), state);
+        state.Reset();
+        using (CpuParallel.EnterInline())
+        using (Tensor inline = decoder.Prefill(new PrefillChunk(tokens, 0, LastRowOnly: true), state))
+            Assert.True(direct.AsReadOnlySpan<byte>().SequenceEqual(inline.AsReadOnlySpan<byte>()));
         state.Reset();
         using Tensor embeds = new(new TensorShape(1, 75, model.Config.HiddenSize), DType.F32);
         decoder.EmbedLookup(embeds, tokens.AsSpan(0, 75));

@@ -12,7 +12,9 @@ namespace HartsyInference.LLM.Inkling2;
 /// <summary>Inkling 2's prelude, recurrent message bank and coda. Borrows weights and the projection backend.</summary>
 public sealed class Inkling2Transformer : IGenerationModel, ISequenceDraft
 {
-    internal const int ChunkSize = 64;
+    // Amortize expert uploads over a full prompt batch. The sliding ring reserves this much write-ahead space.
+    internal const int CudaChunkSize = 512, HostChunkSize = 64;
+    private int ChunkSize => OutputBackend.Device.IsCuda ? CudaChunkSize : HostChunkSize;
     private readonly Inkling2Layer[] _layers;
     private readonly IReadOnlyDictionary<string, Tensor> _weights;
     private readonly Tensor _embed, _embedNorm, _head, _norm, _query;
@@ -87,7 +89,7 @@ public sealed class Inkling2Transformer : IGenerationModel, ISequenceDraft
     public ISequenceState CreateSequenceState(SequenceStateOptions options)
     {
         if (options.Pool is not null) throw new NotSupportedException("Inkling 2 uses its own sliding K/V and convolution state.");
-        return new Inkling2Sequence(Config, options.MaxSequenceTokens, Config.ResolveLoops(options.Loops));
+        return new Inkling2Sequence(Config, options.MaxSequenceTokens, Config.ResolveLoops(options.Loops), ChunkSize);
     }
 
     // The driver may truncate a retained prefix arbitrarily. A convolution ring cannot serve an earlier prefix.
@@ -205,7 +207,7 @@ public sealed class Inkling2Transformer : IGenerationModel, ISequenceDraft
                 if (draft is not null) Capture(cur);
                 Tensor next = ReferenceEquals(cur, a) ? b : a;
                 bool boundary = layer % c.BlockSize == 0;
-                _layers[layer].Forward(OutputBackend, seq[slot], start, cur, next, storage.AsSpan(0, nBlocks), blockCount, boundary, messages);
+                _layers[layer].Forward(OutputBackend, seq[slot], start, cur, next, storage.AsSpan(0, nBlocks), blockCount, boundary, messages, cancel);
                 if (boundary) blockCount++;
                 cur = next;
             }
