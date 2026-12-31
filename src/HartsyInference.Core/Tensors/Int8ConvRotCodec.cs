@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using HartsyInference.Core.Numerics;
 
 namespace HartsyInference.Core.Tensors;
@@ -60,7 +62,11 @@ public static unsafe class Int8ConvRotCodec
     /// <param name="convRotGroupSize">0 for a weight quantized without rotation.</param>
     /// <param name="referenceRounding">When true, dequantize as the reference's bf16 <c>QuantizedLinear.forward</c> does (LongCat-Video @ 58eb336,
     /// quantization.py lines 27-31): the scale rounds to BF16, the product of the level and that scale rounds to nearest-even. Unrotated only.</param>
-    public static Tensor DequantToBf16(Tensor weight, Tensor rowScale, int convRotGroupSize, bool referenceRounding = false)
+    public static Tensor DequantToBf16(Tensor weight, Tensor rowScale, int convRotGroupSize, bool referenceRounding = false) =>
+        DequantToBf16(weight, rowScale, convRotGroupSize, referenceRounding, scaleAfterRotation: false);
+
+    /// <summary>For exact integer grids rotate before applying the full-precision scale and rounding to nearest even.</summary>
+    internal static Tensor DequantToBf16(Tensor weight, Tensor rowScale, int convRotGroupSize, bool referenceRounding, bool scaleAfterRotation)
     {
         if (referenceRounding && convRotGroupSize != 0)
             throw new ArgumentException("The reference rounding is defined for unrotated weights only.", nameof(convRotGroupSize));
@@ -89,11 +95,16 @@ public static unsafe class Int8ConvRotCodec
 
         CpuParallel.For((int)outFeatures, outFeatures * inFeatures * 4, row =>
         {
+            float scale = perTensor ? scales[0] : scales[row];
+            if (Avx2.IsSupported && scaleAfterRotation && convRotGroupSize == 256 && float.IsFinite(scale))
+            {
+                Rotate256(source + row * inFeatures, destination + row * inFeatures, inFeatures, scale);
+                return;
+            }
             float[] scratch = ArrayPool<float>.Shared.Rent((int)inFeatures);
             try
             {
                 sbyte* sourceRow = source + row * inFeatures;
-                float scale = perTensor ? scales[0] : scales[row];
                 if (referenceRounding)
                 {
                     // The level is exact in BF16; the scale rounds to BF16; the product (exact in F32) rounds to nearest-even.
@@ -107,7 +118,7 @@ public static unsafe class Int8ConvRotCodec
                 }
                 for (long column = 0; column < inFeatures; column++)
                 {
-                    scratch[column] = sourceRow[column] * scale;
+                    scratch[column] = scaleAfterRotation ? sourceRow[column] : sourceRow[column] * scale;
                 }
                 if (convRotGroupSize > 0)
                 {
@@ -119,7 +130,9 @@ public static unsafe class Int8ConvRotCodec
                 ushort* destinationRow = destination + row * inFeatures;
                 for (long column = 0; column < inFeatures; column++)
                 {
-                    destinationRow[column] = TensorCasts.F32ToBf16Bits(scratch[column]);
+                    destinationRow[column] = scaleAfterRotation
+                        ? BFloat16Bits.FromFloat(scratch[column] * scale)
+                        : TensorCasts.F32ToBf16Bits(scratch[column]);
                 }
             }
             finally
@@ -128,6 +141,54 @@ public static unsafe class Int8ConvRotCodec
             }
         });
         return result;
+    }
+
+    /// <summary>For integer grids the four radix-4 stages are exact. Defer the four halvings until conversion.
+    /// Each final coefficient is a signed sum of 256 bytes, with 136 positive and 120 negative terms,
+    /// so even inputs containing -128 fit in a signed short.</summary>
+    private static void Rotate256(sbyte* source, ushort* destination, long count, float scale)
+    {
+        Vector256<short>* tile = stackalloc Vector256<short>[16];
+        for (long start = 0; start < count; start += 256)
+        {
+            // Each radix-4 output adds its adjacent pair and the difference of the opposite pair.
+            for (int i = 0; i < 16; i++)
+            {
+                Vector256<short> x = Avx2.ConvertToVector256Int16(source + start + i * 16);
+                Vector256<short> y = Avx2.ShuffleHigh(Avx2.ShuffleLow(x, 0xB1), 0xB1);
+                x = x + y + Avx2.ShuffleHigh(Avx2.ShuffleLow(x - y, 0x4E), 0x4E);
+                y = Avx2.Permute4x64(x.AsInt64(), 0xB1).AsInt16();
+                tile[i] = x + y + Avx2.Permute4x64((x - y).AsInt64(), 0x4E).AsInt16();
+            }
+
+            for (int stride = 1; stride <= 4; stride *= 4)
+            {
+                for (int block = 0; block < 16; block += 4 * stride)
+                {
+                    for (int i = block; i < block + stride; i++)
+                    {
+                        Vector256<short> a = tile[i], b = tile[i + stride], c = tile[i + 2 * stride], d = tile[i + 3 * stride];
+                        tile[i] = (a + b) + (c - d);
+                        tile[i + stride] = (a + b) - (c - d);
+                        tile[i + 2 * stride] = (c + d) + (a - b);
+                        tile[i + 3 * stride] = (c + d) - (a - b);
+                    }
+                }
+            }
+
+            for (int i = 0; i < 16; i++)
+            {
+                (Vector256<int> low, Vector256<int> high) = Vector256.Widen(tile[i]);
+                Vector256.Narrow(Round(low, scale), Round(high, scale)).Store(destination + start + i * 16);
+            }
+        }
+
+        // Finite scales and bounded integer inputs cannot produce NaN. Match BFloat16Bits.FromFloat ties.
+        static Vector256<uint> Round(Vector256<int> values, float scale)
+        {
+            Vector256<uint> bits = (Vector256.ConvertToSingle(values) * (1f / 16) * scale).AsUInt32();
+            return (bits + Vector256.Create(0x7FFFu) + ((bits >> 16) & Vector256.Create(1u))) >> 16;
+        }
     }
 
     /// <summary>The inverse of <see cref="DequantToBf16"/>: re-rotates F32 rows into ConvRot storage order and row-quantizes them to I8 against a freshly recomputed <c>absmax/127</c> scale, returning the packed weight and its per-row scale.</summary>
@@ -205,6 +266,24 @@ public static unsafe class Int8ConvRotCodec
                 int span = stride * 4;
                 for (int blockStart = 0; blockStart < groupSize; blockStart += span)
                 {
+                    // All strides after the first are multiples of four. Keep scalar addition order.
+                    if (Vector128.IsHardwareAccelerated && stride >= 4)
+                    {
+                        for (int i = 0; i < stride; i += 4)
+                        {
+                            float* p = group + blockStart + i;
+                            Vector128<float> x = Vector128.Load(p);
+                            Vector128<float> y = Vector128.Load(p + stride);
+                            Vector128<float> z = Vector128.Load(p + 2 * stride);
+                            Vector128<float> w = Vector128.Load(p + 3 * stride);
+                            Vector128<float> total = x + y + z + w;
+                            ((total - w * 2f) * 0.5f).Store(p);
+                            ((total - z * 2f) * 0.5f).Store(p + stride);
+                            ((total - y * 2f) * 0.5f).Store(p + 2 * stride);
+                            ((total - x * 2f) * 0.5f).Store(p + 3 * stride);
+                        }
+                        continue;
+                    }
                     for (int lane = 0; lane < stride; lane++)
                     {
                         float* a = group + blockStart + lane;
