@@ -178,6 +178,18 @@ HeartMuLa load-only fixes did not establish stable generation memory or error ha
 ControlFoley (CC BY-NC 4.0) produced audio. Check semantic fit and compare full output
 with Python.
 
+### GroovaMusic Producer
+
+Local academic research only under the [upstream licence](https://huggingface.co/inclusionAI/GroovaMusic/blob/51f5abf61b1aacc19c25e210f2d915931224c577/LICENSE.txt).
+The engine does not fetch this checkpoint. Preserve the release layout under `Models/audio/music/groovamusic/`
+with `groova/{model.safetensors,config.json,tokenizer.json,tokenizer_config.json}` and `msvae/model.safetensors`.
+A host may instead pass the full path to `groova/model.safetensors` as `ModelSpec.LocalPath`.
+
+`hartsy music "[Instrumental]" -m groovamusic -g "slow ambient, felt piano"` runs the direct Producer path.
+The prompt holds lyrics and the genre field holds style. The default budget is 30 seconds, 40 flow steps per
+patch and 1.5 guidance. Output is 48 kHz stereo. The model can stop early. Optional ABC planning is unsupported.
+Real checkpoint output and GPU parity await validation.
+
 ### ACE Music V1 Flash
 
 `hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"`
