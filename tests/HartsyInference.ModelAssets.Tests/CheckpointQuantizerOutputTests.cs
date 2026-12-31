@@ -82,7 +82,7 @@ public sealed class CheckpointQuantizerOutputTests : IDisposable
     };
 
     [Fact]
-    public void DreamLite2Q4PreservesSpatialAndTimeProjections()
+    public void DreamLite2GgufPreservesSpatialAndTimeProjections()
     {
         string source = Path.Combine(_dir, "dreamlite2.safetensors");
         string output = Path.Combine(_dir, "dreamlite2.gguf");
@@ -94,16 +94,20 @@ public sealed class CheckpointQuantizerOutputTests : IDisposable
             ["transformer_blocks.0.attn1.to_q.weight"] = matrix,
             ["full_attention_blocks_before.0.ff.fc1.weight"] = matrix,
         }, null);
-        QuantizationReport report = CheckpointQuantizer.Quantize(new QuantizationJob
+        foreach (GgufQuantPolicy policy in new[] { GgufQuantPolicy.Q4_K_S, GgufQuantPolicy.Q4_K_M,
+            GgufQuantPolicy.Q5_K_M, GgufQuantPolicy.Q6_K, GgufQuantPolicy.Q8_0 })
         {
-            SourcePath = source, OutputPath = output, Architecture = "dreamlite2",
-            Target = new QuantizationTarget(QuantizationTargetKind.Gguf, GgufQuantPolicy.Q4_K_M, "Q4_K_M"),
-        });
-        Assert.Equal(2, report.QuantizedCount);
-        using CheckpointSource opened = CheckpointSource.Open(output);
-        Assert.Equal(DType.F16, opened.Weights["dl2_down_blocks_L0.0.pw1.weight"].DType);
-        Assert.Equal(DType.F16, opened.Weights["time_embed.linear.weight"].DType);
-        Assert.Equal(DType.Q4_K, opened.Weights["transformer_blocks.0.attn1.to_q.weight"].DType);
+            QuantizationReport report = CheckpointQuantizer.Quantize(new QuantizationJob
+            {
+                SourcePath = source, OutputPath = output, Architecture = "dreamlite2", Overwrite = true,
+                Target = new QuantizationTarget(QuantizationTargetKind.Gguf, policy, policy.BackboneDType.Name),
+            });
+            Assert.Equal(2, report.QuantizedCount);
+            using CheckpointSource opened = CheckpointSource.Open(output);
+            Assert.Equal(DType.F16, opened.Weights["dl2_down_blocks_L0.0.pw1.weight"].DType);
+            Assert.Equal(DType.F16, opened.Weights["time_embed.linear.weight"].DType);
+            Assert.Equal(policy.BackboneDType, opened.Weights["transformer_blocks.0.attn1.to_q.weight"].DType);
+        }
     }
 
     [Fact]

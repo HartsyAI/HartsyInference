@@ -61,27 +61,36 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
     public IRecipePipeline Construct(RecipeContext context)
     {
         ArgumentNullException.ThrowIfNull(context);
-        if (context.Backend.Device != DeviceKind.Cpu || context.TextEncoderBackendOrDefault.Device != DeviceKind.Cpu
-            || context.VaeBackendOrDefault.Device != DeviceKind.Cpu || context.Loras is not null)
-            throw new NotSupportedException("DreamLite2 currently requires CPU placement without LoRAs.");
+        if ((context.Backend.Device != DeviceKind.Cpu && !context.Backend.Device.IsCuda) || context.Loras is not null)
+            throw new NotSupportedException("DreamLite2 currently requires CPU or CUDA placement without LoRAs.");
         (string root, string path) = ResolvePaths(context.CheckpointPath);
         bool mobile = context.ResolveVariant(Variants).Is(Mobile);
         List<IDisposable> owned = [];
         try
         {
-            CheckpointSource source = CheckpointSource.Open(path);
+            CheckpointOpenOptions options = CheckpointOpenOptions.ForResidentNvfp4([context.Backend], DType.F32);
+            CheckpointSource source = CheckpointSource.Open(path, options);
             owned.Add(source);
             Dictionary<string, Tensor> weights = new(source.Weights);
-            owned.Add(QuantizedWeightPolicy.PrepareFor(weights, _ => false, Name, DType.F32));
-            DreamLite2Transformer model = new(context.Backend, TensorCasts.EnsureF32(weights, owned));
+            // The modulation tables are added directly. Only matrix projections may stay packed.
+            HashSet<Tensor> tables = weights.Where(pair => pair.Key.EndsWith(".scale_shift_table", StringComparison.Ordinal))
+                .Select(pair => pair.Value).ToHashSet();
+            owned.Add(QuantizedWeightPolicy.PrepareFor(weights, weight => context.Backend.Device.IsCuda
+                && !tables.Contains(weight) && context.Backend.SupportsResidentQuant(weight), Name, DType.F32));
+            foreach ((string key, Tensor weight) in weights)
+            {
+                if (!weight.DType.IsQuantized && weight.QuantInfo is null)
+                    weights[key] = TensorCasts.EnsureF32(weight, owned);
+            }
+            DreamLite2Transformer model = new(context.Backend, weights);
             using FileStream stream = File.OpenRead(Path.Combine(root, "tokenizer", "tokenizer.json"));
             ILlmTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(stream);
             TaesdDecoder decoder = TaesdDecoder.LoadFromSafetensors(LatentArchitecture.Flux2, Path.Combine(root, "vae", FileName));
             owned.Add(decoder);
-            Qwen35TextEncoder encoder = Qwen35TextEncoder.Load(Path.Combine(root, "text_encoder"), 300, Name, context.Backend);
+            Qwen35TextEncoder encoder = Qwen35TextEncoder.Load(Path.Combine(root, "text_encoder"), 300, Name, context.TextEncoderBackendOrDefault);
             owned.Add(encoder);
             if (encoder.HiddenSize != 1024) throw new InvalidDataException("DreamLite2 requires a 1024-wide Qwen3.5 encoder.");
-            return new Pipeline(context.Backend, model, encoder, tokenizer, decoder, mobile, owned);
+            return new Pipeline(context.TextEncoderBackendOrDefault, context.VaeBackendOrDefault, model, encoder, tokenizer, decoder, mobile, owned);
         }
         catch
         {
@@ -93,7 +102,7 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
     /// <summary>Resolve a component file or the original pipeline folder without loading adjacent quants as shards.</summary>
     internal static (string Root, string Path) ResolvePaths(string checkpoint)
     {
-        string path = Path.GetFullPath(checkpoint);
+        string path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(checkpoint));
         string folder = Directory.Exists(path) ? path : Path.GetDirectoryName(path)!;
         string root = Path.GetFileName(folder).Equals("transformer", StringComparison.OrdinalIgnoreCase)
             ? Path.GetDirectoryName(folder)! : folder;
@@ -107,7 +116,7 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
         owned.Clear();
     }
 
-    private sealed class Pipeline(IBackend backend, DreamLite2Transformer model, Qwen35TextEncoder encoder,
+    private sealed class Pipeline(IBackend textBackend, IBackend vaeBackend, DreamLite2Transformer model, Qwen35TextEncoder encoder,
         ILlmTokenizer tokenizer, TaesdDecoder decoder, bool mobile, List<IDisposable> owned) : IRecipePipeline
     {
         private const string Prefix = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, "
@@ -144,7 +153,7 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
                     cancel.ThrowIfCancellationRequested();
                     ImageData resized = FeatureImaging.ResizeRgb24LanczosPil(image, w, h);
                     using Tensor pixels = FeatureImaging.RgbToTensorZeroOne(resized.Rgb, w, h);
-                    Tensor encoded = decoder.EncodeFlux2(backend, pixels);
+                    Tensor encoded = decoder.EncodeFlux2(vaeBackend, pixels);
                     references.Add(encoded);
                     foreach (ref float x in encoded.AsSpan<float>()) x *= 1.137f;
                 }
@@ -174,27 +183,17 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
                 cancel.ThrowIfCancellationRequested();
                 float t = scheduler.Timesteps[step];
                 using Tensor prediction = model.Predict(latent, positive, t, cancel, references);
-                if (negative != null)
-                {
-                    using Tensor uncond = model.Predict(latent, negative, t, cancel, references, zeroReferences: edit);
-                    Span<float> pos = prediction.AsSpan<float>(), neg = uncond.AsSpan<float>();
-                    if (edit)
-                    {
-                        using Tensor imageOnly = model.Predict(latent, negative, t, cancel, references);
-                        Span<float> image = imageOnly.AsSpan<float>();
-                        for (int i = 0; i < pos.Length; i++)
-                            pos[i] = neg[i] + 4 * (pos[i] - image[i]) + 1.5f * (image[i] - neg[i]);
-                    }
-                    else
-                    {
-                        for (int i = 0; i < pos.Length; i++) pos[i] = neg[i] + settings.CfgScale * (pos[i] - neg[i]);
-                    }
-                }
-                scheduler.Step(latent, prediction, latent, step);
+                using Tensor? uncond = negative == null ? null
+                    : model.Predict(latent, negative, t, cancel, references, zeroReferences: edit);
+                using Tensor? imageOnly = edit && negative != null ? model.Predict(latent, negative, t, cancel, references) : null;
+                using Tensor? guided = uncond == null ? null : imageOnly == null
+                    ? CfgHelper.ApplyCfg(uncond, prediction, settings.CfgScale)
+                    : CfgHelper.ApplyDualCfg(prediction, imageOnly, uncond, 4, 1.5f);
+                scheduler.Step(latent, guided ?? prediction, latent, step);
                 progress?.Report(new StepPreview { Step = step + 1, TotalSteps = settings.Steps });
             }
             foreach (ref float x in latent.AsSpan<float>()) x /= 1.137f;
-            using Tensor decoded = decoder.Forward(backend, latent);
+            using Tensor decoded = decoder.Forward(vaeBackend, latent);
             byte[] rgb = TaesdDecoder.ToHwcRgbBytes(decoded, out int width, out int height);
             return new ImageResult { Rgb = rgb, Width = width, Height = height, Seed = seed };
         }
@@ -205,7 +204,7 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
             int[] ids = tokenizer.Encode((edit ? EditPrefix : Prefix) + prompt + "<|im_end|>\n<|im_start|>assistant\n", addSpecial: true);
             if (ids.Length > 300) Array.Resize(ref ids, 300);
             if (ids.Length <= drop) throw new InvalidDataException("DreamLite2 requires the Qwen3.5 chat tokenizer.");
-            using Tensor hidden = encoder.Encode(backend, ids);
+            using Tensor hidden = encoder.Encode(textBackend, ids);
             using Tensor states = new(new TensorShape(ids.Length - drop, 1024), DType.F32);
             hidden.AsSpan<float>()[(drop * 1024)..].CopyTo(states.AsSpan<float>());
             return model.Project(states);

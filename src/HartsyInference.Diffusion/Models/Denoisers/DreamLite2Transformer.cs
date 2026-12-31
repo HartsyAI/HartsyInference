@@ -1,6 +1,11 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
+using HartsyInference.Core.Backends.Norm;
+using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Layers.Attention;
+using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
 
 namespace HartsyInference.Diffusion.Models.Denoisers;
 
@@ -35,17 +40,12 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
         if (latent.Shape[0] != 1 || latent.Shape[1] != 32 || h % 4 != 0 || w % 4 != 0 || latent.DType != DType.F32)
             throw new ArgumentException("Expected [1,32,H,W] F32 with dimensions divisible by four.", nameof(latent));
         using Tensor basis = Matrix(1, 256);
-        for (int i = 0; i < 128; i++)
-        {
-            float angle = timestep * MathF.Pow(10000, -i / 128f);
-            basis.AsSpan<float>()[i] = MathF.Cos(angle);
-            basis.AsSpan<float>()[128 + i] = MathF.Sin(angle);
-        }
+        DiTUtils.SinusoidalTimestepEmbedding(basis, timestep, 1);
         using Tensor film = Embed(basis, "dl2_time_mlp.1", "dl2_time_mlp.3");
         using Tensor time = Embed(basis, "time_embed.emb.timestep_embedder.linear_1", "time_embed.emb.timestep_embedder.linear_2");
         using Tensor modulation = Linear(time, "time_embed.linear");
         using Tensor input = Matrix(h * w, 32);
-        Transpose(latent, input, 32, h * w);
+        backend.Transpose2D(input, latent, 32, h * w);
         using Tensor stem = Linear(input, "dl2_patch_embed");
         using Tensor low = Down(stem, film, 0, h, w, out Tensor[] outer);
         try
@@ -56,19 +56,22 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
                 int count = h * w / 16;
                 using Tensor? packed = references is { Count: > 0 }
                     ? Pack(mid, references, film, h, w, zeroReferences, cancel) : null;
+                using Tensor cos = Matrix((int)(packed ?? mid).Shape[0], 32);
+                using Tensor sin = New(cos);
+                FillRotaryTables(cos, sin, w / 4, count);
                 for (int i = 0; i < 20; i++)
                 {
                     cancel.ThrowIfCancellationRequested();
                     string prefix = i < 2 ? $"full_attention_blocks_before.{i}" :
                         i < 18 ? $"transformer_blocks.{i - 2}" : $"full_attention_blocks_after.{i - 18}";
-                    Block(packed ?? mid, text, modulation, prefix, w / 4, count, i is >= 2 and < 18);
+                    Block(packed ?? mid, text, modulation, prefix, cos, sin, i is >= 2 and < 18);
                 }
                 if (packed != null) packed.AsSpan<float>()[..(count * Width)].CopyTo(mid.AsSpan<float>());
                 using Tensor up = Up(mid, film, 1, h / 2, w / 2, inner);
                 using Tensor high = Up(up, film, 0, h, w, outer);
                 using Tensor prediction = Linear(high, "dl2_unpatch");
                 Tensor result = New(latent);
-                Transpose(prediction, result, h * w, 32);
+                backend.Transpose2D(result, prediction, h * w, 32);
                 return result;
             }
             finally { Release(inner); }
@@ -93,7 +96,7 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
                     || reference.Shape[1] != 32 || reference.Shape[2] != h || reference.Shape[3] != w)
                     throw new ArgumentException("DreamLite2 reference latents must match the target grid.");
                 if (zero) input.AsSpan<float>().Clear();
-                else Transpose(reference, input, 32, h * w);
+                else backend.Transpose2D(input, reference, 32, h * w);
                 using Tensor stem = Linear(input, "dl2_patch_embed");
                 using Tensor low = Down(stem, film, 0, h, w, out _, retain: false);
                 using Tensor mid = Down(low, film, 1, h / 2, w / 2, out _, retain: false);
@@ -117,20 +120,13 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
 
     private static Tensor New(Tensor like) => new(like.Shape, DType.F32);
 
-    private static void Transpose(Tensor source, Tensor destination, int rows, int cols)
-    {
-        Span<float> x = source.AsSpan<float>(), y = destination.AsSpan<float>();
-        for (int i = 0; i < rows; i++)
-            for (int j = 0; j < cols; j++) y[j * rows + i] = x[i * cols + j];
-    }
-
     private Tensor Linear(Tensor x, string name)
     {
         Tensor weight = weights[name + ".weight"];
         int cols = (int)weight.Shape[0];
-        using Tensor matrix = weight.Reshape(new TensorShape(cols, (int)x.Shape[1]));
+        using Tensor? flattened = weight.Shape.Rank == 4 ? weight.Reshape(new TensorShape(cols, (int)x.Shape[1])) : null;
         Tensor output = Matrix((int)x.Shape[0], cols);
-        backend.Linear(output, x, matrix, weights.GetValueOrDefault(name + ".bias"));
+        backend.Linear(output, x, flattened ?? weight, weights.GetValueOrDefault(name + ".bias"));
         return output;
     }
 
@@ -153,18 +149,18 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
                 ConvNext(x, film, $"dl2_down_blocks_L{level}.{i}", h, w);
                 if (!retain) continue;
                 skips[i] = New(x);
-                x.AsSpan<float>().CopyTo(skips[i].AsSpan<float>());
+                backend.CopyInto(skips[i], x);
             }
             string name = $"dl2_downsample{level}";
             using Tensor nchw = new(new TensorShape(1, Channels, h, w), DType.F32);
-            Transpose(x, nchw, h * w, Channels);
+            backend.Transpose2D(nchw, x, h * w, Channels);
             using Tensor norm = New(nchw);
             backend.GroupNorm(norm, nchw, weights[name + ".0.weight"], weights[name + ".0.bias"], 32, 1e-5f);
             int c = level == 0 ? Channels : Width;
             using Tensor down = new(new TensorShape(1, c, h / 2, w / 2), DType.F32);
             backend.Conv2D(down, norm, weights[name + ".1.weight"], weights[name + ".1.bias"], 2, 2, 0, 0);
             Tensor result = Matrix(h * w / 4, c);
-            Transpose(down, result, c, h * w / 4);
+            backend.Transpose2D(result, down, c, h * w / 4);
             return result;
         }
         catch
@@ -178,152 +174,128 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
     {
         using Tensor shuffled = Linear(x, $"dl2_upsample{level}.0");
         using Tensor pair = Matrix(h * w, 2 * Channels);
-        Span<float> joined = pair.AsSpan<float>(), source = shuffled.AsSpan<float>();
-        for (int p = 0; p < h * w; p++)
-        {
-            int pixel = (p / w / 2 * (w / 2) + p % w / 2) * Channels * 4;
-            int offset = p / w % 2 * 2 + p % 2;
-            for (int c = 0; c < Channels; c++) joined[p * Channels * 2 + c] = source[pixel + c * 4 + offset];
-        }
-        Tensor? current = null;
+        using Tensor image = new(new TensorShape(1, Channels, h, w), DType.F32);
+        PixelShuffles.UnpatchifyTokens(backend, image, shuffled, Channels, h / 2, w / 2, 2, innerChannelFastest: false);
+        Tensor current = Matrix(h * w, Channels);
         try
         {
-            for (int i = 0; i < 3; i++)
+            backend.Transpose2D(current, image, Channels, h * w);
+            for (int i = 0; i < skips.Length; i++)
             {
-                Span<float> skip = skips[2 - i].AsSpan<float>();
-                for (int p = 0; p < h * w; p++)
-                {
-                    Span<float> row = joined.Slice(p * Channels * 2, Channels * 2);
-                    if (current != null) current.AsSpan<float>().Slice(p * Channels, Channels).CopyTo(row);
-                    skip.Slice(p * Channels, Channels).CopyTo(row[Channels..]);
-                }
-                current?.Dispose();
+                backend.Concat(pair, [current, skips[skips.Length - 1 - i]], 1);
+                current.Dispose();
                 current = Linear(pair, $"dl2_skip_fuse_L{level}.{i}");
                 ConvNext(current, film, $"dl2_up_blocks_L{level}.{i}", h, w);
             }
-            return current!;
+            return current;
         }
         catch
         {
-            current?.Dispose();
+            current.Dispose();
             throw;
         }
     }
 
     private void ConvNext(Tensor x, Tensor film, string name, int h, int w)
     {
+        using Tensor image = new(new TensorShape(1, Channels, h, w), DType.F32);
+        backend.Transpose2D(image, x, h * w, Channels);
+        using Tensor filtered = New(image);
+        backend.Conv2dDepthwise(filtered, image, weights[name + ".dwconv.weight"], weights[name + ".dwconv.bias"], 1, 1, 3, 3);
         using Tensor depth = New(x);
-        Span<float> y = depth.AsSpan<float>(), input = x.AsSpan<float>();
-        Span<float> taps = weights[name + ".dwconv.weight"].AsSpan<float>();
-        Span<float> bias = weights[name + ".dwconv.bias"].AsSpan<float>();
-        for (int p = 0; p < h * w; p++)
-        {
-            Span<float> row = y.Slice(p * Channels, Channels);
-            bias.CopyTo(row);
-            for (int k = 0; k < 49; k++)
-            {
-                int r = p / w + k / 7 - 3, col = p % w + k % 7 - 3;
-                if ((uint)r >= h || (uint)col >= w) continue;
-                int start = (r * w + col) * Channels;
-                for (int c = 0; c < Channels; c++) row[c] += input[start + c] * taps[c * 49 + k];
-            }
-        }
+        backend.Transpose2D(depth, filtered, Channels, h * w);
         using Tensor norm = New(x);
         backend.LayerNorm(norm, depth, weights[name + ".norm.weight"], weights[name + ".norm.bias"], 1e-6f);
         using Tensor hidden = Linear(norm, name + ".pw1");
         backend.GeluErf(hidden, hidden);
         using Tensor output = Linear(hidden, name + ".pw2");
         using Tensor affine = Linear(film, name + ".film.1");
-        Span<float> factors = affine.AsSpan<float>(), value = output.AsSpan<float>();
-        for (int j = 0; j < input.Length; j++)
-            input[j] += value[j] * (1 + factors[j % Channels]) + factors[Channels + j % Channels];
+        ModulationSpec mod = ModulationSpec.Packed(affine, 2 * Channels, 0, Channels, h * w, ScaleMode.OnePlus);
+        backend.NormModulate(NormModulateCall.Rows(norm, output, NormKind.None, 0).WithModulation(mod));
+        backend.Add(x, x, norm);
     }
 
-    private void Block(Tensor x, Tensor text, Tensor time, string name, int gridWidth, int count, bool linear)
+    private void Block(Tensor x, Tensor text, Tensor time, string name, Tensor cos, Tensor sin, bool linear)
     {
         using Tensor factors = New(time);
-        Span<float> affine = factors.AsSpan<float>(), table = weights[name + ".scale_shift_table"].AsSpan<float>();
-        ReadOnlySpan<float> modulation = time.AsReadOnlySpan<float>();
-        for (int i = 0; i < affine.Length; i++) affine[i] = table[i] + modulation[i];
+        using Tensor table = weights[name + ".scale_shift_table"].Reshape(time.Shape);
+        backend.Add(factors, table, time);
         using Tensor norm = New(x);
-        Modulate(x, norm, affine);
-        using Tensor self = Attention(norm, norm, name + ".attn1", 32, gridWidth, count, linear);
-        Residual(x, self, affine[(2 * Width)..]);
-        using Tensor cross = Attention(x, text, name + ".attn2", 72, gridWidth, count, false);
-        Residual(x, cross, default);
-        Modulate(x, norm, affine[(3 * Width)..]);
+        using Tensor gate = Matrix(1, Width);
+        Modulate(x, norm, factors, 0);
+        using Tensor self = Attention(norm, norm, name + ".attn1", 32, cos, sin, linear);
+        backend.SliceLastDim(gate, factors, 2 * Width);
+        backend.GatedResidualLastDim(x, x, self, gate);
+        using Tensor cross = Attention(x, text, name + ".attn2", 72, cos, sin, false);
+        backend.Add(x, x, cross);
+        Modulate(x, norm, factors, 3 * Width);
         using Tensor hidden = Linear(norm, name + ".ff.fc1");
         backend.GeluErf(hidden, hidden);
         using Tensor output = Linear(hidden, name + ".ff.fc2");
-        Residual(x, output, affine[(5 * Width)..]);
+        backend.SliceLastDim(gate, factors, 5 * Width);
+        backend.GatedResidualLastDim(x, x, output, gate);
     }
 
-    private void Modulate(Tensor x, Tensor norm, ReadOnlySpan<float> factors)
+    private void Modulate(Tensor x, Tensor norm, Tensor factors, int offset)
     {
-        backend.LayerNormNoAffine(norm, x, 1e-6f);
-        Span<float> values = norm.AsSpan<float>();
-        for (int i = 0; i < values.Length; i++)
-            values[i] = values[i] * (1 + factors[Width + i % Width]) + factors[i % Width];
+        ModulationSpec mod = ModulationSpec.Packed(factors, 6 * Width, offset + Width, offset, x.Shape[0], ScaleMode.OnePlus);
+        backend.NormModulate(NormModulateCall.Rows(norm, x, NormKind.LayerNorm, 1e-6f).WithModulation(mod));
     }
 
-    private static void Residual(Tensor x, Tensor update, ReadOnlySpan<float> gate)
+    private Tensor Attention(Tensor x, Tensor context, string name, int dim, Tensor cos, Tensor sin, bool linear)
     {
-        Span<float> values = x.AsSpan<float>(), delta = update.AsSpan<float>();
-        for (int i = 0; i < values.Length; i++) values[i] += delta[i] * (gate.IsEmpty ? 1 : gate[i % Width]);
-    }
-
-    private Tensor Attention(Tensor x, Tensor context, string name, int dim, int gridWidth, int count, bool linear)
-    {
-        using Tensor query = Linear(x, name + ".to_q");
-        using Tensor key = Linear(context, name + ".to_k");
+        using Tensor query = NormalizedProjection(x, name, "q", dim);
+        using Tensor key = NormalizedProjection(context, name, "k", dim);
         using Tensor value = Linear(context, name + ".to_v");
-        Normalize(query, name + ".norm_q.weight", dim);
-        Normalize(key, name + ".norm_k.weight", dim);
         if (linear)
         {
-            using Tensor result = LinearAttention(query, key, value, gridWidth, count);
+            using Tensor result = LinearAttention(query, key, value, cos, sin);
             return Linear(result, name + ".to_out.0");
         }
         if (dim == 32)
         {
-            Rotate(query, gridWidth, count);
-            Rotate(key, gridWidth, count);
+            Rotate(query, cos, sin);
+            Rotate(key, cos, sin);
         }
         using Tensor attended = AttentionLayer.Shared(Width / dim, dim).AttendFlat(backend, query, key, value, query.Shape, default);
         return Linear(attended, name + ".to_out.0");
     }
 
-    private void Normalize(Tensor x, string key, int dim)
+    private Tensor NormalizedProjection(Tensor x, string name, string kind, int dim)
     {
-        using Tensor heads = x.Reshape(new TensorShape((int)x.Shape[0] * (Width / dim), dim));
-        backend.RmsNorm(heads, heads, weights[key], 1e-5f);
+        using Tensor projection = Linear(x, name + ".to_" + kind);
+        TensorShape shape = projection.Shape;
+        using Tensor heads = projection.IntoShape(new TensorShape((int)shape[0] * (Width / dim), dim));
+        using Tensor normalized = New(heads);
+        backend.RmsNorm(normalized, heads, weights[name + ".norm_" + kind + ".weight"], 1e-5f);
+        return normalized.IntoShape(shape);
     }
 
-    private static void Rotate(Tensor tensor, int gridWidth, int count)
+    private void Rotate(Tensor x, Tensor cos, Tensor sin) =>
+        backend.Rotary(RotaryCall.Rows(x, cos, sin, x.Shape[0], Width / 32, 32, RotaryPairing.RotateHalf, RopeTableLayout.RotateHalf));
+
+    private static void FillRotaryTables(Tensor cos, Tensor sin, int gridWidth, int count)
     {
-        Span<float> values = tensor.AsSpan<float>();
+        Span<float> c = cos.AsSpan<float>(), s = sin.AsSpan<float>();
         // Split-half M-RoPE. Each ordered reference advances time by ten.
-        for (int row = 0; row < tensor.Shape[0]; row++)
+        for (int row = 0; row < cos.Shape[0]; row++)
         {
+            int pixel = row % count;
             for (int i = 0; i < 16; i++)
             {
-                int pixel = row % count;
                 float angle = i < 4 ? row / count * 10 * MathF.Pow(10000, -i / 4f)
                     : (i < 10 ? pixel / gridWidth : pixel % gridWidth) * MathF.Pow(10000, -((i - 4) % 6) / 6f);
-                (float sin, float cos) = MathF.SinCos(angle);
-                for (int j = row * Width + i; j < (row + 1) * Width; j += 32)
-                {
-                    float a = values[j], b = values[j + 16];
-                    values[j] = a * cos - b * sin;
-                    values[j + 16] = a * sin + b * cos;
-                }
+                int j = row * 32 + i;
+                (s[j], c[j]) = MathF.SinCos(angle);
+                c[j + 16] = c[j];
+                s[j + 16] = s[j];
             }
         }
     }
 
-    private static Tensor LinearAttention(Tensor query, Tensor key, Tensor value, int gridWidth, int count)
+    private Tensor LinearAttention(Tensor query, Tensor key, Tensor value, Tensor cos, Tensor sin)
     {
-        Span<float> q = query.AsSpan<float>(), k = key.AsSpan<float>(), v = value.AsSpan<float>();
+        Span<float> q = query.AsSpan<float>(), k = key.AsSpan<float>();
         using Tensor sums = Matrix(1, Width);
         Span<float> sum = sums.AsSpan<float>();
         sum.Clear();
@@ -342,28 +314,26 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
             for (int j = 0; j < 32; j++) dot += q[i + j] * sum[i % Width + j];
             den[i / 32] = MathF.Max(dot, 1e-6f);
         }
-        Rotate(query, gridWidth, count);
-        Rotate(key, gridWidth, count);
-        using Tensor scratch = Matrix(32, 32);
-        Span<float> kv = scratch.AsSpan<float>();
+        Rotate(query, cos, sin);
+        Rotate(key, cos, sin);
+        const int heads = Width / 32;
+        int tokens = (int)query.Shape[0];
+        using Tensor qHeads = new(new TensorShape(heads, tokens, 32), DType.F32);
+        using Tensor kHeads = New(qHeads);
+        using Tensor vHeads = New(qHeads);
+        backend.Permute0213(qHeads, query, tokens, heads, 32);
+        backend.Permute0213(kHeads, key, tokens, heads, 32);
+        backend.Permute0213(vHeads, value, tokens, heads, 32);
+        using Tensor kt = new(new TensorShape(heads, 32, tokens), DType.F32);
+        backend.Transpose2D(kt, kHeads, tokens, 32);
+        using Tensor kv = new(new TensorShape(heads, 32, 32), DType.F32);
+        backend.BatchedMatMul(kv, kt, vHeads);
+        using Tensor numerator = New(qHeads);
+        backend.BatchedMatMul(numerator, qHeads, kv);
         Tensor result = New(query);
+        backend.Permute0213(result, numerator, heads, tokens, 32);
         Span<float> y = result.AsSpan<float>();
-        for (int head = 0; head < Width; head += 32)
-        {
-            kv.Clear();
-            for (int p = head; p < q.Length; p += Width)
-                for (int i = 0; i < 32; i++)
-                    for (int j = 0; j < 32; j++) kv[i * 32 + j] += v[p + i] * k[p + j];
-            for (int p = head; p < q.Length; p += Width)
-            {
-                for (int i = 0; i < 32; i++)
-                {
-                    float dot = 0;
-                    for (int j = 0; j < 32; j++) dot += kv[i * 32 + j] * q[p + j];
-                    y[p + i] = dot / den[p / 32];
-                }
-            }
-        }
+        for (int i = 0; i < y.Length; i++) y[i] /= den[i / 32];
         return result;
     }
 }

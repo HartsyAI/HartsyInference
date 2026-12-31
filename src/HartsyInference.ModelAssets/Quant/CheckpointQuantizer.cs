@@ -109,9 +109,9 @@ public static class CheckpointQuantizer
         using CheckpointSource source = CheckpointSource.Open(job.SourcePath);
         string architecture = job.Architecture ?? "unknown";
         if (architecture == "dreamlite2" && job.Target.Kind == QuantizationTargetKind.Gguf
-            && job.Target.Policy is { } policy && policy.BackboneDType == DType.Q4_K)
+            && job.Target.Policy is { } policy && policy.BackboneDType.IsQuantized)
         {
-            // Keep spatial, time and caption projections dense. Only the attention/FFN matrices use K-quants.
+            // Keep spatial, time and caption projections dense. Only the attention/FFN matrices use GGUF quantization.
             Func<string, Tensor, bool>? keep = policy.ShouldKeepF16;
             policy = policy with
             {

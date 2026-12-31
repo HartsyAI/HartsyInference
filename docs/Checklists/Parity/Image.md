@@ -21,10 +21,22 @@ Relative L2 errors below are measured against the corresponding unquantized Pyth
 A second forward packed two ordered references (the latent and its negation) on the same grid. Original
 Base and Mobile each measured 1.29e-6 relative L2 against the matching Python edit forward.
 
-The CPU recipe widens packed weights on load. Disk savings do not imply resident memory or speed savings.
-Both original and all six selected conversions completed 64×64 CPU text-to-image smoke runs. Mobile also
-completed a 64×64 single-reference smoke run and a recognizable 256×256 red apple render. These are
-limited checks. Full image parity, edit fidelity, native resolution, GPU, SwarmUI and ComfyUI remain unverified.
+The CPU recipe widens packed weights on load. CUDA uses the backend's resident quantization policy.
+Some operations still use host buffers. Disk savings do not guarantee memory or speed savings.
+
+On an RTX 3060, the CLI rendered "A red apple on a wooden table" at 256×256, seed 42, for both
+variants with original weights, scaled FP8, NVFP4 and all five GGUF presets (Q4_K_S, Q4_K_M,
+Q5_K_M, Q6_K and Q8_0). Mobile NVFP4 also completed 1024×1024. Use `quantize --arch dreamlite2`
+to keep spatial, time and caption projections dense in GGUF. Both NVFP4 variants rendered on an
+RTX 5090 via the CLI. These are generation checks, without kernel profiling in HartsyInference.
+
+A separate ComfyUI test on the RTX 5090 used the same NVFP4 transformer payloads in combined
+checkpoints and a locally adapted [community loader](https://huggingface.co/supermind/DreamLite2-comfyui/tree/ab8235faeffaaf1f16e09dee39e5bcf861e021a5/ComfyUI-DreamLite2).
+Both variants generated 256×256 images with successful comfy-kitchen NVFP4 matrix calls.
+This requires the loader changes outside this repository.
+
+Mobile completed a 64×64 single-reference CPU smoke run. Full image parity, edit fidelity and
+SwarmUI integration remain unverified.
 
 ## SD 1.5 / SDXL / SD3.5 / Flux (Dev/Schnell/Krea) / Z-Image / Flux.2 Klein
 
