@@ -3,6 +3,7 @@ import {magiCapture} from './magi2.mjs';
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
 import {runnerSummary} from './runner.mjs';
+import {inklingCapture} from './inkling2.mjs';
 import {mappedTurns} from './mapped-qwen4.mjs';
 import {hash, positive, requireValue} from './validation.mjs';
 
@@ -86,7 +87,7 @@ function captureRunner(directory, policy, required) {
     && config.generation && typeof config.generation === 'object' && !Array.isArray(config.generation)
     && Object.keys(config.generation).length > 0, 'runner configuration');
   const traceSha256 = hash(read('trace.log'));
-  requireValue(['frames.rgb', 'control.rgb', 'original.rgb', 'transcript.json', 'reply.json', 'turns.json', 'occupancy.f32'].includes(required),
+  requireValue(['frames.rgb', 'control.rgb', 'original.rgb', 'transcript.json', 'reply.json', 'turns.json', 'occupancy.f32', 'inkling2.json'].includes(required),
     'runner output');
   const bytes = read(required);
   const rawSha256 = hash(bytes);
@@ -97,6 +98,7 @@ function captureRunner(directory, policy, required) {
     magiCapture(bytes, read, config.generation, d);
     values = bytes;
   } else if (required === 'reply.json') output = cancellation(bytes, commit, d, values);
+  else if (required === 'inkling2.json') output = inklingCapture(bytes, read, config, d, values);
   else if (required === 'turns.json') output = mappedTurns(bytes, read('events.json'), config.generation, d, values);
   else if (required === 'transcript.json') transcript(bytes, config.generation, d, values);
   else if (required === 'occupancy.f32') volume(bytes, d, values);
