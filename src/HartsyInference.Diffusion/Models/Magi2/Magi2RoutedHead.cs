@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Routing;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Diffusion.Models.Magi2;
@@ -16,23 +17,26 @@ internal sealed class Magi2RoutedHead
     private readonly string _weight;
     private readonly string _bias;
     private readonly int _head;
+    private readonly int _index;
 
-    internal Magi2RoutedHead(ShardedSafeTensorSet source, int layer, int head, bool packed)
+    internal Magi2RoutedHead(ShardedSafeTensorSet source, int layer, int head, bool packed, Magi2ExpertLayer? experts = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(head);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(head, Magi2ExpertMatrix.HeadCount);
         _source = source;
-        _layer = new Magi2ExpertLayer(source, layer, packed);
+        _layer = experts ?? new Magi2ExpertLayer(source, layer, packed);
         _head = head;
+        _index = layer;
         string prefix = $"block.layers.{layer}.mlp.moe_mlp.router.";
         _weight = prefix + "weight";
         _bias = prefix + "expert_bias";
-        Require(_weight, new TensorShape(Magi2ExpertMatrix.Slots, Width));
-        Require(_bias, new TensorShape(Magi2ExpertMatrix.Slots));
+        Magi2ExpertMatrix.Require(source, _weight, new TensorShape(Magi2ExpertMatrix.Slots, Width), DType.F32);
+        Magi2ExpertMatrix.Require(source, _bias, new TensorShape(Magi2ExpertMatrix.Slots), DType.F32);
     }
 
     /// <summary>Route BF16 rows, run each selected expert once, and combine into BF16 rows.</summary>
-    internal void Forward(IBackend backend, Tensor output, Tensor input, CancellationToken cancel = default)
+    internal void Forward(IBackend backend, Tensor output, Tensor input, CancellationToken cancel = default,
+        Action<int, Tensor>? observeIds = null, TensorReadAhead<Magi2ExpertRead>? reader = null, Magi2Residency? residency = null)
     {
         if (input.Shape.Rank != 2 || input.Shape[0] < 1 || input.Shape[1] != Width || output.Shape != input.Shape ||
             input.DType != DType.BF16 || output.DType != DType.BF16)
@@ -46,6 +50,7 @@ internal sealed class Magi2RoutedHead
         using Tensor ids = new(new TensorShape(count, TopK), DType.I32);
         using Tensor scores = new(ids.Shape, DType.F32);
         Route(backend, ids, scores, rows);
+        observeIds?.Invoke(_head, ids);
         using Tensor counts = new(new TensorShape(Experts), DType.I32);
         using Tensor offsets = new(new TensorShape(Experts + 1), DType.I32);
         using Tensor tokens = new(new TensorShape(pairs), DType.I32);
@@ -55,24 +60,50 @@ internal sealed class Magi2RoutedHead
         backend.OffloadActivation(tokens);
         ReadOnlySpan<int> starts = offsets.AsReadOnlySpan<int>();
         using Tensor results = new(new TensorShape(pairs, Width), DType.F32);
-        for (int expert = 0; expert < Experts; expert++)
+        if (residency is not null)
         {
-            int start = starts[expert];
-            int length = starts[expert + 1] - start;
-            if (length == 0)
-                continue;
+            backend.OffloadActivation(ids);
+            residency.Begin(_index, _head, _layer, ids.AsReadOnlySpan<int>());
+        }
+        bool completed = false;
+        try
+        {
+            for (int expert = 0; expert < Experts; expert++)
+            {
+                int start = starts[expert];
+                int length = starts[expert + 1] - start;
+                if (length == 0)
+                    continue;
 
-            cancel.ThrowIfCancellationRequested();
-            using Tensor indices = tokens.SliceRows(start, length);
-            using Tensor gathered = new(new TensorShape(length, Width), DType.F32);
-            backend.GatherRows(gathered, rows, indices);
-            using Tensor batch = new(gathered.Shape, DType.BF16);
-            backend.CastToBf16(batch, gathered);
-            using Tensor projected = new(batch.Shape, DType.BF16);
-            _layer.Forward(backend, projected, batch, _head, expert, cancel);
-            using Tensor destination = results.SliceRows(start, length);
-            backend.CastToF32(destination, projected);
-            backend.OffloadActivation(destination);
+                cancel.ThrowIfCancellationRequested();
+                using Tensor indices = tokens.SliceRows(start, length);
+                using Tensor gathered = new(new TensorShape(length, Width), DType.F32);
+                backend.GatherRows(gathered, rows, indices);
+                using Tensor batch = new(gathered.Shape, DType.BF16);
+                backend.CastToBf16(batch, gathered);
+                using Tensor projected = new(batch.Shape, DType.BF16);
+                int next = -1;
+                if (reader is not null && residency?.Find(expert) is null)
+                {
+                    next = expert + 1;
+                    while (next < Experts && (starts[next] == starts[next + 1] || residency?.Find(next) is not null))
+                        next++;
+                }
+                IBackend runner = residency?.Runner(expert, backend) ?? backend;
+                if (runner != backend)
+                    backend.OffloadActivation(batch);
+                _layer.Forward(runner, projected, batch, _head, expert, cancel, reader, next == Experts ? -1 : next, residency?.Find(expert));
+                if (runner != backend)
+                    runner.OffloadActivation(projected);
+                using Tensor destination = results.SliceRows(start, length);
+                backend.CastToF32(destination, projected);
+                backend.OffloadActivation(destination);
+            }
+            completed = true;
+        }
+        finally
+        {
+            residency?.End(completed);
         }
 
         cancel.ThrowIfCancellationRequested();
@@ -114,12 +145,5 @@ internal sealed class Magi2RoutedHead
             for (int j = 0; j < row.Length; j++)
                 row[j] = row[j] / denominator * 5.16f;
         }
-    }
-
-    private void Require(string key, TensorShape shape)
-    {
-        if (!_source.Inventory.TryGetValue(key, out TensorLocation? location) ||
-            location.Shape != shape || location.DType != DType.F32)
-            throw new InvalidDataException($"Expected MAGI-2 router tensor '{key}' F32 {shape}.");
     }
 }

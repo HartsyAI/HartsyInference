@@ -1,4 +1,8 @@
+using System.Buffers.Binary;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Latent;
 using HartsyInference.Core.Numerics;
 
 namespace HartsyInference.Core.Tensors;
@@ -69,6 +73,12 @@ public static unsafe class W4A8ConvRotCodec
         if (convRotGroupSize > 0 && (!Int8ConvRotCodec.IsValidGroupSize(convRotGroupSize) || k % convRotGroupSize != 0))
             throw new ArgumentException($"ConvRot group {convRotGroupSize} does not fit {k} columns.");
 
+        if (roundToNearestEven && correction is null)
+        {
+            using Tensor? scale = sChannel.DType == DType.F32 ? null : sChannel.CastTo(DType.F32);
+            return Int8ConvRotCodec.DequantToBf16(grid, scale ?? sChannel, convRotGroupSize, referenceRounding: false, scaleAfterRotation: true);
+        }
+
         float[] chan = Floats(sChannel);
         float[]? corr = correction is null ? null : Floats(correction);
         ReadOnlySpan<sbyte> codes = grid.AsReadOnlySpan<sbyte>();
@@ -126,6 +136,14 @@ public static unsafe class W4A8ConvRotCodec
             throw new ArgumentException("6-bit W4A8 storage is uniform and symmetric: it takes no codebook or correction.");
 
         Tensor grid = new Tensor(new TensorShape(n, k), DType.I8);
+        if (Ssse3.IsSupported && bits == 4 && groupSize == 16 && codebook is not null &&
+            sRel.DType == DType.F8E4M3 && sRel.Fp8ScaleFactor == 1f && grid.ElementCount is >= 65536 and <= int.MaxValue)
+        {
+            DecodeFp8Groups(weight, sRel, grid, Floats(codebook));
+            GC.KeepAlive(weight);
+            GC.KeepAlive(sRel);
+            return grid;
+        }
         // Rows decode independently into disjoint output rows, so the fan-out is byte-identical to a serial pass. A full
         // MiniMax-H3 w6a8 DiT is about 2e10 codes, which one core takes minutes over at load.
         GridPlan plan = new GridPlan((byte*)weight.DataPointer, (sbyte*)grid.DataPointer, Floats(sRel),
@@ -134,6 +152,34 @@ public static unsafe class W4A8ConvRotCodec
         GC.KeepAlive(weight);
         return grid;
     }
+
+    // One shuffle selects all 16 signed levels in a group. The table stays local to this codebook.
+    private static void DecodeFp8Groups(Tensor weight, Tensor scales, Tensor grid, float[] levels)
+    {
+        Span<sbyte> table = stackalloc sbyte[256 * 16];
+        for (int scale = 0; scale < 256; scale++)
+        {
+            float factor = LatentCodec.DecodeE4M3((byte)scale);
+            for (int code = 0; code < 16; code++)
+                table[scale * 16 + code] = Quantize(levels[code], factor);
+        }
+
+        ReadOnlySpan<byte> indices = scales.AsReadOnlySpan<byte>();
+        ReadOnlySpan<byte> packed = weight.AsReadOnlySpan<byte>();
+        Span<sbyte> output = grid.AsSpan<sbyte>();
+        Vector128<byte> mask = Vector128.Create((byte)15);
+        for (int i = 0; i < indices.Length; i++)
+        {
+            Vector128<byte> pairs = Vector128.CreateScalar(BinaryPrimitives.ReadUInt64LittleEndian(packed[(i * 8)..])).AsByte();
+            Vector128<byte> high = Sse2.ShiftRightLogical(pairs.AsUInt16(), 4).AsByte();
+            Vector128<byte> codes = Sse2.UnpackLow(pairs, high) & mask;
+            Vector128<sbyte> row = Vector128.LoadUnsafe(ref table[indices[i] * 16]);
+            Ssse3.Shuffle(row, codes.AsSByte()).StoreUnsafe(ref output[i * 16]);
+        }
+    }
+
+    private static sbyte Quantize(float level, float scale) =>
+        (sbyte)Math.Clamp(MathF.Round(level * scale, MidpointRounding.ToEven), -127f, 127f);
 
     /// <summary>Rows per parallel range of <see cref="DecodeToInt8"/>: few enough that a 96-row head still splits.</summary>
     private const long RowsPerRange = 16;
@@ -158,7 +204,7 @@ public static unsafe class W4A8ConvRotCodec
                         code |= ((row[(k >> 1) + (col >> 2)] >> (2 * (col & 3))) & 0x3) << 4;
                     float level = levels is not null ? levels[code] : code - offset;
                     // round half to even on the float32 product, as torch's round_() does.
-                    outRow[col] = (sbyte)Math.Clamp(MathF.Round(level * rowRel[col / groupSize], MidpointRounding.ToEven), -127f, 127f);
+                    outRow[col] = Quantize(level, rowRel[col / groupSize]);
                 }
             }
         }
