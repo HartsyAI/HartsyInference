@@ -59,6 +59,7 @@ public static class MusicRecipeRegistry
         new Music.AceStepMusicRecipe(),
         new Music.AceFlashMusicRecipe(),
         new Music.YueMusicRecipe(),
+        new Music.GroovaMusicRecipe(),
         new Music.Yue2MusicRecipe(),
         new Music.HeartMulaMusicRecipe(),
         new Music.MiniMaxMusic3MusicRecipe(),

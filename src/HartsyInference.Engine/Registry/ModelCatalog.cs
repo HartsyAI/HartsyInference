@@ -2947,6 +2947,12 @@ public static class ModelCatalog
             },
             new CatalogEntry
             {
+                Id = "groovamusic", Modality = mus, DisplayName = "GroovaMusic Producer (academic research only)",
+                Architecture = "Qwen2.5 + residual LM + patch flow + MSVAE", Status = vp, CliDrivable = true,
+            },
+
+            new CatalogEntry
+            {
                 Id = "yue2", Modality = mus, DisplayName = "YuE2", Architecture = "AR-NAR Mixture-of-Transformers (Qwen3 planner + flow-match acoustic stack + Oobleck VAE)", Status = ok,
                 // `hartsy music -m yue2` — 48 kHz stereo, lyrics in the prompt and style tags in --genre. Shares no
                 // architecture with "yue" above; the whole model (both stacks, the VAE and the tokenizer) is one
