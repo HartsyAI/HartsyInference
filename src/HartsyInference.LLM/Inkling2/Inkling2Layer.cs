@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Cpu.Kernels;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 using static HartsyInference.LLM.Inkling2.Inkling2Ops;
@@ -9,6 +10,7 @@ namespace HartsyInference.LLM.Inkling2;
 internal sealed class Inkling2Layer : IDisposable
 {
     private readonly Inkling2Config _cfg;
+    private readonly bool _local;
     private readonly Inkling2Attention _attention;
     private readonly Inkling2Moe _moe;
     private readonly Tensor? _attnQuery, _message;
@@ -21,7 +23,8 @@ internal sealed class Inkling2Layer : IDisposable
         _attention = new Inkling2Attention(layer, config, weights);
         int h = config.HiddenSize;
         Tensor Get(string key, int rows, int width = 0) => Weight(weights, $"blk.{layer}.{key}.weight", rows, width);
-        if (config.Sliding[layer])
+        _local = config.Sliding[layer];
+        if (_local)
         {
             _qNorm = _kNorm = _vNorm = Get("attn_norm", h);
             if (layer != 0) _attnQuery = Get("attn_res_query", h);
@@ -56,24 +59,28 @@ internal sealed class Inkling2Layer : IDisposable
     {
         using Tensor current = Normalize(input);
         using Tensor q = new(input.Shape, DType.F32);
-        using Tensor k = new(input.Shape, DType.F32);
-        using Tensor v = new(input.Shape, DType.F32);
-        int separate = _attnQuery?.Shape.Rank == 2 ? 1 : 0;
+        // Local attention has one residual query and norm. Later passes add a distinct controller to each input.
+        bool shared = _local && bank.IsEmpty;
+        using Tensor? k = shared ? null : new(input.Shape, DType.F32);
+        using Tensor? v = shared ? null : new(input.Shape, DType.F32);
         Prepare(backend, q, _qNorm, _attnQuery, 0, 0, blocks[..blockCount], current, input, bank);
-        Prepare(backend, k, _kNorm, _attnQuery, separate, 1, blocks[..blockCount], current, input, bank);
-        Prepare(backend, v, _vNorm, _attnQuery, 2 * separate, 2, blocks[..blockCount], current, input, bank);
-        _attention.Forward(backend, state, start, q, k, v, output, cancel);
+        if (k is not null && v is not null)
+        {
+            Prepare(backend, k, _kNorm, _attnQuery, _local ? 0 : 1, 1, blocks[..blockCount], current, input, bank);
+            Prepare(backend, v, _vNorm, _attnQuery, _local ? 0 : 2, 2, blocks[..blockCount], current, input, bank);
+        }
+        _attention.Forward(backend, state, start, q, k ?? q, v ?? q, output, cancel);
         if (boundary)
         {
             current.AsReadOnlySpan<float>().CopyTo(blocks[blockCount++].AsSpan<float>());
         }
-        else Add(output, input);
+        else ElementWiseKernels.Add(output, output, input);
         using Tensor normalized = Normalize(output);
         using Tensor ffn = new(input.Shape, DType.F32);
         Prepare(backend, ffn, _ffnNorm, _ffnQuery, 0, 3, blocks[..blockCount], normalized, output, bank);
         using Tensor expert = _moe.Forward(backend, ffn);
         state.Convolve(expert, _ffnConv, null, start, 2 * _cfg.KvWidth + _cfg.HiddenSize, _cfg.HiddenSize);
-        Add(output, expert);
+        ElementWiseKernels.Add(output, output, expert);
     }
 
     private void Prepare(IBackend backend, Tensor target, Tensor norm, Tensor? query, int index, int controller,
@@ -88,13 +95,6 @@ internal sealed class Inkling2Layer : IDisposable
             _controls[controller].Apply(backend, target, message);
         }
         HostMath.RmsNormRows(target.AsSpan<float>(), norm.AsReadOnlySpan<float>(), _cfg.HiddenSize, _cfg.Epsilon);
-    }
-
-    private static void Add(Tensor output, Tensor residual)
-    {
-        Span<float> x = output.AsSpan<float>();
-        ReadOnlySpan<float> y = residual.AsReadOnlySpan<float>();
-        for (int i = 0; i < x.Length; i++) x[i] += y[i];
     }
 
     public void Dispose() => _moe.Dispose();
@@ -115,9 +115,7 @@ internal sealed class Inkling2Layer : IDisposable
             using Tensor gate = Linear(backend, concat, Down);
             using Tensor gain = Linear(backend, gate, Gain);
             using Tensor forget = Linear(backend, gate, Forget);
-            ReadOnlySpan<float> g = gain.AsReadOnlySpan<float>(), f = forget.AsReadOnlySpan<float>();
-            for (int i = 0; i < x.Length; i++)
-                x[i] = x[i] * (1 - MathF.Tanh(f[i])) + m[i] * MathF.Tanh(g[i]);
+            ApplyController(current, message, gain, forget);
         }
     }
 }

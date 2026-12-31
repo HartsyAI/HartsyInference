@@ -31,6 +31,8 @@ public sealed class Qwen4LinearMultiCudaTests
     [InlineData(4, 2304, new[] { 3072, 384, 24, 3072 })]
     [InlineData(1, 2304, new[] { 1024, 32 })]
     [InlineData(4, 2304, new[] { 1024, 32 })]
+    [InlineData(1, 2304, new[] { 1024, 1024 })]
+    [InlineData(4, 2304, new[] { 1024, 1024 })]
     public void GroupedQ8_0Projections_EqualOneLinearPerWeight_BitForBit(int rows, int k, int[] widths)
     {
         Assert.True(CudaKernels.MulMatVecQ8_0MultiServes(widths, k), "the grouped kernel does not serve these widths; the case is not exercised");

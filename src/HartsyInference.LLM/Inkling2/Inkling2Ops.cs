@@ -1,5 +1,9 @@
 using System.Buffers;
+using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 
@@ -36,7 +40,39 @@ internal static class Inkling2Ops
     internal static void Normalize(ReadOnlySpan<float> x, Span<float> result, float eps = 1e-6f)
     {
         float scale = 1f / MathF.Sqrt(HostMath.Dot(x, x) / x.Length + eps);
-        for (int i = 0; i < x.Length; i++) result[i] = x[i] * scale;
+        ScaleChannels(x, result, scale);
+    }
+
+    /// <summary>Scale channels after the norm reduction, including an optional in-place destination.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void ScaleChannels(ReadOnlySpan<float> x, Span<float> result, float scale)
+    {
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && x.Length >= Vector<float>.Count)
+        {
+            Span<Vector<float>> target = MemoryMarshal.Cast<float, Vector<float>>(result);
+            ReadOnlySpan<Vector<float>> source = MemoryMarshal.Cast<float, Vector<float>>(x);
+            Vector<float> factor = new(scale);
+            for (int block = 0; block < source.Length; block++) target[block] = source[block] * factor;
+            i = source.Length * Vector<float>.Count;
+        }
+        for (; i < x.Length; i++) result[i] = x[i] * scale;
+    }
+
+    /// <summary>Vectorize across channels so each channel still sums values in the original order.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void AccumulateValue(Span<float> result, ReadOnlySpan<float> value, float probability)
+    {
+        int i = 0;
+        if (Vector.IsHardwareAccelerated && result.Length >= Vector<float>.Count)
+        {
+            Span<Vector<float>> target = MemoryMarshal.Cast<float, Vector<float>>(result);
+            ReadOnlySpan<Vector<float>> source = MemoryMarshal.Cast<float, Vector<float>>(value);
+            Vector<float> scale = new(probability);
+            for (int block = 0; block < target.Length; block++) target[block] += scale * source[block];
+            i = target.Length * Vector<float>.Count;
+        }
+        for (; i < result.Length; i++) result[i] += probability * value[i];
     }
 
     internal static Tensor Normalize(Tensor input)
@@ -78,14 +114,39 @@ internal static class Inkling2Ops
                 {
                     Tensor source = j == blocks.Length ? current : blocks[j];
                     ReadOnlySpan<float> x = source.AsReadOnlySpan<float>().Slice(offset, h);
-                    float prob = scores[j] / total;
-                    for (int i = 0; i < h; i++) row[i] += prob * x[i];
+                    AccumulateValue(row, x, scores[j] / total);
                 }
             }
         }
         finally
         {
             if (rented is not null) ArrayPool<float>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>Apply the loop controller's independent gain and forget gates to whole rows.</summary>
+    internal static void ApplyController(Tensor current, Tensor message, Tensor gain, Tensor forget)
+    {
+        int rows = (int)current.Shape[0], h = (int)current.Shape[1];
+        // Resolve device callbacks on the calling thread before sharing read-only projections.
+        Span<float> x = current.AsSpan<float>();
+        ReadOnlySpan<float> m = message.AsReadOnlySpan<float>(), g = gain.AsReadOnlySpan<float>(), f = forget.AsReadOnlySpan<float>();
+        if (rows < 16 || x.Length < CpuParallel.MinWorkForParallel || CpuParallel.MaxThreads == 1)
+        {
+            Apply(x, m, g, f);
+            return;
+        }
+        CpuParallel.ForRanges(rows, Math.Max(1, 8192 / h), h, (current, message, gain, forget, h), static (start, count, job) =>
+        {
+            int offset = (int)start * job.h, length = (int)count * job.h;
+            Apply(job.current.AsSpan<float>().Slice(offset, length), job.message.AsReadOnlySpan<float>().Slice(offset, length),
+                job.gain.AsReadOnlySpan<float>().Slice(offset, length), job.forget.AsReadOnlySpan<float>().Slice(offset, length));
+        });
+
+        static void Apply(Span<float> values, ReadOnlySpan<float> mixed, ReadOnlySpan<float> gains, ReadOnlySpan<float> forgets)
+        {
+            for (int i = 0; i < values.Length; i++)
+                values[i] = values[i] * (1 - MathF.Tanh(forgets[i])) + mixed[i] * MathF.Tanh(gains[i]);
         }
     }
 }

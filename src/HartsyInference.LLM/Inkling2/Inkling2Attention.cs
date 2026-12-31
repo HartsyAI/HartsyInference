@@ -1,6 +1,3 @@
-using System.Numerics;
-using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
@@ -53,14 +50,16 @@ internal sealed class Inkling2Attention
         using Tensor gate = new(q.Shape, DType.F32);
         // CUDA shares one Q8_1 activation quantization across up to four Q8_0 projections for short batches.
         bool cuda = backend.Device.IsCuda, decode = cuda && rows <= 4;
-        if (decode && _q.DType == DType.Q8_0 && _rel.DType == DType.Q8_0 && _sink.DType == DType.Q8_0 && _gate.DType == DType.Q8_0)
+        bool shared = _local && ReferenceEquals(qInput, kInput) && ReferenceEquals(qInput, vInput);
+        bool groupQuery = decode && _q.DType == DType.Q8_0 && _rel.DType == DType.Q8_0 && _sink.DType == DType.Q8_0 && _gate.DType == DType.Q8_0;
+        using Tensor? resident = cuda && !groupQuery ? ProjectionOps.MakeResident(backend, qInput) : null;
+        Tensor queryInput = resident ?? qInput;
+        if (groupQuery)
         {
             backend.LinearMulti(qInput, [new(q, _q, null), new(rel, _rel, null), new(sinks, _sink, null), new(gate, _gate, null)]);
         }
         else
         {
-            using Tensor? resident = cuda ? ProjectionOps.MakeResident(backend, qInput) : null;
-            Tensor queryInput = resident ?? qInput;
             backend.Linear(q, queryInput, _q, null);
             backend.Linear(rel, queryInput, _rel, null);
             backend.Linear(sinks, queryInput, _sink, null);
@@ -70,7 +69,11 @@ internal sealed class Inkling2Attention
         using Tensor v = new(k.Shape, DType.F32);
         using Tensor? kt = _kDynamic is null ? null : new(new TensorShape(rows, _kDynamic.Shape[0]), DType.F32);
         using Tensor? vt = _vDynamic is null ? null : new(new TensorShape(rows, _vDynamic.Shape[0]), DType.F32);
-        if (decode && kt is not null && vt is not null && _k.DType == DType.Q8_0 && _v.DType == DType.Q8_0 &&
+        if (shared && decode && _k.DType == DType.Q8_0 && _v.DType == DType.Q8_0)
+        {
+            backend.LinearMulti(queryInput, [new(k, _k, null), new(v, _v, null)]);
+        }
+        else if (decode && kt is not null && vt is not null && _k.DType == DType.Q8_0 && _v.DType == DType.Q8_0 &&
             _kDynamic!.DType == DType.Q8_0 && _vDynamic!.DType == DType.Q8_0)
         {
             // K and V have distinct normalization and loop inputs. Only their own convolution taps share them.
@@ -79,8 +82,8 @@ internal sealed class Inkling2Attention
         }
         else
         {
-            backend.Linear(k, kInput, _k, null);
-            backend.Linear(v, vInput, _v, null);
+            backend.Linear(k, shared ? queryInput : kInput, _k, null);
+            backend.Linear(v, shared ? queryInput : vInput, _v, null);
             if (kt is not null) backend.Linear(kt, kInput, _kDynamic!, null);
             if (vt is not null) backend.Linear(vt, vInput, _vDynamic!, null);
         }
@@ -213,27 +216,11 @@ internal sealed class Inkling2Attention
         }
     }
 
-    /// <summary>Vectorize across head channels so each channel still sums tokens in causal order.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal static void AccumulateValue(Span<float> result, ReadOnlySpan<float> value, float probability)
-    {
-        int i = 0;
-        if (Vector.IsHardwareAccelerated && result.Length >= Vector<float>.Count)
-        {
-            Span<Vector<float>> target = MemoryMarshal.Cast<float, Vector<float>>(result);
-            ReadOnlySpan<Vector<float>> source = MemoryMarshal.Cast<float, Vector<float>>(value);
-            Vector<float> scale = new(probability);
-            for (int block = 0; block < target.Length; block++) target[block] += scale * source[block];
-            i = target.Length * Vector<float>.Count;
-        }
-        for (; i < result.Length; i++) result[i] += probability * value[i];
-    }
-
     private static void Clip(Span<float> data, ReadOnlySpan<float> weight, float clip, float tau)
     {
         if (!weight.IsEmpty)
             for (int i = 0; i < data.Length; i++) data[i] *= weight[i];
         float scale = tau * clip / MathF.Max(clip, MathF.Sqrt(HostMath.Dot(data, data)));
-        for (int i = 0; i < data.Length; i++) data[i] *= scale;
+        ScaleChannels(data, data, scale);
     }
 }

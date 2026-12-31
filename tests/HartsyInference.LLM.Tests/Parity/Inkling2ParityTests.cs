@@ -31,9 +31,53 @@ public sealed class Inkling2ParityTests
                 value[i] = 2 * random.NextSingle() - 1;
                 expected[i] += p * value[i];
             }
-            Inkling2Attention.AccumulateValue(result, value, p);
+            Inkling2Ops.AccumulateValue(result, value, p);
         }
         Assert.True(MemoryMarshal.AsBytes(expected.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(result.AsSpan())));
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(67)]
+    [InlineData(2304)]
+    public void NormalizationAndInPlaceScalingPreserveScalarChannelBits(int width)
+    {
+        Random random = new(41);
+        float[] x = new float[width], actual = new float[width], expected = new float[width];
+        for (int i = 0; i < width; i++) x[i] = 2 * random.NextSingle() - 1;
+        float scale = 1f / MathF.Sqrt(HostMath.Dot(x, x) / width + 1e-6f);
+        for (int i = 0; i < width; i++) expected[i] = x[i] * scale;
+        Inkling2Ops.Normalize(x, actual);
+        Assert.True(MemoryMarshal.AsBytes(expected.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(actual.AsSpan())));
+        for (int i = 0; i < width; i++) expected[i] *= 0.37f;
+        Inkling2Ops.ScaleChannels(actual, actual, 0.37f);
+        Assert.True(MemoryMarshal.AsBytes(expected.AsSpan()).SequenceEqual(MemoryMarshal.AsBytes(actual.AsSpan())));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(37)]
+    public void LoopControllerMatchesSerialEvaluationBitForBit(int rows)
+    {
+        const int width = 2304;
+        Random random = new(22);
+        Tensor Matrix()
+        {
+            Tensor t = new(new TensorShape(rows, width), DType.F32);
+            Span<float> data = t.AsSpan<float>();
+            for (int i = 0; i < data.Length; i++) data[i] = 8 * random.NextSingle() - 4;
+            return t;
+        }
+        using Tensor input = Matrix();
+        using Tensor message = Matrix();
+        using Tensor gain = Matrix();
+        using Tensor forget = Matrix();
+        float[] expected = input.AsReadOnlySpan<float>().ToArray();
+        ReadOnlySpan<float> m = message.AsReadOnlySpan<float>(), g = gain.AsReadOnlySpan<float>(), f = forget.AsReadOnlySpan<float>();
+        for (int i = 0; i < expected.Length; i++)
+            expected[i] = expected[i] * (1 - MathF.Tanh(f[i])) + m[i] * MathF.Tanh(g[i]);
+        Inkling2Ops.ApplyController(input, message, gain, forget);
+        Assert.True(MemoryMarshal.AsBytes(expected.AsSpan()).SequenceEqual(input.AsReadOnlySpan<byte>()));
     }
 
     [Fact]
