@@ -239,6 +239,36 @@ receipt binds exact text IDs and normalized visible answers. It establishes
 only this checkpoint and workload. It does not compare vision token IDs,
 logits, other quants, longer contexts, tools or speculative decoding.
 
+## Idol Turbo splats
+
+Use `idol-turbo-ply` only for the native CUDA Idol Turbo workload. Retain the generated
+`idol-turbo-0001.ply` from each process, along with the four raw renders named
+`yaw000.rgb`, `yaw090.rgb`, `yaw180.rgb` and `yaw270.rgb`. Include the SHA-256 of every
+file in the run manifest. Use this fixed `generation` object.
+
+```json
+{
+  "model": "idol-turbo", "seed": 41, "steps": 5, "splatCount": 262144,
+  "frame": "Native", "framing": "Object", "renderer": "gsplat1.5.3",
+  "width": 512, "height": 512, "yaws": [0, 90, 180, 270],
+  "elevation": 15, "fov": 45, "background": "white"
+}
+```
+
+Render each PLY independently as four 512 × 512 RGB24 views. Keep the native +Z up
+coordinate system and OpenCV world-to-camera convention. Fit one camera rig to the first
+baseline's Gaussian centres using a bounding sphere with 1.15 margin. Record the matrices
+and renderer version in the trace and reuse the rig unchanged. Record generation and
+rendering times separately. Reviewers inspect the actual files, camera transforms, timings,
+builds and input hashes before accepting the receipt.
+
+The generator's embedded commit must name the recorded build. Only that commit may
+differ in the header between revisions. Full-file hashes must repeat within a revision.
+Across all four runs, the normalized headers, all 17,825,792 payload bytes and each
+corresponding view must match exactly. The payload contains 262,144 vertices with
+17 little-endian floats per vertex. Retain the original header on disk. Unexpected
+properties, alternate endpoints or missing renders invalidate this comparison.
+
 ## MAGI-2 video and audio
 
 Use `magi2-av` for matched text-to-video requests. Require `frames.rgb` (all RGB24 frames,

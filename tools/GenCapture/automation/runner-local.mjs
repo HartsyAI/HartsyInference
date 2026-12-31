@@ -1,4 +1,5 @@
 import {magiCapture} from './magi2.mjs';
+import {idolCapture} from './idol.mjs';
 // Only the operator runs this module. File names come from the fixed endpoint contract.
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
@@ -87,14 +88,18 @@ function captureRunner(directory, policy, required) {
     && config.generation && typeof config.generation === 'object' && !Array.isArray(config.generation)
     && Object.keys(config.generation).length > 0, 'runner configuration');
   const traceSha256 = hash(read('trace.log'));
-  requireValue(['frames.rgb', 'control.rgb', 'original.rgb', 'transcript.json', 'reply.json', 'turns.json', 'occupancy.f32', 'inkling2.json'].includes(required),
+  requireValue(['frames.rgb', 'control.rgb', 'original.rgb', 'transcript.json', 'reply.json', 'turns.json',
+    'occupancy.f32', 'inkling2.json', 'idol-turbo-0001.ply'].includes(required),
     'runner output');
   const bytes = read(required);
   const rawSha256 = hash(bytes);
   const d = {policy, runnerSha256, binarySha256, rawSha256, traceSha256};
   let values = [];
   let output = {generatedBytes: bytes.length, generatedSha256: rawSha256, outputSha256: rawSha256};
-  if (required === 'frames.rgb') {
+  if (required === 'idol-turbo-0001.ply') {
+    requireValue(policy === 'idol-turbo-ply' && backendKind === 'cuda', 'Idol Turbo CUDA policy');
+    ({values, output} = idolCapture(bytes, read, config.generation, d, commit));
+  } else if (required === 'frames.rgb') {
     magiCapture(bytes, read, config.generation, d);
     values = bytes;
   } else if (required === 'reply.json') output = cancellation(bytes, commit, d, values);
