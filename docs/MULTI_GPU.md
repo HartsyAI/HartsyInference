@@ -69,6 +69,10 @@ Listing cards permits selection. A split needs a supported loader and split cont
 - Use `--messages-file` for chat or `--image` for vision input. Match thinking, sampling and graph options.
   On eligible Qwen3.5 CUDA paths check `placement.kvCacheType` near 8,192 prompt tokens including eight
   padding tokens. Loaded `kv_cache_type` can differ from `current_kv_cache_type` after growth.
+- If a dense Qwen3.5 CUDA placement cannot fit its extra graph embedding table, automatic placement
+  can keep the output weights on the GPU and gather token embeddings on the host. The placement reason
+  reports eager decode. That slot stays eager for later greedy requests until unload. Explicit graph
+  requests and disabled fallback retain the graph budget.
 - `--cache-weight-casts auto` retains converted projections when device and commit budgets allow.
   On includes potential projection costs and can conflict with expert offload. Off can slow prefill.
   Native `request.cacheWeightCasts` and compatible `hartsy.cacheWeightCasts` take booleans or omission.
