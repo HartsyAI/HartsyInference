@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers;
 using HartsyInference.Diffusion.Schedulers;
@@ -7,6 +8,7 @@ using HartsyInference.Engine.Features;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
 using HartsyInference.Engine.Variants;
+using HartsyInference.ModelAssets.CheckpointConverters.Utils;
 using HartsyInference.ModelAssets.Checkpoints;
 using HartsyInference.ModelAssets.Metadata;
 using HartsyInference.ModelAssets.Tokenizers;
@@ -72,6 +74,10 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
             CheckpointSource source = CheckpointSource.Open(path, options);
             owned.Add(source);
             Dictionary<string, Tensor> weights = new(source.Weights);
+            bool half = context.Backend.Device.IsCuda && !EngineKnobs.HighPrecisionGemm.Value
+                && !path.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)
+                && weights.Values.All(t => (t.DType == DType.F32 || t.DType == DType.BF16) && t.QuantInfo is null);
+            if (half) FuseSelfAttention(weights, owned);
             // The modulation tables are added directly. Only matrix projections may stay packed.
             HashSet<Tensor> tables = weights.Where(pair => pair.Key.EndsWith(".scale_shift_table", StringComparison.Ordinal))
                 .Select(pair => pair.Value).ToHashSet();
@@ -79,10 +85,14 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
                 && !tables.Contains(weight) && context.Backend.SupportsResidentQuant(weight), Name, DType.F32));
             foreach ((string key, Tensor weight) in weights)
             {
+                if (half && weight.DType == DType.F16) continue;
                 if (weight.DType.IsQuantized || weight.QuantInfo is not null) continue;
-                Tensor dense = TensorCasts.EnsureF32(weight, owned);
+                bool pointwise = weight.Shape.Rank == 4 && weight.Shape[2] == 1 && weight.Shape[3] == 1;
+                bool narrow = half && (weight.Shape.Rank == 2 || pointwise) && !tables.Contains(weight);
+                Tensor dense = narrow ? weight.CastTo(DType.F16) : TensorCasts.EnsureF32(weight, owned);
+                if (narrow) owned.Add(dense);
                 // Keep a stable weight-cache key for each pointwise convolution.
-                if (dense.Shape.Rank == 4 && dense.Shape[2] == 1 && dense.Shape[3] == 1)
+                if (pointwise)
                 {
                     dense = dense.Reshape(new TensorShape(dense.Shape[0], dense.Shape[1]));
                     owned.Add(dense);
@@ -93,7 +103,8 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
             DreamLite2Transformer model = new(context.Backend, weights);
             using FileStream stream = File.OpenRead(Path.Combine(root, "tokenizer", "tokenizer.json"));
             ILlmTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(stream);
-            TaesdDecoder decoder = TaesdDecoder.LoadFromSafetensors(LatentArchitecture.Flux2, Path.Combine(root, "vae", FileName));
+            TaesdDecoder decoder = TaesdDecoder.LoadFromSafetensors(LatentArchitecture.Flux2, Path.Combine(root, "vae", FileName),
+                half && context.VaeBackendOrDefault.Device.IsCuda);
             owned.Add(decoder);
             Qwen35TextEncoder encoder = Qwen35TextEncoder.Load(Path.Combine(root, "text_encoder"), 300, Name, context.TextEncoderBackendOrDefault);
             owned.Add(encoder);
@@ -117,6 +128,27 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
             ? Path.GetDirectoryName(folder)! : folder;
         if (Directory.Exists(path)) path = Path.Combine(root, "transformer", FileName);
         return (root, path);
+    }
+
+    internal static void FuseSelfAttention(Dictionary<string, Tensor> weights, List<IDisposable> owned)
+    {
+        foreach (string key in weights.Keys.Where(k => k.EndsWith(".attn1.to_q.weight", StringComparison.Ordinal)).ToArray())
+        {
+            string prefix = key[..^"to_q.weight".Length];
+            // QkvSplitNorm expects three bias-free projections in Q, K, V order.
+            if (weights.ContainsKey(prefix + "to_q.bias") || weights.ContainsKey(prefix + "to_k.bias")
+                || weights.ContainsKey(prefix + "to_v.bias")) continue;
+            if (weights[key].DType != weights[prefix + "to_k.weight"].DType
+                || weights[key].DType != weights[prefix + "to_v.weight"].DType) continue;
+            using Tensor qk = CheckpointConvertUtils.ConcatRowsHost(weights[key], weights[prefix + "to_k.weight"]);
+            using Tensor qkv = CheckpointConvertUtils.ConcatRowsHost(qk, weights[prefix + "to_v.weight"]);
+            Tensor projection = qkv.CastTo(DType.F16);
+            owned.Add(projection);
+            weights.Add(prefix + "qkv.weight", projection);
+            weights.Remove(key);
+            weights.Remove(prefix + "to_k.weight");
+            weights.Remove(prefix + "to_v.weight");
+        }
     }
 
     private static void Release(List<IDisposable> owned)

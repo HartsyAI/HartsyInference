@@ -16,6 +16,14 @@ namespace HartsyInference.Diffusion.Models.Denoisers;
 public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<string, Tensor> weights)
 {
     private const int Width = 1152, Channels = 384;
+    private static readonly AttentionLayer SelfAttention = new(new AttentionLayerConfig
+    {
+        Heads = 36, KvHeads = 36, HeadDim = 32, AllowF16 = true
+    });
+    private static readonly AttentionLayer CrossAttention = new(new AttentionLayerConfig
+    {
+        Heads = 16, KvHeads = 16, HeadDim = 72, AllowF16 = true
+    });
 
     /// <summary>Projects unpadded final Qwen states once per condition.</summary>
     public Tensor Project(Tensor states)
@@ -62,14 +70,21 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
                 using Tensor sin = New(cos);
                 FillRotaryTables(cos, sin, w / 4, count);
 
-                // All guidance branches share the target's down path and skips. Only the middle is mutated.
-                if (negative == null) return Branch(text, mid, false);
-                using Tensor scratch = New(mid);
-                using Tensor positive = Branch(text, scratch, false);
-                using Tensor? imageOnly = edit ? Branch(negative, scratch, false) : null;
-                using Tensor uncond = Branch(negative, mid, edit);
-                return imageOnly == null ? CfgHelper.ApplyCfg(uncond, positive, cfgScale)
-                    : CfgHelper.ApplyDualCfg(positive, imageOnly, uncond, 4, 1.5f);
+                Tensor[] rotary = [cos, sin];
+                backend.PreloadWeights(rotary);
+                try
+                {
+                    // All guidance branches share the target's down path and skips. Only the middle is mutated.
+                    if (negative == null) return Branch(text, mid, false);
+                    using Tensor scratch = New(mid);
+                    using Tensor positive = Branch(text, scratch, false);
+                    using Tensor? imageOnly = edit ? Branch(negative, scratch, false) : null;
+                    using Tensor uncond = Branch(negative, mid, edit);
+                    return imageOnly == null ? CfgHelper.ApplyCfg(uncond, positive, cfgScale)
+                        : CfgHelper.ApplyDualCfg(positive, imageOnly, uncond, 4, 1.5f);
+
+                }
+                finally { backend.FreeWeights(rotary); }
 
                 Tensor Branch(Tensor caption, Tensor target, bool zeroReferences)
                 {
@@ -261,9 +276,15 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
 
     private Tensor Attention(Tensor x, Tensor context, string name, int dim, Tensor cos, Tensor sin, bool linear)
     {
-        using Tensor query = NormalizedProjection(x, name, "q", dim);
-        using Tensor key = NormalizedProjection(context, name, "k", dim);
-        using Tensor value = Linear(context, name + ".to_v");
+        bool fused = dim == 32 && weights.ContainsKey(name + ".qkv.weight");
+        using Tensor query = fused ? New(x) : NormalizedProjection(x, name, "q", dim);
+        using Tensor key = fused ? New(x) : NormalizedProjection(context, name, "k", dim);
+        using Tensor value = fused ? New(x) : Linear(context, name + ".to_v");
+        if (fused)
+        {
+            using Tensor qkv = Linear(x, name + ".qkv");
+            backend.QkvSplitNorm(query, key, value, qkv, weights[name + ".norm_q.weight"], weights[name + ".norm_k.weight"], 1e-5f);
+        }
         if (linear)
         {
             using Tensor result = LinearAttention(query, key, value, cos, sin);
@@ -274,7 +295,10 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
             Rotate(query, cos, sin);
             Rotate(key, cos, sin);
         }
-        using Tensor attended = AttentionLayer.Shared(Width / dim, dim).AttendFlat(backend, query, key, value, query.Shape, default);
+        AttentionLayer attention = weights[name + ".to_out.0.weight"].DType == DType.F16
+            ? (dim == 32 ? SelfAttention : CrossAttention)
+            : AttentionLayer.Shared(Width / dim, dim);
+        using Tensor attended = attention.AttendFlat(backend, query, key, value, query.Shape, default);
         return Linear(attended, name + ".to_out.0");
     }
 

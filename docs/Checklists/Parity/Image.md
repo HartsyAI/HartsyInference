@@ -32,6 +32,33 @@ gave RGB SSIM 0.99984 Base and 0.99960 Mobile on an RTX 3060 (mean over 8×8 blo
 Attention reduction order changed. The decoder clamp and sharing the guidance down path each
 preserved the corresponding RGB bytes in isolation.
 
+On an RTX 5090, the dense CUDA path uses F16 projections, bias-free self-attention QKV packing,
+the backend's existing QKV split and norm, reduced-precision attention and F16 TAESD decode.
+The residual stream and linear attention reductions stay F32. Set `numerics.highPrecisionGemm=true`
+before loading to keep the previous F32 projections and decoder. CPU and packed checkpoints
+retain the existing load policy.
+
+Warm generation times in ms for "A red apple on a wooden table", seed 42, batch 1, square output.
+Mobile used four steps at CFG 1 and Base used 20 at CFG 7.5. Each cell is the median of two
+requests after two warmups, including prompt encoding, sampling and RGB decode. Python ran
+the pinned ByteDance pipeline in eager BF16 with torch 2.9.1+cu130. No CUDA graphs.
+The baseline is HartsyInference 40ee89406. Results are specific to this machine and prompt.
+
+| Variant | Side | Baseline | Mixed | Python | RGB SSIM vs baseline |
+|---|---:|---:|---:|---:|---:|
+| Mobile | 1024 | 147.1 | 117.4 | 91.5 | 0.99937 |
+| Mobile | 1536 | 317.0 | 256.5 | 155.4 | 0.99944 |
+| Mobile | 2048 | 600.0 | 482.3 | 258.6 | 0.99910 |
+| Base | 1024 | 952.5 | 737.5 | 515.5 | 0.99966 |
+| Base | 1536 | 2073.9 | 1560.3 | 1070.9 | 0.99934 |
+| Base | 2048 | 4171.4 | 2992.0 | 1965.0 | 0.99941 |
+
+A portrait and a coastal watercolor at 1024 on both variants also measured 0.99940–0.99979
+against F32 projections and decode. Across all ten images the largest mean absolute channel
+difference was 0.286 on a 0–255 scale, with individual differences up to 102. Python and C#
+use different noise generators, so these SSIM scores only compare C# paths. Higher resolutions
+completed successfully but have no training-resolution or general quality guarantee.
+
 The CPU recipe widens packed weights on load. CUDA uses the backend's resident quantization policy.
 Some operations still use host buffers. Disk savings do not guarantee memory or speed savings.
 

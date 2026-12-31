@@ -45,6 +45,8 @@ public sealed unsafe class TaesdDecoder : IDisposable
     // The safetensors loader keeps the file mmap'd. Disposing it invalidates every
     // borrowed Tensor below — keep it alive for the decoder's lifetime.
     private SafeTensorsLoader? _loader;
+    private readonly List<Tensor> _casts = [];
+    private bool _halfDecoder;
 
     // 1×1 conv_in: shape [64, latent_C, 3, 3] + bias [64]
     private Tensor? _convInW;
@@ -87,23 +89,32 @@ public sealed unsafe class TaesdDecoder : IDisposable
     };
 
     /// <summary>Loads a TAESD decoder from a safetensors file containing the decoder-only state dict (taesd_decoder.safetensors, taesdxl_decoder.safetensors, etc.); throws if the conv_in channel count doesn't match the architecture's expected latent channels (e.g. loading a 4-channel SD checkpoint for SD3 which expects 16).</summary>
-    public static TaesdDecoder LoadFromSafetensors(LatentArchitecture arch, string path)
+    public static TaesdDecoder LoadFromSafetensors(LatentArchitecture arch, string path) =>
+        LoadFromSafetensors(arch, path, false);
+
+    /// <summary>Optionally runs the Diffusers decoder in F16 while retaining F32 input and output.</summary>
+    public static TaesdDecoder LoadFromSafetensors(LatentArchitecture arch, string path, bool halfDecoder)
     {
         int expectedChannels = GetLatentChannels(arch);
         TaesdDecoder dec = new(arch, expectedChannels);
         SafeTensorsLoader loader = new();
         try
         {
-            loader.Load(path);
             dec._loader = loader;
+            loader.Load(path);
 
             bool diffusers = loader.Descriptors.ContainsKey("decoder.layers.0.weight");
+            dec._halfDecoder = halfDecoder && diffusers;
             Tensor Read(string key)
             {
                 if (!diffusers) return loader.GetTensor(key);
                 int dot = key.IndexOf('.');
                 int index = int.Parse(key.AsSpan(0, dot), System.Globalization.CultureInfo.InvariantCulture);
-                return loader.GetTensor($"decoder.layers.{index - 1}{key[dot..]}");
+                Tensor tensor = loader.GetTensor($"decoder.layers.{index - 1}{key[dot..]}");
+                if (!halfDecoder || tensor.DType == DType.F16) return tensor;
+                Tensor half = tensor.CastTo(DType.F16);
+                dec._casts.Add(half);
+                return half;
             }
 
             dec._convInW = Read("1.weight");
@@ -147,8 +158,7 @@ public sealed unsafe class TaesdDecoder : IDisposable
         }
         catch
         {
-            loader.Dispose();
-            dec._loader = null;
+            dec.Dispose();
             throw;
         }
         return dec;
@@ -230,8 +240,10 @@ public sealed unsafe class TaesdDecoder : IDisposable
         SoftClampInPlace(x);
 
         // Sequential[1] = conv_in (3×3 padding=1, latent_C → 64)
-        Tensor hidden = new(new TensorShape(batch, 64, h, w), dtype);
-        backend.Conv2D(hidden, x, _convInW!, _convInB, 1, 1, 1, 1);
+        using Tensor? half = !_halfDecoder ? null : new Tensor(x.Shape, DType.F16);
+        if (half != null) backend.CastToF16(half, x);
+        Tensor hidden = new(new TensorShape(batch, 64, h, w), half?.DType ?? dtype);
+        backend.Conv2D(hidden, half ?? x, _convInW!, _convInB, 1, 1, 1, 1);
         x.Dispose();
         // [2] ReLU
         backend.Clamp(hidden, hidden, 0f, float.PositiveInfinity);
@@ -255,9 +267,11 @@ public sealed unsafe class TaesdDecoder : IDisposable
         int finalH = h * 8;
         int finalW = w * 8;
         Tensor rgb = new(new TensorShape(batch, 3, finalH, finalW), dtype);
-        backend.Conv2D(rgb, hidden, _convOutW!, _convOutB, 1, 1, 1, 1);
+        using Tensor? halfRgb = half == null ? null : new Tensor(rgb.Shape, DType.F16);
+        backend.Conv2D(halfRgb ?? rgb, hidden, _convOutW!, _convOutB, 1, 1, 1, 1);
         hidden.Dispose();
 
+        if (halfRgb != null) backend.CastToF32(rgb, halfRgb);
         // Decoder is trained against [0, 1] RGB targets — clamp residual overshoot for display.
         backend.Clamp(rgb, rgb, 0f, 1f);
         return rgb;
@@ -376,9 +390,8 @@ public sealed unsafe class TaesdDecoder : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        // Weight tensors are borrowed from the mmap — they don't own memory, so dispose only
-        // the loader. The borrowed Tensor objects can be left for GC; they have no IDisposable
-        // resources beyond the data pointer which the loader is responsible for.
+        // Only converted tensors own their storage. All other weights borrow the loader's mapping.
+        foreach (Tensor cast in _casts) cast.Dispose();
         _loader?.Dispose();
         _loader = null;
     }
