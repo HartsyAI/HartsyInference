@@ -85,7 +85,12 @@ public sealed class Magi2DeviceTests(ITestOutputHelper log)
         MoeExpertOffload fresh = CudaMoeOffload.CreateDeviceOnly(cuda, bytes, []);
         using Magi2Residency cold = new(host, bytes, fresh, cuda);
         using Tensor first = new(batch.Shape, DType.BF16);
+        long before = cuda.GetD2hSyncCount();
         head.Forward(cuda, first, batch, reader: reader, residency: cold);
+        long readbacks = cuda.GetD2hSyncCount() - before;
+        log.WriteLine($"Cold head readbacks {readbacks}");
+        // Scores, offsets, token indices and ids may return to the host. No per-expert result readbacks.
+        Assert.InRange(readbacks, 0L, 4L);
         cuda.OffloadActivation(first);
         using Tensor firstFloat = first.CastTo(DType.F32);
         Magi2Parity.Check(log, "first admission", firstFloat, referenceBatch, 0.01, 0.025);
