@@ -1329,7 +1329,7 @@ public sealed partial class TextService : ITextService, IDisposable
         TextRequest request, bool rawCompletion, IReadOnlySet<int>? literalSpecialIds, int? reasoningClose)
     {
         if (!rawCompletion && template is Inkling2ChatTemplate && genRequest.EffectiveMessages() is not null)
-            return new Inkling2OutputParser(tokenizer);
+            return new Inkling2OutputParser(tokenizer, includeReasoning: request.EnableThinking != false);
         if (!rawCompletion && genRequest.EffectiveMessages() is not null && MuseSparkOutputParser.Handles(template, tokenizer))
         {
             bool direct = template is MuseGlimmerChatTemplate && MuseGlimmerChatTemplate.DirectAnswer(genRequest.EnableThinking, genRequest.Tools);

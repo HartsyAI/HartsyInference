@@ -57,9 +57,11 @@ public sealed class Inkling2ChatServiceTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ParsedChatAndRawCompletionsStayDistinct(bool streamed)
+    [InlineData(false, null)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void ParsedChatAndRawCompletionsStayDistinct(bool streamed, bool? thinking)
     {
         string[] tokens =
         [
@@ -72,6 +74,7 @@ public sealed class Inkling2ChatServiceTests
         {
             Messages = [new TextMessage { Role = TextRole.User, Content = "A" }],
             Tools = [new ToolDefinition { Name = "lookup" }],
+            EnableThinking = thinking,
             InklingReasoningEffort = 0.123,
             SpeculativeDecode = true,
         };
@@ -83,7 +86,8 @@ public sealed class Inkling2ChatServiceTests
         List<ParsedEvent> events = [];
         foreach (int id in new[] { 2, 4, 0, 5, 2, 3, 1, 5, 7 }) parser.Push(id, events.Add);
         parser.Finish(events.Add);
-        Assert.Equal("A", parser.Result.Reasoning);
+        Assert.Equal(thinking == false ? "" : "A", parser.Result.Reasoning);
+        Assert.Equal(thinking != false, events.Any(e => e.Kind == ParsedEventKind.ReasoningDelta));
         Assert.Equal("B", TextService.FinalText(parser, "AB"));
         GenerationRequest raw = TextService.BuildRequest(request, true, tokenizer);
         Assert.IsNotType<Inkling2OutputParser>(TextService.ParserFor(template, tokenizer, raw, request, true, streamed, null));

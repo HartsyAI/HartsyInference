@@ -16,6 +16,7 @@ public sealed class Inkling2OutputParser : IOutputParser
     };
 
     private readonly ControlTokenOutputParser _body;
+    private readonly bool _includeReasoning;
     private readonly int _message, _text, _thinking, _call, _end, _stop;
     private readonly int? _error, _raw;
     // A template can prefill the first message marker. Its header ends at the first content type either way.
@@ -23,8 +24,9 @@ public sealed class Inkling2OutputParser : IOutputParser
     private bool _tool;
 
     /// <summary>Uses control token IDs from the model vocabulary, including its end-of-sampling token.</summary>
-    public Inkling2OutputParser(ILlmTokenizer tokenizer)
+    public Inkling2OutputParser(ILlmTokenizer tokenizer, bool includeReasoning = true)
     {
+        _includeReasoning = includeReasoning;
         _body = new ControlTokenOutputParser(tokenizer, Markers, OutputParserState.Content, ReadCall);
         _message = tokenizer.SpecialId("<|message_model|>") ?? throw new InvalidOperationException("Missing Inkling 2 model message token.");
         _text = tokenizer.SpecialId(Markers.ReasoningClose)!.Value;
@@ -59,7 +61,8 @@ public sealed class Inkling2OutputParser : IOutputParser
         if (tokenId == _error || tokenId == _raw) tokenId = _text;
         if (tokenId == _thinking || tokenId == _text || tokenId == _call)
         {
-            _header = false;
+            // Effort zero can still produce a typed thinking message. Skip its body until the next content type.
+            _header = tokenId == _thinking && !_includeReasoning;
             _tool = tokenId == _call;
         }
         if (!_header) _body.Push(tokenId, sink);
