@@ -37,6 +37,9 @@ public sealed class Inkling2MoeTests
             double p0 = 0.5, p2 = 1 / (1 + Math.Exp(v));
             double expected = (p0 * 2 * Situ(0.5 * v, 1.5 * v) + p2 * Situ(-4 * v, 8 * v)) * config.RouteScale / (p0 + p2);
             Assert.InRange(Math.Abs(actual.AsReadOnlySpan<float>()[r] - expected), 0, 1e-4);
+            using Tensor singleton = x.SliceRows(r, 1);
+            using Tensor decoded = moe.Forward(f.Cpu, singleton);
+            Assert.Equal(actual.AsReadOnlySpan<float>()[r], decoded.AsReadOnlySpan<float>()[0]);
         }
         Assert.Equal(1f, f.Weights[GateUp + ".weight"].AsReadOnlySpan<float>()[0]);
     }

@@ -776,8 +776,10 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
 
         // 1. Router logits, read to host for top-k selection.
         float[] logits = new float[(long)n * e];
-        List<int>[] expertTokens = new List<int>[e];
-        List<float>[] expertWeights = new List<float>[e];
+        bool single = n == 1 && _readExpert is not null && _moe.Activation == ActivationKind.Situ
+            && _moe.ExpertGroupCount == 0 && !FoldsSharedExpert && _offload is null && !UseHostExpertRuntime;
+        List<int>[] expertTokens = single ? [] : new List<int>[e];
+        List<float>[] expertWeights = single ? [] : new List<float>[e];
         // On a latent block the caller passes the logits, so this scope nests inside the caller's moe.routed scope.
         using (StageProfiler.Begin(backend, "moe", "router"))
         {
@@ -798,12 +800,16 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             }
 
             // 2. Per-token top-k routing → per-expert token groups + weights.
-            for (int i = 0; i < e; i++) { expertTokens[i] = []; expertWeights[i] = []; }
-            if (_moe.ExpertGroupCount > 0)
-                RouteGroupLimited(logits, n, e, topK, expertTokens, expertWeights, rowRouter);
-            else
-                Route(logits, n, e, topK, expertTokens, expertWeights);
+            if (!single)
+            {
+                for (int i = 0; i < e; i++) { expertTokens[i] = []; expertWeights[i] = []; }
+                if (_moe.ExpertGroupCount > 0)
+                    RouteGroupLimited(logits, n, e, topK, expertTokens, expertWeights, rowRouter);
+                else
+                    Route(logits, n, e, topK, expertTokens, expertWeights);
+            }
         }
+        if (single) return StreamedDecode(backend, x, logits, topK);
 
         // 3. Output accumulator, seeded with the shared expert (if any).
         Tensor output = new(new TensorShape(1, n, _hidden), DType.F32);
@@ -851,10 +857,9 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                     if (ex == _prefetchLast) prefetch.Dispose();
                 }
 
-                bool single = n == 1 && _readExpert is not null && _moe.Activation == ActivationKind.Situ;
-                using Tensor? gathered = single ? null : new Tensor(new TensorShape(1, ne, _hidden), DType.F32);
-                if (gathered is not null) backend.GatherRows(gathered, x, idx);
-                using Tensor expOut = RoutedExpert(backend, gathered ?? x, ne, ex);
+                using Tensor gathered = new(new TensorShape(1, ne, _hidden), DType.F32);
+                backend.GatherRows(gathered, x, idx);
+                using Tensor expOut = RoutedExpert(backend, gathered, ne, ex);
                 backend.ScatterAddRows(output, expOut, idx, wts);
             }
         }
@@ -869,6 +874,34 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             _prefetchPending.Clear();
         }
         return output;
+    }
+
+    /// <summary>A single token uses every chosen expert's whole output. Avoid per-expert row lists and index uploads.</summary>
+    private Tensor StreamedDecode(IBackend backend, Tensor x, float[] logits, int topK)
+    {
+        int[] ids = new int[topK];
+        float[] weights = new float[topK];
+        RouteRow(logits, 0, logits.Length, topK, new float[logits.Length], new float[logits.Length], ids, weights);
+        Array.Sort(ids, weights); // Keep the batched path's ascending expert accumulation order.
+        Tensor result = new(new TensorShape(1, 1, _hidden), DType.F32);
+        try
+        {
+            using Tensor scratch = new(result.Shape, DType.F32);
+            for (int i = 0; i < topK; i++)
+            {
+                using Tensor row = RoutedExpert(backend, x, 1, ids[i]);
+                bool toResult = (topK - i) % 2 == 1;
+                Tensor destination = toResult ? result : scratch;
+                if (i == 0) backend.Scale(destination, row, weights[i]);
+                else backend.AffineMix(destination, toResult ? scratch : result, row, 1f, weights[i]);
+            }
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Starts reading the selected routed experts that are not on the device into the page cache with parallel readers
