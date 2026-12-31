@@ -52,6 +52,37 @@ __global__ void depthwise_conv2d_f32(
     unsigned int strideH, unsigned int strideW,
     unsigned int padH, unsigned int padW)
 {
+    // Four vertically adjacent outputs share ten input rows. Lanes still read adjacent columns.
+    if (kH == 7 && kW == 7 && strideH == 1 && strideW == 1 && padH == 3 && padW == 3 &&
+        outH == inH && outW == inW && (outH & 3) == 0) {
+        size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+        if (idx >= (size_t)n * channels * (outH / 4) * outW) return;
+        unsigned int x = idx % outW;
+        size_t row = idx / outW;
+        unsigned int y = (row % (outH / 4)) * 4;
+        unsigned int c = (row / (outH / 4)) % channels;
+        size_t base = row * 4 * inW + x;
+        const float* kern = weight + (size_t)c * 49;
+        float b = hasBias ? bias[c] : 0.0f;
+        float acc[4] = {b, b, b, b};
+        #pragma unroll
+        for (int dy = -3; dy <= 6; ++dy) {
+            if (y + dy >= inH) continue;
+            #pragma unroll
+            for (int dx = -3; dx <= 3; ++dx) {
+                if (x + dx >= inW) continue;
+                float v = input[base + (long long)dy * inW + dx];
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    int ky = dy + 3 - r;
+                    if ((unsigned int)ky < 7) acc[r] += kern[ky * 7 + dx + 3] * v;
+                }
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) output[base + (size_t)r * inW] = acc[r];
+        return;
+    }
     DEPTHWISE_CONV2D_BODY(float)
 }
 

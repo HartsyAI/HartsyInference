@@ -4350,15 +4350,13 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     {
         using OpScope _op = EnterOp();
         // A still-open capture must abort+purge BEFORE the tracker clear below wipes its alloc records.
-        if (_stepGraphCapturing)
+        if (_stepGraph is not null)
             StepGraphReset();
-        if (_stepGraph is null)
+        else
         {
             _stepGraph = new CudaGraph(_stream.Handle, autoFreeAllocationsOnRelaunch: true);
             GC.SuppressFinalize(_stepGraph);
         }
-        _stepGraph.Reset();
-        ReleaseGraphLeases(_stepGraph);
         lock (_transferState.CaptureAllocs)
         {
             _transferState.CaptureAllocs.Clear();
@@ -4400,6 +4398,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             GpuTransferHelper.PurgeAbortedCaptureAllocs(_transferState, _stream.Handle);
             throw;
         }
+        _stepGraph.GraphAllocations = GpuTransferHelper.TakeStepGraphAllocations(_transferState, _stream.Handle, live: true);
         _stepGraph.Launch();
     }
 
@@ -4432,11 +4431,10 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
         }
         bool hadCapturedGraph = graph?.IsReady == true;
         if (graph is not null)
-            AttemptCleanup("step graph", graph.Reset, ref failures);
+            ReleaseStepGraph(graph, disposing: false, ref failures);
         if (hadCapturedGraph)
         {
-            // Sync first: destroy/trim under a still-executing final replay is undefined. The trim is best effort; the
-            // bulk of a destroyed graph's memory is only reclaimed by CudaMemory.AllocateAsync's sync-probe retry.
+            // Return the graph pool's now-unused pages to the device after the final replay.
             AttemptCleanup("graph-pool trim", () =>
             {
                 _stream.Synchronize();
@@ -4447,6 +4445,23 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             AttemptCleanup("step graph workspace leases", () => ReleaseGraphLeases(graph), ref failures);
         if (failures is not null)
             throw new AggregateException("Step-graph reset completed, but one or more of its steps failed.", failures);
+    }
+
+    private void ReleaseStepGraph(CudaGraph graph, bool disposing, ref List<Exception>? failures)
+    {
+        // Auto-free on relaunch leaves the last launch's allocations alive even after executable destruction.
+        HashSet<ulong>? allocations = graph.GraphAllocations;
+        graph.GraphAllocations = null;
+        bool launched = graph.Launched;
+        bool detached = false;
+        AttemptCleanup("step graph bindings", () =>
+        {
+            GpuTransferHelper.ForgetGraphAllocations(_transferState, allocations, readBack: launched && !disposing);
+            detached = true;
+        }, ref failures);
+        AttemptCleanup("step graph", disposing ? graph.Dispose : graph.Reset, ref failures);
+        if (launched && detached)
+            AttemptCleanup("step graph allocations", () => GpuTransferHelper.FreeGraphAllocations(_transferState, allocations), ref failures);
     }
 
     /// <summary>Runs one step of a multi-step release, recording its failure instead of letting it skip the steps after it.</summary>
@@ -10172,7 +10187,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
                 if (captureStream != 0)
                     Attempt("aborted graph-private cache purge", () => GpuTransferHelper.PurgeAbortedCaptureAllocs(state, captureStream));
             }
-            if (graph is not null) Attempt("step graph", graph.Dispose);
+            if (graph is not null) ReleaseStepGraph(graph, disposing: true, ref failures);
 
             // Synchronizing an actively capturing stream is illegal, so capture is aborted/purged above first.
             if (_stream is not null) Attempt("compute-stream drain", _stream.Synchronize);

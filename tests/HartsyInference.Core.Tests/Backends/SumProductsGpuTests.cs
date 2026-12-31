@@ -93,6 +93,34 @@ public sealed class SumProductsGpuTests(ITestOutputHelper output)
         }
     }
 
+    [CudaTheory]
+    [InlineData(1)]
+    [InlineData(13)]
+    [InlineData(32)]
+    [InlineData(33)]
+    public void BroadcastHeadDot_IsExactAcrossTheWarpBoundary(int perGroup)
+    {
+        const int tokens = 9, heads = 36;
+        using CudaBackend cuda = Open();
+        using Tensor a = new(new TensorShape(tokens, heads, perGroup), DType.F32);
+        using Tensor b = new(new TensorShape(heads, perGroup), DType.F32);
+        Span<float> x = a.AsSpan<float>(), y = b.AsSpan<float>();
+        for (int i = 0; i < x.Length; i++) x[i] = i % 17 - 8;
+        for (int i = 0; i < y.Length; i++) y[i] = i % 11 - 5;
+        using Tensor aDevice = OnDevice(cuda, a), bDevice = OnDevice(cuda, b);
+        using Tensor result = new(new TensorShape(tokens, heads), DType.F32);
+        StridedView broadcast = new([tokens, heads, perGroup], [0, perGroup, 1]);
+        cuda.SumProducts(result, aDevice, bDevice, new SumProductsSpec(StridedView.Of(a.Shape), broadcast, 2, ProductTerms.Dot));
+
+        ReadOnlySpan<float> actual = result.AsReadOnlySpan<float>();
+        for (int group = 0; group < tokens * heads; group++)
+        {
+            float expected = 0;
+            for (int i = 0; i < perGroup; i++) expected += x[group * perGroup + i] * y[group % heads * perGroup + i];
+            Assert.Equal(expected, actual[group]);
+        }
+    }
+
     private static (long[] A, long[] B, SumProductsSpec Spec, bool Same) Case(string name)
     {
         StridedView columns = StridedView.Of([37, 50]).Permute([1, 0]);
