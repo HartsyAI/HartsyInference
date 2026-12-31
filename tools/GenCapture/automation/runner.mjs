@@ -7,6 +7,7 @@ const policies = new Map([
   ['magi2-reference', 'frames.rgb'],
   ['magi2-av', 'frames.rgb'],
   ['image-repeat', 'control.rgb'],
+  ['vae-full-frame', 'control.rgb'],
   ['device-sweep', 'control.rgb'],
   ['lease-recovery', 'control.rgb'],
   ['checkpoint-replacement', 'original.rgb'],
@@ -73,6 +74,18 @@ export function runnerIdentity(receipt, pair, name, builds, seen) {
   requireValue(positive(d.width) && positive(d.height) && d.width * d.height * 3 === d.count
     && d.count === arm.generatedBytes, 'decoded RGB size');
   identity.push(d.width, d.height);
+  if (policy === 'vae-full-frame') {
+    const e = d.events;
+    requireValue(arm.backendKind !== 'cpu' && d.width % 8 === 0 && d.height % 8 === 0
+      && d.latentBytes === 4 * 32 * (d.width / 8) * (d.height / 8)
+      && matches(d.latent, digest) && e?.latentSha256 === d.latent, 'FLUX.2 decode latent');
+    requireValue(positive(e.requiredBytes) && positive(e.freeBytes) && e.freeBytes < e.requiredBytes
+      && e.releasedDenoiser === candidate && e.automaticMode === (candidate ? 'full' : 'tiled'),
+    'memory pressure and automatic decode path');
+    requireValue(matches(d.tiled, digest) && d.tiled !== d.rawSha256
+      && d.automatic === (candidate ? d.rawSha256 : d.tiled), 'distinct tiled and full-frame references');
+    return [...identity, d.latent, d.tiled, e.requiredBytes];
+  }
   if (policy === 'checkpoint-replacement') {
     requireValue(matches(d.replacementSha256, digest) && d.replacementSha256 !== arm.modelSha256
       && matches(d.reference, digest) && d.reference !== d.rawSha256 && d.repeat === d.rawSha256

@@ -71,6 +71,37 @@ test('a direct image comparison binds the workload and build and checks every RG
   assert.throws(() => run(files => { files['command.json'].push('--seed', '13'); }), /settings and device/);
 });
 
+test('FLUX.2 must recover the full-frame decode of the same latent under pressure', t => {
+  const full = Buffer.alloc(8 * 8 * 3, 61), tiled = Buffer.alloc(full.length, 63);
+  const latent = Buffer.alloc(32 * 4);
+  latent.writeFloatLE(0.75);
+  const outputs = candidate => ({
+    'control.rgb': full, 'tiled.rgb': tiled, 'automatic.rgb': candidate ? full : tiled, 'latent.f32': Buffer.from(latent),
+    'events.json': {automaticMode: candidate ? 'full' : 'tiled', releasedDenoiser: candidate,
+      latentSha256: hash(latent), requiredBytes: 1000, freeBytes: 800},
+  });
+  const replay = (alter, runs = outputs) =>
+    capture(t, 'vae-full-frame', 'control.rgb', runs, alter, {width: 8, height: 8});
+  const receipt = replay();
+  for (const same of [false, true])
+    assert.throws(() => replay(undefined, () => outputs(same)), /automatic decode path/);
+  assert.throws(() => replay(f => { f['automatic.rgb'] = tiled; }), /references/);
+  assert.throws(() => replay(f => { f['tiled.rgb'] = full; }), /references/);
+  assert.throws(() => replay(f => { f['tiled.rgb'] = Buffer.alloc(full.length, 64); }), /repeatable/);
+  assert.throws(() => replay(f => { f['events.json'].freeBytes = 1000; }), /pressure/);
+  assert.throws(() => replay(f => { f['events.json'].releasedDenoiser = false; }), /automatic decode path/);
+  assert.throws(() => replay(f => { f['latent.f32'].writeFloatLE(Infinity); }), /finite latent/);
+  assert.throws(() => replay(f => { f['latent.f32'].writeFloatLE(0.25); }), /decode latent/);
+  assert.throws(() => replay(f => {
+    f['latent.f32'].writeFloatLE(0.25);
+    f['events.json'].latentSha256 = hash(f['latent.f32']);
+  }), /repeatable/);
+  assert.throws(() => replay(f => { f['latent.f32'] = Buffer.alloc(16); }), /latent size/);
+  const altered = structuredClone(receipt);
+  altered.pairs[0].baseline.direct.automatic = hash(full);
+  assert.throws(() => validateReceipt(altered, pr), /references/);
+});
+
 test('both recovery cycles must reproduce the defect on main and correct it on the head', t => {
   for (const [policy, outputs] of [['device-sweep', sweep], ['lease-recovery', recovery]]) {
     capture(t, policy, 'control.rgb', outputs);
