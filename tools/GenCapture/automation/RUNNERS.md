@@ -190,6 +190,55 @@ turn. For every pair the candidate must reduce cold readbacks and must not
 increase warm readbacks. Review the traces separately for latency and peak
 memory changes.
 
+## Inkling 2 Mini initial integration
+
+Use `inkling2-reference` with required output `inkling2.json` only while main
+cannot run `inkling2_loop`. Use the ordinary matched generation procedure once
+main supports this model. Retain the runner, both builds and all inputs and
+outputs described above. Include each additional file below in `fileHashes`.
+
+1. Pin the IQ4_NL GGUF, Q8_0 projector and official Windows CUDA llama.cpp
+   `llama-server` b13876 (6ea86e841) by their SHA-256 hashes in
+   [inkling2.mjs](inkling2.mjs). Use the same indexed CUDA device for all runs.
+   Set `modelSha256` to `inklingModel`. Write `inputs.json` from the exported
+   `inklingInputs` string and `settings.json` as `{}` (UTF-8, no trailing newline).
+   Hash both for the manifest. Use the exact PNG bytes pinned in the input,
+   a 160×120 blue image and a 120×120 red image in that order. The
+   [runner tests](runner.test.mjs) include the PNGs in base64.
+2. Run both prompts independently in llama.cpp before the Hartsy comparison.
+   Use the exported `inklingSettings` (seed 1, greedy, 128 tokens per response,
+   thinking disabled, three loops, no draft) with the checkpoint's chat template.
+   Preserve the ordered text and image parts. Retain raw requests, responses,
+   tokenizer results, launch command and model loading log in `reference.log`.
+   Save the independent answers as `reference.json`. Freeze these two files
+   for all arms. The `generation` object must contain exactly `inklingSettings`
+   plus `referenceSha256` and `referenceTraceSha256`, their respective file hashes.
+3. Attempt normal loading on main. Require a real unsupported architecture or
+   missing GGUF metadata diagnostic. Record it in the trace and on one line in
+   `events.json`. Replay the frozen answers through the shared GGUF tokenizer.
+   On the candidate, run both prompts using the native decoder and projector,
+   without supplying reference completions. Keep the raw endpoint results in
+   each run's trace. Write `events.json` with exactly `mode` (`replay` on main,
+   `generate` on candidate), `refusal` (diagnostic on main, null on candidate)
+   and `visionCompletionTokens` (positive count from the image response).
+4. Write both `reference.json` and each build's `inkling2.json` with exactly
+   `promptIds`, `tokenIds`, `text`, `textStop`, `vision` and `visionStop`.
+   Match every rendered arithmetic prompt ID and every sampled ID including
+   control and reasoning tokens through end_message. Omit only a terminal EOG
+   if returned. Require visible text `42`, both stop reasons `stop` and each
+   completion count below 128. The image answer must be blue then red, with
+   no other words. Allow case, whitespace, one separating comma, semicolon,
+   slash or hyphen and an optional final period. Main must replay the original
+   image answer exactly. Each revision must repeat its own raw answer bytes
+   and image completion count across the alternating pairs.
+
+Inspect the logs for the specific main load refusal, actual tokenizer replay,
+independent llama.cpp generation and unforced candidate generation on both
+images. A missing file, device failure or unrelated error is invalid. The
+receipt binds exact text IDs and normalized visible answers. It establishes
+only this checkpoint and workload. It does not compare vision token IDs,
+logits, other quants, longer contexts, tools or speculative decoding.
+
 ## MAGI-2 video and audio
 
 Use `magi2-av` for matched text-to-video requests. Require `frames.rgb` (all RGB24 frames,
