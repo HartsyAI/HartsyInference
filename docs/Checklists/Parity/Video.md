@@ -198,6 +198,43 @@ after a successful allocation. Windows may have backed allocations with system m
 The cache budgets bound expert storage only. Treat them as test settings, not recommended
 defaults for 12 GiB devices.
 
+### MAGI-2 longer clips and performance
+
+December 30, 2026, RTX 3060 12 GiB and i7-9700K, Release. Generate720p alternated the
+six-frame implementation at a137c7d4e with e58ce4eff. Same files, Rain, seed 42, one
+step and no persistent expert cache. Both pairs produced identical PNG and WAV bytes.
+Whole-device usage sampled every five seconds includes desktop use and can miss peaks.
+
+| Run | Elapsed | Peak GPU MiB | CUDA memory warning |
+|---|---:|---:|---|
+| Baseline 1 | 35m 49s | 12,092 | Yes |
+| Revised 1 | 19m 58s | 7,246 | No |
+| Baseline 2 | 24m 26s | 11,917 | Yes |
+| Revised 2 | 18m 37s | 7,694 | No |
+
+The revised runs averaged 36% less wall time. These timings include text encoding, sampling,
+decoding and muxing. They do not isolate expert cache performance. ThreeTiersMatchReference
+separately checked immediate admission on a cold 32-row batch with one slot in each tier.
+The admitted expert served 32 routed rows and the other 224 streamed through CUDA. No
+leases stayed pinned. Relative L2 versus the repeated reference was 0.00003355.
+WanCudaMatchesHost on three latent groups peaked at 0.804 mean absolute RGB difference per
+frame on the 0–255 scale. The 72 sampled expert projection hashes still matched PyTorch.
+
+Longer tests used the same checkpoints and seed with 1 GiB per expert pool. A single
+18-frame attention call exceeded the CUDA partial-state limit. Query tiling kept full
+key and value context. QueryTilesPreserveFullAttentionAndSinkMass matched CPU output
+and log-sum-exp exactly, including a single-row tail.
+
+| Test | Steps | Frames | Seconds | Samples per channel | Elapsed | Peak GPU MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| LongerSmoke720p | 1 | 18 | 0.72 | 31,752 | 28m 04s | 10,158 |
+| LongerSchedule720p | 16 | 10 | 0.40 | 17,640 | 5h 41m | 11,866 |
+
+FFmpeg decoded both MP4s without errors. Each had matching H.264 and stereo AAC durations,
+25 fps and 44.1 kHz. Only the final PNG repeated. The 16-step first frame showed rain over
+water and trees. CUDA warned about memory pressure during step five. The 18-frame run
+checks shape and transport only. Neither run establishes multi-second video or audio quality.
+
 ## PixRenderer streaming
 
 partial
