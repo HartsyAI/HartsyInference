@@ -722,7 +722,28 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
     /// <summary>The slot-output observer of <see cref="SlotTapHandler"/>; set only by tests that bisect a numerical difference.</summary>
     internal SlotTapHandler? SlotTap { get; set; }
 
-    private Tensor RunTrunk(IBackend backend, Tensor h, int seq, Tensor? ropeCos = null, Tensor? ropeSin = null)
+    /// <summary>Extract a zero-based decoder layer's pre-final-norm features for an independent token sequence.
+    /// Resets recurrent and KV state before and after encoding. The caller owns the F32 [1, tokens, width] result.</summary>
+    public Tensor EncodeThroughLayer(IBackend backend, IReadOnlyList<int> ids, int layer)
+    {
+        if ((uint)layer >= NumLayers)
+            throw new ArgumentOutOfRangeException(nameof(layer));
+        if (ids.Count < 1 || _loop is not null || _injection is not null)
+            throw new ArgumentException("Layer features require a nonempty plain decoder sequence.");
+        ResetState();
+        try
+        {
+            using Tensor rows = new(new TensorShape(1, ids.Count, DModel), DType.F32);
+            EmbedLookup(rows, ids);
+            return RunTrunk(backend, rows.Reshape(rows.Shape), ids.Count, stopAfter: layer);
+        }
+        finally
+        {
+            ResetState();
+        }
+    }
+
+    private Tensor RunTrunk(IBackend backend, Tensor h, int seq, Tensor? ropeCos = null, Tensor? ropeSin = null, int stopAfter = -1)
     {
         int d = DModel;
         EnsureRoom(backend, seq);
@@ -768,6 +789,8 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             }
             Tensor next = _isLinear[i] ? BlockLinear(backend, h, i, seq) : BlockAttn(backend, h, i, seq, stepCos, stepSin, ropeCos, ropeSin);
             h.Dispose(); h = next;
+            if (i == stopAfter)
+                break;
             if (SlotTap is { } tap)
             {
                 backend.Sync();
@@ -777,6 +800,11 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         if (ownsStep)
         {
             stepCos?.Dispose(); stepSin?.Dispose();
+        }
+        if (stopAfter >= 0)
+        {
+            backend.OffloadActivation(h);
+            return h;
         }
         _pos += seq;
         _kvCache.AdvanceLength(seq);
