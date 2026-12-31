@@ -24,14 +24,7 @@ public sealed class GroovaMusicProducerTests
         Dictionary<string, Tensor> weights = [];
         try
         {
-            GroovaMusicAcousticsTests.AddWeights(weights);
-            AddLanguageWeights(weights);
-            TransformerConfig config = new()
-            {
-                HiddenSize = 32, NumHeads = 4, NumKvHeads = 2, HeadDim = 8, IntermediateSize = 64,
-                NumLayers = 1, VocabSize = 16, AttentionBias = true,
-            };
-            using GroovaMusicProducer model = new(weights, new float[64], Enumerable.Repeat(1f, 64).ToArray(), config, 1);
+            using GroovaMusicProducer model = CreateProducer(weights);
             Assert.Throws<ArgumentOutOfRangeException>(() =>
                 model.Generate(cpu, [1, 2, 3], 0.32, 1, 1.5f, 42, null, default));
             using CancellationTokenSource cts = new();
@@ -52,6 +45,58 @@ public sealed class GroovaMusicProducerTests
         {
             foreach (Tensor tensor in weights.Values) tensor.Dispose();
         }
+    }
+
+    [Fact]
+    public void PackedDecoderReusesHalfWeightsAndMatchesSeparateProjections()
+    {
+        const string decoder = "feat_decoder.estimator.decoder";
+        const string layer = decoder + ".layers.0.";
+        using CpuBackend cpu = new();
+        Dictionary<string, Tensor> weights = [];
+        try
+        {
+            using GroovaMusicProducer model = CreateProducer(weights);
+            IReadOnlyDictionary<string, Tensor> packed = model.DecoderWeights(true);
+            Assert.Same(packed, model.DecoderWeights(true));
+            Assert.Same(weights, model.DecoderWeights(false));
+            Assert.Same(weights[decoder + ".norm.weight"], packed[decoder + ".norm.weight"]);
+            Assert.Equal(DType.F16, packed[layer + "self_attn.qkv_proj.weight"].DType);
+            Assert.Equal(DType.F16, packed[layer + "mlp.gate_up_proj.weight"].DType);
+            Assert.DoesNotContain(layer + "self_attn.q_proj.weight", packed.Keys);
+            Assert.DoesNotContain(layer + "mlp.up_proj.weight", packed.Keys);
+
+            // Fixture weights are multiples of 1/128, exactly representable in F16.
+            using GroovaMusicStack separate = new(weights, decoder, 16, 23);
+            using GroovaMusicStack fused = new(packed, decoder, 16, 23);
+            using Tensor reference = new(new TensorShape(46, 32), DType.F32);
+            using Tensor actual = new(reference.Shape, DType.F32);
+            using Tensor mask = new(new TensorShape(23, 23), DType.F32);
+            GroovaMusicAcoustics.WriteMask(mask.AsSpan<float>());
+            Span<float> rows = reference.AsSpan<float>();
+            for (int i = 0; i < rows.Length; i++) rows[i] = (i % 37 - 18) / 32f;
+            rows.CopyTo(actual.AsSpan<float>());
+            separate.Forward(cpu, reference, 23, mask, default);
+            fused.Forward(cpu, actual, 23, mask, default);
+            ReadOnlySpan<float> result = actual.AsReadOnlySpan<float>();
+            for (int i = 0; i < result.Length; i++) Assert.InRange(MathF.Abs(rows[i] - result[i]), 0, 1e-4f);
+        }
+        finally
+        {
+            foreach (Tensor tensor in weights.Values) tensor.Dispose();
+        }
+    }
+
+    private static GroovaMusicProducer CreateProducer(Dictionary<string, Tensor> weights)
+    {
+        GroovaMusicAcousticsTests.AddWeights(weights);
+        AddLanguageWeights(weights);
+        TransformerConfig config = new()
+        {
+            HiddenSize = 32, NumHeads = 4, NumKvHeads = 2, HeadDim = 8, IntermediateSize = 64,
+            NumLayers = 1, VocabSize = 16, AttentionBias = true,
+        };
+        return new(weights, new float[64], Enumerable.Repeat(1f, 64).ToArray(), config, 1);
     }
 
     private static void AddLanguageWeights(Dictionary<string, Tensor> weights)

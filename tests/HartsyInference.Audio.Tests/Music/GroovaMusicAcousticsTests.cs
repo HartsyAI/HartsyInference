@@ -15,7 +15,7 @@ public sealed class GroovaMusicAcousticsTests
         try
         {
             AddWeights(weights);
-            GroovaMusicAcoustics model = new(cpu, weights, new float[64], Enumerable.Repeat(1f, 64).ToArray());
+            using GroovaMusicAcoustics model = new(cpu, weights, new float[64], Enumerable.Repeat(1f, 64).ToArray());
             using Tensor hidden = Values("main", new TensorShape(1, 32));
             using Tensor residual = Values("residual", hidden.Shape);
             using Tensor history = Values("history", new TensorShape(16, 64));

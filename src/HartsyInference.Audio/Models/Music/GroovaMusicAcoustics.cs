@@ -1,11 +1,12 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.Audio.Models.Music;
 
 /// <summary>GroovaMusic's acoustic patch feedback, stop classifier and guided conditional flow.</summary>
-internal sealed class GroovaMusicAcoustics
+internal sealed class GroovaMusicAcoustics : IDisposable
 {
     private const int Channels = 64;
     private const int Patch = 4;
@@ -18,6 +19,14 @@ internal sealed class GroovaMusicAcoustics
     private readonly GroovaMusicStack _encoder, _decoder;
     private readonly float[] _mean, _std;
     private readonly int _width;
+    private readonly Tensor _rows, _mask;
+    private readonly StepGraphFailureBudget _budget = new();
+    private Tensor[] _resident = [];
+    private readonly bool _half;
+    private readonly Dictionary<float, Tensor> _times = [];
+    private bool _capture;
+    private int _calls;
+    private object? _graph;
 
     internal GroovaMusicAcoustics(IBackend backend, IReadOnlyDictionary<string, Tensor> weights, float[] historyMean, float[] historyStd)
     {
@@ -27,9 +36,65 @@ internal sealed class GroovaMusicAcoustics
         _weights = weights;
         _mean = historyMean;
         _std = historyStd;
-        _encoder = new GroovaMusicStack(weights, "feat_encoder.encoder", 12);
-        _decoder = new GroovaMusicStack(weights, Estimator + "decoder", 16);
+        _encoder = new GroovaMusicStack(weights, "feat_encoder.encoder", 12, Patch + 1);
+        _decoder = new GroovaMusicStack(weights, Estimator + "decoder", 16, Tokens);
         _width = checked((int)weights[Estimator + "in_proj.weight"].Shape[0]);
+        _half = backend.Device.IsCuda && weights.ContainsKey(Estimator + "decoder.layers.0.self_attn.qkv_proj.weight")
+            && weights[Estimator + "decoder.layers.0.self_attn.o_proj.weight"].DType == DType.F16;
+        _rows = Matrix(2 * Tokens, _width);
+        _mask = Matrix(Tokens, Tokens);
+        WriteMask(_mask.AsSpan<float>());
+    }
+
+    public void Dispose()
+    {
+        if (_graph is not null) _backend.DisposeGraph(_graph);
+        if (_resident.Length > 0) _backend.FreeWeights(_resident);
+        foreach (Tensor time in _times.Values) time.Dispose();
+        _rows.Dispose();
+        _mask.Dispose();
+        _encoder.Dispose();
+        _decoder.Dispose();
+    }
+
+    // The velocity estimator runs at every flow step. Reserve its weights before the much less frequent LM.
+    internal void Prepare()
+    {
+        if (!_half) return;
+        _resident = _weights.Where(pair => pair.Key.StartsWith(Estimator, StringComparison.Ordinal))
+            .Select(pair => pair.Value).Concat(_decoder.Tables).Append(_mask)
+            .Where(t => !_backend.IsWeightResident(t)).OrderBy(t => t.ElementCount).ToArray();
+        _backend.PreloadWeights(_resident);
+        // Stage profiling synchronizes inside attention. A streamed layer also cannot be replayed safely.
+        _capture = !StageProfiler.Enabled && !EngineKnobs.Profile.Value && EngineKnobs.DitGraphDefaultOn.Value
+            && _resident.All(_backend.IsWeightResident);
+    }
+
+    private void Estimate(CancellationToken cancel)
+    {
+        if (!_half)
+        {
+            _decoder.Forward(_backend, _rows, Tokens, _mask, cancel);
+            return;
+        }
+
+        // Add replaces its destination allocation, so use a graph-local residual stream.
+        // Only the input/output buffer must keep its device address across replays.
+        void Forward()
+        {
+            using Tensor work = new(_rows.Shape, DType.F16);
+            _backend.CastToF16(work, _rows);
+            _decoder.Forward(_backend, work, Tokens, _mask, cancel);
+            using Tensor result = Matrix(2 * Tokens, _width);
+            _backend.CastToF32(result, work);
+            _backend.CopyInto(_rows, result);
+        }
+        if (_capture && _graph is null && _calls++ >= 3 && !_budget.Exhausted)
+        {
+            _graph = StepGraphCapture.TryCapture(_backend, Forward, _budget, "GroovaMusic");
+        }
+        if (_graph is null) Forward();
+        else _backend.LaunchGraph(_graph);
     }
 
     /// <summary>Returns the learned summary token of a four-frame patch projected to LM width.</summary>
@@ -75,14 +140,12 @@ internal sealed class GroovaMusicAcoustics
         using Tensor auxiliary = Linear(residual, "res_to_dit_proj");
         using Tensor empty = Matrix(2, _width);
         empty.AsSpan<float>().Clear();
-        using Tensor mask = Matrix(Tokens, Tokens);
-        WriteMask(mask.AsSpan<float>());
         using Tensor delta = Time(0, Estimator + "delta_time_mlp.linear_1", Estimator + "delta_time_mlp.linear_2");
         using Tensor past = Matrix(History, Channels);
         using Tensor noise = Matrix(History, Channels);
         using Tensor momentum = Matrix(Patch, Channels);
         momentum.AsSpan<float>().Clear();
-        using Tensor rows = Matrix(2 * Tokens, _width);
+        using Tensor? input = _half ? Matrix(2 * Tokens, _width) : null;
         using Tensor targets = Matrix(2 * Patch, _width);
         using Tensor conditional = Matrix(Patch, _width);
         using Tensor unconditional = Matrix(Patch, _width);
@@ -99,14 +162,22 @@ internal sealed class GroovaMusicAcoustics
                 cancel.ThrowIfCancellationRequested();
                 float t = Schedule(i, steps);
                 Condition(past.AsSpan<float>(), history.AsReadOnlySpan<float>(), noise.AsReadOnlySpan<float>(), historyPatches, t);
-                using Tensor time = Time(t, Estimator + "time_mlp.linear_1", Estimator + "time_mlp.linear_2");
-                _backend.Add(time, time, delta);
+                // Time conditioning is identical across patches. Limit the cache for unusually long schedules.
+                bool cached = _times.TryGetValue(t, out Tensor? time);
+                time ??= Time(t, Estimator + "time_mlp.linear_1", Estimator + "time_mlp.linear_2");
+                using Tensor? transient = !cached && _times.Count >= 128 ? time : null;
+                if (!cached)
+                {
+                    if (transient is null) _times.Add(t, time);
+                    _backend.Add(time, time, delta);
+                }
                 using Tensor conditions = Linear(past, Estimator + "cond_proj");
                 using Tensor current = Linear(patch, Estimator + "in_proj");
-                _backend.Concat(rows, [main, auxiliary, time, conditions, current, empty, time, conditions, current], 0);
-                _decoder.Forward(_backend, rows, Tokens, mask, cancel);
-                _backend.SliceRows(conditional, rows, Tokens - Patch);
-                _backend.SliceRows(unconditional, rows, 2 * Tokens - Patch);
+                _backend.Concat(input ?? _rows, [main, auxiliary, time, conditions, current, empty, time, conditions, current], 0);
+                if (input is not null) _backend.CopyInto(_rows, input);
+                Estimate(cancel);
+                _backend.SliceRows(conditional, _rows, Tokens - Patch);
+                _backend.SliceRows(unconditional, _rows, 2 * Tokens - Patch);
                 _backend.Concat(targets, [conditional, unconditional], 0);
                 using Tensor velocities = Linear(targets, Estimator + "out_proj");
                 Advance(patch.AsSpan<float>(), velocities.AsReadOnlySpan<float>(), momentum.AsSpan<float>(),

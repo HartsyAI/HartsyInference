@@ -192,7 +192,19 @@ A local RTX 3060 CUDA smoke test with release `51f5abf61b1aacc19c25e210f2d915931
 4 flow steps and an instrumental prompt wrote 48,000 stereo PCM16 frames in 64.82 seconds including load.
 Channel RMS was 0.0700 and 0.0561 with peak 0.3491 and no clipping. This checks execution and file integrity.
 AudioLab also generated 96,000 stereo frames through Swarm's GenerateLive path in a 75-second test.
-Full-length quality and numerical parity remain unverified.
+
+On an RTX 5090 with weights loaded, 40 steps, guidance 1.5 and matched initial noise, the CUDA decoder
+took 1.046 s for 2 s of audio and 4.752 s for 10 s. The previous path took 2.311 s and 11.503 s.
+Upstream BF16 PyTorch took 1.771 s and 9.231 s eager, or 1.134 s and 5.533 s compiled.
+These are medians of one to five warm runs with profiling disabled. Python computed one extra feedback step.
+The CUDA path packs the flow decoder projections in FP16 and replays the solver with CUDA graphs.
+Use `--set numerics.ditF16=false` to keep the original precision. That setting reproduced the original
+2 s WAV byte for byte. Graph replay also matched the optimized 2 s WAV with graphs disabled.
+
+A separate 180 s budget run including model load took 62.2 s and stopped at 124.8 s of stereo audio.
+The original took 141.5 s and stopped at 120.32 s. Neither file had a silent second. The optimized file had
+22 full-scale samples versus six originally. Precision changes can alter later patches and stopping time.
+Listening quality and numerical parity with upstream remain unverified.
 
 ### ACE Music V1 Flash
 

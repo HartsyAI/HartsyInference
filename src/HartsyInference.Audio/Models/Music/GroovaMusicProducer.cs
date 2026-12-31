@@ -1,5 +1,6 @@
 using HartsyInference.Audio.Models.LanguageModels.Qwen2;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Transformer;
 
@@ -25,6 +26,7 @@ public sealed class GroovaMusicProducer : IDisposable
     private readonly GenericTransformer _main;
     private readonly GenericTransformer _residual;
     private readonly IReadOnlyDictionary<string, Tensor> _weights;
+    private readonly Lazy<Dictionary<string, Tensor>> _packed;
     private readonly float[] _historyMean;
     private readonly float[] _historyStd;
 
@@ -42,6 +44,7 @@ public sealed class GroovaMusicProducer : IDisposable
         _main = new(config);
         _residual = new(config with { NumLayers = residualLayers, NoRopeOnGlobalLayers = true });
         _weights = weights;
+        _packed = new(PackDecoder);
         _historyMean = historyMean;
         _historyStd = historyStd;
         try
@@ -76,6 +79,9 @@ public sealed class GroovaMusicProducer : IDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(steps, 2);
         int patches = PatchCount(prefix.Length, seconds);
         int capacity = prefix.Length + patches;
+        bool half = backend.Device.IsCuda && EngineKnobs.DitF16.Value && !EngineKnobs.HighPrecisionGemm.Value;
+        using GroovaMusicAcoustics acoustic = new(backend, DecoderWeights(half), _historyMean, _historyStd);
+        acoustic.Prepare();
         using IKvCache mainCache = KvCaches.ForDecode(_config.NumLayers, _config.NumKvHeads, _config.HeadDim, capacity);
         using IKvCache residualCache = KvCaches.ForDecode(_residualLayers, _config.NumKvHeads, _config.HeadDim, capacity);
         using Tensor hidden = new(new TensorShape(1, Hidden), DType.F32);
@@ -88,7 +94,6 @@ public sealed class GroovaMusicProducer : IDisposable
             ResidualStep(backend, text, silence, prefix.Length, 0, residualCache, residual, cancel);
         }
 
-        GroovaMusicAcoustics acoustic = new(backend, _weights, _historyMean, _historyStd);
         Random random = new(seed);
         using Tensor padded = new(new TensorShape(HistoryFrames + patches * FramesPerPatch, Features), DType.F32);
         padded.AsSpan<float>()[..(HistoryFrames * Features)].Clear();
@@ -143,9 +148,62 @@ public sealed class GroovaMusicProducer : IDisposable
         backend.SliceRows(destination, output, length - 1);
     }
 
+    internal IReadOnlyDictionary<string, Tensor> DecoderWeights(bool half) => half ? _packed.Value : _weights;
+
+    // Only the repeated flow decoder runs in half precision. Keep the borrowed weights for reference requests.
+    private Dictionary<string, Tensor> PackDecoder()
+    {
+        Dictionary<string, Tensor> packed = new(_weights);
+        try
+        {
+            for (int i = 0; i < 16; i++)
+            {
+                string layer = $"feat_decoder.estimator.decoder.layers.{i}.";
+                string attention = layer + "self_attn.";
+                string mlp = layer + "mlp.";
+                Fuse(attention, "qkv", "weight", "q", "k", "v");
+                if (_weights.ContainsKey(attention + "q_proj.bias"))
+                    Fuse(attention, "qkv", "bias", "q", "k", "v");
+                Fuse(mlp, "gate_up", "weight", "gate", "up");
+                Cast(attention + "o_proj.weight");
+                Cast(mlp + "down_proj.weight");
+            }
+            return packed;
+        }
+        catch
+        {
+            DisposePacked(packed);
+            throw;
+        }
+
+        void Cast(string key)
+        {
+            Tensor source = packed[key];
+            if (source.DType == DType.F16) return;
+            packed[key] = source.CastTo(DType.F16);
+            if (!_weights.ContainsKey(key)) source.Dispose();
+        }
+
+        void Fuse(string prefix, string output, string suffix, params string[] inputs)
+        {
+            string[] keys = inputs.Select(name => prefix + name + "_proj." + suffix).ToArray();
+            string key = prefix + output + "_proj." + suffix;
+            packed[key] = ProjectionOps.ConcatRows(keys.Select(name => _weights[name]).ToArray());
+            if (suffix == "weight") Cast(key);
+            foreach (string name in keys) packed.Remove(name);
+        }
+    }
+
+    private void DisposePacked(Dictionary<string, Tensor> packed)
+    {
+        foreach ((string name, Tensor tensor) in packed)
+            if (!ReferenceEquals(tensor, _weights.GetValueOrDefault(name))) tensor.Dispose();
+    }
+
     /// <inheritdoc/>
     public void Dispose()
     {
+        if (_packed.IsValueCreated) DisposePacked(_packed.Value);
         _residual.Dispose();
         _main.Dispose();
     }
