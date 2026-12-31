@@ -73,9 +73,13 @@ across all arms and any required state transitions. It never opens a runner file
   the final latent as `latent.f32` (32 channels, one eighth of each image dimension,
   little-endian F32). Decode that latent independently in full and forced tiled modes
   as `control.rgb` and `tiled.rgb`. Save the pipeline result as `automatic.rgb`.
-  In `events.json`, record the automatic decode's `latentSha256`, `freeBytes` before
-  any release, full-frame `requiredBytes`, boolean `releasedDenoiser` and
-  `automaticMode` from the trace. Both builds must start below the required free
+  Use multiples of 16 and exceed 512 pixels on at least one axis to exercise tiling.
+  In `events.json`, record the automatic decode's `latentSha256`, `automaticRgbSha256`,
+  post-trim `freeBytes` before any release, `decodeFreeBytes` at the decode decision,
+  full-frame `requiredBytes` including headroom, boolean `releasedDenoiser` and
+  `automaticMode` from the trace. For each reference, record its actual input hash
+  (`latentSha256`), result hash (`rgbSha256`) and observed `mode` in a separate
+  `full` or `tiled` object. Both builds must start below the required free
   memory. Main must retain the denoiser and reproduce the tiled result (`tiled`).
   The candidate must release it and match the full frame (`full`) exactly. The latent
   and both distinct references must stay identical across all runs.

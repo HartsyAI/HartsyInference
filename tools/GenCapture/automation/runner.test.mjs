@@ -72,34 +72,52 @@ test('a direct image comparison binds the workload and build and checks every RG
 });
 
 test('FLUX.2 must recover the full-frame decode of the same latent under pressure', t => {
-  const full = Buffer.alloc(8 * 8 * 3, 61), tiled = Buffer.alloc(full.length, 63);
-  const latent = Buffer.alloc(32 * 4);
+  const width = 528, height = 16;
+  const full = Buffer.alloc(width * height * 3, 61), tiled = Buffer.alloc(full.length, 63);
+  const latent = Buffer.alloc(32 * 4 * width * height / 64);
   latent.writeFloatLE(0.75);
   const outputs = candidate => ({
     'control.rgb': full, 'tiled.rgb': tiled, 'automatic.rgb': candidate ? full : tiled, 'latent.f32': Buffer.from(latent),
     'events.json': {automaticMode: candidate ? 'full' : 'tiled', releasedDenoiser: candidate,
-      latentSha256: hash(latent), requiredBytes: 1000, freeBytes: 800},
+      latentSha256: hash(latent), automaticRgbSha256: hash(candidate ? full : tiled),
+      full: {latentSha256: hash(latent), rgbSha256: hash(full), mode: 'full'},
+      tiled: {latentSha256: hash(latent), rgbSha256: hash(tiled), mode: 'tiled'},
+      requiredBytes: 2e9, freeBytes: 1.8e9, decodeFreeBytes: candidate ? 3e9 : 1.8e9},
   });
   const replay = (alter, runs = outputs) =>
-    capture(t, 'vae-full-frame', 'control.rgb', runs, alter, {width: 8, height: 8});
+    capture(t, 'vae-full-frame', 'control.rgb', runs, alter, {width, height});
   const receipt = replay();
   for (const same of [false, true])
     assert.throws(() => replay(undefined, () => outputs(same)), /automatic decode path/);
   assert.throws(() => replay(f => { f['automatic.rgb'] = tiled; }), /references/);
   assert.throws(() => replay(f => { f['tiled.rgb'] = full; }), /references/);
-  assert.throws(() => replay(f => { f['tiled.rgb'] = Buffer.alloc(full.length, 64); }), /repeatable/);
-  assert.throws(() => replay(f => { f['events.json'].freeBytes = 1000; }), /pressure/);
+  assert.throws(() => replay(f => { f['tiled.rgb'] = Buffer.alloc(full.length, 64); }), /per-decode/);
+  assert.throws(() => replay(f => { f['events.json'].freeBytes = 2e9; }), /pressure/);
+  assert.throws(() => replay(f => { f['events.json'].decodeFreeBytes = 1.9e9; }), /pressure/);
   assert.throws(() => replay(f => { f['events.json'].releasedDenoiser = false; }), /automatic decode path/);
   assert.throws(() => replay(f => { f['latent.f32'].writeFloatLE(Infinity); }), /finite latent/);
   assert.throws(() => replay(f => { f['latent.f32'].writeFloatLE(0.25); }), /decode latent/);
+  for (const key of ['full', 'tiled']) {
+    assert.throws(() => replay(f => { f['events.json'][key].latentSha256 = hash('stale'); }), /per-decode/);
+    assert.throws(() => replay(f => { f['events.json'][key].mode = 'auto'; }), /per-decode/);
+  }
   assert.throws(() => replay(f => {
     f['latent.f32'].writeFloatLE(0.25);
     f['events.json'].latentSha256 = hash(f['latent.f32']);
+    f['events.json'].full.latentSha256 = f['events.json'].tiled.latentSha256 = hash(f['latent.f32']);
   }), /repeatable/);
   assert.throws(() => replay(f => { f['latent.f32'] = Buffer.alloc(16); }), /latent size/);
   const altered = structuredClone(receipt);
   altered.pairs[0].baseline.direct.automatic = hash(full);
   assert.throws(() => validateReceipt(altered, pr), /references/);
+  for (const [width, height] of [[512, 512], [536, 16]]) {
+    const invalid = structuredClone(receipt);
+    const arm = invalid.pairs[0].baseline;
+    arm.generatedBytes = width * height * 3;
+    Object.assign(arm.direct, {width, height, count: arm.generatedBytes, latentBytes: width * height * 2});
+    invalid.pairs[0].summary = arm.generatedBytes + ' RGB values, exact';
+    assert.throws(() => validateReceipt(invalid, pr), /geometry/);
+  }
 });
 
 test('both recovery cycles must reproduce the defect on main and correct it on the head', t => {
