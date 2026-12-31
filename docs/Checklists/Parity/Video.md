@@ -106,6 +106,10 @@ The warm pass hit one GPU expert and one host cache entry, reading the rest thro
 the unmapped shard. Both passes measured 0.00057326 relative L2 and 0.015625 maximum
 absolute error. No leases remained pinned. The OS can cache file reads.
 
+Row-ranked admission served the repeated expert's two rows from one GPU slot. Repeating
+the pair 16 times streamed 13 cold experts (78 MiB) through CUDA while retaining the same
+one GPU and two RAM slots. Relative L2 was 0.00003355 and maximum absolute error 0.000977.
+
 This checks one forward on prepared inputs. It excludes full CUDA denoising, unquantized weights, the prompt encoder,
 the sampling loop, media decoding and generation quality.
 
@@ -141,6 +145,11 @@ ran on CPU, including cold positional reads. No shard was mapped or expert left 
 either step. Elapsed time was 10 min 5 s. Host hits include the first acquisition of a newly
 loaded weight. Expert hits and routed rows count different things.
 
+With row-ranked admission on the same two-step input and budgets, step two served 45 rows
+from 24 CUDA hits and recorded 66 additional host hits. Both pools stayed within budget with
+no pins at either step boundary. Elapsed time was 17 min 20 s. The GPU served more rows
+but total expert hits were unchanged and this run was slower.
+
 These small runs check execution and timing. They do not establish quality, full-resolution performance,
 text parity with upstream W4A8, or a GPU speedup. A single step does not exercise warm expert reuse.
 See ThreeTiersMatchReference above for measured CUDA hits.
@@ -169,6 +178,25 @@ On the same RTX 3060, WanCudaMatchesHost used the real Wan checkpoint and identi
 latents at 32×32. The largest per-frame mean absolute RGB difference against CPU was 0.819
 on a 0–255 scale (limit 5). WanCuda720p decoded six 1280×720 frames including the repeated
 tail in 25 s. The 720p check used noise latents and checked dimensions and variation only.
+
+### MAGI-2 full 16-step schedule at 720p
+
+On December 29–30, 2026, FullSchedule720p passed on the RTX 3060 in 7 h 40 min. It used
+the same files, Rain prompt, seed and output settings as Generate720p, including the
+Qwen3.5-27B Q4_K_M GGUF. The service reported steps 1 through 16 in order with 3 GiB
+each for the RAM and CUDA expert caches. Wan ran on CUDA and EAR on CPU.
+
+FFmpeg decoded the MP4 without errors. Both streams lasted 0.240 s. FFprobe reported
+six H.264 frames at 1280×720 and 25 fps, and stereo AAC at 44.1 kHz. The WAV contained
+10,584 samples per channel. The first five PNG hashes differed and the sixth matched the
+fifth. The first frame showed a kitchen with a rain pattern across the image. This short
+test does not establish long-clip consistency, audio fidelity or upstream prompt parity.
+
+Ten-second samples of total device usage peaked at 12,090 MiB including other desktop use.
+The process peak working set was 22,813 MiB. During step nine CUDA reported no free memory
+after a successful allocation. Windows may have backed allocations with system memory.
+The cache budgets bound expert storage only. Treat them as test settings, not recommended
+defaults for 12 GiB devices.
 
 ## PixRenderer streaming
 
