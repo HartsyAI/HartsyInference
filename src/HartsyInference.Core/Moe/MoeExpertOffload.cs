@@ -115,7 +115,7 @@ public sealed class MoeExpertOffload : IDisposable
 
     /// <summary>Controls speculative seed and post-layer uploads. A device-only miss still needs
     /// the weights for this call, so AdmitNow remains available. Changed only between requests.</summary>
-    internal bool PrefetchEnabled { get; set; } = true;
+    public bool PrefetchEnabled { get; internal set; } = true;
 
     /// <summary>Where routed pairs have run so far.</summary>
     public MoeOffloadStats Stats => new(Interlocked.Read(ref _residentRows), Interlocked.Read(ref _streamedRows),
