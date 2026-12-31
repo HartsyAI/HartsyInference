@@ -174,6 +174,9 @@ internal sealed class Inkling2Moe : IDisposable
         {
             long offset = (long)expert * _rows;
             float factor = _outerScale?.AsReadOnlySpan<float>()[expert] ?? 1f;
+            // A non-unit outer scale must round into the weights before the CPU dot product.
+            if (backend is CpuBackend && _views.Length > 0 && _flat.DType == DType.IQ4_NL && factor == 1f && Inkling2Iq4Nl.Supported)
+                return new MoeFeedForward.StreamedProjection(_views[expert], Borrowed: true, Project: Inkling2Iq4Nl.Project);
             if (_views.Length > 0 && (!_flat.DType.IsQuantized || backend.SupportsResidentQuant(_views[expert])))
                 return new MoeFeedForward.StreamedProjection(_views[expert], factor, Borrowed: true);
 

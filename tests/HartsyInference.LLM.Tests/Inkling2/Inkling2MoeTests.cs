@@ -17,6 +17,42 @@ public sealed class Inkling2MoeTests
     private const string Router = "blk.0.ffn_gate_inp.weight";
     private const string Native = "model.llm.layers.0.mlp.experts.";
 
+    [Theory]
+    [InlineData(1, 1, 32)]
+    [InlineData(2, 31, 96)]
+    [InlineData(3, 67, 256)]
+    [InlineData(1, 2304, 2304)]
+    [InlineData(4, 2304, 1152)]
+    [InlineData(64, 33, 256)]
+    public void DirectIq4NlMatchesDenseCpuBits(int rows, int columns, int width)
+    {
+        using Tensor input = new(new TensorShape(1, rows, width), DType.F32);
+        using Tensor actual = new(new TensorShape(1, rows, columns), DType.F32);
+        using Tensor bank = new(new TensorShape(columns + 1, width), DType.IQ4_NL);
+        using Tensor weight = bank.SliceRows(1, columns);
+        if (!Inkling2Iq4Nl.Supported)
+        {
+            Assert.Throws<PlatformNotSupportedException>(() => Inkling2Iq4Nl.Project(actual, input, weight));
+            return;
+        }
+        Random random = new(297 + rows);
+        Span<byte> packed = weight.AsSpan<byte>();
+        random.NextBytes(packed);
+        for (int i = 0; i < packed.Length; i += DType.IQ4_NL.BlockByteSize)
+            BitConverter.TryWriteBytes(packed[i..], (Half)((random.NextSingle() - 0.5f) * 0.008f));
+        // Every code occurs in each half, in opposite orders, at a deliberately unaligned row offset.
+        for (int i = 0; i < 16; i++) packed[2 + i] = (byte)(i | ((15 - i) << 4));
+        Span<float> x = input.AsSpan<float>();
+        for (int i = 0; i < x.Length; i++) x[i] = (random.NextSingle() - 0.5f) * (i % 7 == 0 ? 8192f : 1f);
+        using CpuBackend cpu = new();
+        using Tensor widened = GgufDequantizer.Dequantize(weight, DType.F32);
+        using Tensor expected = new(actual.Shape, DType.F32);
+        cpu.Linear(expected, input, widened, null);
+        actual.AsSpan<float>().Fill(float.NaN);
+        Inkling2Iq4Nl.Project(actual, input, weight);
+        Assert.True(actual.AsReadOnlySpan<byte>().SequenceEqual(expected.AsReadOnlySpan<byte>()));
+    }
+
     [Fact]
     public void SelectionBiasChangesPicksOnlyAndEachProjectionUsesItsOwnScale()
     {

@@ -203,7 +203,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     internal int LocalExperts => _localExperts;
 
     /// <summary>A selected expert projection, borrowed from a stable mapped bank or owned for this call.</summary>
-    internal readonly record struct StreamedProjection(Tensor Weight, float Scale = 1f, bool Borrowed = false) : IDisposable
+    internal readonly record struct StreamedProjection(Tensor Weight, float Scale = 1f, bool Borrowed = false,
+        Action<Tensor, Tensor, Tensor>? Project = null) : IDisposable
     {
         public void Dispose()
         {
@@ -997,7 +998,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         {
             // Fused quantized GEMV kernels have no alpha. Scale each projection explicitly, before the nonlinearity.
             using Tensor? raw = matrix.Scale == 1f ? null : new Tensor(result.Shape, DType.F32);
-            ProjectGatedExpert(backend, raw ?? result, input, matrix.Weight, shared: false);
+            if (matrix.Project is { } project) project(raw ?? result, input, matrix.Weight);
+            else ProjectGatedExpert(backend, raw ?? result, input, matrix.Weight, shared: false);
             if (raw is not null) backend.Scale(result, raw, matrix.Scale);
             return result;
         }
