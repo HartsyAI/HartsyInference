@@ -44,14 +44,146 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
     public Tensor Predict(Tensor latent, Tensor text, float timestep, CancellationToken cancel,
         IReadOnlyList<Tensor>? references = null, Tensor? negative = null, float cfgScale = 1f)
     {
+        ValidateInputs(latent, text);
+        int h = (int)latent.Shape[2], w = (int)latent.Shape[3];
+        using Tensor basis = Matrix(1, 256);
+        DiTUtils.SinusoidalTimestepEmbedding(basis, timestep, 1);
+        int count = h * w / 16;
+        using Tensor cos = Matrix(checked(count * (1 + (references?.Count ?? 0))), 32);
+        using Tensor sin = New(cos);
+        using Tensor one = Matrix(1, 1);
+        FillRotaryTables(cos, sin, w / 4, count);
+        backend.Fill(one, 1f);
+        Tensor[] rotary = [cos, sin, one];
+        backend.PreloadWeights(rotary);
+        try
+        {
+            return Forward(latent, text, basis, cos, sin, one, cancel, references, negative, cfgScale);
+        }
+        finally { backend.FreeWeights(rotary); }
+    }
+
+    private static void ValidateInputs(Tensor latent, Tensor text)
+    {
         if (text.DType != DType.F32 || text.Shape.Rank != 2 || text.Shape[1] != Width)
             throw new ArgumentException("Expected projected F32 caption states.", nameof(text));
         if (latent.Shape.Rank != 4) throw new ArgumentException("Expected NCHW latents.", nameof(latent));
         int h = (int)latent.Shape[2], w = (int)latent.Shape[3];
         if (latent.Shape[0] != 1 || latent.Shape[1] != 32 || h % 4 != 0 || w % 4 != 0 || latent.DType != DType.F32)
             throw new ArgumentException("Expected [1,32,H,W] F32 with dimensions divisible by four.", nameof(latent));
-        using Tensor basis = Matrix(1, 256);
-        DiTUtils.SinusoidalTimestepEmbedding(basis, timestep, 1);
+    }
+
+    /// <summary>Fixed buffers for one text-to-image request. The scheduler reads a copy, preserving the graph's output address.</summary>
+    public sealed class StepGraph : IDisposable
+    {
+        private readonly DitStepGraphSession _session = new("DreamLite2");
+        private readonly IBackend _backend;
+        private readonly DreamLite2Transformer _model;
+        private readonly Tensor _latent, _basis, _cos, _sin, _result, _one, _text;
+        private readonly Tensor? _negative;
+        private readonly float _cfg;
+        private readonly Tensor[] _constants;
+        private int _disposed;
+
+        internal StepGraph(DreamLite2Transformer model, IBackend backend, Tensor latent, Tensor text, Tensor? negative,
+            float cfg, IEnumerable<Tensor> smallWeights)
+        {
+            _model = model;
+            _backend = backend;
+            _text = text;
+            _negative = negative;
+            _cfg = cfg;
+            _latent = New(latent);
+            _basis = Matrix(1, 256);
+            _one = Matrix(1, 1);
+            _result = New(latent);
+            int rows = (int)(latent.Shape[2] * latent.Shape[3] / 16);
+            _cos = Matrix(rows, 32);
+            _sin = New(_cos);
+            _constants = [_cos, _sin, _one, .. smallWeights];
+            try
+            {
+                FillRotaryTables(_cos, _sin, (int)latent.Shape[3] / 4, rows);
+                backend.Fill(_one, 1f);
+                backend.PreloadWeightGroups([_constants]);
+            }
+            catch
+            {
+                Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>Runs one step with this request's fixed prompts and resolution.</summary>
+        public Tensor Predict(Tensor latent, float timestep, CancellationToken cancel)
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            if (latent.Shape != _latent.Shape || latent.DType != DType.F32)
+                throw new ArgumentException("Graph latent must keep its original shape and dtype.", nameof(latent));
+            using Tensor basis = New(_basis);
+            DiTUtils.SinusoidalTimestepEmbedding(basis, timestep, 1);
+            _backend.CopyInto(_basis, basis);
+            _backend.CopyInto(_latent, latent);
+            _session.Run(_backend, this, 0, () =>
+            {
+                using Tensor velocity = _model.Forward(_latent, _text, _basis, _cos, _sin, _one, cancel,
+                    null, _negative, _cfg);
+                _backend.CopyInto(_result, velocity);
+            });
+            Tensor output = New(_result);
+            try
+            {
+                _backend.CopyInto(output, _result);
+                return output;
+            }
+            catch
+            {
+                output.Dispose();
+                throw;
+            }
+        }
+
+        /// <inheritdoc/>
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try
+            {
+                if (ReferenceEquals(_backend.StepGraphOwner, this)) _session.Invalidate(_backend, this);
+            }
+            finally
+            {
+                try { _backend.FreeWeights(_constants); }
+                finally { DisposeBuffers(); }
+            }
+        }
+
+        private void DisposeBuffers()
+        {
+            _one.Dispose();
+            _cos.Dispose();
+            _sin.Dispose();
+            _basis.Dispose();
+            _latent.Dispose();
+            _result.Dispose();
+        }
+    }
+
+    /// <summary>Opens an opt-in CUDA graph for a single request after prompt projection.</summary>
+    public StepGraph? CreateGraph(Tensor latent, Tensor text, Tensor? negative, float cfg, int steps)
+    {
+        if (!DitStepGraph.Enabled || !backend.Device.IsCuda || !backend.StepGraphSupported || steps <= DitStepGraphSession.CaptureCall)
+            return null;
+        ValidateInputs(latent, text);
+        // The recipe already preloads rank-one weights. Smaller projections never auto-promote during warmup.
+        return new(this, backend, latent, text, negative, cfg,
+            weights.Values.Where(t => t.Shape.Rank != 1 && Tensor.ComputeByteSize(t.Shape, t.DType) < (1 << 20)));
+    }
+
+    private Tensor Forward(Tensor latent, Tensor text, Tensor basis, Tensor cos, Tensor sin, Tensor one, CancellationToken cancel,
+        IReadOnlyList<Tensor>? references, Tensor? negative, float cfgScale)
+    {
+        int h = (int)latent.Shape[2], w = (int)latent.Shape[3];
         using Tensor film = Embed(basis, "dl2_time_mlp.1", "dl2_time_mlp.3");
         using Tensor time = Embed(basis, "time_embed.emb.timestep_embedder.linear_1", "time_embed.emb.timestep_embedder.linear_2");
         using Tensor modulation = Linear(time, "time_embed.linear");
@@ -66,25 +198,20 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
             {
                 int count = h * w / 16;
                 bool edit = references is { Count: > 0 };
-                using Tensor cos = Matrix(checked(count * (1 + (references?.Count ?? 0))), 32);
-                using Tensor sin = New(cos);
-                FillRotaryTables(cos, sin, w / 4, count);
 
-                Tensor[] rotary = [cos, sin];
-                backend.PreloadWeights(rotary);
-                try
-                {
-                    // All guidance branches share the target's down path and skips. Only the middle is mutated.
-                    if (negative == null) return Branch(text, mid, false);
-                    using Tensor scratch = New(mid);
-                    using Tensor positive = Branch(text, scratch, false);
-                    using Tensor? imageOnly = edit ? Branch(negative, scratch, false) : null;
-                    using Tensor uncond = Branch(negative, mid, edit);
-                    return imageOnly == null ? CfgHelper.ApplyCfg(uncond, positive, cfgScale)
-                        : CfgHelper.ApplyDualCfg(positive, imageOnly, uncond, 4, 1.5f);
-
-                }
-                finally { backend.FreeWeights(rotary); }
+                // All guidance branches share the target's down path and skips. Only the middle is mutated.
+                if (negative == null) return Branch(text, mid, false);
+                using Tensor scratch = New(mid);
+                using Tensor positive = Branch(text, scratch, false);
+                using Tensor? imageOnly = edit ? Branch(negative, scratch, false) : null;
+                using Tensor uncond = Branch(negative, mid, edit);
+                if (imageOnly != null) return CfgHelper.ApplyDualCfg(positive, imageOnly, uncond, 4, 1.5f);
+                if (!backend.Device.IsCuda) return CfgHelper.ApplyCfg(uncond, positive, cfgScale);
+                Tensor guided = New(uncond);
+                backend.AffineMix(guided, positive, uncond, 1f, -1f);
+                backend.Scale(guided, guided, cfgScale);
+                backend.Add(guided, guided, uncond);
+                return guided;
 
                 Tensor Branch(Tensor caption, Tensor target, bool zeroReferences)
                 {
@@ -95,7 +222,7 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
                         cancel.ThrowIfCancellationRequested();
                         string prefix = i < 2 ? $"full_attention_blocks_before.{i}" :
                             i < 18 ? $"transformer_blocks.{i - 2}" : $"full_attention_blocks_after.{i - 18}";
-                        Block(packed ?? target, caption, modulation, prefix, cos, sin, i is >= 2 and < 18);
+                        Block(packed ?? target, caption, modulation, prefix, cos, sin, one, i is >= 2 and < 18);
                     }
                     if (packed != null) packed.AsSpan<float>()[..(count * Width)].CopyTo(target.AsSpan<float>());
                     using Tensor up = Up(target, film, 1, h / 2, w / 2, inner);
@@ -247,18 +374,19 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
         backend.Add(x, x, norm);
     }
 
-    private void Block(Tensor x, Tensor text, Tensor time, string name, Tensor cos, Tensor sin, bool linear)
+    private void Block(Tensor x, Tensor text, Tensor time, string name, Tensor cos, Tensor sin, Tensor one, bool linear)
     {
         using Tensor factors = New(time);
-        using Tensor table = weights[name + ".scale_shift_table"].Reshape(time.Shape);
-        backend.Add(factors, table, time);
+        Tensor scaleShift = weights[name + ".scale_shift_table"];
+        using Tensor? table = scaleShift.Shape == time.Shape ? null : scaleShift.Reshape(time.Shape);
+        backend.Add(factors, table ?? scaleShift, time);
         using Tensor norm = New(x);
         using Tensor gate = Matrix(1, Width);
         Modulate(x, norm, factors, 0);
-        using Tensor self = Attention(norm, norm, name + ".attn1", 32, cos, sin, linear);
+        using Tensor self = Attention(norm, norm, name + ".attn1", 32, cos, sin, one, linear);
         backend.SliceLastDim(gate, factors, 2 * Width);
         backend.GatedResidualLastDim(x, x, self, gate);
-        using Tensor cross = Attention(x, text, name + ".attn2", 72, cos, sin, false);
+        using Tensor cross = Attention(x, text, name + ".attn2", 72, cos, sin, one, false);
         backend.Add(x, x, cross);
         Modulate(x, norm, factors, 3 * Width);
         using Tensor hidden = Linear(norm, name + ".ff.fc1");
@@ -274,7 +402,7 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
         backend.NormModulate(NormModulateCall.Rows(norm, x, NormKind.LayerNorm, 1e-6f).WithModulation(mod));
     }
 
-    private Tensor Attention(Tensor x, Tensor context, string name, int dim, Tensor cos, Tensor sin, bool linear)
+    private Tensor Attention(Tensor x, Tensor context, string name, int dim, Tensor cos, Tensor sin, Tensor one, bool linear)
     {
         bool fused = dim == 32 && weights.ContainsKey(name + ".qkv.weight");
         using Tensor query = fused ? New(x) : NormalizedProjection(x, name, "q", dim);
@@ -287,7 +415,7 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
         }
         if (linear)
         {
-            using Tensor result = LinearAttention(query, key, value, cos, sin);
+            using Tensor result = LinearAttention(query, key, value, cos, sin, one);
             return Linear(result, name + ".to_out.0");
         }
         if (dim == 32)
@@ -334,7 +462,7 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
         }
     }
 
-    private Tensor LinearAttention(Tensor query, Tensor key, Tensor value, Tensor cos, Tensor sin)
+    private Tensor LinearAttention(Tensor query, Tensor key, Tensor value, Tensor cos, Tensor sin, Tensor one)
     {
         const int heads = Width / 32;
         int tokens = (int)query.Shape[0];
@@ -344,8 +472,6 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
         backend.AddScalar(key, key, 1f);
 
         // Each unrotated query head is normalized by its dot product with the sum of its keys.
-        using Tensor one = Matrix(1, 1);
-        backend.Fill(one, 1f);
         using Tensor sums = Matrix(1, Width);
         StridedView columns = new([Width, tokens], [1, Width]);
         StridedView ones = new([Width, tokens], [0, 0]);

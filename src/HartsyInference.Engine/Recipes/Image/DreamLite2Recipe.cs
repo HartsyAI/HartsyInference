@@ -97,6 +97,12 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
                     dense = dense.Reshape(new TensorShape(dense.Shape[0], dense.Shape[1]));
                     owned.Add(dense);
                 }
+                // Captured adds must read a stable table address instead of a fresh reshape per block.
+                if (half && tables.Contains(weight))
+                {
+                    dense = dense.Reshape(new TensorShape(1, dense.ElementCount));
+                    owned.Add(dense);
+                }
                 weights[key] = dense;
             }
             Tensor[] constants = weights.Values.Where(t => t.Shape.Rank == 1).ToArray();
@@ -110,7 +116,7 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
             owned.Add(encoder);
             if (encoder.HiddenSize != 1024) throw new InvalidDataException("DreamLite2 requires a 1024-wide Qwen3.5 encoder.");
             return new Pipeline(context.Backend, context.TextEncoderBackendOrDefault, context.VaeBackendOrDefault,
-                model, constants, encoder, tokenizer, decoder, mobile, owned);
+                model, constants, encoder, tokenizer, decoder, mobile, half, owned);
         }
         catch
         {
@@ -159,7 +165,7 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
 
     private sealed class Pipeline(IBackend backend, IBackend textBackend, IBackend vaeBackend,
         DreamLite2Transformer model, Tensor[] constants, Qwen35TextEncoder encoder,
-        ILlmTokenizer tokenizer, TaesdDecoder decoder, bool mobile, List<IDisposable> owned) : IRecipePipeline
+        ILlmTokenizer tokenizer, TaesdDecoder decoder, bool mobile, bool denseCuda, List<IDisposable> owned) : IRecipePipeline
     {
         private const string Prefix = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, "
             + "quantity, text, spatial relationships of the objects and background:<|im_end|>\n<|im_start|>user\n";
@@ -216,24 +222,47 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
             int w = settings.Width, h = settings.Height;
             bool edit = references.Count > 0;
             int seed = RecipeRequestMapper.MapSeed(request.Seed) ?? SeedGenerator.RandomSeed();
-            using Tensor positive = Encode(request.Prompt.Trim(), edit);
+            TensorShape shape = new(1, 32, h / 8, w / 8);
+            // Keep the seeded CPU draw in its original order while the GPU encodes the prompt.
+            Task<Tensor>? noise = backend.Device.IsCuda ? Task.Run(() => SeedGenerator.CreateNoise(shape, seed), cancel) : null;
+            Tensor encoded;
+            try
+            {
+                encoded = Encode(request.Prompt.Trim(), edit);
+            }
+            catch
+            {
+                noise?.GetAwaiter().GetResult().Dispose();
+                throw;
+            }
+            using Tensor positive = encoded;
+            using Tensor latent = noise?.GetAwaiter().GetResult() ?? SeedGenerator.CreateNoise(shape, seed);
             using Tensor? negative = !mobile && (edit || settings.CfgScale > 1)
                 ? Encode(request.NegativePrompt ?? "", edit) : null;
-            using Tensor latent = SeedGenerator.CreateNoise(new TensorShape(1, 32, h / 8, w / 8), seed);
             double mu = FlowMatchEulerDiscreteScheduler.DynamicShiftMu(checked(w / 16 * (h / 16)));
             FlowMatchEulerDiscreteScheduler scheduler = FlowMatchEulerDiscreteScheduler.FromMu(mu);
             scheduler.SetTimesteps(settings.Steps);
-            for (int step = 0; step < settings.Steps; step++)
+            using (DreamLite2Transformer.StepGraph? graph = denseCuda && !edit
+                ? model.CreateGraph(latent, positive, negative, settings.CfgScale, settings.Steps) : null)
             {
-                cancel.ThrowIfCancellationRequested();
-                float t = scheduler.Timesteps[step];
-                using Tensor prediction = model.Predict(latent, positive, t, cancel, references, negative, settings.CfgScale);
-                scheduler.Step(latent, prediction, latent, step);
-                progress?.Report(new StepPreview { Step = step + 1, TotalSteps = settings.Steps });
+                for (int step = 0; step < settings.Steps; step++)
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    float t = scheduler.Timesteps[step];
+                    using Tensor prediction = graph?.Predict(latent, t, cancel)
+                        ?? model.Predict(latent, positive, t, cancel, references, negative, settings.CfgScale);
+                    if (backend.Device.IsCuda)
+                    {
+                        // Round the product before the sum, matching the host scheduler without a fused multiply-add.
+                        backend.Scale(prediction, prediction, scheduler.Dt(step));
+                        backend.Add(latent, latent, prediction);
+                    }
+                    else scheduler.Step(latent, prediction, latent, step);
+                    progress?.Report(new StepPreview { Step = step + 1, TotalSteps = settings.Steps });
+                }
             }
             foreach (ref float x in latent.AsSpan<float>()) x /= 1.137f;
-            using Tensor decoded = decoder.Forward(vaeBackend, latent);
-            byte[] rgb = TaesdDecoder.ToHwcRgbBytes(decoded, out int width, out int height);
+            byte[] rgb = decoder.DecodeRgb(vaeBackend, latent, out int width, out int height);
             return new ImageResult { Rgb = rgb, Width = width, Height = height, Seed = seed };
         }
 

@@ -76,6 +76,40 @@ This requires the loader changes outside this repository.
 Mobile completed a 64×64 single-reference CPU smoke run. Full image parity, edit fidelity and
 SwarmUI integration remain unverified.
 
+### Blackwell kernel and CUDA graph follow-up
+
+RTX 5090, driver 595.112.13, CUDA 13 libraries and cuDNN 9.21 for Hartsy,
+PyTorch 2.8.0+cu128 for the same upstream pipeline. All arms ran on one host.
+Use the same apple prompt, settings and seed as above. Times are medians of five
+warm requests after two warmups in ms. Graph replay is opt-in with
+`--set numerics.ditGraph=true` for dense text-to-image. Mobile has just one
+replay after two warmup steps and capture, so use eager for the four-step model.
+
+| Variant | Side | 9a2e9baf6 | Eager | Graph | Python |
+|---|---:|---:|---:|---:|---:|
+| Mobile | 512 | 50.3 | 50.6 | — | 69.7 |
+| Mobile | 1024 | 110.2 | 88.7 | — | 98.5 |
+| Mobile | 1536 | 229.3 | 188.7 | — | 164.7 |
+| Mobile | 2048 | 411.6 | 346.1 | — | 268.5 |
+| Base | 512 | 311.0 | — | 235.0 | 259.0 |
+| Base | 1024 | 701.7 | 608.4 | 548.9 | 512.5 |
+| Base | 1536 | 1338.2 | 1186.3 | 1123.9 | 1095.5 |
+| Base | 2048 | 2437.9 | 2168.4 | 2110.4 | 1999.8 |
+
+All measured outputs matched the corresponding original engine RGB bytes with the
+same cuDNN version. Both variants also matched at 1152×768 on a watercolor prompt,
+seed 159. This comparison excludes edits and quantized weights. Base graph runs
+at 1024, 1536 and 2048 reported 3493, 4037 and 5253 MiB of device memory in use
+respectively at the end of each of the five measured requests. Peak allocations were not sampled.
+
+CUDA event profiling on the baseline attributed 990 ms of Base 2048 to the 16
+linear-attention blocks, 600 ms to the up path and 332 ms to the down path.
+Guidance combined on the host took another 110 ms. On Mobile 2048, changing only
+the kernels cut the 48 depthwise calls from 19.8 to 8.2 ms and the 64 linear
+attention denominator dots from 7.5 to 4.7 ms. Stream events include idle gaps
+and instrumentation overhead. Python batches guidance while Hartsy shares the
+target's down path and runs the remaining branches separately.
+
 ## SD 1.5 / SDXL / SD3.5 / Flux (Dev/Schnell/Krea) / Z-Image / Flux.2 Klein
 
 ✅ Clean visual output verified end-to-end.

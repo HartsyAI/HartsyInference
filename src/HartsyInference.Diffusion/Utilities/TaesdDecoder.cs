@@ -236,8 +236,24 @@ public sealed unsafe class TaesdDecoder : IDisposable
         // Sequential[0] = Clamp: x ← tanh(x/3) * 3. Done in-place on a fresh F32 copy of the
         // latent so we never mutate the caller's tensor.
         Tensor x = new(new TensorShape(batch, _latentChannels, h, w), dtype);
-        CopyLatentToF32(x, latent);
-        SoftClampInPlace(x);
+        if (_halfDecoder && latent.DType == DType.F32)
+        {
+            // Keep the host tanh rounding before the half cast and avoid a separate copy.
+            float* src = (float*)latent.DataPointer;
+            float* dst = (float*)x.DataPointer;
+            int plane = checked(h * w);
+            Parallel.For(0, batch * _latentChannels, channel =>
+            {
+                int end = (channel + 1) * plane;
+                for (int i = channel * plane; i < end; i++)
+                    dst[i] = MathF.Tanh(src[i] * (1f / 3f)) * 3f;
+            });
+        }
+        else
+        {
+            CopyLatentToF32(x, latent);
+            SoftClampInPlace(x);
+        }
 
         // Sequential[1] = conv_in (3×3 padding=1, latent_C → 64)
         using Tensor? half = !_halfDecoder ? null : new Tensor(x.Shape, DType.F16);
@@ -380,6 +396,21 @@ public sealed unsafe class TaesdDecoder : IDisposable
             }
         }
         return result;
+    }
+
+    /// <summary>Decodes the first image and transfers only packed RGB bytes for the half-precision CUDA decoder.</summary>
+    public byte[] DecodeRgb(IBackend backend, Tensor latent, out int width, out int height)
+    {
+        using Tensor rgb = Forward(backend, latent);
+        if (!_halfDecoder || !backend.Device.IsCuda) return ToHwcRgbBytes(rgb, out width, out height);
+        height = (int)rgb.Shape[2];
+        width = (int)rgb.Shape[3];
+        // Every clamped F16 value survives the image kernel's [-1,1] round trip exactly in F32.
+        backend.Scale(rgb, rgb, 2f);
+        backend.AddScalar(rgb, rgb, -1f);
+        using Tensor packed = new(new TensorShape(height, width, 3), DType.U8);
+        backend.ChwF32ToHwcU8(packed, rgb);
+        return packed.AsSpan<byte>().ToArray();
     }
 
     private void ThrowIfDisposed()

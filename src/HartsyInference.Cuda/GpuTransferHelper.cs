@@ -2002,29 +2002,33 @@ internal static unsafe class GpuTransferHelper
 
     internal static void EvictAll(State state) => FreeAllCached(state);
 
-    /// <summary>Purges cache entries left dangling by an ABORTED step-graph capture. Every alloc issued on the CAPTURING stream while capture is active becomes a graph memory node; if the capture is aborted before the graph is ever instantiated/launched (an exception partway through the captured step), the driver releases those virtual addresses as part of discarding the never-launched graph. Anything still mapping to one of them in this State's caches (an activation cached mid-capture, a weight dtype-cast computed mid-capture, …) is now dangling: the next <see cref="FreeActivations"/>/<c>Dispose</c> that tries to actually free one gets <c>CUDA_ERROR_INVALID_VALUE</c> — the pointer is no longer a live stream-ordered allocation. Called from <c>CudaBackend.StepGraphReset</c> right after <c>CudaGraph.AbortCapture</c>. <para>Scoped to <paramref name="capturingStream"/>: <see cref="State.CaptureAllocs"/> also records allocations the streaming weight cache made on its separate upload stream while capture happened to be active — those are ordinary allocations untouched by the abort and must be left alone, or a live streamed weight would be silently stranded (never freed, no longer tracked by anything).</para></summary>
-    internal static void PurgeAbortedCaptureAllocs(State s, nint capturingStream)
+    /// <summary>Transfers the capture stream's unpaired alloc nodes to the graph, excluding concurrent uploads.</summary>
+    internal static HashSet<ulong>? TakeStepGraphAllocations(State s, nint capturingStream, bool live)
     {
-        HashSet<ulong>? stale = null;
+        HashSet<ulong>? allocations = null;
         lock (s.CaptureAllocs)
         {
             foreach (KeyValuePair<ulong, (nuint bytes, nint stream)> kv in s.CaptureAllocs)
             {
                 if (kv.Value.stream == capturingStream)
                 {
-                    (stale ??= new HashSet<ulong>()).Add(kv.Key);
+                    (allocations ??= []).Add(kv.Key);
                 }
             }
-            if (stale is not null)
+            if (allocations is not null)
             {
-                foreach (ulong p in stale) s.CaptureAllocs.Remove(p);
+                foreach (ulong p in allocations) s.CaptureAllocs.Remove(p);
             }
         }
-        if (stale is null || stale.Count == 0)
-        {
-            return;
-        }
+        if (live && allocations is not null) s.GraphAllocations.UnionWith(allocations);
+        return allocations;
+    }
 
+    /// <summary>Unbinds a discarded capture's private addresses without freeing them again.</summary>
+    internal static void PurgeAbortedCaptureAllocs(State s, nint capturingStream)
+    {
+        HashSet<ulong>? stale = TakeStepGraphAllocations(s, capturingStream, live: false);
+        if (stale is null) return;
         List<Tensor>? staleActivations = null;
         foreach (KeyValuePair<Tensor, (ulong Buffer, long Bytes)> kv in s.ActivationCache)
             if (stale.Contains(kv.Value.Buffer))
