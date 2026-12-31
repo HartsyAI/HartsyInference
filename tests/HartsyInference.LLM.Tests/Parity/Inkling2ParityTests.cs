@@ -48,6 +48,11 @@ public sealed class Inkling2ParityTests
             for (int j = start; j < start + chunk; j++)
                 visit.Append(j).Fill(j);
             int first = Math.Max(0, start + 1 - cfg.Window - Inkling2Sequence.DraftLimit);
+            float[] history = new float[(start + chunk - first) * stride];
+            visit.CopyHistory(first, start + chunk - first, history, default);
+            for (int i = 0; i < history.Length; i++) Assert.Equal((float)(first + i / stride), history[i]);
+            Assert.Throws<OperationCanceledException>(() =>
+                visit.CopyHistory(first, start + chunk - first, history, new CancellationToken(canceled: true)));
             for (int pos = first; pos < start + chunk;)
             {
                 ReadOnlySpan<float> page = visit.ReadPage(pos, out int available);

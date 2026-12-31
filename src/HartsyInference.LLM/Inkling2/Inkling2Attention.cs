@@ -60,18 +60,21 @@ internal sealed class Inkling2Attention
         state.Convolve(k, _kConv, kt, start, 0, _cfg.HeadDim);
         state.Convolve(v, _vConv, vt, start, _cfg.KvWidth, _cfg.HeadDim);
         using Tensor heads = new(q.Shape, DType.F32);
-        Attend(state, start, q, k, v, rel, sinks, gate, heads, cancel);
+        Attend(backend, state, start, q, k, v, rel, sinks, gate, heads, cancel);
         using Tensor projected = Linear(backend, heads, _o);
         projected.AsReadOnlySpan<float>().CopyTo(output.AsSpan<float>());
         state.Convolve(output, _post, null, start, 2 * _cfg.KvWidth, _cfg.HiddenSize);
     }
 
-    private void Attend(Inkling2Sequence.Visit state, int start, Tensor q, Tensor k, Tensor v, Tensor rel, Tensor sinks,
+    /// <summary>Clip projected queries in place, append convolved K/V rows and compute the gated attention heads.</summary>
+    internal void Attend(IBackend backend, Inkling2Sequence.Visit state, int start, Tensor q, Tensor k, Tensor v, Tensor rel, Tensor sinks,
         Tensor gate, Tensor output, CancellationToken cancel)
     {
         Inkling2Config c = _cfg;
-        int rows = (int)q.Shape[0], d = c.HeadDim, kvWidth = c.KvWidth;
+        int rows = (int)q.Shape[0], d = c.HeadDim, r = c.RelativeDim, kvWidth = c.KvWidth;
         ReadOnlySpan<float> keys = k.AsReadOnlySpan<float>(), values = v.AsReadOnlySpan<float>();
+        Span<float> queries = q.AsSpan<float>(), relatives = rel.AsSpan<float>();
+        ReadOnlySpan<float> qScale = _qClip.AsReadOnlySpan<float>(), relScale = _relClip.AsReadOnlySpan<float>();
         // The local ring holds a full chunk beyond the window, so the last write preserves the first query's keys.
         for (int row = 0; row < rows; row++)
         {
@@ -85,8 +88,25 @@ internal sealed class Inkling2Attention
                 Clip(key, default, c.QkClip, 1f);
                 Normalize(values.Slice(off, d), kv.Slice(kvWidth + head * d, d), c.Epsilon);
             }
+            float tau = _local ? 1f : 1f + c.ScaleAlpha * MathF.Log(MathF.Max(1, (start + row + 1f) / c.ScaleFloor));
+            for (int head = 0; head < c.NumHeads; head++)
+            {
+                int index = row * c.NumHeads + head;
+                Clip(queries.Slice(index * d, d), qScale.Slice(head * d, d), c.QkClip, tau);
+                Clip(relatives.Slice(index * r, r), relScale.Slice(head * r, r), c.RelativeClip, tau);
+            }
         }
         int columns = _local ? Math.Min(start + rows, c.Window) : start + rows;
+        int first = _local ? Math.Max(0, start + 1 - c.Window) : 0;
+        int positions = start + rows - first;
+        if (backend.Device.IsCuda && d == 128 && r == 16 && c.NumHeads == 24 && c.KvHeads == 8 &&
+            rows >= 64 && columns >= 256 && positions <= 32768)
+        {
+            using Tensor history = new(new TensorShape(positions, 2 * kvWidth), DType.F32);
+            state.CopyHistory(first, positions, history.AsSpan<float>(), cancel);
+            if (backend.TryRelativeAttentionPrefill(output, q, history, rel, _bias, sinks, gate, _local ? c.Window : 0))
+                return;
+        }
         long work = 2L * rows * c.QueryWidth * columns;
         int workers = rows < 8 || work < 2 * CpuParallel.MinWorkForParallel ? 1
             : (int)Math.Min(Math.Min(rows, CpuParallel.MaxThreads), work / CpuParallel.MinWorkForParallel);
@@ -97,12 +117,8 @@ internal sealed class Inkling2Attention
             return;
         }
         // Resolve lazy host storage and CUDA transfers on the calling thread before sharing the tensors.
-        _ = q.AsSpan<float>();
-        _ = rel.AsSpan<float>();
         _ = sinks.AsReadOnlySpan<float>();
         _ = gate.AsReadOnlySpan<float>();
-        _ = _qClip.AsReadOnlySpan<float>();
-        _ = _relClip.AsReadOnlySpan<float>();
         _ = _bias.AsReadOnlySpan<float>();
         _ = output.AsSpan<float>();
         _ = scratch.AsSpan<float>();
@@ -119,22 +135,19 @@ internal sealed class Inkling2Attention
         int kvWidth = c.KvWidth, stride = 2 * kvWidth, groupSize = c.NumHeads / c.KvHeads;
         int extent = _local ? c.Window : c.Extent;
         float factor = 1f / MathF.Sqrt(d);
-        Span<float> queries = q.AsSpan<float>(), relatives = rel.AsSpan<float>(), results = output.AsSpan<float>();
-        ReadOnlySpan<float> qScale = _qClip.AsReadOnlySpan<float>(), relScale = _relClip.AsReadOnlySpan<float>();
+        ReadOnlySpan<float> queries = q.AsReadOnlySpan<float>(), relatives = rel.AsReadOnlySpan<float>();
+        Span<float> results = output.AsSpan<float>();
         ReadOnlySpan<float> bias = _bias.AsReadOnlySpan<float>(), sink = sinks.AsReadOnlySpan<float>(), gates = gate.AsReadOnlySpan<float>();
         for (int row = firstRow; row < rows; row += rowStep)
         {
             cancel.ThrowIfCancellationRequested();
             int position = start + row, first = _local ? Math.Max(0, position + 1 - c.Window) : 0;
-            float tau = _local ? 1f : 1f + c.ScaleAlpha * MathF.Log(MathF.Max(1, (position + 1f) / c.ScaleFloor));
             for (int head = 0; head < c.NumHeads; head++)
             {
                 int index = row * c.NumHeads + head;
                 int channel = head / groupSize * d;
-                Span<float> query = queries.Slice(index * d, d);
-                Span<float> relative = relatives.Slice(index * r, r);
-                Clip(query, qScale.Slice(head * d, d), c.QkClip, tau);
-                Clip(relative, relScale.Slice(head * r, r), c.RelativeClip, tau);
+                ReadOnlySpan<float> query = queries.Slice(index * d, d);
+                ReadOnlySpan<float> relative = relatives.Slice(index * r, r);
                 float max = sink[index];
                 for (int j = first; j <= position;)
                 {

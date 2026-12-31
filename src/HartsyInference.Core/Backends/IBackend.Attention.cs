@@ -14,6 +14,13 @@ public partial interface IBackend
     /// scope is open. Under <c>numerics.tileFromDevice</c> the attention gate budget is half of it. 0 clears the note (scope disposed). The default ignores it.</summary>
     void NoteAttentionHeadroom(long bytes) { }
 
+    /// <summary>Tries causal F32 grouped attention with learned distance bias, a per-query sink and sigmoid output gates.</summary>
+    /// <remarks>Query, output and gate are [rows, heads * 128], sinks [rows, heads], clipped relative queries
+    /// [rows, heads * 16], distance bias [extent, 16]. The last rows of [positions, 2 * kvHeads * 128] contain the
+    /// current keys followed by values in each row. Window zero means full history. False leaves output untouched.</remarks>
+    bool TryRelativeAttentionPrefill(Tensor output, Tensor query, Tensor kv, Tensor relative, Tensor bias,
+        Tensor sinks, Tensor gate, int window) => false;
+
     /// <summary>Runs one attention call (docs/ATTENTION_CONTRACT.md). A backend with kernel rows overrides this with its
     /// planner; the default validates then refuses the call. Call <see cref="AttentionHostReference.Run"/> explicitly for host execution.</summary>
     void Attention(in AttentionCall call)

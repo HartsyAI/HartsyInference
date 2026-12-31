@@ -207,6 +207,19 @@ internal sealed class Inkling2Sequence : ISequenceState, ISpeculativeDraftProvid
             return page.AsReadOnlySpan<float>()[(skip * _width)..];
         }
 
+        /// <summary>Stage the chronological key and value rows, including partial pages and local ring wraps.</summary>
+        internal void CopyHistory(int first, int count, Span<float> target, CancellationToken cancel)
+        {
+            for (int row = 0; row < count;)
+            {
+                cancel.ThrowIfCancellationRequested();
+                ReadOnlySpan<float> page = ReadPage(first + row, out int available);
+                int take = Math.Min(available, count - row);
+                page[..(take * _width)].CopyTo(target[(row * _width)..]);
+                row += take;
+            }
+        }
+
         /// <summary>GGUF stores static taps oldest first. The projected per-head taps are in lag order, starting at the current token.</summary>
         internal void Convolve(Tensor input, Tensor kernel, Tensor? taps, int start, int channelOffset, int headDim)
         {

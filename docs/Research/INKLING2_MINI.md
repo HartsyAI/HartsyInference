@@ -59,8 +59,10 @@ reads specific visit numbers.
 
 ## Execution limits
 
-The eager executor uses one backend for projections and routed experts. Host code maintains recurrent state,
-mixes residuals and computes distance-biased attention. Expert weights stay mapped and are decoded on demand.
+The eager executor uses one backend for projections and routed experts. Host code maintains recurrent state
+and mixes residuals. CUDA can stage the active K/V rows for F32 distance-biased attention during prefill
+with at least 64 new queries, 256 available positions and at most 32768 staged rows. Shorter calls, wider
+histories and insufficient VRAM use host attention. Expert weights stay mapped and are decoded on demand.
 Plan for host memory and data transfers even when using GPU projections. There is no tensor parallel,
 layer split, graph capture or continuous batching for this decoder. Long contexts allocate K/V pages as needed.
 The advertised 1048576-token limit is the checkpoint setting. At three passes the eight full-attention visits alone
