@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.576
+
+- Added local CPU image input for Mistral 5 Nano and native reasoning effort controls.
+
 ## alpha.575
 
 - Protect image and video models from eviction during memory recovery or device resets while a generation or session still needs them.
