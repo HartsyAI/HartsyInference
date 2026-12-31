@@ -2,6 +2,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Moe;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Magi2;
@@ -18,6 +19,28 @@ namespace HartsyInference.Engine.Tests.Parity;
 
 public sealed class Magi2GenerationTests(ITestOutputHelper log)
 {
+    [Fact]
+    public void QueryTilesPreserveFullAttentionAndSinkMass()
+    {
+        using CpuBackend backend = new();
+        const int count = 13;
+        using Tensor q = new(new TensorShape(1, 64, count, 128), DType.F32);
+        using Tensor k = new(new TensorShape(1, 8, count, 128), DType.F32);
+        using Tensor v = new(k.Shape, DType.F32);
+        TorchCompatibleNoise.Stream noise = new(42);
+        noise.Fill(q.AsSpan<float>());
+        noise.Fill(k.AsSpan<float>());
+        noise.Fill(v.AsSpan<float>());
+        using Tensor rows = new(new TensorShape(count, 64 * 128), DType.F32);
+        using Tensor mass = new(new TensorShape(1, 64, count), DType.F32);
+        using Tensor tiled = new(rows.Shape, DType.F32);
+        using Tensor lse = new(mass.Shape, DType.F32);
+        Magi2Block.Attend(backend, rows, mass, q, k, v);
+        Magi2Block.Attend(backend, tiled, lse, q, k, v, queryLimit: 6);
+        Assert.True(rows.AsReadOnlySpan<float>().SequenceEqual(tiled.AsReadOnlySpan<float>()));
+        Assert.True(mass.AsReadOnlySpan<float>().SequenceEqual(lse.AsReadOnlySpan<float>()));
+    }
+
     [Fact]
     public void PacksVideoWithoutTouchingPaddingOrAudio()
     {
