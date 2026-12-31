@@ -95,9 +95,9 @@ internal sealed class Magi2RoutedHead
                 _layer.Forward(runner, projected, batch, _head, expert, cancel, reader, next == Experts ? -1 : next, residency?.Find(expert));
                 if (runner != backend)
                     runner.OffloadActivation(projected);
-                using Tensor destination = results.SliceRows(start, length);
-                backend.CastToF32(destination, projected);
-                backend.OffloadActivation(destination);
+                // Reuse the gather buffer. Scatter on the combine backend so every expert stays in one result bank.
+                backend.CastToF32(gathered, projected);
+                backend.ScatterRowsGeneric(results, gathered, start);
             }
             completed = true;
         }
