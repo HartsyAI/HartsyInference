@@ -1,3 +1,4 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Quant;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -50,7 +51,7 @@ internal sealed class Magi2Projection
     }
 
     /// <summary>Return caller-owned BF16 rows for a single group.</summary>
-    internal Tensor Read(int group = 0)
+    internal Tensor Read(int group = 0, IBackend? backend = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(group);
         ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(group, _groups);
@@ -59,6 +60,6 @@ internal sealed class Magi2Projection
             return _source.ReadCopy(_weight, row * _columns * sizeof(ushort), new TensorShape(_rows, _columns));
 
         using Tensor packed = _source.ReadCopy(_weight, row * (_columns / 2), new TensorShape(_rows, _columns / 2));
-        return Magi2ExpertMatrix.DecodeRows(_source, packed, row, _relative, _channel, _codebook);
+        return Magi2ExpertMatrix.DecodeRows(_source, packed, row, _relative, _channel, _codebook, backend);
     }
 }

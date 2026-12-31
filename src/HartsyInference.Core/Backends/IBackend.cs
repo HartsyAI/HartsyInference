@@ -5,6 +5,15 @@ namespace HartsyInference.Core.Backends;
 /// <summary>Backend interface all model code programs against (CPU SIMD, CUDA PTX/cuBLAS); operations are eager, returning when complete.</summary>
 public partial interface IBackend : IDisposable
 {
+    /// <summary>Whether packed asymmetric W4A8 rows can be expanded on this backend.</summary>
+    bool SupportsW4A8ConvRot => false;
+
+    /// <summary>Expand low-nibble-first I8 rows with 16 F32 levels, one unscaled E4M3 factor per 16 columns
+    /// and one F32 scale per row. Rotate 256-wide groups before scaling and rounding to nearest-even BF16.
+    /// Returns a caller-owned matrix on this backend. Check <see cref="SupportsW4A8ConvRot"/> first.</summary>
+    Tensor DecodeW4A8ConvRot(Tensor packed, Tensor relative, Tensor channel, Tensor codebook) =>
+        throw NotSupportedPrimitive(nameof(DecodeW4A8ConvRot));
+
     /// <summary>The device this backend targets.</summary>
     DeviceKind Device { get; }
 

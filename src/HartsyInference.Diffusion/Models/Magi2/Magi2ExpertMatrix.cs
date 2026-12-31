@@ -1,4 +1,5 @@
 using System.Text.Json;
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.Quant;
 using HartsyInference.ModelAssets.SafeTensors;
@@ -79,6 +80,8 @@ internal sealed class Magi2ExpertMatrix
         return _source.ReadCopy(_key, offset, _shape);
     }
 
+    internal bool Packed => _relative is not null;
+
     /// <summary>Return a caller-owned dense BF16 expert for reference execution.</summary>
     internal Tensor ReadBf16(int head, int expert)
     {
@@ -89,21 +92,27 @@ internal sealed class Magi2ExpertMatrix
             return Read(head, expert);
         }
 
-        int rows = checked((int)_shape[0]);
-        long row = ByteOffset(head, expert, rows);
         using Tensor packed = Read(head, expert);
-        return DecodeRows(_source, packed, row, _relative, _channel!, _codebook!);
+        return Decode(packed, head, expert, null);
+    }
+
+    internal Tensor Decode(Tensor packed, int head, int expert, IBackend? backend)
+    {
+        long row = ByteOffset(head, expert, _shape[0]);
+        return DecodeRows(_source, packed, row, _relative!, _channel!, _codebook!, backend);
     }
 
     /// <summary>Read companion scales for the same flattened rows as the packed codes.</summary>
     internal static Tensor DecodeRows(ShardedSafeTensorSet source, Tensor packed, long row,
-        string relativeKey, string channelKey, string codebookKey)
+        string relativeKey, string channelKey, string codebookKey, IBackend? backend)
     {
         int rows = checked((int)packed.Shape[0]);
         int groups = checked((int)packed.Shape[1] * 2 / ScaleGroup);
         using Tensor relative = source.ReadCopy(relativeKey, checked(row * groups), new TensorShape(rows, groups));
         using Tensor channel = source.ReadCopy(channelKey, checked(row * sizeof(float)), new TensorShape(rows));
         using Tensor codebook = source.ReadTensor(codebookKey);
+        if (backend is { SupportsW4A8ConvRot: true })
+            return backend.DecodeW4A8ConvRot(packed, relative, channel, codebook);
         return W4A8ConvRotCodec.DequantToBf16(packed, relative, channel, codebook, null,
             ScaleGroup, RotationGroup, roundToNearestEven: true);
     }
