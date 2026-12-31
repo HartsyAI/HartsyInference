@@ -30,11 +30,12 @@ public sealed partial class TextService
 
     // Only reclaim a replaceable cache when both decoders cannot coexist. Never count expected savings as free RAM.
     internal static bool CanReleaseMistral5(TextDeviceSlot slot, TextRequest request, MemoryPolicy policy,
-        HostMemoryReading room, long required) =>
+        HostMemoryReading room, long required, long retained = 0) =>
         slot.Lock.CurrentCount == 0 && !slot.HasLeases && !slot.KeepUntilUnload && slot.RetainedKvBytes == 0
         && slot.Scheduler is null && slot.SchedulerPool is null && request.AlwaysFreeMemory != false
         && policy.Retention != "keep" && policy.AllowFallback != false && FitsMistral5Budget(required, policy)
-        && room.LoadRoom(allowStorage: true).HasValue && !FitsMistral5Host(room, required, policy)
+        && room.LoadRoom(allowStorage: true).HasValue
+        && (!FitsMistral5Host(room, required, policy) || !FitsMistral5Budget(checked(required + retained), policy))
         && (room.TotalBytes is not long total || checked(required + (policy.RamReserveBytes ?? 0)) <= total);
 
     private void LoadMistral5(TextDeviceSlot slot, string deviceKey, string path, MemoryPolicy policy, TextRequest request, CancellationToken cancel)
@@ -55,7 +56,7 @@ public sealed partial class TextService
         }
         ImageData? image = Mistral5Image(request);
 
-        bool replaceWidened = false;
+        long retained = 0;
         if (KeepsLoadedModel(slot, path, hfDirectory: Directory.Exists(path)) && slot.HostReference is Mistral5TextModel loaded)
         {
             Mistral5VisionTower? vision = image is null ? null : loaded.VisionTower();
@@ -67,7 +68,9 @@ public sealed partial class TextService
             {
                 return;
             }
-            replaceWidened = image is not null && !loaded.MapsDenseProjections;
+            // Live free memory already excludes the resident decoder. The request's RAM limit does not.
+            if (image is not null && !loaded.MapsDenseProjections)
+                retained = checked(loaded.WorkingBytes - loaded.ScratchBytes);
         }
 
         IBackend backend = CreateBackendFor("cpu");
@@ -96,8 +99,10 @@ public sealed partial class TextService
                 Logs.Info($"[TextService] Mistral 5 preview will read mapped CPU projections with {required} working bytes.");
             }
             ValidateMistral5Budget(required, policy);
-            bool releaseFirst = replaceWidened && checkpoint.MapDenseProjections && CanReleaseMistral5(slot, request, policy, room, required)
-                && !DeploymentUses(deviceKey);
+            bool releaseFirst = retained > 0 && checkpoint.MapDenseProjections
+                && CanReleaseMistral5(slot, request, policy, room, required, retained) && !DeploymentUses(deviceKey);
+            if (!releaseFirst && retained > 0)
+                ValidateMistral5Budget(checked(required + retained), policy);
             if (releaseFirst)
             {
                 cancel.ThrowIfCancellationRequested();

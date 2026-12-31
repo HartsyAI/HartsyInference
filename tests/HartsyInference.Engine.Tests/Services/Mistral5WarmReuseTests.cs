@@ -34,6 +34,33 @@ public sealed class Mistral5WarmReuseTests
     }
 
     [Fact]
+    public void WarmReplacementCountsTheResidentDecoderAgainstTheCapButNotAgainstFreeMemory()
+    {
+        TextDeviceSlot slot = new();
+        TextRequest request = new() { Messages = [] };
+        MemoryPolicy policy = new() { RamLimit = "1024", RamReserve = "128" };
+        HostMemoryReading room = new(8192, 4096, 4096);
+        try
+        {
+            Assert.True(slot.Lock.Wait(0));
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy, room, 768, retained: 128));
+            Assert.True(TextService.CanReleaseMistral5(slot, request, policy, room, 768, retained: 129));
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy, room, 897, retained: 129));
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy with { RamLimit = null }, room, 768, retained: 129));
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy with { Retention = "keep" }, room, 768, retained: 129));
+            slot.EnterLease();
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy, room, 768, retained: 129));
+            slot.ExitLease();
+            slot.KeepUntilUnload = true;
+            Assert.False(TextService.CanReleaseMistral5(slot, request, policy, room, 768, retained: 129));
+        }
+        finally
+        {
+            slot.Lock.Dispose();
+        }
+    }
+
+    [Fact]
     public void MappedReplacementReclaimsOnlyAnIdleUnpinnedSlotWhenBothModelsCannotFit()
     {
         TextDeviceSlot slot = new();
