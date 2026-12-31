@@ -202,9 +202,14 @@ Use `--set numerics.ditF16=false` to keep the original precision. That setting r
 2 s WAV byte for byte. Graph replay also matched the optimized 2 s WAV with graphs disabled.
 
 A separate 180 s budget run including model load took 62.2 s and stopped at 124.8 s of stereo audio.
-The original took 141.5 s and stopped at 120.32 s. Neither file had a silent second. The optimized file had
+The original took 141.5 s and stopped at 120.32 s. Neither had a full second of digital silence. The optimized file had
 22 full-scale samples versus six originally. Precision changes can alter later patches and stopping time.
-Listening quality and numerical parity with upstream remain unverified.
+The upstream eager BF16 run stopped at 85.44 s with the same 45 prompt tokens, seed 350021, settings
+and noise regenerated from the engine RNG before casting. The full-track loudness values were −15.51 LUFS
+for Python, −15.70 for the original and −15.72 for FP16. Over the shared 85 s, the original and FP16
+runs had long-term spectral cosine similarities of 0.986 and 0.978 to Python. Their one-second RMS
+envelope correlations were 0.385 and 0.183. The arrangements diverged. This single example checks
+signal integrity and similarity only. Listening quality equivalence remains unverified.
 
 On a Windows RTX 3060 with 12 GB, eight warm requests in one process alternated the two placement
 policies in order A A B B B A A B. The previous policy evicted all resident language weights on a
