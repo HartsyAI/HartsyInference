@@ -23,10 +23,24 @@ public static class FfmpegMuxer
         bool hasAudio = !string.IsNullOrEmpty(audioWavPath) && File.Exists(audioWavPath);
         if (hasAudio) args.AddRange(["-i", audioWavPath!]);
         args.AddRange(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18"]);
-        if (hasAudio) args.AddRange(["-c:a", "aac", "-b:a", "192k", "-af", "apad", "-shortest"]);
-        args.Add(outputPath);
         try
         {
+            if (hasAudio)
+            {
+                // With -shortest, AAC can keep a padded tail well past a short image sequence.
+                // Use the actual numbered input length, including clips whose soundtrack needs padding.
+                int frames = 0;
+                int start = File.Exists(Path.Combine(frameDir, "frame_0000.png")) ? 0 : 1;
+                while (File.Exists(Path.Combine(frameDir, FormattableString.Invariant($"frame_{start + frames:D4}.png"))))
+                {
+                    cancel.ThrowIfCancellationRequested();
+                    frames++;
+                }
+                if (frames == 0 || fps <= 0)
+                    throw new InvalidDataException("Muxing requires a numbered sequence and positive frame rate.");
+                args.AddRange(["-c:a", "aac", "-b:a", "192k", "-af", "apad", "-t", ((double)frames / fps).ToString("F9", CultureInfo.InvariantCulture)]);
+            }
+            args.Add(outputPath);
             string binary = ffmpegPath == "ffmpeg" ? FfmpegLocator.Resolve("ffmpeg") : ffmpegPath;
             await FfmpegProcess.RunAsync(binary, args, cancel).ConfigureAwait(false);
             Logs.Info($"Muxed {outputPath}{(hasAudio ? " (with audio)" : "")}");
