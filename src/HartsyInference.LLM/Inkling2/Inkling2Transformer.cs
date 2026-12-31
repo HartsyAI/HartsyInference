@@ -249,8 +249,7 @@ public sealed class Inkling2Transformer : IGenerationModel, ISequenceDraft
 
     public IEnumerable<Tensor> EnumerateWeights(bool includeRedundantSplits) => _weights.Values;
 
-    // Prioritize dense projections, then whole banks in the repeated core. Contiguous views let the backend upload
-    // one bank per allocation. Leave other experts on demand, including native banks that require conversion.
+    // Every token needs the dense matrices. Leave the rest of the device budget for experts selected repeatedly.
     internal void PreloadProjections()
     {
         IBackend backend = OutputBackend;
@@ -266,14 +265,6 @@ public sealed class Inkling2Transformer : IGenerationModel, ISequenceDraft
             budget -= bytes;
         }
         backend.PreloadWeights(dense);
-        for (int i = Config.CoreStart; i < Config.CoreEnd && Config.Passes > 1; i++)
-        {
-            IReadOnlyList<Tensor>[] groups = _layers[i].ExpertGroups;
-            if (groups.Any(g => g.Count == 0 || (g[0].DType.IsQuantized && !backend.SupportsResidentQuant(g[0])))) continue;
-            long bytes = groups.Sum(g => Tensor.ComputeByteSize(g[0].Shape, g[0].DType) * g.Count);
-            if (bytes > backend.FreeMemoryBytes() - headroom) break;
-            backend.PreloadWeightGroups(groups);
-        }
     }
 
     public long EstimateSequenceBytes(int contextTokens)

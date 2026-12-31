@@ -11,7 +11,6 @@ internal sealed class Inkling2Layer : IDisposable
     private readonly Inkling2Config _cfg;
     private readonly Inkling2Attention _attention;
     private readonly Inkling2Moe _moe;
-    internal IReadOnlyList<Tensor>[] ExpertGroups => _moe.ExpertGroups;
     private readonly Tensor? _attnQuery, _message;
     private readonly Tensor _qNorm, _kNorm, _vNorm, _ffnQuery, _ffnNorm, _ffnConv;
     private readonly Controller[] _controls = [];

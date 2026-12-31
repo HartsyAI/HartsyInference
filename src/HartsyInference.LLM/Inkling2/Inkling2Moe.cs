@@ -16,7 +16,6 @@ internal sealed class Inkling2Moe : IDisposable
     private readonly int _hidden;
     private readonly List<Tensor> _owned = [];
     private readonly CpuBackend _host = new();
-    internal IReadOnlyList<Tensor>[] ExpertGroups { get; }
 
     /// <summary>Borrows the row-major banks, router and selection bias of one physical layer.</summary>
     internal Inkling2Moe(int layer, Inkling2Config config, IReadOnlyDictionary<string, Tensor> weights)
@@ -46,7 +45,6 @@ internal sealed class Inkling2Moe : IDisposable
                 experts, checked(2 * inner), _hidden, _owned, _host);
             ExpertBank down = new(weights, hf ? native + "w2_weight" : prefix + ".ffn_down_exps", hf,
                 experts, _hidden, inner, _owned, _host);
-            ExpertGroups = [gateUp.Views, down.Views];
             _moe.LoadStreamedExperts(router, prefix, gateUp.Read, down.Read);
         }
         catch
@@ -85,7 +83,6 @@ internal sealed class Inkling2Moe : IDisposable
     {
         private readonly Tensor _flat;
         private readonly Tensor[] _views = [];
-        internal IReadOnlyList<Tensor> Views => _views;
         private readonly Tensor? _outerScale;
         private readonly QuantRecipe? _recipe;
         private readonly bool _interleaved;
