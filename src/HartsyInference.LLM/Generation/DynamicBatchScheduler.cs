@@ -152,6 +152,9 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     /// <summary>The queue can close before the loop finishes releasing its last active sequences.</summary>
     internal bool IsClosed => IsStopping || _closing || !IsLoopAlive;
 
+    /// <summary>Admission is suspended while an unload waits for active requests. A timeout can reopen it.</summary>
+    internal bool IsDraining => Volatile.Read(ref _draining) != 0;
+
     /// <summary>Starts an independent worker with the same model, admission limits and device gate after a loop failure.</summary>
     internal DynamicBatchScheduler CreateReplacement(out PagedKvPool? pool)
     {
@@ -217,7 +220,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     public Task<GenerationResult> SubmitAsync(GenerationRequest request, Action<int>? onToken, CancellationToken ct)
     {
         TaskCompletionSource<GenerationResult> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (Volatile.Read(ref _draining) != 0)
+        if (IsDraining)
         {
             tcs.SetException(new SchedulerStoppedException());
             return tcs.Task;
@@ -391,7 +394,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                     continue;
                 }
                 // Read after shutdown was requested, or while draining: failed, not admitted, since the loop is about to stop or take no more work.
-                if (_shutdown.IsCancellationRequested || Volatile.Read(ref _draining) != 0)
+                if (_shutdown.IsCancellationRequested || IsDraining)
                 {
                     Leave();
                     pending.Completion.TrySetException(new SchedulerStoppedException());
@@ -412,7 +415,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
         {
             // Shutdown stops admission. The waiters not yet admitted are failed by FailQueued in the loop's finally, not prefilled after shutdown began.
             if (_shutdown.IsCancellationRequested) return;
-            if (Volatile.Read(ref _draining) != 0) return;
+            if (IsDraining) return;
             PendingRequest? head;
             lock (_waitingGate) head = _waiting.Count > 0 ? _waiting.Peek() : null;
             if (head is null) return;
