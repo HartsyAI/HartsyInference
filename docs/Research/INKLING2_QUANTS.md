@@ -46,10 +46,13 @@ Read the GGUF v3 metadata and tensor descriptors, grouping type IDs by the suffi
 then read that many bytes and exclude `__metadata__`. This survey checks headers only.
 
 ```powershell
-dotnet test tests/HartsyInference.LLM.Tests -f net10.0 --filter "FullyQualifiedName~Inkling2MoeTests|FullyQualifiedName~Inkling2DsparkTests"
+dotnet test tests/HartsyInference.LLM.Tests -f net10.0 --filter "FullyQualifiedName~Inkling2MoeTests|FullyQualifiedName~Inkling2DsparkTests|FullyQualifiedName~Inkling2QuantFileTests"
 ```
 
 The nine synthetic CPU cases passed in an isolated net10.0 test build. They check mixed expert
 banks across the registered GGUF codecs, native scales and ordering, biased routing, and exact
 greedy draft IDs against a separate float64 NumPy calculation through rollback and replay.
-These checks leave full checkpoint generation and device-specific parity unmeasured.
+The file tests additionally load generated GGUF checkpoints for all 26 registered codecs and compare
+116 logits per codec with the same down projections widened to F32. They also check that replacing
+those weights with zeros changes the logits. See [the hardware checks](../Checklists/Parity/LLM.md#inkling-2-mini)
+for the published IQ4_NL checkpoint.

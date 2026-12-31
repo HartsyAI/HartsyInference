@@ -714,7 +714,7 @@ public static class ModelCatalog
             {
                 Id = "inkling-2-mini", Modality = txt, DisplayName = "Inkling 2 Mini (text and image)",
                 Architecture = "Inkling 2 looped MoE, 24 physical layers, 3 core passes, 8 of 128 experts, 1M context",
-                Status = vp, CliDrivable = true, HuggingFaceRepo = "thinkingmachines/Inkling-2-Mini",
+                Status = ok, CliDrivable = true, HuggingFaceRepo = "thinkingmachines/Inkling-2-Mini",
                 Assets = new ModelAsset[]
                 {
                     new() { Repo = "ggml-org/Inkling-2-Mini-GGUF", RepoPath = "Inkling-2-Mini-IQ4_NL.gguf",

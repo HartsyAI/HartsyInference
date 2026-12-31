@@ -186,7 +186,21 @@ Vulkan, batched requests and reads over 16,384 tokens.
 - For a full-dimension layout check, the CLI ran CPU prefill and one decode step with sparse, zero-filled
   tensor payloads behind the published IQ4_NL and native model headers. The native test set quantization
   denominators to one and included one RGB pixel. These runs check shape, loader and indexing compatibility.
-- Full published weights, GPU execution, long-context performance and a live SwarmUI session remain unverified.
+- The published IQ4_NL target and Q8_0 projector ran on a single RTX 3060 12 GiB. Against llama.cpp
+  b13876 (6ea86e841), two greedy runs matched all 27 arithmetic prompt IDs and all 33 completion IDs
+  through the final message boundary. Both answered `42` for 19 plus 23 and `Blue red` for two interleaved
+  images (160×120 blue, 120×120 red), with natural stops. Main reproduced the Jinja float and ChatML errors.
+  The baseline replay verifies the tokenizer. Its wall time cannot measure generation speed.
+- Nine HTTP cases covered a copy request with and without prompt lookup, streamed reasoning, decimal
+  effort, Chinese and Spanish answers, a single image, ordered images, a streamed tool call and the
+  tool result. The copy answers agreed, but completion lengths differed (101 and 109 tokens).
+- In an isolated SwarmUI 0.9.8.4 with LLMAssistant 2.0.0-alpha.2 and the .NET 8 build, the chat
+  WebSocket returned `HELLO` without reasoning when disabled, streamed reasoning and `221` for 17 × 13,
+  and answered `red, blue` for the two halves of an uploaded image.
+- `Inkling2QuantFileTests` checks packed down projections through GGUF loading, prefill and cached
+  decode against their F32 expansion for all 26 registered codecs. These are synthetic files. Other
+  publisher quants, full native weights, the optional DSpark checkpoint and the maximum context
+  have no full-scale generation evidence here.
   Set `HARTSY_INKLING2_WEIGHTS` to the full GGUF or native directory for the guarded CPU prefill and decode test.
 
 ## Nemotron Dory looped decoder
