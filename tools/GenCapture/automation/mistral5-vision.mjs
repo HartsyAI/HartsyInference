@@ -6,6 +6,7 @@ const model = 'c8683430934445e41983ceca13ed79dc3cf7a6609dee539b9b6fb51bdaf517ea'
 const pixels = Buffer.alloc(56 * 28 * 3);
 for (let p = 0; p < 56 * 28; p++) pixels[p * 3 + (p % 56 < 28 ? 0 : 2)] = 255;
 const input = hash(pixels);
+const settings = hash('{}');
 const refusal = 'Mistral 5 preview accepts text turns without images or tools.';
 const answer = 'Left: red. Right: blue.';
 const imageTokens = 76;
@@ -15,11 +16,12 @@ const ids = [13125, 1046];
 // Keep only the fixed observations in a receipt. In particular, do not forward arbitrary strings from a trace.
 export function visionTurns(bytes, read, config, d, values) {
   const g = config.generation;
-  requireValue(g.policy === 'mistral5-vision' && g.prompt === 'Left and right colors?'
+  requireValue(Object.keys(g).length === 14 && g.policy === 'mistral5-vision' && g.prompt === 'Left and right colors?'
     && JSON.stringify(g.promptIds) === '[1,2599,9056,1398,10188,1460]' && g.width === 56 && g.height === 28
     && g.threads === 2 && g.greedy === true && g.temperature === 0 && g.seed === 1 && g.effort === 50
     && g.textMaxTokens === 2 && g.maxTokens === 96 && g.ramGiB === 20 && g.reserveGiB === 2,
   'Nano text and image generation settings');
+  requireValue(config.settingsSha256 === settings && hash(read('settings.json')) === settings, 'Nano settings file');
   requireValue(config.modelSha256 === model && config.inputsSha256 === input && pixels.equals(read('input.rgb')),
     'Nano checkpoint and red-left blue-right RGB24 input');
   const {text, image} = JSON.parse(bytes);
@@ -54,6 +56,7 @@ export function visionTurns(bytes, read, config, d, values) {
 export function visionIdentity(arm, candidate) {
   const d = arm.direct;
   const e = d.events;
+  requireValue(arm.settingsSha256 === settings, 'Nano settings digest');
   requireValue(arm.backend === 'cpu' && arm.modelSha256 === model && arm.inputsSha256 === input
     && arm.generatedSha256 === hash(control) && arm.generatedBytes === Buffer.byteLength(control)
     && arm.outputSha256 !== arm.generatedSha256 && d.count === ids.length, 'Nano CPU scored control');

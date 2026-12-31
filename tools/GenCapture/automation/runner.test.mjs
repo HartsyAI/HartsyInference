@@ -17,7 +17,8 @@ function capture(t, policy, required, outputs, alter = () => {}, options = gener
   t.after(() => rmSync(root, {recursive: true}));
   const {backend = 'cuda:0', backendKind = 'cuda', device = 'GPU', peakVramBytes = 100,
     modelSha256: model = modelSha256, inputsSha256: inputs = inputsSha256} = defaults;
-  const config = {backend, device, settingsSha256: null, modelSha256: model, inputsSha256: inputs, generation: options};
+  const config = {backend, device, settingsSha256: defaults.settingsSha256 ?? null,
+    modelSha256: model, inputsSha256: inputs, generation: options};
   function write(n, commit) {
     const dir = path.join(root, String(n));
     mkdirSync(dir);
@@ -121,12 +122,12 @@ for (let pixelIndex = 0; pixelIndex < 56 * 28; pixelIndex++) {
 }
 
 // In-memory policy fixtures only. Generation evidence is captured by the separate runner.
-function nanoVision(t, alter, outputs = nanoVisionOutputs, input = nanoVisionInput) {
+function nanoVision(t, alter, outputs = nanoVisionOutputs, input = nanoVisionInput, options = nanoVisionGeneration) {
   return capture(t, 'mistral5-vision', 'vision.json', changed => ({
-    'input.rgb': Buffer.from(input), ...outputs(changed),
-  }), alter, nanoVisionGeneration, {
+    'input.rgb': Buffer.from(input), 'settings.json': {}, ...outputs(changed),
+  }), alter, options, {
     backend: 'cpu', backendKind: 'cpu', device: 'CPU', peakVramBytes: null,
-    modelSha256: nanoVisionModel, inputsSha256: hash(input),
+    modelSha256: nanoVisionModel, inputsSha256: hash(input), settingsSha256: hash('{}'),
   });
 }
 
@@ -146,6 +147,25 @@ function nanoVisionOutputs(changed) {
     },
   };
 }
+
+test('Mistral 5 rejects memory overrides even when all four runs agree', t => {
+  for (const extra of [{alwaysFreeMemory: false}, {retention: 'keep'}]) {
+    const options = {...nanoVisionGeneration, ...extra};
+    assert.throws(() => nanoVision(t, undefined, undefined, undefined, options), /Nano text and image generation settings/);
+  }
+});
+
+test('Mistral 5 binds the empty settings file to the capture and receipt', t => {
+  assert.throws(() => nanoVision(t, files => { delete files['settings.json']; }), /settings\.json/);
+  assert.throws(() => nanoVision(t, undefined, changed => ({
+    ...nanoVisionOutputs(changed), 'settings.json': {alwaysFreeMemory: false},
+  })), /Nano settings/);
+  const receipt = nanoVision(t);
+  for (const pair of receipt.pairs) {
+    pair.baseline.settingsSha256 = pair.candidate.settingsSha256 = hash('{"retention":"keep"}');
+  }
+  assert.throws(() => validateReceipt(receipt, pr), /Nano settings/);
+});
 
 test('Mistral 5 compares scored text, the exact main refusal and the mapped image reply', t => {
   const receipt = nanoVision(t);

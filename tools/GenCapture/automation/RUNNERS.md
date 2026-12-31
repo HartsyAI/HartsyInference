@@ -121,7 +121,10 @@ Retain the native tokenizer and parameter file hashes in the affected-path proof
 Write `input.rgb` as 56 × 28 interleaved RGB24, row-major, the first 28 columns pure red and
 the other 28 pure blue. Its SHA-256 is the manifest's `inputsSha256`. The checker
 constructs all 4,704 expected bytes independently. Include `input.rgb`,
-`events.json` and `vision.json` in the hashed run files. Use these generation options.
+`events.json`, `vision.json` and `settings.json` in the hashed run files.
+Use the same empty settings file as the runner, the two UTF-8 bytes `{}` with
+no trailing newline. Set `settingsSha256` to its digest in the configuration
+and manifest. Use exactly the following generation options on all four runs.
 
 ```json
 {
