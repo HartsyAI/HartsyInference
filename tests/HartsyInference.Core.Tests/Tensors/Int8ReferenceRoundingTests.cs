@@ -91,4 +91,32 @@ public sealed class Int8ReferenceRoundingTests
             Assert.Throws<ArgumentException>(() => Int8ConvRotCodec.DequantToBf16(weight, scale, convRotGroupSize: 2, referenceRounding: true));
         }
     }
+
+    [Theory]
+    [InlineData(256, true)]
+    [InlineData(512, false)]
+    [InlineData(2048, false)]
+    public void ScaleAfterRotationMatchesFloatButterflies(int columns, bool broadcast)
+    {
+        float[] scales = broadcast ? [0.03125f] : [0.1f, -0.13f, 0f, float.MaxValue, float.NaN, float.PositiveInfinity];
+        using Tensor levels = new(new TensorShape(6, columns), DType.I8);
+        using Tensor scale = new(new TensorShape(scales.Length), DType.F32);
+        scales.CopyTo(scale.AsSpan<float>());
+        Span<sbyte> values = levels.AsSpan<sbyte>();
+        new Random(42).NextBytes(levels.AsSpan<byte>());
+        values[..256].Fill(-128);
+        for (int i = 0; i < 256; i++)
+            values[columns + i] = (sbyte)(127 - i);
+        using Tensor result = Int8ConvRotCodec.DequantToBf16(levels, scale, 256, referenceRounding: false, scaleAfterRotation: true);
+        float[] row = new float[columns];
+        for (int r = 0; r < 6; r++)
+        {
+            for (int c = 0; c < columns; c++)
+                row[c] = values[r * columns + c];
+            Int8ConvRotCodec.ApplyRotationInPlace(row, 256);
+            float factor = scales[broadcast ? 0 : r];
+            for (int c = 0; c < columns; c++)
+                Assert.Equal(BFloat16Bits.FromFloat(row[c] * factor), result.AsReadOnlySpan<ushort>()[r * columns + c]);
+        }
+    }
 }
