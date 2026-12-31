@@ -37,10 +37,9 @@ internal static class Magi2Media
         {
             Wan22VaeDecoder decoder = new(computeDtype: VaePrecisionHelper.PreferredVaeDtype(backend)) { OffloadHistory = true };
             decoder.LoadWeights(wan.Weights);
-            Tensor[] weights = decoder.EnumerateWeights().ToArray();
             try
             {
-                backend.PreloadWeights(weights);
+                backend.PreloadWeights(decoder.EnumerateWeights());
                 foreach (Tensor group in decoder.DecodeStreaming(backend, video))
                 {
                     using (group)
@@ -53,6 +52,8 @@ internal static class Magi2Media
             }
             finally
             {
+                // CausalConv3d may replace its 5-D weight with temporal slices on the first forward.
+                Tensor[] weights = decoder.EnumerateWeights().ToArray();
                 backend.FreeWeights(weights);
                 foreach (Tensor weight in weights)
                     weight.Dispose();
