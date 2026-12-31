@@ -287,12 +287,8 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                     // eviction this round into ONE gated call so disposal never races concurrent GPU work
                     // from another gated caller (diffusion, another model's scheduler), same rationale as
                     // every other GPU-touching step here.
-                    await ReleaseThenCompleteAsync(evicted, static seq =>
-                    {
-                        if (seq.Failure is { } error) seq.Pending.Completion.TrySetException(error);
-                        else if (seq.Result is { } result) seq.Pending.Completion.TrySetResult(result);
-                        else seq.Pending.Completion.TrySetCanceled(seq.Pending.Ct);
-                    }).ConfigureAwait(false);
+                    await ReleaseThenCompleteAsync(evicted, Complete).ConfigureAwait(false);
+                    evicted.Clear();
                 }
                 if (feeders.Count == 0) continue;
 
@@ -310,7 +306,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                             seq.GraphSession.Dispose();
                             seq.GraphSession = null;
                         }
-                        RunDecodeRound(feeders);
+                        RunDecodeRound(feeders, evicted);
                     };
 
                 try
@@ -334,12 +330,18 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                     // design, but an ordinary C# exception from anywhere else in the decode path is not,
                     // and previously got the same silent-wedge treatment).
                     Logs.Error($"DynamicBatchScheduler: decode round failed for {feeders.Count} sequence(s), failing them and continuing", ex);
-                    foreach (ActiveSeq seq in feeders)
+                    foreach (ActiveSeq seq in feeders) seq.Failure = ex;
+                    evicted.AddRange(feeders);
+                }
+                if (evicted.Count > 0)
+                {
+                    foreach (ActiveSeq seq in evicted)
                     {
                         Retire(seq);
                         active.Remove(seq);
                     }
-                    await ReleaseThenCompleteAsync(feeders, seq => seq.Pending.Completion.TrySetException(ex)).ConfigureAwait(false);
+                    Volatile.Write(ref _activeCount, active.Count);
+                    await ReleaseThenCompleteAsync(evicted, Complete).ConfigureAwait(false);
                 }
             }
         }
@@ -352,6 +354,13 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
             if (active.Count > 0)
                 await ReleaseThenCompleteAsync(active, static seq => seq.Pending.Completion.TrySetException(new SchedulerStoppedException())).ConfigureAwait(false);
         }
+    }
+
+    private static void Complete(ActiveSeq seq)
+    {
+        if (seq.Failure is { } error) seq.Pending.Completion.TrySetException(error);
+        else if (seq.Result is { } result) seq.Pending.Completion.TrySetResult(result);
+        else seq.Pending.Completion.TrySetCanceled(seq.Pending.Ct);
     }
 
     private bool TryFinish(ActiveSeq seq)
@@ -754,8 +763,23 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
         return _graphModel!.CaptureDecodeGraph(cache, promptLen, firstToken, repetitionPenalty);
     }
 
-    private void RunDecodeRound(List<ActiveSeq> feeders)
+    private void RunDecodeRound(List<ActiveSeq> feeders, List<ActiveSeq> evicted)
     {
+        // No shared KV writes have begun. A failed token callback can still leave the batch safely.
+        for (int i = 0; i < feeders.Count; i++)
+        {
+            ActiveSeq seq = feeders[i];
+            seq.Generated.Add(seq.Next);
+            try { seq.Pending.OnToken?.Invoke(seq.Next); }
+            catch (Exception error)
+            {
+                seq.Failure = error;
+                evicted.Add(seq);
+                feeders.RemoveAt(i--);
+            }
+        }
+        if (feeders.Count == 0) return;
+
         using HartsyInference.Core.Backends.Attention.AttentionEvidenceContext evidence =
             HartsyInference.Core.Backends.Attention.AttentionEvidence.Context("scheduler.decode");
         HartsyInference.Core.Backends.Attention.AttentionEvidence.Observed(
@@ -769,8 +793,6 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
             ActiveSeq seq = feeders[b];
             tokens[b] = seq.Next;
             states[b] = seq.Cache;
-            seq.Generated.Add(seq.Next);
-            seq.Pending.OnToken?.Invoke(seq.Next);
         }
 
         using Tensor hidden = _model.DecodeBatch(tokens, states);

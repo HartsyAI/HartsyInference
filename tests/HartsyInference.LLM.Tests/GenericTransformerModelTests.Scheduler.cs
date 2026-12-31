@@ -61,6 +61,43 @@ public sealed partial class GenericTransformerModelTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task OnlySharedDecodeFailuresFaultTheEntireRound(bool failSharedRound)
+    {
+        using Fixture f = new(0xA5A5u);
+        StubTokenizer tokenizer = new();
+        GenerationRequest request = Req(Prompt(3, 0xA5A5u, f.Cfg.VocabSize), 16);
+        GenerationResult control = new TextGenerationPipeline(f.Adapter, tokenizer).Generate(request);
+        using PagedKvPool pool = new(f.Cfg.NumLayers, f.Cfg.NumKvHeads, f.Cfg.HeadDim, pageSize: 4, maxPages: 64);
+        using DynamicBatchScheduler scheduler = new(f.Adapter, tokenizer, pool);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(30));
+        CancellationToken ct = deadline.Token;
+        InvalidOperationException failure = new("decode error");
+        scheduler.TestFaultInjector = count => failSharedRound && count == 2 ? failure : null;
+        Task<GenerationResult>? joining = null;
+        Task<GenerationResult> first = scheduler.SubmitAsync(request, _ =>
+        {
+            // The joining callback runs first in the next round, before the original request's next token.
+            joining ??= scheduler.SubmitAsync(request, _ =>
+            {
+                if (!failSharedRound) throw failure;
+            }, ct);
+        }, ct);
+
+        if (failSharedRound)
+            Assert.Same(failure, await Record.ExceptionAsync(() => first.WaitAsync(ct)));
+        else
+            Assert.Equal(control.TokenIds, (await first.WaitAsync(ct)).TokenIds);
+        Assert.NotNull(joining);
+        Assert.Same(failure, await Record.ExceptionAsync(() => joining.WaitAsync(ct)));
+        Assert.True(scheduler.IsLoopAlive);
+        Assert.Equal(pool.MaxPages, pool.FreePageCount);
+        GenerationResult retry = await scheduler.SubmitAsync(request, null, ct).WaitAsync(ct);
+        Assert.Equal(control.TokenIds, retry.TokenIds);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task CancellationWhileWaitingForTheDeviceSkipsPrefill(bool stopWorker)
     {
         using Fixture f = new(0xA5A5u);
