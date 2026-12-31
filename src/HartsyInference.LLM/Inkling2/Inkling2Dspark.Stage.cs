@@ -46,8 +46,13 @@ public sealed partial class Inkling2Dspark
             _down = Get("ffn_down", c.Hidden, c.Inner);
             _sliding = c.Sliding[layer];
             Inkling2Config config = owner._target with { KvHeads = c.KvHeads, HeadDim = c.Dim, Window = c.Window };
-            _cache = new Inkling2Sequence.Visit(config, _sliding, config.MaxContext);
+            // A partially injected target chunk must never wrap onto the committed sliding window.
+            int chunk = owner._backend.Device.IsCuda ? Inkling2Transformer.CudaChunkSize : Inkling2Transformer.HostChunkSize;
+            _cache = new Inkling2Sequence.Visit(config, _sliding, config.MaxContext, chunk);
         }
+
+        internal void SavePrefix(Inkling2Sequence.PrefixBackup backup, int count) =>
+            _cache.SavePages(backup, _owner._length, count);
 
         internal void Inject(Tensor mix, Tensor cos, Tensor sin)
         {

@@ -168,15 +168,22 @@ public sealed class Inkling2ParityTests
         using Inkling2LanguageModel model = Inkling2LanguageModel.Load(Fixture("tiny.gguf"), backend);
         Inkling2Transformer decoder = model.Transformer;
         using ISequenceState state = decoder.CreateSequenceState(new SequenceStateOptions(160));
+        TestDraft draft = new();
+        ((Inkling2Sequence)state).Draft = draft;
         using Tensor head = decoder.Prefill(new PrefillChunk(Tokens, 0), state);
+        // Both full chunks reach the draft before the final token fails validation.
         int[] invalid = [.. new int[128], -1];
         Assert.Throws<ArgumentOutOfRangeException>(() => decoder.Prefill(new PrefillChunk(invalid, Tokens.Length), state));
         Assert.Equal(Tokens.Length, state.Length);
+        Assert.Equal(state.Length, draft.Length);
         using Tensor actual = decoder.Prefill(new PrefillChunk(new[] { 17 }, Tokens.Length), state);
         state.Reset();
         using Tensor expected = decoder.Prefill(new PrefillChunk(Tokens.Append(17).ToArray(), 0, LastRowOnly: true), state);
         for (int i = 0; i < model.Config.HiddenSize; i++)
             Assert.InRange(MathF.Abs(expected.AsReadOnlySpan<float>()[i] - actual.AsReadOnlySpan<float>()[i]), 0, 0.00005f);
+        // A successful multi-chunk continuation must keep the newly appended rows.
+        using Tensor accepted = decoder.Prefill(new PrefillChunk(invalid.AsMemory(0, 128), state.Length), state);
+        Assert.Equal(Tokens.Length + 1 + 128, draft.Length);
     }
 
     [Fact]
@@ -200,31 +207,37 @@ public sealed class Inkling2ParityTests
 
     private sealed class TestDraft : IInkling2Draft
     {
-        private int _length;
+        public int Length { get; private set; }
         public bool Disposed { get; private set; }
         public int Rewinds { get; private set; }
         public int BlockSize => 8;
         public int[] TargetLayers { get; } = [1, 5, 13, 16];
 
+        public void SavePrefix(Inkling2Sequence.PrefixBackup backup, int count)
+        {
+            int length = Length;
+            backup.OnRollback(() => Length = length);
+        }
+
         public void Append(ReadOnlySpan<Tensor> taps, int startPosition)
         {
             Assert.Equal(4, taps.Length);
-            Assert.Equal(_length, startPosition);
+            Assert.Equal(Length, startPosition);
             foreach (Tensor tap in taps)
             {
                 Assert.Equal(16, tap.Shape[1]);
                 Assert.Contains(tap.AsReadOnlySpan<float>().ToArray(), x => x != 0);
             }
-            _length += (int)taps[0].Shape[0];
+            Length += (int)taps[0].Shape[0];
         }
 
         public int[] Propose(int anchorToken, int maxDraft) => Enumerable.Repeat(25, maxDraft).ToArray();
 
         public void Truncate(int position)
         {
-            Assert.InRange(position, Math.Max(0, _length - 8), _length);
+            if (position != 0) Assert.InRange(position, Math.Max(0, Length - 8), Length);
             Rewinds++;
-            _length = position;
+            Length = position;
         }
 
         public void Dispose() => Disposed = true;

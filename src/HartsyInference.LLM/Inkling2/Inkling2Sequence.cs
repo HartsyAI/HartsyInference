@@ -62,6 +62,7 @@ internal sealed class Inkling2Sequence : ISequenceState, ISpeculativeDraftProvid
         try
         {
             foreach (Visit visit in _visits) visit.Save(backup, Length, count);
+            Draft?.SavePrefix(backup, count);
             return backup;
         }
         catch
@@ -105,6 +106,9 @@ internal sealed class Inkling2Sequence : ISequenceState, ISpeculativeDraftProvid
     internal sealed class PrefixBackup(Inkling2Sequence sequence, int originalLength) : IDisposable
     {
         private readonly List<(Tensor Saved, Tensor Destination)> _copies = [];
+        private Action? _rollback;
+
+        internal void OnRollback(Action restore) => _rollback += restore;
 
         internal void Save(Tensor source, Tensor destination)
         {
@@ -115,11 +119,13 @@ internal sealed class Inkling2Sequence : ISequenceState, ISpeculativeDraftProvid
 
         public void Dispose()
         {
+            bool restore = sequence.Length == originalLength;
             foreach ((Tensor saved, Tensor destination) in _copies)
             {
-                if (sequence.Length == originalLength) saved.AsReadOnlySpan<float>().CopyTo(destination.AsSpan<float>());
+                if (restore) saved.AsReadOnlySpan<float>().CopyTo(destination.AsSpan<float>());
                 saved.Dispose();
             }
+            if (restore) _rollback?.Invoke();
         }
     }
 
@@ -155,6 +161,11 @@ internal sealed class Inkling2Sequence : ISequenceState, ISpeculativeDraftProvid
             // A failed call may leave either convolution buffer active.
             backup.Save(_past, _past);
             backup.Save(_past, _next);
+            SavePages(backup, start, count);
+        }
+
+        internal void SavePages(PrefixBackup backup, int start, int count)
+        {
             if (start + count <= _limit) return;
             foreach (Tensor page in _pages) backup.Save(page, page);
         }

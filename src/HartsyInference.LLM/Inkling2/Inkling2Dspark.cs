@@ -70,6 +70,16 @@ public sealed partial class Inkling2Dspark : IInkling2Draft
     /// <summary>The anchor and all following mask positions.</summary>
     public int BlockSize => _cfg.Block;
 
+    // Each target chunk advances the draft before the whole continuation commits. A failed continuation
+    // can exceed the eight speculative rows retained by Truncate and overwrite the Markov context ring.
+    void IInkling2Draft.SavePrefix(Inkling2Sequence.PrefixBackup backup, int count)
+    {
+        foreach (Stage stage in _stages) stage.SavePrefix(backup, count);
+        backup.Save(_context, _context);
+        int length = _length, rollback = _rollback;
+        backup.OnRollback(() => (_length, _rollback) = (length, rollback));
+    }
+
     /// <summary>Injects target rows into the draft context and saves the Markov input for rollback.</summary>
     public void Append(ReadOnlySpan<Tensor> taps, int startPosition)
     {
