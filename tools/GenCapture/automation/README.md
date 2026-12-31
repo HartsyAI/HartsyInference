@@ -10,8 +10,8 @@ repeatable workload. Alternate baseline and candidate on the same device at leas
 Use `cli-exact` for identical CLI generations. The [direct runner policies](RUNNERS.md)
 also check expected state transitions and designated output changes against real references.
 This workflow has no tolerance override. For changed outputs or unrepresented endpoints
-(such as video or text without scores), keep the PR in draft until an endpoint-specific
-policy is approved and implemented. Define the
+(such as video or unscored text outside the mapped Qwen4 policies), keep the PR
+in draft until an endpoint-specific policy is approved and implemented. Define the
 expected result, independent reference, metrics and acceptance limits before testing. Retain evidence
 from the affected path. An unrelated exact generation cannot stand in for that comparison.
 

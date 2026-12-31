@@ -230,6 +230,36 @@ public abstract class ExpertCacheBase : IResidencyAwareExpertCache
         }
     }
 
+    /// <summary>Previously routed experts outside the device cache, hottest first. Null while leased or disposed.</summary>
+    internal IReadOnlyList<(ExpertKey Key, double Rank)>? IdleNonresidentRanks()
+    {
+        List<(ExpertKey Key, double Rank)> routed = [];
+        lock (_gate)
+        {
+            if (_disposed || _live.Count != 0) return null;
+            if (_residencyPolicy is not { } policy) return routed;
+            // AcquireResident records distinct routes including CPU misses. The upload counters do not.
+            foreach (ExpertBank bank in _banks.Values)
+            {
+                for (int i = 0; i < bank.Count; i++)
+                {
+                    ExpertKey key = bank.Key(i);
+                    if (_entries.ContainsKey(key)) continue;
+                    double rank = policy.RankOf(key);
+                    if (double.IsFinite(rank) && rank > policy.ZeroScoreRank) routed.Add((key, rank));
+                }
+            }
+        }
+        routed.Sort(static (a, b) =>
+        {
+            int order = b.Rank.CompareTo(a.Rank);
+            if (order == 0) order = a.Key.Bank.CompareTo(b.Key.Bank);
+            if (order == 0) order = a.Key.Layer.CompareTo(b.Key.Layer);
+            return order != 0 ? order : a.Key.Expert.CompareTo(b.Key.Expert);
+        });
+        return routed;
+    }
+
     /// <inheritdoc/>
     public ExpertLease AcquireResident(ReadOnlySpan<ExpertKey> keys, List<ExpertKey> misses)
     {
