@@ -18,6 +18,7 @@ public sealed class Inkling2Transformer : IGenerationModel, ISequenceDraft
     private readonly Inkling2Layer[] _layers;
     private readonly IReadOnlyDictionary<string, Tensor> _weights;
     private readonly Tensor _embed, _embedNorm, _head, _norm, _query;
+    private readonly IDisposable? _expertStaging;
     private int _disposed;
 
     internal Inkling2Transformer(Inkling2Config config, IReadOnlyDictionary<string, Tensor> weights, IBackend backend)
@@ -42,6 +43,13 @@ public sealed class Inkling2Transformer : IGenerationModel, ISequenceDraft
         try
         {
             for (int i = 0; i < _layers.Length; i++) _layers[i] = new Inkling2Layer(i, config, weights);
+            if (backend.Device.IsCuda && weights.ContainsKey("blk.0.ffn_gate_up_exps.weight"))
+            {
+                _expertStaging = backend.StageMappedExperts(weights
+                    .Where(static pair => pair.Key.EndsWith(".ffn_gate_up_exps.weight", StringComparison.Ordinal)
+                        || pair.Key.EndsWith(".ffn_down_exps.weight", StringComparison.Ordinal))
+                    .Select(static pair => pair.Value));
+            }
         }
         catch
         {
@@ -290,6 +298,13 @@ public sealed class Inkling2Transformer : IGenerationModel, ISequenceDraft
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        foreach (Inkling2Layer? layer in _layers) layer?.Dispose();
+        try
+        {
+            _expertStaging?.Dispose();
+        }
+        finally
+        {
+            foreach (Inkling2Layer? layer in _layers) layer?.Dispose();
+        }
     }
 }

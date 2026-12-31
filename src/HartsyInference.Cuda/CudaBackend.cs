@@ -351,6 +351,14 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
     public IStreamingWeightCache? StreamingCache => _streamingCache;
 
     /// <inheritdoc/>
+    public IDisposable? StageMappedExperts(IEnumerable<Tensor> banks)
+    {
+        ArgumentNullException.ThrowIfNull(banks);
+        using OpScope _op = EnterOp();
+        return CudaMappedExpertStaging.TryBegin(_transferState, banks);
+    }
+
+    /// <inheritdoc/>
     public IHostRowTransfer? HostRowTransfer => _hostRowTransfer;
 
     /// <summary>Opt-in: page-lock weight host sources before streaming uploads so async H2D overlaps compute. Defaults to <c>false</c>.</summary>
@@ -10200,6 +10208,7 @@ public sealed partial class CudaBackend : GpuBackendBase, IBackend
             // Synchronizing an actively capturing stream is illegal, so capture is aborted/purged above first.
             if (_stream is not null) Attempt("compute-stream drain", _stream.Synchronize);
             if (_uploadStream is not null) Attempt("upload-stream drain", _uploadStream.Synchronize);
+            if (state?.ExpertStaging is { } staging) Attempt("mapped expert staging", staging.Dispose);
 
             ulong argmaxScratch = _argmaxScratch;
             _argmaxScratch = 0;

@@ -184,8 +184,14 @@ public sealed class Inkling2LanguageModel : IDisposable
 
     public void Dispose()
     {
-        Transformer.Dispose();
-        Release();
+        try
+        {
+            Transformer.Dispose();
+        }
+        finally
+        {
+            Release();
+        }
     }
 
     private void Release()

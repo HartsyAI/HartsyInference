@@ -101,6 +101,10 @@ public partial interface IBackend
     /// <summary>Streaming cache overlapping weight uploads with compute; <c>null</c> means fall back to <see cref="PreloadWeights"/>.</summary>
     IStreamingWeightCache? StreamingCache => null;
 
+    /// <summary>Opts matrix views of the supplied mapped expert banks into pipelined host staging until disposal.</summary>
+    /// <remarks>The caller keeps the banks alive for the scope. A null scope leaves ordinary uploads in effect.</remarks>
+    IDisposable? StageMappedExperts(IEnumerable<Tensor> banks) => null;
+
     /// <summary>Copies between host memory and rows of a device tensor, page-locked and beside compute where the backend can; <c>null</c> means
     /// <see cref="BackendHostRowTransfer"/> serves them through ordinary ops.</summary>
     IHostRowTransfer? HostRowTransfer => null;
