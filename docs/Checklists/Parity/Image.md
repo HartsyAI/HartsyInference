@@ -12,14 +12,25 @@ Relative L2 errors below are measured against the corresponding unquantized Pyth
 
 | Transformer | Base | Mobile |
 |---|---:|---:|
-| Original widened to F32 | 1.34e-6 | 1.28e-6 |
+| Original widened to F32 | 1.36e-6 | 1.35e-6 |
 | Scaled E4M3 | 0.0494 | 0.0488 |
 | NVFP4 | 0.1477 | 0.1618 |
 | Q4_K_M with F16 outside attention and FFN | 0.1077 | 0.1060 |
 | Generic Q4_K_M before exclusions | 0.3263 | 0.3080 |
 
 A second forward packed two ordered references (the latent and its negation) on the same grid. Original
-Base and Mobile each measured 1.29e-6 relative L2 against the matching Python edit forward.
+Base measured 1.29e-6 and Mobile 1.33e-6 relative L2 against the matching Python edit forward.
+The original-weight rows were rerun after moving linear attention reductions to the backend.
+The quantized rows are from the initial implementation.
+
+To check guidance, set `DREAMLITE2_BASE` to the original Base transformer safetensors file and run
+`DreamLite2GuidanceTests` in HartsyInference.Diffusion.Tests. It compares the shared down path with
+independent predictions for text-only CFG and three-branch editing on a rectangular grid.
+
+Against the first CUDA implementation (25a8fb8e2), the same 512×512 apple prompt and seed below
+gave RGB SSIM 0.99984 Base and 0.99960 Mobile on an RTX 3060 (mean over 8×8 blocks and channels).
+Attention reduction order changed. The decoder clamp and sharing the guidance down path each
+preserved the corresponding RGB bytes in isolation.
 
 The CPU recipe widens packed weights on load. CUDA uses the backend's resident quantization policy.
 Some operations still use host buffers. Disk savings do not guarantee memory or speed savings.

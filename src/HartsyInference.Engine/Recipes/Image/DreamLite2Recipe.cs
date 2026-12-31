@@ -79,9 +79,17 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
                 && !tables.Contains(weight) && context.Backend.SupportsResidentQuant(weight), Name, DType.F32));
             foreach ((string key, Tensor weight) in weights)
             {
-                if (!weight.DType.IsQuantized && weight.QuantInfo is null)
-                    weights[key] = TensorCasts.EnsureF32(weight, owned);
+                if (weight.DType.IsQuantized || weight.QuantInfo is not null) continue;
+                Tensor dense = TensorCasts.EnsureF32(weight, owned);
+                // Keep a stable weight-cache key for each pointwise convolution.
+                if (dense.Shape.Rank == 4 && dense.Shape[2] == 1 && dense.Shape[3] == 1)
+                {
+                    dense = dense.Reshape(new TensorShape(dense.Shape[0], dense.Shape[1]));
+                    owned.Add(dense);
+                }
+                weights[key] = dense;
             }
+            Tensor[] constants = weights.Values.Where(t => t.Shape.Rank == 1).ToArray();
             DreamLite2Transformer model = new(context.Backend, weights);
             using FileStream stream = File.OpenRead(Path.Combine(root, "tokenizer", "tokenizer.json"));
             ILlmTokenizer tokenizer = HfTokenizerJson.LoadByteLevelBpe(stream);
@@ -90,7 +98,8 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
             Qwen35TextEncoder encoder = Qwen35TextEncoder.Load(Path.Combine(root, "text_encoder"), 300, Name, context.TextEncoderBackendOrDefault);
             owned.Add(encoder);
             if (encoder.HiddenSize != 1024) throw new InvalidDataException("DreamLite2 requires a 1024-wide Qwen3.5 encoder.");
-            return new Pipeline(context.TextEncoderBackendOrDefault, context.VaeBackendOrDefault, model, encoder, tokenizer, decoder, mobile, owned);
+            return new Pipeline(context.Backend, context.TextEncoderBackendOrDefault, context.VaeBackendOrDefault,
+                model, constants, encoder, tokenizer, decoder, mobile, owned);
         }
         catch
         {
@@ -116,7 +125,8 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
         owned.Clear();
     }
 
-    private sealed class Pipeline(IBackend textBackend, IBackend vaeBackend, DreamLite2Transformer model, Qwen35TextEncoder encoder,
+    private sealed class Pipeline(IBackend backend, IBackend textBackend, IBackend vaeBackend,
+        DreamLite2Transformer model, Tensor[] constants, Qwen35TextEncoder encoder,
         ILlmTokenizer tokenizer, TaesdDecoder decoder, bool mobile, List<IDisposable> owned) : IRecipePipeline
     {
         private const string Prefix = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, "
@@ -157,11 +167,14 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
                     references.Add(encoded);
                     foreach (ref float x in encoded.AsSpan<float>()) x *= 1.137f;
                 }
+                // Biases and norm scales fall below the automatic residency threshold.
+                backend.PreloadWeightGroups([constants]);
                 return Sample(request, settings, references, progress, cancel);
             }
             finally
             {
                 foreach (Tensor tensor in references) tensor.Dispose();
+                backend.FreeWeights(constants);
             }
         }
 
@@ -182,14 +195,8 @@ public sealed class DreamLite2Recipe : IArchitectureRecipe
             {
                 cancel.ThrowIfCancellationRequested();
                 float t = scheduler.Timesteps[step];
-                using Tensor prediction = model.Predict(latent, positive, t, cancel, references);
-                using Tensor? uncond = negative == null ? null
-                    : model.Predict(latent, negative, t, cancel, references, zeroReferences: edit);
-                using Tensor? imageOnly = edit && negative != null ? model.Predict(latent, negative, t, cancel, references) : null;
-                using Tensor? guided = uncond == null ? null : imageOnly == null
-                    ? CfgHelper.ApplyCfg(uncond, prediction, settings.CfgScale)
-                    : CfgHelper.ApplyDualCfg(prediction, imageOnly, uncond, 4, 1.5f);
-                scheduler.Step(latent, guided ?? prediction, latent, step);
+                using Tensor prediction = model.Predict(latent, positive, t, cancel, references, negative, settings.CfgScale);
+                scheduler.Step(latent, prediction, latent, step);
                 progress?.Report(new StepPreview { Step = step + 1, TotalSteps = settings.Steps });
             }
             foreach (ref float x in latent.AsSpan<float>()) x /= 1.137f;

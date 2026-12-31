@@ -1,15 +1,18 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Gating;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends.Norm;
+using HartsyInference.Core.Backends.Reduction;
 using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
+using HartsyInference.Diffusion.Utilities;
 
 namespace HartsyInference.Diffusion.Models.Denoisers;
 
-/// <summary>DreamLite2 U-DiT. Host F32 activations are token-major except at the latent boundaries.</summary>
+/// <summary>DreamLite2 U-DiT. F32 activations are token-major except at the latent boundaries.</summary>
 public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<string, Tensor> weights)
 {
     private const int Width = 1152, Channels = 384;
@@ -31,7 +34,7 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
 
     /// <summary>Predicts flow at a training timestep in [0,1000] for one NCHW latent.</summary>
     public Tensor Predict(Tensor latent, Tensor text, float timestep, CancellationToken cancel,
-        IReadOnlyList<Tensor>? references = null, bool zeroReferences = false)
+        IReadOnlyList<Tensor>? references = null, Tensor? negative = null, float cfgScale = 1f)
     {
         if (text.DType != DType.F32 || text.Shape.Rank != 2 || text.Shape[1] != Width)
             throw new ArgumentException("Expected projected F32 caption states.", nameof(text));
@@ -54,25 +57,39 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
             try
             {
                 int count = h * w / 16;
-                using Tensor? packed = references is { Count: > 0 }
-                    ? Pack(mid, references, film, h, w, zeroReferences, cancel) : null;
-                using Tensor cos = Matrix((int)(packed ?? mid).Shape[0], 32);
+                bool edit = references is { Count: > 0 };
+                using Tensor cos = Matrix(checked(count * (1 + (references?.Count ?? 0))), 32);
                 using Tensor sin = New(cos);
                 FillRotaryTables(cos, sin, w / 4, count);
-                for (int i = 0; i < 20; i++)
+
+                // All guidance branches share the target's down path and skips. Only the middle is mutated.
+                if (negative == null) return Branch(text, mid, false);
+                using Tensor scratch = New(mid);
+                using Tensor positive = Branch(text, scratch, false);
+                using Tensor? imageOnly = edit ? Branch(negative, scratch, false) : null;
+                using Tensor uncond = Branch(negative, mid, edit);
+                return imageOnly == null ? CfgHelper.ApplyCfg(uncond, positive, cfgScale)
+                    : CfgHelper.ApplyDualCfg(positive, imageOnly, uncond, 4, 1.5f);
+
+                Tensor Branch(Tensor caption, Tensor target, bool zeroReferences)
                 {
-                    cancel.ThrowIfCancellationRequested();
-                    string prefix = i < 2 ? $"full_attention_blocks_before.{i}" :
-                        i < 18 ? $"transformer_blocks.{i - 2}" : $"full_attention_blocks_after.{i - 18}";
-                    Block(packed ?? mid, text, modulation, prefix, cos, sin, i is >= 2 and < 18);
+                    using Tensor? packed = edit ? Pack(mid, references!, film, h, w, zeroReferences, cancel) : null;
+                    if (!edit && target != mid) backend.CopyInto(target, mid);
+                    for (int i = 0; i < 20; i++)
+                    {
+                        cancel.ThrowIfCancellationRequested();
+                        string prefix = i < 2 ? $"full_attention_blocks_before.{i}" :
+                            i < 18 ? $"transformer_blocks.{i - 2}" : $"full_attention_blocks_after.{i - 18}";
+                        Block(packed ?? target, caption, modulation, prefix, cos, sin, i is >= 2 and < 18);
+                    }
+                    if (packed != null) packed.AsSpan<float>()[..(count * Width)].CopyTo(target.AsSpan<float>());
+                    using Tensor up = Up(target, film, 1, h / 2, w / 2, inner);
+                    using Tensor high = Up(up, film, 0, h, w, outer);
+                    using Tensor prediction = Linear(high, "dl2_unpatch");
+                    Tensor result = New(latent);
+                    backend.Transpose2D(result, prediction, h * w, 32);
+                    return result;
                 }
-                if (packed != null) packed.AsSpan<float>()[..(count * Width)].CopyTo(mid.AsSpan<float>());
-                using Tensor up = Up(mid, film, 1, h / 2, w / 2, inner);
-                using Tensor high = Up(up, film, 0, h, w, outer);
-                using Tensor prediction = Linear(high, "dl2_unpatch");
-                Tensor result = New(latent);
-                backend.Transpose2D(result, prediction, h * w, 32);
-                return result;
             }
             finally { Release(inner); }
         }
@@ -295,29 +312,31 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
 
     private Tensor LinearAttention(Tensor query, Tensor key, Tensor value, Tensor cos, Tensor sin)
     {
-        Span<float> q = query.AsSpan<float>(), k = key.AsSpan<float>();
-        using Tensor sums = Matrix(1, Width);
-        Span<float> sum = sums.AsSpan<float>();
-        sum.Clear();
-        for (int i = 0; i < q.Length; i++)
-        {
-            q[i] = q[i] >= 0 ? q[i] + 1 : MathF.Exp(q[i]);
-            k[i] = k[i] >= 0 ? k[i] + 1 : MathF.Exp(k[i]);
-            sum[i % Width] += k[i];
-        }
-        // Only the numerator uses rotated features.
-        using Tensor divisor = Matrix((int)query.Shape[0], Width / 32);
-        Span<float> den = divisor.AsSpan<float>();
-        for (int i = 0; i < q.Length; i += 32)
-        {
-            float dot = 0;
-            for (int j = 0; j < 32; j++) dot += q[i + j] * sum[i % Width + j];
-            den[i / 32] = MathF.Max(dot, 1e-6f);
-        }
-        Rotate(query, cos, sin);
-        Rotate(key, cos, sin);
         const int heads = Width / 32;
         int tokens = (int)query.Shape[0];
+        backend.Elu(query, query, 1f);
+        backend.AddScalar(query, query, 1f);
+        backend.Elu(key, key, 1f);
+        backend.AddScalar(key, key, 1f);
+
+        // Each unrotated query head is normalized by its dot product with the sum of its keys.
+        using Tensor one = Matrix(1, 1);
+        backend.Fill(one, 1f);
+        using Tensor sums = Matrix(1, Width);
+        StridedView columns = new([Width, tokens], [1, Width]);
+        StridedView ones = new([Width, tokens], [0, 0]);
+        backend.SumProducts(sums, key, one, new SumProductsSpec(columns, ones, 1, ProductTerms.Dot));
+        using Tensor divisor = Matrix(tokens, heads);
+        StridedView rows = StridedView.Of([tokens, heads, 32]);
+        StridedView broadcast = new([tokens, heads, 32], [0, 32, 1]);
+        backend.SumProducts(divisor, query, sums, new SumProductsSpec(rows, broadcast, 2, ProductTerms.Dot));
+        backend.Clamp(divisor, divisor, 1e-6f, float.PositiveInfinity);
+        using Tensor inverse = New(divisor);
+        backend.Reciprocal(inverse, divisor);
+
+        // Only the numerator uses rotated features.
+        Rotate(query, cos, sin);
+        Rotate(key, cos, sin);
         using Tensor qHeads = new(new TensorShape(heads, tokens, 32), DType.F32);
         using Tensor kHeads = New(qHeads);
         using Tensor vHeads = New(qHeads);
@@ -332,8 +351,7 @@ public sealed class DreamLite2Transformer(IBackend backend, IReadOnlyDictionary<
         backend.BatchedMatMul(numerator, qHeads, kv);
         Tensor result = New(query);
         backend.Permute0213(result, numerator, heads, tokens, 32);
-        Span<float> y = result.AsSpan<float>();
-        for (int i = 0; i < y.Length; i++) y[i] /= den[i / 32];
+        backend.GroupScale(result, result, inverse, GroupScaleSpec.PerGroup(32, heads, GateFunction.Identity));
         return result;
     }
 }

@@ -192,12 +192,12 @@ public sealed unsafe class TaesdDecoder : IDisposable
                     continue;
                 }
                 using Tensor first = Conv(current, $"{i}.conv.0", 1, true);
-                ReluInPlace(first);
+                backend.Clamp(first, first, 0f, float.PositiveInfinity);
                 using Tensor second = Conv(first, $"{i}.conv.2", 1, true);
-                ReluInPlace(second);
+                backend.Clamp(second, second, 0f, float.PositiveInfinity);
                 using Tensor third = Conv(second, $"{i}.conv.4", 1, true);
                 backend.Add(current, current, third);
-                ReluInPlace(current);
+                backend.Clamp(current, current, 0f, float.PositiveInfinity);
             }
             return Conv(current, "14", 1, true);
         }
@@ -234,7 +234,7 @@ public sealed unsafe class TaesdDecoder : IDisposable
         backend.Conv2D(hidden, x, _convInW!, _convInB, 1, 1, 1, 1);
         x.Dispose();
         // [2] ReLU
-        ReluInPlace(hidden);
+        backend.Clamp(hidden, hidden, 0f, float.PositiveInfinity);
 
         // [3..5] three blocks at native res, [6] upsample, [7] post-upsample conv (no bias)
         for (int b = 0; b < 3; b++) hidden = ApplyBlock(backend, hidden, b);
@@ -259,7 +259,7 @@ public sealed unsafe class TaesdDecoder : IDisposable
         hidden.Dispose();
 
         // Decoder is trained against [0, 1] RGB targets — clamp residual overshoot for display.
-        ClampInPlace(rgb, 0f, 1f);
+        backend.Clamp(rgb, rgb, 0f, 1f);
         return rgb;
     }
 
@@ -272,12 +272,12 @@ public sealed unsafe class TaesdDecoder : IDisposable
         // conv.0 → ReLU
         Tensor c0 = new(shape, dtype);
         backend.Conv2D(c0, input, _blockConv0W[blockIdx], _blockConv0B[blockIdx], 1, 1, 1, 1);
-        ReluInPlace(c0);
+        backend.Clamp(c0, c0, 0f, float.PositiveInfinity);
         // conv.2 → ReLU
         Tensor c2 = new(shape, dtype);
         backend.Conv2D(c2, c0, _blockConv2W[blockIdx], _blockConv2B[blockIdx], 1, 1, 1, 1);
         c0.Dispose();
-        ReluInPlace(c2);
+        backend.Clamp(c2, c2, 0f, float.PositiveInfinity);
         // conv.4 (no activation; the post-skip "fuse" ReLU comes next)
         Tensor c4 = new(shape, dtype);
         backend.Conv2D(c4, c2, _blockConv4W[blockIdx], _blockConv4B[blockIdx], 1, 1, 1, 1);
@@ -288,7 +288,7 @@ public sealed unsafe class TaesdDecoder : IDisposable
         backend.Add(sum, c4, input);
         c4.Dispose();
         input.Dispose();
-        ReluInPlace(sum);
+        backend.Clamp(sum, sum, 0f, float.PositiveInfinity);
         return sum;
     }
 
@@ -340,30 +340,6 @@ public sealed unsafe class TaesdDecoder : IDisposable
         for (long i = 0; i < n; i++)
         {
             p[i] = MathF.Tanh(p[i] * (1.0f / 3.0f)) * 3.0f;
-        }
-    }
-
-    /// <summary>In-place ReLU: <c>x ← max(x, 0)</c>. Implemented as a scalar loop rather than going through the backend because (a) <see cref="IBackend"/> has no ReLU primitive (it has SiLU / GELU but TAESD uses ReLU), and (b) the tensors here are small enough that the device→host round-trip cost would dwarf the work itself for GPU backends.</summary>
-    private static void ReluInPlace(Tensor t)
-    {
-        float* p = (float*)t.DataPointer;
-        long n = t.ElementCount;
-        for (long i = 0; i < n; i++)
-        {
-            if (p[i] < 0f) p[i] = 0f;
-        }
-    }
-
-    /// <summary>In-place clamp to <c>[min, max]</c> — used after the final conv to pin RGB output into the displayable range, since the decoder has no terminal activation.</summary>
-    private static void ClampInPlace(Tensor t, float min, float max)
-    {
-        float* p = (float*)t.DataPointer;
-        long n = t.ElementCount;
-        for (long i = 0; i < n; i++)
-        {
-            float v = p[i];
-            if (v < min) v = min; else if (v > max) v = max;
-            p[i] = v;
         }
     }
 
