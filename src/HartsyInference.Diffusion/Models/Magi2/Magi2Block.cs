@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Gating;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Rope;
@@ -119,18 +120,17 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
         Prepare(k, Query, KvHeads, "k");
         Prepare(v, Query + Kv, KvHeads, null);
         using Tensor sinks = source.ReadTensor(_prefix + "attention.sinks");
-        using Tensor result = new(q.Shape, DType.F32);
+        using Tensor rows = new(new TensorShape(count, Query), DType.F32);
         // FlashAttention rounds its output before the sink takes softmax mass. Fusing the sink loses that BF16 boundary.
         using Tensor mass = new(new TensorShape(1, Heads, count), DType.F32);
-        backend.Attention(AttentionCall.FromFlashAttention(result, q, k, v, count, false, 0, 1f / MathF.Sqrt(Dim),
-            0, null, 0, null) with { Lse = mass });
-        RoundInPlace(backend, result);
+        Attend(backend, rows, mass, q, k, v);
+        RoundInPlace(backend, rows);
         backend.Scale(sinks, sinks, -1);
         backend.BroadcastAdd(mass, sinks, Heads, count);
         backend.Sigmoid(mass, mass);
-        backend.GroupScale(result, result, mass, GroupScaleSpec.PerRow());
-        using Tensor rows = new(new TensorShape(count, Query), DType.F32);
-        backend.Permute0213(rows, result, Heads, count, Dim);
+        using Tensor perHead = new(gates.Shape, DType.F32);
+        backend.Transpose2D(perHead, mass, Heads, count);
+        backend.GroupScale(rows, rows, perHead, GroupScaleSpec.PerGroup(Dim, Heads, GateFunction.Identity));
         RoundInPlace(backend, rows);
         backend.Sigmoid(gates, gates);
         backend.GroupScale(rows, rows, gates, GroupScaleSpec.PerGroup(Dim, Heads, GateFunction.Identity));
@@ -151,6 +151,31 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
                 return;
             }
             backend.Permute0213(target, part, count, heads, Dim);
+        }
+    }
+
+    /// <summary>Bound noncausal attention workspace by slicing queries only. Every row sees the full clip.</summary>
+    internal static void Attend(IBackend backend, Tensor rows, Tensor mass, Tensor q, Tensor k, Tensor v, int queryLimit = 4096)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(queryLimit);
+        int count = checked((int)q.Shape[2]);
+        float scale = 1f / MathF.Sqrt(Dim);
+        if (count <= queryLimit)
+        {
+            backend.Attention(AttentionCall.FromDecodeWithLengths(rows, q, k, v, [count], false, scale, mass));
+            return;
+        }
+
+        for (int start = 0; start < count; start += queryLimit)
+        {
+            int length = Math.Min(queryLimit, count - start);
+            using Tensor query = new(new TensorShape(1, Heads, length, Dim), DType.F32);
+            using Tensor output = new(new TensorShape(length, Query), DType.F32);
+            using Tensor lse = new(new TensorShape(1, Heads, length), DType.F32);
+            backend.CopyStrided(query, q, StridedCopySpec.Gather(StridedView.Of(q.Shape).Slice(2, start, length)));
+            backend.Attention(AttentionCall.FromDecodeWithLengths(output, query, k, v, [count], false, scale, lse));
+            backend.CopyStrided(rows, output, StridedCopySpec.Scatter(StridedView.Of(rows.Shape).Slice(0, start, length)));
+            backend.CopyStrided(mass, lse, StridedCopySpec.Scatter(StridedView.Of(mass.Shape).Slice(2, start, length)));
         }
     }
 

@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Security.Cryptography;
 using System.Text;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Denoisers.DiTBlocks;
@@ -11,7 +12,7 @@ using HartsyInference.ModelAssets.SafeTensors;
 namespace HartsyInference.Diffusion.Models.Magi2;
 
 /// <summary>Text-to-video and stereo audio sampling for the MAGI-2 W4A8 checkpoint at 25 fps.</summary>
-public static class Magi2Sampler
+internal static class Magi2Sampler
 {
     /// <summary>Video is decoded in groups of four after the first frame, with one repeated tail frame.</summary>
     public static (int Video, int Audio) Lengths(double seconds)
@@ -25,10 +26,10 @@ public static class Magi2Sampler
 
     /// <summary>Fill owned F32 [1,48,T,H,W] and [A,64] latent buffers. Inputs and checkpoint are borrowed.</summary>
     public static void Sample(IBackend host, ShardedSafeTensorSet source, Tensor text, Tensor video, Tensor audio,
-        long seed, int steps = 16, long hostExpertBytes = 0, CancellationToken cancel = default, Action<int>? progress = null)
+        long seed, int steps = 16, Magi2Residency? residency = null, CancellationToken cancel = default,
+        Action<int>? progress = null, bool prefetch = true, IBackend? transformerBackend = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(steps);
-        ArgumentOutOfRangeException.ThrowIfNegative(hostExpertBytes);
         if (video.DType != DType.F32 || video.Shape.Rank != 5 || video.Shape[0] != 1 || video.Shape[1] != 48 ||
             audio.DType != DType.F32 || audio.Shape.Rank != 2 || audio.Shape[1] != 64 ||
             text.DType != DType.F32 || text.Shape.Rank != 2 || text.Shape[1] != 5120)
@@ -60,30 +61,25 @@ public static class Magi2Sampler
         audioSchedule.SetTimesteps(steps);
         Noise(video, seed, "base_video");
         Noise(audio, seed, "base_audio");
-        using Magi2Residency? residency = hostExpertBytes > 0 ? new(host, hostExpertBytes) : null;
         Magi2Transformer transformer = new(source, packed: true, residency);
+        StridedView slots = VideoSlots(v);
         for (int step = 0; step < steps; step++)
         {
             cancel.ThrowIfCancellationRequested();
             DiTUtils.SinusoidalTimestepEmbedding(videoTime, vs.SigmaAt(step) * 1000, v, 64);
             DiTUtils.SinusoidalTimestepEmbedding(audioTime, audioSchedule.SigmaAt(step) * 1000, a, 64);
-            Span<float> input = rows.AsSpan<float>();
-            ReadOnlySpan<float> pixels = video.AsReadOnlySpan<float>();
-            for (int i = 0; i < v; i++)
-                for (int c = 0; c < 48; c++)
-                    input[i * 64 + c] = pixels[c * v + i];
-            audio.AsReadOnlySpan<float>().CopyTo(input[(v * 64)..]);
-            transformer.Forward(host, prediction, rows, text, coords, types, time, count, cancel, Magi2ExpertLayer.ReadAheadBytes);
-            ReadOnlySpan<float> predicted = prediction.AsReadOnlySpan<float>();
-            Span<float> delta = velocity.AsSpan<float>();
-            for (int i = 0; i < v; i++)
-                for (int c = 0; c < 48; c++)
-                    delta[c * v + i] = predicted[i * 64 + c];
+            host.CopyStrided(rows, video, StridedCopySpec.Scatter(slots));
+            audio.AsReadOnlySpan<float>().CopyTo(rows.AsSpan<float>()[(v * 64)..]);
+            transformer.Forward(transformerBackend ?? host, prediction, rows, text, coords, types, time, count, cancel, prefetch ? Magi2ExpertLayer.ReadAheadBytes : 0);
+            host.CopyStrided(velocity, prediction, StridedCopySpec.Gather(slots));
             vs.Step(video, velocity, video, step);
             audioSchedule.Step(audio, audioVelocity, audio, step);
             progress?.Invoke(step + 1);
         }
     }
+
+    // Channel-major video occupies the first 48 lanes of each 64-wide transformer row.
+    internal static StridedView VideoSlots(int tokens) => new([48, tokens], [1, 64]);
 
     private static void Noise(Tensor tensor, long seed, string stream)
     {
