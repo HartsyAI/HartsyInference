@@ -49,9 +49,7 @@ public sealed class SdxlPipeline : DiffusionPipelineBase
 
     /// <summary>Whether the user explicitly requires the UNet to stay resident through decode. A policy lever
     /// takes precedence over the request, run, host or settings-file value of vram.keepModels.</summary>
-    public static bool RequiresUnetRetention(VramPolicy policy) =>
-        VramLevers.KeepResident(policy)
-        && (policy.KeepResident == LeverState.On || KnobStore.SourceOf(EngineKnobs.KeepModels.Id) != "default");
+    public static bool RequiresUnetRetention(VramPolicy policy) => ResidentWeights.RequiresRetention(policy);
 
     /// <summary>Returns whether the UNet survives the phase transition and can skip its next preload.</summary>
     internal static bool PrepareDecode(IBackend backend, IBackend vaeBackend, IEnumerable<Tensor> unetWeights,
