@@ -38,9 +38,12 @@ internal sealed class Magi2ExpertLayer
         return new ExpertWeights(key, new(gate), new(down), new(up));
     }
 
+    internal Magi2ExpertRead GateRead(int head, int expert, IBackend runner) =>
+        new(_gateUp, head, expert, _gateUp.Packed && runner.SupportsW4A8ConvRot);
+
     /// <summary>Project a nonempty BF16 [tokens, head width] batch into a caller-owned BF16 output.</summary>
     internal void Forward(IBackend backend, Tensor output, Tensor input, int head, int expert, CancellationToken cancel = default,
-        TensorReadAhead<Magi2ExpertRead>? reader = null, int nextExpert = -1, ExpertWeights? cached = null)
+        TensorReadAhead<Magi2ExpertRead>? reader = null, Magi2ExpertRead? next = null, ExpertWeights? cached = null)
     {
         ArgumentNullException.ThrowIfNull(backend);
         ArgumentNullException.ThrowIfNull(input);
@@ -52,9 +55,8 @@ internal sealed class Magi2ExpertLayer
         cancel.ThrowIfCancellationRequested();
         int count = checked((int)input.Shape[0]);
         using Tensor hidden = new(new TensorShape(count, Magi2ExpertMatrix.Intermediate), DType.F32);
-        bool packed = _gateUp.Packed && backend.SupportsW4A8ConvRot;
-        Magi2ExpertRead gateRead = new(_gateUp, head, expert, packed);
-        Magi2ExpertRead downRead = new(_down, head, expert, packed);
+        Magi2ExpertRead gateRead = GateRead(head, expert, backend);
+        Magi2ExpertRead downRead = new(_down, head, expert, gateRead.Packed);
         using (Tensor? weights = cached is null ? gateRead.TakeOrLoad(reader, backend) : null)
         using (Tensor rows = new(input.Shape, DType.F32))
         {
@@ -66,8 +68,8 @@ internal sealed class Magi2ExpertLayer
 
         cancel.ThrowIfCancellationRequested();
         using Tensor? down = cached is null ? downRead.TakeOrLoad(reader, backend) : null;
-        if (nextExpert >= 0)
-            reader?.Start(new Magi2ExpertRead(_gateUp, head, nextExpert, packed));
+        if (next is { } request)
+            reader?.Start(request);
         using Tensor projected = new(output.Shape, DType.F32);
         backend.Linear(projected, hidden, cached?.W2.Weight ?? down!, null);
         backend.CastToBf16(output, projected);

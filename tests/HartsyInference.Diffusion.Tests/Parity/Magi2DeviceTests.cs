@@ -130,6 +130,19 @@ public sealed class Magi2DeviceTests(ITestOutputHelper log)
         Assert.Equal(0, fresh.Stats.HostRows);
         Assert.Equal(0, fresh.Cache.Stats.PinnedExperts);
         Assert.Equal(0, cold.Stats.PinnedExperts);
+
+        // Drop one token so uncached experts alternate between host and device reads across the threshold.
+        int count = 2 * repeats - 1;
+        using Tensor mixed = batch.SliceRows(0, count);
+        using Tensor targetMixed = referenceBatch.SliceRows(0, count);
+        using Tensor resultMixed = new(mixed.Shape, DType.BF16);
+        long streamed = fresh.Stats.StreamedRows;
+        head.Forward(cuda, resultMixed, mixed, reader: reader, residency: cold);
+        cuda.OffloadActivation(resultMixed);
+        using Tensor actualMixed = resultMixed.CastTo(DType.F32);
+        Magi2Parity.Check(log, "mixed read-ahead", actualMixed, targetMixed, 0.01, 0.025);
+        Assert.True(fresh.Stats.StreamedRows > streamed);
+        Assert.True(fresh.Stats.HostRows > 0);
         Assert.Equal(0, source.MappedShardCount);
     }
 }

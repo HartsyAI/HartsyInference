@@ -65,6 +65,7 @@ internal sealed class Magi2RoutedHead
             backend.OffloadActivation(ids);
             residency.Begin(_index, _head, _layer, ids.AsReadOnlySpan<int>());
         }
+        IBackend Runner(int expert) => residency?.Runner(expert, backend) ?? backend;
         bool completed = false;
         try
         {
@@ -82,17 +83,19 @@ internal sealed class Magi2RoutedHead
                 using Tensor batch = new(gathered.Shape, DType.BF16);
                 backend.CastToBf16(batch, gathered);
                 using Tensor projected = new(batch.Shape, DType.BF16);
-                int next = -1;
+                Magi2ExpertRead? pending = null;
                 if (reader is not null && residency?.Find(expert) is null)
                 {
-                    next = expert + 1;
+                    int next = expert + 1;
                     while (next < Experts && (starts[next] == starts[next + 1] || residency?.Find(next) is not null))
                         next++;
+                    if (next < Experts)
+                        pending = _layer.GateRead(_head, next, Runner(next));
                 }
-                IBackend runner = residency?.Runner(expert, backend) ?? backend;
+                IBackend runner = Runner(expert);
                 if (runner != backend)
                     backend.OffloadActivation(batch);
-                _layer.Forward(runner, projected, batch, _head, expert, cancel, reader, next == Experts ? -1 : next, residency?.Find(expert));
+                _layer.Forward(runner, projected, batch, _head, expert, cancel, reader, pending, residency?.Find(expert));
                 if (runner != backend)
                     runner.OffloadActivation(projected);
                 // Reuse the gather buffer. Scatter on the combine backend so every expert stays in one result bank.
