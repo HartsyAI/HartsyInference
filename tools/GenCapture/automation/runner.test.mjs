@@ -12,10 +12,10 @@ const pr = {state: 'open', base: {ref: 'main', sha: baseline}, head: {sha: candi
 const modelSha256 = hash('model'), inputsSha256 = hash('input');
 const generation = {width: 1, height: 1, replacementSha256: hash('new model'), samples: 16000, rateHz: 16000};
 
-function capture(t, policy, required, outputs, alter = () => {}) {
+function capture(t, policy, required, outputs, alter = () => {}, options = generation) {
   const root = mkdtempSync(path.join(tmpdir(), 'runner-replay-'));
   t.after(() => rmSync(root, {recursive: true}));
-  const config = {backend: 'cuda:0', device: 'GPU', settingsSha256: null, modelSha256, inputsSha256, generation};
+  const config = {backend: 'cuda:0', device: 'GPU', settingsSha256: null, modelSha256, inputsSha256, generation: options};
   function write(n, commit) {
     const dir = path.join(root, String(n));
     mkdirSync(dir);
@@ -106,6 +106,118 @@ test('text cancellation includes real decoded replies, every score, lease state 
   }), /differs/);
 });
 
+function mapped(t, policy, alter, cacheMb = 0) {
+  const trim = policy === 'qwen4-mapped-trim';
+  const options = {policy, architecture: 'qwen4exp', qwen4ExpertCacheMb: cacheMb, placement: 'auto',
+    context: 8192, greedy: true, temperature: 0, maxTokens: 12, seed: 42,
+    enableThinking: false, prefixReuse: true, expected: {cold: 'Paris', warm: 'Rome'}};
+  const windowBytes = 2 ** 30;
+  const route = {mode: 'Offload', devices: ['cuda:0'], context: 8192, storageBacked: true, cpuExperts: true,
+    hostExpertMissesOnly: true, windowBytes, expertBudgetBytes: cacheMb * 2 ** 20, hostBudgetBytes: 0,
+    residentBytes: cacheMb * 2 ** 19, pinnedBytes: 0, hostCopyCapBytes: 0, hostCopyBytes: 0,
+    gpuRows: cacheMb ? 4 : 0, streamedRows: 0};
+  return capture(t, policy, 'turns.json', changed => ({
+    'turns.json': {
+      cold: {text: 'Paris', rawText: null, decoded: 'Paris', stop: 'Stop', promptTokens: 56, cachedPromptTokens: 0,
+        completionTokens: 2, tokenIds: [12, 37]},
+      warm: {text: 'Rome', rawText: null, decoded: 'Rome', stop: 'Stop', promptTokens: 81, cachedPromptTokens: 40,
+        completionTokens: 1, tokenIds: [13]},
+    },
+    'events.json': {
+      revision: 'build+' + (changed ? candidate : baseline), os: trim ? 'windows' : 'linux', architecture: 'qwen4exp',
+      cold: {...route, cpuRows: 48, d2hSyncs: !trim && changed ? 42 : 98},
+      warm: {...route, cpuRows: 26, d2hSyncs: 38}, sameModel: true, sameOffload: true, samePrefix: true, naturalFits: true,
+      previewFits: !trim, previewHostBytes: trim ? windowBytes / 2 : windowBytes, claimBytes: trim ? windowBytes : 0,
+      previewTrims: 0, trims: trim ? [{scannedBytes: 2 * windowBytes, exitedBytes: windowBytes,
+        deferredBytes: changed ? windowBytes / 8 : 0, beforeBytes: windowBytes / 2, afterBytes: windowBytes,
+        eligibleExperts: 43}] : [],
+      unloaded: true, loadedAfter: 0, pendingHost: 0, pendingCommit: 0, pendingCuda: 0,
+    },
+  }), alter, options);
+}
+
+test('Qwen4 compares both retained token sequences, decoded text, natural stops and warm counters', t => {
+  const run = alter => mapped(t, 'qwen4-mapped-trim', alter);
+  const receipt = run(f => { f['events.json'].prompt = 'private prompt'; });
+  assert.doesNotMatch(JSON.stringify(receipt), /Paris|private prompt/);
+  assert.throws(() => run(f => { f['turns.json'].cold.tokenIds[1]++; }), /value 1 differs/);
+  assert.throws(() => run(f => { f['turns.json'].warm.tokenIds[0]++; }), /value 2 differs/);
+  assert.throws(() => run(f => { f['turns.json'].warm.tokenIds = []; }), /generated token IDs/);
+  assert.throws(() => run(f => { f['turns.json'].cold.text = 'other'; }), /generated and decoded/);
+  assert.throws(() => run(f => { f['turns.json'].warm.decoded = 'other'; }), /generated and decoded/);
+  assert.throws(() => run(f => {
+    Object.assign(f['turns.json'].cold, {rawText: 'other', decoded: 'other'});
+  }), /generated and decoded/);
+  assert.throws(() => run(f => { f['turns.json'].warm.decoded += ' '; }), /repeatable/);
+  assert.throws(() => run(f => { f['turns.json'].warm.stop = 'Length'; }), /natural stop/);
+  assert.throws(() => run(f => { f['turns.json'].warm.cachedPromptTokens = 0; }), /prefix reuse/);
+  assert.throws(() => run(f => { f['events.json'].warm.cpuRows++; }), /repeatable/);
+  for (const key of ['eventsSha256', 'events', 'warm', 'context', 'maxTokens']) {
+    const bad = structuredClone(receipt);
+    delete bad.pairs[0].candidate.direct[key];
+    assert.throws(() => validateReceipt(bad, pr), key);
+  }
+});
+
+test('both Qwen4 modes need a live host route, matching placement, measured resources and clean release', t => {
+  for (const policy of ['qwen4-mapped-trim', 'qwen4-host-gather']) {
+    const receipt = mapped(t, policy);
+    for (const key of ['peakRamBytes', 'peakVramBytes', 'wallMs']) {
+      const bad = structuredClone(receipt);
+      bad.pairs[0].baseline[key] = 0;
+      assert.throws(() => validateReceipt(bad, pr), /timing or peak memory/);
+    }
+    for (const field of ['revision', 'architecture', 'sameModel', 'sameOffload', 'samePrefix', 'naturalFits', 'previewTrims',
+      'unloaded', 'loadedAfter', 'pendingCuda', 'pendingCommit', 'pendingHost']) {
+      const bad = structuredClone(receipt);
+      delete bad.pairs[0].baseline.direct.events[field];
+      assert.throws(() => validateReceipt(bad, pr), field);
+    }
+    for (const change of [{mode: 'Cpu'}, {devices: ['cuda:1']}, {hostExpertMissesOnly: false}, {storageBacked: false},
+      {hostCopyCapBytes: 3}, {pinnedBytes: 1}, {residentBytes: 20}, {cpuRows: 0}, {streamedRows: 1}]) {
+      const bad = structuredClone(receipt);
+      Object.assign(bad.pairs[1].candidate.direct.events.warm, change);
+      assert.throws(() => validateReceipt(bad, pr), /mapped placement|host expert execution/);
+    }
+  }
+});
+
+test('only an explicitly budgeted mixed run can report both CPU and GPU rows', t => {
+  const receipt = mapped(t, 'qwen4-host-gather', undefined, 512);
+  for (const change of [{expertBudgetBytes: 0}, {residentBytes: 0}, {residentBytes: 2 ** 30}, {gpuRows: 0}]) {
+    const bad = structuredClone(receipt);
+    Object.assign(bad.pairs[1].candidate.direct.events.cold, change);
+    assert.throws(() => validateReceipt(bad, pr), /host expert execution/);
+  }
+  assert.throws(() => mapped(t, 'qwen4-host-gather', f => { f['events.json'].cold.gpuRows++; }), /host expert execution/);
+});
+
+test('Windows must measure pressure, working-set exits and candidate-only page deferral within bounds', t => {
+  const receipt = mapped(t, 'qwen4-mapped-trim');
+  for (const change of [{os: 'linux'}, {previewFits: true}, {claimBytes: 0}, {previewHostBytes: 2 ** 30}, {trims: []}]) {
+    const bad = structuredClone(receipt);
+    Object.assign(bad.pairs[1].candidate.direct.events, change);
+    assert.throws(() => validateReceipt(bad, pr), /pressure/);
+  }
+  for (const change of [{deferredBytes: 0}, {deferredBytes: 2 ** 31}, {eligibleExperts: 0},
+    {exitedBytes: 0}, {exitedBytes: 2 ** 31}, {scannedBytes: 9 * 2 ** 30}, {afterBytes: 0}]) {
+    const bad = structuredClone(receipt);
+    Object.assign(bad.pairs[1].candidate.direct.events.trims[0], change);
+    assert.throws(() => validateReceipt(bad, pr), /mapped/);
+  }
+  receipt.pairs[0].baseline.direct.events.trims[0].deferredBytes = 1;
+  assert.throws(() => validateReceipt(receipt, pr), /deferred pages/);
+});
+
+test('Linux must use the host path without trim and reduce readbacks in each pair', t => {
+  const run = alter => mapped(t, 'qwen4-host-gather', alter);
+  run();
+  assert.throws(() => run(f => { f['events.json'].trims.push({}); }), /unpressured/);
+  assert.throws(() => run(f => { f['events.json'].claimBytes++; }), /unpressured/);
+  assert.throws(() => run(f => { f['events.json'].cold.d2hSyncs = 98; }), /readbacks/);
+  assert.throws(() => run(f => { f['events.json'].warm.d2hSyncs++; }), /readbacks/);
+});
+
 test('timed words must be aligned, nonempty and within the source audio', t => {
   const transcript = () => ({'transcript.json': {Text: 'Hi', Words: [{Text: 'Hi', Start: 0, End: 0.5}], AlignmentError: null, Unaligned: []}});
   const run = outputs => capture(t, 'timed-transcript', 'transcript.json', outputs);
@@ -127,4 +239,33 @@ test('occupancy is a complete signed output volume, every logit must be finite a
   assert.throws(() => run(files => files['occupancy.f32'].writeFloatLE(0.25, 40)), /value 10/);
   voxels.fill(0);
   assert.throws(run, /signed/);
+});
+
+test('MAGI-2 binds both modalities, all frames, repeated tail and the independent prediction', t => {
+  const config = {width: 16, height: 16, frames: 6, fps: 25, rateHz: 44100, steps: 1, seed: 42};
+  const outputs = candidate => {
+    const rgb = Buffer.alloc(16 * 16 * 3 * 6, 10);
+    rgb[0] = 2;
+    const pcm = Buffer.alloc(10584 * 8);
+    pcm.writeFloatLE(0.2);
+    pcm.writeFloatLE(-0.1, 4);
+    const reference = Buffer.alloc(192 * 4);
+    reference.writeFloatLE(1, 64 * 4);
+    reference.writeFloatLE(1, 128 * 4);
+    const prediction = Buffer.from(reference);
+    if (candidate) prediction.writeFloatLE(1.01, 64 * 4);
+    return {'frames.rgb': rgb, 'stereo.f32': pcm, 'pytorch.f32': reference, 'prediction.f32': prediction};
+  };
+  const run = (alter, policy = 'magi2-reference') => capture(t, policy, 'frames.rgb', outputs, alter, config);
+  run();
+  run(undefined, 'magi2-av');
+  assert.throws(() => run(f => { f['frames.rgb'][777]++; }), /differs/);
+  assert.throws(() => run(f => { f['frames.rgb'][4607]++; }), /tail/);
+  assert.throws(() => run(f => f['stereo.f32'].writeFloatLE(0.3), 'magi2-av'), /repeatable/);
+  assert.throws(() => run(f => f['stereo.f32'].writeFloatLE(NaN, 4)), /stereo/);
+  assert.throws(() => run(f => { f['stereo.f32'] = f['stereo.f32'].subarray(8); }), /duration/);
+  for (const row of [64, 128])
+    assert.throws(() => run(f => f['prediction.f32'].writeFloatLE(1.1, row * 4)), /PyTorch/);
+  assert.throws(() => run(f => f['prediction.f32'].writeFloatLE(1.02, 64 * 4)), /repeatable/);
+  assert.throws(() => run(f => f['prediction.f32'].writeFloatLE(0.1, 112 * 4)), /padding/);
 });

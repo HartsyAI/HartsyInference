@@ -12,6 +12,20 @@ namespace HartsyInference.Cli.Tests;
 public sealed class MemoryCliTests
 {
     [Fact]
+    public void ExpertLimitsDistinguishMappedReadsFromHostCopiesEvenWithAnEmptyDeviceCache()
+    {
+        TextPlacement placement = new(TextPlacementMode.Offload, true, ["cuda:0"], 0, 1, 2, "mapped")
+        {
+            StorageBacked = true, CpuExperts = true, ExpertHostBudgetBytes = 0,
+            HostRequiredBytes = 12, Qwen4MappedRun = (8, 3),
+        };
+        string line = MemoryPlanCommand.DescribeExpertBudget(placement);
+        Assert.Contains("0 B for host copies", line);
+        Assert.Contains("includes 8 B for mapped reads and scratch", line);
+        Assert.DoesNotContain("mapped reads", MemoryPlanCommand.DescribeExpertBudget(placement with { Qwen4MappedRun = null }));
+    }
+
+    [Fact]
     public void FxPreviewReadsTheLocalSelectorAndReportsSeparateForwardStorage()
     {
         MemoryPlanCommand.Settings preview = new() { Model = "deformer:deformer_s", ModelPath = "s.pt", Modality = Modality.Fx };

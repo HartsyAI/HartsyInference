@@ -91,6 +91,9 @@ across all arms and any required state transitions. It never opens a runner file
   IDs and every score. Main must prefill the canceled prompt and wait for release.
   The candidate must skip canceled prefill and return while the lease is held.
   Both must preserve the worker, retry successfully and return to full capacity.
+- [Mapped Qwen4](#mapped-qwen4) checks retained token IDs, both turns and the
+  affected memory behavior. Use `qwen4-mapped-trim` for Windows pressure and
+  `qwen4-host-gather` for Linux CUDA readbacks. Both require `turns.json`.
 - `timed-transcript` requires `transcript.json` containing a serialized
   `CohereAsrTranscript`. Set `samples` and `rateHz` for the input clip in the
   generation settings. Require full alignment and positive, ordered, nonoverlapping
@@ -102,3 +105,91 @@ across all arms and any required state transitions. It never opens a runner file
 If the baseline no longer exhibits the stated defect, the corresponding repair
 policy will fail. Repeat the investigation against current main. Do not substitute
 an unchanged workload or relabel an earlier capture.
+
+## Mapped Qwen4
+
+Run one cold and one follow-up request in each process on the same physical CUDA
+device. Keep both conversations, all shards, software versions and the device
+inventory with the evidence. In `config.json`, put the full request settings in
+`generation`. Include `policy`, `architecture`, `placement` set to `auto`, `context`, `maxTokens`, `seed`,
+`greedy` and `prefixReuse` set to true, zero `temperature` and `enableThinking`
+set to false. Set `expected.cold` and `expected.warm` to distinct independent
+answers before the first run. Set `qwen4ExpertCacheMb` explicitly. Zero runs all
+experts on CPU. A positive MiB budget requires both GPU and CPU rows and
+nonzero resident expert bytes within the budget on each turn.
+Review the references against the actual input. Hash both
+`turns.json` and `events.json` in the manifest. The [test fixture](runner.test.mjs)
+shows the complete shape.
+
+Write a `cold` and a `warm` object in `turns.json`. Preserve the untrimmed
+service `text`, `rawText` (explicit null when absent), `stop`, `promptTokens`,
+`cachedPromptTokens` and `completionTokens`. Each answer must stop naturally and
+match its reference after trimming exterior whitespace. The entire result file,
+including whitespace, must repeat byte for byte.
+
+The SSM service cannot supply scores or forced tokens. Under the idle slot lock
+after each turn, copy the retained text IDs from `Qwen4SsmModel`'s decode state.
+Verify the length equals the prompt plus completion count. Save just the
+generated suffix as `tokenIds` and its tokenizer decoding as `decoded`. Check
+the decoding, raw reply when present and visible text against the predeclared
+answer after trimming exterior whitespace. Never
+re-tokenize service text to reconstruct sampled IDs. Compare every credited
+warm prefix ID with the saved cold state before reporting `samePrefix`.
+
+Record the following in `events.json`.
+
+- Set `revision` from the tested assembly (full SHA or version plus SHA), `os`
+  from the host and `architecture` from GGUF metadata (`qwen4exp`). Verify
+  `sameModel`, `sameOffload` and `samePrefix` from retained state. Compare the
+  live objects by reference.
+- Record each loaded placement in `cold` and `warm`. The service must report
+  `Offload`, one matching device, the requested context, storage-backed CPU
+  experts, host-only misses and a positive mapped window. Record the plan's
+  expert budget and actual resident bytes, pins, host copy cap and bytes held.
+  No pins, expert host copies or host cache budget may remain. Use per-turn
+  deltas for `cpuRows`, `gpuRows`, `streamedRows` and `d2hSyncs`. Both turns
+  must actually run CPU experts with no streamed rows. The row counts,
+  cache sizes and usage counts must repeat across all captures.
+- Preview the follow-up before applying pressure (`naturalFits`) and again
+  under the test conditions (`previewFits`, net available `previewHostBytes`,
+  `claimBytes`). Neither preview may trim any pages (`previewTrims`).
+  Release the model and any claim. Verify `unloaded` and zero `loadedAfter`,
+  `pendingHost`, `pendingCommit` and `pendingCuda`.
+
+For `qwen4-mapped-trim` on Windows, use a bounded host reservation after cold
+generation to force a measured warm preview shortage. Check the refusal names
+host RAM. Record the admission scan and any second idle scan in `trims`, in
+order. Include the number of independently observed eligible nonresident
+experts, scanned and deferred bytes, working-set exits and net host room before
+and after the scan. Convert the engine's rounded IEC log fields to whole bytes.
+Require measured exits and sufficient room after the first scan. Main must
+report no deferral. The candidate must place eligible pages last within the
+mapped window and the original 8 GiB scan bound. Deferred bytes describe
+scan order. Working-set exits do not measure free RAM or physical disk reads.
+
+For `qwen4-host-gather` on Linux, use at least 16 cold prompt tokens to exercise
+bounded host gathers. Both previews must fit without claims or trims. Read
+the CUDA backend's device-to-host synchronization counter before and after each
+turn. For every pair the candidate must reduce cold readbacks and must not
+increase warm readbacks. Review the traces separately for latency and peak
+memory changes.
+
+## MAGI-2 video and audio
+
+Use `magi2-av` for matched text-to-video requests. Require `frames.rgb` (all RGB24 frames,
+including the repeated final frame) and hash `stereo.f32` (interleaved little-endian PCM).
+Set integer width, height, frames, fps (25), rateHz (44100), seed and steps in generation.
+Use complete groups of four after the two boundary frames, at least six frames total.
+Hash the complete model set, prompt and generation options. Compare every frame and both
+audio channels exactly across two alternating pairs on CUDA.
+
+For initial integration where main lacks the transformer, use `magi2-reference` with
+the same decoded checks on fixed real latents through both builds' shared Wan and Oobleck
+implementations. Retain the identical runner with any missing decoder adapters identified
+in the proof. In addition hash `pytorch.f32` and `prediction.f32`, each three rows of 64
+little-endian floats. The baseline replays the independent PyTorch prediction. The candidate
+runs the native transformer on the same inputs. Bind the checkpoint, trace generator, inputs
+and reference hashes before running. Require zero text and padding, per-modality relative L2
+at most 5% and maximum absolute error at most 0.25, and repeatable candidate predictions.
+Inspect the retained layer comparisons and real service output separately. This policy
+cannot establish end-to-end equivalence with upstream or replace subsequent service comparisons.

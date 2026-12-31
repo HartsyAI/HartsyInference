@@ -295,6 +295,10 @@ public sealed record TextPlacement(TextPlacementMode Mode, bool Feasible, IReadO
     /// <summary>Incremental demand for the on-demand GGUF route, excluding already loaded conversion buffers.</summary>
     internal (long Window, long Commit)? Qwen4MappedRun { get; init; }
 
+    /// <summary>Host allowance for mapped reads and execution scratch already included in the forecast.
+    /// The OS determines how much file data stays resident.</summary>
+    public long? MappedRunHostBytes => Qwen4MappedRun?.Window;
+
     /// <summary>Per-token scratch allowance from the same header as the loaded hybrid weights.</summary>
     internal long HybridPrefillBytesPerToken { get; init; }
 

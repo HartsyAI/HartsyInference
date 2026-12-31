@@ -1,19 +1,25 @@
+import {magiIdentity} from './magi2.mjs';
 // Pure policy checks shared between local replay and the review workflow. No user-defined predicates or thresholds.
 import {digest, matches, positive, requireValue} from './validation.mjs';
+import {mappedIdentity} from './mapped-qwen4.mjs';
 
 const policies = new Map([
+  ['magi2-reference', 'frames.rgb'],
+  ['magi2-av', 'frames.rgb'],
   ['image-repeat', 'control.rgb'],
   ['device-sweep', 'control.rgb'],
   ['lease-recovery', 'control.rgb'],
   ['checkpoint-replacement', 'original.rgb'],
   ['text-cancellation', 'reply.json'],
+  ['qwen4-mapped-trim', 'turns.json'],
+  ['qwen4-host-gather', 'turns.json'],
   ['timed-transcript', 'transcript.json'],
   ['occupancy-volume', 'occupancy.f32'],
 ]);
 
 export function runnerSummary(policy, count) {
-  const units = {'control.rgb': 'RGB values', 'original.rgb': 'RGB values', 'reply.json': 'scored tokens',
-    'transcript.json': 'aligned words', 'occupancy.f32': 'voxel logits'};
+  const units = {'frames.rgb': 'RGB bytes with matched stereo', 'control.rgb': 'RGB values', 'original.rgb': 'RGB values', 'reply.json': 'scored tokens',
+    'turns.json': 'cold and warm generated token IDs', 'transcript.json': 'aligned words', 'occupancy.f32': 'voxel logits'};
   const unit = units[policies.get(policy)];
   requireValue(unit && positive(count), 'direct generation comparison');
   return count + ' ' + unit + ', exact';
@@ -40,6 +46,7 @@ export function runnerIdentity(receipt, pair, name, builds, seen) {
   requireValue(pair.summary === runnerSummary(policy, d.count), 'runner count or summary');
   // Service runners have no shared CLI grammar. Use separate working directories and identical relative arguments.
   const identity = [d.runnerSha256, arm.commandSha256, d.count];
+  if (receipt.required === 'turns.json') return [...identity, ...mappedIdentity(arm, candidate ? pair.baseline.direct : null)];
   if (receipt.required === 'reply.json') {
     const e = d.events;
     requireValue(arm.generatedSha256 !== arm.outputSha256 && e?.callbacks === 0 && e.cancelled === true
@@ -50,6 +57,8 @@ export function runnerIdentity(receipt, pair, name, builds, seen) {
     return [...identity, e.promptTokens, e.pages];
   }
   requireValue(arm.outputSha256 === d.rawSha256 && arm.generatedSha256 === arm.outputSha256, 'raw generated endpoint');
+  if (receipt.required === 'frames.rgb')
+    return [...identity, ...magiIdentity(arm, candidate ? pair.baseline.direct : null, builds)];
   if (policy === 'occupancy-volume') {
     requireValue(d.count === 64 ** 3 && arm.generatedBytes === d.count * 4 && positive(d.occupied)
       && d.occupied < d.count && Number.isFinite(d.min) && Number.isFinite(d.max) && d.min < 0 && d.max > 0,
