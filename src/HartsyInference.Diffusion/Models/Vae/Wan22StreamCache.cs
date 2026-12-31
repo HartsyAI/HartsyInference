@@ -15,9 +15,18 @@ public sealed unsafe class Wan22StreamCache : IDisposable
     private readonly List<object?> _slots = new();
     private int _idx;
     private int _disposed;
+    private bool _last;
+
+    internal bool OffloadHistory { get; init; }
+
+    internal void NewFrame(bool last)
+    {
+        _last = last;
+        _idx = 0;
+    }
 
     /// <summary>Resets the slot index — call once before decoding each latent frame.</summary>
-    public void NewFrame() => _idx = 0;
+    public void NewFrame() => NewFrame(false);
 
     private int Next()
     {
@@ -30,16 +39,7 @@ public sealed unsafe class Wan22StreamCache : IDisposable
     public Tensor? StepConv(IBackend backend, Tensor convInput)
     {
         int idx = Next();
-        Tensor? prev = _slots[idx] as Tensor;
-        Tensor cacheX = Vae3dLayout.SliceFrames(backend, convInput, FramesOf(convInput) - Math.Min(CacheT, FramesOf(convInput)), Math.Min(CacheT, FramesOf(convInput)));
-        if (FramesOf(cacheX) < 2 && prev is not null)
-        {
-            Tensor merged = Vae3dLayout.PrependLastFrameOf(backend, prev, cacheX);
-            cacheX.Dispose();
-            cacheX = merged;
-        }
-        _slots[idx] = cacheX;   // prev (old slot) is returned to the caller, who disposes it after the conv
-        return prev;
+        return Update(backend, convInput, idx);
     }
 
     /// <summary>Downsample3d temporal <c>time_conv</c> (the ENCODE direction). Returns <c>skip:true</c> on the first
@@ -68,25 +68,40 @@ public sealed unsafe class Wan22StreamCache : IDisposable
             return (true, null);
         }
 
-        bool isRep = ReferenceEquals(slot, _repMarker);
-        int avail = Math.Min(CacheT, FramesOf(convInput));
-        Tensor cacheX = Vae3dLayout.SliceFrames(backend, convInput, FramesOf(convInput) - avail, avail);
-        if (FramesOf(cacheX) < 2 && !isRep)
+        return (false, Update(backend, convInput, idx));
+    }
+
+    private Tensor? Update(IBackend backend, Tensor input, int idx)
+    {
+        Tensor? previous = _slots[idx] as Tensor;
+        if (_last)
         {
-            Tensor merged = Vae3dLayout.PrependLastFrameOf(backend, (Tensor)slot, cacheX);
-            cacheX.Dispose();
-            cacheX = merged;
-        }
-        else if (FramesOf(cacheX) < 2 && isRep)
-        {
-            Tensor merged = Vae3dLayout.PrependZeroFrame(backend, cacheX);
-            cacheX.Dispose();
-            cacheX = merged;
+            _slots[idx] = null;
+            return previous;
         }
 
-        Tensor? convCache = isRep ? null : (Tensor)slot;
-        _slots[idx] = cacheX;
-        return (false, convCache);
+        int avail = Math.Min(CacheT, FramesOf(input));
+        Tensor history = Vae3dLayout.SliceFrames(backend, input, FramesOf(input) - avail, avail);
+        try
+        {
+            if (avail < CacheT && _slots[idx] is not null)
+            {
+                Tensor merged = previous is null
+                    ? Vae3dLayout.PrependZeroFrame(backend, history)
+                    : Vae3dLayout.PrependLastFrameOf(backend, previous, history);
+                history.Dispose();
+                history = merged;
+            }
+            if (OffloadHistory)
+                backend.OffloadActivation(history);
+            _slots[idx] = history;
+            return previous;
+        }
+        catch
+        {
+            history.Dispose();
+            throw;
+        }
     }
 
     private static int FramesOf(Tensor t) => (int)t.Shape[2];
