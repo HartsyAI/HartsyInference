@@ -106,6 +106,64 @@ If the baseline no longer exhibits the stated defect, the corresponding repair
 policy will fail. Repeat the investigation against current main. Do not substitute
 an unchanged workload or relabel an earlier capture.
 
+## Native Mistral 5 Nano image handoff
+
+Use `mistral5-vision` with required output `vision.json` for the initial CPU image
+implementation. The comparison requires two alternating pairs. Each run starts a
+fresh Engine, generates a scored text control and then submits an image to the
+same Engine without an intervening unload. The control must stay resident.
+The operator must inspect the actual results and the placement trace. The
+synthetic fixtures in `runner.test.mjs` exercise the checker only.
+
+Use the consolidated Nano checkpoint whose full-file SHA-256 is
+`c8683430934445e41983ceca13ed79dc3cf7a6609dee539b9b6fb51bdaf517ea`.
+Retain the native tokenizer and parameter file hashes in the affected-path proof.
+Write `input.rgb` as 56 × 28 interleaved RGB24, row-major, the first 28 columns pure red and
+the other 28 pure blue. Its SHA-256 is the manifest's `inputsSha256`. The checker
+constructs all 4,704 expected bytes independently. Include `input.rgb`,
+`events.json` and `vision.json` in the hashed run files. Use these generation options.
+
+```json
+{
+  "policy": "mistral5-vision",
+  "promptIds": [1, 2599, 9056, 1398, 10188, 1460],
+  "prompt": "Left and right colors?",
+  "width": 56, "height": 28, "threads": 2,
+  "temperature": 0, "greedy": true, "seed": 1, "effort": 50,
+  "maxTokens": 96, "textMaxTokens": 2, "ramGiB": 20, "reserveGiB": 2
+}
+```
+
+1. For the text turn use the raw IDs with a two-token limit and request scores.
+   Save `text` in `vision.json` with the result's `Text`, string `Stop`, `PromptTokens`,
+   `CachedPromptTokens`, `CompletionTokens` and full `TokenScores`. Require ` Paris.`
+   including the leading space, IDs 13125 and 1046, and the length stop.
+   Both greedy IDs, both top IDs and all log probabilities must match across runs.
+2. For the image turn use the chat prompt, effort 50 and the 96-token limit.
+   Image requests do not expose scores. The independent answer is determined
+   by the two halves of the input. Save `image` alongside `text`. On main its only
+   fields are `error` equal to `NotSupportedException` and `message` equal to
+   `Mistral 5 preview accepts text turns without images or tools.` On the candidate,
+   record the exact five fields `Text`, `Stop`, `PromptTokens`, `CachedPromptTokens`
+   and `CompletionTokens` from the successful result. Require `Left: red. Right: blue.`,
+   natural `Stop`, 23 uncached prompt tokens and the reference count of 76 completion
+   tokens. The count comes from the earlier trained Nano run of this fixture.
+   Exclude private reasoning. Leave retention and `AlwaysFreeMemory` unset. Allow at
+   least 45 minutes for the image turn on a two-worker CPU.
+3. Under the idle slot lock, observe the loaded decoder before and after the image
+   request. Compare host model object identity, since the slot itself is reused.
+   Record the 40-character build SHA as `revision` and the measured `sameEngine`,
+   `initial`, `after`, `sameDecoder` and `unloaded` in `events.json`. Both arms must
+   start with `widened`. Main retains that decoder after refusing the image.
+   The candidate replaces it with a `mapped` decoder. Check cleanup after the
+   final explicit unload. Record RAM, OS commit, peak process memory and separate
+   turn timings in the trace. A policy cap alone cannot demonstrate that the old
+   decoder had to be released before replacement. Verify that branch separately.
+
+The receipt compares the common text control and validates each arm's distinct
+image outcome. It does not authorize image edits, other models, GPU paths or
+general unscored text comparisons.
+
 ## Mapped Qwen4
 
 Run one cold and one follow-up request in each process on the same physical CUDA
