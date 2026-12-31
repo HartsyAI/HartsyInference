@@ -361,6 +361,28 @@ public sealed class HybridMemoryTests
     }
 
     [Fact]
+    public void EagerQ8RepricesHostCopiesAndKeepsProjectorAndConversionHeadroom()
+    {
+        HybridMemoryProfile dense = new(4 * GiB, 6 * GiB, 5 * GiB, 0, 8 * GiB, 0, 0, 0, 0, 0)
+        {
+            GraphEmbeddingBytes = 2 * GiB,
+            PackedGatherBytes = 2 * GiB,
+            ProjectorLoad = 4 * GiB,
+        };
+        TextPlacement Check(long ram) => TextPlacementProbe.PlanSnapshot(new(0, 0, 32, 0, 8192, 131072),
+            dense, [new("cuda:0", 12 * GiB)], TextPlacementMode.Auto, new(), ram, 48 * GiB, 4096);
+
+        TextPlacement eager = Check(5 * GiB);
+        Assert.True(eager.Feasible, eager.Reason);
+        HybridMemoryProfile adjusted = eager.Hybrid!.Value;
+        Assert.True(adjusted.EagerDecodeOnly);
+        Assert.Equal(3 * GiB, adjusted.Execution);
+        Assert.Equal(4 * GiB, adjusted.Conversion);
+        Assert.Equal(2 * GiB, adjusted.ProjectorLoad);
+        Assert.False(Check(4 * GiB).Feasible);
+    }
+
+    [Fact]
     public void GraphicsAllocationsCanExhaustCommitWhilePhysicalRamFits()
     {
         HybridMemoryProfile facts = new(8 * GiB, 2 * GiB, GiB, 0, 6 * GiB, 0, 0, 0, 0, 0);

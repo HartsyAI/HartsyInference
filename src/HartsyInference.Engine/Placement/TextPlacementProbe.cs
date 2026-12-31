@@ -555,6 +555,9 @@ public static class TextPlacementProbe
             {
                 DeviceWeights = checked(dense.DeviceWeights - dense.GraphEmbeddingBytes),
                 GraphEmbeddingBytes = 0,
+                Execution = checked(dense.Execution - dense.PackedGatherBytes),
+                Conversion = checked(dense.Conversion - dense.PackedGatherBytes),
+                ProjectorLoad = dense.ProjectorLoad == 0 ? 0 : checked(dense.ProjectorLoad - dense.PackedGatherBytes),
                 EagerDecodeOnly = true,
             };
             priced = half ? hybrid.Value.WithHalfKv(demand.ContextTokens) : hybrid;

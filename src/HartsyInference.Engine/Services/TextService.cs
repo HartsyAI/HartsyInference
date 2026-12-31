@@ -2765,7 +2765,8 @@ public sealed partial class TextService : ITextService, IDisposable
                         HostExpertMissesOnly = policy.ConstrainsVram || placement?.Qwen4MappedRun is not null,
                         ReadTablesOnDemand = placement?.Qwen4MappedRun is not null,
                     })
-                    : SsmLanguageModel.Load(path, architecture, dequantizeToF32: !backend.Capabilities.SupportsQuantized, backend: backend);
+                    : SsmLanguageModel.Load(path, architecture, !backend.Capabilities.SupportsQuantized, backend,
+                        packedGather: hybridPlan?.Hybrid is { EagerDecodeOnly: true, PackedGatherBytes: > 0 });
             }
             if (slot.SsmModel.Model is Qwen4SsmModel qwen4Model) Logs.Info($"[TextService] {qwen4Model.Trunk.DescribeContextReserve()}");
             if (hybridPlan is not null && !backend.Device.IsCpu && slot.SsmModel.Model is Qwen35Model trunk)

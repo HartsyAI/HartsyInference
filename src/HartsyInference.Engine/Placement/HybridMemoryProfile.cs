@@ -17,6 +17,9 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
     /// <summary>Additional packed or widened token table uploaded only for graph decode.</summary>
     internal long GraphEmbeddingBytes { get; init; }
 
+    /// <summary>Full host copy avoided by decoding block-aligned Q8 embedding rows on demand.</summary>
+    internal long PackedGatherBytes { get; init; }
+
     /// <summary>Keep the pipeline eager for the lifetime of a placement without the graph table.</summary>
     internal bool EagerDecodeOnly { get; init; }
 
@@ -249,7 +252,7 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
         checked
         {
             long mapped = 0, owned = 0, device = 0, experts = 0, scratch = 0, largestRead = 0;
-            long embedding = 0, graphEmbedding = 0, largestStack = 0;
+            long embedding = 0, graphEmbedding = 0, packedGather = 0, largestStack = 0;
             WeightCastProfile.Builder? casts = backend.SupportsQuantized && backend.Name.StartsWith("cuda", StringComparison.OrdinalIgnoreCase)
                 ? new(trunkLayers, fuse: false, grouped: true) : null;
             if (backend.Name.StartsWith("vulkan", StringComparison.OrdinalIgnoreCase))
@@ -303,6 +306,8 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                     {
                         owned += f32;
                         graphEmbedding = f32;
+                        if (type == DType.Q8_0 && d.Shape.Rank == 2 && d.Shape[0] % type.BlockElementCount == 0)
+                            packedGather = f32;
                     }
                     continue;
                 }
@@ -354,7 +359,12 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
             long hostState = recurrent * 2 + hostKv * context;
             return new HybridMemoryProfile(mapped, owned + Math.Max(scratch, largestRead), owned + hostState,
                 recurrent, device, experts, attentionKv, hostKv, layers.Values.DefaultIfEmpty().Max(), 0)
-                { LargestStack = largestStack, WeightCasts = casts?.Build(), GraphEmbeddingBytes = graphBytes };
+            {
+                LargestStack = largestStack,
+                WeightCasts = casts?.Build(),
+                GraphEmbeddingBytes = graphBytes,
+                PackedGatherBytes = packedGather,
+            };
         }
     }
 }
