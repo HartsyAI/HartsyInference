@@ -26,6 +26,8 @@ public sealed class Mistral5Checkpoint : IDisposable
     /// <summary>Keep eligible dense weights mapped instead of keeping widened copies resident.</summary>
     internal bool MapDenseProjections { get; set; }
 
+    internal bool UseExpertWindow => MapDenseProjections && Config.Blocks.Any(static block => block.UsesExperts);
+
     internal static bool Recognizes(string path)
     {
         bool directory = Directory.Exists(path);
@@ -97,6 +99,8 @@ public sealed class Mistral5Checkpoint : IDisposable
                     weights += location.ByteLength;
             }
 
+            if (UseExpertWindow)
+                weights += Mistral5ExpertWindow.RequiredBytes(Config);
             return weights + EstimateSequenceBytes(capacity) + EstimateScratchBytes(capacity, maxChunk);
         }
     }
