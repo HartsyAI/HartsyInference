@@ -1028,6 +1028,7 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         Inkling2LanguageModel model = Inkling2LanguageModel.Load(path, backend);
         slot.Inkling2 = model;
+        if (backend.Device.IsCuda) backend.PreloadWeights(model.Transformer.DenseProjections());
         slot.Pipeline = new TextGenerationPipeline(model.Transformer, model.Tokenizer, model.Template)
         {
             Admission = (prompt, generated) => (long)prompt + generated > model.Config.MaxContext
@@ -2752,13 +2753,17 @@ public sealed partial class TextService : ITextService, IDisposable
             if (!hybridPlan.Feasible) throw new HartsyInferenceException(hybridPlan.Reason);
             attempted = (hybridPlan.Mode == TextPlacementMode.Offload ? hybridPlan : null, false);
         }
-        ApplySingleDeviceCasts(slot, backend, request, placement);
         if (architecture0 == Inkling2Config.Architecture)
         {
             // Expert banks remain mapped. The generic dense model's all-F32 expansion estimate does not apply.
+            // Avoid filling a small card with duplicate widened copies of the first routed experts.
+            if (backend.Device.IsCuda && request.CacheWeightCasts is null && new FileInfo(path).Length > backend.GetVramInfo().Item1)
+                request = request with { CacheWeightCasts = false };
+            ApplySingleDeviceCasts(slot, backend, request, placement);
             LoadInkling2(slot, path, backend);
             return;
         }
+        ApplySingleDeviceCasts(slot, backend, request, placement);
         // A backend that cannot read quantized weights needs them dequantized on the way in. Asking the backend
         // what it supports rather than what class it is means Vulkan gets the right answer the moment it publishes
         // SupportsQuantized, instead of silently paying an F32 expansion forever because it is not CUDA.

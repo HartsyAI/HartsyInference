@@ -245,6 +245,10 @@ public sealed class Inkling2Transformer : IGenerationModel, ISequenceDraft
 
     public IEnumerable<Tensor> EnumerateWeights(bool includeRedundantSplits) => _weights.Values;
 
+    // Place the matrices every token uses before repeated routes compete for the same device memory.
+    internal IEnumerable<Tensor> DenseProjections() =>
+        _weights.Where(static entry => Inkling2LanguageModel.IsDeviceProjection(entry.Key)).Select(static entry => entry.Value);
+
     public long EstimateSequenceBytes(int contextTokens)
     {
         Inkling2Config c = Config;

@@ -124,12 +124,8 @@ public sealed class Inkling2LanguageModel : IDisposable
         {
             if (key == "token_embd.weight" || key.Contains("_exps.", StringComparison.Ordinal) ||
                 key.Contains(".mlp.experts.", StringComparison.Ordinal)) continue;
-            bool matrix = key == "output.weight" || key.Contains("_ctrl_", StringComparison.Ordinal) ||
-                key.EndsWith("_conv_proj.weight", StringComparison.Ordinal) ||
-                IsAttentionProjection(key);
-            if (matrix && tensor.DType.IsQuantized && backend.Capabilities.SupportsQuantized &&
-                (backend.Capabilities.QuantizedTypes?.Contains(tensor.DType) ?? GgufLanguageModel.KeepsQuantizedOnGpu(tensor.DType.Name)))
-                continue;
+            bool matrix = IsDeviceProjection(key);
+            if (matrix && tensor.DType.IsQuantized && backend.SupportsResidentQuant(tensor)) continue;
             if (matrix && !backend.Device.IsCpu && (tensor.DType == DType.BF16 || tensor.DType == DType.F16)) continue;
             Tensor wide = ProjectionOps.EnsureF32(tensor);
             if (ReferenceEquals(wide, tensor)) continue;
@@ -138,7 +134,9 @@ public sealed class Inkling2LanguageModel : IDisposable
         }
     }
 
-    private static bool IsAttentionProjection(string key) =>
+    internal static bool IsDeviceProjection(string key) =>
+        key == "output.weight" || key.Contains("_ctrl_", StringComparison.Ordinal) ||
+        key.EndsWith("_conv_proj.weight", StringComparison.Ordinal) || key.EndsWith(".ffn_gate_inp.weight", StringComparison.Ordinal) ||
         key.EndsWith(".attn_q.weight", StringComparison.Ordinal) || key.EndsWith(".attn_k.weight", StringComparison.Ordinal)
         || key.EndsWith(".attn_v.weight", StringComparison.Ordinal) || key.EndsWith(".attn_gate.weight", StringComparison.Ordinal)
         || key.EndsWith(".attn_output.weight", StringComparison.Ordinal) || key.EndsWith(".attn_rel.weight", StringComparison.Ordinal)
