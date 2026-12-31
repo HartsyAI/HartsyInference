@@ -327,6 +327,37 @@ public sealed class HybridMemoryTests
         HybridMemoryProfile profile = HybridMemoryProfile.Measure(tensors, caps, false, 0, 0, 0, 8192);
         Assert.Equal(2L * 256 * 256 * sizeof(float), profile.Execution);
         Assert.Equal(DType.Q4_K.ComputeByteCount(256 * 256) + 256 * 256 * sizeof(float), profile.DeviceWeights);
+        HybridMemoryProfile graph = HybridMemoryProfile.Measure(tensors, caps, false, 0, 0, 0, 8192, graph: true);
+        Assert.Equal(256L * 256 * sizeof(float), graph.GraphEmbeddingBytes);
+        Assert.Equal(profile.DeviceWeights + graph.GraphEmbeddingBytes, graph.DeviceWeights);
+        Assert.Equal(profile.Execution, graph.Execution);
+    }
+
+    [Fact]
+    public void DenseCudaKeepsWeightsAndReservesWhenOnlyTheGraphEmbeddingDoesNotFit()
+    {
+        HybridMemoryProfile dense = new(4 * GiB, 3 * GiB, 3 * GiB, 0, 8 * GiB, 0, 0, 0, 0, 0)
+        {
+            GraphEmbeddingBytes = 2 * GiB,
+        };
+        TextPlacement Check(long free, bool? graph = null, bool? fallback = null, long ram = 24 * GiB) =>
+            TextPlacementProbe.PlanSnapshot(new(0, 0, 32, 0, 8192, 131072), dense, [new("cuda:0", free)],
+                TextPlacementMode.Auto, new() { AllowFallback = fallback }, ram, 48 * GiB, 4096, graphDecode: graph);
+
+        TextPlacement full = Check(12 * GiB);
+        Assert.True(full.Feasible);
+        Assert.False(full.Hybrid!.Value.EagerDecodeOnly);
+        TextPlacement eager = Check(full.RequiredBytes - 1);
+        Assert.True(eager.Feasible, eager.Reason);
+        Assert.True(eager.Hybrid!.Value.EagerDecodeOnly);
+        Assert.Equal(6 * GiB, eager.Hybrid.Value.DeviceWeights);
+        Assert.Equal(full.RequiredBytes - 2 * GiB, eager.RequiredBytes);
+        Assert.True(Check(eager.RequiredBytes).Feasible);
+        Assert.False(Check(eager.RequiredBytes - 1).Feasible);
+        Assert.False(Check(eager.RequiredBytes, graph: true).Feasible);
+        Assert.False(Check(eager.RequiredBytes, fallback: false).Feasible);
+        Assert.False(Check(eager.RequiredBytes, ram: GiB).Feasible);
+        Assert.True(Check(12 * GiB, graph: false).Hybrid!.Value.EagerDecodeOnly);
     }
 
     [Fact]

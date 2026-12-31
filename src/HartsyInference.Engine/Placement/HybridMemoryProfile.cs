@@ -14,6 +14,12 @@ namespace HartsyInference.Engine.Placement;
 internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion, long Execution, long Recurrent, long DeviceWeights,
     long Experts, long AttentionKvPerToken, long HostKvPerToken, long LargestExpertLayer, long TowerDevice)
 {
+    /// <summary>Additional packed or widened token table uploaded only for graph decode.</summary>
+    internal long GraphEmbeddingBytes { get; init; }
+
+    /// <summary>Keep the pipeline eager for the lifetime of a placement without the graph table.</summary>
+    internal bool EagerDecodeOnly { get; init; }
+
     /// <summary>The loader first reserves an empty cache, then grows a live cache by copying to a larger allocation.</summary>
     internal static (long Initial, long Capacity, long CopyPeak) CacheRows(int built, long limit, int prompt, int reply)
     {
@@ -342,12 +348,13 @@ internal readonly record struct HybridMemoryProfile(long Mapped, long Conversion
                 if (!packedEmbedding || embeddingScale) casts?.Add("token_embd.weight", embeddingType, embeddingElements);
                 device += embedding;
             }
-            if (backend.SupportsQuantized && graph && experts == 0
-                && (separateHead || graphEmbedding != embedding)) device += graphEmbedding;
+            long graphBytes = backend.SupportsQuantized && graph && experts == 0
+                && (separateHead || graphEmbedding != embedding) ? graphEmbedding : 0;
+            device += graphBytes;
             long hostState = recurrent * 2 + hostKv * context;
             return new HybridMemoryProfile(mapped, owned + Math.Max(scratch, largestRead), owned + hostState,
                 recurrent, device, experts, attentionKv, hostKv, layers.Values.DefaultIfEmpty().Max(), 0)
-                { LargestStack = largestStack, WeightCasts = casts?.Build() };
+                { LargestStack = largestStack, WeightCasts = casts?.Build(), GraphEmbeddingBytes = graphBytes };
         }
     }
 }

@@ -353,7 +353,7 @@ public static class TextPlacementProbe
             TextPlacement result = runWindow > 0
                 ? PlanMappedOffload(demand, devices[0], policy, host, commit, checked(expandedHost + extraCommit), prompt)
                 : PlanSnapshot(demand, profile, specialized ? [devices[0]] : devices, mode, policy, host, commit, prompt,
-                    hostCopyMb, request?.CacheWeightCasts, expandedHost, supportsF16, preference);
+                    hostCopyMb, request?.CacheWeightCasts, expandedHost, supportsF16, preference, request?.GraphDecode);
             result = result with { AssumedContext = assumed, PromptTokens = assumed ? null : prompt, MaxNewTokens = reply, Transformer = transformer };
             if (hybrid) return result;
             if (specialized) result = Qwen4StagePlacement.Select(probe, demand, devices, policy, mode, result);
@@ -538,13 +538,30 @@ public static class TextPlacementProbe
     /// <summary>Applies host and device caps to the same demand consumed by the loader.</summary>
     internal static TextPlacement PlanSnapshot(TextPlacementDemand demand, HybridMemoryProfile? hybrid,
         IReadOnlyList<TextPlacementDevice> devices, TextPlacementMode mode, MemoryPolicy policy, long? host, long? commit, int prompt, long hostCopyMb = -1,
-        bool? cacheWeightCasts = null, long expandedHost = 0, bool supportsF16KvCache = false, bool? kvF16Preference = null)
+        bool? cacheWeightCasts = null, long expandedHost = 0, bool supportsF16KvCache = false, bool? kvF16Preference = null,
+        bool? graphDecode = null)
     {
         bool half = hybrid.HasValue && devices.Count == 1 && devices[0].Device.StartsWith("cuda:", StringComparison.Ordinal)
             && Qwen35Model.UseF16KvCache(supportsF16KvCache, prompt, Qwen35Model.MaxAttnSeqLen, kvF16Preference);
         HybridMemoryProfile? priced = half ? hybrid?.WithHalfKv(demand.ContextTokens) : hybrid;
         TextPlacement plan = SelectSnapshot(demand, priced, devices, mode, policy, host, commit, prompt, hostCopyMb,
             cacheWeightCasts, expandedHost);
+        // An eager dense decoder gathers embeddings on the host. Reprice every phase before falling back to CPU.
+        if (hybrid is { GraphEmbeddingBytes: > 0, Experts: 0 } dense && devices.Count == 1
+            && devices[0].Device.StartsWith("cuda:", StringComparison.Ordinal) && mode is TextPlacementMode.Auto or TextPlacementMode.Gpu
+            && (graphDecode == false || (!plan.Feasible && graphDecode is null && policy.AllowFallback != false)))
+        {
+            hybrid = dense with
+            {
+                DeviceWeights = checked(dense.DeviceWeights - dense.GraphEmbeddingBytes),
+                GraphEmbeddingBytes = 0,
+                EagerDecodeOnly = true,
+            };
+            priced = half ? hybrid.Value.WithHalfKv(demand.ContextTokens) : hybrid;
+            plan = SelectSnapshot(demand, priced, devices, mode, policy, host, commit, prompt, hostCopyMb, cacheWeightCasts, expandedHost);
+            if (plan.Feasible)
+                plan = plan with { Reason = $"{plan.Reason} Decode eagerly without a separate GPU graph embedding table." };
+        }
         return hybrid is null ? plan : plan with
         {
             Hybrid = hybrid,

@@ -2783,7 +2783,10 @@ public sealed partial class TextService : ITextService, IDisposable
                 }
             }
             slot.SsmPipeline = new SsmGenerationPipeline(slot.SsmModel.Model, slot.SsmModel.Tokenizer, backend,
-                slot.SsmModel.Template, preload: hybridPlan is null);
+                slot.SsmModel.Template, preload: hybridPlan is null)
+            {
+                EagerDecodeOnly = hybridPlan?.Hybrid?.EagerDecodeOnly == true,
+            };
             // SSM has its own loader with no EnumerateWeights/redundant-split concept at all.
             slot.PreloadRedundantWeightSplitsApplied = null;
             // qwen35 ships a Qwen3-VL mmproj sidecar it loads now; qwen4exp's loads on the first image, so its placement is the text-only one.
