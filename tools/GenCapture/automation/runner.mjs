@@ -81,7 +81,11 @@ export function runnerIdentity(receipt, pair, name, builds, seen) {
       && Math.max(d.width, d.height) > 512, 'multi-tile FLUX.2 geometry');
     requireValue(d.latentBytes === 4 * 32 * (d.width / 8) * (d.height / 8)
       && matches(d.latent, digest) && e?.latentSha256 === d.latent, 'FLUX.2 decode latent');
-    requireValue(positive(e.requiredBytes) && e.requiredBytes > 1.5 * 1024 ** 3
+    // VaeDecoder.FullResolutionWorkspaceBytes for the FLUX.2 decoder's widest full-size convolution.
+    requireValue([2, 4].includes(e.elementBytes) && (e.bandBytes === 0 || positive(e.bandBytes)), 'decode workspace settings');
+    const unbanded = d.width * d.height * 256 * 9 * e.elementBytes;
+    const workspace = Math.min(unbanded, e.bandBytes || unbanded);
+    requireValue(workspace <= 10 * 1024 ** 3 && e.requiredBytes === workspace + 1.5 * 1024 ** 3
       && positive(e.freeBytes) && e.freeBytes < e.requiredBytes && positive(e.decodeFreeBytes)
       && (e.decodeFreeBytes >= e.requiredBytes) === candidate
       && e.releasedDenoiser === candidate && e.automaticMode === (candidate ? 'full' : 'tiled'),
@@ -91,7 +95,7 @@ export function runnerIdentity(receipt, pair, name, builds, seen) {
     requireValue(e.automaticRgbSha256 === d.automatic && e.full?.mode === 'full' && e.tiled?.mode === 'tiled'
       && e.full.latentSha256 === d.latent && e.tiled.latentSha256 === d.latent
       && e.full.rgbSha256 === d.rawSha256 && e.tiled.rgbSha256 === d.tiled, 'per-decode inputs and outputs');
-    return [...identity, d.latent, d.tiled, e.requiredBytes];
+    return [...identity, d.latent, d.tiled, e.requiredBytes, e.elementBytes, e.bandBytes];
   }
   if (policy === 'checkpoint-replacement') {
     requireValue(matches(d.replacementSha256, digest) && d.replacementSha256 !== arm.modelSha256

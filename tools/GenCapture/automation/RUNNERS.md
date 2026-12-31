@@ -70,12 +70,13 @@ across all arms and any required state transitions. It never opens a runner file
   affected-path proof and review them separately.
 - `vae-full-frame` checks FLUX.2 GPU decoding under memory pressure. Set `required` to
   `control.rgb` and use the same RGB format and dimensions as `image-repeat`. Save
-  the final latent as `latent.f32` (32 channels, one eighth of each image dimension,
-  little-endian F32). Decode that latent independently in full and forced tiled modes
+  the final step's preview latent as `latent.f32` (32 channels, one eighth of each
+  image dimension, little-endian F32). Decode it independently in full and forced tiled modes
   as `control.rgb` and `tiled.rgb`. Save the pipeline result as `automatic.rgb`.
   Use multiples of 16 and exceed 512 pixels on at least one axis to exercise tiling.
-  In `events.json`, record the automatic decode's `latentSha256`, `automaticRgbSha256`,
+  In `events.json`, record the preview's `latentSha256`, the pipeline's `automaticRgbSha256`,
   post-trim `freeBytes` before any release, `decodeFreeBytes` at the decode decision,
+  GEMM `elementBytes`, effective im2col cap `bandBytes` (zero without banding),
   full-frame `requiredBytes` including headroom, boolean `releasedDenoiser` and
   `automaticMode` from the trace. For each reference, record its actual input hash
   (`latentSha256`), result hash (`rgbSha256`) and observed `mode` in a separate

@@ -82,7 +82,7 @@ test('FLUX.2 must recover the full-frame decode of the same latent under pressur
       latentSha256: hash(latent), automaticRgbSha256: hash(candidate ? full : tiled),
       full: {latentSha256: hash(latent), rgbSha256: hash(full), mode: 'full'},
       tiled: {latentSha256: hash(latent), rgbSha256: hash(tiled), mode: 'tiled'},
-      requiredBytes: 2e9, freeBytes: 1.8e9, decodeFreeBytes: candidate ? 3e9 : 1.8e9},
+      elementBytes: 4, bandBytes: 0, requiredBytes: 1688469504, freeBytes: 1.6e9, decodeFreeBytes: candidate ? 3e9 : 1.6e9},
   });
   const replay = (alter, runs = outputs) =>
     capture(t, 'vae-full-frame', 'control.rgb', runs, alter, {width, height});
@@ -93,7 +93,15 @@ test('FLUX.2 must recover the full-frame decode of the same latent under pressur
   assert.throws(() => replay(f => { f['tiled.rgb'] = full; }), /references/);
   assert.throws(() => replay(f => { f['tiled.rgb'] = Buffer.alloc(full.length, 64); }), /per-decode/);
   assert.throws(() => replay(f => { f['events.json'].freeBytes = 2e9; }), /pressure/);
-  assert.throws(() => replay(f => { f['events.json'].decodeFreeBytes = 1.9e9; }), /pressure/);
+  assert.throws(() => replay(f => { f['events.json'].decodeFreeBytes = 1.6e9; }), /pressure/);
+  assert.throws(() => replay(f => { f['events.json'].requiredBytes = 2e9; }), /pressure/);
+  assert.throws(() => replay(f => { f['events.json'].elementBytes = 2; }), /pressure/);
+  assert.throws(() => replay(f => { f['events.json'].bandBytes = -1; }), /workspace settings/);
+  replay(undefined, candidate => {
+    const files = outputs(candidate);
+    Object.assign(files['events.json'], {elementBytes: 2, bandBytes: 33554432, requiredBytes: 1644167168});
+    return files;
+  });
   assert.throws(() => replay(f => { f['events.json'].releasedDenoiser = false; }), /automatic decode path/);
   assert.throws(() => replay(f => { f['latent.f32'].writeFloatLE(Infinity); }), /finite latent/);
   assert.throws(() => replay(f => { f['latent.f32'].writeFloatLE(0.25); }), /decode latent/);
