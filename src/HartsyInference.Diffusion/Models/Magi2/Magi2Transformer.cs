@@ -2,13 +2,14 @@ using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.ModelAssets.SafeTensors;
 using static HartsyInference.Diffusion.Models.Magi2.Magi2Block;
 
 namespace HartsyInference.Diffusion.Models.Magi2;
 
 /// <summary>One denoising pass on packed token rows. The caller owns the checkpoint and all input and output tensors.</summary>
-internal sealed class Magi2Transformer(ShardedSafeTensorSet source, bool packed)
+internal sealed class Magi2Transformer(ShardedSafeTensorSet source, bool packed, Magi2Residency? residency = null)
 {
     private static readonly RopeFrequencyPlan Frequencies = RopeFrequencyPlan.Create(new RopeSpec
     {
@@ -36,11 +37,9 @@ internal sealed class Magi2Transformer(ShardedSafeTensorSet source, bool packed)
             Check(text, sizes[2] + count - valid, 5120);
         }
         backend.OffloadActivation(coords);
-        float[] positions = Positions(coords.AsReadOnlySpan<float>(), order);
         using Tensor cos = new(new TensorShape(valid, 96), DType.F32);
         using Tensor sin = new(cos.Shape, DType.F32);
-        MultiAxisRopeTables.BuildRows(Frequencies, positions, valid, RopeAngleOrder.MultiplyByInverse,
-            RopeTableLayout.RotateHalf, 96, RopeTablePadding.Identity, cos.AsSpan<float>(), sin.AsSpan<float>());
+        BuildRope(coords, order, cos, sin);
         using Tensor states = new(new TensorShape(valid, Streams, Width), DType.F32);
         using Tensor scratch = new(states.Shape, DType.F32);
         using Tensor flat = states.Reshape(new TensorShape(valid, Channels));
@@ -53,8 +52,11 @@ internal sealed class Magi2Transformer(ShardedSafeTensorSet source, bool packed)
             time.AsReadOnlySpan<float>().Slice(order[i] * 64, 64).CopyTo(flat.AsSpan<float>().Slice(i * Channels, 64));
         Magi2ExpertLayer.RoundInPlace(backend, states);
         observe?.Invoke("embedded", states);
+        using TensorReadAhead<Magi2ExpertRead>? reader = readAheadBytes >= Magi2ExpertLayer.ReadAheadBytes
+            ? new TensorReadAhead<Magi2ExpertRead>(static request => request.Load())
+            : null;
         for (int i = 0; i < 40; i++)
-            new Magi2Block(source, i, packed, backend, sizes).Forward(states, scratch, cos, sin, cancel, readAheadBytes, observe);
+            new Magi2Block(source, i, packed, backend, sizes, residency).Forward(states, scratch, cos, sin, cancel, reader, observe);
         backend.OffloadActivation(states);
         backend.OffloadActivation(output);
         output.AsSpan<float>().Clear();
@@ -84,6 +86,13 @@ internal sealed class Magi2Transformer(ShardedSafeTensorSet source, bool packed)
         for (int i = 0; i < valid; i++)
             order[cursor[modality[i]]++] = i;
         return order;
+    }
+
+    internal static void BuildRope(Tensor coords, int[] order, Tensor cos, Tensor sin)
+    {
+        float[] positions = Positions(coords.AsReadOnlySpan<float>(), order);
+        MultiAxisRopeTables.BuildRows(Frequencies, positions, order.Length, RopeAngleOrder.MultiplyByInverse,
+            RopeTableLayout.RotateHalf, 96, RopeTablePadding.Identity, cos.AsSpan<float>(), sin.AsSpan<float>());
     }
 
     internal static float[] Positions(ReadOnlySpan<float> coords, int[] order)

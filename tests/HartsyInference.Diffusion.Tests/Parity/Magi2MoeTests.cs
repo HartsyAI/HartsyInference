@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Magi2;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.ModelAssets.SafeTensors;
 using Xunit;
 using Xunit.Abstractions;
@@ -98,7 +99,8 @@ public sealed class Magi2MoeTests(ITestOutputHelper output)
         Assert.Equal(0, mismatches);
 
         using Tensor prefetched = new(result.Shape, result.DType);
-        layer.Forward(backend, prefetched, input, [1, 1, 1], readAheadBytes: Magi2ExpertLayer.ReadAheadBytes);
+        using TensorReadAhead<Magi2ExpertRead> reader = new(static request => request.Load());
+        layer.Forward(backend, prefetched, input, [1, 1, 1], reader: reader);
         Assert.True(result.AsReadOnlySpan<ushort>().SequenceEqual(prefetched.AsReadOnlySpan<ushort>()));
         Assert.Equal(0, source.MappedShardCount);
     }

@@ -1,17 +1,19 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Gating;
+using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends.Norm;
 using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Rope;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Diffusion.Streaming;
 using HartsyInference.ModelAssets.SafeTensors;
 using static HartsyInference.Diffusion.Models.Magi2.Magi2ExpertLayer;
 
 namespace HartsyInference.Diffusion.Models.Magi2;
 
 /// <summary>One MAGI-2 residual block over sorted, unpadded video, audio and text rows.</summary>
-internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool packed, IBackend backend, int[] sizes)
+internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool packed, IBackend backend, int[] sizes, Magi2Residency? residency)
 {
     internal const int Width = 6144;
     internal const int Streams = 4;
@@ -26,7 +28,7 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
 
     /// <summary>Run both sublayers. The scratch and residual buffers must be distinct.</summary>
     internal void Forward(Tensor states, Tensor scratch, Tensor cos, Tensor sin, CancellationToken cancel,
-        long readAheadBytes, Action<string, Tensor>? observe)
+        TensorReadAhead<Magi2ExpertRead>? reader, Action<string, Tensor>? observe)
     {
         cancel.ThrowIfCancellationRequested();
         Mix(scratch, states, "mhc_attn.", (y, x) => Attention(y, x, cos, sin));
@@ -39,7 +41,8 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
                 using Tensor input = new(x.Shape, DType.BF16);
                 using Tensor output = new(y.Shape, DType.BF16);
                 backend.CastToBf16(input, x);
-                new Magi2MoeLayer(source, layer, packed).Forward(backend, output, input, sizes, cancel, readAheadBytes: readAheadBytes);
+                new Magi2MoeLayer(source, layer, packed).Forward(backend, output, input, sizes, cancel,
+                    reader: reader, residency: residency);
                 backend.CastToF32(y, output);
                 return;
             }
@@ -117,25 +120,22 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
         Prepare(k, Query, KvHeads, "k");
         Prepare(v, Query + Kv, KvHeads, null);
         using Tensor sinks = source.ReadTensor(_prefix + "attention.sinks");
-        using Tensor result = new(q.Shape, DType.F32);
+        using Tensor rows = new(new TensorShape(count, Query), DType.F32);
         // FlashAttention rounds its output before the sink takes softmax mass. Fusing the sink loses that BF16 boundary.
         using Tensor mass = new(new TensorShape(1, Heads, count), DType.F32);
-        backend.Attention(AttentionCall.FromFlashAttention(result, q, k, v, count, false, 0, 1f / MathF.Sqrt(Dim),
-            0, null, 0, null) with { Lse = mass });
-        RoundInPlace(backend, result);
+        Attend(backend, rows, mass, q, k, v);
+        RoundInPlace(backend, rows);
         backend.Scale(sinks, sinks, -1);
         backend.BroadcastAdd(mass, sinks, Heads, count);
         backend.Sigmoid(mass, mass);
-        using Tensor weighted = new(result.Shape, DType.F32);
-        backend.GroupScale(weighted, result, mass, GroupScaleSpec.PerRow());
-        using Tensor rows = new(new TensorShape(count, Query), DType.F32);
-        backend.Permute0213(rows, weighted, Heads, count, Dim);
+        using Tensor perHead = new(gates.Shape, DType.F32);
+        backend.Transpose2D(perHead, mass, Heads, count);
+        backend.GroupScale(rows, rows, perHead, GroupScaleSpec.PerGroup(Dim, Heads, GateFunction.Identity));
         RoundInPlace(backend, rows);
         backend.Sigmoid(gates, gates);
-        using Tensor gated = new(rows.Shape, DType.F32);
-        backend.GroupScale(gated, rows, gates, GroupScaleSpec.PerGroup(Dim, Heads, GateFunction.Identity));
-        RoundInPlace(backend, gated);
-        Linear(output, gated, "attention.linear_proj");
+        backend.GroupScale(rows, rows, gates, GroupScaleSpec.PerGroup(Dim, Heads, GateFunction.Identity));
+        RoundInPlace(backend, rows);
+        Linear(output, rows, "attention.linear_proj");
 
         void Prepare(Tensor target, int offset, int heads, string? norm)
         {
@@ -151,6 +151,31 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
                 return;
             }
             backend.Permute0213(target, part, count, heads, Dim);
+        }
+    }
+
+    /// <summary>Bound noncausal attention workspace by slicing queries only. Every row sees the full clip.</summary>
+    internal static void Attend(IBackend backend, Tensor rows, Tensor mass, Tensor q, Tensor k, Tensor v, int queryLimit = 4096)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(queryLimit);
+        int count = checked((int)q.Shape[2]);
+        float scale = 1f / MathF.Sqrt(Dim);
+        if (count <= queryLimit)
+        {
+            backend.Attention(AttentionCall.FromDecodeWithLengths(rows, q, k, v, [count], false, scale, mass));
+            return;
+        }
+
+        for (int start = 0; start < count; start += queryLimit)
+        {
+            int length = Math.Min(queryLimit, count - start);
+            using Tensor query = new(new TensorShape(1, Heads, length, Dim), DType.F32);
+            using Tensor output = new(new TensorShape(length, Query), DType.F32);
+            using Tensor lse = new(new TensorShape(1, Heads, length), DType.F32);
+            backend.CopyStrided(query, q, StridedCopySpec.Gather(StridedView.Of(q.Shape).Slice(2, start, length)));
+            backend.Attention(AttentionCall.FromDecodeWithLengths(output, query, k, v, [count], false, scale, lse));
+            backend.CopyStrided(rows, output, StridedCopySpec.Scatter(StridedView.Of(rows.Shape).Slice(0, start, length)));
+            backend.CopyStrided(mass, lse, StridedCopySpec.Scatter(StridedView.Of(mass.Shape).Slice(2, start, length)));
         }
     }
 
