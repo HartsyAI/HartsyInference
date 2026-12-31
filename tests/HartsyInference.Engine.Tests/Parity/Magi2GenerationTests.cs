@@ -86,12 +86,20 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
     [Trait("Category", "GpuIntegration")]
     public Task Generate720p() => Generate(1280, 720, null);
 
-    private async Task Generate(int width, int height, MemoryPolicy? memory)
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS", "MAGI2_FFMPEG")]
+    [Trait("Category", "GpuIntegration")]
+    [Trait("Duration", "Long")]
+    public Task FullSchedule720p() =>
+        Generate(1280, 720, new() { ExpertCacheRam = "3GiB", ExpertCacheVram = "3GiB" }, steps: 16);
+
+    private async Task Generate(int width, int height, MemoryPolicy? memory, int steps = 1)
     {
         using InferenceEngine engine = new("cuda");
         Magi2Request request = new(PathFor("W4A8"), PathFor("TEXT"), PathFor("WAN"), PathFor("EAR"), PathFor("STATS"),
-            "Rain", width, height, 0.24, 42, Steps: 1, Memory: memory);
-        VideoGenerationResult result = await engine.Video.GenerateMagi2Async(request);
+            "Rain", width, height, 0.24, 42, Steps: steps, Memory: memory);
+        StepCounter progress = new();
+        VideoGenerationResult result = await engine.Video.GenerateMagi2Async(request, progress);
+        Assert.Equal(steps, progress.Completed);
         CheckMedia(result, width, height);
         Assert.False(result.Frames[0].Rgb.SequenceEqual(result.Frames[4].Rgb));
     }
@@ -141,6 +149,38 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         Assert.True(audio.AsReadOnlySpan<float>().ToArray().All(float.IsFinite));
     }
 
+    [RealWeightsFact("MAGI2_WAN")]
+    [Trait("Category", "GpuIntegration")]
+    public void WanCudaMatchesHost()
+    {
+        using CpuBackend host = new();
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        using Tensor video = new(new TensorShape([1, 48, 3, 2, 2]), DType.F32);
+        new TorchCompatibleNoise.Stream(42).Fill(video.AsSpan<float>());
+        List<VideoFrame> baseline = Magi2Media.DecodeVideo(host, video, PathFor("WAN"), default);
+        List<VideoFrame> frames = Magi2Media.DecodeVideo(cuda, video, PathFor("WAN"), default);
+        Assert.Equal(10, frames.Count);
+        for (int i = 0; i < frames.Count; i++)
+        {
+            double error = frames[i].Rgb.Zip(baseline[i].Rgb, (x, y) => Math.Abs(x - y)).Average();
+            log.WriteLine($"Frame {i} mean absolute RGB difference {error:F3}");
+            Assert.InRange(error, 0, 5);
+        }
+    }
+
+    [RealWeightsFact("MAGI2_WAN")]
+    [Trait("Category", "GpuIntegration")]
+    public void WanCuda720p()
+    {
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        using Tensor video = new(new TensorShape([1, 48, 2, 45, 80]), DType.F32);
+        new TorchCompatibleNoise.Stream(42).Fill(video.AsSpan<float>());
+        List<VideoFrame> frames = Magi2Media.DecodeVideo(cuda, video, PathFor("WAN"), default);
+        Assert.Equal(6, frames.Count);
+        Assert.All(frames, frame => Assert.Equal(1280 * 720 * 3, frame.Rgb.Length));
+        Assert.False(frames[0].Rgb.SequenceEqual(frames[4].Rgb));
+    }
+
     [RealWeightsFact("MAGI2_TEXT")]
     [Trait("Category", "GpuIntegration")]
     public void EncodeText()
@@ -184,7 +224,7 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         using CpuBackend backend = new();
         using Tensor video = Load("video", new TensorShape([1, 48, 2, 2, 2]));
         using Tensor audio = Load("audio", new TensorShape(11, 64));
-        VideoGenerationResult result = Magi2Media.Decode(backend, video, audio, PathFor("WAN"), PathFor("EAR"), PathFor("STATS"), default);
+        VideoGenerationResult result = Magi2Media.Decode(backend, backend, video, audio, PathFor("WAN"), PathFor("EAR"), PathFor("STATS"), default);
         CheckMedia(result);
 
         static Tensor Load(string name, TensorShape shape)
@@ -197,6 +237,18 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
             Tensor zero = new(shape, DType.F32);
             zero.AsSpan<float>().Clear();
             return zero;
+        }
+    }
+
+    private sealed class StepCounter : IProgress<int>
+    {
+        public int Completed { get; private set; }
+
+        public void Report(int step)
+        {
+            Assert.Equal(Completed + 1, step);
+            Completed = step;
+            Console.WriteLine($"MAGI-2 completed step {step} at {DateTime.UtcNow:O}");
         }
     }
 
