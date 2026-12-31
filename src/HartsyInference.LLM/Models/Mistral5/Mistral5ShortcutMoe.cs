@@ -55,6 +55,9 @@ public sealed class Mistral5ShortcutMoe : IDisposable
 
     /// <summary>Combines routed experts on the pre-mixer shortcut with the shared expert on the post-mixer input.</summary>
     public void Forward(Tensor output, Tensor shortcut, Tensor sharedInput)
+        => Forward(output, shortcut, sharedInput, null);
+
+    internal void Forward(Tensor output, Tensor shortcut, Tensor sharedInput, Mistral5ExpertWindow? expertWindow)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (shortcut.Shape.Rank != 2 || shortcut.Shape[1] != _config.HiddenSize || shortcut.Shape[0] <= 0
@@ -89,7 +92,8 @@ public sealed class Mistral5ShortcutMoe : IDisposable
                 PackedMxfp4Expert e = _checkpoint.GetExpert(_block, ids[route]);
                 using Tensor up = e.Up.Packed, upScale = e.Up.Recipe.Scale!;
                 using Tensor down = e.Down.Packed, downScale = e.Down.Recipe.Scale!;
-                Mistral5Expert.Forward(_backend, term, row, intermediate, e, _config.FeedForwardClamp);
+                PackedMxfp4Expert selected = expertWindow?.Read(e) ?? e;
+                Mistral5Expert.Forward(_backend, term, row, intermediate, selected, _config.FeedForwardClamp);
                 if (i == 0)
                     _backend.Scale(result, term, factors[route]);
                 else
