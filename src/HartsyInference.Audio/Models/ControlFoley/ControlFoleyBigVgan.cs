@@ -44,6 +44,10 @@ public sealed class ControlFoleyBigVgan : IDisposable
     /// <summary>Samples produced per mel frame.</summary>
     public int HopLength => _cfg.HopLength;
 
+    /// <summary>Enumerates fused convolution weights and residual blocks for device cache management.</summary>
+    internal IEnumerable<Tensor> Weights => _owned.Concat(_resblocks.SelectMany(stage => stage)
+        .SelectMany(block => block.EnumerateWeights()));
+
     /// <summary>Loads the released generator keys (<c>conv_pre</c>, <c>ups.i.0</c>, <c>resblocks.n</c>, <c>activation_post</c>,
     /// <c>conv_post</c>), with weight norm either fused or still split into <c>weight_g</c>/<c>weight_v</c>.</summary>
     public void LoadWeights(IReadOnlyDictionary<string, Tensor> w, string prefix = "")
@@ -60,12 +64,18 @@ public sealed class ControlFoleyBigVgan : IDisposable
         _activationPost = new AntiAliasedSnake(_cfg.UpsampleInitialChannel >> _upsW.Length);
         _activationPost.LoadWeights(w, $"{prefix}activation_post");
         _convPostW = Own(WeightNormFusion.Compose(w, $"{prefix}conv_post"));
+        if (_convPostW.Shape[0] != _cfg.OutputChannels)
+            throw new ArgumentException($"Expected {_cfg.OutputChannels} output channels, got {_convPostW.Shape[0]}.", nameof(w));
         _convPostB = _cfg.UseBiasAtFinal ? F32(w[$"{prefix}conv_post.bias"]) : null;
     }
 
-    /// <summary>Vocodes a mel <c>[1, NumMels, T]</c> into <c>[1, 1, T * HopLength]</c>; the caller owns the result.
+    /// <summary>Vocodes a mel <c>[1, NumMels, T]</c> into <c>[1, OutputChannels, T * HopLength]</c>; the caller owns the result.
     /// <paramref name="tap"/> receives <c>conv_pre</c>, <c>stage{i}</c> and <c>act_post</c> activations.</summary>
-    public Tensor Forward(IBackend backend, Tensor mel, Action<string, Tensor>? tap = null)
+    public Tensor Forward(IBackend backend, Tensor mel, Action<string, Tensor>? tap = null) =>
+        Forward(backend, mel, tap, default);
+
+    /// <summary>Checks cancellation between upsampling stages of long waveform decodes.</summary>
+    internal Tensor Forward(IBackend backend, Tensor mel, Action<string, Tensor>? tap, CancellationToken cancel)
     {
         if (_convPreW is null || _activationPost is null) throw new InvalidOperationException("ControlFoleyBigVgan weights not loaded.");
         if (mel.Shape.Rank != 3 || (int)mel.Shape[0] != 1 || (int)mel.Shape[1] != _cfg.NumMels)
@@ -81,9 +91,12 @@ public sealed class ControlFoleyBigVgan : IDisposable
             int pad = (kernel - rate) / 2;
             int outCh = _cfg.UpsampleInitialChannel >> (i + 1);
             t = (t - 1) * rate + kernel - 2 * pad;
-            Tensor up = new(new TensorShape(1, outCh, t), DType.F32);
-            backend.ConvTranspose1d(up, x, _upsW[i]!, _upsB[i], rate, pad, pad, 1, 1);
-            x.Dispose();
+            using Tensor up = new(new TensorShape(1, outCh, t), DType.F32);
+            using (x)
+            {
+                cancel.ThrowIfCancellationRequested();
+                backend.ConvTranspose1d(up, x, _upsW[i]!, _upsB[i], rate, pad, pad, 1, 1);
+            }
             Tensor? sum = null;
             foreach (IndexTtsBigVganResBlock block in _resblocks[i])
             {
@@ -96,7 +109,6 @@ public sealed class ControlFoleyBigVgan : IDisposable
                 backend.Add(sum, sum, y);
                 y.Dispose();
             }
-            up.Dispose();
             backend.Scale(sum!, sum!, 1f / _resblocks[i].Length);
             x = sum!;
             tap?.Invoke($"stage{i}", x);
@@ -104,7 +116,7 @@ public sealed class ControlFoleyBigVgan : IDisposable
         Tensor activated = _activationPost.Forward(backend, x);
         x.Dispose();
         tap?.Invoke("act_post", activated);
-        Tensor wave = new(new TensorShape(1, 1, (int)activated.Shape[2]), DType.F32);
+        Tensor wave = new(new TensorShape(1, _cfg.OutputChannels, (int)activated.Shape[2]), DType.F32);
         backend.Conv1d(wave, activated, _convPostW!, _convPostB, 1, 3, 3, 1, 1);
         activated.Dispose();
         if (_cfg.UseTanhAtFinal) backend.Tanh(wave, wave);

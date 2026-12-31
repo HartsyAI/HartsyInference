@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.579
+
+- Add local GroovaMusic Producer inference for noncommercial academic research with user-supplied weights.
+
 ## alpha.578
 
 - Generate and edit images with ByteDance DreamLite2 Base and Mobile, including quantized checkpoints.

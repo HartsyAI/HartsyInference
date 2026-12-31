@@ -86,6 +86,7 @@ internal static class MusicCatalog
         ["audiogen"] = AudioGen,
         [AudioWeightsCatalog.AceStepId] = AceStepMusicModel.Descriptor,
         [AudioWeightsCatalog.YueId] = YueMusicModel.Descriptor,
+        ["groovamusic"] = GroovaMusicModel.Descriptor,
         ["heartmula"] = HeartMulaMusicModel.Descriptor,
         ["minimaxmusic3"] = MiniMaxMusic3MusicModel.Descriptor,
             ["yue2"] = Yue2MusicModel.Descriptor,

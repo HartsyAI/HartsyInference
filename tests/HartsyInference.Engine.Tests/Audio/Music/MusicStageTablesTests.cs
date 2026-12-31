@@ -12,7 +12,7 @@ public sealed class MusicStageTablesTests
 {
     private static readonly string[] Families =
     [
-        "musicgen", "audiogen", "acestep", "yue", "heartmula", "minimaxmusic3", "yue2",
+        "musicgen", "audiogen", "groovamusic", "acestep", "yue", "heartmula", "minimaxmusic3", "yue2",
         "stableaudio", "stable-audio-open-1.0", "controlfoley", "acemusicflash",
     ];
 

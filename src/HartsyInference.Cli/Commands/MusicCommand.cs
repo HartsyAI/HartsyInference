@@ -20,13 +20,13 @@ public sealed class MusicCommand : Command<MusicCommand.Settings>
 
         /// <summary>Model id, optionally with a variant (e.g. acestep:turbo, yue:en-cot).</summary>
         [CommandOption("-m|--model")]
-        [Description("Model: musicgen, audiogen, acestep, acemusicflash, yue, yue2, stableaudio, stable-audio-open-1.0, heartmula, minimaxmusic3 (optionally 'id:variant', e.g. acestep:turbo). Empty uses musicgen. acemusicflash is ACE Music V1 Flash by "
+        [Description("Model: musicgen, audiogen, acestep, acemusicflash, yue, yue2, groovamusic, stableaudio, stable-audio-open-1.0, heartmula, minimaxmusic3 (optionally 'id:variant', e.g. acestep:turbo). Empty uses musicgen. acemusicflash is ACE Music V1 Flash by "
             + AceFlashPipeline.Attribution + ". " + AceFlashPipeline.Licence)]
         public string Model { get; init; } = "musicgen";
 
-        /// <summary>Optional override to a local checkpoint; every catalog model otherwise self-downloads.</summary>
+        /// <summary>Optional override to a local checkpoint.</summary>
         [CommandOption("--model-path")]
-        [Description("Optional local checkpoint override; every catalog model self-downloads when omitted.")]
+        [Description("Optional local checkpoint override. GroovaMusic uses local academic research weights only (groova/model.safetensors).")]
         public string? ModelPath { get; init; }
 
         /// <summary>Compute backend selector.</summary>
