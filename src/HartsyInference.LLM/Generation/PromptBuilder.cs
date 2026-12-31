@@ -10,15 +10,28 @@ public static class PromptBuilder
     {
         if (request.RawTokenIds is not null) return [.. request.RawTokenIds];
         if (request.EffectiveMessages() is { } messagesWithSystem)
-            return template.Encode(tokenizer, messagesWithSystem, addGenerationPrompt: true, request.EnableThinking, request.Tools, request.ReasoningEffort);
+            return EncodeMessages(request, tokenizer, template, messagesWithSystem);
         if (request.Prompt is not null)
         {
             List<ChatMessage> messages = new(2);
             if (!string.IsNullOrEmpty(request.SystemPrompt)) messages.Add(ChatMessage.System(request.SystemPrompt));
             messages.Add(ChatMessage.User(request.Prompt));
-            return template.Encode(tokenizer, messages, addGenerationPrompt: true, request.EnableThinking, request.Tools, request.ReasoningEffort);
+            return EncodeMessages(request, tokenizer, template, messages);
         }
         throw new ArgumentException("Request must set RawTokenIds, Messages, or Prompt.", nameof(request));
+    }
+
+    /// <summary>Renders messages after the caller has placed system text and any image blocks in the conversation.</summary>
+    public static int[] EncodeMessages(GenerationRequest request, ILlmTokenizer tokenizer, IChatTemplate template,
+        IReadOnlyList<ChatMessage> messages)
+    {
+        if (request.InklingReasoningEffort is double level)
+        {
+            if (template is not Inkling2ChatTemplate inkling)
+                throw new NotSupportedException("Fractional reasoning levels and none, minimal, medium or xhigh require an Inkling 2 model.");
+            return inkling.EncodeLevel(tokenizer, messages, true, request.EnableThinking, request.Tools, level);
+        }
+        return template.Encode(tokenizer, messages, true, request.EnableThinking, request.Tools, request.ReasoningEffort);
     }
 
     /// <summary>Prepends <paramref name="systemPrompt"/> as a system turn unless it is empty or <paramref name="messages"/> already opens with one; a host that folds its system text into the first message keeps that single copy.</summary>

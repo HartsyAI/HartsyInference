@@ -184,8 +184,11 @@ public sealed class ChatCompletionRequest
     /// <summary>OpenAI <c>stream_options</c>. <c>include_usage</c> asks a streamed reply to end with a usage frame before <c>[DONE]</c>.</summary>
     [JsonPropertyName("stream_options")] public ChatStreamOptionsDto? StreamOptions { get; set; }
 
-    /// <summary>OpenAI-style <c>reasoning_effort</c>: a name (<c>low</c>, <c>high</c>, <c>max</c>) or an integer in [1, 100]. <c>medium</c> is not defined by the engine and is refused.</summary>
+    /// <summary>Named or numeric reasoning effort. Inkling 2 also accepts none, minimal, medium, xhigh and levels in [0, 0.99].</summary>
     [JsonPropertyName("reasoning_effort")] public JsonElement? ReasoningEffort { get; set; }
+
+    /// <summary>Requests draft verification on eligible models with greedy sampling (temperature zero).</summary>
+    [JsonPropertyName("speculative_decode")] public bool? SpeculativeDecode { get; set; }
 
     /// <summary>Passes of the recurrent block for a looped model (Dory: 1 to 4); omitted takes the checkpoint's default. Ignored by other models.</summary>
     [JsonPropertyName("loops")] public int? Loops { get; set; }
@@ -193,7 +196,7 @@ public sealed class ChatCompletionRequest
     /// <summary>OpenAI-style <c>thinking</c>: <c>{"type": "enabled"}</c> or <c>{"type": "disabled"}</c> selects the model's reasoning mode.</summary>
     [JsonPropertyName("thinking")] public ChatThinkingDto? Thinking { get; set; }
 
-    /// <summary>llama.cpp-style chat-template switches; only <c>enable_thinking</c> is read, and only when <c>thinking</c> is absent.</summary>
+    /// <summary>llama.cpp-style template switches, used when the corresponding top-level fields are absent.</summary>
     [JsonPropertyName("chat_template_kwargs")] public ChatTemplateKwargsDto? ChatTemplateKwargs { get; set; }
 
     /// <summary>The caller's own user identifier. It is carried on the native request and not used by the engine yet; it does not choose the tenant.</summary>
@@ -311,10 +314,11 @@ public sealed class ChatTimings
     };
 }
 
-/// <summary>The chat-template switches a llama.cpp-style client sends. Only <c>enable_thinking</c> is read; it applies when <c>thinking</c> is absent.</summary>
+/// <summary>Chat-template options from llama.cpp-style clients, used when the top-level switches are absent.</summary>
 public sealed class ChatTemplateKwargsDto
 {
     [JsonPropertyName("enable_thinking")] public bool? EnableThinking { get; set; }
+    [JsonPropertyName("reasoning_effort")] public JsonElement? ReasoningEffort { get; set; }
 }
 
 /// <summary>One SSE chunk for streaming chat completions (<c>chat.completion.chunk</c>), OpenAI wire shape.</summary>

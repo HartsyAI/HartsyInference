@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.578
+
+- Add Inkling 2 Mini text and image generation from mainline GGUF and official safetensors, with reasoning effort, tools and variable-loop checkpoints.
+
 ## alpha.577
 
 - Accelerate MAGI-2 expert decoding and keep streamed W4A8 weights packed until CUDA expands them.

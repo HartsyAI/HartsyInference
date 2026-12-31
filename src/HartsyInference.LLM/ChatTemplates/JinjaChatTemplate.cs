@@ -137,9 +137,19 @@ public sealed class JinjaChatTemplate : IChatTemplate
     private int[] WithBos(ILlmTokenizer tokenizer, int[] ids)
         => _prependBos && tokenizer.BosId is int bos && (ids.Length == 0 || ids[0] != bos) ? [bos, .. ids] : ids;
 
+    /// <summary>Renders a model-specific effort without retrying rejected inputs as a system-less conversation or falling back to ChatML.</summary>
+    internal int[] EncodeWithEffort(ILlmTokenizer tokenizer, IReadOnlyList<ChatMessage> messages, bool addGenerationPrompt,
+        bool? enableThinking, IReadOnlyList<ToolSpec>? tools, double? effort)
+    {
+        ArgumentNullException.ThrowIfNull(tokenizer);
+        ArgumentNullException.ThrowIfNull(messages);
+        string rendered = Render(tokenizer, messages, addGenerationPrompt, enableThinking, tools, effort);
+        return WithBos(tokenizer, SpecialLiteralEscaper.EncodeRendered(rendered, tokenizer));
+    }
+
     /// <summary>Renders the conversation through the model's Jinja template; an unset <paramref name="enableThinking"/> leaves <c>enable_thinking</c> undefined so <c>{% if enable_thinking is defined %}</c> branches fall through to the template's own default instead of being forced off.</summary>
     private string Render(ILlmTokenizer tokenizer, IReadOnlyList<ChatMessage> messages, bool addGenerationPrompt, bool? enableThinking,
-        IReadOnlyList<ToolSpec>? tools)
+        IReadOnlyList<ToolSpec>? tools, double? effort = null)
     {
         List<object?> msgList = new(messages.Count);
         foreach (ChatMessage m in messages)
@@ -157,6 +167,8 @@ public sealed class JinjaChatTemplate : IChatTemplate
         };
         if (enableThinking.HasValue)
             context["enable_thinking"] = enableThinking.Value;
+        if (effort.HasValue)
+            context["reasoning_effort"] = effort.Value;
         return _engine.Render(context);
     }
 

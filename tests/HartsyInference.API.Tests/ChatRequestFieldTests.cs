@@ -32,6 +32,41 @@ public sealed class ChatRequestFieldTests
     }
 
     [Theory]
+    [InlineData("\"speculative_decode\":true,\"temperature\":0", true, true)]
+    [InlineData("\"speculative_decode\":false", false, false)]
+    [InlineData("", null, false)]
+    public void SpeculationIsOptInAndKeepsTheRequestedSampling(string fields, bool? enabled, bool greedy)
+    {
+        TextRequest request = CompatEndpoints.ToTextRequest(Parse(fields));
+        Assert.Equal(enabled, request.SpeculativeDecode);
+        Assert.Equal(greedy, request.Greedy);
+    }
+
+    [Fact]
+    public void NativeTextRequestKeepsSpeculativeDecoding()
+    {
+        NativeTextRequest request = JsonSerializer.Deserialize<NativeTextRequest>(
+            """{"model":"inkling2","request":{"messages":[],"greedy":true,"speculativeDecode":true}}""",
+            new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+        Assert.True(request.Request.SpeculativeDecode);
+        Assert.True(request.Request.Greedy);
+    }
+
+    [Theory]
+    [InlineData("\"reasoning_effort\":\"minimal\"", null, 0.1)]
+    [InlineData("\"reasoning_effort\":0", null, 0.0)]
+    [InlineData("\"reasoning_effort\":0.123", null, 0.123)]
+    [InlineData("\"chat_template_kwargs\":{\"reasoning_effort\":\"medium\"}", null, 0.7)]
+    [InlineData("\"reasoning_effort\":\"high\",\"chat_template_kwargs\":{\"reasoning_effort\":\"none\"}", 75, null)]
+    [InlineData("\"reasoning_effort\":51", 51, null)]
+    public void InklingAndStandardEffortsReachTheEngine(string fields, int? expectedEffort, double? expectedLevel)
+    {
+        TextRequest request = CompatEndpoints.ToTextRequest(Parse(fields));
+        Assert.Equal(expectedEffort, request.ReasoningEffort);
+        Assert.Equal(expectedLevel, request.InklingReasoningEffort);
+    }
+
+    [Theory]
     [InlineData("\"max_tokens\":50,\"max_completion_tokens\":70", 50)]
     [InlineData("\"max_completion_tokens\":70", 70)]
     [InlineData("\"max_tokens\":50", 50)]

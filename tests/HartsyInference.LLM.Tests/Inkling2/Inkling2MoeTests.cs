@@ -1,0 +1,211 @@
+using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Tensors;
+using HartsyInference.LLM.Inkling2;
+using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.Gguf.Codecs;
+
+namespace HartsyInference.LLM.Tests.Inkling2;
+
+/// <summary>Checks routing, native quantization companions, gate/up row ordering and mixed GGUF expert banks.</summary>
+public sealed class Inkling2MoeTests
+{
+    private const string GateUp = "blk.0.ffn_gate_up_exps";
+    private const string Down = "blk.0.ffn_down_exps";
+    private const string Router = "blk.0.ffn_gate_inp.weight";
+    private const string Native = "model.llm.layers.0.mlp.experts.";
+
+    [Fact]
+    public void SelectionBiasChangesPicksOnlyAndEachProjectionUsesItsOwnScale()
+    {
+        Inkling2Config config = Config(1) with { ExpertCount = 3, ExpertsUsed = 2 };
+        using Fixture f = new();
+        f.Add(Router, new(3, 1), 0f, 1f, -1f);
+        f.Add("blk.0.exp_probs_b.bias", new(3), 0f, -1f, 1f);
+        f.Add(GateUp + ".weight", new(3, 2, 1), 1f, 3f, 4f, 7f, -2f, 4f);
+        f.Add(GateUp + ".scale", new(3), 0.5f, 1f, 2f);
+        f.Add(Down + ".weight", new(3, 1, 1), 2f, 3f, 4f);
+        f.Add(Down + ".scale", new(3), 1f, 2f, 0.25f);
+        using Inkling2Moe moe = new(0, config, f.Weights);
+        using Tensor x = f.Add("input", new(2, 1), 1f, -2f);
+        using Tensor actual = moe.Forward(f.Cpu, x);
+        for (int r = 0; r < 2; r++)
+        {
+            double v = x.AsReadOnlySpan<float>()[r];
+            double p0 = 0.5, p2 = 1 / (1 + Math.Exp(v));
+            double expected = (p0 * 2 * Situ(0.5 * v, 1.5 * v) + p2 * Situ(-4 * v, 8 * v)) * config.RouteScale / (p0 + p2);
+            Assert.InRange(Math.Abs(actual.AsReadOnlySpan<float>()[r] - expected), 0, 1e-4);
+        }
+        Assert.Equal(1f, f.Weights[GateUp + ".weight"].AsReadOnlySpan<float>()[0]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NativeBankUnpacksSelectedExpertAndDeinterleavesGateAndUp(bool nvfp4)
+    {
+        const int d = 64;
+        using Fixture f = new();
+        f.Add(Router, new(2, d), DType.F32).AsSpan<float>()[d + 32] = 1f;
+        string gate = Native + "w13_weight", down = Native + "w2_weight";
+        foreach (string name in new[] { gate, down })
+        {
+            int rows = name == gate ? d * 2 : d;
+            int width = nvfp4 ? d / 2 : d;
+            Tensor bank = f.Add(name, new(2, rows, width), nvfp4 ? DType.U8 : DType.F8E4M3);
+            Span<byte> selected = bank.AsSpan<byte>()[(rows * width)..];
+            Tensor scales = f.Add(name + "_scale", new(2, rows, d / (nvfp4 ? 16 : 32)), nvfp4 ? DType.F8E4M3 : DType.U8);
+            scales.AsSpan<byte>().Fill(nvfp4 ? (byte)0x38 : (byte)127);
+            if (nvfp4)
+            {
+                f.Add(name + "_amax", new(2), 0f, 1f);
+                f.Add(name + "_outer_scale_denominator", new(1), 2f);
+            }
+            else
+                scales.AsSpan<byte>()[(rows * 2)..].Fill(126);
+            if (name == gate)
+            {
+                selected[width / 2] = nvfp4 ? (byte)0x02 : (byte)0x38;
+                selected[width + width / 2] = nvfp4 ? (byte)0x04 : (byte)0x40;
+            }
+            else selected[0] = nvfp4 ? (byte)0x02 : (byte)0x38;
+        }
+        using Inkling2Moe moe = new(0, Config(d), f.Weights);
+        Tensor x = f.Add("input", new(1, d), DType.F32);
+        x.AsSpan<float>()[32] = 1f;
+        using Tensor actual = moe.Forward(f.Cpu, x);
+        Assert.InRange(Math.Abs(actual.AsReadOnlySpan<float>()[0] - 4 * Situ(0.5, 1.0)), 0, 1e-6);
+        Assert.True(actual.AsReadOnlySpan<float>()[1..].IndexOfAnyExcept(0f) < 0);
+    }
+
+    [Fact]
+    public void EveryRegisteredGgufCodecStreamsMixedBanksWithExpertOffsets()
+    {
+        const int d = 256;
+        using Fixture f = new();
+        f.Add(Router, new(2, d), DType.F32).AsSpan<float>()[d] = 1f;
+        Tensor x = f.Add("input", new(1, d), DType.F32);
+        x.AsSpan<float>()[0] = 1f;
+        Tensor down = f.Add(Down + ".weight", new(2, d, d), DType.Q8_0);
+        Span<byte> row = down.AsSpan<byte>()[(down.AsSpan<byte>().Length / 2)..];
+        row[1] = 0x3C;
+        row[2] = 1;
+        f.Add(GateUp + ".scale", new(2), 0f, 0.25f);
+        f.Add(Down + ".scale", new(2), 0f, 0.5f);
+
+        foreach (DType dtype in GgufCodecRegistry.Registered)
+        {
+            using Tensor packed = new(new TensorShape(2, 2 * d, d), dtype);
+            packed.AsSpan<byte>().Clear();
+            Span<byte> last = packed.AsSpan<byte>()[(packed.AsSpan<byte>().Length / 2)..];
+            last.Fill(0x34);
+            last[(last.Length / 2)..].Fill(0x38);
+            f.Weights[GateUp + ".weight"] = packed;
+            using Tensor expanded = GgufDequantizer.Dequantize(packed, DType.F32);
+            ReadOnlySpan<float> dense = expanded.AsReadOnlySpan<float>()[(2 * d * d)..];
+            double expected = 4 * Situ(dense[0] * 0.25, dense[d * d] * 0.25);
+            using Inkling2Moe moe = new(0, Config(d), f.Weights);
+            using Tensor actual = moe.Forward(f.Cpu, x);
+            double value = actual.AsReadOnlySpan<float>()[0];
+            Assert.True(Math.Abs(value - expected) < 2e-5 * Math.Max(1, Math.Abs(expected)), $"{dtype.Name} produced {value}, expected {expected}");
+        }
+    }
+
+    [Fact]
+    public void DenseAndMxFp8GgufBanksUseSeparateGateAndUpRows()
+    {
+        const int width = 32;
+        foreach (DType type in new[] { DType.F16, DType.BF16, DType.F8E4M3 })
+        {
+            using Fixture f = new();
+            f.Add(Router, new(2, width), DType.F32).AsSpan<float>()[width] = 1f;
+            foreach (string key in new[] { GateUp, Down })
+            {
+                int rows = key == GateUp ? width * 2 : width;
+                Tensor bank = f.Add(key + ".weight", new(2, rows, width), type);
+                if (type == DType.F8E4M3)
+                {
+                    Span<byte> selected = bank.AsSpan<byte>()[(rows * width)..];
+                    selected[0] = 0x38;
+                    if (key == GateUp) selected[width * width] = 0x40;
+                    f.Add(key + ".mx_scale", new(2, rows, 1), DType.I8).AsSpan<byte>()[rows..].Fill(126);
+                }
+                else
+                {
+                    Span<ushort> selected = bank.AsSpan<ushort>()[(rows * width)..];
+                    selected[0] = type == DType.F16 ? (ushort)0x3800 : (ushort)0x3F00;
+                    if (key == GateUp) selected[width * width] = type == DType.F16 ? (ushort)0x3C00 : (ushort)0x3F80;
+                }
+            }
+            using Inkling2Moe moe = new(0, Config(width), f.Weights);
+            Tensor x = f.Add("input", new(1, width), DType.F32);
+            x.AsSpan<float>()[0] = 1f;
+            using Tensor actual = moe.Forward(f.Cpu, x);
+            Assert.InRange(Math.Abs(actual.AsReadOnlySpan<float>()[0] - 4 * Situ(0.5, 1.0)), 0, 1e-6);
+        }
+    }
+
+    [Fact]
+    public void MissingMxScaleIsRejectedBeforeRouting()
+    {
+        using Fixture f = new();
+        f.Add(Router, new(2, 32), DType.F32);
+        f.Add(GateUp + ".weight", new(2, 64, 32), DType.F8E4M3);
+        InvalidDataException error = Assert.Throws<InvalidDataException>(() => new Inkling2Moe(0, Config(32), f.Weights));
+        Assert.Contains("mx_scale", error.Message);
+    }
+
+    [Fact]
+    public void NativeLayoutShiftsAttentionQueriesReversesDynamicTapsAndPacksMessages()
+    {
+        using Fixture f = new();
+        f.Add("model.llm.middle_cycle_cross_pass_queries", new(2, 2), 1f, 2f, 7f, 8f);
+        f.Add("model.llm.middle_cycle_cross_pass_kv_queries", new(2, 2), 3f, 4f, 5f, 6f);
+        f.Add("model.llm.layers.6.attn.k_sconv.static_w", new(3, 2), 1f, 2f, 3f, 4f, 5f, 6f);
+        f.Add("model.llm.layers.6.attn.rel_logits_proj.proj", new(2, 3), 1f, 2f, 3f, 4f, 5f, 6f);
+        Tensor query = f.Add("model.llm.attn_res.attn_queries.5", new(2), 1f, 2f);
+        Tensor gain = f.Add("model.llm.layers.6.controllers.attn.gain_weight", new(2, 1), 1f, 2f);
+        Inkling2Config config = Config(2) with { CoreStart = 6, CoreEnd = 7 };
+        Dictionary<string, Tensor> mapped = Inkling2HfWeights.Map(f.Weights, f.Owned, config);
+        Assert.Same(query, mapped["blk.6.attn_res_query.weight"]);
+        Assert.Same(gain, mapped["blk.6.loop_q_ctrl_gain.weight"]);
+        Assert.Equal(new float[] { 5, 3, 1, 6, 4, 2 }, mapped["blk.6.attn_k_conv.weight"].AsReadOnlySpan<float>().ToArray());
+        Assert.Equal(new float[] { 1, 4, 2, 5, 3, 6 }, mapped["blk.6.attn_rel_bias.weight"].AsReadOnlySpan<float>().ToArray());
+        Assert.Equal(new float[] { 1, 2, 3, 4, 5, 6, 7, 8 }, mapped["blk.6.loop_msg_query.weight"].AsReadOnlySpan<float>().ToArray());
+    }
+
+    private static Inkling2Config Config(int width) => new()
+    {
+        HiddenSize = width, ExpertSize = width, ExpertCount = 2, ExpertsUsed = 1, RouteScale = 8f, GateCap = 4f, UpCap = 25f,
+    };
+
+    private static double Situ(double gate, double up) => 4 * Math.Tanh(gate / 4) / (1 + Math.Exp(-gate)) * 25 * Math.Tanh(up / 25);
+
+    private sealed class Fixture : IDisposable
+    {
+        internal CpuBackend Cpu { get; } = new();
+        internal HashSet<Tensor> Owned { get; } = [];
+        internal Dictionary<string, Tensor> Weights { get; } = [];
+
+        internal Tensor Add(string key, TensorShape shape, DType type)
+        {
+            Tensor result = new(shape, type);
+            Owned.Add(result);
+            result.AsSpan<byte>().Clear();
+            Weights.Add(key, result);
+            return result;
+        }
+
+        internal Tensor Add(string key, TensorShape shape, params float[] values)
+        {
+            Tensor result = Add(key, shape, DType.F32);
+            values.CopyTo(result.AsSpan<float>());
+            return result;
+        }
+
+        public void Dispose()
+        {
+            foreach (Tensor tensor in Owned) tensor.Dispose();
+            Cpu.Dispose();
+        }
+    }
+}

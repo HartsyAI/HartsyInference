@@ -1,6 +1,5 @@
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Layout;
-using HartsyInference.Core.Backends.Rotary;
 using HartsyInference.Core.Imaging;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Rope;
@@ -172,7 +171,8 @@ public sealed class MuseGlimmerVisionEncoder : IVlmImageEncoder
             {
                 cancel.ThrowIfCancellationRequested();
                 Tensor? blockMask = (block + 1) % GlobalInterval == 0 || block + 1 == _layers ? null : mask;
-                RunBlock(backend, output, input, block, cos, sin, blockMask);
+                VisionTransformerOps.RunMappedBlock(backend, output, input, block, cos, sin, blockMask, _heads, _intermediate,
+                    _epsilon, ReadWeight);
                 (input, output) = (output, input);
             }
             cancel.ThrowIfCancellationRequested();
@@ -272,37 +272,6 @@ public sealed class MuseGlimmerVisionEncoder : IVlmImageEncoder
         return mask;
     }
 
-    private void RunBlock(IBackend backend, Tensor output, Tensor input, int index, Tensor cos, Tensor sin, Tensor? mask)
-    {
-        string prefix = $"v.blk.{index}";
-        Dictionary<string, Tensor> weights = new(StringComparer.Ordinal);
-        try
-        {
-            foreach (string norm in new[] { ".ln1", ".ln2" })
-            {
-                weights.Add(prefix + norm + ".weight", ReadWeight(prefix + norm + ".weight", new TensorShape(_hidden)));
-                weights.Add(prefix + norm + ".bias", ReadWeight(prefix + norm + ".bias", new TensorShape(_hidden)));
-            }
-            foreach (string projection in new[] { ".attn_q", ".attn_k", ".attn_v", ".attn_out" })
-                AddProjection(projection, _hidden, _hidden);
-            AddProjection(".ffn_up", _intermediate, _hidden);
-            AddProjection(".ffn_down", _hidden, _intermediate);
-            VisionTransformerOps.RunBlock(backend, output, input, weights, prefix, cos, sin, mask, _heads, _intermediate,
-                _epsilon, RotaryPairing.Interleaved, RopeTableLayout.InterleavedPrefix, exactGelu: true);
-        }
-        finally
-        {
-            foreach (Tensor tensor in weights.Values) tensor.Dispose();
-        }
-
-        void AddProjection(string name, int rows, int cols)
-        {
-            string key = prefix + name;
-            weights.Add(key + ".weight", ReadWeight(key + ".weight", new TensorShape(rows, cols)));
-            weights.Add(key + ".bias", ReadWeight(key + ".bias", new TensorShape(rows)));
-        }
-    }
-
     private void Normalize(IBackend backend, Tensor output, Tensor input, string prefix)
     {
         using Tensor weight = ReadWeight(prefix + ".weight", new TensorShape(_hidden));
@@ -356,30 +325,7 @@ public sealed class MuseGlimmerVisionEncoder : IVlmImageEncoder
         return value > 0 ? value : throw new InvalidDataException("Missing Muse Glimmer vision dimension: " + key);
     }
 
-    private Tensor ReadWeight(string name, TensorShape shape)
-    {
-        using Tensor source = _weights.GetTensor(name);
-        if (source.Shape.Rank != shape.Rank)
-            throw new InvalidDataException($"Muse Glimmer vision tensor {name} has an incompatible shape {source.Shape}.");
-        for (int axis = 0; axis < shape.Rank; axis++)
-        {
-            if (source.Shape[shape.Rank - axis - 1] != shape[axis])
-                throw new InvalidDataException($"Muse Glimmer vision tensor {name} has an incompatible shape {source.Shape}.");
-        }
-        if (source.DType == DType.F32)
-            return source.Reshape(shape);
-        if (source.DType.IsQuantized)
-        {
-            using Tensor decoded = GgufDequantizer.Dequantize(source, DType.F32);
-            return decoded.IntoShape(shape);
-        }
-        if (source.DType == DType.BF16 || source.DType == DType.F16)
-        {
-            using Tensor decoded = TensorCasts.EnsureF32(source);
-            return decoded.IntoShape(shape);
-        }
-        throw new InvalidDataException($"Muse Glimmer vision tensor {name} has unsupported dtype {source.DType}.");
-    }
+    private Tensor ReadWeight(string name, TensorShape shape) => VisionTransformerOps.ReadGgufWeight(_weights, name, shape);
 
     /// <inheritdoc/>
     public void Dispose() => _weights.Dispose();

@@ -202,10 +202,15 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// <summary>Experts this block holds.</summary>
     internal int LocalExperts => _localExperts;
 
-    private (Func<int, Tensor> GateUp, Func<int, Tensor> Down)? _readExpert;
+    private (Func<IBackend, int, Tensor> GateUp, Func<IBackend, int, Tensor> Down)? _readExpert;
 
     /// <summary>Load the router and dense projections, then read owned F32 matrices only for selected experts on the host path.</summary>
     internal void LoadStreamedExperts(IReadOnlyDictionary<string, Tensor> weights, string prefix, Func<int, Tensor> gateUp, Func<int, Tensor> down)
+        => LoadStreamedExperts(weights, prefix, (_, index) => gateUp(index), (_, index) => down(index));
+
+    /// <summary>Read selected matrices as owned views when the backend consumes their packed type, or as owned F32 copies.</summary>
+    internal void LoadStreamedExperts(IReadOnlyDictionary<string, Tensor> weights, string prefix,
+        Func<IBackend, int, Tensor> gateUp, Func<IBackend, int, Tensor> down)
     {
         LoadWeights(weights, prefix);
         if (!_moe.GatedRoutedExperts || IsExpertShard || _upW.Length != 0 || UseHostExpertRuntime)
@@ -916,8 +921,8 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         if (_readExpert is { } read)
         {
             int intermediate = _moe.MoeIntermediateSize;
-            using Tensor fused = read.GateUp(expert);
-            using Tensor down = read.Down(expert);
+            using Tensor fused = read.GateUp(backend, expert);
+            using Tensor down = read.Down(backend, expert);
             RequireShape(fused, "gate_up_proj", 2 * intermediate, _hidden);
             RequireShape(down, "down_proj", _hidden, intermediate);
             using Tensor gate = fused.SliceRows(0, intermediate);

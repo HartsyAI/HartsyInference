@@ -62,11 +62,21 @@ public abstract class TextSamplingCliSettings : MemoryCliSettings
     [Description("Request CUDA graph decoding with greedy sampling on eligible models and backends.")]
     public bool GraphDecode { get; init; }
 
+    /// <summary>Request speculative decoding with greedy verification.</summary>
+    [CommandOption("--speculative-decode")]
+    [Description("Request speculative decoding on eligible models. Sets temperature to zero for greedy verification.")]
+    public bool SpeculativeDecode { get; init; }
+
+    /// <summary>Named or numeric reasoning effort. Unset uses the template default.</summary>
+    [CommandOption("--reasoning-effort")]
+    [Description("Reasoning effort (low, high, max or 1-100). Inkling 2 also accepts none, minimal, medium, xhigh and 0-0.99.")]
+    public string? ReasoningEffort { get; init; }
+
     internal bool HasSamplingOptions => Temperature.HasValue || TopP.HasValue || _seed.HasValue || TopK.HasValue
         || MinP.HasValue || RepetitionPenalty.HasValue || PresencePenalty.HasValue || FrequencyPenalty.HasValue
-        || RepeatLastN.HasValue || GraphDecode;
+        || RepeatLastN.HasValue || GraphDecode || SpeculativeDecode || ReasoningEffort is { Length: > 0 };
 
-    internal bool ForcesGreedyTemperature => GraphDecode && Temperature is not <= 0f;
+    internal bool ForcesGreedyTemperature => (GraphDecode || SpeculativeDecode) && Temperature is not <= 0f;
 
     /// <summary>Leave omitted cutoffs unset so the engine selects the checkpoint's own sampling defaults.</summary>
     internal void PutSampling(ParamState parameters)
@@ -81,5 +91,7 @@ public abstract class TextSamplingCliSettings : MemoryCliSettings
         parameters.PutIfSet("repeat-last-n", RepeatLastN);
         parameters.PutIfSet("seed", Seed);
         parameters.Put("graph-decode", GraphDecode ? "true" : "false");
+        if (SpeculativeDecode) parameters.Put("speculative-decode", "true");
+        if (ReasoningEffort is { Length: > 0 } effort) parameters.Put("reasoning-effort", effort);
     }
 }

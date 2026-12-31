@@ -158,6 +158,34 @@ projection sets use `SkipNativeFp8Gemm`. These results exclude calibrated `input
 quantization, native FP8 on SM 8.9+, Blackwell native NVFP4, upstream's own NVFP4 class run,
 Vulkan, batched requests and reads over 16,384 tokens.
 
+## Inkling 2 Mini
+
+2026-12-31, Windows CPU. [Formats and pins](../../Research/INKLING2_MINI.md).
+
+- Real IQ4_NL GGUF metadata and the official tokenizer JSON matched the expected thinking-on and thinking-off
+  prompt IDs for `Hello!` in `Inkling2ChatTests`. The GGUF check reads the header without loading weights.
+- `Inkling2ParityTests` uses `dump_inkling2_tiny.py` and Transformers 5.27.1, PyTorch 2.6.0 CPU F32.
+  The 8-layer model runs its four core layers three times. All 348 logits for 12 tokens match to absolute
+  error below 5e-5 with chunk sizes 12, 5 and 1. The test crosses the four-token window, three-token
+  relative extent and log-scale floor. `Inkling2HfParityTests` matches the same logits from the corresponding
+  246-tensor native layout. A 96-token test compares chunked prefill and an embedding override. Other tests
+  cover a rejected draft, cancellation and retry on a continued sequence.
+- `Inkling2VisionParityTests` uses `dump_inkling2_vision.py` with the same reference versions. A 5×3 input
+  padded to 8×4 produces two features of width four. Absolute tolerances are 2e-5 for the tiny native
+  BF16 and GGUF F32/F16/BF16 cases and 0.02 with Q8_0 on the first projector matrix.
+- `Inkling2DsparkTests` checks proposals from synthetic HF and GGUF drafts against NumPy F64 token IDs
+  after context injection, suffix rejection, replay and partial blocks. No speedup has been measured.
+- CLI CPU smoke used the tiny GGUF, synthetic projector and two images. Interleaved and repeated image
+  inputs each yielded nine prompt tokens and two completion tokens. A missing projector refused the image.
+- Local HTTP `/v1/chat/completions` returned 200 with the same nine prompt and two completion tokens
+  for ordinary and streaming requests containing two images and effort 0.42. The stream ended with `[DONE]`.
+  These synthetic runs check request handling and token accounting only.
+- For a full-dimension layout check, the CLI ran CPU prefill and one decode step with sparse, zero-filled
+  tensor payloads behind the published IQ4_NL and native model headers. The native test set quantization
+  denominators to one and included one RGB pixel. These runs check shape, loader and indexing compatibility.
+- Full published weights, GPU execution, long-context performance and a live SwarmUI session remain unverified.
+  Set `HARTSY_INKLING2_WEIGHTS` to the full GGUF or native directory for the guarded CPU prefill and decode test.
+
 ## Nemotron Dory looped decoder
 
 🔬 (2026-10-17, CPU, synthetic weights)

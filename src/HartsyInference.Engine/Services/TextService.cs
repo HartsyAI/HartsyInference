@@ -25,6 +25,7 @@ using HartsyInference.LLM.Ernie5;
 using HartsyInference.LLM.GlmLoop;
 using HartsyInference.LLM.Maxwell;
 using HartsyInference.LLM.Looped;
+using HartsyInference.LLM.Inkling2;
 using HartsyInference.LLM.Ling33Flash;
 using HartsyInference.LLM.Models.Mistral5;
 using HartsyInference.LLM.Generation;
@@ -448,7 +449,8 @@ public sealed partial class TextService : ITextService, IDisposable
                 continue;
             try
             {
-                ILlmTokenizer? tokenizer = slot.Model?.Tokenizer ?? slot.SsmModel?.Tokenizer ?? slot.Looped?.Tokenizer ?? slot.HostReference?.Tokenizer
+                ILlmTokenizer? tokenizer = slot.Model?.Tokenizer ?? slot.SsmModel?.Tokenizer ?? slot.Looped?.Tokenizer
+                    ?? slot.Inkling2?.Tokenizer ?? slot.HostReference?.Tokenizer
                     ?? slot.MossVl?.Model.Tokenizer ?? slot.DeepseekOcr?.Tokenizer;
                 if (tokenizer is not null)
                     return tokenizer.EncodeOrdinary(text).Length;
@@ -550,6 +552,12 @@ public sealed partial class TextService : ITextService, IDisposable
     private DynamicBatchScheduler? PrepareSlot(TextDeviceSlot slot, string deviceKey, ModelSpec spec, TextRequest request, long diagnosticId, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
+        if (request.InklingReasoningEffort is double level && spec.LocalPath is { Length: > 0 } path)
+        {
+            if (level is not (>= 0 and <= 0.99)) throw new ArgumentException("Inkling 2 reasoning effort must be in [0, 0.99].");
+            if (slot.Inkling2 is null || !TextDeviceSlot.SameModelPath(slot.LoadedPath, path))
+                RequireInklingEffortSupport(path);
+        }
         // A load that replaces the model waits for the scheduled requests running on it. This wait happens before the device gate is taken,
         // because those requests' rounds need the gate to finish: waiting under it would deadlock.
         if (slot.HasLeases && ReplacesLoadedModel(slot, spec.LocalPath)
@@ -606,7 +614,8 @@ public sealed partial class TextService : ITextService, IDisposable
                     throw new NotSupportedException(Qwen4NoVisionMessage);
                 if (image is not null && slot.HostReference is Qwen4TextModel)
                     throw new NotSupportedException(Qwen4HostReferenceNoVisionMessage);
-                if ((request.ForcedTokenIds is not null || request.ReturnTokenScores) && (image is not null || slot.SsmPipeline is not null))
+                bool inklingImages = slot.Inkling2 is not null && request.Messages.Any(m => m.Images is { Count: > 0 });
+                if ((request.ForcedTokenIds is not null || request.ReturnTokenScores) && (image is not null || inklingImages || slot.SsmPipeline is not null))
                     throw new HartsyInferenceException("Teacher forcing and token scores are served for text-only transformer models.");
                 if (slot.MossVl is null) RequireNoVideo(request);
                 using MemoryReservation? running = ReserveTextRun(slot, spec, request, cancel);
@@ -615,6 +624,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 started = true;
                 outcome = slot.DeepseekOcr is not null ? RunDeepseekOcr(slot, request, sink, cancel)
                     : slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
+                    : inklingImages ? RunInklingVision(slot, request, sink, diagnosticId, cancel)
                     : image is not null && slot.HostReference is KimiK31TextModel kimi ? RunKimiVision(kimi, request, sink, cancel)
                     : image is not null && slot.HostReference is Hy4FlashTextModel hy4 ? RunHy4Vision(hy4, request, sink, cancel)
                     : image is not null && (slot.SpliceVision is not null || slot.MllamaVision is not null || slot.Qwen4Tower is not null)
@@ -1009,7 +1019,23 @@ public sealed partial class TextService : ITextService, IDisposable
         architecture == LLM.Models.MossVl.MossVlConfig.ModelType
         || (SsmLanguageModel.IsSsmArchitecture(architecture) && !SsmLanguageModel.SupportsLayerSplit(architecture))
         || LoopedLanguageModel.IsLoopedArchitecture(architecture)
+        || architecture == Inkling2Config.Architecture
         || GgufConfigFactory.RunsLayersInLoops(architecture);
+
+    private static void LoadInkling2(TextDeviceSlot slot, string path, IBackend backend)
+    {
+        Inkling2LanguageModel model = Inkling2LanguageModel.Load(path, backend);
+        slot.Inkling2 = model;
+        slot.Pipeline = new TextGenerationPipeline(model.Transformer, model.Tokenizer, model.Template)
+        {
+            Admission = (prompt, generated) => (long)prompt + generated > model.Config.MaxContext
+                ? $"Inkling 2 accepts at most {model.Config.MaxContext} tokens including the requested output." : null,
+        };
+        if (Directory.Exists(path)) slot.SpliceVision = model.Vision;
+        else LoadVisionInto(slot, path);
+        slot.LoadedPath = path;
+        Logs.Info($"[TextService] Loaded Inkling 2 Mini on {backend.DeviceKey}, {model.Config.Passes} core passes.");
+    }
 
     /// <summary>Loads a looped (latent-recurrent) GGUF decoder onto <paramref name="backend"/>: every weight resident, the pipeline over the model's own
     /// generation adapter, and a scheduler whose pool is sized for the model's largest loop count.</summary>
@@ -1089,17 +1115,19 @@ public sealed partial class TextService : ITextService, IDisposable
     {
         ILlmTokenizer tokenizer = slot.SsmModel is not null ? slot.SsmModel.Tokenizer
             : slot.Looped is not null ? slot.Looped.Tokenizer
+            : slot.Inkling2 is not null ? slot.Inkling2.Tokenizer
             : slot.HostReference is not null ? slot.HostReference.Tokenizer
             : slot.TpCheckpoint is not null ? slot.TpCheckpoint.Tokenizer : slot.Model!.Tokenizer;
         IChatTemplate template = slot.SsmModel is not null ? slot.SsmModel.Template
             : slot.Looped is not null ? slot.Looped.Template
+            : slot.Inkling2 is not null ? slot.Inkling2.Template
             : slot.HostReference is not null ? slot.HostReference.Template
             : slot.TpCheckpoint is not null ? slot.TpCheckpoint.Template : slot.Model!.Template;
         bool rawCompletion = NeedsRawCompletion(template, tokenizer);
         bool injectToolPrompt = ShouldInjectToolPrompt(request, rawCompletion, template);
         GenerationRequest genRequest = BuildRequest(request, rawCompletion, tokenizer, injectToolPrompt, TextSamplingDefaults.ArchitectureOf(slot));
         Logs.Info($"[TextService] Sampling: {DescribeSampling(genRequest.Sampling)}");
-        if (request.Loops is { } loops && slot.Looped is null)
+        if (request.Loops is { } loops && slot.Looped is null && slot.Inkling2 is null)
             Logs.Debug($"[TextService] Loops={loops} requested, but '{Path.GetFileName(slot.LoadedPath)}' is not a looped model; the field is ignored.");
         long requestId = Interlocked.Increment(ref _requestCounter);
         bool structured = HasStructuredParser(template, tokenizer, genRequest, rawCompletion);
@@ -1109,7 +1137,8 @@ public sealed partial class TextService : ITextService, IDisposable
             RequestId = requestId,
             TemplateName = template.Name,
             ChatTemplateSource = template.Source,
-            Architecture = slot.Model?.Architecture ?? slot.SsmModel?.Architecture ?? slot.Looped?.Architecture ?? slot.TpCheckpoint?.Architecture,
+            Architecture = slot.Model?.Architecture ?? slot.SsmModel?.Architecture ?? slot.Looped?.Architecture
+                ?? slot.Inkling2?.Architecture ?? slot.TpCheckpoint?.Architecture,
             ModelPath = slot.LoadedPath,
             HasStructuredParser = structured,
             ToolPromptInjected = injectToolPrompt,
@@ -1288,13 +1317,16 @@ public sealed partial class TextService : ITextService, IDisposable
         if (rawCompletion) return false;
         if (template is ChatTemplateEncoderAdapter) return true;
         return genRequest.EffectiveMessages() is not null
-            && (MuseSparkOutputParser.Handles(template, tokenizer) || ControlTokenOutputParser.Handles(template.ResponseMarkers, tokenizer));
+            && (template is Inkling2ChatTemplate || MuseSparkOutputParser.Handles(template, tokenizer)
+                || ControlTokenOutputParser.Handles(template.ResponseMarkers, tokenizer));
     }
 
     /// <summary>The structured parser when the model's template exposes one, else the passthrough that keeps plain-decode streaming.</summary>
     private static IOutputParser CreateParser(IChatTemplate template, ILlmTokenizer tokenizer, GenerationRequest genRequest,
         TextRequest request, bool rawCompletion, IReadOnlySet<int>? literalSpecialIds, int? reasoningClose)
     {
+        if (!rawCompletion && template is Inkling2ChatTemplate && genRequest.EffectiveMessages() is not null)
+            return new Inkling2OutputParser(tokenizer);
         if (!rawCompletion && genRequest.EffectiveMessages() is not null && MuseSparkOutputParser.Handles(template, tokenizer))
         {
             bool direct = template is MuseGlimmerChatTemplate && MuseGlimmerChatTemplate.DirectAnswer(genRequest.EnableThinking, genRequest.Tools);
@@ -1556,6 +1588,14 @@ public sealed partial class TextService : ITextService, IDisposable
         bool slotOccupied = slot.LoadedPath is not null;
         ErgoLoadPlan? ergoPlan = ergoCheckpoint && !slotOccupied ? PlanErgo(deviceKey, checkpoint) : null;
         UnloadSlot(slot, reclaim: true);
+        if (checkpoint.ModelType == Inkling2Config.Architecture)
+        {
+            IBackend inklingBackend = SingleDeviceBackend(slot, deviceKey);
+            MemoryDevices.ValidateBackend(inklingBackend, limits);
+            ApplySingleDeviceCasts(slot, inklingBackend, request, null);
+            LoadInkling2(slot, path, inklingBackend);
+            return;
+        }
         if (ergoCheckpoint && ergoPlan is null) ergoPlan = PlanErgo(deviceKey, checkpoint);
         if (ergoPlan is not null)
         {
@@ -2711,6 +2751,12 @@ public sealed partial class TextService : ITextService, IDisposable
             attempted = (hybridPlan.Mode == TextPlacementMode.Offload ? hybridPlan : null, false);
         }
         ApplySingleDeviceCasts(slot, backend, request, placement);
+        if (architecture0 == Inkling2Config.Architecture)
+        {
+            // Expert banks remain mapped. The generic dense model's all-F32 expansion estimate does not apply.
+            LoadInkling2(slot, path, backend);
+            return;
+        }
         // A backend that cannot read quantized weights needs them dequantized on the way in. Asking the backend
         // what it supports rather than what class it is means Vulkan gets the right answer the moment it publishes
         // SupportsQuantized, instead of silently paying an F32 expansion forever because it is not CUDA.
@@ -2859,7 +2905,7 @@ public sealed partial class TextService : ITextService, IDisposable
     /// loaded from it; a GGUF keeps any model loaded from it. Paths compare ordinally, since a case-only difference names another file on a case-sensitive filesystem.</summary>
     private static bool KeepsLoadedModel(TextDeviceSlot slot, string path, bool hfDirectory) =>
         slot.Scheduler is not { IsStopping: true } && TextDeviceSlot.SameModelPath(slot.LoadedPath, path)
-        && (slot.MossVl is not null || slot.DeepseekOcr is not null || (hfDirectory
+        && (slot.MossVl is not null || slot.DeepseekOcr is not null || slot.Inkling2 is not null || (hfDirectory
             ? slot.HostReference is not null || slot.SsmModel is not null || slot.Model is not null
             : slot.Model is not null || slot.SsmModel is not null || slot.Looped is not null || slot.TpTransformer is not null || slot.HostReference is not null));
 
@@ -3351,7 +3397,9 @@ public sealed partial class TextService : ITextService, IDisposable
     /// <param name="ssmBackbone">The SSM backbone (Qwen3.5-VL) accepts only a Qwen3-VL tower; any other projector is refused here with a warning and the model stays text-only.</param>
     internal static void LoadVisionInto(TextDeviceSlot slot, string textPath, bool ssmBackbone = false)
     {
-        string? mmproj = FindMmproj(textPath);
+        string? mmproj = slot.Inkling2 is { } inkling
+            ? FindMmproj(textPath, candidate => IsInklingProjector(candidate, inkling.Config.HiddenSize))
+            : FindMmproj(textPath);
         if (mmproj is null)
             return;
         try
@@ -3360,6 +3408,8 @@ public sealed partial class TextService : ITextService, IDisposable
             bool isMllama = slot.Model?.Architecture == "mllama" || (slot.Model?.Config.CrossAttnLayers.Count ?? 0) > 0;
             if (isMllama)
                 slot.MllamaVision = MllamaVisionEncoder.Load(mmproj);
+            else if (slot.Inkling2 is not null)
+                slot.SpliceVision = Inkling2VisionEncoder.Load(mmproj);
             else if (slot.Model?.Architecture == "muse-glimmer")
                 slot.SpliceVision = MuseGlimmerVisionEncoder.Load(mmproj);
             else if (IsQwen3Vl(mmproj))   // must precede IsQwen25Vl (which greedily matches any "qwen" projector).
@@ -3698,7 +3748,8 @@ public sealed partial class TextService : ITextService, IDisposable
             catch (Exception ex) { Logs.Debug($"[TextService] Disposing the expert offload failed: {ex.Message}"); }
         }
         slot.ExpertOffloads.Clear();
-        if (slot.Model is not null || slot.SsmModel is not null || slot.Looped is not null || slot.TpTransformer is not null || slot.HostReference is not null
+        if (slot.Model is not null || slot.SsmModel is not null || slot.Looped is not null || slot.Inkling2 is not null
+            || slot.TpTransformer is not null || slot.HostReference is not null
             || slot.MossVl is not null || slot.DeepseekOcr is not null)
         {
             if (slot.Backend is not null)
@@ -3728,6 +3779,8 @@ public sealed partial class TextService : ITextService, IDisposable
         slot.Model = null;
         slot.Looped?.Dispose();
         slot.Looped = null;
+        slot.Inkling2?.Dispose();
+        slot.Inkling2 = null;
         slot.HostReference?.Dispose();
         slot.HostReference = null;
         slot.MossVl?.Dispose();
@@ -3925,6 +3978,8 @@ public sealed partial class TextService : ITextService, IDisposable
             if (Directory.Exists(localPath))
             {
                 HfCheckpointInfo? folder = HfCheckpointDirectory.TryProbe(localPath);
+                if (folder?.ModelType == LLM.Inkling2.Inkling2Config.Architecture)
+                    return new TextInputCapabilities(Images: HasInklingVisionWeights(localPath), Video: false, RealtimeSession: false);
                 if (folder?.ModelType == LLM.Models.MossVl.MossVlConfig.ModelType)
                     return new TextInputCapabilities(Images: true, Video: true, RealtimeSession: true);
                 if (folder?.ModelType == LLM.Models.DeepseekOcr.DeepseekOcrConfig.ModelType && DeepseekOcrRuntime.Recognizes(localPath))
@@ -3936,9 +3991,17 @@ public sealed partial class TextService : ITextService, IDisposable
             }
             if (!IsGgufCheckpoint(localPath))
                 return TextInputCapabilities.None;
-            string architecture = PeekArchitecture(localPath);
+            using GgufLoader header = new();
+            header.Load(localPath, reuseHeaders: true);
+            string architecture = header.Metadata.GetString("general.architecture") ?? "";
             if (architecture == LLM.Models.MossVl.MossVlConfig.ModelType)
                 return new TextInputCapabilities(Images: true, Video: true, RealtimeSession: true);
+            if (architecture == Inkling2Config.Architecture)
+            {
+                int width = header.Metadata.GetInteger(architecture + ".embedding_length");
+                string? projector = FindMmproj(localPath, candidate => IsInklingProjector(candidate, width));
+                return new TextInputCapabilities(Images: projector is not null, Video: false, RealtimeSession: false);
+            }
             // The SSM backbones load only a Qwen3-VL tower (LoadVisionInto), so another projector leaves them text-only.
             string? mmproj = FindMmproj(localPath);
             bool images = mmproj is not null && (!SsmLanguageModel.IsSsmArchitecture(architecture) || IsQwen3Vl(mmproj));
@@ -3953,7 +4016,9 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>Finds a sidecar mmproj GGUF paired with a text model: prefers a candidate whose real (symlink-resolved) source directory matches the text model's own — this is the authoritative signal and survives a flat model directory where every file is a symlink back into its own real per-model subfolder. Once that check has a real directory to compare against, its answer is final (match or no match) — it is never overridden by the flat-folder guess below, because <see cref="ResolveRealDirectory"/> succeeds for any existing file (symlink or not), so "no match" here already means "no companion mmproj exists", not "inconclusive". Falling through anyway (the pre-2026-07-25-fix-round-two behavior) mislabeled every plain text model in a symlinked model layout as vision-capable, since the flat-folder guess matches ANY mmproj symlink sharing the directory, regardless of which family it actually belongs to — confirmed live testing 2026-07-25 second pass (every model in <c>Models/llm/</c> reported <c>vision: true</c>). The flat-folder fallback is now reached only when real-path resolution itself fails outright (I/O error, permission denial) — a true "no signal at all" case, unlike a clean negative from the primary check.</summary>
-    public static string? FindMmproj(string textPath)
+    public static string? FindMmproj(string textPath) => FindMmproj(textPath, null);
+
+    private static string? FindMmproj(string textPath, Func<string, bool>? accepts)
     {
         string? dir = Path.GetDirectoryName(textPath);
         if (string.IsNullOrEmpty(dir))
@@ -3966,7 +4031,7 @@ public sealed partial class TextService : ITextService, IDisposable
                 string name = Path.GetFileName(f);
                 if (!name.Contains("mmproj", StringComparison.OrdinalIgnoreCase))
                     continue;
-                if (string.Equals(ResolveRealDirectory(f), realTextDir, StringComparison.Ordinal))
+                if (string.Equals(ResolveRealDirectory(f), realTextDir, StringComparison.Ordinal) && (accepts is null || accepts(f)))
                     return f;
             }
             return null;
@@ -3981,7 +4046,7 @@ public sealed partial class TextService : ITextService, IDisposable
         foreach (string f in Directory.EnumerateFiles(dir, "*.gguf"))
         {
             string name = Path.GetFileName(f);
-            if (!name.Contains("mmproj", StringComparison.OrdinalIgnoreCase))
+            if (!name.Contains("mmproj", StringComparison.OrdinalIgnoreCase) || accepts is not null && !accepts(f))
                 continue;
             if (bestNamed is null && SharesNamePrefix(stem, Path.GetFileNameWithoutExtension(f)))
                 bestNamed = f;
@@ -4083,6 +4148,15 @@ public sealed partial class TextService : ITextService, IDisposable
     internal static bool ShouldInjectToolPrompt(TextRequest request, bool rawCompletion, IChatTemplate template)
         => request.RawTokenIds is null && !rawCompletion && request.Tools is { Count: > 0 } && template.Source is { } source && !HermesToolPrompt.TemplateOffersTools(source);
 
+    /// <summary>Refuses model-specific levels before loading weights or evicting a resident model.</summary>
+    internal static void RequireInklingEffortSupport(string path)
+    {
+        string? architecture = Directory.Exists(path) ? ProbeHfDirectory(path)?.ModelType
+            : IsGgufCheckpoint(path) ? PeekArchitecture(path) : null;
+        if (architecture != Inkling2Config.Architecture)
+            throw new ArgumentException("Fractional reasoning levels and none, minimal, medium or xhigh require an Inkling 2 model.");
+    }
+
     /// <summary>Refuses a forced tool the request does not offer, before any model work.</summary>
     /// <exception cref="HartsyInferenceException"><see cref="TextRequest.ForceToolId"/> names a tool that is not in <see cref="TextRequest.Tools"/>.</exception>
     internal static void ValidateForcedTool(TextRequest request)
@@ -4106,6 +4180,7 @@ public sealed partial class TextService : ITextService, IDisposable
             SpeculativeDecode = request.SpeculativeDecode,
             EnableThinking = request.EnableThinking,
             ReasoningEffort = request.ReasoningEffort,
+            InklingReasoningEffort = request.InklingReasoningEffort,
             Loops = request.Loops,
             PrefixCacheCapacityHint = request.PrefixCacheCapacityHint,
         };

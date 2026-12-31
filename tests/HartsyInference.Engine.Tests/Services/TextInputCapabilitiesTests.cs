@@ -8,6 +8,8 @@ using HartsyInference.LLM.Kimi;
 using HartsyInference.LLM.Kimi.Vision;
 using HartsyInference.LLM.Tests.Kimi.Vision;
 using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests;
 
 namespace HartsyInference.Engine.Tests.Services;
 
@@ -26,6 +28,7 @@ public sealed class TextInputCapabilitiesTests : IDisposable
         string path = Path.Combine(_root, name);
         using GgufWriter writer = new(path);
         writer.SetMetadata("general.architecture", architecture);
+        if (architecture == "inkling2_loop") writer.SetMetadata("inkling2_loop.embedding_length", 16u);
         writer.AddTensor("t", new TensorShape(2, 2), DType.F32, () => new Tensor(new TensorShape(2, 2), DType.F32));
         writer.Flush();
         return path;
@@ -119,6 +122,29 @@ public sealed class TextInputCapabilitiesTests : IDisposable
         string text = WriteGguf("vision.gguf", "qwen3vl");
         WriteGguf("vision-mmproj.gguf", "clip");
         Assert.Equal(new TextInputCapabilities(Images: true, Video: false, RealtimeSession: false), TextService.InputCapabilities(text));
+    }
+
+    [Fact]
+    public void InklingRequiresItsOwnProjectorEvenInAMixedFolder()
+    {
+        string text = WriteGguf("inkling.gguf", "inkling2_loop");
+        WriteGguf("other-mmproj.gguf", "clip");
+        Inkling2VisionFixture.Write(Path.Combine(_root, "mmproj-wrong-width.gguf"), "F32", projection: 8);
+        Assert.Equal(TextInputCapabilities.None, TextService.InputCapabilities(text));
+        Inkling2VisionFixture.Write(Path.Combine(_root, "mmproj-Q8_0.gguf"), "Q8_0", projection: 16);
+        Assert.Equal(new TextInputCapabilities(true, false, false), TextService.InputCapabilities(text));
+    }
+
+    [Fact]
+    public void InklingFolderDetectsEmbeddedTowerFromTheHeader()
+    {
+        string folder = WriteFolder("inkling", "inkling2_loop");
+        string shard = Path.Combine(folder, "model-00001-of-00001.safetensors");
+        using Tensor weight = new(new TensorShape(4, 4), DType.BF16);
+        SafeTensorsWriter.Save(shard, new Dictionary<string, Tensor> { ["model.llm.embed.weight"] = weight });
+        Assert.Equal(TextInputCapabilities.None, TextService.InputCapabilities(folder));
+        SafeTensorsWriter.Save(shard, new Dictionary<string, Tensor> { ["model.visual.proj_in.weight"] = weight });
+        Assert.Equal(new TextInputCapabilities(true, false, false), TextService.InputCapabilities(folder));
     }
 
     [Theory]
