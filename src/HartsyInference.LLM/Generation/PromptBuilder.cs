@@ -27,9 +27,10 @@ public static class PromptBuilder
     {
         if (request.InklingReasoningEffort is double level)
         {
-            if (template is not Inkling2ChatTemplate inkling)
+            if (template is Inkling2ChatTemplate inkling)
+                return inkling.EncodeLevel(tokenizer, messages, true, request.EnableThinking, request.Tools, level);
+            if (request.ReasoningEffort is null)
                 throw new NotSupportedException("Fractional reasoning levels and none, minimal, medium or xhigh require an Inkling 2 model.");
-            return inkling.EncodeLevel(tokenizer, messages, true, request.EnableThinking, request.Tools, level);
         }
         return template.Encode(tokenizer, messages, true, request.EnableThinking, request.Tools, request.ReasoningEffort);
     }

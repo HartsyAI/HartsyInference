@@ -59,6 +59,8 @@ public sealed class ChatRequestFieldTests
     [InlineData("\"chat_template_kwargs\":{\"reasoning_effort\":\"medium\"}", null, 0.7)]
     [InlineData("\"reasoning_effort\":\"high\",\"chat_template_kwargs\":{\"reasoning_effort\":\"none\"}", 75, null)]
     [InlineData("\"reasoning_effort\":51", 51, null)]
+    [InlineData("\"reasoning_effort\":50", 50, 0.5)]
+    [InlineData("\"reasoning_effort\":75", 75, 0.75)]
     public void InklingAndStandardEffortsReachTheEngine(string fields, int? expectedEffort, double? expectedLevel)
     {
         TextRequest request = CompatEndpoints.ToTextRequest(Parse(fields));

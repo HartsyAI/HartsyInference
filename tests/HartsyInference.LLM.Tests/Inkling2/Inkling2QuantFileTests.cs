@@ -24,7 +24,7 @@ public sealed class Inkling2QuantFileTests(ITestOutputHelper log)
     public void PackedDownBanksMatchF32ThroughPrefillAndDecode(string codec)
     {
         using CpuBackend backend = new();
-        var (expected, actual, zero) = Compare(backend, GgufCodecRegistry.Registered.Single(type => type.Name == codec));
+        (float[] expected, float[] actual, float[] zero) = Compare(backend, GgufCodecRegistry.Registered.Single(type => type.Name == codec));
         Assert.Equal(expected, actual);
         Assert.NotEqual(zero, actual);
     }
@@ -42,7 +42,7 @@ public sealed class Inkling2QuantFileTests(ITestOutputHelper log)
 
         void Check(DType type, DType? alternate = null)
         {
-            var (expected, actual, zero) = Compare(cuda, type, alternate);
+            (float[] expected, float[] actual, float[] zero) = Compare(cuda, type, alternate);
             string label = alternate is null ? type.Name : $"{type.Name}+{alternate.Value.Name}";
             string route = cuda.SupportsResidentQuant(type) ? "resident" : "host";
             if (alternate is { } second) route += cuda.SupportsResidentQuant(second) ? "+resident" : "+host";

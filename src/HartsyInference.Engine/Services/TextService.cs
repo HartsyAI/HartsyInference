@@ -557,7 +557,7 @@ public sealed partial class TextService : ITextService, IDisposable
         if (request.InklingReasoningEffort is double level && spec.LocalPath is { Length: > 0 } path)
         {
             if (level is not (>= 0 and <= 0.99)) throw new ArgumentException("Inkling 2 reasoning effort must be in [0, 0.99].");
-            if (slot.Inkling2 is null || !TextDeviceSlot.SameModelPath(slot.LoadedPath, path))
+            if (request.ReasoningEffort is null && (slot.Inkling2 is null || !TextDeviceSlot.SameModelPath(slot.LoadedPath, path)))
                 RequireInklingEffortSupport(path);
         }
         // A load that replaces the model waits for the scheduled requests running on it. This wait happens before the device gate is taken,
@@ -1329,7 +1329,7 @@ public sealed partial class TextService : ITextService, IDisposable
         TextRequest request, bool rawCompletion, IReadOnlySet<int>? literalSpecialIds, int? reasoningClose)
     {
         if (!rawCompletion && template is Inkling2ChatTemplate && genRequest.EffectiveMessages() is not null)
-            return new Inkling2OutputParser(tokenizer, includeReasoning: request.EnableThinking != false);
+            return new Inkling2OutputParser(tokenizer, includeReasoning: TextSamplingDefaults.IsThinking(request, Inkling2Config.Architecture));
         if (!rawCompletion && genRequest.EffectiveMessages() is not null && MuseSparkOutputParser.Handles(template, tokenizer))
         {
             bool direct = template is MuseGlimmerChatTemplate && MuseGlimmerChatTemplate.DirectAnswer(genRequest.EnableThinking, genRequest.Tools);

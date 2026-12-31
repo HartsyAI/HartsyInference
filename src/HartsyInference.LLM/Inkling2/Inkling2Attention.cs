@@ -46,12 +46,15 @@ internal sealed class Inkling2Attention
     internal void Forward(IBackend backend, Inkling2Sequence.Visit state, int start, Tensor qInput, Tensor kInput, Tensor vInput,
         Tensor output, CancellationToken cancel = default)
     {
-        using Tensor q = Linear(backend, qInput, _q);
+        // Share a single upload across the query, distance, sink and gate projections.
+        using Tensor? resident = backend.Device.IsCuda ? ProjectionOps.MakeResident(backend, qInput) : null;
+        Tensor queryInput = resident ?? qInput;
+        using Tensor q = Linear(backend, queryInput, _q);
         using Tensor k = Linear(backend, kInput, _k);
         using Tensor v = Linear(backend, vInput, _v);
-        using Tensor rel = Linear(backend, qInput, _rel);
-        using Tensor sinks = Linear(backend, qInput, _sink);
-        using Tensor gate = Linear(backend, qInput, _gate);
+        using Tensor rel = Linear(backend, queryInput, _rel);
+        using Tensor sinks = Linear(backend, queryInput, _sink);
+        using Tensor gate = Linear(backend, queryInput, _gate);
         using Tensor? kt = _kDynamic is null ? null : Linear(backend, kInput, _kDynamic);
         using Tensor? vt = _vDynamic is null ? null : Linear(backend, vInput, _vDynamic);
         state.Convolve(k, _kConv, kt, start, 0, _cfg.HeadDim);

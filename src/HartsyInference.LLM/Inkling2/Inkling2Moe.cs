@@ -62,7 +62,9 @@ internal sealed class Inkling2Moe : IDisposable
             throw new ArgumentException($"Expected F32 [tokens, {_hidden}].", nameof(x));
         int rows = checked((int)x.Shape[0]);
         using Tensor batch = x.Reshape(new TensorShape(1, rows, _hidden));
-        return _moe.Forward(backend, batch, rows).IntoShape(x.Shape);
+        // The router and every selected expert read the same batch. Upload it once per visit.
+        using Tensor? resident = backend.Device.IsCuda ? ProjectionOps.MakeResident(backend, batch) : null;
+        return _moe.Forward(backend, resident ?? batch, rows).IntoShape(x.Shape);
     }
 
     private Tensor RouterF32(Tensor original)

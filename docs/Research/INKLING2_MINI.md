@@ -25,7 +25,8 @@ The default effort is high. The template maps none, minimal, low, medium, high, 
 0, 0.1, 0.2, 0.7, 0.9, 0.99 and 0.99. Disabling thinking selects zero and hides reasoning from parsed
 chat responses and streamed deltas. The model may still spend completion tokens on those messages.
 Use `reasoning_effort` or `chat_template_kwargs.reasoning_effort` in chat completions and
-`TextRequest.InklingReasoningEffort` for an exact native level. Model sampling defaults are temperature 1,
+`TextRequest.InklingReasoningEffort` for an exact native level. CLI and HTTP integer efforts are percentages
+capped at 0.99. For example, `50` selects 0.5 while `low` selects 0.2. Model sampling defaults are temperature 1,
 top-p 1, top-k 50 and min-p 0. Input parts preserve image order across user and tool turns.
 
 For greedy speculative decoding, enable `--speculative-decode`, or send `speculative_decode: true`

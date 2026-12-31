@@ -34,6 +34,8 @@ public sealed class Inkling2ChatTests
     [InlineData("max", "0.99")]
     [InlineData("0.123", "0.123")]
     [InlineData("42", "0.42")]
+    [InlineData("50", "0.5")]
+    [InlineData("75", "0.75")]
     public void NamedAndFractionalEffortsProduceTheExpectedPrompt(string? input, string expected)
     {
         (int? effort, double? level) = Inkling2ChatTemplate.ParseEffort(input);

@@ -37,7 +37,12 @@ public sealed class Inkling2ChatTemplate(string source, bool prependBos = false)
         }
         if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double level) && level is >= 0 and <= 0.99)
             return (null, level);
-        return (EncodeOptions.ParseReasoningEffort(value), null);
+        int effort = EncodeOptions.ParseReasoningEffort(value);
+        // The generic encoder uses 50 and 75 for low and high. Keep the literal percentage
+        // for Inkling and the original integer for other models until the template is known.
+        if (value is not ("low" or "high") && effort is EncodeOptions.LowReasoningEffort or EncodeOptions.HighReasoningEffort)
+            return (effort, effort / 100d);
+        return (effort, null);
     }
 
     /// <inheritdoc/>
