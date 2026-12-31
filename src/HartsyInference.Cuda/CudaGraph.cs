@@ -209,6 +209,7 @@ public sealed class CudaGraph : IDisposable
 
     private void DestroyExec(bool throwOnError = true)
     {
+        Launched = false;
         nint graphExec = Interlocked.Exchange(ref _graphExec, 0);
         if (graphExec != 0)
         {

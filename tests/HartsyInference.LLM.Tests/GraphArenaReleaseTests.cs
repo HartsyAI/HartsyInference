@@ -137,6 +137,29 @@ public sealed class GraphArenaReleaseTests
         Assert.Empty(state.GraphAllocations);
     }
 
+    [Fact]
+    public void StepGraphOwnershipExcludesUploadsAndReleasesRepeatedAddresses()
+    {
+        GpuTransferHelper.State state = new();
+        const ulong upload = 0x100000, output = 0x200000;
+        state.CaptureAllocs[upload] = (64, 2);
+        for (int i = 0; i < 8; i++)
+        {
+            state.CaptureAllocs[output] = (64, 1);
+            HashSet<ulong>? captured = GpuTransferHelper.TakeStepGraphAllocations(state, 1, live: true);
+            Assert.NotNull(captured);
+            Assert.Equal(output, Assert.Single(captured));
+            Assert.Equal(output, Assert.Single(state.GraphAllocations));
+            Assert.Equal(upload, Assert.Single(state.CaptureAllocs).Key);
+            GpuTransferHelper.ForgetGraphAllocations(state, captured, readBack: false);
+            Assert.Empty(state.GraphAllocations);
+        }
+        state.CaptureAllocs[output] = (64, 1);
+        GpuTransferHelper.PurgeAbortedCaptureAllocs(state, 1);
+        Assert.Equal(upload, Assert.Single(state.CaptureAllocs).Key);
+        Assert.Empty(state.GraphAllocations);
+    }
+
     private static void Activate(GpuTransferHelper.State state, ulong arena)
     {
         state.LiveArenas.Add((arena, Capacity));

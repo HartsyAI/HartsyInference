@@ -80,8 +80,9 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
         public int Next;
         public GraphDecodeSession? GraphSession;
 
-        /// <summary>The result the request completes with once this sequence is released; null for a cancelled request.</summary>
+        /// <summary>Outcome to publish after release. Both fields are null for a cancelled request.</summary>
         public GenerationResult? Result;
+        public Exception? Failure;
 
         /// <summary>Pages this sequence reserved at admission; returned to <see cref="_reservedPages"/> when it leaves the active set.</summary>
         public int ReservedPages;
@@ -152,6 +153,9 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     /// <summary>The queue can close before the loop finishes releasing its last active sequences.</summary>
     internal bool IsClosed => IsStopping || _closing || !IsLoopAlive;
 
+    /// <summary>Admission is suspended while an unload waits for active requests. A timeout can reopen it.</summary>
+    internal bool IsDraining => Volatile.Read(ref _draining) != 0;
+
     /// <summary>Starts an independent worker with the same model, admission limits and device gate after a loop failure.</summary>
     internal DynamicBatchScheduler CreateReplacement(out PagedKvPool? pool)
     {
@@ -217,7 +221,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
     public Task<GenerationResult> SubmitAsync(GenerationRequest request, Action<int>? onToken, CancellationToken ct)
     {
         TaskCompletionSource<GenerationResult> tcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (Volatile.Read(ref _draining) != 0)
+        if (IsDraining)
         {
             tcs.SetException(new SchedulerStoppedException());
             return tcs.Task;
@@ -265,26 +269,14 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                 for (int i = active.Count - 1; i >= 0; i--)
                 {
                     ActiveSeq seq = active[i];
-                    // A halted reply ends with its result, read before the cancellation its caller may also have raised.
-                    bool halted = seq.Pending.Request.IsHalted;
-                    if (!halted && seq.Pending.Ct.IsCancellationRequested)
+                    if (!TryFinish(seq))
                     {
-                        evicted.Add(seq);
-                        Retire(seq);
-                        active.RemoveAt(i);
+                        feeders.Add(seq);
                         continue;
                     }
-                    bool stoppedNow = halted || seq.Stops.Contains(seq.Next);
-                    bool atLimit = seq.Generated.Count >= seq.Pending.Request.MaxTokens;
-                    if (stoppedNow || atLimit)
-                    {
-                        seq.Result = BuildResult(seq, stoppedNow);
-                        evicted.Add(seq);
-                        Retire(seq);
-                        active.RemoveAt(i);
-                        continue;
-                    }
-                    feeders.Add(seq);
+                    evicted.Add(seq);
+                    Retire(seq);
+                    active.RemoveAt(i);
                 }
                 Volatile.Write(ref _activeCount, active.Count);
                 if (evicted.Count > 0)
@@ -295,11 +287,8 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                     // eviction this round into ONE gated call so disposal never races concurrent GPU work
                     // from another gated caller (diffusion, another model's scheduler), same rationale as
                     // every other GPU-touching step here.
-                    await ReleaseThenCompleteAsync(evicted, static seq =>
-                    {
-                        if (seq.Result is { } result) seq.Pending.Completion.TrySetResult(result);
-                        else seq.Pending.Completion.TrySetCanceled(seq.Pending.Ct);
-                    }).ConfigureAwait(false);
+                    await ReleaseThenCompleteAsync(evicted, Complete).ConfigureAwait(false);
+                    evicted.Clear();
                 }
                 if (feeders.Count == 0) continue;
 
@@ -317,7 +306,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                             seq.GraphSession.Dispose();
                             seq.GraphSession = null;
                         }
-                        RunDecodeRound(feeders);
+                        RunDecodeRound(feeders, evicted);
                     };
 
                 try
@@ -341,12 +330,18 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                     // design, but an ordinary C# exception from anywhere else in the decode path is not,
                     // and previously got the same silent-wedge treatment).
                     Logs.Error($"DynamicBatchScheduler: decode round failed for {feeders.Count} sequence(s), failing them and continuing", ex);
-                    foreach (ActiveSeq seq in feeders)
+                    foreach (ActiveSeq seq in feeders) seq.Failure = ex;
+                    evicted.AddRange(feeders);
+                }
+                if (evicted.Count > 0)
+                {
+                    foreach (ActiveSeq seq in evicted)
                     {
                         Retire(seq);
                         active.Remove(seq);
                     }
-                    await ReleaseThenCompleteAsync(feeders, seq => seq.Pending.Completion.TrySetException(ex)).ConfigureAwait(false);
+                    Volatile.Write(ref _activeCount, active.Count);
+                    await ReleaseThenCompleteAsync(evicted, Complete).ConfigureAwait(false);
                 }
             }
         }
@@ -359,6 +354,32 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
             if (active.Count > 0)
                 await ReleaseThenCompleteAsync(active, static seq => seq.Pending.Completion.TrySetException(new SchedulerStoppedException())).ConfigureAwait(false);
         }
+    }
+
+    private static void Complete(ActiveSeq seq)
+    {
+        if (seq.Failure is { } error) seq.Pending.Completion.TrySetException(error);
+        else if (seq.Result is { } result) seq.Pending.Completion.TrySetResult(result);
+        else seq.Pending.Completion.TrySetCanceled(seq.Pending.Ct);
+    }
+
+    private bool TryFinish(ActiveSeq seq)
+    {
+        try
+        {
+            // A halt returns the reply even if the same callback also triggered cancellation.
+            bool halted = seq.Pending.Request.IsHalted;
+            if (!halted && seq.Pending.Ct.IsCancellationRequested) return true;
+            bool stopped = halted || seq.Stops.Contains(seq.Next);
+            if (!stopped && seq.Generated.Count < seq.Pending.Request.MaxTokens) return false;
+            seq.Result = BuildResult(seq, stopped);
+        }
+        catch (Exception error)
+        {
+            // A halt callback or tokenizer failure must not strand peers already removed from the active list.
+            seq.Failure = error;
+        }
+        return true;
     }
 
     /// <summary>Releases <paramref name="seqs"/> in one gated call, then completes each request with <paramref name="complete"/>, even when the release throws. A request
@@ -391,7 +412,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
                     continue;
                 }
                 // Read after shutdown was requested, or while draining: failed, not admitted, since the loop is about to stop or take no more work.
-                if (_shutdown.IsCancellationRequested || Volatile.Read(ref _draining) != 0)
+                if (_shutdown.IsCancellationRequested || IsDraining)
                 {
                     Leave();
                     pending.Completion.TrySetException(new SchedulerStoppedException());
@@ -412,7 +433,7 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
         {
             // Shutdown stops admission. The waiters not yet admitted are failed by FailQueued in the loop's finally, not prefilled after shutdown began.
             if (_shutdown.IsCancellationRequested) return;
-            if (Volatile.Read(ref _draining) != 0) return;
+            if (IsDraining) return;
             PendingRequest? head;
             lock (_waitingGate) head = _waiting.Count > 0 ? _waiting.Peek() : null;
             if (head is null) return;
@@ -742,8 +763,23 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
         return _graphModel!.CaptureDecodeGraph(cache, promptLen, firstToken, repetitionPenalty);
     }
 
-    private void RunDecodeRound(List<ActiveSeq> feeders)
+    private void RunDecodeRound(List<ActiveSeq> feeders, List<ActiveSeq> evicted)
     {
+        // No shared KV writes have begun. A failed token callback can still leave the batch safely.
+        for (int i = 0; i < feeders.Count; i++)
+        {
+            ActiveSeq seq = feeders[i];
+            seq.Generated.Add(seq.Next);
+            try { seq.Pending.OnToken?.Invoke(seq.Next); }
+            catch (Exception error)
+            {
+                seq.Failure = error;
+                evicted.Add(seq);
+                feeders.RemoveAt(i--);
+            }
+        }
+        if (feeders.Count == 0) return;
+
         using HartsyInference.Core.Backends.Attention.AttentionEvidenceContext evidence =
             HartsyInference.Core.Backends.Attention.AttentionEvidence.Context("scheduler.decode");
         HartsyInference.Core.Backends.Attention.AttentionEvidence.Observed(
@@ -757,8 +793,6 @@ public sealed class DynamicBatchScheduler : IBatchScheduler, IDisposable
             ActiveSeq seq = feeders[b];
             tokens[b] = seq.Next;
             states[b] = seq.Cache;
-            seq.Generated.Add(seq.Next);
-            seq.Pending.OnToken?.Invoke(seq.Next);
         }
 
         using Tensor hidden = _model.DecodeBatch(tokens, states);

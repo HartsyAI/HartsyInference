@@ -108,6 +108,21 @@ extern "C" __global__ void sum_products_groups_f32(
     const float* __restrict__ b,
     SumProductsArgs g)
 {
+    // One warp covers a short dot. Preserve the shared reduction's F64 addition tree.
+    if (blockDim.x == 32 && g.terms == TERM_DOT && g.perGroup <= 32)
+    {
+        for (unsigned long long group = blockIdx.x; group < g.groups; group += gridDim.x)
+        {
+            Sums s = { 0.0, 0.0, 0.0 };
+            if (threadIdx.x < g.perGroup)
+                add_element(s, a, b, g, group * g.perGroup + threadIdx.x);
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1)
+                s.dot += __shfl_down_sync(0xffffffff, s.dot, offset);
+            if (threadIdx.x == 0) store_sums(out, group, s, g);
+        }
+        return;
+    }
     extern __shared__ double shared[];
     for (unsigned long long group = blockIdx.x; group < g.groups; group += gridDim.x)
     {

@@ -1207,6 +1207,7 @@ public sealed class InferenceEngine : IInferenceEngine
             // Explicit: the fallback would lowercase to "longcatimage", which no recipe matches.
             ModelArchitecture.LongCatImage => "longcat-image",
             ModelArchitecture.Flux3 => "flux3",
+            ModelArchitecture.DreamLite2 => "dreamlite2",
             ModelArchitecture.MossImage => "moss-image",
             // Explicit: the fallback would lowercase to "ovisimage", which no recipe matches.
             ModelArchitecture.OvisImage => "ovis-image",

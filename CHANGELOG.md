@@ -3,9 +3,13 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
-## alpha.578
+## alpha.579
 
 - Add Inkling 2 Mini text and image generation from mainline GGUF and official safetensors, with reasoning effort, tools and variable-loop checkpoints.
+
+## alpha.578
+
+- Generate and edit images with ByteDance DreamLite2 Base and Mobile, including quantized checkpoints.
 
 ## alpha.577
 

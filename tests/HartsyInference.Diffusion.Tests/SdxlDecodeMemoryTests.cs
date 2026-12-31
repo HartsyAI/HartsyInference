@@ -88,7 +88,8 @@ public sealed class SdxlDecodeMemoryTests
         Assert.Equal(0, ((DecodeBackend)other).Probes);
     }
 
-    private static IBackend CreateBackend(DeviceKind device, LeverState keep = LeverState.Auto)
+    /// <summary>A memory probe with a two GiB im2col band cap and configurable weight residency.</summary>
+    internal static IBackend CreateBackend(DeviceKind device, LeverState keep = LeverState.Auto)
     {
         IBackend backend = DispatchProxy.Create<IBackend, DecodeBackend>();
         ((DecodeBackend)backend).Device = device;
@@ -102,6 +103,7 @@ public sealed class SdxlDecodeMemoryTests
         public long Free { get; set; }
         public long AfterTrim { get; set; }
         public bool Warm { get; set; }
+        public long WeightBytes { get; set; } = -1;
         public int Syncs { get; private set; }
         public int Probes { get; private set; }
         public List<Tensor> Freed { get; } = [];
@@ -111,10 +113,12 @@ public sealed class SdxlDecodeMemoryTests
             switch (targetMethod?.Name)
             {
                 case "get_Device": return Device;
+                case "get_Capabilities": return new BackendCapabilities { Name = "test", BandsIm2Col = true, Im2ColWorkspaceCapBytes = 2L << 30 };
                 case "Sync": Syncs++; return null;
                 case "FreeMemoryBytes": Probes++; return Free;
                 case "TrimMemoryPool": Free = AfterTrim; return null;
                 case "IsWeightResident": return Warm;
+                case "WeightDeviceBytes": return WeightBytes;
                 case "FreeWeights": Freed.AddRange((IEnumerable<Tensor>)args![0]!); return null;
                 case "Dispose": return null;
                 default: throw new NotSupportedException(targetMethod?.Name);

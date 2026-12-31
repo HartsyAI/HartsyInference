@@ -367,8 +367,10 @@ public sealed partial class TextService : ITextService, IDisposable
     private DeploymentState ServingState(DeploymentRecord record, out TextDeviceSlot? slot)
     {
         _slots.TryGetValue(record.DeviceKey, out slot);
-        return record.State == DeploymentState.Ready && slot?.Scheduler is { IsClosed: true }
-            ? DeploymentState.Degraded : record.State;
+        if (record.State != DeploymentState.Ready || slot?.Scheduler is not { } scheduler) return record.State;
+        if (scheduler.IsClosed) return DeploymentState.Degraded;
+        // The registry still owns the model. A timed-out unload resumes admission on this same worker.
+        return scheduler.IsDraining ? DeploymentState.Draining : DeploymentState.Ready;
     }
 
     private DeploymentStatus Snapshot(DeploymentRecord record)
@@ -1091,7 +1093,7 @@ public sealed partial class TextService : ITextService, IDisposable
         return run.Finish(result);
     }
 
-    /// <summary>The scheduler route: the request joins <paramref name="scheduler"/>'s batch and completes with its own result. Parsing, the filter and the stop reason are the pipeline route's. The token callback never throws on this route: it runs inside a decode round shared with other requests, and a throw would fail all of them. The scheduler evicts a cancelled or filter-stopped request on its next round instead.</summary>
+    /// <summary>Submits one request to the shared scheduler. Cancellation and filter stops take effect at the next round.</summary>
     private async Task<GenOutcome> RunScheduledAsync(DynamicBatchScheduler scheduler, TextDeviceSlot slot, TextRequest request,
         Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel)
     {

@@ -17,7 +17,7 @@ public sealed class PassthroughKeyMapper : IGgufKeyMapper
     // Without this, the heuristic misfires — e.g. Qwen3-VL's fused v.blk.N.attn_qkv makes PhiKeyMapper claim the file
     // and drop the vision tensors (mmproj then fails to load, model silently degrades to text-only).
     public IReadOnlyCollection<string> Architectures => ["passthrough", "bert", "nomic-bert", "nomic-bert-moe", "jina-bert-v2", "neo-bert",
-        "mamba", "mamba2", "rwkv6", "rwkv7", "t5", "t5encoder", "qwen35", "qwen35moe", "sensenova_loop", "qwen4exp", "clef2", "clip", "inkling2_loop"];
+        "mamba", "mamba2", "rwkv6", "rwkv7", "t5", "t5encoder", "qwen35", "qwen35moe", "sensenova_loop", "qwen4exp", "clef2", "clip", "dreamlite2", "inkling2_loop"];
 
     public bool MatchesByKeys(IEnumerable<string> tensorNames) => true;
     public string? MapKey(string ggufKey) => ggufKey;
