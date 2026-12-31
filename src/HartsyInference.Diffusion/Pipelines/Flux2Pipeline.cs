@@ -31,8 +31,6 @@ public sealed unsafe class Flux2Pipeline : DiffusionPipelineBase
     private readonly float _bnEps;
     private readonly int[] _hiddenLayers;
 
-    /// <summary>Keeps the DiT weights GPU-resident across generations (skips the post-loop free + next-gen re-upload). A prompt-cache MISS frees the DiT before the text-encoder forward — Dev's Mistral-Small (~12 GB fp4) and the 32B Q4 DiT (~18 GB) cannot coexist on a 24 GB card, which is also why this pipeline stages weights at all. Standard-profile default ON (vram.keepModels=false disables).</summary>
-    private bool KeepModelsResident => VramLevers.KeepResident(Backend);
     private bool _ditResident;
 
     // Prompt-embedding cache (last-used), keyed on the tokenizer ids — the Krea2/Chroma pattern. A hit
@@ -89,11 +87,7 @@ public sealed unsafe class Flux2Pipeline : DiffusionPipelineBase
         Logs.Info($"Flux.2: encoding {schedule.Variants.Count} scheduled prompt variants "
             + $"(<alternate:>/<fromto[N]:>) across {schedule.StepToVariant.Length} steps.");
         if (_ditResident)
-        {
-            _transformer.InvalidateStepGraph(Backend);
-            Backend.FreeWeights(_transformer.EnumerateWeights());
-            _ditResident = false;
-        }
+            ReleaseDenoiser();
         List<Tensor> encoded = new List<Tensor>(schedule.Variants.Count);
         try
         {
@@ -215,11 +209,7 @@ public sealed unsafe class Flux2Pipeline : DiffusionPipelineBase
             // The TE cannot coexist with a resident DiT (Dev: ~12 GB fp4 TE + ~18 GB Q4 DiT on 24 GB);
             // evict for this encode, the denoise section re-preloads. Cache hits never pay this.
             if (_ditResident)
-            {
-_transformer.InvalidateStepGraph(Backend);
-                                Backend.FreeWeights(_transformer.EnumerateWeights());
-                _ditResident = false;
-            }
+                ReleaseDenoiser();
 
             int[][] batchedTokenIds = [promptTokenIds];
             try
@@ -563,18 +553,10 @@ _transformer.InvalidateStepGraph(Backend);
         packedSourceLatent?.Dispose();
         packedMask?.Dispose();
 
-        // Free the DiT before VAE decode unless KEEP_MODELS keeps it resident (the 32-channel decode's
-        // tiled fallback covers the tight case; a future prompt-cache miss evicts before the TE).
-        if (!KeepModelsResident)
-        {
-            _transformer.InvalidateStepGraph(Backend);
-            Backend.FreeWeights(_transformer.EnumerateWeights());
-            _ditResident = false;
-        }
-        else
-        {
-            _ditResident = true;
-        }
+        VramPolicy policy = VramPolicyRegistry.Resolve(Backend);
+        _ditResident = VramLevers.KeepResident(policy);
+        if (!_ditResident)
+            ReleaseDenoiser();
 
         // ── 5–7. BN un-normalize, unpack and 2×2 unpatchify: [B, S, 128] → [B, 32, latH, latW] ──
         // latent = latent * sqrt(running_var + eps) + running_mean, per channel, on the tokens
@@ -583,11 +565,19 @@ _transformer.InvalidateStepGraph(Backend);
         packedLatent.Dispose();
 
         // ── 8. VAE decode: [B, 32, latH, latW] → [B, 3, imgH, imgW] ──
-        // Tiled decode: caps im2col workspace at ~2.4 GB per tile.
-        Logs.Verbose("Decoding latents (tiled F32 path)...");
+        Tensor image;
         Stopwatch vaeSw = Stopwatch.StartNew();
-        Tensor image = _vaeDecoder.DecodeTiled(Backend, latent32);
-        latent32.Dispose();
+        using (latent32)
+        {
+            // GroupNorm and mid-block attention see a different image when decode falls back to tiles.
+            if (_ditResident && CanReclaimForDecode(Backend, policy, _vaeDecoder, latent32, _transformer.EnumerateWeights()))
+            {
+                Logs.Info("[Flux.2] Releasing the denoiser for a full-resolution VAE decode.");
+                ReleaseDenoiser();
+                Backend.TrimMemoryPool();
+            }
+            image = _vaeDecoder.DecodeTiled(Backend, latent32);
+        }
         vaeSw.Stop();
         Logs.Verbose($"VAE decode done in {vaeSw.ElapsedMilliseconds}ms");
 
@@ -625,6 +615,38 @@ _transformer.InvalidateStepGraph(Backend);
     {
         return Flux2LatentOps.FromPackedTokens(Backend, packed, patchHeight, patchWidth, _bnMean, _bnVar, _bnEps,
             _config.VaeLatentChannels, _config.PatchSize);
+    }
+
+    /// <summary>Whether evicting automatically retained weights can cover the decoder's post-trim shortfall.</summary>
+    internal static bool CanReclaimForDecode(IBackend backend, VramPolicy policy, VaeDecoder decoder, Tensor latent, IEnumerable<Tensor> weights)
+    {
+        if (!backend.Device.IsGpu || ResidentWeights.RequiresRetention(policy))
+            return false;
+        long shortfall = decoder.FullResolutionShortfall(backend, (int)latent.Shape[0], (int)latent.Shape[2], (int)latent.Shape[3]);
+        if (shortfall == 0)
+            return false;
+        foreach (Tensor weight in weights)
+        {
+            long bytes = backend.WeightDeviceBytes(weight);
+            if (bytes < 0)
+            {
+                if (!backend.IsWeightResident(weight))
+                    continue;
+                bytes = weight.DType.ComputeByteCount(weight.ElementCount);
+            }
+            shortfall -= bytes;
+            if (shortfall <= 0)
+                return true;
+        }
+        return false;
+    }
+
+    private void ReleaseDenoiser()
+    {
+        Backend.Sync();
+        _transformer.InvalidateStepGraph(Backend);
+        Backend.FreeWeights(_transformer.EnumerateWeights());
+        _ditResident = false;
     }
 
     /// <summary>Builds the initial packed latent for Flux.2 denoising. T2I: fresh noise scaled by initSigma. Img2img: source goes VAE-encode → 2×2 patchify → BN-normalize → pack → AddNoise at sigma[startStep].
