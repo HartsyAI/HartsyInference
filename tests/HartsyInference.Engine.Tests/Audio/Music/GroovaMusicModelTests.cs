@@ -22,7 +22,7 @@ public sealed class GroovaMusicModelTests
         Assert.Equal(1.5, filled.CfgScale);
         Assert.Equal(30, filled.Duration);
         Assert.ThrowsAny<ArgumentException>(() => engine.Music.Validate(spec, request with { Duration = 401 }));
-        Assert.ThrowsAny<ArgumentException>(() => engine.Music.Validate(spec, request with { InferSteps = 0 }));
+        Assert.ThrowsAny<ArgumentException>(() => engine.Music.Validate(spec, request with { InferSteps = 1 }));
         Assert.ThrowsAny<ArgumentException>(() => engine.Music.Validate(spec, request with { CfgScale = double.NaN }));
     }
 

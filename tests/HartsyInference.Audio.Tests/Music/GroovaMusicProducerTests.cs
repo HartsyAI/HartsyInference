@@ -32,6 +32,8 @@ public sealed class GroovaMusicProducerTests
                 NumLayers = 1, VocabSize = 16, AttentionBias = true,
             };
             using GroovaMusicProducer model = new(weights, new float[64], Enumerable.Repeat(1f, 64).ToArray(), config, 1);
+            Assert.Throws<ArgumentOutOfRangeException>(() =>
+                model.Generate(cpu, [1, 2, 3], 0.32, 1, 1.5f, 42, null, default));
             using CancellationTokenSource cts = new();
             Assert.ThrowsAny<OperationCanceledException>(() =>
                 model.Generate(cpu, [1, 2, 3], 0.32, 4, 1.5f, 42, (_, _) => cts.Cancel(), cts.Token));

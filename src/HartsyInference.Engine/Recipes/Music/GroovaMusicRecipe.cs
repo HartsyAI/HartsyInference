@@ -27,7 +27,7 @@ public sealed class GroovaMusicRecipe : IMusicRecipe
         {
             throw new ArgumentOutOfRangeException(nameof(request.Duration), "GroovaMusic needs a positive, finite duration.");
         }
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(request.InferSteps.Filled(), nameof(request.InferSteps));
+        ArgumentOutOfRangeException.ThrowIfLessThan(request.InferSteps.Filled(), 2, nameof(request.InferSteps));
         if (!float.IsFinite((float)request.CfgScale.Filled()))
         {
             throw new ArgumentOutOfRangeException(nameof(request.CfgScale), "GroovaMusic guidance must be finite.");

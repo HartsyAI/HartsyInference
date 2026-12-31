@@ -72,6 +72,8 @@ public sealed class GroovaMusicProducer : IDisposable
         int seed, Action<int, int>? progress, CancellationToken cancel)
     {
         cancel.ThrowIfCancellationRequested();
+        // CFG-Zero* skips the first interval, so one step would return the initial noise.
+        ArgumentOutOfRangeException.ThrowIfLessThan(steps, 2);
         int patches = PatchCount(prefix.Length, seconds);
         int capacity = prefix.Length + patches;
         using IKvCache mainCache = KvCaches.ForDecode(_config.NumLayers, _config.NumKvHeads, _config.HeadDim, capacity);
