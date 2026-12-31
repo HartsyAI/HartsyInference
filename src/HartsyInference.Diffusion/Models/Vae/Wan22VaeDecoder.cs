@@ -5,11 +5,11 @@ namespace HartsyInference.Diffusion.Models.Vae;
 
 /// <summary>Wan2.2 3D causal VAE decoder (<c>WanVAE_</c> decode path + <c>Decoder3d</c> in <c>vae2_2.py</c>), assembled from the verified reusable blocks (<see cref="CausalConv3d"/>, <see cref="Wan22ResidualBlock"/>, <see cref="Wan22AttentionBlock"/>, <see cref="Wan22Resample"/>, <see cref="DupUp3D"/>, <see cref="WanRmsNorm"/>, <see cref="Wan22VaePatch"/>, <see cref="Wan22VaeLatentNorm"/>). Used by Lance (image + video); reusable by any Wan2.2-VAE consumer.
 ///
-/// <para><b>Scope:</b> this implements the <b>image / first-chunk</b> decode path (T=1), which is fully <b>stateless</b> — the upstream driver decodes frame 0 with <c>first_chunk=True</c> and a fresh all-None cache, so every conv zero-pads and the temporal <c>time_conv</c> is skipped. Multi-frame video (chunks 2+, <c>feat_cache</c> streaming) is a documented follow-up. <b>Numeric output is validation-pending vs the real checkpoint</b> (no weights available in this environment); structure + shapes are CPU-tested.</para>
-///
 /// <para>Decode: <c>z·std+mean → conv2(48→48) → conv1(48→1024) → [Res,Attn,Res] → 4 up-stages → head(RMS,SiLU,conv→12) → unpatchify(2) → RGB</c>. Spatial 8× (3 upsampling stages) × unpatchify 2× = 16×.</para></summary>
 public sealed unsafe class Wan22VaeDecoder : IWanVaeDecoder
 {
+    internal bool OffloadHistory { get; init; }
+
     private readonly int _zDim;
     private readonly int _dim;
     private readonly int[] _dimMult;
@@ -201,10 +201,10 @@ public sealed unsafe class Wan22VaeDecoder : IWanVaeDecoder
             yield return ToF32(backend, rgb);
             yield break;
         }
-        using Wan22StreamCache cache = new();
+        using Wan22StreamCache cache = new() { OffloadHistory = OffloadHistory };
         for (int i = 0; i < t; i++)
         {
-            cache.NewFrame();
+            cache.NewFrame(last: i == t - 1);
             Tensor frame = Vae3dLayout.SliceFrames(backend, x, i, 1);
             Tensor twelve = DecodeFrame(backend, frame, cache, firstChunk: i == 0);
             frame.Dispose();
