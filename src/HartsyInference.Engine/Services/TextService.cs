@@ -1067,7 +1067,7 @@ public sealed partial class TextService : ITextService, IDisposable
         return run.Finish(result);
     }
 
-    /// <summary>The scheduler route: the request joins <paramref name="scheduler"/>'s batch and completes with its own result. Parsing, the filter and the stop reason are the pipeline route's. The token callback never throws on this route: it runs inside a decode round shared with other requests, and a throw would fail all of them. The scheduler evicts a cancelled or filter-stopped request on its next round instead.</summary>
+    /// <summary>Submits one request to the shared scheduler. Cancellation and filter stops take effect at the next round.</summary>
     private async Task<GenOutcome> RunScheduledAsync(DynamicBatchScheduler scheduler, TextDeviceSlot slot, TextRequest request,
         Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel)
     {
