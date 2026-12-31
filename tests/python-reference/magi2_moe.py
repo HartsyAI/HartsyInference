@@ -11,9 +11,9 @@ from safetensors.torch import save_file
 from magi2_expert import decode, project, unpack
 
 
-def evaluate(stream, index, base):
+def reader(stream, index, base, prefix):
     def read(name):
-        item = index["block.layers.2.mlp." + name]
+        item = index[prefix + name]
         start, end = item["data_offsets"]
         stream.seek(base + start)
         dtype = {"F32": torch.float32, "I8": torch.int8, "F8_E4M3": torch.float8_e4m3fn}[item["dtype"]]
@@ -24,9 +24,17 @@ def evaluate(stream, index, base):
         book = read(name + ".weight_codebook")
         scales = read(name + ".weight_s_rel")
         rows = read(name + ".weight_s_channel")
-        return torch.cat([unpack(q[i:i+256], book, scales[i:i+256], rows[i:i+256]) for i in range(0, len(q), 256)])
+        # A dense chunk can be zero, e.g. the final block's text up projection.
+        return torch.cat([unpack(q[i:i+256], book, scales[i:i+256], rows[i:i+256], allow_zero=True)
+                          for i in range(0, len(q), 256)])
 
-    inputs = torch.randn(3, 6144, generator=torch.Generator().manual_seed(42)).bfloat16()
+    return read, dense
+
+
+def evaluate(stream, index, base, layer=2, inputs=None):
+    read, dense = reader(stream, index, base, f"block.layers.{layer}.mlp.")
+    if inputs is None:
+        inputs = torch.randn(3, 6144, generator=torch.Generator().manual_seed(42)).bfloat16()
     norm = inputs.float() * torch.rsqrt(inputs.float().square().mean(-1, keepdim=True) + 1e-6)
     x = (norm * read("pre_norm.weight").reshape(3, 6144)).bfloat16()
     split = (x @ dense("split_linear").T).reshape(3, 16, 512)
@@ -38,7 +46,7 @@ def evaluate(stream, index, base):
     heads = torch.zeros_like(split, dtype=torch.float32)
     for h in range(16):
         for expert in ids[h].unique(sorted=True).tolist():
-            selected = {k: decode(stream, index, base, k, expert, h) for k in ("W_gate_up", "W_down")}
+            selected = {k: decode(stream, index, base, k, expert, h, layer) for k in ("W_gate_up", "W_down")}
             tokens, slots = torch.where(ids[h] == expert)
             y = project(split[tokens, h], selected)
             heads[:, h].index_add_(0, tokens, y.float() * weights[h, tokens, slots, None])

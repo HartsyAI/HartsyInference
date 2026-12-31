@@ -1,5 +1,8 @@
 using System.Security.Cryptography;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Backends.Experts;
+using HartsyInference.Core.Moe;
+using HartsyInference.Core.Moe.Residency;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Diffusion.Models.Magi2;
 using HartsyInference.Diffusion.Streaming;
@@ -75,6 +78,26 @@ public sealed class Magi2ExpertParityTests(ITestOutputHelper output)
         using Tensor target = expected.ReadTensor("combined");
         head.Forward(backend, actual, rows);
         AssertClose("combined", actual, target, 0.01, 0.025);
+
+        // Use the host implementation of the device cache so this exercises the lease path without CUDA.
+        const long bytes = Magi2Residency.ExpertBytes;
+        using CpuBackend host = new();
+        MoeExpertOffload offload = new(new HostExpertCache(bytes), null, new DecayedLfuHysteresisPolicy(1, 0));
+        using Magi2Residency residency = new(host, 2 * bytes + 1, offload);
+        using TensorReadAhead<Magi2ExpertRead> reader = new(static request => request.Load());
+        using Tensor cached = new(rows.Shape, DType.BF16);
+        for (int pass = 0; pass < 2; pass++)
+        {
+            head.Forward(backend, cached, rows, reader: reader, residency: residency);
+            Assert.True(actual.AsReadOnlySpan<ushort>().SequenceEqual(cached.AsReadOnlySpan<ushort>()));
+            Assert.Equal(2 * bytes, residency.Stats.ResidentBytes);
+            Assert.Equal(bytes, offload.Cache.Stats.ResidentBytes);
+            Assert.Equal(0, residency.Stats.PinnedExperts);
+            Assert.Equal(0, offload.Cache.Stats.PinnedExperts);
+            Assert.False(reader.Pending);
+        }
+        Assert.True(offload.Stats.ResidentRows > 0);
+        Assert.Equal(32, offload.Stats.ResidentRows + offload.Stats.HostRows);
         Assert.Equal(0, source.MappedShardCount);
     }
 
@@ -127,6 +150,16 @@ public sealed class Magi2ExpertParityTests(ITestOutputHelper output)
         Assert.Equal(DType.BF16, actual.DType);
         using Tensor actualFloat = actual.CastTo(DType.F32);
         using Tensor targetFloat = target.CastTo(DType.F32);
+        Magi2Parity.Check(output, name, actualFloat, targetFloat, relativeLimit, absoluteLimit);
+    }
+}
+
+internal static class Magi2Parity
+{
+    internal static void Check(ITestOutputHelper output, string name, Tensor actualFloat, Tensor targetFloat,
+        double relativeLimit, double absoluteLimit)
+    {
+        Assert.Equal(targetFloat.Shape, actualFloat.Shape);
         ReadOnlySpan<float> values = actualFloat.AsReadOnlySpan<float>();
         ReadOnlySpan<float> baseline = targetFloat.AsReadOnlySpan<float>();
         double error = 0, norm = 0, max = 0;
@@ -147,12 +180,13 @@ public sealed class Magi2ExpertParityTests(ITestOutputHelper output)
         Assert.InRange(max, 0, absoluteLimit);
     }
 
-    private sealed class Magi2FactAttribute : FactAttribute
+}
+
+internal sealed class Magi2FactAttribute : FactAttribute
+{
+    public Magi2FactAttribute(string reference = "MAGI2_REFERENCE")
     {
-        public Magi2FactAttribute()
-        {
-            if (Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") != "1")
-                Skip = RealWeightsFactAttribute.MissingFileSkip(["MAGI2_W4A8", "MAGI2_REFERENCE"]);
-        }
+        if (Environment.GetEnvironmentVariable("HARTSY_REQUIRE_REAL_WEIGHTS") != "1")
+            Skip = RealWeightsFactAttribute.MissingFileSkip(["MAGI2_W4A8", reference]);
     }
 }

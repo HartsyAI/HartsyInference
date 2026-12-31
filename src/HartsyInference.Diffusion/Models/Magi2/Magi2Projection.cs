@@ -18,6 +18,8 @@ internal sealed class Magi2Projection
     private readonly int _columns;
     private readonly bool _packed;
 
+    internal int Columns => _columns;
+
     internal Magi2Projection(ShardedSafeTensorSet source, string key, int rows, int columns, int groups, bool packed)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rows);
