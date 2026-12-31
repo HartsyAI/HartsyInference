@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.577
+
+- Add local CPU image input and reasoning effort controls for Mistral 5 Nano.
+
 ## alpha.576
 
 - Add experimental local MAGI-2 W4A8 audio and video generation on CUDA with bounded expert caches and SSD streaming.
