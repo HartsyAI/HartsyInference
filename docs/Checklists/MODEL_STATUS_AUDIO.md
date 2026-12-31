@@ -188,7 +188,11 @@ A host may instead pass the full path to `groova/model.safetensors` as `ModelSpe
 `hartsy music "[Instrumental]" -m groovamusic -g "slow ambient, felt piano"` runs the direct Producer path.
 The prompt holds lyrics and the genre field holds style. The default budget is 30 seconds, 40 flow steps per
 patch and 1.5 guidance. Output is 48 kHz stereo. The model can stop early. Optional ABC planning is unsupported.
-Real checkpoint output and GPU parity await validation.
+A local RTX 3060 CUDA smoke test with release `51f5abf61b1aacc19c25e210f2d915931224c577`, seed 8675309,
+4 flow steps and an instrumental prompt wrote 48,000 stereo PCM16 frames in 64.82 seconds including load.
+Channel RMS was 0.0700 and 0.0561 with peak 0.3491 and no clipping. This checks execution and file integrity.
+AudioLab also generated 96,000 stereo frames through Swarm's GenerateLive path in a 75-second test.
+Full-length quality and numerical parity remain unverified.
 
 ### ACE Music V1 Flash
 
