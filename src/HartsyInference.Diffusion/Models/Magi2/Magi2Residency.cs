@@ -21,7 +21,8 @@ internal sealed class Magi2Residency(IBackend host, long hostBytes, MoeExpertOff
     private readonly ExpertKey[] _keys = new ExpertKey[Count];
     private readonly ExpertAssignment[] _assignments = new ExpertAssignment[Count];
     private readonly List<ExpertKey> _misses = new(Count);
-    private readonly List<ExpertKey> _cold = new(Count);
+    private readonly List<ExpertKey> _scratch = new(Count);
+    private readonly ExpertLease _admitted = new();
     private readonly ExpertLease _primary = new();
     private readonly ExpertLease _secondary = new();
 
@@ -54,10 +55,14 @@ internal sealed class Magi2Residency(IBackend host, long hostBytes, MoeExpertOff
             _counts, _resident, _keys, _assignments, _misses, _primary);
         try
         {
-            ReadOnlySpan<ExpertKey> missing = CollectionsMarshal.AsSpan(_misses);
+            Span<ExpertKey> missing = CollectionsMarshal.AsSpan(_misses);
             int slots = (int)Math.Min(Count, (_ram.BudgetBytes - _ram.ResidentBytes) / ExpertBytes);
             if (slots > 0 && !missing.IsEmpty)
             {
+                // Rank by routed rows, preserving expert order on ties. Do not strand RAM behind a per-head upload cap.
+                missing.Sort(new Demand(_counts));
+                if (device is not null)
+                    slots = Math.Min(slots, device.MaxFillsPerLayer);
                 _ram.LookupResident(missing, _resident);
                 int add = 0;
                 for (int i = 0; i < missing.Length && add < slots; i++)
@@ -66,14 +71,35 @@ internal sealed class Magi2Residency(IBackend host, long hostBytes, MoeExpertOff
                 if (add > 0)
                     _ram.Prefetch(_keys.AsSpan(0, add));
             }
-            _cold.Clear();
-            _ram.AcquireResident(missing, _cold, _secondary);
+            _scratch.Clear();
+            _ram.AcquireResident(missing, _scratch, _secondary);
             for (int i = 0; i < _primary.Count; i++)
                 _weights[_primary[i].Key.Expert] = _primary[i];
+            // Only RAM-backed misses can enter the device bank. Preserve their demand order.
+            _misses.Clear();
             for (int i = 0; i < _secondary.Count; i++)
+            {
                 _weights[_secondary[i].Key.Expert] = _secondary[i];
+                _misses.Add(_secondary[i].Key);
+            }
             for (int i = 0; i < _active; i++)
                 _resident[_assignments[i].Key.Expert] = device is not null && _assignments[i].Placement == ExpertPlacement.Gpu;
+
+            // A full host pool skips the fill sort above. Rank only its eligible hits.
+            if (device is not null && slots == 0 && _misses.Count > 1)
+                CollectionsMarshal.AsSpan(_misses).Sort(new Demand(_counts));
+            if (device is { PrefetchEnabled: true } && _misses.Count > 0 && _counts[_misses[0].Expert] >= device.StreamRowThreshold)
+            {
+                // Pin successful uploads before execution. A declined admission stays on the host.
+                if (device.AdmitNow(_misses, _scratch) > 0)
+                {
+                    _misses.Clear();
+                    cache.AcquireResident(CollectionsMarshal.AsSpan(_scratch), _misses, _admitted);
+                    for (int i = 0; i < _admitted.Count; i++)
+                        _resident[_admitted[i].Key.Expert] = true;
+                }
+                _misses.Clear();
+            }
         }
         catch
         {
@@ -85,18 +111,40 @@ internal sealed class Magi2Residency(IBackend host, long hostBytes, MoeExpertOff
     /// <summary>Null means stream this expert through the bounded checkpoint reader.</summary>
     internal ExpertWeights? Find(int expert) => _weights[expert];
 
-    internal IBackend Runner(int expert, IBackend backend) => _resident[expert] ? accelerator ?? backend : Host;
+    private readonly struct Demand(int[] counts) : IComparer<ExpertKey>
+    {
+        public int Compare(ExpertKey x, ExpertKey y)
+        {
+            int rows = counts[y.Expert].CompareTo(counts[x.Expert]);
+            return rows != 0 ? rows : x.Expert.CompareTo(y.Expert);
+        }
+    }
+
+    // A cold projection lives for one call. A RAM-resident tensor must only reach the device via admission.
+    private bool Stream(int expert) => device is not null && _weights[expert] is null && _counts[expert] >= device.StreamRowThreshold;
+
+    internal IBackend Runner(int expert, IBackend backend) =>
+        _resident[expert] || Stream(expert) ? accelerator ?? backend : Host;
 
     internal void End(bool completed)
     {
-        Array.Clear(_weights);
+        _admitted.Dispose();
         _secondary.Dispose();
         _primary.Dispose();
+        if (device is not null && completed)
+        {
+            for (int i = 0; i < _active; i++)
+            {
+                ExpertAssignment assignment = _assignments[i];
+                bool streamed = Stream(assignment.Key.Expert);
+                device.Record(_resident[assignment.Key.Expert] ? ExpertPlacement.Gpu : ExpertPlacement.Cpu, streamed, assignment.Rows);
+                if (streamed)
+                    device.RecordStreamedExpertBytes(ExpertBytes);
+            }
+        }
+        Array.Clear(_weights);
         if (device is null || !completed)
             return;
-        for (int i = 0; i < _active; i++)
-            device.Record(_assignments[i].Placement, false, _assignments[i].Rows);
-        _misses.RemoveAll(_cold.Contains);
         device.AfterLayer(_misses);
     }
 

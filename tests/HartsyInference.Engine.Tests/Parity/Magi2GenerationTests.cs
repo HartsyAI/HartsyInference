@@ -6,6 +6,7 @@ using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 using HartsyInference.Cuda;
 using HartsyInference.Diffusion.Models.Magi2;
+using HartsyInference.Engine.Planning.Memory;
 using HartsyInference.Engine.Recipes.Video;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.Ssm;
@@ -79,13 +80,27 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
 
     [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS")]
     [Trait("Category", "GpuIntegration")]
-    public async Task GenerateClip()
+    public Task GenerateClip() => Generate(32, 32, new() { ExpertCacheRam = "12MiB", ExpertCacheVram = "6MiB" });
+
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS", "MAGI2_FFMPEG")]
+    [Trait("Category", "GpuIntegration")]
+    public Task Generate720p() => Generate(1280, 720, null);
+
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS", "MAGI2_FFMPEG")]
+    [Trait("Category", "GpuIntegration")]
+    [Trait("Duration", "Long")]
+    public Task FullSchedule720p() =>
+        Generate(1280, 720, new() { ExpertCacheRam = "3GiB", ExpertCacheVram = "3GiB" }, steps: 16);
+
+    private async Task Generate(int width, int height, MemoryPolicy? memory, int steps = 1)
     {
         using InferenceEngine engine = new("cuda");
         Magi2Request request = new(PathFor("W4A8"), PathFor("TEXT"), PathFor("WAN"), PathFor("EAR"), PathFor("STATS"),
-            "Rain", 32, 32, 0.24, 42, Steps: 1, Memory: new() { ExpertCacheRam = "12MiB", ExpertCacheVram = "6MiB" });
-        VideoGenerationResult result = await engine.Video.GenerateMagi2Async(request);
-        CheckMedia(result);
+            "Rain", width, height, 0.24, 42, Steps: steps, Memory: memory);
+        StepCounter progress = new();
+        VideoGenerationResult result = await engine.Video.GenerateMagi2Async(request, progress);
+        Assert.Equal(steps, progress.Completed);
+        CheckMedia(result, width, height);
         Assert.False(result.Frames[0].Rgb.SequenceEqual(result.Frames[4].Rgb));
     }
 
@@ -134,6 +149,38 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         Assert.True(audio.AsReadOnlySpan<float>().ToArray().All(float.IsFinite));
     }
 
+    [RealWeightsFact("MAGI2_WAN")]
+    [Trait("Category", "GpuIntegration")]
+    public void WanCudaMatchesHost()
+    {
+        using CpuBackend host = new();
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        using Tensor video = new(new TensorShape([1, 48, 3, 2, 2]), DType.F32);
+        new TorchCompatibleNoise.Stream(42).Fill(video.AsSpan<float>());
+        List<VideoFrame> baseline = Magi2Media.DecodeVideo(host, video, PathFor("WAN"), default);
+        List<VideoFrame> frames = Magi2Media.DecodeVideo(cuda, video, PathFor("WAN"), default);
+        Assert.Equal(10, frames.Count);
+        for (int i = 0; i < frames.Count; i++)
+        {
+            double error = frames[i].Rgb.Zip(baseline[i].Rgb, (x, y) => Math.Abs(x - y)).Average();
+            log.WriteLine($"Frame {i} mean absolute RGB difference {error:F3}");
+            Assert.InRange(error, 0, 5);
+        }
+    }
+
+    [RealWeightsFact("MAGI2_WAN")]
+    [Trait("Category", "GpuIntegration")]
+    public void WanCuda720p()
+    {
+        using CudaBackend cuda = GpuDevices.OpenCuda();
+        using Tensor video = new(new TensorShape([1, 48, 2, 45, 80]), DType.F32);
+        new TorchCompatibleNoise.Stream(42).Fill(video.AsSpan<float>());
+        List<VideoFrame> frames = Magi2Media.DecodeVideo(cuda, video, PathFor("WAN"), default);
+        Assert.Equal(6, frames.Count);
+        Assert.All(frames, frame => Assert.Equal(1280 * 720 * 3, frame.Rgb.Length));
+        Assert.False(frames[0].Rgb.SequenceEqual(frames[4].Rgb));
+    }
+
     [RealWeightsFact("MAGI2_TEXT")]
     [Trait("Category", "GpuIntegration")]
     public void EncodeText()
@@ -177,7 +224,7 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         using CpuBackend backend = new();
         using Tensor video = Load("video", new TensorShape([1, 48, 2, 2, 2]));
         using Tensor audio = Load("audio", new TensorShape(11, 64));
-        VideoGenerationResult result = Magi2Media.Decode(backend, video, audio, PathFor("WAN"), PathFor("EAR"), PathFor("STATS"), default);
+        VideoGenerationResult result = Magi2Media.Decode(backend, backend, video, audio, PathFor("WAN"), PathFor("EAR"), PathFor("STATS"), default);
         CheckMedia(result);
 
         static Tensor Load(string name, TensorShape shape)
@@ -193,14 +240,31 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         }
     }
 
+    private sealed class StepCounter : IProgress<int>
+    {
+        public int Completed { get; private set; }
+
+        public void Report(int step)
+        {
+            Assert.Equal(Completed + 1, step);
+            Completed = step;
+            Console.WriteLine($"MAGI-2 completed step {step} at {DateTime.UtcNow:O}");
+        }
+    }
+
     private static string PathFor(string key) => Environment.GetEnvironmentVariable("MAGI2_" + key)!;
 
-    private void CheckMedia(VideoGenerationResult result)
+    private void CheckMedia(VideoGenerationResult result, int width = 32, int height = 32)
     {
         Assert.Equal(25, result.Fps);
         Assert.Equal(6, result.Frames.Count);
         Assert.Equal(result.Frames[^2].Rgb, result.Frames[^1].Rgb);
-        Assert.All(result.Frames, frame => Assert.Equal(32 * 32 * 3, frame.Rgb.Length));
+        Assert.All(result.Frames, frame =>
+        {
+            Assert.Equal(width, frame.Width);
+            Assert.Equal(height, frame.Height);
+            Assert.Equal(width * height * 3, frame.Rgb.Length);
+        });
         Assert.NotNull(result.Audio);
         Assert.Equal(44100, result.Audio.SampleRate);
         Assert.Equal(2, result.Audio.ChannelCount);
@@ -212,7 +276,7 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         }
         if (Environment.GetEnvironmentVariable("MAGI2_CLIP") is { } output)
         {
-            string dir = FrameWriter.WriteFrames(result.Frames.Select(f => f.Rgb).ToArray(), 32, 32, output, "rain");
+            string dir = FrameWriter.WriteFrames(result.Frames.Select(f => f.Rgb).ToArray(), width, height, output, "rain");
             VideoOutputWriter.Written written = VideoOutputWriter.Finish(dir, result.Audio, 25, PathFor("FFMPEG"));
             log.WriteLine(dir);
             Assert.NotNull(written.Mp4Path);
