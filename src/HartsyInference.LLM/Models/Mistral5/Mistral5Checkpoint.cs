@@ -77,17 +77,19 @@ public sealed class Mistral5Checkpoint : IDisposable
         return new(config, weights, vision);
     }
 
-    internal Mistral5VisionTower VisionTower() => _vision.ValueKind == JsonValueKind.Object
-        ? new Mistral5VisionTower(_vision, Config.HiddenSize, GetTensor)
-        : throw new NotSupportedException("This Mistral 5 checkpoint has no vision encoder.");
+    internal Mistral5VisionTower VisionTower() => FindVisionTower()
+        ?? throw new NotSupportedException("This Mistral 5 checkpoint lacks a complete vision encoder and adapter.");
+
+    internal bool HasVisionWeights() => FindVisionTower() is not null;
 
     /// <summary>Checks the complete vision inventory without mapping any shard or reading tensor data.</summary>
-    internal bool HasVisionWeights()
+    private Mistral5VisionTower? FindVisionTower()
     {
+        if (_vision.ValueKind != JsonValueKind.Object) return null;
         TensorShape vocabulary = new(Config.VocabularySize, Config.HiddenSize);
-        return _vision.ValueKind == JsonValueKind.Object
-            && Has(EmbeddingKey, vocabulary)
-            && Has("output.weight", vocabulary) && VisionTower().HasWeights(Has);
+        if (!Has(EmbeddingKey, vocabulary) || !Has("output.weight", vocabulary)) return null;
+        Mistral5VisionTower tower = new(_vision, Config.HiddenSize, GetTensor);
+        return tower.HasWeights(Has) ? tower : null;
 
         bool Has(string name, TensorShape shape) => _weights.Inventory.TryGetValue(name, out TensorLocation? entry)
             && entry.Shape == shape && (entry.DType == DType.BF16 || entry.DType == DType.F32);

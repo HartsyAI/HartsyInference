@@ -110,6 +110,26 @@ public sealed class TextInputCapabilitiesTests : IDisposable
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public async Task NativeMistral5RejectsAnIncompleteTowerBeforeLoadingTheDecoder(bool indexed)
+    {
+        string path = WriteMistral5VisionCheckpoint(indexed, complete: false);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, LocalPath = path, Modality = Modality.Text };
+        ImageData image = new() { Width = 2, Height = 2, Rgb = new byte[12] };
+        TextRequest request = new()
+        {
+            Device = "cpu",
+            Messages = [new TextMessage { Role = TextRole.User, Content = "Describe the image.", Images = [image] }],
+        };
+
+        NotSupportedException error = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Contains("complete vision encoder", error.Message);
+        Assert.Empty(engine.Text.LoadedResidency);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public async Task NativeMistral5RejectsImageScoringBeforeLoading(bool force)
     {
         string path = WriteMistral5VisionCheckpoint(indexed: false, complete: true);

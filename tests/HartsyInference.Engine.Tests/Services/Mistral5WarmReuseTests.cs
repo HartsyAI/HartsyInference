@@ -20,6 +20,17 @@ public sealed class Mistral5WarmReuseTests
     }
 
     [Fact]
+    public void TighteningTheTextOnlyLimitRefusesReuseWithoutReplacingTheWarmDecoder()
+    {
+        MemoryPolicy policy = new() { RamLimit = "18GiB", RamReserve = "2GiB" };
+        const long working = 16L << 30;
+
+        Assert.True(TextService.CanReuseMistral5(32, 4097, working, 0, policy));
+        Assert.Throws<HartsyInferenceException>(() =>
+            TextService.CanReuseMistral5(32, 4097, working, 0, policy with { RamLimit = "15GiB" }));
+    }
+
+    [Fact]
     public void WarmImageNeedsLiveRoomForScratchAndMediaEvenWithoutAPolicyCap()
     {
         const long media = 512, scratch = 256;

@@ -20,8 +20,14 @@ public sealed partial class TextService
         policy.RamLimitBytes is not long cap || checked(workingBytes + (policy.RamReserveBytes ?? 0)) <= cap;
 
     // Adding an image can require mapped projections even when the cached decoder has enough context.
-    internal static bool CanReuseMistral5(int needed, int capacity, long workingBytes, long mediaBytes, MemoryPolicy policy) =>
-        needed <= capacity && FitsMistral5Budget(checked(workingBytes + mediaBytes), policy);
+    internal static bool CanReuseMistral5(int needed, int capacity, long workingBytes, long mediaBytes, MemoryPolicy policy)
+    {
+        if (needed > capacity) return false;
+        if (mediaBytes > 0) return FitsMistral5Budget(checked(workingBytes + mediaBytes), policy);
+        // Preserve the text-only refusal when a caller tightens the cap on a warm decoder.
+        ValidateMistral5Budget(workingBytes, policy);
+        return true;
+    }
 
     // Reuse charges only the incremental run allocation against live RAM. The full working set counts against the policy.
     internal static bool FitsMistral5Host(HostMemoryReading room, long bytes, MemoryPolicy policy) =>
@@ -80,8 +86,7 @@ public sealed partial class TextService
                 return;
             }
             // Live free memory already excludes the resident decoder. The request's RAM limit does not.
-            if (image is not null)
-                retained = checked(loaded.WorkingBytes - loaded.ScratchBytes);
+            retained = checked(loaded.WorkingBytes - loaded.ScratchBytes);
         }
 
         IBackend backend = CreateBackendFor("cpu");
@@ -92,10 +97,11 @@ public sealed partial class TextService
         {
             cancel.ThrowIfCancellationRequested();
             checkpoint = Mistral5Checkpoint.Open(path);
+            Mistral5VisionTower? vision = image is null ? null : checkpoint.VisionTower();
             ILlmTokenizer tokenizer = Mistral5TextModel.LoadTokenizer(path, checkpoint.Config.VocabularySize);
             Mistral5ChatTemplate template = new();
             int window = checkpoint.Config.ContextLength;
-            int positions = Mistral5Positions(request, tokenizer, template, image, image is null ? null : checkpoint.VisionTower());
+            int positions = Mistral5Positions(request, tokenizer, template, image, vision);
             if (positions > window && !request.IsLoadOnly)
                 throw new NotSupportedException($"Mistral 5 needs {positions} positions. The checkpoint supports {window}.");
             int capacity = Math.Min(window, Math.Max(positions, TextRequest.DefaultMaxTokens + 1));
