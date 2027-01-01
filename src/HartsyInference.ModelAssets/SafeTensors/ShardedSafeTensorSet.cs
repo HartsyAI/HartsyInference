@@ -14,6 +14,7 @@ public sealed class ShardedSafeTensorSet : IDisposable
     private const int ExamplesPerProblem = 5;
 
     private readonly ShardSetOptions _options;
+    private readonly TensorReadWindows? _windows;
     private int _disposed;
 
     private ShardedSafeTensorSet(string source, IReadOnlyList<SafeTensorShard> shards,
@@ -25,6 +26,8 @@ public sealed class ShardedSafeTensorSet : IDisposable
         TotalTensorBytes = totalBytes;
         DeclaredTotalSize = declaredTotalSize;
         _options = options;
+        if (options.ReadWindowBytes != 0)
+            _windows = new TensorReadWindows(options.ReadWindowBytes);
     }
 
     /// <summary>The directory or file list this set was opened from, for diagnostics.</summary>
@@ -167,7 +170,8 @@ public sealed class ShardedSafeTensorSet : IDisposable
         MmapHandle? mapping = pread is null ? shard.Map(_options.AdviseRandom) : null;
         Action<SafeTensorShard, long, int>? observer = ReadObserver;
         return CopyInChunks(shape, location.DType, location.FileOffset + offset, length, pread, mapping,
-            observer is null ? null : (at, chunk) => observer(shard, at, chunk));
+            observer is null ? null : (at, chunk) => observer(shard, at, chunk),
+            length < ReadChunkBytes && length < location.ByteLength && pread is not null ? _windows : null, location);
     }
 
     /// <summary>Called with (file offset, bytes) for every read <see cref="ReadOwnedCopy"/> issues on this thread; a test seam.</summary>
@@ -190,7 +194,7 @@ public sealed class ShardedSafeTensorSet : IDisposable
     }
 
     private static unsafe Tensor CopyInChunks(TensorShape shape, DType dtype, long fileOffset, long length, IWeightByteSource? pread,
-        MmapHandle? mapping, Action<long, int>? observe)
+        MmapHandle? mapping, Action<long, int>? observe, TensorReadWindows? windows = null, TensorLocation? location = null)
     {
         Tensor tensor = new(shape, dtype);
         try
@@ -200,10 +204,15 @@ public sealed class ShardedSafeTensorSet : IDisposable
             {
                 int chunk = (int)Math.Min(length - done, ReadChunkBytes);
                 long at = fileOffset + done;
-                observe?.Invoke(at, chunk);
                 Span<byte> span = new(destination + done, chunk);
-                if (pread is not null) pread.ReadAt(at, span);
-                else mapping!.ReadAt(at, span);
+                if (windows is not null)
+                    windows.Read(location!, pread!, at, span, observe);
+                else
+                {
+                    observe?.Invoke(at, chunk);
+                    if (pread is not null) pread.ReadAt(at, span);
+                    else mapping!.ReadAt(at, span);
+                }
                 done += chunk;
             }
             return tensor;
@@ -363,6 +372,7 @@ public sealed class ShardedSafeTensorSet : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
+        _windows?.Dispose();
         foreach (SafeTensorShard shard in Shards)
             shard.Release();
     }

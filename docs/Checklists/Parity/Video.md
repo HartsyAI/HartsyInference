@@ -113,6 +113,15 @@ one GPU and two RAM slots. Relative L2 was 0.00003355 and maximum absolute error
 This checks one forward on prepared inputs. It excludes full CUDA denoising, unquantized weights, the prompt encoder,
 the sampling loop, media decoding and generation quality.
 
+### MAGI-2 packed reads
+
+For dense routing on rotating disks, try `PackedReadAheadBytes = 128 << 20` with
+`ExpertCacheRam = "128MiB"` and no VRAM cache. This reserves eight 16 MiB windows for nearby
+packed rows across the interleaved gate, down and scale streams. The next request within a
+window copies only its own rows. The remaining expert RAM budget backs decoded experts including
+any VRAM admissions. Leave the option at zero for sparse routes, where overreading can cost more
+than a seek. Compare physical reads and wall time at the same dimensions before tuning.
+
 ### MAGI-2 first-step timing
 
 Set the five model variables below and `MAGI2_PROMPT_FILE` to the original single-prompt text file.

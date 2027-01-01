@@ -3,6 +3,9 @@ namespace HartsyInference.ModelAssets.SafeTensors;
 /// <summary>How a <see cref="ShardedSafeTensorSet"/> opens and reads its shards.</summary>
 public sealed record ShardSetOptions
 {
+    /// <summary>Host budget for coalescing adjacent partial positional reads in 16 MiB windows. Zero disables caching.</summary>
+    public int ReadWindowBytes { get; init; }
+
     /// <summary>Largest header accepted per shard.</summary>
     public long MaxHeaderBytes { get; init; } = SafeTensorHeaderReader.DefaultMaxHeaderBytes;
 
