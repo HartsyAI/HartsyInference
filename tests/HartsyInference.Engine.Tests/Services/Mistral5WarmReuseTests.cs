@@ -103,6 +103,70 @@ public sealed class Mistral5WarmReuseTests
         }
     }
 
+    [Theory]
+    [InlineData(23, true)]
+    [InlineData(17, false)]
+    public void LongerImageTurnCanKeepTheWarmDecoderUntilMappedLoadSucceeds(int freeGiB, bool widenedFitsHost)
+    {
+        // Nano at 4,097 positions, then 4,098 with a 56 × 28 image. Retained bytes exclude the old run scratch.
+        const long retained = 16_991_146_992, widened = 20_667_366_328, mapped = 12_784_401_336;
+        TextDeviceSlot slot = new();
+        TextRequest request = new() { Messages = [], AlwaysFreeMemory = false };
+        MemoryPolicy policy = new() { RamLimit = "30GiB", RamReserve = "2GiB" };
+        HostMemoryReading room = new(64L << 30, (long)freeGiB << 30, 48L << 30);
+        try
+        {
+            Assert.True(slot.Lock.Wait(0));
+            Assert.Equal(widenedFitsHost, TextService.FitsMistral5Host(room, widened, policy));
+            Assert.True(TextService.ShouldMapMistral5(slot, request, policy, room, widened, retained, growingImage: true, deployed: false));
+            Assert.True(TextService.FitsMistral5Host(room, mapped, policy));
+            Assert.False(TextService.FitsMistral5Host(room with { AvailableCommitBytes = mapped - 1 }, mapped, policy));
+            Assert.False(TextService.ReleaseBeforeMistral5Load(slot, request, policy, room, mapped, retained, false));
+
+            MemoryPolicy tight = policy with { RamLimit = "31923031975" }; // One byte short with both decoders and the reserve.
+            Assert.Throws<HartsyInferenceException>(() =>
+                TextService.ReleaseBeforeMistral5Load(slot, request, tight, room, mapped, retained, false));
+        }
+        finally
+        {
+            slot.Lock.Dispose();
+        }
+    }
+
+    [Fact]
+    public void OnlyAnIdleImageSlotThatCannotReleaseEarlyTriesMappingForOverlap()
+    {
+        TextDeviceSlot slot = new();
+        TextRequest request = new() { Messages = [], AlwaysFreeMemory = false };
+        MemoryPolicy policy = new() { RamLimit = "1024", RamReserve = "128" };
+        HostMemoryReading room = new(4096, 2048, 2048);
+        bool ShouldMap(TextRequest turn, MemoryPolicy limits, bool growingImage = true, bool deployed = false) =>
+            TextService.ShouldMapMistral5(slot, turn, limits, room, 768, 129, growingImage, deployed);
+
+        try
+        {
+            Assert.False(ShouldMap(request, policy));
+            Assert.True(slot.Lock.Wait(0));
+            Assert.True(ShouldMap(request, policy));
+            Assert.False(ShouldMap(request, policy with { RamLimit = "1025" }));
+            Assert.False(ShouldMap(request, policy with { Retention = "keep" }));
+            Assert.False(ShouldMap(request, policy with { AllowFallback = false }));
+            Assert.False(ShouldMap(request, policy, growingImage: false));
+            Assert.False(ShouldMap(request, policy, deployed: true));
+            Assert.False(ShouldMap(request with { AlwaysFreeMemory = null }, policy));
+            Assert.False(ShouldMap(request with { AlwaysFreeMemory = true }, policy));
+            slot.EnterLease();
+            Assert.False(ShouldMap(request, policy));
+            slot.ExitLease();
+            slot.KeepUntilUnload = true;
+            Assert.False(ShouldMap(request, policy));
+        }
+        finally
+        {
+            slot.Lock.Dispose();
+        }
+    }
+
     [Fact]
     public void MappedReplacementReclaimsOnlyAnIdleUnpinnedSlotWhenBothModelsCannotFit()
     {

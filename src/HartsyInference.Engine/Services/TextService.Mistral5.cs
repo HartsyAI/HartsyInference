@@ -34,12 +34,23 @@ public sealed partial class TextService
         room.LoadRoom(allowStorage: true) is long free && checked(bytes + (policy.RamReserveBytes ?? 0)) <= free
         && (room.AvailableCommitBytes is not long commit || bytes <= commit);
 
+    private static bool AllowsMistral5Fallback(TextDeviceSlot slot, MemoryPolicy policy) =>
+        slot.Lock.CurrentCount == 0 && !slot.HasLeases && !slot.KeepUntilUnload && slot.RetainedKvBytes == 0
+        && slot.Scheduler is null && slot.SchedulerPool is null && policy.Retention != "keep" && policy.AllowFallback != false;
+
+    /// <summary>Try mapped projections when widening fails admission or a longer image turn must keep the warm decoder during load.</summary>
+    internal static bool ShouldMapMistral5(TextDeviceSlot slot, TextRequest request, MemoryPolicy policy,
+        HostMemoryReading room, long required, long retained, bool growingImage, bool deployed)
+    {
+        if (!FitsMistral5Host(room, required, policy) || !FitsMistral5Budget(required, policy)) return true;
+        return growingImage && retained > 0 && !deployed && request.AlwaysFreeMemory == false
+            && AllowsMistral5Fallback(slot, policy) && !FitsMistral5Budget(checked(required + retained), policy);
+    }
+
     // Only reclaim a replaceable cache when both decoders cannot coexist. Never count expected savings as free RAM.
     internal static bool CanReleaseMistral5(TextDeviceSlot slot, TextRequest request, MemoryPolicy policy,
         HostMemoryReading room, long required, long retained = 0) =>
-        slot.Lock.CurrentCount == 0 && !slot.HasLeases && !slot.KeepUntilUnload && slot.RetainedKvBytes == 0
-        && slot.Scheduler is null && slot.SchedulerPool is null && request.AlwaysFreeMemory != false
-        && policy.Retention != "keep" && policy.AllowFallback != false && FitsMistral5Budget(required, policy)
+        AllowsMistral5Fallback(slot, policy) && request.AlwaysFreeMemory != false && FitsMistral5Budget(required, policy)
         && room.LoadRoom(allowStorage: true).HasValue
         && (!FitsMistral5Host(room, required, policy) || !FitsMistral5Budget(checked(required + retained), policy))
         && (room.TotalBytes is not long total || checked(required + (policy.RamReserveBytes ?? 0)) <= total);
@@ -74,6 +85,7 @@ public sealed partial class TextService
         ImageData? image = Mistral5Image(request);
 
         long retained = 0;
+        bool growingImage = false;
         if (KeepsLoadedModel(slot, path, hfDirectory: Directory.Exists(path)) && slot.HostReference is Mistral5TextModel loaded)
         {
             Mistral5VisionTower? vision = image is null ? null : loaded.VisionTower();
@@ -87,6 +99,7 @@ public sealed partial class TextService
             }
             // Live free memory already excludes the resident decoder. The request's RAM limit does not.
             retained = checked(loaded.WorkingBytes - loaded.ScratchBytes);
+            growingImage = image is not null && needed > loaded.MaxTokens;
         }
 
         IBackend backend = CreateBackendFor("cpu");
@@ -109,7 +122,8 @@ public sealed partial class TextService
             long media = image is null ? 0 : checkpoint.EstimateVisionBytes(image.Width, image.Height);
             long required = checked(checkpoint.EstimateHostBytes(capacity, maxChunk) + media);
             HostMemoryReading room = MemoryReservation.SampleHost(_engine.HostMemoryProbe, cancel).Available;
-            if (!FitsMistral5Host(room, required, policy) || !FitsMistral5Budget(required, policy))
+            if (ShouldMapMistral5(slot, request, policy, room, required, retained, growingImage,
+                deployed: growingImage && DeploymentUses(deviceKey)))
             {
                 checkpoint.MapDenseProjections = true;
                 required = checked(checkpoint.EstimateHostBytes(capacity, maxChunk) + media);
