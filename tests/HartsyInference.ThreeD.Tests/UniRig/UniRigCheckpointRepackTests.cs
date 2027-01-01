@@ -62,12 +62,17 @@ public sealed class UniRigCheckpointRepackTests : IDisposable
     public void FlatComfyFilesAreFoundUnlessTheNestedInstallIsPresent()
     {
         string flat = WriteRepack("skeleton.safetensors", "model.");
+        Assert.False(UniRigPipeline.AreCheckpointsAvailable(null));
+        Assert.False(UniRigPipeline.AreCheckpointsAvailable(_folder));
         WriteRepack("skin.safetensors", "model.");
+        Assert.True(UniRigPipeline.AreCheckpointsAvailable(_folder));
         using HartsyInference.Core.Backends.Cpu.CpuBackend backend = new();
         using UniRigPipeline pipeline = new(backend, _folder);
         Assert.Equal(flat, UniRigPipeline.FindCheckpoint(_folder, UniRigPipeline.SkeletonCheckpoint));
         string nested = WriteRepack(UniRigPipeline.SkeletonCheckpoint);
         Assert.Equal(Path.ChangeExtension(nested, ".safetensors"), UniRigPipeline.FindCheckpoint(_folder, UniRigPipeline.SkeletonCheckpoint));
+        File.WriteAllBytes(Path.ChangeExtension(nested, ".safetensors"), []);
+        Assert.False(UniRigPipeline.AreCheckpointsAvailable(_folder));
     }
 
     [Fact]

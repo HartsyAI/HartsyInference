@@ -46,6 +46,15 @@ public sealed class UniRigPipeline : ThreeDPipelineBase
             ?? throw new FileNotFoundException($"Missing '{stage}' or '{FlatName(stage)}' under '{modelDirectory}'.");
     }
 
+    /// <summary>Whether both checkpoints the pipeline would open exist and are nonempty, without reading their contents.</summary>
+    public static bool AreCheckpointsAvailable(string? modelDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(modelDirectory))
+            return false;
+        bool Present(string stage) => FindCheckpoint(modelDirectory, stage) is { } path && new FileInfo(path) is { Exists: true, Length: > 0 };
+        return Present(SkeletonCheckpoint) && Present(SkinCheckpoint);
+    }
+
     /// <summary>The standalone ComfyUI filename for a stage of the VAST-AI checkpoint.</summary>
     internal static string FlatName(string stage) => stage[..stage.IndexOf('/')] + RepackedCheckpoint.Extension;
 
