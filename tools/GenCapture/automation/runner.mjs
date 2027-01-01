@@ -3,6 +3,7 @@ import {magiIdentity} from './magi2.mjs';
 import {digest, matches, positive, requireValue} from './validation.mjs';
 import {mappedIdentity} from './mapped-qwen4.mjs';
 import {inklingIdentity} from './inkling2.mjs';
+import {visionIdentity} from './mistral5-vision.mjs';
 
 const policies = new Map([
   ['inkling2-reference', 'inkling2.json'],
@@ -14,6 +15,7 @@ const policies = new Map([
   ['lease-recovery', 'control.rgb'],
   ['checkpoint-replacement', 'original.rgb'],
   ['text-cancellation', 'reply.json'],
+  ['mistral5-vision', 'vision.json'],
   ['qwen4-mapped-trim', 'turns.json'],
   ['qwen4-host-gather', 'turns.json'],
   ['timed-transcript', 'transcript.json'],
@@ -24,7 +26,8 @@ export function runnerSummary(policy, count) {
   if (policy === 'inkling2-reference' && positive(count))
     return count + ' exact text completion IDs and two ordered image colors';
   const units = {'frames.rgb': 'RGB bytes with matched stereo', 'control.rgb': 'RGB values', 'original.rgb': 'RGB values', 'reply.json': 'scored tokens',
-    'turns.json': 'cold and warm generated token IDs', 'transcript.json': 'aligned words', 'occupancy.f32': 'voxel logits'};
+    'turns.json': 'cold and warm generated token IDs', 'transcript.json': 'aligned words', 'occupancy.f32': 'voxel logits',
+    'vision.json': 'scored control tokens and the Nano image transition'};
   const unit = units[policies.get(policy)];
   requireValue(unit && positive(count), 'direct generation comparison');
   return count + ' ' + unit + ', exact';
@@ -52,6 +55,10 @@ export function runnerIdentity(receipt, pair, name, builds, seen) {
   // Service runners have no shared CLI grammar. Use separate working directories and identical relative arguments.
   const identity = [d.runnerSha256, arm.commandSha256, d.count];
   if (receipt.required === 'inkling2.json') return [...identity, ...inklingIdentity(arm, candidate, builds)];
+  if (policy === 'mistral5-vision') {
+    visionIdentity(arm, candidate);
+    return identity;
+  }
   if (receipt.required === 'turns.json') return [...identity, ...mappedIdentity(arm, candidate ? pair.baseline.direct : null)];
   if (receipt.required === 'reply.json') {
     const e = d.events;
