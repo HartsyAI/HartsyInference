@@ -103,6 +103,7 @@ public sealed partial class VideoService
         }
     }
 
+    /// <summary>Bind schedule inputs and local model identities independently of placement budgets.</summary>
     internal static string SamplingIdentity(Magi2Request request)
     {
         using MemoryStream bytes = new();
