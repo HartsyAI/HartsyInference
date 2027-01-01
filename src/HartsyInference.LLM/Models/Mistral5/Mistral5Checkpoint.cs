@@ -13,15 +13,22 @@ public sealed class Mistral5Checkpoint : IDisposable
     private const string IndexFile = "consolidated.safetensors.index.json";
     internal const int ProjectionWindowRows = 256;
     private readonly ShardedSafeTensorSet _weights;
+    private readonly JsonElement _vision;
 
-    private Mistral5Checkpoint(Mistral5Config config, ShardedSafeTensorSet weights)
+    private Mistral5Checkpoint(Mistral5Config config, ShardedSafeTensorSet weights, JsonElement vision)
     {
         Config = config;
         _weights = weights;
+        _vision = vision;
     }
 
     /// <summary>The architecture read from the params file beside the weights.</summary>
     public Mistral5Config Config { get; }
+
+    /// <summary>Resolves the token embedding key, preferring the primary key when present.</summary>
+    internal string EmbeddingKey => Contains("tok_embeddings.weight")
+        ? "tok_embeddings.weight"
+        : "mm_embeddings.tok_embeddings.weight";
 
     /// <summary>Keep eligible dense weights mapped instead of keeping widened copies resident.</summary>
     internal bool MapDenseProjections { get; set; }
@@ -60,12 +67,39 @@ public sealed class Mistral5Checkpoint : IDisposable
         string fullPath = Path.GetFullPath(path);
         bool directory = Directory.Exists(fullPath);
         string root = directory ? fullPath : Path.GetDirectoryName(fullPath)!;
-        Mistral5Config config = Mistral5Config.Parse(File.ReadAllText(Path.Combine(root, "params.json")));
+        string parameters = File.ReadAllText(Path.Combine(root, "params.json"));
+        Mistral5Config config = Mistral5Config.Parse(parameters);
+        using JsonDocument document = JsonDocument.Parse(parameters);
+        JsonElement vision = document.RootElement.TryGetProperty("vision_encoder", out JsonElement media) ? media.Clone() : default;
         ShardedSafeTensorSet weights = directory
             ? ShardedSafeTensorSet.OpenIndex(root, options: null, indexFileName: IndexFile)
             : ShardedSafeTensorSet.OpenFiles([fullPath]);
-        return new(config, weights);
+        return new(config, weights, vision);
     }
+
+    internal Mistral5VisionTower VisionTower() => FindVisionTower()
+        ?? throw new NotSupportedException("This Mistral 5 checkpoint lacks a complete vision encoder and adapter.");
+
+    internal bool HasVisionWeights() => FindVisionTower() is not null;
+
+    /// <summary>Checks the complete vision inventory without mapping any shard or reading tensor data.</summary>
+    private Mistral5VisionTower? FindVisionTower()
+    {
+        if (_vision.ValueKind != JsonValueKind.Object) return null;
+        TensorShape vocabulary = new(Config.VocabularySize, Config.HiddenSize);
+        if (!Has(EmbeddingKey, vocabulary) || !Has("output.weight", vocabulary)) return null;
+        Mistral5VisionTower tower = new(_vision, Config.HiddenSize, GetTensor);
+        return tower.HasWeights(Has) ? tower : null;
+
+        bool Has(string name, TensorShape shape) => _weights.Inventory.TryGetValue(name, out TensorLocation? entry)
+            && entry.Shape == shape && (entry.DType == DType.BF16 || entry.DType == DType.F32);
+    }
+
+    internal long EstimateVisionBytes(int width, int height) => checked(VisionTower().WorkspaceBytes(width, height)
+        + _weights.Inventory.Where(static pair => pair.Key.StartsWith("vision_encoder.", StringComparison.Ordinal)
+            || pair.Key.StartsWith("vision_language_adapter.", StringComparison.Ordinal)
+            || pair.Key.StartsWith("pre_mm_projector_norm.", StringComparison.Ordinal)
+            || pair.Key.StartsWith("patch_merger.", StringComparison.Ordinal)).Sum(static pair => pair.Value.ByteLength));
 
     internal (long Dense, long Experts) EstimateMappedBytes()
     {
