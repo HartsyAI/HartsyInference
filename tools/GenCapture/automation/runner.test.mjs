@@ -282,6 +282,105 @@ test('Mistral 5 requires repeatable image token counts and validates receipt cla
   assert.throws(() => validateReceipt(bad, pr));
 });
 
+// These independent synthetic records exercise the wire format only. No model runs in CI.
+const mtpSettings = {policy: 'mistral5-mtp', threads: 2, greedy: true, temperature: 0, seed: null, maxTokens: 5,
+  capacity: 6, maxChunk: 4, projection: 'widened', ramBytes: 21474836480, draftReserveBytes: 3221225472,
+  snapshotBudgetBytes: 126615552,
+  paramsSha256: '71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297',
+  tokenizerSha256: '27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c'};
+
+function nanoMtp(t, alter, changeAll = () => {}, options = mtpSettings) {
+  const config = {backend: 'cpu', device: 'CPU', settingsSha256: hash('{}'), modelSha256: nanoVisionModel,
+    inputsSha256: hash('[1,21424]'), generation: options};
+  const digest = value => hash(JSON.stringify(value));
+  let n = 0;
+  return capture(t, 'mistral5-mtp', 'mtp.json', changed => {
+    const revision = changed ? candidate : baseline;
+    const output = {tokenIds: [1266, 48075, 1376, 9757, 2615], text: '\n\nReady to continue your'};
+    const events = {revision, mode: changed ? 'mtp' : 'eager', targetNeedBytes: 17117295240,
+      prefilled: 2, draftPrimed: changed ? 1 : null, firstToken: 1266,
+      emittedPerRound: changed ? [1, 2, 1] : [1, 1, 1, 1],
+      targetLengths: changed ? [3, 5, 6] : [3, 4, 5, 6], draftLengths: changed ? [2, 4, 5] : null};
+    const timing = {hashUs: 10500, loadUs: 8000, prefillUs: 5000, primeUs: changed ? 950 : 0,
+      roundUs: changed ? [3100, 4000, 3000] : [3000, 3100, 3000, 2900]};
+    const files = {'prompt.json': [1, 21424], 'settings.json': {}, 'events.json': events, 'mtp.json': output};
+    changeAll(files, timing, changed);
+    files['trace.log'] = {revision, recordedUtc: new Date(1750000000000 + ++n * 1000).toISOString(),
+      runnerSha256: hash('source'), binarySha256: hash(revision), commandSha256: digest(['dotnet', 'Runner.dll']),
+      configSha256: digest(config), eventsSha256: digest(events), outputSha256: digest(output), timing};
+    return files;
+  }, alter, options, {...config, backendKind: 'cpu', peakVramBytes: null});
+}
+
+test('Nano MTP checks independent greedy IDs, decoded bytes and the shifted committed cursors', t => {
+  const receipt = nanoMtp(t);
+  for (const {baseline: a, candidate: b} of receipt.pairs) {
+    assert.equal(a.direct.count, 5);
+    assert.equal(a.outputSha256, hash('[1266,48075,1376,9757,2615]'));
+    assert.equal(b.generatedSha256, hash('\n\nReady to continue your'));
+    assert.deepEqual(a.direct.events.targetLengths, [3, 4, 5, 6]);
+    assert.deepEqual(b.direct.events.draftLengths, [2, 4, 5]);
+    assert.notEqual(a.direct.eventsSha256, b.direct.eventsSha256);
+    assert.notEqual(a.direct.traceSha256, b.direct.traceSha256);
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(receipt)) <= 48000);
+});
+
+test('Nano MTP rejects matching bad inputs, extra settings and identical wrong generations', t => {
+  for (const change of [{threads: 1}, {projection: 'mapped'}, {draft: true}, {tokenizerSha256: hash('other')},
+    {snapshotBudgetBytes: 0}, {seed: 1}, {capacity: 7}, {maxChunk: 1}])
+    assert.throws(() => nanoMtp(t, undefined, undefined, {...mtpSettings, ...change}), /CPU inputs and configuration/);
+  for (const alter of [
+    f => { f['prompt.json'][1]++; },
+    f => { f['settings.json'].retention = true; },
+    f => { f['mtp.json'].tokenIds[4]++; },
+    f => { f['mtp.json'].tokenIds.pop(); },
+    f => { f['mtp.json'].text = 'Ready to continue your'; },
+    f => { f['mtp.json'].teacherForced = true; },
+  ]) assert.throws(() => nanoMtp(t, undefined, alter), /Nano MTP/);
+});
+
+test('Nano MTP rejects fallback, incorrect advancement and incomplete or implausible traces', t => {
+  for (const change of [{mode: 'eager'}, {revision: baseline}, {prefilled: 1}, {draftPrimed: 2},
+    {targetNeedBytes: 1}, {firstToken: 1267}, {emittedPerRound: [1, 1, 1, 1]}, {targetLengths: [3, 4, 6]},
+    {draftLengths: [2, 4, 6]}, {draftLengths: null}, {bypass: true}])
+    assert.throws(() => nanoMtp(t, undefined, (files, _, b) => {
+      if (b) Object.assign(files['events.json'], change);
+    }), /execution path/);
+  assert.throws(() => nanoMtp(t, undefined, (f, _, b) => { if (!b) f['events.json'].draftPrimed = 0; }), /execution path/);
+  for (const change of [{primeUs: 0}, {hashUs: -1}, {loadUs: 1.5}, {roundUs: [1, 2]}, {roundUs: [1, 2, 0]},
+    {prefillUs: 300000}, {roundUs: [Number.MAX_SAFE_INTEGER, 1, 1]}])
+    assert.throws(() => nanoMtp(t, undefined, (_, timing, b) => { if (b) Object.assign(timing, change); }), /Nano MTP/);
+  assert.throws(() => nanoMtp(t, f => { delete f['events.json']; }), /events\.json/);
+  assert.throws(() => nanoMtp(t, f => { f['trace.log'].eventsSha256 = hash('other'); }), /trace binding/);
+  assert.throws(() => nanoMtp(t, f => { f['command.json'].push('--draft'); }), /trace binding/);
+});
+
+test('Nano MTP review independently binds the fixed result, traces and both execution roles', t => {
+  const good = nanoMtp(t);
+  for (const change of [
+    a => { a.direct.events.mode = 'eager'; },
+    a => { a.direct.events.targetLengths[1]--; },
+    a => { a.direct.events.draftLengths[2]++; },
+    a => { a.direct.eventsSha256 = hash('other'); },
+    a => { a.direct.timing.roundUs[0]++; },
+    a => { a.direct.traceSha256 = hash('other'); },
+    a => { a.direct.rawSha256 = hash('other'); },
+    a => { a.generatedSha256 = hash('different text'); },
+    a => { a.outputSha256 = hash('wrong IDs'); },
+    a => { a.commandSettingsSha256 = hash('other'); },
+    a => { a.settingsSha256 = null; },
+    a => { a.backend = a.backendKind = 'cuda'; a.peakVramBytes = 50; },
+  ]) {
+    const bad = structuredClone(good);
+    for (const pair of bad.pairs) change(pair.candidate);
+    assert.throws(() => validateReceipt(bad, pr), /Nano MTP/);
+  }
+  const reversed = structuredClone(good);
+  reversed.pairs[0].baseline.direct.events = reversed.pairs[0].candidate.direct.events;
+  assert.throws(() => validateReceipt(reversed, pr), /execution path/);
+});
+
 function mapped(t, policy, alter, cacheMb = 0) {
   const trim = policy === 'qwen4-mapped-trim';
   const options = {policy, architecture: 'qwen4exp', qwen4ExpertCacheMb: cacheMb, placement: 'auto',
