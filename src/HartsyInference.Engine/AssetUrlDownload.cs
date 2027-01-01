@@ -26,7 +26,12 @@ internal static class AssetUrlDownload
     /// <exception cref="ArgumentException">The URL is not an absolute https URL, or no hash is pinned.</exception>
     /// <exception cref="HttpRequestException">The server answered with an error status or the connection failed.</exception>
     /// <exception cref="InvalidOperationException">The bytes did not match the pinned hash.</exception>
-    internal static async Task DownloadAsync(HttpClient http, string url, string label, string destination, IProgress<double>? progress, string? sha256, CancellationToken ct)
+    internal static Task DownloadAsync(HttpClient http, string url, string label, string destination, IProgress<double>? progress,
+        string? sha256, CancellationToken ct) => DownloadAsync(http, url, label, destination, progress, sha256, false, ct);
+
+    /// <summary>Pack clients disable automatic redirects so every destination can be checked before connecting.</summary>
+    internal static async Task DownloadAsync(HttpClient http, string url, string label, string destination, IProgress<double>? progress,
+        string? sha256, bool hartsyOnly, CancellationToken ct)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) || !IsAllowed(uri))
             throw new ArgumentException($"'{label}' must be fetched from an https URL.", nameof(url));
@@ -36,7 +41,9 @@ internal static class AssetUrlDownload
         string? directory = Path.GetDirectoryName(destination);
         if (!string.IsNullOrEmpty(directory))
             Directory.CreateDirectory(directory);
-        using HttpResponseMessage response = await http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        using HttpResponseMessage response = hartsyOnly
+            ? await Hartsy3dPacks.OpenAsync(http, uri, ct).ConfigureAwait(false)
+            : await http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
         long total = response.Content.Headers.ContentLength ?? -1L;
         string temp = destination + ".tmp";

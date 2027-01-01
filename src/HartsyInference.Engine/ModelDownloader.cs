@@ -106,6 +106,7 @@ public static class ModelDownloader
         }
         string? folder = entry.LoadsFromFolder && checkpointFolder is not null && Directory.Exists(checkpointFolder) ? checkpointFolder : null;
         return SideModels.Selected(entry.Assets)
+            .Where(a => !Hartsy3dPacks.SkipUpscaler(a))
             .Where(a => !(folder is not null && File.Exists(Path.Combine(folder, a.FileName))) && !File.Exists(TargetPath(a)) && FindRepacked(a) is null)
             .ToList();
     }
@@ -115,10 +116,16 @@ public static class ModelDownloader
     public static string? PrimaryLocalPath(CatalogEntry entry) =>
         PrimaryAsset(entry) is ModelAsset primary ? CheckpointLocation(entry, LocalPath(primary)) : null;
 
-    /// <summary>What a loader is handed for <paramref name="entry"/> whose primary file is <paramref name="primaryFile"/>: the folder holding it for a
-    /// text model that loads from a folder (its weights, config and tokenizer are read together), else the file.</summary>
-    internal static string? CheckpointLocation(CatalogEntry entry, string? primaryFile) =>
-        entry is { LoadsFromFolder: true, Modality: Modality.Text } && primaryFile is not null ? Path.GetDirectoryName(primaryFile) : primaryFile;
+    /// <summary>Resolve a folder-based loader's model root from its primary file.</summary>
+    internal static string? CheckpointLocation(CatalogEntry entry, string? primaryFile)
+    {
+        if (!entry.LoadsFromFolder || primaryFile is null)
+            return primaryFile;
+        // Both UniRig stages live under <model>/<stage>/<checkpoint>/model.*.
+        if (entry.Id == "unirig")
+            return new FileInfo(primaryFile).Directory!.Parent!.Parent!.FullName;
+        return entry.Modality == Modality.Text ? Path.GetDirectoryName(primaryFile) : primaryFile;
+    }
 
     /// <summary>The file a loader reads for <paramref name="asset"/>: where it is on disk (<see cref="TargetPath"/>), else its repack beside that when the asset lists one and only the repack was fetched, else where a download would put it.</summary>
     internal static string LocalPath(ModelAsset asset)
@@ -263,6 +270,15 @@ public static class ModelDownloader
             HttpClient? owned = null;
             try
             {
+                if (Hartsy3dPacks.Url(asset) is string packUrl)
+                {
+                    string destination = asset.Repack is null ? target : RepackedTargetPath(asset);
+                    string? sha = asset.Repack?.Sha256 ?? asset.Sha256;
+                    await AssetUrlDownload.DownloadAsync(assetHttp ?? (owned = NewAssetClient(hartsyOnly: true)), packUrl,
+                        asset.FileName, destination, progress, sha, hartsyOnly: true, ct).ConfigureAwait(false);
+                    await Planning.VideoCheckpointHashCache.RecordVerifiedSha256Async(destination, sha!).ConfigureAwait(false);
+                    return;
+                }
                 if (AssetUrlDownload.MirrorUrl(asset, mirrorBase) is string mirrorUrl)
                 {
                     HttpClient http = assetHttp ?? (owned = NewAssetClient());
@@ -318,9 +334,9 @@ public static class ModelDownloader
     }
 
     /// <summary>An HTTP client for mirror and release-asset downloads. It carries no credentials: the Hugging Face token is not sent to another host.</summary>
-    private static HttpClient NewAssetClient()
+    private static HttpClient NewAssetClient(bool hartsyOnly = false)
     {
-        HttpClient http = new();
+        HttpClient http = hartsyOnly ? new(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false }) : new();
         http.DefaultRequestHeaders.UserAgent.ParseAdd("HartsyInference/1.0");
         return http;
     }

@@ -1,6 +1,8 @@
 using HartsyInference.Audio.Pipelines;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Worlds;
+using HartsyInference.ModelAssets.PyTorch;
+using HartsyInference.ThreeD.Pipelines;
 
 namespace HartsyInference.Engine.Registry;
 
@@ -8,20 +10,35 @@ namespace HartsyInference.Engine.Registry;
 public static class ModelCatalog
 {
     private static readonly List<CatalogEntry> Entries = Build();
+    // UniRig has no default download. Keep the manual entry available when pack mode is off.
+    private static readonly CatalogEntry[] PackEntries = Entries.Select(entry => entry.Id == "unirig"
+        ? entry with { LoadsFromFolder = true, Assets = UniRigAssets() } : entry).ToArray();
 
     /// <summary>Available single-checkpoint stereo music separators. Reading capabilities requires no device or weights.</summary>
     public static IReadOnlyList<StemSeparatorInfo> StemSeparators => FxCatalog.StemSeparators;
 
     /// <summary>Every catalogued model in display order.</summary>
-    public static IReadOnlyList<CatalogEntry> All => Entries;
+    public static IReadOnlyList<CatalogEntry> All => Hartsy3dPacks.Enabled ? PackEntries : Entries;
 
     /// <summary>All models for one modality, in catalog order.</summary>
     public static IReadOnlyList<CatalogEntry> ForModality(Modality modality) =>
-        Entries.Where(e => e.Modality == modality).ToList();
+        All.Where(e => e.Modality == modality).ToList();
 
     /// <summary>Looks up a model by its CLI id (case-insensitive), or null when unknown.</summary>
     public static CatalogEntry? Find(string id) =>
-        Entries.FirstOrDefault(e => string.Equals(e.Id, id, StringComparison.OrdinalIgnoreCase));
+        All.FirstOrDefault(e => string.Equals(e.Id, id, StringComparison.OrdinalIgnoreCase));
+
+    private static ModelAsset[] UniRigAssets() =>
+    [
+        UniRigStage(UniRigPipeline.SkeletonCheckpoint, "skeleton", "7f89ca91db8394d9ccb5c3b2a9a8010978c7e40bd65759027b81fcc1a3dbba70"),
+        UniRigStage(UniRigPipeline.SkinCheckpoint, "skin", "789206ca282f4d813c6b367f24ef69ea67a88404bdf301c8edabecdfd93b50ef"),
+    ];
+
+    private static ModelAsset UniRigStage(string checkpoint, string role, string sha256) => new()
+    {
+        Repo = "VAST-AI/UniRig", RepoPath = checkpoint, TargetSubdir = "3D/unirig",
+        TargetName = RepackedCheckpoint.SiblingOf(checkpoint), LegacyTargetNames = [checkpoint], Role = role, Sha256 = sha256,
+    };
 
     private static CatalogEntry E(string id, Modality modality, string name, string arch, ModelStatus status, bool cli = false) =>
         new CatalogEntry { Id = id, Modality = modality, DisplayName = name, Architecture = arch, Status = status, CliDrivable = cli };

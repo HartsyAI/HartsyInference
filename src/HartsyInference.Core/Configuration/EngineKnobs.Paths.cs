@@ -25,6 +25,12 @@ public static partial class EngineKnobs
     public static readonly Knob<bool> AllowDownloads =
         Bool("paths.allowDownloads", true, KnobScope.Runtime, KnobDomain.Paths, "Whether model files may be downloaded. Off refuses every download with an error naming the file. Set to true, the command line downloads what a model needs without asking, also when it runs without a terminal; unset, it asks, and a run that cannot ask downloads nothing.");
 
+    /// <summary>Optional Hartsy pack IDs for strict, hash-checked 3D downloads.</summary>
+    public static readonly Knob<string?> Hartsy3dPacks =
+        Str("paths.hartsy3dPacks", null, KnobScope.Runtime, KnobDomain.Paths,
+            "Comma-separated catalog folders and public Hartsy pack IDs (folder=guid). When set, missing 3D files and shared " +
+            "3D dependencies download only from Hartsy. An absent mapping or failed download stops installation.");
+
     /// <summary>Base URL of a weights mirror (for example HartsyWeb) that hosts safetensors repacks of pickle-only checkpoints; empty (the default) disables it.</summary>
     public static readonly Knob<string?> WeightsMirrorUrl =
         Str("paths.weightsMirrorUrl", null, KnobScope.Runtime, KnobDomain.Paths, "Base https URL (or http on this machine, to try a local mirror) of a weights mirror that hosts safetensors repacks of pickle-only 3D checkpoints. A catalog file that lists a repack is asked for there first and falls back to its upstream file on any failure (a dropped connection is not resumed: the fallback starts the upstream download over). A base URL with a query is ignored. Empty disables the mirror.");
