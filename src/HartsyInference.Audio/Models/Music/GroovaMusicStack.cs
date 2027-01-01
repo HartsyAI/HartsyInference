@@ -1,4 +1,5 @@
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Gating;
 using HartsyInference.Core.Layers.Attention;
 using HartsyInference.Core.Rope;
@@ -23,6 +24,13 @@ internal sealed class GroovaMusicStack : IDisposable
         RopeFrequencyPlan plan = RopeFrequencyPlan.Create(new RopeSpec { AxisDims = [_headDim], Theta = 10000 });
         _blocks = new Block[depth];
         AttentionLayerConfig config = new() { Heads = Heads, KvHeads = Heads, HeadDim = _headDim };
+        // Keep both guidance branches in token order when the backend accepts the batch and its mask.
+        AttentionLayerConfig packed = config with
+        {
+            Projection = AttentionProjection.FusedSlice,
+            TokenMajorRoute = AttentionRoute.TokenMajor,
+            TokenMajorBatches = true,
+        };
         for (int i = 0; i < depth; i++)
         {
             string layer = $"{prefix}.layers.{i}.";
@@ -43,7 +51,7 @@ internal sealed class GroovaMusicStack : IDisposable
                 ValueBias = weights.GetValueOrDefault(attention + "v_proj.bias"),
                 Output = weights[attention + "o_proj.weight"],
             };
-            AttentionLayer attentionLayer = new(fused ? config with { Projection = AttentionProjection.FusedSlice } : config, projections);
+            AttentionLayer attentionLayer = new(fused ? packed : config, projections);
             _blocks[i] = new Block(attentionLayer, weights[layer + "input_layernorm.weight"], weights[layer + "post_attention_layernorm.weight"],
                 weights[layer + (fused ? "mlp.gate_up_proj.weight" : "mlp.gate_proj.weight")],
                 fused ? null : weights[layer + "mlp.up_proj.weight"], weights[layer + "mlp.down_proj.weight"]);

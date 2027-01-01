@@ -42,9 +42,8 @@ public sealed class Mistral5TextDecoder : IDisposable
         cancel.ThrowIfCancellationRequested();
         try
         {
-            string embedding = checkpoint.Contains("tok_embeddings.weight") ? "tok_embeddings.weight" : "mm_embeddings.tok_embeddings.weight";
             TensorShape matrix = new(_config.VocabularySize, _config.HiddenSize);
-            _embedding = Read(checkpoint, embedding, matrix);
+            _embedding = Read(checkpoint, checkpoint.EmbeddingKey, matrix);
             _head = Read(checkpoint, "output.weight", matrix);
             Tensor gamma = Read(checkpoint, "norm.weight", new TensorShape(_config.HiddenSize));
             _norm = Own(gamma.CastTo(DType.F32));
@@ -67,7 +66,7 @@ public sealed class Mistral5TextDecoder : IDisposable
     /// <summary>Appends a chunk and returns caller-owned logits [tokens, vocabulary]. Reset after an interrupted append.</summary>
     public Tensor Forward(ReadOnlySpan<int> tokens, CancellationToken cancel = default) => Append(tokens, project: true, cancel);
 
-    internal Tensor Append(ReadOnlySpan<int> tokens, bool project, CancellationToken cancel)
+    internal Tensor Append(ReadOnlySpan<int> tokens, bool project, CancellationToken cancel, Mistral5ImageRows? image = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         cancel.ThrowIfCancellationRequested();
@@ -84,6 +83,7 @@ public sealed class Mistral5TextDecoder : IDisposable
         using Tensor embed = new(rows, DType.F32);
         using Tensor indices = IndexTensor.Rows(tokens);
         RowIndexReference.Gather(embed, _embedding, indices);
+        image?.Apply(embed, Length);
         using Tensor streams = new(new TensorShape(_config.ResidualStreams, tokens.Length, dim), DType.F32);
         using Tensor flat = streams.Reshape(new TensorShape((long)_config.ResidualStreams * tokens.Length, dim));
         for (int i = 0; i < _config.ResidualStreams; i++)
