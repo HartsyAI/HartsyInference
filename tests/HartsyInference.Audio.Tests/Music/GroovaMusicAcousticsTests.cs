@@ -51,6 +51,32 @@ public sealed class GroovaMusicAcousticsTests
     }
 
     [Fact]
+    public void ReusedFlowBuffersMatchFreshModelAfterConditioningChanges()
+    {
+        Dictionary<string, Tensor> weights = [];
+        using CpuBackend cpu = new();
+        try
+        {
+            AddWeights(weights);
+            float[] mean = new float[64], std = Enumerable.Repeat(1f, 64).ToArray();
+            using GroovaMusicAcoustics reused = new(cpu, weights, mean, std);
+            using GroovaMusicAcoustics fresh = new(cpu, weights, mean, std);
+            using Tensor main = Values("main", new TensorShape(1, 32));
+            using Tensor residual = Values("residual", main.Shape);
+            using Tensor history = Values("history", new TensorShape(16, 64));
+            using Tensor first = reused.GeneratePatch(main, residual, history, 0, 4, 1.5f, new FixedSeed(), default);
+            using Tensor next = reused.GeneratePatch(residual, main, history, 4, 6, 1.5f, new FixedSeed(), default);
+            using Tensor expected = fresh.GeneratePatch(residual, main, history, 4, 6, 1.5f, new FixedSeed(), default);
+            Assert.False(first.AsReadOnlySpan<float>().SequenceEqual(next.AsReadOnlySpan<float>()));
+            Assert.True(expected.AsReadOnlySpan<float>().SequenceEqual(next.AsReadOnlySpan<float>()));
+        }
+        finally
+        {
+            foreach (Tensor tensor in weights.Values) tensor.Dispose();
+        }
+    }
+
+    [Fact]
     public void EarlyLayersIsolateOnlyHistoryKeysFromNonHistoryQueries()
     {
         float[] mask = new float[23 * 23];

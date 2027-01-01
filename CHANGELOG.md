@@ -3,10 +3,14 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
-## alpha.580
+## alpha.581
 
 - Save and resume MAGI-2 video and audio after each step, and decode a preview of saved progress.
 - Profile MAGI-2 stages and optionally reserve expert RAM for sequential reads of compressed weights.
+
+## alpha.580
+
+- Add local CPU image input and reasoning effort controls for Mistral 5 Nano.
 
 ## alpha.579
 

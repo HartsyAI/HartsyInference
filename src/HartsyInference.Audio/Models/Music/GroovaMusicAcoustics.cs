@@ -19,7 +19,8 @@ internal sealed class GroovaMusicAcoustics : IDisposable
     private readonly GroovaMusicStack _encoder, _decoder;
     private readonly float[] _mean, _std;
     private readonly int _width;
-    private readonly Tensor _rows, _mask;
+    private readonly Tensor _mask, _time, _main, _auxiliary, _empty, _past, _patch, _velocity;
+    private readonly float[] _velocities = new float[2 * Patch * Channels];
     private readonly StepGraphFailureBudget _budget = new();
     private Tensor[] _resident = [];
     private readonly bool _half;
@@ -41,7 +42,15 @@ internal sealed class GroovaMusicAcoustics : IDisposable
         _width = checked((int)weights[Estimator + "in_proj.weight"].Shape[0]);
         _half = backend.Device.IsCuda && weights.ContainsKey(Estimator + "decoder.layers.0.self_attn.qkv_proj.weight")
             && weights[Estimator + "decoder.layers.0.self_attn.o_proj.weight"].DType == DType.F16;
-        _rows = Matrix(2 * Tokens, _width);
+
+        _past = Matrix(History, Channels);
+        _patch = Matrix(Patch, Channels);
+        _velocity = Matrix(2 * Patch, Channels);
+        _time = Matrix(1, _width);
+        _main = Matrix(1, _width);
+        _auxiliary = Matrix(1, _width);
+        _empty = Matrix(2, _width);
+        _empty.AsSpan<float>().Clear();
         _mask = Matrix(Tokens, Tokens);
         WriteMask(_mask.AsSpan<float>());
     }
@@ -51,7 +60,13 @@ internal sealed class GroovaMusicAcoustics : IDisposable
         if (_graph is not null) _backend.DisposeGraph(_graph);
         if (_resident.Length > 0) _backend.FreeWeights(_resident);
         foreach (Tensor time in _times.Values) time.Dispose();
-        _rows.Dispose();
+        _time.Dispose();
+        _main.Dispose();
+        _auxiliary.Dispose();
+        _empty.Dispose();
+        _past.Dispose();
+        _patch.Dispose();
+        _velocity.Dispose();
         _mask.Dispose();
         _encoder.Dispose();
         _decoder.Dispose();
@@ -62,7 +77,7 @@ internal sealed class GroovaMusicAcoustics : IDisposable
     {
         if (!_half) return;
         _resident = _weights.Where(pair => pair.Key.StartsWith(Estimator, StringComparison.Ordinal))
-            .Select(pair => pair.Value).Concat(_decoder.Tables).Append(_mask)
+            .Select(pair => pair.Value).Concat(_decoder.Tables).Append(_mask).Append(_empty)
             .Where(t => !_backend.IsWeightResident(t)).OrderBy(t => t.ElementCount).ToArray();
         // Windows counts the previous vocoder's idle pool against preload headroom.
         if (OperatingSystem.IsWindows()) _backend.TrimMemoryPool();
@@ -106,22 +121,19 @@ internal sealed class GroovaMusicAcoustics : IDisposable
 
     private void Estimate(CancellationToken cancel)
     {
-        if (!_half)
-        {
-            _decoder.Forward(_backend, _rows, Tokens, _mask, cancel);
-            return;
-        }
-
         // Add replaces its destination allocation, so use a graph-local residual stream.
-        // Only the input/output buffer must keep its device address across replays.
+        // Keep the input and projected velocity at fixed addresses across replays.
         void Forward()
         {
-            using Tensor work = new(_rows.Shape, DType.F16);
-            _backend.CastToF16(work, _rows);
-            _decoder.Forward(_backend, work, Tokens, _mask, cancel);
-            using Tensor result = Matrix(2 * Tokens, _width);
-            _backend.CastToF32(result, work);
-            _backend.CopyInto(_rows, result);
+            using Tensor conditions = Linear(_past, Estimator + "cond_proj");
+            using Tensor current = Linear(_patch, Estimator + "in_proj");
+            using Tensor input = Matrix(2 * Tokens, _width);
+            _backend.Concat(input, [_main, _auxiliary, _time, conditions, current, _empty, _time, conditions, current], 0);
+            using Tensor? half = _half ? new(input.Shape, DType.F16) : null;
+            if (half is not null) _backend.CastToF16(half, input);
+            Tensor rows = half ?? input;
+            _decoder.Forward(_backend, rows, Tokens, _mask, cancel);
+            Project(rows);
         }
         if (_capture && _graph is null && _calls++ >= 3 && !_budget.Exhausted)
         {
@@ -129,6 +141,21 @@ internal sealed class GroovaMusicAcoustics : IDisposable
         }
         if (_graph is null) Forward();
         else _backend.LaunchGraph(_graph);
+    }
+
+    // Project only the patch rows. ReadResidentInto keeps the destination bound for the next replay.
+    private void Project(Tensor rows)
+    {
+        using Tensor conditional = new(new TensorShape(Patch, _width), rows.DType);
+        using Tensor unconditional = new(conditional.Shape, rows.DType);
+        _backend.SliceRows(conditional, rows, Tokens - Patch);
+        _backend.SliceRows(unconditional, rows, 2 * Tokens - Patch);
+        using Tensor targets = new(new TensorShape(2 * Patch, _width), rows.DType);
+        _backend.Concat(targets, [conditional, unconditional], 0);
+        using Tensor? floats = _half ? Matrix(2 * Patch, _width) : null;
+        if (floats is not null) _backend.CastToF32(floats, targets);
+        using Tensor result = Linear(floats ?? targets, Estimator + "out_proj");
+        _backend.CopyInto(_velocity, result);
     }
 
     /// <summary>Returns the learned summary token of a four-frame patch projected to LM width.</summary>
@@ -172,17 +199,13 @@ internal sealed class GroovaMusicAcoustics : IDisposable
         if ((uint)historyPatches > History / Patch) throw new ArgumentOutOfRangeException(nameof(historyPatches));
         using Tensor main = Linear(hidden, "lm_to_dit_proj");
         using Tensor auxiliary = Linear(residual, "res_to_dit_proj");
-        using Tensor empty = Matrix(2, _width);
-        empty.AsSpan<float>().Clear();
+        _backend.CopyInto(_main, main);
+        _backend.CopyInto(_auxiliary, auxiliary);
         using Tensor delta = Time(0, Estimator + "delta_time_mlp.linear_1", Estimator + "delta_time_mlp.linear_2");
         using Tensor past = Matrix(History, Channels);
         using Tensor noise = Matrix(History, Channels);
         using Tensor momentum = Matrix(Patch, Channels);
         momentum.AsSpan<float>().Clear();
-        using Tensor? input = _half ? Matrix(2 * Tokens, _width) : null;
-        using Tensor targets = Matrix(2 * Patch, _width);
-        using Tensor conditional = Matrix(Patch, _width);
-        using Tensor unconditional = Matrix(Patch, _width);
         Tensor patch = Matrix(Patch, Channels);
         try
         {
@@ -205,16 +228,12 @@ internal sealed class GroovaMusicAcoustics : IDisposable
                     if (transient is null) _times.Add(t, time);
                     _backend.Add(time, time, delta);
                 }
-                using Tensor conditions = Linear(past, Estimator + "cond_proj");
-                using Tensor current = Linear(patch, Estimator + "in_proj");
-                _backend.Concat(input ?? _rows, [main, auxiliary, time, conditions, current, empty, time, conditions, current], 0);
-                if (input is not null) _backend.CopyInto(_rows, input);
+                _backend.CopyInto(_past, past);
+                _backend.CopyInto(_patch, patch);
+                _backend.CopyInto(_time, time);
                 Estimate(cancel);
-                _backend.SliceRows(conditional, _rows, Tokens - Patch);
-                _backend.SliceRows(unconditional, _rows, 2 * Tokens - Patch);
-                _backend.Concat(targets, [conditional, unconditional], 0);
-                using Tensor velocities = Linear(targets, Estimator + "out_proj");
-                Advance(patch.AsSpan<float>(), velocities.AsReadOnlySpan<float>(), momentum.AsSpan<float>(),
+                _backend.ReadResidentInto(_velocity, _velocities);
+                Advance(patch.AsSpan<float>(), _velocities, momentum.AsSpan<float>(),
                     t - Schedule(i + 1, steps), guidance, i >= steps / 2);
             }
             return patch;
