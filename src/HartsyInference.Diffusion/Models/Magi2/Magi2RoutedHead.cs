@@ -42,6 +42,8 @@ internal sealed class Magi2RoutedHead
             input.DType != DType.BF16 || output.DType != DType.BF16)
             throw new ArgumentException("MAGI-2 head input and output must be matching BF16 [tokens, 512] matrices.");
 
+        using StageProfiler.Scope timing = StageProfiler.Enabled
+            ? StageProfiler.Begin(backend, $"magi2.layer.{_index}", $"head.{_head}") : default;
         cancel.ThrowIfCancellationRequested();
         int count = checked((int)input.Shape[0]);
         int pairs = checked(count * TopK);

@@ -53,6 +53,7 @@ internal sealed class Magi2ExpertLayer
             throw new ArgumentException("MAGI-2 routed input and output must be matching BF16 [tokens, 512] matrices.");
 
         cancel.ThrowIfCancellationRequested();
+        using StageProfiler.Scope timing = StageProfiler.Begin(backend, "magi2.expert", cached is null ? "stream" : "resident");
         int count = checked((int)input.Shape[0]);
         using Tensor hidden = new(new TensorShape(count, Magi2ExpertMatrix.Intermediate), DType.F32);
         Magi2ExpertRead gateRead = GateRead(head, expert, backend);
@@ -127,6 +128,7 @@ internal readonly record struct Magi2ExpertRead(Magi2ExpertMatrix Matrix, int He
 {
     internal Tensor TakeOrLoad(TensorReadAhead<Magi2ExpertRead>? reader, IBackend backend)
     {
+        using StageProfiler.Scope timing = StageProfiler.Begin(backend, "magi2.expert", "wait_decode");
         Tensor data = reader is { Pending: true } ? reader.Take(this) : Load();
         if (!Packed)
             return data;

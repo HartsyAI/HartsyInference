@@ -1,6 +1,7 @@
 using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Backends.Layout;
 using HartsyInference.Core.Backends;
+using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
@@ -281,6 +282,33 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         finally
         {
             directory.Delete(recursive: true);
+        }
+    }
+
+    /// <summary>Profile the first real step at the dragon clip's token dimensions, without decoding media.</summary>
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS", "MAGI2_PROMPT_FILE")]
+    [Trait("Category", "GpuBenchmark")]
+    public async Task ProfileFirstStep()
+    {
+        using IDisposable profile = KnobProfile.Create("magi2-stages").With(EngineKnobs.StageProfile, true).Push();
+        using InferenceEngine engine = new("cuda");
+        using CancellationTokenSource stop = new();
+        Magi2Request request = new(PathFor("W4A8"), PathFor("TEXT"), PathFor("WAN"), PathFor("EAR"), PathFor("STATS"),
+            File.ReadAllText(PathFor("PROMPT_FILE")).Trim(), 640, 352, 4.08, 42, Steps: 6);
+        StageProfiler.Reset();
+        try
+        {
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                engine.Video.GenerateMagi2Async(request, new StopAfterFirst(stop), stop.Token));
+            Assert.True(stop.IsCancellationRequested);
+            string report = StageProfiler.Report();
+            log.WriteLine(report);
+            Assert.Contains("magi2.step", report);
+            Assert.Contains("magi2.expert.stream", report);
+        }
+        finally
+        {
+            StageProfiler.Reset();
         }
     }
 
