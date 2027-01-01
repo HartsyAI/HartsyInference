@@ -1,6 +1,9 @@
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Text.Json.Nodes;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
+using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Requests;
 using HartsyInference.Engine.Services;
@@ -8,6 +11,7 @@ using HartsyInference.LLM.Kimi;
 using HartsyInference.LLM.Kimi.Vision;
 using HartsyInference.LLM.Tests.Kimi.Vision;
 using HartsyInference.ModelAssets.Gguf;
+using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.Engine.Tests.Services;
 
@@ -51,6 +55,160 @@ public sealed class TextInputCapabilitiesTests : IDisposable
     public void AMossVlCheckpointFolderTakesImagesVideoAndLiveSessions()
     {
         Assert.Equal(new TextInputCapabilities(true, true, true), TextService.InputCapabilities(WriteFolder("moss-nf4", "moss_vl")));
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    public void NativeMistral5AdvertisesStillImagesOnlyForACompleteTower(bool indexed, bool complete)
+    {
+        string path = WriteMistral5VisionCheckpoint(indexed, complete);
+        Assert.Equal(new TextInputCapabilities(complete, Video: false, RealtimeSession: false),
+            TextService.InputCapabilities(path));
+    }
+
+    [Theory]
+    [InlineData(true, false, false)]
+    [InlineData(false, false, false)]
+    [InlineData(true, null, true)]
+    [InlineData(false, null, true)]
+    public void NativeMistral5VisionUsesTheSameEmbeddingPrecedenceAsTheDecoder(bool indexed, bool? primary, bool supportsImages)
+    {
+        string path = WriteMistral5VisionCheckpoint(indexed, complete: true, primary: primary);
+        Assert.Equal(new TextInputCapabilities(supportsImages, Video: false, RealtimeSession: false),
+            TextService.InputCapabilities(path));
+    }
+
+    [Theory]
+    [InlineData(true, 1, 1, 3)]
+    [InlineData(false, 0, 1, 0)]
+    [InlineData(false, 1, -1, 0)]
+    [InlineData(false, 2, 1, 5)]
+    [InlineData(false, 1, 1, 4)]
+    [InlineData(false, 1, 1, -1)]
+    [InlineData(false, int.MaxValue, int.MaxValue, 0)]
+    public async Task NativeMistral5RejectsMalformedImageBeforeLoading(bool nullImage, int width, int height, int length)
+    {
+        string path = WriteMistral5VisionCheckpoint(indexed: false, complete: true);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, LocalPath = path, Modality = Modality.Text };
+        ImageData image = new() { Width = width, Height = height, Rgb = length < 0 ? null! : new byte[length] };
+        TextRequest request = new()
+        {
+            Device = "cpu",
+            Messages = [new TextMessage { Role = TextRole.User, Content = "Describe the image.", Images = [nullImage ? null! : image] }],
+        };
+
+        ArgumentException error = await Assert.ThrowsAsync<ArgumentException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Contains("RGB24", error.Message);
+        Assert.Equal("request", error.ParamName);
+        Assert.Empty(engine.Text.LoadedResidency);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NativeMistral5RejectsAnIncompleteTowerBeforeLoadingTheDecoder(bool indexed)
+    {
+        string path = WriteMistral5VisionCheckpoint(indexed, complete: false);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, LocalPath = path, Modality = Modality.Text };
+        ImageData image = new() { Width = 2, Height = 2, Rgb = new byte[12] };
+        TextRequest request = new()
+        {
+            Device = "cpu",
+            Messages = [new TextMessage { Role = TextRole.User, Content = "Describe the image.", Images = [image] }],
+        };
+
+        NotSupportedException error = await Assert.ThrowsAsync<NotSupportedException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Contains("complete vision encoder", error.Message);
+        Assert.Empty(engine.Text.LoadedResidency);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NativeMistral5RejectsImageScoringBeforeLoading(bool force)
+    {
+        string path = WriteMistral5VisionCheckpoint(indexed: false, complete: true);
+        using InferenceEngine engine = new("cpu");
+        ModelSpec spec = new() { Requested = path, LocalPath = path, Modality = Modality.Text };
+        ImageData image = new() { Width = 2, Height = 2, Rgb = new byte[12] };
+        TextRequest request = new()
+        {
+            Device = "cpu",
+            Messages = [new TextMessage { Role = TextRole.User, Content = "Describe the image.", Images = [image] }],
+            ForcedTokenIds = force ? [1] : null,
+            ReturnTokenScores = !force,
+        };
+
+        HartsyInferenceException error = await Assert.ThrowsAsync<HartsyInferenceException>(() => engine.Text.GenerateAsync(spec, request));
+        Assert.Contains("text-only", error.Message);
+        Assert.Empty(engine.Text.LoadedResidency);
+    }
+
+    private string WriteMistral5VisionCheckpoint(bool indexed, bool complete, bool? primary = true)
+    {
+        File.WriteAllText(Path.Combine(_root, "params.json"), """
+            {
+              "dim":32,"hidden_dim":32,"vocab_size":297,"max_position_embeddings":32,"n_layers":4,"n_heads":2,
+              "n_kv_heads":1,"head_dim":4,"norm_eps":1e-5,"layer_naming_convention":"megatron","nope":"nope",
+              "ffn_type":"squared_relu","squared_relu_tanh_clamp_scale":16,"hybrid_layer_pattern":"M-*E",
+              "dsa":{"n_heads":2,"head_dim":4,"topk":2,"sharing":"off,off,full,off","fp8_indexer":false,"norm_eps":1e-6},
+              "gdp":{"n_qk_heads":1,"n_v_heads":1,"qk_head_dim":4,"v_head_dim":2,"conv_kernel_size":4,"num_householder":3,
+                     "output_gate":"mamba2","decay":{"activation":"softplus","lower_bound":null}},
+              "moe":{"num_experts":3,"num_experts_per_tok":2,"expert_hidden_dim":32,"expert_latent_dim":32,
+                     "routed_scale":3.16,"renorm_strategy":"NORMALIZED_SIGMOID","experts_fake_quant":"mxfp4","router_bias_space":"score"},
+              "residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}},
+              "vision_encoder":{"hidden_size":4,"num_attention_heads":1,"intermediate_size":8,"num_hidden_layers":1,
+                  "patch_size":1,"spatial_merge_size":2,"image_size":4,"rope_theta":10000,"num_channels":3,
+                  "adapter_bias":false,"add_pre_mm_projector_layer_norm":true,"mm_projector_id":"patch_merge"}
+            }
+            """);
+        // Capability discovery checks the checkpoint format and tensor headers, not the tokenizer payload.
+        File.WriteAllText(Path.Combine(_root, "tekken.json"), "{}");
+        const string file = "tiny.safetensors";
+        string path = Path.Combine(_root, file);
+        using Tensor norm = new(new TensorShape(4), DType.BF16);
+        using Tensor patch = new(new TensorShape(4, 3, 1, 1), DType.BF16);
+        using Tensor attention = new(new TensorShape(4, 4), DType.BF16);
+        using Tensor up = new(new TensorShape(8, 4), DType.BF16);
+        using Tensor down = new(new TensorShape(4, 8), DType.BF16);
+        using Tensor merge = new(new TensorShape(4, 16), DType.BF16);
+        using Tensor adapterIn = new(new TensorShape(32, 4), DType.BF16);
+        using Tensor adapterOut = new(new TensorShape(32, 32), DType.BF16);
+        using Tensor vocabulary = new(new TensorShape(297, 32), DType.BF16);
+        const string layer = "vision_encoder.transformer.layers.0.";
+        Dictionary<string, Tensor> tensors = new()
+        {
+            ["output.weight"] = vocabulary,
+            ["vision_encoder.patch_conv.weight"] = patch,
+            ["vision_encoder.ln_pre.weight"] = norm,
+            [layer + "attention_norm.weight"] = norm,
+            [layer + "ffn_norm.weight"] = norm,
+            [layer + "attention.wq.weight"] = attention,
+            [layer + "attention.wk.weight"] = attention,
+            [layer + "attention.wv.weight"] = attention,
+            [layer + "attention.wo.weight"] = attention,
+            [layer + "feed_forward.w1.weight"] = up,
+            [layer + "feed_forward.w2.weight"] = down,
+            [layer + "feed_forward.w3.weight"] = up,
+            ["pre_mm_projector_norm.weight"] = norm,
+            ["patch_merger.merging_layer.weight"] = merge,
+            ["vision_language_adapter.w_in.weight"] = adapterIn,
+        };
+        if (primary.HasValue) tensors["tok_embeddings.weight"] = primary.Value ? vocabulary : attention;
+        if (primary != true) tensors["mm_embeddings.tok_embeddings.weight"] = vocabulary;
+        if (complete) tensors["vision_language_adapter.w_out.weight"] = adapterOut;
+        SafeTensorsWriter.Save(path, tensors);
+        if (indexed)
+        {
+            Dictionary<string, string> index = tensors.Keys.ToDictionary(static key => key, static _ => file);
+            File.WriteAllText(Path.Combine(_root, "consolidated.safetensors.index.json"), JsonSerializer.Serialize(new { weight_map = index }));
+        }
+        return indexed ? _root : path;
     }
 
     // A Kimi K3.1 folder: the decoder's config with the vision keys, the processor config, and the tower's tensors in its index. The index holds
