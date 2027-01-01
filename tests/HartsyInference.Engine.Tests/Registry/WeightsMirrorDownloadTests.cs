@@ -104,6 +104,25 @@ public sealed class WeightsMirrorDownloadTests : IDisposable
     }
 
     [Fact]
+    public void Trellis2OffersBothOptionalTextureFlowsWithTheirConfigsAndSharedDecoderThroughThePack()
+    {
+        Guid pack = Guid.NewGuid();
+        KnobStore.Set(EngineKnobs.Hartsy3dPacks, $"trellis2={pack}");
+        ModelSpec spec = ModelResolver.Resolve("trellis2", null, Modality.Mesh);
+        ModelAsset[] texture = [.. new MeshAssetService().MissingAssets(spec).Where(a => a.Role.StartsWith("texture "))];
+        Assert.Equal(5, texture.Length);
+        Assert.All(texture, asset =>
+        {
+            Assert.True(MeshAssetService.IsOptional(asset));
+            Assert.Matches("^[0-9a-f]{64}$", asset.Sha256!);
+            Assert.Equal("ckpts/" + asset.FileName, asset.RepoPath);
+            Assert.Equal($"https://hartsy.ai/download/{pack}/pack/trellis2/{asset.FileName}", Hartsy3dPacks.Url(asset));
+        });
+        Assert.Equal("580401269059a339b8318ab9ced459a13ba63391721c83a6c383198c29e77686",
+            Assert.Single(texture, a => a.FileName.EndsWith("1024_bf16.safetensors")).Sha256);
+    }
+
+    [Fact]
     public void Paint21UsesThePinnedRepacksAndKeepsItsOtherFilesInTheSamePack()
     {
         Guid pack = Guid.NewGuid();

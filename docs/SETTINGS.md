@@ -81,6 +81,11 @@ and `skin.safetensors` as `skin/articulation-xl/model.safetensors` inside `3D/un
 The engine also accepts the original flat filenames or existing Lightning checkpoints. Shared Vision dependencies
 use their own folder keys, such as `rmbg` or `dinov3`.
 
+`hartsy pull trellis2` offers both texture flows, their JSON files and the PBR decoder.
+A CLI generation with `--texture` uses the 512 flow at `--grid 512` and the 1024 flow otherwise.
+Pixal3D always uses its own 1024 flow for textures. Neither model needs a texture download for
+shape-only generation or BiRefNet matting for a PNG with nonopaque alpha.
+
 The setting restricts 3D catalog downloads, including shared files, to Hartsy's public pack and
 storage endpoints. Every new file must match the catalog SHA-256. Missing mappings, blocked access,
 invalid redirects and hash errors stop installation without trying the mirror or upstream. Existing

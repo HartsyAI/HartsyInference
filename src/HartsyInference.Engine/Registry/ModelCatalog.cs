@@ -2,6 +2,7 @@ using HartsyInference.Audio.Pipelines;
 using HartsyInference.Engine.Audio;
 using HartsyInference.Engine.Worlds;
 using HartsyInference.ModelAssets.PyTorch;
+using HartsyInference.ThreeD.Models.TrellisV2;
 using HartsyInference.ThreeD.Pipelines;
 
 namespace HartsyInference.Engine.Registry;
@@ -432,16 +433,16 @@ public static class ModelCatalog
         },
     };
 
-    /// <summary>TRELLIS.2 (microsoft/TRELLIS.2-4B), shape-only image to mesh. The asset set is the shape path: the structure, 512 and 1024
+    /// <summary>TRELLIS.2 (microsoft/TRELLIS.2-4B), image to mesh with optional texture flows (512 and 1024) and PBR decoder. The shape path uses the structure, 512 and 1024
     /// shape flows with their configs, <c>pipeline.json</c>, the sparse-structure decoder (from TRELLIS-image-large), the shape VAE decoder,
     /// the DINOv3 encoder and an optional BiRefNet matting checkpoint for images without alpha. Pinned to TRELLIS.2-4B revision
     /// af44b45f2e35a493886929c6d786e563ec68364d and TRELLIS-image-large 25e0d31ffbebe4b5a97464dd851910efc3002d96; the safetensors hashes are the
-    /// repositories' LFS oids, the small config files' hashes were computed from the downloaded bytes. Texture and PBR are not part of this entry.
+    /// repositories' LFS oids, the small config files' hashes were computed from the downloaded bytes.
     /// Licences: TRELLIS.2 and TRELLIS-image-large weights MIT; DINOv3 under the DINOv3 License (Meta, custom, gated); BiRefNet-matting MIT.
     /// Upstream preprocessing uses briaai/RMBG-2.0 (CC BY-NC 4.0, gated), which is not used here.</summary>
     private static CatalogEntry Trellis2() => new CatalogEntry
     {
-        Id = "trellis2", Modality = Modality.Mesh, DisplayName = "TRELLIS.2 (shape-only image to mesh)",
+        Id = "trellis2", Modality = Modality.Mesh, DisplayName = "TRELLIS.2 (image to mesh, textured with --texture)",
         Architecture = "DINOv3 conditioning, 1.3B dense structure flow, sparse shape flows (512/1024 cascade), shape VAE with dual-grid meshing",
         Status = ModelStatus.Structural, CliDrivable = true, HuggingFaceRepo = "microsoft/TRELLIS.2-4B",
         Assets = new ModelAsset[]
@@ -468,11 +469,22 @@ public static class ModelCatalog
                 Role = "shape VAE decoder", Sha256 = "e3b718d3e43e4f8780e9a24ac6fff231811a67e3b058e336e10fe654c911d581" },
             new() { Repo = "microsoft/TRELLIS.2-4B", RepoPath = "ckpts/shape_dec_next_dc_f16c32_fp16.json", TargetSubdir = "3D/trellis2",
                 Role = "shape VAE decoder config", Sha256 = "5f1b856dffce79466fb18f5f0eefc08f08c673b24b3c05b20359c0b6d318a209" },
+            Trellis2Texture(Path.ChangeExtension(Trellis2ModelFiles.TextureFlow512File, ".json"), "flow 512 config", "3093796257a62f838d2e5578ac4580ca3b7d88d10b87d348065d3fdfcc4c2077"),
+            Trellis2Texture(Trellis2ModelFiles.TextureFlow512File, "flow 512", "8371aa1c5d13be79dcd5ddfd2cf3835e902e204dc34427169a1c702828e1a94d"),
+            Trellis2Texture(Path.ChangeExtension(Trellis2ModelFiles.TextureFlow1024File, ".json"), "flow 1024 config", "31f4fdad9974930e5e9324ac9dfb6ef7de6b30cea51854ba515ef827a8d353b2"),
+            Trellis2Texture(Trellis2ModelFiles.TextureFlow1024File, "flow 1024", "580401269059a339b8318ab9ced459a13ba63391721c83a6c383198c29e77686"),
+            Trellis2Texture(Trellis2ModelFiles.TextureDecoderFile, "decoder", "97ea69addea2ecd9312910f5f548234665eef51c088386180b7cd5b258645e3c"),
             new() { Repo = "facebook/dinov3-vitl16-pretrain-lvd1689m", RepoPath = "model.safetensors", TargetSubdir = "Vision/Dinov3",
                 Role = "encoder (gated)", Sha256 = "dcb2e45127cccbf1601e5f42fef165eea275c8e5213197e8dcf3f48822718179" },
             new() { Repo = "ZhengPeng7/BiRefNet-matting", RepoPath = "model.safetensors", TargetSubdir = "Vision/BiRefNet-matting",
                 Role = "matting (optional)", Sha256 = "a9875de5b1e6c8eb5fdaa8c727a82927ce442cdc87ba3abee6a77e6fa46c25bb" },
         },
+    };
+
+    private static ModelAsset Trellis2Texture(string file, string role, string sha256) => new()
+    {
+        Repo = "microsoft/TRELLIS.2-4B", RepoPath = "ckpts/" + file, TargetSubdir = "3D/trellis2",
+        Role = $"texture {role} (optional, for --texture)", Sha256 = sha256,
     };
 
     /// <summary>Pixal3D (TencentARC/Pixal3D), image to mesh, shape-only or with the optional texture flow and decoder: TRELLIS.2's cascade with the image reaching each flow as global DINOv3 tokens plus
@@ -512,7 +524,7 @@ public static class ModelCatalog
             new() { Repo = "TencentARC/Pixal3D", RepoPath = "ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.safetensors", TargetSubdir = "3D/pixal3d",
                 Role = "texture flow 1024 (optional, for --texture)", Sha256 = "65df179ad02f9e92bc18335d7861fadd95f268e6249217352468dd83cb79d1d0" },
             new() { Repo = "TencentARC/Pixal3D", RepoPath = "ckpts/slat_flow_imgshape2tex_dit_1_3B_1024_bf16.json", TargetSubdir = "3D/pixal3d",
-                Role = "texture flow 1024 config", Sha256 = "f18455729d08d2ce7ef809f947ffa47f6f468b3bcf8a86473e8c326e80128ac2" },
+                Role = "texture flow 1024 config (optional, for --texture)", Sha256 = "f18455729d08d2ce7ef809f947ffa47f6f468b3bcf8a86473e8c326e80128ac2" },
             new() { Repo = "TencentARC/Pixal3D", RepoPath = "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors", TargetSubdir = "3D/pixal3d",
                 Role = "texture decoder (optional, for --texture)", Sha256 = "97ea69addea2ecd9312910f5f548234665eef51c088386180b7cd5b258645e3c" },
             new() { Repo = "valeoai/NAF", RepoPath = "releases/download/model/naf_release.pth", TargetSubdir = "3D/pixal3d", Role = "NAF upsampler",

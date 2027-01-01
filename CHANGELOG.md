@@ -6,6 +6,7 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 ## alpha.581
 
 - Install 3D weights, including UniRig skeleton and skin repacks, exclusively from configured Hartsy packs.
+- Offer TRELLIS.2 texture weights and fetch only the requested texture flow and necessary matting model in TRELLIS.2 and Pixal3D CLI runs.
 
 ## alpha.580
 
