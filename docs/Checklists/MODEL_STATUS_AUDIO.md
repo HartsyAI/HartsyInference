@@ -226,6 +226,13 @@ took 344.62 s and 338.43 s in a single pair of standalone .NET 10 runs, excludin
 Each pair had byte-identical stereo float32 output. These comparisons use the same engine host for
 both arms. The published Swarm run with the same seed produced different audio.
 
+The packed decoder also uses the shared token-major attention path when batch planning succeeds.
+Two alternating RTX 3060 pairs at the same settings and seed 8675309 averaged 9.27 s versus 9.12 s
+warm for 5 s of audio with only this layout change. Against the original graph and layout, two
+alternating pairs averaged 14.51 s versus 13.97 s warm for 8 s. Stereo float32 matched in every pair.
+The same 180 s standalone song took 316.77 s with both changes and matched the original float32
+output. That run ended with 50 MiB more resident weights, so the timing includes placement effects.
+
 ### ACE Music V1 Flash
 
 `hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"`
