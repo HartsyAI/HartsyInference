@@ -143,24 +143,8 @@ public sealed class UniRigSkinCheckpointTests
         }
     }
 
-    private static string CheckpointPath()
-    {
-        string? root = Environment.GetEnvironmentVariable("HARTSY_UNIRIG_DIR");
-        if (string.IsNullOrWhiteSpace(root))
-        {
-            DirectoryInfo? dir = new(AppContext.BaseDirectory);
-            while (dir is not null && !Directory.Exists(Path.Combine(dir.FullName, "Models", "3D", "unirig")))
-            {
-                dir = dir.Parent;
-            }
-
-            root = dir is null ? AppContext.BaseDirectory : Path.Combine(dir.FullName, "Models", "3D", "unirig");
-        }
-
-        string path = Path.Combine(root, RelativePath);
-        Assert.True(File.Exists(path), $"UniRig skin checkpoint not found at {path}. Set HARTSY_UNIRIG_DIR to the folder holding {RelativePath}.");
-        return path;
-    }
+    private static string CheckpointPath() => CheckpointLocator.UniRig(RelativePath)
+        ?? throw new FileNotFoundException($"Set HARTSY_UNIRIG_DIR to the folder holding {RelativePath}.");
 
     /// <summary>A tall box (a crude limb) as 8 shared vertices.</summary>
     private static Mesh Column() => new()

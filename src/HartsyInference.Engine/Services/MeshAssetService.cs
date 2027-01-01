@@ -4,6 +4,7 @@ using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Registry;
 using HartsyInference.ModelAssets.PyTorch;
 using HartsyInference.ThreeD.Models.TrellisV2;
+using HartsyInference.ThreeD.Pipelines;
 
 namespace HartsyInference.Engine.Services;
 
@@ -25,7 +26,7 @@ public sealed class MeshAssetService : IMeshAssetService
         for (int i = 0; i < inventory.Catalog.Count; i++)
         {
             MeshAssetInfo row = inventory.Status.Assets[i];
-            if (inventory.Catalog[i] is { } asset && !row.Present)
+            if (inventory.Catalog[i] is { } asset && !row.Present && !Hartsy3dPacks.SkipUpscaler(asset))
                 missing.Add(asset);
         }
 
@@ -69,7 +70,7 @@ public sealed class MeshAssetService : IMeshAssetService
             {
                 Role = asset.Role,
                 RelativePath = Relative(asset),
-                Required = !IsOptional(asset),
+                Required = !IsOptional(asset) && !Hartsy3dPacks.SkipUpscaler(asset),
                 Present = path is not null,
                 SizeBytes = path is null ? null : new FileInfo(path).Length,
                 Gated = gated,
@@ -94,6 +95,8 @@ public sealed class MeshAssetService : IMeshAssetService
     /// <summary>The path the loader will read <paramref name="asset"/> from, or null: the catalog path, a legacy name, the model folder the caller named, or a folder the loader also searches.</summary>
     internal static string? Locate(ModelAsset asset, string id, CatalogEntry entry, string? localPath, string root)
     {
+        if (id == "unirig" && localPath is not null)
+            return UniRigPipeline.FindCheckpoint(localPath, Path.ChangeExtension(asset.FileName, ".ckpt"));
         // For the two part models a path the caller names decides, found or not: their loaders read it and never the catalog folder.
         if (localPath is not null && id is MeshModelIds.P3Sam or MeshModelIds.XPart or MeshModelIds.Omni)
             return LoaderPath(asset, id, localPath);

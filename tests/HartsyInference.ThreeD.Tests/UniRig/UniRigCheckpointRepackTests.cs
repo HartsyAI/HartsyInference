@@ -1,3 +1,4 @@
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.SafeTensors;
 using HartsyInference.ThreeD.Models.UniRig;
@@ -13,7 +14,7 @@ public sealed class UniRigCheckpointRepackTests : IDisposable
 
     public void Dispose() => Directory.Delete(_folder, recursive: true);
 
-    private string WriteRepack(string relativePickle)
+    private string WriteRepack(string relativePickle, string prefix = "state_dict.model.")
     {
         string pickle = Path.Combine(_folder, relativePickle);
         Directory.CreateDirectory(Path.GetDirectoryName(pickle)!);
@@ -23,23 +24,55 @@ public sealed class UniRigCheckpointRepackTests : IDisposable
         using Tensor outside = new(new TensorShape(1), DType.F32);
         SafeTensorsWriter.Save(Path.ChangeExtension(pickle, ".safetensors"), new Dictionary<string, Tensor>
         {
-            ["state_dict.model.mesh_encoder.weight"] = weight,
-            ["state_dict.model.mesh_encoder.norm.num_batches_tracked"] = steps,
+            [prefix + "mesh_encoder.weight"] = weight,
+            [prefix + "mesh_encoder.norm.num_batches_tracked"] = steps,
             ["callbacks.ignored"] = outside,
         });
         return pickle;
     }
 
-    [Fact]
-    public void Load_ReadsTheRepackWhenThePickleIsGone_AndKeepsTheEnvelopeAndStepCounterRules()
+    [Theory]
+    [InlineData("state_dict.model.")]
+    [InlineData("model.")]
+    public void Load_NormalizesThePrefixAndSkipsBatchNormCounters(string prefix)
     {
-        string pickle = WriteRepack(UniRigPipeline.SkinCheckpoint);
+        string pickle = WriteRepack(UniRigPipeline.SkinCheckpoint, prefix);
 
         using UniRigCheckpoint checkpoint = UniRigCheckpoint.Load(pickle);
 
         KeyValuePair<string, Tensor> only = Assert.Single(checkpoint.Tensors);
         Assert.Equal("mesh_encoder.weight", only.Key);
         Assert.Equal([3f, 3f, 3f, 3f], only.Value.AsSpan<float>().ToArray());
+    }
+
+    [Fact]
+    public void Load_RejectsConflictingPrefixAliases()
+    {
+        string file = Path.Combine(_folder, "skin.safetensors");
+        using Tensor weight = new(new TensorShape(1), DType.F32);
+        SafeTensorsWriter.Save(file, new Dictionary<string, Tensor>
+        {
+            ["model.mesh_encoder.weight"] = weight,
+            ["state_dict.model.mesh_encoder.weight"] = weight,
+        });
+        Assert.Throws<HartsyInferenceException>(() => UniRigCheckpoint.Load(file));
+    }
+
+    [Fact]
+    public void FlatComfyFilesAreFoundUnlessTheNestedInstallIsPresent()
+    {
+        string flat = WriteRepack("skeleton.safetensors", "model.");
+        Assert.False(UniRigPipeline.AreCheckpointsAvailable(null));
+        Assert.False(UniRigPipeline.AreCheckpointsAvailable(_folder));
+        WriteRepack("skin.safetensors", "model.");
+        Assert.True(UniRigPipeline.AreCheckpointsAvailable(_folder));
+        using HartsyInference.Core.Backends.Cpu.CpuBackend backend = new();
+        using UniRigPipeline pipeline = new(backend, _folder);
+        Assert.Equal(flat, UniRigPipeline.FindCheckpoint(_folder, UniRigPipeline.SkeletonCheckpoint));
+        string nested = WriteRepack(UniRigPipeline.SkeletonCheckpoint);
+        Assert.Equal(Path.ChangeExtension(nested, ".safetensors"), UniRigPipeline.FindCheckpoint(_folder, UniRigPipeline.SkeletonCheckpoint));
+        File.WriteAllBytes(Path.ChangeExtension(nested, ".safetensors"), []);
+        Assert.False(UniRigPipeline.AreCheckpointsAvailable(_folder));
     }
 
     [Fact]

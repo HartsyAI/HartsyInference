@@ -3,6 +3,11 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.581
+
+- Install 3D weights, including UniRig skeleton and skin repacks, exclusively from configured Hartsy packs.
+- Offer TRELLIS.2 texture weights and fetch only the requested texture flow and necessary matting model in TRELLIS.2 and Pixal3D CLI runs.
+
 ## alpha.580
 
 - Add local CPU image input and reasoning effort controls for Mistral 5 Nano.

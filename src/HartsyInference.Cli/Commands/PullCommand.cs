@@ -45,6 +45,12 @@ public sealed class PullCommand : AsyncCommand<PullCommand.Settings>
                 return await PullVariantAsync(catalogEntry, settings.Variant, cts.Token).ConfigureAwait(false);
             return await PullCatalogAsync(catalogEntry, cts.Token).ConfigureAwait(false);
         }
+        // A manual-only mesh ID must never fall through to the raw repository downloader in pack mode.
+        if (catalogEntry?.Modality == Modality.Mesh && !string.IsNullOrEmpty(EngineKnobs.Hartsy3dPacks.Value))
+        {
+            AnsiConsole.MarkupLine($"[red]{Markup.Escape(catalogEntry.DisplayName)} requires a manual installation.[/]");
+            return 2;
+        }
         if (!string.IsNullOrWhiteSpace(settings.Variant))
         {
             AnsiConsole.MarkupLine("[red]--variant applies to catalog ids only.[/]");

@@ -10,13 +10,7 @@ public sealed class UniRigRealWeightsFactAttribute : FactAttribute
     public UniRigRealWeightsFactAttribute()
     {
         string? root = Environment.GetEnvironmentVariable("HARTSY_UNIRIG_DIR");
-        foreach (string relative in new[] { UniRigPipeline.SkeletonCheckpoint, UniRigPipeline.SkinCheckpoint })
-        {
-            if (string.IsNullOrWhiteSpace(root) || !File.Exists(Path.Combine(root, relative)))
-            {
-                Skip = $"SKIPPED: HARTSY_UNIRIG_DIR is unset or lacks {relative}; the UniRig real-weight run did not happen.";
-                return;
-            }
-        }
+        if (!UniRigPipeline.AreCheckpointsAvailable(root))
+            Skip = "SKIPPED: HARTSY_UNIRIG_DIR is unset or lacks a nonempty skeleton and skin pair.";
     }
 }

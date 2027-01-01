@@ -4,6 +4,7 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.HuggingFace;
 using HartsyInference.Engine.Registry;
+using HartsyInference.Engine.Services;
 using Xunit;
 
 namespace HartsyInference.Engine.Tests.Registry;
@@ -26,6 +27,8 @@ public sealed class WeightsMirrorDownloadTests : IDisposable
 
     public void Dispose()
     {
+        KnobStore.Clear(EngineKnobs.Hartsy3dPacks);
+        KnobStore.Clear(EngineKnobs.PaintUpscaleViews);
         KnobStore.Clear(EngineKnobs.ModelsRoot);
         Directory.Delete(_root, recursive: true);
     }
@@ -41,6 +44,147 @@ public sealed class WeightsMirrorDownloadTests : IDisposable
     };
 
     private static HttpClient Client(StandInNetwork network) => new(network);
+
+    [Theory]
+    [InlineData("hunyuan3d-mini", "model.fp16.safetensors", "config.yaml")]
+    [InlineData("hunyuan3d-paint", "unet/diffusion_pytorch_model.safetensors", "vae/diffusion_pytorch_model.safetensors")]
+    [InlineData("unirig", "skeleton/articulation-xl_quantization_256/model.safetensors", "skin/articulation-xl/model.safetensors")]
+    public async Task HartsyPackInstallsBothStagesThroughTheProxyWithNoCredentials(string id, string first, string second)
+    {
+        Guid pack = Guid.NewGuid();
+        KnobStore.Set(EngineKnobs.Hartsy3dPacks, $"other={Guid.NewGuid()}, {id}={pack}");
+        CatalogEntry entry = ModelCatalog.Find(id)!;
+        Assert.Equal(2, entry.Assets.Count);
+        StandInNetwork upstream = new(_ => throw new InvalidOperationException("unexpected upstream"));
+        using HuggingFaceClient hf = new("hf_secret", new HttpClient(upstream));
+        foreach ((ModelAsset asset, string file) in entry.Assets.Zip(new[] { first, second }))
+        {
+            Assert.Matches("^[0-9a-f]{64}$", asset.Sha256!);
+            string proxy = $"https://hartsy.ai/download/{Guid.NewGuid()}?type=model";
+            const string storage = "https://storage.hartsy.ai/storage/object";
+            StandInNetwork hartsy = new(request => request.RequestUri!.AbsoluteUri switch
+            {
+                string url when url == $"https://hartsy.ai/download/{pack}/pack/{id}/{file}" => Redirect(proxy),
+                string url when url == proxy => Redirect(storage),
+                storage => Ok(Repack),
+                _ => throw new InvalidOperationException("unexpected route"),
+            });
+            using HttpClient http = Client(hartsy);
+            await ModelDownloader.EnsureAsync(hf, asset with { Sha256 = Sha(Repack) }, true, null, http, Mirror, CancellationToken.None);
+            Assert.Equal(Repack, File.ReadAllBytes(Path.Combine(_root, "3D", id, file)));
+            Assert.All(hartsy.Authorizations, Assert.Null);
+        }
+        Assert.Empty(upstream.Requests);
+        Assert.Empty(ModelDownloader.MissingAssets(entry));
+        ModelSpec spec = ModelResolver.Resolve(id, null, Modality.Mesh);
+        Assert.Empty(new MeshAssetService().MissingAssets(spec));
+        if (id == "unirig")
+            Assert.Equal(Path.Combine(_root, "3D", id), spec.LocalPath);
+    }
+
+    [Theory]
+    [InlineData("skeleton/articulation-xl_quantization_256/model.ckpt", "skin/articulation-xl/model.ckpt")]
+    [InlineData("skeleton.safetensors", "skin.safetensors")]
+    public void UniRigRemainsManualByDefaultAndAcceptsExistingCheckpointsInPackMode(string skeleton, string skin)
+    {
+        Assert.False(Hartsy3dPacks.Enabled);
+        Assert.Empty(ModelCatalog.Find("unirig")!.Assets);
+        KnobStore.Set(EngineKnobs.Hartsy3dPacks, $"unirig={Guid.NewGuid()}");
+        CatalogEntry entry = ModelCatalog.Find("unirig")!;
+        foreach (string file in new[] { skeleton, skin })
+        {
+            string legacy = Path.Combine(_root, "3D", "unirig", file);
+            Directory.CreateDirectory(Path.GetDirectoryName(legacy)!);
+            File.WriteAllBytes(legacy, Pickle);
+        }
+        Assert.Empty(ModelDownloader.MissingAssets(entry));
+        ModelSpec spec = ModelResolver.Resolve("unirig", null, Modality.Mesh);
+        Assert.Equal(Path.Combine(_root, "3D", "unirig"), spec.LocalPath);
+        Assert.Empty(new MeshAssetService().MissingAssets(spec));
+    }
+
+    [Fact]
+    public void Trellis2OffersBothOptionalTextureFlowsWithTheirConfigsAndSharedDecoderThroughThePack()
+    {
+        Guid pack = Guid.NewGuid();
+        KnobStore.Set(EngineKnobs.Hartsy3dPacks, $"trellis2={pack}");
+        ModelSpec spec = ModelResolver.Resolve("trellis2", null, Modality.Mesh);
+        ModelAsset[] texture = [.. new MeshAssetService().MissingAssets(spec).Where(a => a.Role.StartsWith("texture "))];
+        Assert.Equal(5, texture.Length);
+        Assert.All(texture, asset =>
+        {
+            Assert.True(MeshAssetService.IsOptional(asset));
+            Assert.Matches("^[0-9a-f]{64}$", asset.Sha256!);
+            Assert.Equal("ckpts/" + asset.FileName, asset.RepoPath);
+            Assert.Equal($"https://hartsy.ai/download/{pack}/pack/trellis2/{asset.FileName}", Hartsy3dPacks.Url(asset));
+        });
+        Assert.Equal("580401269059a339b8318ab9ced459a13ba63391721c83a6c383198c29e77686",
+            Assert.Single(texture, a => a.FileName.EndsWith("1024_bf16.safetensors")).Sha256);
+    }
+
+    [Fact]
+    public void Paint21UsesThePinnedRepacksAndKeepsItsOtherFilesInTheSamePack()
+    {
+        Guid pack = Guid.NewGuid();
+        KnobStore.Set(EngineKnobs.Hartsy3dPacks, $"hunyuan3d-paint21={pack}");
+        string prefix = $"https://hartsy.ai/download/{pack}/pack/hunyuan3d-paint21/";
+        string[] members = ["unet/diffusion_pytorch_model.safetensors", "vae/diffusion_pytorch_model.safetensors",
+            "dino/model.safetensors", "RealESRGAN_x4plus.pth"];
+        CatalogEntry paint = ModelCatalog.Find("hunyuan3d-paint21")!;
+        Assert.Equal(members.Select(file => prefix + file), paint.Assets.Select(Hartsy3dPacks.Url));
+        KnobStore.Set(EngineKnobs.PaintUpscaleViews, false);
+        Assert.Equal(paint.Assets.Take(3), ModelDownloader.MissingAssets(paint));
+        Assert.Equal(paint.Assets.Take(3), new MeshAssetService().MissingAssets(ModelResolver.Resolve(paint.Id, null, Modality.Mesh)));
+        Assert.Throws<InvalidOperationException>(() => Hartsy3dPacks.Url(ModelCatalog.Find("rmbg")!.Assets.Single()));
+        Assert.Throws<InvalidOperationException>(() =>
+            Hartsy3dPacks.Url(ModelCatalog.Find("trellis2")!.Assets.First(a => a.TargetSubdir == "Vision/Dinov3")));
+        Assert.Null(Hartsy3dPacks.Url(PickleAsset() with { TargetSubdir = "Audio/example" }));
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("invalid")]
+    [InlineData("404")]
+    [InlineData("hash")]
+    [InlineData("redirect")]
+    [InlineData("cancel")]
+    [InlineData("offline")]
+    public async Task HartsyPackFailureCannotFallBackToAMirrorReleaseUrlOrUpstream(string failure)
+    {
+        string mapping = failure switch
+        {
+            "missing" => $"other={Guid.NewGuid()}",
+            "invalid" => "mirror-test=https://example.invalid",
+            _ => $"mirror-test={Guid.NewGuid()}",
+        };
+        KnobStore.Set(EngineKnobs.Hartsy3dPacks, mapping);
+        ModelAsset asset = PickleAsset(withUrl: true);
+        StandInNetwork upstream = new(_ => Ok(Pickle));
+        using HuggingFaceClient hf = new("hf_secret", new HttpClient(upstream));
+        StandInNetwork hartsy = new(_ => failure switch
+        {
+            "404" => new HttpResponseMessage(HttpStatusCode.NotFound),
+            "redirect" => Redirect("https://hartsy.ai.example.invalid/download"),
+            "cancel" => throw new OperationCanceledException(),
+            _ => Ok(Pickle), // Downstream source bytes have the wrong hash for the required repack.
+        });
+        using HttpClient http = Client(hartsy);
+        Task Install() => ModelDownloader.EnsureAsync(hf, asset, failure != "offline", null, http, Mirror, CancellationToken.None);
+        if (failure == "cancel")
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(Install);
+        else if (failure == "offline")
+            await Assert.ThrowsAsync<FileNotFoundException>(Install);
+        else if (failure is "redirect" or "404")
+            await Assert.ThrowsAsync<HttpRequestException>(Install);
+        else
+            await Assert.ThrowsAsync<InvalidOperationException>(Install);
+        Assert.Empty(upstream.Requests);
+        Assert.Equal(failure is "missing" or "invalid" or "offline" ? 0 : 1, hartsy.Requests.Count);
+        Assert.All(hartsy.Requests, request => Assert.Equal("hartsy.ai", request.Host));
+        Assert.Empty(Directory.EnumerateFiles(_root, "*", SearchOption.AllDirectories));
+    }
+
+    private static HttpResponseMessage Redirect(string url) => new(HttpStatusCode.Redirect) { Headers = { Location = new Uri(url) } };
 
     [Fact]
     public async Task AMirrorRepackIsFetchedFirstAndSavedBesideThePickleWithoutTouchingUpstream()

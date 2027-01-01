@@ -55,7 +55,7 @@ public static class ModelAcquisition
     /// <returns>The spec pointed at the now-present primary file, to be disposed when the run ends.</returns>
     public static AcquiredModel EnsurePresent(ModelSpec spec) => EnsureForGeneration(spec, null);
 
-    internal static AcquiredModel EnsureForGeneration(ModelSpec spec, ParamState? parameters)
+    internal static AcquiredModel EnsureForGeneration(ModelSpec spec, ParamState? parameters, string? prompt = null)
     {
         _fetchSteps++;
         // A Duo run also needs a backbone no catalog file provides, so it is refused before anything is offered.
@@ -64,7 +64,7 @@ public static class ModelAcquisition
             throw new DirectoryNotFoundException(refusal);
         }
         bool declined = false;
-        ModelSpec ready = Acquire(spec, parameters, ref declined);
+        ModelSpec ready = Acquire(spec, parameters, prompt, ref declined);
         return new AcquiredModel(ready, declined ? RefuseForThisRun(spec) : null);
     }
 
@@ -114,7 +114,7 @@ public static class ModelAcquisition
         };
     }
 
-    private static ModelSpec Acquire(ModelSpec spec, ParamState? parameters, ref bool declined)
+    private static ModelSpec Acquire(ModelSpec spec, ParamState? parameters, string? prompt, ref bool declined)
     {
         if (AcquisitionCatalog(spec, parameters) is not { } cat || cat.Assets.Count == 0)
             return spec;
@@ -141,7 +141,7 @@ public static class ModelAcquisition
             .ToList();
         // A 3D model's loader looks in more places than the catalog folder (the DINOv2 copy inside a Hunyuan3D shape checkpoint, the folder named as the model path): ask only about what it would not find.
         if (spec.Modality == Modality.Mesh && missing.Count > 0)
-            missing = NarrowToWhatTheMeshLoaderNeeds(spec, missing);
+            missing = ForMeshRequest(cat.Id, NarrowToWhatTheMeshLoaderNeeds(spec, missing), parameters, prompt);
         if (missing.Count == 0)
         {
             string? present = isFolderFamily ? null : ModelDownloader.PrimaryLocalPath(cat);
@@ -175,6 +175,26 @@ public static class ModelAcquisition
         // Fetching a missing sidecar must not replace an explicit SeedVR2 or Ming transformer.
         if (spec.LocalPath is not null && (spec.Modality == Modality.Restore || cat.Id == "ming-image")) return spec;
         return primary is not null ? spec with { LocalPath = primary } : spec;
+    }
+
+    /// <summary>Explicit installs offer every feature. A generation needs just its texture flow, and a cutout can skip BiRefNet.</summary>
+    internal static IReadOnlyList<ModelAsset> ForMeshRequest(string id, IReadOnlyList<ModelAsset> missing, ParamState? parameters, string? prompt)
+    {
+        if (parameters is null || id is not (MeshModelIds.Trellis2 or MeshModelIds.Pixal3D))
+            return missing;
+
+        bool texture = parameters.GetBool("texture", false);
+        // Both cascades use the 1024 texture flow, including at 1536. Only a 512 TRELLIS.2 run uses the other one.
+        string flow = id == MeshModelIds.Trellis2 && parameters.GetInt("grid", 0) == 512 ? "texture flow 512 " : "texture flow 1024 ";
+        bool Needed(ModelAsset asset)
+        {
+            if (asset.Role.StartsWith("texture ", StringComparison.Ordinal))
+                return texture && (asset.Role.StartsWith(flow, StringComparison.Ordinal) || asset.Role.StartsWith("texture decoder ", StringComparison.Ordinal));
+            if (asset.Role == "matting (optional)" && prompt?.Trim().Trim('"').EndsWith(".png", StringComparison.OrdinalIgnoreCase) == true)
+                return GenerationDispatch.LoadMeshImage(prompt).Alpha is not { } alpha || !alpha.AsSpan().ContainsAnyExcept((byte)255);
+            return true;
+        }
+        return [.. missing.Where(Needed)];
     }
 
     /// <summary><paramref name="missing"/> without the files the 3D model's own loader finds elsewhere, so the prompt never lists a file the run does not need.</summary>

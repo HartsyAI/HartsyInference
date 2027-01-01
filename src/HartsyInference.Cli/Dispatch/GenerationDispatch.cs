@@ -2315,7 +2315,7 @@ public static class GenerationDispatch
     }
 
     /// <summary>A mesh input image with its alpha plane and EXIF orientation applied; a non-PNG file goes through <see cref="LoadImage"/>.</summary>
-    private static ImageData LoadMeshImage(string promptPath)
+    internal static ImageData LoadMeshImage(string promptPath)
     {
         string path = promptPath.Trim().Trim('"');
         if (!path.EndsWith(".png", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))

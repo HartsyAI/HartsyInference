@@ -55,6 +55,43 @@ Otherwise try the catalog spelling before the [default](../src/HartsyInference.C
 Downloads use the override or default. Exact names win across candidates. A unique case-only match is reused.
 Ambiguous matches warn and keep the engine spelling. Preserve exact subfolder names for hand-placed audio weights.
 
+## Install 3D weights from Hartsy only
+
+Set `paths.hartsy3dPacks` to a comma-separated list of model folders and public Hartsy pack GUIDs.
+Replace the placeholders below with the IDs of published packs.
+
+```sh
+hartsy settings set paths.hartsy3dPacks "hunyuan3d-mini=<mini-guid>,hunyuan3d-paint=<paint-guid>,unirig=<rig-guid>"
+hartsy pull hunyuan3d-mini
+hartsy pull hunyuan3d-paint
+hartsy pull unirig
+```
+
+Each pack must use the engine's exact relative filenames below its model folder. For example,
+`hunyuan3d-mini` needs `model.fp16.safetensors` and `config.yaml`. Paint 2.0 needs
+`unet/diffusion_pytorch_model.safetensors` and `vae/diffusion_pytorch_model.safetensors`.
+For `hunyuan3d-paint21`, use the [verified repacks](../tools/WeightsMirror/README.md) plus
+`dino/model.safetensors`. The separate `RealESRGAN_x4plus.pth` sharpening checkpoint is outside
+the pack. Use `hartsy pull hunyuan3d-paint21 --set numerics.paintUpscaleViews=false` and pass
+the same setting when painting to bake the views directly. In ThreeD, turn off Sharpen Views.
+
+UniRig uses the F32 [ComfyUI-compatible files](https://huggingface.co/apozz/UniRig-safetensors/tree/d0ba4ef9784eee71dd88b47d207f0c2c8f9dd623).
+The pack stores `skeleton.safetensors` as `skeleton/articulation-xl_quantization_256/model.safetensors`
+and `skin.safetensors` as `skin/articulation-xl/model.safetensors` inside `3D/unirig`.
+The engine also accepts the original flat filenames or existing Lightning checkpoints. Shared Vision dependencies
+use their own folder keys, such as `rmbg` or `dinov3`.
+
+`hartsy pull trellis2` offers both texture flows, their JSON files and the PBR decoder.
+A CLI generation with `--texture` uses the 512 flow at `--grid 512` and the 1024 flow otherwise.
+Pixal3D always uses its own 1024 flow for textures. Neither model needs a texture download for
+shape-only generation or BiRefNet matting for a PNG with nonopaque alpha.
+
+The setting restricts 3D catalog downloads, including shared files, to Hartsy's public pack and
+storage endpoints. Every new file must match the catalog SHA-256. Missing mappings, blocked access,
+invalid redirects and hash errors stop installation without trying the mirror or upstream. Existing
+files remain in place. Download permissions still apply. Unset the setting to restore normal sources
+and manual-only UniRig. Other modalities and explicit repository downloads are outside this setting.
+
 ## Scope: when a setting takes effect
 
 `Runtime` permits request overrides. Some values bind when a model loads, including opt-in
