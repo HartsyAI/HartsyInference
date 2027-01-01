@@ -619,6 +619,8 @@ public sealed partial class TextService : ITextService, IDisposable
                     : slot.MossVl is not null ? RunMossVl(slot, request, sink, cancel)
                     : image is not null && slot.HostReference is KimiK31TextModel kimi ? RunKimiVision(kimi, request, sink, cancel)
                     : image is not null && slot.HostReference is Hy4FlashTextModel hy4 ? RunHy4Vision(hy4, request, sink, cancel)
+                    : image is not null && slot.HostReference is Mistral5TextModel mistral
+                    ? RunMistral5Image(slot, mistral, request, image, sink, diagnosticId, cancel)
                     : image is not null && (slot.SpliceVision is not null || slot.MllamaVision is not null || slot.Qwen4Tower is not null)
                     ? RunVision(slot, request, image, sink, cancel)
                     : RunText(slot, request, sink, diagnosticId, cancel);
@@ -1034,9 +1036,10 @@ public sealed partial class TextService : ITextService, IDisposable
             + $"{cfg.KvCacheMode} KV cache) on {deviceKey}.");
     }
 
-    private GenOutcome RunText(TextDeviceSlot slot, TextRequest request, Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel)
+    private GenOutcome RunText(TextDeviceSlot slot, TextRequest request, Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel,
+        int[]? encodedPrompt = null)
     {
-        using GenerationRequestWiring run = BeginText(slot, request, sink, diagnosticId, cancel, scheduled: false);
+        using GenerationRequestWiring run = BeginText(slot, request, sink, diagnosticId, cancel, scheduled: false, encodedPrompt);
         // Opt-in (null key = today's behavior, unchanged): checked OUT of the slot's store so a second concurrent
         // request on the same busy key finds nothing and falls back to this same uncached path, and checked back
         // IN from `finally` below whatever the outcome; success, a filter stop, or a genuine exception all leave
@@ -1087,7 +1090,8 @@ public sealed partial class TextService : ITextService, IDisposable
     }
 
     /// <summary>The wiring both routes share for one text request: the request the engine sees, the callback that feeds token ids to the parser and out as chunks, and the filter that can stop generation early.</summary>
-    private GenerationRequestWiring BeginText(TextDeviceSlot slot, TextRequest request, Action<TextChunk>? sink, long diagnosticId, CancellationToken cancel, bool scheduled)
+    private GenerationRequestWiring BeginText(TextDeviceSlot slot, TextRequest request, Action<TextChunk>? sink, long diagnosticId,
+        CancellationToken cancel, bool scheduled, int[]? encodedPrompt = null)
     {
         ILlmTokenizer tokenizer = slot.SsmModel is not null ? slot.SsmModel.Tokenizer
             : slot.Looped is not null ? slot.Looped.Tokenizer
@@ -1100,6 +1104,8 @@ public sealed partial class TextService : ITextService, IDisposable
         bool rawCompletion = NeedsRawCompletion(template, tokenizer);
         bool injectToolPrompt = ShouldInjectToolPrompt(request, rawCompletion, template);
         GenerationRequest genRequest = BuildRequest(request, rawCompletion, tokenizer, injectToolPrompt, TextSamplingDefaults.ArchitectureOf(slot));
+        if (encodedPrompt is not null)
+            genRequest = genRequest with { RawTokenIds = encodedPrompt, SpeculativeDecode = false };
         Logs.Info($"[TextService] Sampling: {DescribeSampling(genRequest.Sampling)}");
         if (request.Loops is { } loops && slot.Looped is null)
             Logs.Debug($"[TextService] Loops={loops} requested, but '{Path.GetFileName(slot.LoadedPath)}' is not a looped model; the field is ignored.");
@@ -3916,7 +3922,8 @@ public sealed partial class TextService : ITextService, IDisposable
     /// no device is touched). A GGUF is read by its header; a Hugging Face checkpoint folder by its <c>config.json</c>. A MOSS-VL
     /// model (<c>moss_vl</c>) takes images, video and live sessions with no sidecar; any other GGUF takes images when a sidecar
     /// <c>mmproj</c> sits beside it (<see cref="FindMmproj"/>), a Qwen3-VL one for an SSM backbone. A Kimi K3.1 folder takes images when its vision tower checks out from its files
-    /// (<see cref="KimiVisionInput.RefusalFromFiles"/>). A missing, unreadable or unknown path is
+    /// (<see cref="KimiVisionInput.RefusalFromFiles"/>). Native Mistral 5 uses its params and validated weight headers.
+    /// A missing, unreadable or unknown path is
     /// <see cref="TextInputCapabilities.None"/>; this never throws.</summary>
     public static TextInputCapabilities InputCapabilities(string? localPath)
     {
@@ -3924,6 +3931,11 @@ public sealed partial class TextService : ITextService, IDisposable
             return TextInputCapabilities.None;
         try
         {
+            if (Mistral5Checkpoint.Recognizes(localPath))
+            {
+                using Mistral5Checkpoint checkpoint = Mistral5Checkpoint.Open(localPath);
+                return new TextInputCapabilities(Images: checkpoint.HasVisionWeights(), Video: false, RealtimeSession: false);
+            }
             if (Directory.Exists(localPath))
             {
                 HfCheckpointInfo? folder = HfCheckpointDirectory.TryProbe(localPath);
