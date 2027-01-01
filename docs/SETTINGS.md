@@ -73,8 +73,12 @@ Each pack must use the engine's exact relative filenames below its model folder.
 For `hunyuan3d-paint21`, use the [verified repacks](../tools/WeightsMirror/README.md) plus
 `dino/model.safetensors`. The separate `RealESRGAN_x4plus.pth` sharpening checkpoint is outside
 the pack. Use `hartsy pull hunyuan3d-paint21 --set numerics.paintUpscaleViews=false` and pass
-the same setting when painting to bake the views directly. In ThreeD, turn off Sharpen.
-UniRig accepts its two listed repacks or existing manual checkpoints. Shared Vision dependencies
+the same setting when painting to bake the views directly. In ThreeD, turn off Sharpen Views.
+
+UniRig uses the F32 [ComfyUI-compatible files](https://huggingface.co/apozz/UniRig-safetensors/tree/d0ba4ef9784eee71dd88b47d207f0c2c8f9dd623).
+The pack stores `skeleton.safetensors` as `skeleton/articulation-xl_quantization_256/model.safetensors`
+and `skin.safetensors` as `skin/articulation-xl/model.safetensors` inside `3D/unirig`.
+The engine also accepts the original flat filenames or existing Lightning checkpoints. Shared Vision dependencies
 use their own folder keys, such as `rmbg` or `dinov3`.
 
 The setting restricts 3D catalog downloads, including shared files, to Hartsy's public pack and

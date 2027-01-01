@@ -1,3 +1,5 @@
+using HartsyInference.ThreeD.Pipelines;
+
 namespace HartsyInference.ThreeD.Tests;
 
 /// <summary>Finds the real-checkpoint files the integration tests read, without failing when they are absent: the test attributes use it to report a test as skipped (with the place
@@ -27,8 +29,7 @@ internal static class CheckpointLocator
             root = Path.Combine(dir.FullName, "Models", "3D", "unirig");
         }
 
-        string path = Path.Combine(root, relativePath);
-        return File.Exists(path) ? path : null;
+        return UniRigPipeline.FindCheckpoint(root, relativePath);
     }
 
     /// <summary>The CoLa3D checkpoint <paramref name="fileName"/> in <c>Models/CoLa3D</c> above the test directory; null when it is not there.</summary>

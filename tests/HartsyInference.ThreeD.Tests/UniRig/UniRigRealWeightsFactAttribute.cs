@@ -12,7 +12,7 @@ public sealed class UniRigRealWeightsFactAttribute : FactAttribute
         string? root = Environment.GetEnvironmentVariable("HARTSY_UNIRIG_DIR");
         foreach (string relative in new[] { UniRigPipeline.SkeletonCheckpoint, UniRigPipeline.SkinCheckpoint })
         {
-            if (string.IsNullOrWhiteSpace(root) || !File.Exists(Path.Combine(root, relative)))
+            if (string.IsNullOrWhiteSpace(root) || UniRigPipeline.FindCheckpoint(root, relative) is null)
             {
                 Skip = $"SKIPPED: HARTSY_UNIRIG_DIR is unset or lacks {relative}; the UniRig real-weight run did not happen.";
                 return;

@@ -121,9 +121,13 @@ public static class ModelDownloader
     {
         if (!entry.LoadsFromFolder || primaryFile is null)
             return primaryFile;
-        // Both UniRig stages live under <model>/<stage>/<checkpoint>/model.*.
+        // UniRig accepts either the nested pack layout or standalone ComfyUI files.
         if (entry.Id == "unirig")
-            return new FileInfo(primaryFile).Directory!.Parent!.Parent!.FullName;
+        {
+            FileInfo stage = new(primaryFile);
+            return stage.Name.Equals(entry.Assets[0].RepoPath, StringComparison.OrdinalIgnoreCase)
+                ? stage.DirectoryName : stage.Directory?.Parent?.Parent?.FullName;
+        }
         return entry.Modality == Modality.Text ? Path.GetDirectoryName(primaryFile) : primaryFile;
     }
 

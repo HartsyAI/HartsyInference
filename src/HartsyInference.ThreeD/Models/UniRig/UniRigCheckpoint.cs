@@ -5,12 +5,12 @@ using HartsyInference.ModelAssets.PyTorch;
 namespace HartsyInference.ThreeD.Models.UniRig;
 
 /// <summary>
-/// The tensors of a UniRig Lightning <c>.ckpt</c>, read with the safe-subset pickle loader (nothing is executed) and keyed
-/// without the <c>state_dict.model.</c> envelope. Owns the tensors; dispose it after the modules built from it.
+/// UniRig Lightning and safetensors checkpoints keyed by module path. Dispose after the modules built from them.
 /// </summary>
 public sealed class UniRigCheckpoint : IDisposable
 {
     private const string EnvelopePrefix = "state_dict.model.";
+    private const string ComfyPrefix = "model.";
 
     private readonly AnyFormatCheckpointLoader? _loader;
 
@@ -23,7 +23,7 @@ public sealed class UniRigCheckpoint : IDisposable
     /// <summary>Tensors by upstream module path, e.g. <c>mesh_encoder.encoder.input_proj.weight</c>.</summary>
     public IReadOnlyDictionary<string, Tensor> Tensors { get; }
 
-    /// <summary>Reads <paramref name="path"/>, or its safetensors repack when one sits beside it, requiring every tensor to be F32 (BatchNorm step counters are skipped) under the <c>state_dict.model.</c> envelope.</summary>
+    /// <summary>Read F32 weights under the Lightning or ComfyUI prefix, skipping BatchNorm counters.</summary>
     public static UniRigCheckpoint Load(string path)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
@@ -35,12 +35,9 @@ public sealed class UniRigCheckpoint : IDisposable
             Dictionary<string, Tensor> tensors = new(raw.Count, StringComparer.Ordinal);
             foreach (KeyValuePair<string, Tensor> pair in raw)
             {
-                if (!pair.Key.StartsWith(EnvelopePrefix, StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                if (pair.Key.EndsWith(".num_batches_tracked", StringComparison.Ordinal))
+                int prefix = pair.Key.StartsWith(EnvelopePrefix, StringComparison.Ordinal) ? EnvelopePrefix.Length
+                    : loader.WasSafeTensors && pair.Key.StartsWith(ComfyPrefix, StringComparison.Ordinal) ? ComfyPrefix.Length : 0;
+                if (prefix == 0 || pair.Key.EndsWith(".num_batches_tracked", StringComparison.Ordinal))
                 {
                     continue;
                 }
@@ -50,12 +47,13 @@ public sealed class UniRigCheckpoint : IDisposable
                     throw new HartsyInferenceException($"UniRig checkpoint tensor '{pair.Key}' is {pair.Value.DType.Name}; only F32 is supported.");
                 }
 
-                tensors[pair.Key[EnvelopePrefix.Length..]] = pair.Value;
+                if (!tensors.TryAdd(pair.Key[prefix..], pair.Value))
+                    throw new HartsyInferenceException($"Duplicate UniRig weight '{pair.Key[prefix..]}' across checkpoint prefixes.");
             }
 
             if (tensors.Count == 0)
             {
-                throw new HartsyInferenceException($"'{path}' holds no '{EnvelopePrefix}*' tensors; it is not a UniRig checkpoint.");
+                throw new HartsyInferenceException($"'{path}' holds no UniRig weights under '{EnvelopePrefix}' or '{ComfyPrefix}'.");
             }
 
             return new UniRigCheckpoint(loader, tensors);

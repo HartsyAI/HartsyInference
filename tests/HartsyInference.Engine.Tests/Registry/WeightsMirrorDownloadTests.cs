@@ -82,16 +82,18 @@ public sealed class WeightsMirrorDownloadTests : IDisposable
             Assert.Equal(Path.Combine(_root, "3D", id), spec.LocalPath);
     }
 
-    [Fact]
-    public void UniRigRemainsManualByDefaultAndAcceptsLegacyCheckpointsInPackMode()
+    [Theory]
+    [InlineData("skeleton/articulation-xl_quantization_256/model.ckpt", "skin/articulation-xl/model.ckpt")]
+    [InlineData("skeleton.safetensors", "skin.safetensors")]
+    public void UniRigRemainsManualByDefaultAndAcceptsExistingCheckpointsInPackMode(string skeleton, string skin)
     {
         Assert.False(Hartsy3dPacks.Enabled);
         Assert.Empty(ModelCatalog.Find("unirig")!.Assets);
         KnobStore.Set(EngineKnobs.Hartsy3dPacks, $"unirig={Guid.NewGuid()}");
         CatalogEntry entry = ModelCatalog.Find("unirig")!;
-        foreach (ModelAsset asset in entry.Assets)
+        foreach (string file in new[] { skeleton, skin })
         {
-            string legacy = Path.Combine(_root, asset.TargetSubdir, asset.LegacyTargetNames.Single());
+            string legacy = Path.Combine(_root, "3D", "unirig", file);
             Directory.CreateDirectory(Path.GetDirectoryName(legacy)!);
             File.WriteAllBytes(legacy, Pickle);
         }

@@ -39,15 +39,24 @@ public sealed class UniRigPipeline : ThreeDPipelineBase
     public UniRigPipeline(IBackend backend, string modelDirectory) : base(backend)
     {
         ArgumentException.ThrowIfNullOrEmpty(modelDirectory);
-        _skeletonPath = Path.Combine(modelDirectory, SkeletonCheckpoint);
-        _skinPath = Path.Combine(modelDirectory, SkinCheckpoint);
-        foreach (string path in new[] { _skeletonPath, _skinPath })
-        {
-            if (!RepackedCheckpoint.Exists(path))
-            {
-                throw new FileNotFoundException($"UniRig checkpoint not found: {path}. Expected the VAST-AI/UniRig layout under '{modelDirectory}'.");
-            }
-        }
+        _skeletonPath = Require(SkeletonCheckpoint);
+        _skinPath = Require(SkinCheckpoint);
+
+        string Require(string stage) => FindCheckpoint(modelDirectory, stage)
+            ?? throw new FileNotFoundException($"Missing '{stage}' or '{FlatName(stage)}' under '{modelDirectory}'.");
+    }
+
+    /// <summary>The standalone ComfyUI filename for a stage of the VAST-AI checkpoint.</summary>
+    internal static string FlatName(string stage) => stage[..stage.IndexOf('/')] + RepackedCheckpoint.Extension;
+
+    /// <summary>Prefer the installed repack, then the original Lightning file, then a flat ComfyUI file.</summary>
+    internal static string? FindCheckpoint(string directory, string stage)
+    {
+        string installed = RepackedCheckpoint.Resolve(Path.Combine(directory, stage));
+        if (File.Exists(installed))
+            return installed;
+        string flat = Path.Combine(directory, FlatName(stage));
+        return File.Exists(flat) ? flat : null;
     }
 
     /// <summary>Checks a request before any weights load; throws for input the pipeline cannot rig.</summary>

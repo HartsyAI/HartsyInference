@@ -4,6 +4,7 @@ using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Registry;
 using HartsyInference.ModelAssets.PyTorch;
 using HartsyInference.ThreeD.Models.TrellisV2;
+using HartsyInference.ThreeD.Pipelines;
 
 namespace HartsyInference.Engine.Services;
 
@@ -95,7 +96,7 @@ public sealed class MeshAssetService : IMeshAssetService
     internal static string? Locate(ModelAsset asset, string id, CatalogEntry entry, string? localPath, string root)
     {
         if (id == "unirig" && localPath is not null)
-            return FirstExisting(Path.Combine(localPath, asset.FileName)) ?? FirstExisting(Path.Combine(localPath, asset.RepoPath));
+            return UniRigPipeline.FindCheckpoint(localPath, Path.ChangeExtension(asset.FileName, ".ckpt"));
         // For the two part models a path the caller names decides, found or not: their loaders read it and never the catalog folder.
         if (localPath is not null && id is MeshModelIds.P3Sam or MeshModelIds.XPart or MeshModelIds.Omni)
             return LoaderPath(asset, id, localPath);

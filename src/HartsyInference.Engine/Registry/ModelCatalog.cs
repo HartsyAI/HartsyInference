@@ -30,14 +30,15 @@ public static class ModelCatalog
 
     private static ModelAsset[] UniRigAssets() =>
     [
-        UniRigStage(UniRigPipeline.SkeletonCheckpoint, "skeleton", "7f89ca91db8394d9ccb5c3b2a9a8010978c7e40bd65759027b81fcc1a3dbba70"),
-        UniRigStage(UniRigPipeline.SkinCheckpoint, "skin", "789206ca282f4d813c6b367f24ef69ea67a88404bdf301c8edabecdfd93b50ef"),
+        UniRigStage(UniRigPipeline.SkeletonCheckpoint, "skeleton", "013bc852dec0ab9d5a89ce4be68d0993046f4a61f90ab1e94bdd944cb3ed6003"),
+        UniRigStage(UniRigPipeline.SkinCheckpoint, "skin", "e1fafb94b26acb0b6e096e165c650448ea1cd4b04d2e1f23e05611e3998060c9"),
     ];
 
     private static ModelAsset UniRigStage(string checkpoint, string role, string sha256) => new()
     {
-        Repo = "VAST-AI/UniRig", RepoPath = checkpoint, TargetSubdir = "3D/unirig",
-        TargetName = RepackedCheckpoint.SiblingOf(checkpoint), LegacyTargetNames = [checkpoint], Role = role, Sha256 = sha256,
+        Repo = "apozz/UniRig-safetensors", RepoPath = UniRigPipeline.FlatName(checkpoint), Revision = "d0ba4ef9784eee71dd88b47d207f0c2c8f9dd623",
+        TargetSubdir = "3D/unirig", TargetName = RepackedCheckpoint.SiblingOf(checkpoint),
+        LegacyTargetNames = [checkpoint, UniRigPipeline.FlatName(checkpoint)], Role = role, Sha256 = sha256,
     };
 
     private static CatalogEntry E(string id, Modality modality, string name, string arch, ModelStatus status, bool cli = false) =>
