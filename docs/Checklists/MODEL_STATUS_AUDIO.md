@@ -219,6 +219,13 @@ projections to cover the remaining shortfall. Median time for 2 s at 40 steps an
 Separate profiles with graph replay disabled showed prefill falling from 1.58 s to 0.24 s and
 residual LM feedback from 2.25 s to 0.98 s. Windows memory pressure still affects repeat times.
 
+The flow graph also captures the conditioning, patch and velocity projections. A Windows RTX 3060
+test at 40 steps and guidance 1.5 alternated the previous and expanded graphs twice. Warm 8 s
+synthesis averaged 14.57 s and 14.20 s respectively. A separate 180 s song (seed 1433681793)
+took 344.62 s and 338.43 s in a single pair of standalone .NET 10 runs, excluding model load.
+Each pair had byte-identical stereo float32 output. These comparisons use the same engine host for
+both arms. The published Swarm run with the same seed produced different audio.
+
 ### ACE Music V1 Flash
 
 `hartsy music "<lyrics or [Instrumental]>" -m acemusicflash -g "<description>"`
