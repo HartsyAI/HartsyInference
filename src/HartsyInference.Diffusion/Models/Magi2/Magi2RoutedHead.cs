@@ -79,6 +79,9 @@ internal sealed class Magi2RoutedHead
                     continue;
 
                 cancel.ThrowIfCancellationRequested();
+                IBackend runner = Runner(expert);
+                if (reader is { Pending: false } && residency?.Find(expert) is null)
+                    reader.Start(_layer.GateRead(_head, expert, runner));
                 using Tensor indices = tokens.SliceRows(start, length);
                 using Tensor gathered = new(new TensorShape(length, Width), DType.F32);
                 backend.GatherRows(gathered, rows, indices);
@@ -94,7 +97,6 @@ internal sealed class Magi2RoutedHead
                     if (next < Experts)
                         pending = _layer.GateRead(_head, next, Runner(next));
                 }
-                IBackend runner = Runner(expert);
                 if (runner != backend)
                     backend.OffloadActivation(batch);
                 _layer.Forward(runner, projected, batch, _head, expert, cancel, reader, pending, residency?.Find(expert));

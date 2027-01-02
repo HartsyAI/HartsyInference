@@ -58,19 +58,15 @@ internal sealed class Magi2ExpertLayer
         using Tensor hidden = new(new TensorShape(count, Magi2ExpertMatrix.Intermediate), DType.F32);
         Magi2ExpertRead gateRead = GateRead(head, expert, backend);
         Magi2ExpertRead downRead = new(_down, head, expert, gateRead.Packed);
-        using (Tensor? weights = cached is null ? gateRead.TakeOrLoad(reader, backend) : null)
+        using (Tensor? weights = cached is null ? gateRead.TakeOrLoad(reader, backend, downRead) : null)
         using (Tensor rows = new(input.Shape, DType.F32))
         {
-            if (cached is null)
-                reader?.Start(downRead);
             backend.CastToF32(rows, input);
             ProjectHidden(backend, hidden, rows, cached?.W1.Weight ?? weights!, cached?.W3.Weight);
         }
 
         cancel.ThrowIfCancellationRequested();
-        using Tensor? down = cached is null ? downRead.TakeOrLoad(reader, backend) : null;
-        if (next is { } request)
-            reader?.Start(request);
+        using Tensor? down = cached is null ? downRead.TakeOrLoad(reader, backend, next) : null;
         using Tensor projected = new(output.Shape, DType.F32);
         backend.Linear(projected, hidden, cached?.W2.Weight ?? down!, null);
         backend.CastToBf16(output, projected);
@@ -126,12 +122,23 @@ internal sealed class Magi2ExpertLayer
 /// <summary>The worker reads packed bytes for device expansion or decodes BF16 for the portable path.</summary>
 internal readonly record struct Magi2ExpertRead(Magi2ExpertMatrix Matrix, int Head, int Expert, bool Packed = false)
 {
-    internal Tensor TakeOrLoad(TensorReadAhead<Magi2ExpertRead>? reader, IBackend backend)
+    internal Tensor TakeOrLoad(TensorReadAhead<Magi2ExpertRead>? reader, IBackend backend, Magi2ExpertRead? next)
     {
         using StageProfiler.Scope timing = StageProfiler.Begin(backend, "magi2.expert", "wait_decode");
         Tensor data = reader is { Pending: true } ? reader.Take(this) : Load();
-        if (!Packed)
-            return data;
+        // The next disk read can run during the current projection's scale reads, upload and CUDA decode.
+        try
+        {
+            if (next is { } request)
+                reader?.Start(request);
+            if (!Packed)
+                return data;
+        }
+        catch
+        {
+            data.Dispose();
+            throw;
+        }
         using (data)
             return Matrix.Decode(data, Head, Expert, backend);
     }
