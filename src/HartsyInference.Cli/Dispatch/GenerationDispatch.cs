@@ -299,6 +299,7 @@ public static class GenerationDispatch
     internal static TextRequest BuildTextRequest(ParamState parameters, string prompt, bool returnsSvg)
     {
         double? temperature = parameters.GetDoubleOrNull("temperature");
+        (int? effort, double? level) = Inkling2ChatTemplate.ParseEffort(parameters.GetStringOrNull("reasoning-effort"));
         List<ImageData> images = [];
         if (parameters.GetStringOrNull("image") is { Length: > 0 } imagePaths)
         {
@@ -351,8 +352,10 @@ public static class GenerationDispatch
             Seed = parameters.GetInt("seed", -1),
             Greedy = temperature is <= 0,
             GraphDecode = parameters.GetBool("graph-decode", false) ? true : null,
+            SpeculativeDecode = parameters.GetBoolOrNull("speculative-decode"),
             EnableThinking = parameters.GetStringOrNull("thinking") is { Length: > 0 } thinking ? bool.Parse(thinking) : null,
-            ReasoningEffort = ParseReasoningEffort(parameters.GetStringOrNull("reasoning-effort")),
+            ReasoningEffort = effort,
+            InklingReasoningEffort = level,
             Loops = parameters.GetIntOrNull("loops"),
             // TextService.LoadInto only checks LowVramQuant for non-empty (a bool-shaped toggle, not an actual
             // target quant selector), so any non-empty sentinel works here — see its doc comment.
@@ -545,10 +548,6 @@ public static class GenerationDispatch
             NormalizeLoudness = parameters.GetBool("no-normalize", false) ? false : null,
         };
     }
-
-    /// <summary>The <c>--reasoning-effort</c> value, read by <see cref="EncodeOptions.ParseReasoningEffort"/> as the chat API reads it: an integer in [1, 100], or a
-    /// name the engine defines (<c>low</c>, <c>high</c>, <c>max</c>). Null when unset; <see cref="ArgumentException"/> for anything else.</summary>
-    internal static int? ParseReasoningEffort(string? value) => value is { Length: > 0 } text ? EncodeOptions.ParseReasoningEffort(text) : null;
 
     /// <summary>Parses <c>--emotion</c>'s comma-separated weights; null when unset, <see cref="ArgumentException"/> unless exactly 8 numbers.</summary>
     internal static double[]? ParseEmotionVector(string? csv)

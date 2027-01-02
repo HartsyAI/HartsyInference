@@ -31,6 +31,9 @@ internal static unsafe class GpuTransferHelper
         /// <summary>Host staging for uploads of borrowed mapped tensors; one buffer per backend, grown on demand.</summary>
         internal readonly MappedUploadStaging MappedStaging = new();
 
+        /// <summary>Optional pinned staging for registered expert banks, guarded by the mapped staging lock.</summary>
+        internal CudaMappedExpertStaging? ExpertStaging;
+
         private nint _mappedFence;
 
         /// <summary>Event recorded after each staged copy, so the host buffer is not reused while the copy still reads it.</summary>
@@ -46,6 +49,7 @@ internal static unsafe class GpuTransferHelper
 
         protected override void DisposeCore()
         {
+            ExpertStaging?.Dispose();
             MappedStaging.Dispose();
             if (_mappedFence != 0)
             {
@@ -1263,8 +1267,8 @@ internal static unsafe class GpuTransferHelper
         CudaMemory.CopyHostToDeviceAsync(destination, host, byteSize, stream);
     }
 
-    /// <summary>Uploads a borrowed mapped tensor through the backend's staging buffer, one chunk per async copy on
-    /// <paramref name="stream"/>, waiting for each copy before the buffer is reused; returns once the last copy is done.</summary>
+    /// <summary>Uploads a borrowed mapped tensor, fencing each copy before its staging slot is reused.</summary>
+    /// <remarks>Only registered expert views on the compute stream may return with a copy pending.</remarks>
     internal static unsafe void StageMappedUpload(State s, ulong destination, Tensor source, nuint byteSize, nint stream)
     {
         // A captured copy cannot fence the reusable host buffer until replay. Decline before
@@ -1280,6 +1284,7 @@ internal static unsafe class GpuTransferHelper
         long total = (long)byteSize;
         lock (s.MappedStaging)
         {
+            if (s.ExpertStaging?.TryUpload(destination, source, byteSize, stream) == true) return;
             for (long offset = 0; offset < total;)
             {
                 int count = s.MappedStaging.StageChunk(source, offset, total - offset, out void* host);

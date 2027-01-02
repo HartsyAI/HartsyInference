@@ -91,6 +91,8 @@ Desktop.ini
 !/tests/HartsyInference.LLM.Tests/Fixtures/AceFlash/*.safetensors
 !/tests/HartsyInference.Audio.Tests/Fixtures/AceFlash/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/MuseSpark/*.safetensors
+!/tests/HartsyInference.LLM.Tests/Fixtures/Inkling2/vision.safetensors
+!/tests/HartsyInference.LLM.Tests/Fixtures/Inkling2/tiny-hf.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Ideogram46/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/PixVid/*.safetensors
 !/tests/HartsyInference.LLM.Tests/Fixtures/Flint/*.safetensors
@@ -127,6 +129,7 @@ Desktop.ini
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/LtxVideo2VaeEncoder/*.safetensors
 !/tests/HartsyInference.Diffusion.Tests/Fixtures/Duo/duo_l3_*.safetensors
 *.gguf
+!/tests/HartsyInference.LLM.Tests/Fixtures/Inkling2/tiny.gguf
 *.ckpt
 *.pt
 *.pth
