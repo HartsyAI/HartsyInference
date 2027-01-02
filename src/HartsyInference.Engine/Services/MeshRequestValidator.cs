@@ -82,15 +82,13 @@ internal static class MeshRequestValidator
         if (id == MeshModelIds.Trellis2)
         {
             Trellis2Options options = Trellis2RequestMapper.ToOptions(request);
-            RequireTextureForSize(request, "TRELLIS.2");
-            RequireTextureForRemesh(request, "TRELLIS.2");
+            RequireTextureForBakeOptions(request, "TRELLIS.2");
             TagPipelineErrors(() => Trellis2ImageTo3DPipeline.ValidateRequest(options, ToInput(request.Image), matterAvailable));
         }
         else if (id == MeshModelIds.Pixal3D)
         {
             Pixal3DOptions options = Pixal3DRequestMapper.ToOptions(request);
-            RequireTextureForSize(request, "Pixal3D");
-            RequireTextureForRemesh(request, "Pixal3D");
+            RequireTextureForBakeOptions(request, "Pixal3D");
             TagPipelineErrors(() => Pixal3DImageTo3DPipeline.ValidateRequest(options, ToInput(request.Image), matterAvailable));
         }
         else if (id == MeshModelIds.Sam3dObjects)
@@ -167,7 +165,7 @@ internal static class MeshRequestValidator
         }
     }
 
-    /// <summary>The Steps, Seed and TextureSize branches read the pipelines' own message text (they share ParamName "options"); rewording those messages needs this list updated.</summary>
+    /// <summary>Fields that share ParamName "options" rely on the pipelines' message prefixes.</summary>
     private static string? PipelineField(Exception error)
     {
         if (error is not ArgumentException argument)
@@ -180,6 +178,7 @@ internal static class MeshRequestValidator
             : message.StartsWith("Steps", StringComparison.Ordinal) ? nameof(MeshRequest.Steps)
             : message.StartsWith("Seed", StringComparison.Ordinal) ? nameof(MeshRequest.Seed)
             : message.StartsWith("TextureSize", StringComparison.Ordinal) ? nameof(MeshRequest.TextureSize)
+            : message.StartsWith(nameof(MeshRequest.DecimationTarget), StringComparison.Ordinal) ? nameof(MeshRequest.DecimationTarget)
             : message.StartsWith("Remesh", StringComparison.Ordinal) ? nameof(MeshRequest.Remesh)
             : null;
     }
@@ -197,16 +196,17 @@ internal static class MeshRequestValidator
     private static Trellis2InputImage ToInput(ImageData source) =>
         new() { Rgb = source.Rgb, Alpha = source.Alpha, Width = source.Width, Height = source.Height };
 
-    private static void RequireTextureForRemesh(MeshRequest request, string model)
+    private static void RequireTextureForBakeOptions(MeshRequest request, string model)
     {
-        if (request.Remesh == true && !request.Texture)
-            throw new NotSupportedException($"Remesh rebuilds the surface for the texture bake and needs Texture; leave it off for a shape-only {model} mesh.").ForField(nameof(MeshRequest.Remesh));
-    }
-
-    private static void RequireTextureForSize(MeshRequest request, string model)
-    {
-        if (!request.Texture && request.TextureSize != 0)
+        if (request.Texture)
+            return;
+        if (request.TextureSize != 0)
             throw new NotSupportedException($"TextureSize needs Texture; leave it at 0 for a shape-only {model} mesh.").ForField(nameof(MeshRequest.TextureSize));
+        if (request.DecimationTarget != 0)
+            throw new NotSupportedException($"DecimationTarget needs Texture. Leave it at 0 for a shape-only {model} mesh.")
+                .ForField(nameof(MeshRequest.DecimationTarget));
+        if (request.Remesh == true)
+            throw new NotSupportedException($"Remesh rebuilds the surface for the texture bake and needs Texture; leave it off for a shape-only {model} mesh.").ForField(nameof(MeshRequest.Remesh));
     }
 
     private static void ValidateScene(string id, MeshRequest request)

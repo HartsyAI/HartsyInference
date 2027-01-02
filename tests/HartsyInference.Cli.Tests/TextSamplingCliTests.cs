@@ -47,6 +47,15 @@ public sealed class TextSamplingCliTests
     }
 
     [Fact]
+    public void MeshDecimationTargetIsOptIn()
+    {
+        Assert.Equal(0, Parse<ThreeDCommand.Settings>("3d", ["image.png"]).DecimationTarget);
+        ThreeDCommand.Settings run = Parse<ThreeDCommand.Settings>("3d", ["image.png", "--texture", "--decimation-target", "50000"]);
+        Assert.True(run.Texture);
+        Assert.Equal(50_000, run.DecimationTarget);
+    }
+
+    [Fact]
     public void MeshPreviewForwardsGenerationGridAndDefaults()
     {
         ThreeDCommand.Settings run = Parse<ThreeDCommand.Settings>("3d", ["image.png", "--grid", "256"]);

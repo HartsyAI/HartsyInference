@@ -16,15 +16,17 @@ public sealed class Trellis2RequestMapperTests
         Assert.Equal(5, options.Seed);
         Assert.False(options.Texture);
         Assert.Equal(0, options.TextureSize);
+        Assert.Equal(0, options.DecimationTarget);
     }
 
     [Fact]
     public void ToOptions_CarriesTheTextureRequest()
     {
-        Trellis2Options options = Trellis2RequestMapper.ToOptions(new MeshRequest { Texture = true, TextureSize = 1024 });
+        Trellis2Options options = Trellis2RequestMapper.ToOptions(new MeshRequest { Texture = true, TextureSize = 1024, DecimationTarget = 50_000 });
 
         Assert.True(options.Texture);
         Assert.Equal(1024, options.TextureSize);
+        Assert.Equal(50_000, options.DecimationTarget);
         Assert.Null(options.Seed);
     }
 

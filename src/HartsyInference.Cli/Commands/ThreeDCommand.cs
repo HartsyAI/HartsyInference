@@ -114,6 +114,11 @@ public sealed class ThreeDCommand : Command<ThreeDCommand.Settings>
         [Description("Baked texture size in texels, 16 to 8192 (trellis2 and pixal3d with --texture, and the paint models, where it is the same as --grid; 0 = 2048).")]
         public int TextureSize { get; init; }
 
+        /// <summary>Face count to target before baking a native texture.</summary>
+        [CommandOption("--decimation-target")]
+        [Description("Target face count before baking a trellis2 or pixal3d texture. Requires --texture. Zero uses the model default.")]
+        public int DecimationTarget { get; init; }
+
         /// <summary>A named bundle of quality settings.</summary>
         [CommandOption("--quality")]
         [Description("Quality preset: default (the model's own settings), high (the best that fits a 12 GB card in under ten minutes) or max (the best the model can give, whatever the time). Fills --steps, --grid and --texture-size where you leave them at 0; models without a preset reject it.")]
@@ -260,6 +265,7 @@ public sealed class ThreeDCommand : Command<ThreeDCommand.Settings>
             parameters.Put("remesh", settings.Remesh ? "true" : "false");
         parameters.Put("mesh", settings.Mesh ? "true" : "false");
         parameters.Put("texture-size", settings.TextureSize.ToString(CultureInfo.InvariantCulture));
+        parameters.Put("decimation-target", settings.DecimationTarget.ToString(CultureInfo.InvariantCulture));
         if (settings.Quality is not null)
             parameters.Put("quality", settings.Quality);
         string label = CommandRunner.ResolveLabel(spec, settings.Model);
