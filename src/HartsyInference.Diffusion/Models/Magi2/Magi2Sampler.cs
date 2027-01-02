@@ -75,7 +75,9 @@ internal static class Magi2Sampler
             DiTUtils.SinusoidalTimestepEmbedding(audioTime, audioSchedule.SigmaAt(step) * 1000, a, 64);
             host.CopyStrided(rows, video, StridedCopySpec.Scatter(slots));
             audio.AsReadOnlySpan<float>().CopyTo(rows.AsSpan<float>()[(v * 64)..]);
-            transformer.Forward(transformerBackend ?? host, prediction, rows, text, coords, types, time, count, cancel, prefetch ? Magi2ExpertLayer.ReadAheadBytes : 0);
+            using (StageProfiler.Begin(transformerBackend ?? host, "magi2", "step"))
+                transformer.Forward(transformerBackend ?? host, prediction, rows, text, coords, types, time, count, cancel,
+                    prefetch ? Magi2ExpertLayer.ReadAheadBytes : 0);
             host.CopyStrided(velocity, prediction, StridedCopySpec.Gather(slots));
             vs.Step(video, velocity, video, step);
             audioSchedule.Step(audio, audioVelocity, audio, step);

@@ -58,6 +58,8 @@ internal sealed class Magi2Block(ShardedSafeTensorSet source, int layer, bool pa
 
     private void Mix(Tensor output, Tensor states, string name, Action<Tensor, Tensor> branch)
     {
+        using StageProfiler.Scope timing = StageProfiler.Enabled
+            ? StageProfiler.Begin(backend, $"magi2.layer.{layer}", name.TrimEnd('.')) : default;
         long count = states.Shape[0];
         using Tensor flat = states.Reshape(new TensorShape(count, Channels));
         using Tensor normalized = new(flat.Shape, DType.F32);

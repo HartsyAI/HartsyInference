@@ -113,6 +113,16 @@ one GPU and two RAM slots. Relative L2 was 0.00003355 and maximum absolute error
 This checks one forward on prepared inputs. It excludes full CUDA denoising, unquantized weights, the prompt encoder,
 the sampling loop, media decoding and generation quality.
 
+### MAGI-2 first-step timing
+
+Set the five model variables below and `MAGI2_PROMPT_FILE` to the original single-prompt text file.
+Run only `Magi2GenerationTests.ProfileFirstStep` with detailed console logging on an exclusive GPU.
+It runs a 640×352, 102-frame request with seed 42 and six steps and cancels after the first step.
+The existing stage profiler reports inclusive milliseconds for the transformer pass, attention and
+MLP per layer, each routed head, expert projections and waiting for weights including decoding.
+Nested times overlap. Synchronizing each scope changes throughput. Compare unprofiled generation
+separately. Match the input file and memory policy across runs.
+
 ### MAGI-2 sampling recovery
 
 Set `Magi2Request.CheckpointDirectory` to a dedicated local directory. The service replaces
