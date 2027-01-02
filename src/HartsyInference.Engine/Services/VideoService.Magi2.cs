@@ -40,6 +40,11 @@ public sealed partial class VideoService
             throw new NotSupportedException("MAGI-2 needs CPU and storage access and supports expert cache limits only.");
         long ram = memory.ExpertCacheRamBytes ?? 0;
         long vram = memory.ExpertCacheVramBytes ?? 0;
+        int windows = request.PackedReadAheadBytes;
+        if (windows < 0 || windows % ShardedSafeTensorSet.ReadChunkBytes != 0 || windows > ram ||
+            (windows > 0 && memory.Prefetch == "off"))
+            throw new ArgumentException("Packed reads require prefetch and a multiple of 16 MiB within ExpertCacheRam.");
+        ram -= windows;
         if (vram > 0 && (vram < Magi2Residency.ExpertBytes || ram < vram))
             throw new ArgumentException("GPU experts require at least one 6 MiB slot and a backing RAM cache of equal or greater size.");
         foreach (string file in new[] { request.Transformer, request.TextGguf, request.WanVae, request.EarVae, request.AudioStats })
@@ -76,7 +81,7 @@ public sealed partial class VideoService
                 using Tensor text = Encode(cuda);
                 cancel.ThrowIfCancellationRequested();
                 using ShardedSafeTensorSet source = ShardedSafeTensorSet.OpenFiles([request.Transformer],
-                    new ShardSetOptions { PreadOnlyShards = [Path.GetFileName(request.Transformer)] });
+                    new ShardSetOptions { PreadOnlyShards = [Path.GetFileName(request.Transformer)], ReadWindowBytes = windows });
                 MoeExpertOffload? device = vram > 0 ? CudaMoeOffload.CreateDeviceOnly(cuda, vram, []) : null;
                 using Magi2Residency? residency = ram > 0 ? new(host, ram, device, cuda) : null;
                 if (device is not null)
