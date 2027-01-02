@@ -385,7 +385,8 @@ cannot establish end-to-end equivalence with upstream or replace subsequent serv
 ## Qwen3.5 eager Q8
 
 Use `qwen35-eager-q8` with `qwen35.json` only for the dense Qwen3.5 4B Q8_0
-checkpoint and UTF-8 question pinned in [qwen35.mjs](qwen35.mjs). Generate
+checkpoint and UTF-8 question pinned in [qwen35.mjs](qwen35.mjs). Store the exact question
+in `input.txt` and an empty object `{}` in `settings.json`, both without a newline. Generate
 freely on one CUDA device with Auto placement, automatic graph selection,
 thinking off, temperature zero, seed 1 and a 32-token limit. Set
 `teacherForce` to false. Record the same `capBytes` on both revisions.

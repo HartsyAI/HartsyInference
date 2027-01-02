@@ -10,7 +10,7 @@ repeatable workload. Alternate baseline and candidate on the same device at leas
 Use `cli-exact` for identical CLI generations. The [direct runner policies](RUNNERS.md)
 also check expected state transitions and designated output changes against real references.
 This workflow has no tolerance override. For changed outputs or unrepresented endpoints
-(including unscored text outside the [mapped Qwen4](RUNNERS.md#mapped-qwen4)
+(including unscored text outside the [mapped Qwen4](RUNNERS.md#mapped-qwen4),
 [dense Qwen3.5 Q8](RUNNERS.md#qwen35-eager-q8) and [initial Inkling 2 Mini](RUNNERS.md#inkling-2-mini-initial-integration) policies), keep the PR
 in draft until an endpoint-specific policy is approved and implemented. Define the
 expected result, independent reference, metrics and acceptance limits before testing. Retain evidence
