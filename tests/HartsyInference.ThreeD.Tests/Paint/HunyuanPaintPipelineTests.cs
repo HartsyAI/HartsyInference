@@ -3,6 +3,7 @@ using HartsyInference.Core.Backends.Cpu;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ThreeD.Geometry;
 using HartsyInference.ThreeD.Geometry.Ops;
+using HartsyInference.ThreeD.Io;
 using HartsyInference.ThreeD.Models.Hunyuan3D.Paint;
 using HartsyInference.ThreeD.Tests.MeshPostProcess;
 
@@ -14,7 +15,8 @@ public sealed unsafe class HunyuanPaintPipelineTests
 {
     private static HunyuanPaintPipeline TinyPipeline(CpuBackend backend, bool v21)
     {
-        HunyuanPaintConfig cfg = HunyuanPaintTestWeights.TinyConfig(v21) with { CameraClasses = v21 ? 0 : 49 };
+        // The generating stream concatenates four noisy channels and two four-channel geometry maps.
+        HunyuanPaintConfig cfg = HunyuanPaintTestWeights.TinyConfig(v21, inChannels: 12) with { CameraClasses = v21 ? 0 : 49 };
         HunyuanPaintUnet unet = new(cfg, generating: true), reference = new(cfg, generating: false);
         Dictionary<string, Tensor> weights = HunyuanPaintTestWeights.Create(cfg, generating: true, seed: 5);
         unet.LoadWeights(weights);
@@ -33,6 +35,35 @@ public sealed unsafe class HunyuanPaintPipelineTests
         byte[] reference64 = new byte[64 * 64 * 3];
         Array.Fill(reference64, (byte)180);
         return reference64;
+    }
+
+    [Theory]
+    [Trait("Category", "SyntheticSmoke")]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RetextureRoundTripKeepsAValidLayoutAndReplacesOverlap(bool valid)
+    {
+        Mesh mesh = new()
+        {
+            Vertices = [-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0],
+            Indices = [0, 1, 2, 0, 2, 3],
+            Uvs = [0, 1, 1, 1, 1, 0, valid ? 0 : 1, valid ? 0 : 1],
+        };
+        using CpuBackend backend = new();
+        PbrPostProcessResult result = TinyPipeline(backend, v21: true).Generate(mesh, GreyReference(), 64, 64, TinyOptions);
+        byte[] bytes = PbrGlbWriter.Write(result.Mesh, result.Material);
+        Mesh restored = MeshDocumentReader.Read(bytes, "glb").Merge();
+        Assert.True(UvChartValidator.CanBake(restored));
+        if (valid)
+        {
+            Assert.Empty(result.Warnings);
+            Assert.Equal(mesh.Uvs, restored.Uvs);
+            Assert.Equal(mesh.Indices, restored.Indices);
+        }
+        else
+        {
+            Assert.Contains("generated new UVs", Assert.Single(result.Warnings));
+        }
     }
 
     [Theory]

@@ -50,6 +50,9 @@ public sealed unsafe class HunyuanPaintUnetTests
         Assert.Equal(CountTransformerBlocks(cfg), write.Embeds.Count);
 
         HunyuanPaintBlockState state = new() { Embeds = write.Embeds, Text = [text], Dino = dino };
+        // A 12-channel pipeline input must be rejected before a four-channel convolution reads past its weights.
+        using Tensor mismatched = Random(6, Views, 12, Size, Size);
+        Assert.Throws<ArgumentException>(() => unet.Forward(backend, [mismatched], 37f, [], state));
         Tensor[] ours = unet.Forward(backend, [sample], 37f, [], state);
         using Tensor expected = stock.Forward(backend, sample, 37f, repeatedText);
 

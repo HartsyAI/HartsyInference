@@ -117,7 +117,9 @@ public sealed class PaintBakeParityTests(ITestOutputHelper output)
         PaintMeshFrame frame = PaintMeshFrame.Create(f.Mesh);
         PaintViewRenderer renderer = new(frame);
         PaintTexelSurface surface = PaintTexelSurface.FromTexels(f.Texture, f.Texture, f.Texels, f.Positions);
-        PaintTextureMerger merger = new(surface, 3);
+        // Upstream fixture includes the original camera-order dependent overlap heuristic.
+        PaintBakeOptions options = new() { SkipOverlap = 0.99, MatchUpstreamSampling = true };
+        PaintTextureMerger merger = new(surface, 3, options);
         bool realCanny = f.Archive.Get("canny").ToInt32()[0] == 1;
         output.WriteLine($"{surface.Count} texels, edge detector in the reference: {(realCanny ? "OpenCV Canny" : "a numpy stand-in (the sets of painted texels are not compared)")}");
 
@@ -126,7 +128,7 @@ public sealed class PaintBakeParityTests(ITestOutputHelper output)
         for (int v = 0; v < viewCount; v++)
         {
             float[] image = f.Archive.Get($"image{v}").ToFloat32();
-            PaintViewBake bake = PaintBackProjector.Project(renderer, surface, image, f.Resolution, 3, f.Views[v * 3], f.Views[v * 3 + 1]);
+            PaintViewBake bake = PaintBackProjector.Project(renderer, surface, image, f.Resolution, 3, f.Views[v * 3], f.Views[v * 3 + 1], options);
             float[] cosine = At(f.Archive.Get($"cos{v}").ToFloat32(), f.Texels, 1), color = At(f.Archive.Get($"color{v}").ToFloat32(), f.Texels, 3);
             ours[v] = [.. bake.Weights.Select(w => w > 0f)];
             theirs[v] = [.. cosine.Select(w => w > 0f)];

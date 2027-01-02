@@ -5,6 +5,8 @@ All notable changes to HartsyInference are recorded here. Versions follow `2.0.0
 
 ## alpha.581
 
+- Protect fine texture placement at silhouettes and narrow gaps in 3D models. Retain usable UVs during Paint and keep material sampling settings when rigging a GLB.
+
 - Convert Pixal3D and TRELLIS.2 flow matrices to BF16 or per-tensor scaled FP8. Load the grouped ComfyUI diffusion checkpoints from an explicit model directory, keeping its own shapes, scales and texture stages together.
 
 ## alpha.580

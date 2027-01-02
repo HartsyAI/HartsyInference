@@ -800,11 +800,19 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
     }
 
     /// <summary>Texturing: one GLB holding the input mesh with a baked PBR material painted from the reference image. <see cref="MeshRequest.Steps"/> is the sampler step
-    /// count (0 takes the checkpoint default), <see cref="MeshRequest.GridResolution"/> the texture size (0 is 4096 when the reference picture or a side picture is baked in,
-    /// so a face gets as many texels as the picture has pixels, else 2048) and <see cref="MeshRequest.Seed"/> the noise seed.</summary>
+    /// count (0 takes the checkpoint default), <see cref="MeshRequest.GridResolution"/> the atlas size and
+    /// <see cref="MeshRequest.Seed"/> the noise seed.</summary>
     private Task<MeshResult> GeneratePaintAsync(ModelSpec spec, string id, MeshRequest request, IProgress<StepPreview>? progress, CancellationToken cancel)
     {
-        Mesh input = SceneMeshReader.Read(request.SceneMesh!.Data, request.SceneMesh.Format);
+        MeshDocument document = MeshDocumentReader.Read(request.SceneMesh!.Data, request.SceneMesh.Format);
+        Mesh input = document.Merge();
+        List<string> warnings = [.. document.Notes];
+        if (document.HadMotion)
+            warnings.Add("Paint produces a static mesh. The source retains its skin and animations. Rig the painted result to animate it.");
+        if (document.Primitives.Count > 1)
+            warnings.Add("Paint combines the primitives into one material and atlas.");
+        if (input.Uvs is null && document.Primitives.Any(p => p.Geometry.Uvs is not null))
+            warnings.Add("Only part of the mesh had UVs. Paint generated a new layout for the combined mesh.");
         bool projectReference = EngineKnobs.PaintProjectReference.Value;
 
         return Task.Run(
@@ -815,7 +823,6 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
                 if (request.Preprocess == MeshPreprocess.Auto)
                     reference = _engine.MeshPreparationInternal.Prepare(id, reference, cancel).Image;
                 // Side pictures are only ever baked by the reference projection, so with it off they are not prepared at all.
-                List<string> warnings = [];
                 List<PaintSideReference> sides = [];
                 if (UnbakedViewsWarning(request, projectReference) is { } unbaked)
                     warnings.Add(unbaked);
@@ -847,8 +854,7 @@ public sealed class MeshService : IMeshService, IMeshLifecycleService, IDisposab
             cancel);
     }
 
-    /// <summary>The Paint texture size: the request's grid when set, else 4096 when the reference picture is baked in (a full figure's face then gets as many texels as the picture
-    /// has pixels), else 2048.</summary>
+    /// <summary>The requested atlas size, defaulting to 4096 when baking a reference and 2048 otherwise. Source view detail is independent.</summary>
     internal static int PaintTextureSize(int gridResolution, bool bakesReference) => gridResolution != 0 ? gridResolution : bakesReference ? 4096 : 2048;
 
     /// <summary>The warning for side pictures sent to Paint while the reference projection (the only thing that bakes them) is off; null otherwise.</summary>

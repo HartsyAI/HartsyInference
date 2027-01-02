@@ -11,6 +11,26 @@ namespace HartsyInference.ThreeD.Tests.Paint;
 /// and 78 % for the same mesh welded. <see cref="HunyuanPaintPipeline.WeldForUnwrap"/> merges the vertices before the pipeline unwraps.</summary>
 public sealed class HunyuanPaintWeldTests
 {
+    [Fact]
+    public void PaintAcceptsEitherWindingButRejectsCollapsedTiledAndOverlappingLayouts()
+    {
+        Mesh mesh = new()
+        {
+            Vertices = [0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0],
+            Indices = [0, 1, 2, 0, 2, 3],
+            Uvs = [0, 1, 1, 1, 1, 0, 0, 0],
+        };
+        Assert.True(UvChartValidator.CanBake(mesh));
+        mesh.Uvs = [0, 0, 1, 0, 1, 1, 0, 1];
+        Assert.True(UvChartValidator.CanBake(mesh));
+        mesh.Uvs = [0, 0, 1, 0, 1, 1, 0, 0];
+        Assert.False(UvChartValidator.CanBake(mesh));
+        mesh.Uvs = [0, 0, 2, 0, 1, 1, 0, 1];
+        Assert.False(UvChartValidator.CanBake(mesh));
+        mesh.Uvs = [0, 0, 1, 0, 1, 1, 0.75f, 0.25f];
+        Assert.False(UvChartValidator.CanBake(mesh));
+    }
+
     private static Mesh Soup(Mesh mesh)
     {
         float[] vertices = new float[mesh.TriangleCount * 9];

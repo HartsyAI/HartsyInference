@@ -72,8 +72,16 @@ See [Omni pins](../Research/HUNYUAN3D_OMNI_ARCHITECTURE.md).
 2.0 albedo ran on a 3060 without a Python comparison. For 2.1 PBR, CPU evidence covers
 the UNet, reference stream, DINO projection, rotary indices, VAE, sampler and bake stages.
 Do not infer full chained parity. Use ≥100k faces where possible. On one bust, 40k lost
-face detail. Reference projection favors the front above 0.55 facing, blends at 0.45–0.55,
-and uses facing below 0.45. Diffusion remains front-conditioned.
+face detail. Diffusion remains front-conditioned even with direct photo transfer off.
+The direct overlay skips pictures below 0.80 fit and texels at or below 0.55 facing.
+It fades in toward 0.85 facing. Turning a single photo around the model can stretch
+a face or duplicate a marking. Compare the same seed and UVs with
+`numerics.paintProjectReference` off when diagnosing that problem.
+
+Generated views use pixel centers and omit interpolation samples from a different
+surface. Check unlit color before inspecting the lit material. If a feature is wrong in
+the generated views, inspect `HunyuanPaintPipeline.GeneratedViewsLog` before
+changing UVs. Keep GLB sampler settings when rigging the result.
 
 Read the [Paint licence and inputs](../Research/HUNYUAN3D_PAINT_ARCHITECTURE.md).
 Tencent’s 2.1 terms exclude the EU, UK and South Korea.
@@ -154,6 +162,12 @@ postprocessor reduces geometry before unwrapping and baking the generated
 volume. Use the resulting textured GLB directly for rigging. A second
 geometry-only reduction discards the UVs and material. Zero keeps the pipeline's
 default target. A nonzero target requires native texture generation.
+
+On a rebuilt outer shell, a nearby opposite wall can be closer than the original
+surface. The bake checks for a sample behind the shell when the nearest point
+lies in front. Inspect close fingers and layered clothing at the intended grid size.
+A gap that closed during remeshing requires geometry changes. Compare with
+remeshing disabled to isolate this case.
 
 Validate geometry and native PBR together on the same subject, device, settings
 and seed as the original. Inspect both base color and lit renders across front,

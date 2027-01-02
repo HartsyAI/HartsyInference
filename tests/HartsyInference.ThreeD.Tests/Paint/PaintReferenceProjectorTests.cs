@@ -121,6 +121,122 @@ public sealed class PaintReferenceProjectorTests
     private static int Apply(Scene scene, float[] texture, bool[] known) =>
         PaintReferenceProjector.ApplyToTexels(scene.Placement, scene.Renderer, scene.Surface, texture, known, scene.Rgb, scene.Alpha, 300, 300, 3e-3);
 
+    [Theory]
+    [InlineData(0.45f)]
+    [InlineData(0.21f)]
+    public void GrazingReferenceDoesNotStretchAcrossPaintOrHoles(float cosine)
+    {
+        Scene scene = Build((vertices, _, _) =>
+        {
+            for (int v = 0; v < vertices.Count; v += 3)
+            {
+                vertices[v + 2] = vertices[v] * MathF.Sqrt(1f - cosine * cosine);
+                vertices[v] *= cosine;
+            }
+        });
+        float[] texture = Enumerable.Repeat(0.5f, scene.Size * scene.Size * 3).ToArray();
+        bool[] known = Enumerable.Range(0, scene.Size * scene.Size).Select(i => i % 2 == 0).ToArray();
+
+        Assert.Equal(0, Apply(scene, texture, known));
+        Assert.All(texture, value => Assert.Equal(0.5f, value));
+    }
+
+    [Theory]
+    [InlineData(0.004f)]
+    [InlineData(0.02f)]
+    public void OverlappingLayersRespectVisibleTriangleEvenInsideDepthTolerance(float separation)
+    {
+        Scene scene = Build((vertices, indices, uvs) => Quad(vertices, indices, uvs, -1, -1, 1, 1, separation, 0.5f, 1));
+        bool[] known = new bool[scene.Size * scene.Size];
+        Apply(scene, new float[known.Length * 3], known);
+        int middle = scene.Size / 2 * scene.Size + scene.Size / 4;
+        Assert.False(known[middle]);
+        Assert.True(known[middle + scene.Size / 2]);
+
+        // Generated albedo and material views must agree on the visible layer too.
+        PaintViewBake view = PaintBackProjector.Project(scene.Renderer, scene.Surface, new float[256 * 256], 256, 1, 0, 0,
+            new PaintBakeOptions { UnreliableBoundaryScale = 0 });
+        Assert.Equal(0f, view.Weights[Array.IndexOf(scene.Surface.Texels, middle)]);
+        Assert.True(view.Weights[Array.IndexOf(scene.Surface.Texels, middle + scene.Size / 2)] > 0);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ForegroundEdgeBetweenPixelCentresHidesOnlyCoveredTexels(bool reversed)
+    {
+        Scene scene = Build((vertices, indices, uvs) =>
+        {
+            // Back texel 18 projects just inside this edge at x = -0.421875. Its raster pixel
+            // centre lands just outside at both 256 (generated) and 2048 (reference).
+            Quad(vertices, indices, uvs, -0.4223f, -0.7f, 0.4f, 0.7f, 0.2f, 0.5f, 1);
+            if (reversed)
+                indices.Reverse();
+        });
+        int covered = scene.Size / 2 * scene.Size + 18;
+        bool[] known = new bool[scene.Size * scene.Size];
+        Apply(scene, new float[known.Length * 3], known);
+        Assert.True(known[covered - 1]);
+        Assert.False(known[covered]);
+
+        // Only direct references support both windings.
+        if (!reversed)
+        {
+            PaintViewBake view = PaintBackProjector.Project(scene.Renderer, scene.Surface, new float[256 * 256], 256, 1, 0, 0,
+                new PaintBakeOptions { UnreliableBoundaryScale = 0 });
+            Assert.True(view.Weights[Array.IndexOf(scene.Surface.Texels, covered - 1)] > 0);
+            Assert.Equal(0f, view.Weights[Array.IndexOf(scene.Surface.Texels, covered)]);
+        }
+    }
+
+    [Theory]
+    [InlineData(0.45f)]
+    [InlineData(0.21f)]
+    public void SideCameraKeepsStripeWidthWhenFrontWouldStretchIt(float cosine)
+    {
+        float sine = MathF.Sqrt(1f - cosine * cosine);
+        Scene scene = Build((vertices, _, _) =>
+        {
+            for (int v = 0; v < vertices.Count; v += 3)
+            {
+                vertices[v + 2] = -vertices[v] * sine;
+                vertices[v] *= cosine;
+            }
+        });
+        // The object is two units wide. Its centred stripe is half a unit, projected by the side camera.
+        const int size = 300;
+        double half = 0.25 * sine * scene.Renderer.Frame.Scale * size / PaintCamera.OrthoScale;
+        byte[] rgb = new byte[size * size * 3];
+        for (int p = 0; p < size * size; p++)
+            if (Math.Abs(p % size + 0.5 - size / 2) < half)
+                rgb[p * 3] = 255;
+        PaintReferencePicture side = new(scene.Placement with { Azimuth = 90, Scale = size, OffsetX = 0, OffsetY = 0 },
+            rgb, Enumerable.Repeat((byte)255, size * size).ToArray(), size, size);
+        PaintReferencePicture front = new(scene.Placement, scene.Rgb, scene.Alpha, size, size);
+        float[] texture = new float[scene.Size * scene.Size * 3];
+        bool[] known = new bool[scene.Size * scene.Size];
+        PaintReferenceProjector.ApplyToTexels([front, side], scene.Renderer, scene.Surface, texture, known, 3e-3);
+        int start = scene.Size / 2 * scene.Size;
+        int width = Enumerable.Range(start, scene.Size / 2).Count(t => texture[t * 3] > 0.5f);
+        Assert.InRange(width, 15, 17);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void HeadOnViewWinsEvenWhenTheFootprintIsFullyCovered(bool reverse)
+    {
+        PaintTexelSurface surface = PaintTexelSurface.FromTexels(1, 1, [0], [0, 0, 0]);
+        PaintTextureMerger merger = new(surface, 1);
+        PaintViewBake headOn = new(1, 1);
+        headOn.Weights[0] = headOn.Colors[0] = 1f;
+        PaintViewBake grazing = new(1, 1);
+        grazing.Weights[0] = 0.3f;
+        merger.Add(reverse ? headOn : grazing, 1);
+        merger.Add(reverse ? grazing : headOn, 1);
+        Assert.InRange(merger.Finish().Texture[0], 0.99f, 1f);
+    }
+
     [Fact]
     public void ApplyToTexels_ReplacesThePaintedColourWithThePicturesOwnOnAFrontFacingSurface()
     {

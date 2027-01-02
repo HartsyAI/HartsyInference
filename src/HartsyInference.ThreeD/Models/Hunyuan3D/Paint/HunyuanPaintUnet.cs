@@ -141,6 +141,13 @@ public sealed class HunyuanPaintUnet : IDisposable
         ArgumentNullException.ThrowIfNull(samples);
         if (_convInW is null)
             throw new InvalidOperationException("Load the weights first.");
+        if (samples.Length == 0)
+            throw new ArgumentException("Paint needs a sample for each material.", nameof(samples));
+        foreach (Tensor sample in samples)
+        {
+            if (sample.Shape.Rank != 4 || sample.Shape[1] != _convInW.Shape[1] || !sample.Shape.Equals(samples[0].Shape))
+                throw new ArgumentException($"Paint expects matching [views, {_convInW.Shape[1]}, height, width] samples.", nameof(samples));
+        }
         int materials = samples.Length, views = (int)samples[0].Shape[0], height = (int)samples[0].Shape[2], width = (int)samples[0].Shape[3];
         Tensor temb = TimeEmbedding(backend, timestep, views, classLabels);
 

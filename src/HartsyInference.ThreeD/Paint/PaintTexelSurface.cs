@@ -6,8 +6,15 @@ namespace HartsyInference.ThreeD.Paint;
 /// bake looks up in each view.</summary>
 public sealed class PaintTexelSurface
 {
-    private PaintTexelSurface(int width, int height, int[] texels, float[] positions)
+    private readonly int[]? _triangles, _indices;
+    private readonly float[]? _normals, _vertices;
+
+    private PaintTexelSurface(int width, int height, int[] texels, float[] positions, int[]? triangles = null, PaintMeshFrame? frame = null)
     {
+        _triangles = triangles;
+        _indices = frame?.Indices;
+        _vertices = frame?.Vertices;
+        _normals = frame is null ? null : PaintViewRenderer.FaceNormals(frame);
         Width = width;
         Height = height;
         Texels = texels;
@@ -28,6 +35,79 @@ public sealed class PaintTexelSurface
 
     /// <summary>Number of covered texels.</summary>
     public int Count => Texels.Length;
+
+    /// <summary>Matches a one-based camera face to the texel's triangle. Rounding can cross a continuous edge but not a separate layer.</summary>
+    internal bool TryVisibleTriangle(int index, int faceId, out int triangle)
+    {
+        int visible = faceId - 1;
+        triangle = _triangles is null ? visible : _triangles[index];
+        if (visible < 0)
+            return false;
+        if (triangle == visible)
+            return true;
+
+        int a = triangle * 3, b = visible * 3;
+        ReadOnlySpan<int> adjacent = _indices.AsSpan(b, 3);
+        int shared = 0;
+        for (int k = 0; k < 3; k++)
+            if (adjacent.Contains(_indices![a + k]))
+                shared++;
+        if (shared < 2 && !SharesSplitEdge(a, b))
+            return false;
+        // Reject folds even when the two faces nearly touch in depth (within about 18 degrees is continuous).
+        float[] n = _normals!;
+        return n[a] * n[b] + n[a + 1] * n[b + 1] + n[a + 2] * n[b + 2] >= 0.95f;
+    }
+
+    // UV chart splits duplicate vertex indices. Require both exact endpoints in reverse order.
+    private bool SharesSplitEdge(int a, int b)
+    {
+        bool SamePoint(int i, int j)
+        {
+            int p = _indices![i] * 3, q = _indices[j] * 3;
+            float[] v = _vertices!;
+            return v[p] == v[q] && v[p + 1] == v[q + 1] && v[p + 2] == v[q + 2];
+        }
+
+        for (int i = 0; i < 3; i++)
+            for (int j = 0; j < 3; j++)
+                if (SamePoint(a + i, b + j) && SamePoint(a + (i + 1) % 3, b + (j + 2) % 3))
+                    return true;
+        return false;
+    }
+
+    /// <summary>A thin foreground edge can miss the nearest raster sample. Check the other pixel owners
+    /// around the projected point at its exact coordinates. Paint views are orthographic.</summary>
+    internal bool Occluded(int triangle, int[] faces, int side, int px, int py, float[] camera, double x, double y, double z)
+    {
+        if (_indices is null || side <= 2)
+            return false;
+        int left = Math.Clamp(px - 1, 0, side - 3), top = Math.Clamp(py - 1, 0, side - 3);
+        int first = top * side + left;
+        int previous = -1;
+        for (int row = first; row <= first + 2 * side; row += side)
+        {
+            for (int pixel = row; pixel <= row + 2; pixel++)
+            {
+                int other = faces[pixel] - 1;
+                if (other < 0 || other == triangle || other == previous)
+                    continue;
+                previous = other;
+                int a = _indices[other * 3] * 3, b = _indices[other * 3 + 1] * 3, c = _indices[other * 3 + 2] * 3;
+                double ax = camera[a], ay = camera[a + 1], az = camera[a + 2];
+                double bx = camera[b] - ax, by = camera[b + 1] - ay, cx = camera[c] - ax, cy = camera[c + 1] - ay;
+                double area = bx * cy - by * cx;
+                if (Math.Abs(area) < 1e-15)
+                    continue;
+                double u = ((x - ax) * cy - (y - ay) * cx) / area;
+                double v = ((y - ay) * bx - (x - ax) * by) / area;
+                // Allow for float roundoff on shared edges in the normalized camera frame.
+                if (u >= 0 && v >= 0 && u + v <= 1 && az + u * (camera[b + 2] - az) + v * (camera[c + 2] - az) > z + 1e-5)
+                    return true;
+            }
+        }
+        return false;
+    }
 
     /// <summary>A surface from texels and positions that are already known (a reference dump); <paramref name="texels"/> are linear indices <c>y * width + x</c> and <paramref name="positions"/> three floats each.</summary>
     internal static PaintTexelSurface FromTexels(int width, int height, int[] texels, float[] positions)
@@ -63,10 +143,12 @@ public sealed class PaintTexelSurface
             float b1 = map.Barycentric[texel * 2], b2 = map.Barycentric[texel * 2 + 1], b0 = 1f - b1 - b2;
             int a = frame.Indices[tri * 3] * 3, b = frame.Indices[tri * 3 + 1] * 3, c = frame.Indices[tri * 3 + 2] * 3;
             texels[n] = texel;
+            // Compact in place as n never exceeds texel. Reference dumps lack this ownership information.
+            map.TriangleIds[n] = tri;
             for (int k = 0; k < 3; k++)
                 positions[n * 3 + k] = b0 * frame.Vertices[a + k] + b1 * frame.Vertices[b + k] + b2 * frame.Vertices[c + k];
             n++;
         }
-        return new PaintTexelSurface(width, height, texels, positions);
+        return new PaintTexelSurface(width, height, texels, positions, map.TriangleIds, frame);
     }
 }
