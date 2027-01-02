@@ -105,6 +105,51 @@ public sealed class PbrMeshPostProcessorTests
     }
 
     [Fact]
+    public void Process_RemeshKeepsTheTwoColorsFacingANarrowGapSeparate()
+    {
+        // Six-voxel slabs separated by 2.5 voxels. The 0.2-voxel shift puts both new inner sheets closer to the red source.
+        const int resolution = 128, size = 128;
+        Mesh cube = SyntheticMeshes.Cube(1);
+        float[] vertices = [.. cube.Vertices, .. cube.Vertices];
+        for (int i = 0; i < vertices.Length; i += 3)
+        {
+            vertices[i] *= 12;
+            vertices[i + 1] *= 14;
+            vertices[i + 2] = vertices[i + 2] * 6 + 0.2f + (i < cube.Vertices.Length ? -4.25f : 4.25f);
+        }
+        Mesh slabs = new() { Vertices = vertices, Indices = [.. cube.Indices, .. cube.Indices.Select(i => i + cube.VertexCount)] };
+        List<int> coords = [];
+        List<float> attrs = [];
+        for (int x = -6; x <= 6; x++)
+            for (int y = -7; y <= 7; y++)
+                for (int z = -8; z <= 7; z++)
+                {
+                    coords.AddRange([64 + x, 64 + y, 64 + z]);
+                    attrs.AddRange([z < 0 ? 1f : 0, 0, z < 0 ? 0 : 1f, 0, 0.5f, 1]);
+                }
+        SparseAttributeVolume volume = new([.. coords], [.. attrs], 6, (resolution, resolution, resolution), new Vector3(-64), 1);
+        PbrPostProcessResult result = PbrMeshPostProcessor.Process(slabs, volume, PbrAttributeLayout.Default,
+            new PbrPostProcessOptions { TextureSize = size, RemeshResolution = resolution });
+
+        Mesh mesh = result.Mesh;
+        Vector3 Corner(int i) => new(mesh.Vertices.AsSpan(3 * mesh.Indices[i], 3));
+        RasterizedUvMap raster = Rasterizer.Rasterize(mesh.Uvs!, mesh.Indices, size, size);
+        int red = 0, blue = 0;
+        for (int i = 0; i < raster.TriangleIds.Length; i++)
+        {
+            int first = 3 * raster.TriangleIds[i];
+            if (first < 0) continue;
+            Vector3 a = Corner(first), b = Corner(first + 1), c = Corner(first + 2);
+            Vector3 center = (a + b + c) / 3;
+            if (Math.Abs(center.X) > 3 || Math.Abs(center.Y) > 4 || Math.Abs(center.Z) > 0.5f) continue;
+            bool facesPositiveZ = Vector3.Cross(b - a, c - a).Z > 0;
+            Assert.Equal(255, result.Material.BaseColor.Pixels[3 * i + (facesPositiveZ ? 0 : 2)]);
+            if (facesPositiveZ) red++; else blue++;
+        }
+        Assert.True(red > 0 && blue > 0);
+    }
+
+    [Fact]
     public void Process_RejectsANegativeRemeshResolution()
     {
         Mesh sphere = SyntheticMeshes.Icosphere(2, Radius);

@@ -108,6 +108,38 @@ public sealed class TextureBakerTests
     }
 
     [Fact]
+    public void OuterShellRetryRequiresConsistentWindingNearbySupportAndOccupiedVoxels()
+    {
+        Mesh low = Quad(0.125f), high = Quad(0.875f);
+        TriangleBvh source = new(new Mesh
+        {
+            Vertices = [.. low.Vertices, .. high.Vertices],
+            Indices = [.. low.Indices, .. high.Indices.Select(i => i + 4)],
+        });
+        List<int> coords = [];
+        for (int z = 0; z <= 3; z += 3)
+            for (int y = 0; y < 4; y++)
+                for (int x = 0; x < 4; x++)
+                    coords.AddRange([x, y, z]);
+        SparseAttributeVolume both = new([.. coords], [.. Enumerable.Repeat(0.2f, 16), .. Enumerable.Repeat(0.8f, 16)],
+            1, (4, 4, 4), Vector3.Zero, 0.25f);
+        SparseAttributeVolume onlyLow = new([.. coords.Take(48)], [.. Enumerable.Repeat(0.2f, 16)], 1, (4, 4, 4), Vector3.Zero, 0.25f);
+        Mesh shell = Quad(0.47f);
+        Array.Reverse(shell.Indices);
+        MeshOps.ComputeVertexNormals(shell);
+
+        // The higher layer is behind this -Z facing sheet. Ordinary projections keep the closest layer.
+        BakedAttributes Bake(SparseAttributeVolume volume, double offset) =>
+            TextureBaker.Bake(shell, source, volume, 4, 4, offset, CancellationToken.None);
+        Assert.All(TextureBaker.Bake(shell, source, both, 4, 4).Data, value => Assert.Equal(0.2f, value));
+        Assert.All(Bake(both, 0.3).Data, value => Assert.Equal(0.8f, value));
+        Assert.All(Bake(both, 0.2).Data, value => Assert.Equal(0.2f, value)); // The alternative is more than two offsets away.
+        Assert.All(Bake(onlyLow, 0.3).Data, value => Assert.Equal(0.2f, value));
+        shell.Normals = MeshOps.ComputeVertexNormals(Quad(0.47f)).Normals;
+        Assert.All(Bake(both, 0.3).Data, value => Assert.Equal(0.2f, value));
+    }
+
+    [Fact]
     public void Bake_RequiresUvsAndAMatchingMesh()
     {
         Assert.Throws<ArgumentException>(() => TextureBaker.Bake(SyntheticMeshes.Grid(1), null, ColorLayer(), 4, 4));
