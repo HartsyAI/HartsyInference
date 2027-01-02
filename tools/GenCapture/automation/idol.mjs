@@ -5,7 +5,7 @@ const properties = ['x', 'y', 'z', 'nx', 'ny', 'nz', 'f_dc_0', 'f_dc_1', 'f_dc_2
   'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];
 const payloadBytes = splats * properties.length * 4;
 const settings = {model: 'idol-turbo', seed: 41, steps: 5, splatCount: splats, frame: 'Native', framing: 'Object',
-  renderer: 'gsplat1.5.3', width: 512, height: 512, yaws: [0, 90, 180, 270], elevation: 15, fov: 45, background: 'white'};
+  renderer: 'gsplat1.5.3', width: 512, height: 512, yaws: [0, 90, 180, 270], up: '-Y', elevation: 15, fov: 45, background: 'white'};
 const versionPattern = /^\d{1,4}\.\d{1,4}\.\d{1,4}-alpha\.[1-9]\d{0,5}$/;
 const revision = /^[a-f0-9]{40}$/;
 
@@ -45,13 +45,15 @@ function checkSplats(payload) {
     for (let i = 10; i < 13; i++) requireValue(row[i] >= minScale && row[i] <= maxScale, 'Idol scale');
     const norm2 = row[13] ** 2 + row[14] ** 2 + row[15] ** 2 + row[16] ** 2;
     requireValue(Math.abs(norm2 - 1) <= 1e-6, 'Idol rotation quaternion');
-    // Require four noncoplanar means. Nonzero ranges alone also accept a diagonal line.
+    // Every finite float32 is an integer multiple of 2^-149. Convert before subtraction
+    // so rounding cannot turn four coplanar centres into a nonzero volume.
     if (volume) continue;
+    const point = [BigInt(row[0] * 2 ** 149), BigInt(row[1] * 2 ** 149), BigInt(row[2] * 2 ** 149)];
     if (!origin) {
-      origin = row.slice(0, 3);
+      origin = point;
       continue;
     }
-    const x = row[0] - origin[0], y = row[1] - origin[1], z = row[2] - origin[2];
+    const x = point[0] - origin[0], y = point[1] - origin[1], z = point[2] - origin[2];
     if (!direction) {
       if (x || y || z) direction = [x, y, z];
     } else if (!normal) {
@@ -59,8 +61,7 @@ function checkSplats(payload) {
       const i = b * z - c * y, j = c * x - a * z, k = a * y - b * x;
       if (i || j || k) normal = [i, j, k];
     } else {
-      const a = normal[0] * x, b = normal[1] * y, c = normal[2] * z;
-      volume = Math.abs(a + b + c) > 8 * Number.EPSILON * (Math.abs(a) + Math.abs(b) + Math.abs(c));
+      volume = normal[0] * x + normal[1] * y + normal[2] * z !== 0n;
     }
   }
   requireValue(volume, 'Idol geometry with nonzero volume');

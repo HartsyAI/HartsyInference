@@ -6,6 +6,8 @@ import path from 'node:path';
 import {runnerSummary} from './runner.mjs';
 import {inklingCapture} from './inkling2.mjs';
 import {mappedTurns} from './mapped-qwen4.mjs';
+import {mtpCapture, mtpIdentity} from './mistral5-mtp.mjs';
+import {visionTurns} from './mistral5-vision.mjs';
 import {hash, positive, requireValue} from './validation.mjs';
 
 function cancellation(bytes, commit, d, values) {
@@ -89,8 +91,7 @@ function captureRunner(directory, policy, required) {
     && Object.keys(config.generation).length > 0, 'runner configuration');
   const traceSha256 = hash(read('trace.log'));
   requireValue(['frames.rgb', 'control.rgb', 'original.rgb', 'transcript.json', 'reply.json', 'turns.json',
-    'occupancy.f32', 'inkling2.json', 'idol-turbo-0001.ply'].includes(required),
-    'runner output');
+    'vision.json', 'mtp.json', 'occupancy.f32', 'inkling2.json', 'idol-turbo-0001.ply'].includes(required), 'runner output');
   const bytes = read(required);
   const rawSha256 = hash(bytes);
   const d = {policy, runnerSha256, binarySha256, rawSha256, traceSha256};
@@ -105,6 +106,8 @@ function captureRunner(directory, policy, required) {
   } else if (required === 'reply.json') output = cancellation(bytes, commit, d, values);
   else if (required === 'inkling2.json') output = inklingCapture(bytes, read, config, d, values);
   else if (required === 'turns.json') output = mappedTurns(bytes, read('events.json'), config.generation, d, values);
+  else if (required === 'mtp.json') output = mtpCapture(bytes, read, d, values);
+  else if (required === 'vision.json') output = visionTurns(bytes, read, config, d, values);
   else if (required === 'transcript.json') transcript(bytes, config.generation, d, values);
   else if (required === 'occupancy.f32') volume(bytes, d, values);
   else {
@@ -151,8 +154,13 @@ function captureRunner(directory, policy, required) {
 }
 
 export function compareRunner(left, right, policy, required) {
+  requireValue((policy === 'mistral5-mtp') === (required === 'mtp.json'), 'Nano MTP endpoint');
   const baseline = captureRunner(left, policy, required);
   const candidate = captureRunner(right, policy, required);
+  if (policy === 'mistral5-mtp') {
+    mtpIdentity(baseline.arm, false);
+    mtpIdentity(candidate.arm, true);
+  }
   requireValue(baseline.values.length && baseline.values.length === candidate.values.length, 'matched numerical outputs');
   for (let i = 0; i < baseline.values.length; i++) {
     const a = baseline.values[i], b = candidate.values[i];

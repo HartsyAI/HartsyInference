@@ -12,6 +12,7 @@ public sealed class Mistral5TextModel : HostReplayGenerationModel, IHostReferenc
 {
     private readonly Mistral5Checkpoint _checkpoint;
     private readonly Mistral5TextDecoder _decoder;
+    private Mistral5ImageRows? _image;
     private int _active;
     private bool _disposed;
 
@@ -39,6 +40,19 @@ public sealed class Mistral5TextModel : HostReplayGenerationModel, IHostReferenc
 
     internal long ScratchBytes { get; }
     internal long WorkingBytes { get; }
+
+    internal Mistral5VisionTower VisionTower() => _checkpoint.VisionTower();
+
+    internal long EstimateVisionBytes(int width, int height) => _checkpoint.EstimateVisionBytes(width, height);
+
+    internal T WithImage<T>(Mistral5ImageRows image, Func<T> run)
+    {
+        if (_image is not null || _active != 0)
+            throw new InvalidOperationException("Mistral 5 already has an active image or sequence.");
+        _image = image;
+        try { return run(); }
+        finally { _image = null; }
+    }
 
     internal static ILlmTokenizer LoadTokenizer(string path, int vocabulary)
     {
@@ -97,7 +111,7 @@ public sealed class Mistral5TextModel : HostReplayGenerationModel, IHostReferenc
             for (int start = 0; start < ids.Length; start += chunk)
             {
                 ReadOnlySpan<int> part = ids.Slice(start, Math.Min(chunk, ids.Length - start));
-                using Tensor result = _decoder.Append(part, project: false, cancel);
+                using Tensor result = _decoder.Append(part, project: false, cancel, _image);
                 result.AsReadOnlySpan<float>().CopyTo(hidden[(start * Info.HiddenSize)..]);
             }
         }

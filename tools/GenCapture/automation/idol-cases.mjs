@@ -6,7 +6,7 @@ import {hash} from './validation.mjs';
 
 const policy = 'idol-turbo-ply', required = 'idol-turbo-0001.ply';
 const generation = {model: 'idol-turbo', seed: 41, steps: 5, splatCount: 262144, frame: 'Native', framing: 'Object',
-  renderer: 'gsplat1.5.3', width: 512, height: 512, yaws: [0, 90, 180, 270], elevation: 15, fov: 45, background: 'white'};
+  renderer: 'gsplat1.5.3', width: 512, height: 512, yaws: [0, 90, 180, 270], up: '-Y', elevation: 15, fov: 45, background: 'white'};
 const properties = 'x y z nx ny nz f_dc_0 f_dc_1 f_dc_2 opacity scale_0 scale_1 scale_2 rot_0 rot_1 rot_2 rot_3'.split(' ');
 const stride = properties.length * 4;
 const previews = ['yaw000.rgb', 'yaw090.rgb', 'yaw180.rgb', 'yaw270.rgb'];
@@ -60,7 +60,7 @@ export function idolCases(capture, pr) {
       assert.throws(() => parse(), /Idol/, from);
       ply.write(from, offset);
     }
-    for (const change of [{steps: 4}, {seed: 42}, {renderer: 'other'}, {yaws: [0, 90, 270, 180]}, {width: 256}, {extra: 1}])
+    for (const change of [{steps: 4}, {seed: 42}, {renderer: 'other'}, {yaws: [0, 90, 270, 180]}, {up: '+Z'}, {width: 256}, {extra: 1}])
       assert.throws(() => parse(ply, {...generation, ...change}), /Idol settings/);
   });
 
@@ -80,6 +80,17 @@ export function idolCases(capture, pr) {
     for (let i = 0; i < 4; i++) plane.writeFloatLE(plane.readFloatLE(i * stride), i * stride + 8);
     payload.fill(plane);
     assert.throws(parse, /Idol geometry/);
+    // All four centres satisfy z = x + y. The tiny third point loses precision
+    // when subtracting the first centre in double precision.
+    const delta = 2 ** -55;
+    const centres = [[0.25, 0.25, 0.5], [0, 0, 0], [delta, 0, delta], [0.25, 0, 0.25]];
+    centres.forEach((xyz, i) => xyz.forEach((value, j) => plane.writeFloatLE(value, i * stride + j * 4)));
+    payload.fill(plane);
+    assert.throws(parse, /Idol geometry/);
+    // One out-of-plane centre at the end is sufficient, even one float32 step from zero.
+    payload.writeFloatLE(0, payload.length - stride);
+    payload.writeFloatLE(2 ** -149, payload.length - stride + 8);
+    assert.ok(parse().values.equals(payload));
   });
 
   test('Idol validates each RGB raster independently of its file digest', () => {
@@ -123,6 +134,7 @@ export function idolCases(capture, pr) {
     reject(d => { d.headerSha256 = hash('different header'); });
     reject(d => { d.payloadSha256 = hash('different payload'); });
     reject(d => { d.generation.fov = 40; });
+    reject(d => { d.generation.up = '+Z'; });
     reject(d => { d.views.pop(); });
     for (const [i, name] of previews.entries()) {
       const pixels = views[name];

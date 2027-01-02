@@ -10,6 +10,11 @@ public static class GatedDeltaProductReference
     /// State is [valueHeads, valueSize, keySize]. Log decay is [tokens, valueHeads] and beta uses
     /// [tokens, valueHeads, updates]. Output is [tokens, valueHeads, valueSize], before normalization and gating.</remarks>
     public static void Apply(Tensor output, Tensor state, Tensor query, Tensor key, Tensor value, Tensor logDecay, Tensor beta)
+        => Apply(output, state, query, key, value, logDecay, beta, []);
+
+    /// <summary>Also captures the F32 state after each token except the final token when storage is supplied.</summary>
+    internal static void Apply(Tensor output, Tensor state, Tensor query, Tensor key, Tensor value, Tensor logDecay, Tensor beta,
+        Span<float> prefixStates)
     {
         RequireHostF32(query);
         RequireHostF32(key);
@@ -40,6 +45,8 @@ public static class GatedDeltaProductReference
         Span<float> s = state.AsSpan<float>(), y = output.AsSpan<float>();
         ReadOnlySpan<float> q = query.AsReadOnlySpan<float>(), k = key.AsReadOnlySpan<float>(), v = value.AsReadOnlySpan<float>();
         ReadOnlySpan<float> decay = logDecay.AsReadOnlySpan<float>(), strength = beta.AsReadOnlySpan<float>();
+        if (!prefixStates.IsEmpty && prefixStates.Length != checked((tokens - 1) * s.Length))
+            throw new ArgumentException("DeltaProduct needs one state row per intermediate token.", nameof(prefixStates));
         int repeat = valueHeads / queryHeads;
         float queryScale = 1f / MathF.Sqrt(keySize);
         for (int t = 0; t < tokens; t++)
@@ -72,6 +79,8 @@ public static class GatedDeltaProductReference
                 for (int j = 0; j < valueSize; j++)
                     y[valueRow * valueSize + j] = Dot(stateHead.Slice(j * keySize, keySize), norm);
             }
+            if (!prefixStates.IsEmpty && t < tokens - 1)
+                s.CopyTo(prefixStates.Slice(t * s.Length, s.Length));
         }
     }
 
