@@ -595,15 +595,15 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 
 ## Built with HartsyInference
 
-These projects integrate the engine or provide the infrastructure around it. Host features and available models depend on the installed engine version and configuration.
+These projects integrate the engine or provide the infrastructure around it. Host features and available models depend on the installed engine version and configuration. Repository links marked private require access.
 
 | Project | How it fits |
 |---|---|
-| [Hartsy.ai](https://hartsy.ai/) · [HartsyWeb](https://github.com/HartsyAI/HartsyWeb) | The creator marketplace and generation site uses SwarmUI for generation, including the HartsyInference backend. |
+| [Hartsy.ai](https://hartsy.ai/) · [HartsyWeb](https://github.com/HartsyAI/HartsyWeb) (private) | The creator marketplace and generation site uses SwarmUI for generation, including the HartsyInference backend. |
 | [SwarmUI HartsyInference Backend](https://github.com/HartsyAI/SwarmUI-HartsyInference-Backend) | Loads the engine in SwarmUI for supported image and video generation paths. |
 | [SwarmUI LLM Assistant](https://github.com/HartsyAI/SwarmUI-LLMAssistant) | Local language models through HartsyInference, alongside other providers. |
 | [SwarmUI AudioLab](https://github.com/HartsyAI/SwarmUI-AudioLab) | Speech, music and audio processing through the engine inside SwarmUI. |
-| [SwarmUI ThreeD](https://github.com/HartsyAI/SwarmUI-ThreeD) | 3D generation, texturing and rigging through engine services. |
+| [SwarmUI ThreeD](https://github.com/HartsyAI/SwarmUI-ThreeD) (private) | 3D generation, texturing and rigging through engine services. |
 | [SwarmUI Worker Base](https://github.com/HartsyAI/SwarmUI-Worker-Base) | Provider-neutral GPU worker images, including a HartsyInference backend image. |
 | [RunPod Worker for SwarmUI](https://github.com/HartsyAI/RunPod-Worker-SwarmUI) | RunPod serverless and pod workers, with a HartsyInference image variant. |
 | [Vast Worker for SwarmUI](https://github.com/HartsyAI/Vast-Worker-SwarmUI) | The corresponding worker integration for Vast.ai. |
@@ -619,9 +619,9 @@ Other Hartsy SwarmUI extensions cover the surrounding workflow. Each repository 
 [Universal Tab](https://github.com/HartsyAI/SwarmUI-UniversalTabExtension) ·
 [API Backends](https://github.com/HartsyAI/SwarmUI-API-Backends) ·
 [RunPod Serverless Backend](https://github.com/HartsyAI/SwarmUI-Runpod-Serverless-Backend) ·
-[Vast.ai Serverless Backend](https://github.com/HartsyAI/SwarmUI-Vast.AI-Serverless-Backend) ·
+[Vast.ai Serverless Backend](https://github.com/HartsyAI/SwarmUI-Vast.AI-Serverless-Backend) (private) ·
 [SD.cpp Backend](https://github.com/HartsyAI/SwarmUI-SD.cpp-Backend) ·
-[Discord Bot Template](https://github.com/HartsyAI/SwarmUI-DiscordBot-Template).
+[Discord Bot Template](https://github.com/HartsyAI/SwarmUI-DiscordBot-Template) (private).
 
 Using HartsyInference in your own project? [Contact us through a GitHub issue](https://github.com/HartsyAI/HartsyInference/issues/new) with a link and a short description to be considered for this list.
 
