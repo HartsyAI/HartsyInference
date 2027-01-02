@@ -710,6 +710,21 @@ public static class ModelCatalog
                         Sha256 = "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5" },
                 },
             },
+            new CatalogEntry
+            {
+                Id = "inkling-2-mini", Modality = txt, DisplayName = "Inkling 2 Mini (text and image)",
+                Architecture = "Inkling 2 looped MoE, 24 physical layers, 3 core passes, 8 of 128 experts, 1M context",
+                Status = ok, CliDrivable = true, HuggingFaceRepo = "thinkingmachines/Inkling-2-Mini",
+                Assets = new ModelAsset[]
+                {
+                    new() { Repo = "ggml-org/Inkling-2-Mini-GGUF", RepoPath = "Inkling-2-Mini-IQ4_NL.gguf",
+                        TargetSubdir = "LLM/inkling-2-mini", Role = "transformer",
+                        Sha256 = "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4" },
+                    new() { Repo = "ggml-org/Inkling-2-Mini-GGUF", RepoPath = "mmproj-Inkling-2-Mini-Q8_0.gguf",
+                        TargetSubdir = "LLM/inkling-2-mini", Role = "mmproj",
+                        Sha256 = "233287272ec5ac39b4168677aba54a4c024f202410f5629fac1830e1059f8abb" },
+                },
+            },
             // NVIDIA Nemotron Dory 1.0 4B: looped (latent-recurrent) normalized-GPT decoder, 8/20/8 input/recurrent/output blocks
             // (each block counted in attention+MLP pairs; 72 single-sublayer physical layers), hybrid sliding-window/full attention,
             // the recurrent block dialled at runtime to 1-4 passes (`--loops` / `loops`). ValidationPending: the pinned Q5_K_M has not

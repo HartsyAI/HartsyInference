@@ -13,6 +13,35 @@ namespace HartsyInference.Cli.Tests;
 public sealed class TextSamplingCliTests
 {
     [Theory]
+    [InlineData("none", 0.0)]
+    [InlineData("medium", 0.7)]
+    [InlineData("0.123", 0.123)]
+    public void InklingEffortReachesTheEngine(string option, double level)
+    {
+        string[] args = ["hello", "--reasoning-effort", option];
+        TextRequest request = Generation(Parse<TextCommand.Settings>("text", args));
+        Assert.Equal(level, request.InklingReasoningEffort);
+        Assert.Null(request.ReasoningEffort);
+        Assert.Equal(level, Parse<MemoryPlanCommand.Settings>("plan", args).Estimate().Text!.InklingReasoningEffort);
+    }
+
+    [Fact]
+    public void SpeculativeDecodeRequestsGreedyVerificationForGenerationAndPlanning()
+    {
+        string[] args = ["hello", "--temperature", "0.8", "--speculative-decode"];
+        TextRequest generation = Generation(Parse<TextCommand.Settings>("text", args));
+        TextRequest preview = Parse<MemoryPlanCommand.Settings>("plan", args).Estimate().Text!;
+        foreach (TextRequest request in new[] { generation, preview })
+        {
+            Assert.True(request.SpeculativeDecode);
+            Assert.True(request.Greedy);
+            Assert.Equal(0d, request.Temperature);
+            Assert.Null(request.GraphDecode);
+        }
+        Assert.Null(Generation(new TextCommand.Settings { Prompt = "hello" }).SpeculativeDecode);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void LiveSessionsForwardPlacementAndRetention(bool unload)

@@ -26,6 +26,13 @@ public sealed class Qwen4LinearMultiCudaTests
     [InlineData(2, 2560, new[] { 4096, 1024, 1024 })]
     [InlineData(1, 1152, new[] { 1024, 256, 256 })]
     [InlineData(1, 1152, new[] { 256, 256 })]
+    // Inkling 2 Mini groups Q, relative, sink and gate, and pairs each of K and V with its own dynamic taps.
+    [InlineData(1, 2304, new[] { 3072, 384, 24, 3072 })]
+    [InlineData(4, 2304, new[] { 3072, 384, 24, 3072 })]
+    [InlineData(1, 2304, new[] { 1024, 32 })]
+    [InlineData(4, 2304, new[] { 1024, 32 })]
+    [InlineData(1, 2304, new[] { 1024, 1024 })]
+    [InlineData(4, 2304, new[] { 1024, 1024 })]
     public void GroupedQ8_0Projections_EqualOneLinearPerWeight_BitForBit(int rows, int k, int[] widths)
     {
         Assert.True(CudaKernels.MulMatVecQ8_0MultiServes(widths, k), "the grouped kernel does not serve these widths; the case is not exercised");
