@@ -172,8 +172,8 @@ public static class ModelAcquisition
 
         string? primary = isFolderFamily ? null : ModelDownloader.PrimaryLocalPath(cat);
         AnsiConsole.MarkupLine("[green]✓ model files ready.[/]");
-        // Fetching a missing sidecar must not replace an explicit SeedVR2 or Ming transformer.
-        if (spec.LocalPath is not null && (spec.Modality == Modality.Restore || cat.Id == "ming-image")) return spec;
+        // Fetching a missing sidecar must preserve an explicit transformer or 3D flow pack.
+        if (spec.LocalPath is not null && (spec.Modality == Modality.Restore || cat.Id is "ming-image" or MeshModelIds.Pixal3D or MeshModelIds.Trellis2)) return spec;
         return primary is not null ? spec with { LocalPath = primary } : spec;
     }
 

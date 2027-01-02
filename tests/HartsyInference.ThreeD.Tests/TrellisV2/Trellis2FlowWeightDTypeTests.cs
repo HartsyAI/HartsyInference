@@ -50,8 +50,8 @@ public sealed class Trellis2FlowWeightDTypeTests
         using CpuBackend backend = new();
         Random rng = new(24);
 
-        float[] expected = Run(wide, config, dense, rng, backend);
-        float[] actual = Run(narrow, config, dense, new Random(24), backend);
+        float[] expected = Run(wide, rng, backend);
+        float[] actual = Run(narrow, new Random(24), backend);
 
         double err = 0, reference = 0;
         for (int i = 0; i < expected.Length; i++)
@@ -65,15 +65,17 @@ public sealed class Trellis2FlowWeightDTypeTests
         Trellis2TestData.DisposeAll(tensors.Values);
     }
 
-    private static float[] Run(Trellis2FlowWeights weights, Trellis2FlowConfig config, bool dense, Random rng, CpuBackend backend)
+    internal static float[] Run(Trellis2FlowWeights weights, Random rng, CpuBackend backend)
     {
+        Trellis2FlowConfig config = weights.Config;
         using Tensor cond = Trellis2TestData.Random(rng, 1, 5, config.CondChannels);
-        if (dense)
+        if (config.Dense)
         {
             int r = config.Resolution;
             using Trellis2SparseStructureFlow flow = new(weights);
             using Tensor latent = Trellis2TestData.Random(rng, 1, config.InChannels, r, r, r);
-            using Tensor y = flow.Forward(backend, latent, 640f, cond);
+            using Tensor? grid = config.HasProjection ? Trellis2TestData.Random(rng, 1, config.DenseTokens, config.ProjInChannels) : null;
+            using Tensor y = flow.Forward(backend, latent, 640f, cond, grid);
             return Trellis2TestData.ToArray(y);
         }
 
@@ -81,7 +83,8 @@ public sealed class Trellis2FlowWeightDTypeTests
         int[] coords = [0, 0, 0, 0, 0, 1, 0, 2, 0, 1, 1, 1, 0, 2, 2, 3];
         int n = coords.Length / 4;
         using Tensor x = Trellis2TestData.Random(rng, 1, n, config.InChannels);
-        using Tensor z = sparse.Forward(backend, x, coords, 300f, cond);
+        using Tensor? proj = config.HasProjection ? Trellis2TestData.Random(rng, 1, n, config.ProjInChannels) : null;
+        using Tensor z = sparse.Forward(backend, x, coords, 300f, cond, proj);
         return Trellis2TestData.ToArray(z);
     }
 }

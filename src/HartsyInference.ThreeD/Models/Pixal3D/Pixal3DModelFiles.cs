@@ -66,12 +66,14 @@ public sealed record Pixal3DModelFiles
             return string.Empty;
         }
 
+        Trellis2FlowPack? pack = Trellis2FlowPack.Find(dir, pixal: true);
+        string Flow(string name) => Trellis2FlowPack.Candidate(pack, dir, name);
         Pixal3DModelFiles files = new()
         {
             Pipeline = Find(Trellis2ModelFiles.PipelineFile, Path.Combine(dir, Trellis2ModelFiles.PipelineFile)),
-            StructureFlow = Find(Trellis2ModelFiles.StructureFlowFile, Path.Combine(dir, Trellis2ModelFiles.StructureFlowFile)),
-            ShapeFlow512 = Find(Trellis2ModelFiles.ShapeFlow512File, Path.Combine(dir, Trellis2ModelFiles.ShapeFlow512File)),
-            ShapeFlow1024 = Find(Trellis2ModelFiles.ShapeFlow1024File, Path.Combine(dir, Trellis2ModelFiles.ShapeFlow1024File)),
+            StructureFlow = Find(Trellis2ModelFiles.StructureFlowFile, Flow(Trellis2ModelFiles.StructureFlowFile)),
+            ShapeFlow512 = Find(Trellis2ModelFiles.ShapeFlow512File, Flow(Trellis2ModelFiles.ShapeFlow512File)),
+            ShapeFlow1024 = Find(Trellis2ModelFiles.ShapeFlow1024File, Flow(Trellis2ModelFiles.ShapeFlow1024File)),
             Naf = Find(NafFile, RepackedCheckpoint.SiblingOf(Path.Combine(dir, NafFile)), Path.Combine(dir, NafFile)),
             StructureDecoder = Find(
                 Trellis2ModelFiles.StructureDecoderFile,
@@ -81,7 +83,7 @@ public sealed record Pixal3DModelFiles
                 Trellis2ModelFiles.ShapeDecoderFile,
                 [.. Trellis2ModelFiles.ShapeDecoderCandidates(dir), Path.Combine(trellis2, Trellis2ModelFiles.ShapeDecoderFile)]),
             Dino = Find("DINOv3 " + Trellis2ModelFiles.DinoFile, Trellis2ModelFiles.DinoCandidates(dir)),
-            TextureFlow = FirstExisting(Path.Combine(dir, Trellis2ModelFiles.TextureFlow1024File)),
+            TextureFlow = FirstExisting(Flow(Trellis2ModelFiles.TextureFlow1024File)),
             TextureDecoder = FirstExisting(
                 Path.Combine(dir, Trellis2ModelFiles.TextureDecoderFile),
                 Path.Combine(trellis2, Trellis2ModelFiles.TextureDecoderFile),

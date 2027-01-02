@@ -3,6 +3,7 @@ using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Registry;
 using HartsyInference.ModelAssets.PyTorch;
+using HartsyInference.ThreeD.Models.Pixal3D;
 using HartsyInference.ThreeD.Models.TrellisV2;
 
 namespace HartsyInference.Engine.Services;
@@ -60,9 +61,12 @@ public sealed class MeshAssetService : IMeshAssetService
         List<MeshAssetInfo> assets = [];
         List<ModelAsset?> catalog = [];
         List<string?> paths = [];
+        Trellis2FlowPack? pack = id is MeshModelIds.Trellis2 or MeshModelIds.Pixal3D && ModelFolderOf(spec.LocalPath) is string folder
+            ? Trellis2FlowPack.Find(folder, id == MeshModelIds.Pixal3D) : null;
         foreach (ModelAsset asset in entry.Assets)
         {
-            string? path = Locate(asset, id, entry, spec.LocalPath, root);
+            bool packed = pack is not null && Trellis2FlowPack.IsFlow(asset.FileName);
+            string? path = packed ? pack!.PathFor(asset.FileName) : Locate(asset, id, entry, spec.LocalPath, root);
             bool gated = IsGated(asset);
             bool blockedByToken = gated && !token;
             assets.Add(new MeshAssetInfo
@@ -71,7 +75,8 @@ public sealed class MeshAssetService : IMeshAssetService
                 RelativePath = Relative(asset),
                 Required = !IsOptional(asset),
                 Present = path is not null,
-                SizeBytes = path is null ? null : new FileInfo(path).Length,
+                // Several stages can be groups in a single diffusion file. Count its bytes once.
+                SizeBytes = path is null ? null : packed && paths.Contains(path) ? 0 : new FileInfo(path).Length,
                 Gated = gated,
                 Blocker = path is null && blockedByToken ? MeshAssetBlockerKind.Gated : null,
                 Instructions = path is null && blockedByToken ? GatedInstructions(asset.Repo) : null,
@@ -92,16 +97,18 @@ public sealed class MeshAssetService : IMeshAssetService
     internal static bool IsOptional(ModelAsset asset) => asset.Role.Contains("optional", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The path the loader will read <paramref name="asset"/> from, or null: the catalog path, a legacy name, the model folder the caller named, or a folder the loader also searches.</summary>
-    internal static string? Locate(ModelAsset asset, string id, CatalogEntry entry, string? localPath, string root)
+    private static string? Locate(ModelAsset asset, string id, CatalogEntry entry, string? localPath, string root)
     {
         // For the two part models a path the caller names decides, found or not: their loaders read it and never the catalog folder.
         if (localPath is not null && id is MeshModelIds.P3Sam or MeshModelIds.XPart or MeshModelIds.Omni)
             return LoaderPath(asset, id, localPath);
-        // Pixal3D's loader reads NAF (the one URL-fetched file) from the folder it is given and nowhere else, so a path the caller names decides.
-        if (localPath is not null && asset.Url is not null && ModelFolderOf(localPath) is string named)
+        // The flows in a precision variant have the same names as the originals. Never fill gaps from another install.
+        if (id is MeshModelIds.Trellis2 or MeshModelIds.Pixal3D && ModelFolderOf(localPath) is string named)
         {
-            string beside = Path.Combine(named, asset.FileName);
-            return FirstExisting(RepackedCheckpoint.SiblingOf(beside)) ?? FirstExisting(beside);
+            if (asset.TargetSubdir.EndsWith(Trellis2ModelFiles.DinoFolder, StringComparison.OrdinalIgnoreCase))
+                return Trellis2ModelFiles.DinoCandidates(named).FirstOrDefault(File.Exists);
+            if (asset.TargetSubdir.StartsWith("3D/", StringComparison.OrdinalIgnoreCase))
+                return TrellisPath(asset, id, named);
         }
         string? found = ModelDownloader.FindExisting(asset, ignoreCase: false) ?? ModelDownloader.FindExisting(asset, ignoreCase: true) ?? ModelDownloader.FindRepacked(asset);
         if (found is not null)
@@ -121,6 +128,28 @@ public sealed class MeshAssetService : IMeshAssetService
                 return ckpt;
         }
         return Alternative(asset, id, root);
+    }
+
+    /// <summary>Flows and configs belong to the named install. Only the decoders can be shared with another folder.</summary>
+    private static string? TrellisPath(ModelAsset asset, string id, string folder)
+    {
+        string file = Path.Combine(folder, asset.FileName);
+        if (asset.Repack is not null)
+            return FirstExisting(RepackedCheckpoint.Resolve(file));
+        if (File.Exists(file))
+            return file;
+        string? shared = null;
+        if (id == MeshModelIds.Pixal3D && asset.FileName is Trellis2ModelFiles.StructureDecoderFile
+            or Trellis2ModelFiles.ShapeDecoderFile or Trellis2ModelFiles.TextureDecoderFile)
+        {
+            shared = FirstExisting(Path.GetFullPath(Path.Combine(folder, "..", Pixal3DModelFiles.Trellis2Folder, asset.FileName)));
+        }
+        return asset.FileName switch
+        {
+            Trellis2ModelFiles.ShapeDecoderFile => Trellis2ModelFiles.ShapeDecoderCandidates(folder).FirstOrDefault(File.Exists) ?? shared,
+            Trellis2ModelFiles.TextureDecoderFile => shared ?? Trellis2ModelFiles.TextureDecoderCandidates(folder).FirstOrDefault(File.Exists),
+            _ => shared,
+        };
     }
 
     /// <summary>Where the P3-SAM and X-Part loaders read <paramref name="asset"/> from when the caller names a path: P3-SAM takes the checkpoint file or the folder holding it (itself or in <c>p3sam/</c>), X-Part the folder with

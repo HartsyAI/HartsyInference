@@ -1,8 +1,12 @@
 using HartsyInference.Core.Configuration;
+using HartsyInference.Core.Tensors;
 using HartsyInference.Engine.Dispatch;
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Registry;
 using HartsyInference.Engine.Services;
+using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.ThreeD.Models.Pixal3D;
+using HartsyInference.ThreeD.Models.TrellisV2;
 using HartsyInference.ThreeD.Pipelines;
 
 namespace HartsyInference.Engine.Tests.Services;
@@ -75,6 +79,98 @@ public sealed class MeshAssetTests : IDisposable
 
         Assert.NotEmpty(missing);
         Assert.All(missing, asset => Assert.True(MeshAssetService.IsOptional(asset), asset.Role));
+    }
+
+    [Theory]
+    [InlineData(MeshModelIds.Pixal3D)]
+    [InlineData(MeshModelIds.Trellis2)]
+    public void NamedFlowPackUsesItsOwnWeightsAndTheLoadersSharedFiles(string id)
+    {
+        string root = Path.Combine(_root, "other");
+        string folder = Path.Combine(root, "3D", id + "-fp8");
+        CatalogEntry entry = ModelCatalog.Find(id)!;
+        foreach (ModelAsset asset in entry.Assets.Where(a => a.TargetSubdir == $"3D/{id}"))
+        {
+            string file = asset.Repack is null ? asset.FileName : Path.ChangeExtension(asset.FileName, ".safetensors");
+            Place(file switch
+            {
+                Trellis2ModelFiles.ShapeDecoderFile => Path.Combine(root, "TRELLIS2-ShapeVAE", file),
+                Trellis2ModelFiles.StructureDecoderFile when id == MeshModelIds.Pixal3D => Path.Combine(root, "3D", "trellis2", file),
+                _ => Path.Combine(folder, file),
+            });
+        }
+        Place(Path.Combine(_root, "Vision", "BiRefNet-matting", "model.safetensors"));
+        Place(Path.Combine(folder, "model.safetensors"));
+        ModelSpec spec = ModelResolver.Resolve(id, folder, Modality.Mesh);
+        MeshAssetService service = new();
+        Assert.True(MeshAssetService.IsGated(Assert.Single(service.MissingAssets(spec))));
+        Assert.Equal(service.MissingAssets(spec), ModelDownloader.MissingAssets(entry, folder));
+
+        string dino = Path.Combine(root, "Vision", "Dinov3", "model.safetensors");
+        Place(dino);
+        Assert.Equal(dino, id == MeshModelIds.Pixal3D ? Pixal3DModelFiles.Resolve(folder).Dino : Trellis2ModelFiles.Resolve(folder).Dino);
+        Assert.Empty(service.MissingAssets(spec));
+        Assert.Empty(ModelDownloader.MissingAssets(entry, folder));
+        Assert.Empty(ModelDownloader.MissingAssets(entry, Path.Combine(folder, "pipeline.json")));
+    }
+
+    [Theory]
+    [InlineData(MeshModelIds.Pixal3D)]
+    [InlineData(MeshModelIds.Trellis2)]
+    public void OriginalInstallNeverSuppliesAMissingFlowToANamedVariant(string id)
+    {
+        PlaceCatalog(id);
+        ModelSpec original = ModelResolver.Resolve(id.ToUpperInvariant(), null, Modality.Mesh);
+        CatalogEntry entry = original.Catalog!;
+        MeshAssetService service = new();
+        Assert.Empty(service.MissingAssets(original));
+        Assert.Empty(ModelDownloader.MissingAssets(entry));
+
+        string folder = Path.Combine(_root, "3D", id + "-fp8");
+        foreach (ModelAsset asset in entry.Assets.Where(a => a.TargetSubdir == $"3D/{id}" && a.FileName != Trellis2ModelFiles.ShapeFlow512File))
+            Place(Path.Combine(folder, asset.FileName));
+
+        ModelSpec variant = ModelResolver.Resolve(id, folder, Modality.Mesh);
+        Assert.False(service.GetStatus(variant).Complete);
+        Assert.Equal(Trellis2ModelFiles.ShapeFlow512File, Assert.Single(service.MissingAssets(variant)).FileName);
+        Assert.Equal(service.MissingAssets(variant), ModelDownloader.MissingAssets(entry, folder));
+    }
+
+    [Theory]
+    [InlineData(MeshModelIds.Pixal3D)]
+    [InlineData(MeshModelIds.Trellis2)]
+    public async Task PackedDiffusionFileSuppliesTheFlowsOnceAndCannotBorrowMissingGroups(string id)
+    {
+        PlaceCatalog(id);
+        CatalogEntry entry = ModelCatalog.Find(id)!;
+        string folder = Path.Combine(_root, "3D", id + "-fp8");
+        string file = Path.Combine(folder, id + "-fp8.safetensors");
+        foreach (ModelAsset asset in entry.Assets.Where(a => a.TargetSubdir == $"3D/{id}"))
+            Place(Path.Combine(folder, asset.FileName));
+        using Tensor sample = new(new TensorShape(1), DType.F32);
+        Dictionary<string, Tensor> groups = new();
+        foreach (string prefix in new[] { "structure_model.", "img2shape_512.", "img2shape.", "shape2txt." })
+        {
+            groups[prefix + "input_layer.weight"] = sample;
+            groups[prefix + "blocks.0.self_attn.to_qkv.weight"] = sample;
+            groups[prefix + "out_layer.weight"] = sample;
+        }
+        SafeTensorsWriter.Save(file, groups);
+        MeshAssetService service = new();
+        ModelSpec spec = Spec(id, file);
+        MeshInventory inventory = service.GetInventory(spec);
+        Assert.Empty(service.MissingAssets(spec));
+        Assert.Empty(ModelDownloader.MissingAssets(entry, folder));
+        Assert.True(inventory.Paths.Count(path => path == file) >= 3);
+        Assert.Equal(new FileInfo(file).Length, inventory.Status.Assets.Where((_, i) => inventory.Paths[i] == file).Sum(row => row.SizeBytes));
+        ModelPrefetchResult result = await ModelPrefetchService.PrefetchMeshAsync(spec, null,
+            (_, _) => throw new InvalidOperationException("No download expected"), CancellationToken.None);
+        Assert.Equal(Path.Combine(folder, Trellis2ModelFiles.PipelineFile), result.PrimaryPath);
+        Assert.Single(result.Files, path => path == file);
+
+        groups.Remove("img2shape_512.input_layer.weight");
+        SafeTensorsWriter.Save(file, groups);
+        Assert.Equal(Trellis2ModelFiles.ShapeFlow512File, Assert.Single(service.MissingAssets(spec)).FileName);
     }
 
     [Fact]

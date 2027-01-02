@@ -4,6 +4,7 @@ using HartsyInference.Core.IO;
 using HartsyInference.Core.Logging;
 using HartsyInference.Engine.HuggingFace;
 using HartsyInference.Engine.Registry;
+using HartsyInference.Engine.Services;
 using HartsyInference.ModelAssets.PyTorch;
 
 namespace HartsyInference.Engine;
@@ -87,12 +88,20 @@ public static class ModelDownloader
     /// <summary>
     /// The subset of <paramref name="entry"/>'s assets present neither at their catalog path nor, for an entry whose loader reads <see cref="CatalogEntry.LoadsFromFolder"/>, in
     /// <paramref name="checkpointFolder"/> (an existing folder named with <c>--model-path</c>) under the asset's exact file name: such a folder is the install, wherever the catalog would
-    /// have put it. Restore also accepts a transformer file and checks the VAE and positive embedding beside it.
+    /// have put it. TRELLIS.2 and Pixal3D check their named install and shared files as the loader does.
+    /// Restore also accepts a transformer file and checks the VAE and positive embedding beside it.
     /// For folder-based entries the match is by the catalog's file name only (no
     /// <c>.ckpt</c> spelling, no <see cref="ModelAsset.LegacyTargetNames"/>), so a folder of other spellings is still asked about.
     /// </summary>
     public static IReadOnlyList<ModelAsset> MissingAssets(CatalogEntry entry, string? checkpointFolder)
     {
+        if (checkpointFolder is not null && entry.Id is MeshModelIds.Trellis2 or MeshModelIds.Pixal3D)
+        {
+            return new MeshAssetService().MissingAssets(new()
+            {
+                Requested = entry.Id, Modality = entry.Modality, Catalog = entry, LocalPath = checkpointFolder,
+            });
+        }
         if (entry.Modality == Modality.Restore && checkpointFolder is not null && File.Exists(checkpointFolder))
         {
             (string? vae, string? embedding) = SeedVr2Files.FindSidecars(entry, checkpointFolder);

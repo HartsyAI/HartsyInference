@@ -71,18 +71,20 @@ public sealed record Trellis2ModelFiles
         }
 
         static string? FindOptional(params string[] candidates) => candidates.FirstOrDefault(File.Exists);
+        Trellis2FlowPack? pack = Trellis2FlowPack.Find(dir, pixal: false);
+        string Flow(string name) => Trellis2FlowPack.Candidate(pack, dir, name);
 
         Trellis2ModelFiles files = new()
         {
             Pipeline = Find(PipelineFile, Path.Combine(dir, PipelineFile)),
-            StructureFlow = Find(StructureFlowFile, Path.Combine(dir, StructureFlowFile)),
+            StructureFlow = Find(StructureFlowFile, Flow(StructureFlowFile)),
             StructureDecoder = Find(StructureDecoderFile, Path.Combine(dir, StructureDecoderFile)),
-            ShapeFlow512 = Find(ShapeFlow512File, Path.Combine(dir, ShapeFlow512File)),
-            ShapeFlow1024 = Find(ShapeFlow1024File, Path.Combine(dir, ShapeFlow1024File)),
+            ShapeFlow512 = Find(ShapeFlow512File, Flow(ShapeFlow512File)),
+            ShapeFlow1024 = Find(ShapeFlow1024File, Flow(ShapeFlow1024File)),
             ShapeDecoder = Find(ShapeDecoderFile, ShapeDecoderCandidates(dir)),
             Dino = Find("DINOv3 " + DinoFile, DinoCandidates(dir)),
-            TextureFlow512 = FindOptional(Path.Combine(dir, TextureFlow512File)),
-            TextureFlow1024 = FindOptional(Path.Combine(dir, TextureFlow1024File)),
+            TextureFlow512 = FindOptional(Flow(TextureFlow512File)),
+            TextureFlow1024 = FindOptional(Flow(TextureFlow1024File)),
             TextureDecoder = FindOptional(TextureDecoderCandidates(dir)),
         };
         if (missing.Count > 0)

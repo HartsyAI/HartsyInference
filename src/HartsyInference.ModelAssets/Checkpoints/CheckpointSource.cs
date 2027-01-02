@@ -189,13 +189,13 @@ public sealed class CheckpointSource : IDisposable
         }
     }
 
-    private static CheckpointSource OpenSafeTensors(string path, CheckpointOpenOptions options)
+    internal static CheckpointSource OpenSafeTensors(string path, CheckpointOpenOptions options, string? opaqueComplexName = null)
     {
         SafeTensorsLoader loader = new SafeTensorsLoader();
         try
         {
             loader.Load(path);
-            Dictionary<string, Tensor> weights = loader.GetAllTensors();
+            Dictionary<string, Tensor> weights = loader.GetAllTensors(opaqueComplexName);
             List<Tensor> owned = new List<Tensor>();
             Dictionary<string, string> metadata = loader.Metadata is null
                 ? new Dictionary<string, string>(StringComparer.Ordinal)

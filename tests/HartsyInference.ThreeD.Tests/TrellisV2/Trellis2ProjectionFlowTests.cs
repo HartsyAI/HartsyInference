@@ -14,7 +14,7 @@ public sealed class Trellis2ProjectionFlowTests
     private const double Tolerance = 2e-4;
     private const int ProjChannels = 6;
 
-    private const string TinyProjectionSidecar = """
+    internal const string TinyProjectionSidecar = """
         {"name": "ElasticSLatFlowModel", "args": {"resolution": 8, "in_channels": 4, "out_channels": 4, "model_channels": 16,
         "cond_channels": 8, "num_blocks": 2, "num_heads": 2, "mlp_ratio": 2.0, "pe_mode": "rope", "share_mod": true,
         "qk_rms_norm": true, "qk_rms_norm_cross": true, "image_attn_mode": "proj", "proj_in_channels": 6}}
@@ -277,10 +277,11 @@ public sealed class Trellis2ProjectionFlowTests
     }
 
     // Writes the tiny checkpoint's sidecar and a safetensors file holding its F32 tensors plus one extra 8-byte-element tensor.
-    private static string WriteCheckpoint(string directory, Trellis2FlowConfig config, string extraName, string extraDType)
+    internal static string WriteCheckpoint(string directory, Trellis2FlowConfig config, string extraName, string extraDType,
+        string sidecar = TinyProjectionSidecar)
     {
         string path = Path.Combine(directory, "flow.safetensors");
-        File.WriteAllText(Path.ChangeExtension(path, ".json"), TinyProjectionSidecar);
+        File.WriteAllText(Path.ChangeExtension(path, ".json"), sidecar);
         Dictionary<string, Tensor> tensors = Trellis2TestData.RandomWeights(config, 121);
         StringBuilder header = new("{");
         using MemoryStream data = new();

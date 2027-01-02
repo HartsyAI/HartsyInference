@@ -118,6 +118,42 @@ of `naf_release.pth` needs verification. See [architecture](../Research/PIXAL3D_
 
 **Not verified:** the stages around the flows against the Python pipeline (conditioning, the structure and shape decoders and the mesher were not compared as a chain; only the three flows were, above), 1536, quality beyond the three renders (a synthetic mug, an example bust at 1024 and at 1536), the cause of the stall beyond the bisection above, and NATTEN's own border behaviour (only a transcription of it was run). Not implemented: multi-view, MoGe-2 (the field of view is a flag; upstream's default 0.8576 rad is used otherwise), the `paper` branch. NAF's weights licence is not stated by its repository. Seeds: structure, 512 flow and 1024 flow use `seed`, `seed + 1`, `seed + 2` from this repository's generator, not `torch.manual_seed`, so a seed does not reproduce Python's latent.
 
+### Local Pixal3D and TRELLIS.2 flow precision
+
+Use a separate folder per variant with the original pipeline, JSON stage configs,
+decoders and, for Pixal3D, the NAF upsampler. Keep DINOv3 in its usual shared
+location. Point `--model-path` at this folder. The catalog download stays unchanged.
+
+| Model ID | ComfyUI diffusion checkpoint | Optional additional network |
+| --- | --- | --- |
+| `pixal3d` | `pixal3d-bf16.safetensors` or `pixal3d-fp8.safetensors` | |
+| `trellis2` | `trellis2-fp8.safetensors` | `trellis2-fp8-tex512.safetensors` for 512 texture |
+
+```sh
+hartsy 3d subject.png -m pixal3d --model-path /models/3D/pixal3d-fp8 --grid 1024 --texture --texture-size 1024 --steps 12 --seed 40 -o results
+```
+
+For conversion, run `hartsy quantize --model-path <flow.safetensors> --format flow-fp8 -o <output.safetensors>`
+or use `flow-bf16` for each original flow. The output of this command is one complete network.
+It retains the original keys and unmodified tensors outside the block matrices.
+FP8 uses E4M3 with one F32 `.weight_scale` and a Comfy `.comfy_quant` descriptor per matrix.
+BF16 sets the `hartsy.flow_linear_dtype` header to `BF16`. An explicit linear dtype
+overrides file storage. With automatic selection, `numerics.flowF16Weights` affects dense
+matrices and preserves scaled FP8. No VAE, image encoder or NAF conversion is needed by the engine.
+
+To group a diffusion file for ComfyUI, prefix the structure, 512 shape, 1024 shape
+and 1024 texture keys with `structure_model.`, `img2shape_512.`, `img2shape.` and
+`shape2txt.` respectively. Omit the derived `rope_phases` buffer and keep the BF16
+header on the grouped file. The independent 512 texture uses `shape2txt.` with
+`is_512=1`. Stock ComfyUI needs its own VAE and vision layouts, including the
+`naf.` group in the Pixal3D vision checkpoint.
+
+Validate geometry and native PBR together on the same subject, device, settings
+and seed as the original. Inspect both base color and lit renders across front,
+profiles, rear, top and bottom. Compare the eyes, nose, ears, wrists, fingers,
+belt and boot silhouettes at close range. Record runtime, peak VRAM and export
+integrity separately from file size. Successful conversion alone does not establish quality.
+
 ### Textured quality
 
 The 2026-11-14 TRELLIS.2 3060 run used one bust and seed. At 512 the remesh closed

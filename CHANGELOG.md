@@ -3,6 +3,10 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.581
+
+- Convert Pixal3D and TRELLIS.2 flow matrices to BF16 or per-tensor scaled FP8. Load the grouped ComfyUI diffusion checkpoints from an explicit model directory, keeping its own shapes, scales and texture stages together.
+
 ## alpha.580
 
 - Add local CPU image input and reasoning effort controls for Mistral 5 Nano.

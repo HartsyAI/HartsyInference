@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Cryptography;
+using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.BlockScale;
 using HartsyInference.ModelAssets.Checkpoints;
@@ -80,6 +81,33 @@ public sealed class CheckpointQuantizerOutputTests : IDisposable
         OutputPath = output,
         Target = new QuantizationTarget(kind),
     };
+
+    [Theory]
+    [InlineData(QuantizationTargetKind.FlowBf16)]
+    [InlineData(QuantizationTargetKind.FlowFp8)]
+    public void FlowConversionRejectsUnrelatedOrInvalidWeightsBeforeWriting(QuantizationTargetKind format)
+    {
+        string source = WriteSource(null);
+        string output = Path.Combine(_dir, "invalid.safetensors");
+        QuantizationJob job = Job(source, output, format);
+        Assert.Throws<HartsyInferenceException>(() => CheckpointQuantizer.Quantize(job));
+
+        using Tensor matrix = new(new TensorShape(2, 2), DType.F32);
+        matrix.AsSpan<float>().Fill(1f);
+        Dictionary<string, Tensor> weights = new()
+        {
+            ["blocks.0.self_attn.to_qkv.weight"] = matrix,
+            ["blocks.0.mlp.mlp.0.weight"] = matrix,
+            ["blocks.0.mlp.mlp.0.weight_scale"] = matrix,
+        };
+        SafeTensorsWriter.Save(source, weights);
+        Assert.Throws<HartsyInferenceException>(() => CheckpointQuantizer.Quantize(job));
+        weights.Remove("blocks.0.mlp.mlp.0.weight_scale");
+        matrix.AsSpan<float>()[1] = float.NaN;
+        SafeTensorsWriter.Save(source, weights);
+        Assert.Throws<HartsyInferenceException>(() => CheckpointQuantizer.Quantize(job));
+        Assert.False(File.Exists(output));
+    }
 
     [Fact]
     public void DreamLite2GgufPreservesSpatialAndTimeProjections()

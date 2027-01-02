@@ -35,6 +35,12 @@ public enum QuantizationTargetKind
     /// beside its E4M3 block scales (<c>.weight_scale</c>) and an F32 tensor scale (<c>.weight_scale_2</c>), with the
     /// file's <c>_quantization_metadata</c> listing those layers. Every other tensor is stored BF16.</summary>
     Nvfp4,
+
+    /// <summary>Pixal3D or TRELLIS.2 with BF16 transformer matrices and the remaining tensors unchanged.</summary>
+    FlowBf16,
+
+    /// <summary>Pixal3D or TRELLIS.2 with scaled E4M3 transformer matrices and Comfy per-layer descriptors.</summary>
+    FlowFp8,
 }
 
 /// <summary>The output format for a <see cref="QuantizationJob"/>.</summary>
@@ -106,7 +112,21 @@ public static class CheckpointQuantizer
         // Through the container, not SafeTensorsLoader: a fp8_scaled or int8 checkpoint carries its scales in
         // companion tensors, and quantizing the raw values without folding them first produces a file that is
         // wrong by whatever those scales were. Opening this way also lets a GGUF be re-quantized.
-        using CheckpointSource source = CheckpointSource.Open(job.SourcePath);
+        // Pixal3D ships derived complex phases. Preserve those bytes without decoding or folding any scales.
+        using CheckpointSource source = IsFlowTarget(job.Target.Kind)
+            ? CheckpointSource.OpenSafeTensors(job.SourcePath, new() { FoldQuantCompanions = false }, opaqueComplexName: "rope_phases")
+            : CheckpointSource.Open(job.SourcePath);
+        if (IsFlowTarget(job.Target.Kind))
+        {
+            if (!source.Weights.ContainsKey("blocks.0.self_attn.to_qkv.weight")
+                || !source.Weights.ContainsKey("blocks.0.mlp.mlp.0.weight")
+                || source.Weights.Any(pair => pair.Key.EndsWith(".weight_scale", StringComparison.Ordinal)
+                    || pair.Key.EndsWith(".scale_weight", StringComparison.Ordinal)
+                    || pair.Key.EndsWith(ComfyQuantDescriptor.Suffix, StringComparison.Ordinal)
+                    || (pair.Value.DType != DType.F32 && pair.Value.DType != DType.BF16
+                        && pair.Value.DType != DType.F16 && pair.Value.DType != DType.C64)))
+                throw new HartsyInferenceException("Flow conversion requires an unquantized TRELLIS.2 or Pixal3D safetensors flow.");
+        }
         string architecture = job.Architecture ?? "unknown";
         if (architecture == "dreamlite2" && job.Target.Kind == QuantizationTargetKind.Gguf
             && job.Target.Policy is { } policy && policy.BackboneDType.IsQuantized)
@@ -263,6 +283,9 @@ public static class CheckpointQuantizer
             bool linear = key.EndsWith(".weight", StringComparison.Ordinal) && tensor.Shape.Rank == 2 && elements >= (1L << 20);
             total += target.Kind switch
             {
+                QuantizationTargetKind.FlowBf16 or QuantizationTargetKind.FlowFp8 => !IsFlowLinear(key, tensor)
+                    ? Tensor.ComputeByteSize(tensor.Shape, tensor.DType)
+                    : target.Kind == QuantizationTargetKind.FlowBf16 ? elements * 2.0 : elements + 4.0 + FlowDescriptor.Length,
                 // fp8: one byte per weight and a scalar scale; everything else is narrowed to BF16.
                 QuantizationTargetKind.Fp8Scaled => linear ? elements + 4.0 : elements * 2.0,
                 // int8: one byte per weight and one scale per row; everything else is held as F32.
@@ -296,7 +319,51 @@ public static class CheckpointQuantizer
     /// is why passing this check is a necessary condition rather than a guarantee.</para></summary>
     private static long AvailableMemoryBytes() => HostMemoryInfo.AvailableBytes() ?? GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
 
-    /// <summary>Writes the two ComfyUI safetensors shapes. Both quantize only what they can: a weight that is not
+    private static readonly byte[] FlowDescriptor = new ComfyQuantDescriptor { Format = "float8_e4m3fn" }.Serialize();
+
+    private static bool IsFlowTarget(QuantizationTargetKind kind) =>
+        kind is QuantizationTargetKind.FlowBf16 or QuantizationTargetKind.FlowFp8;
+
+    private static bool IsFlowLinear(string key, Tensor tensor) =>
+        tensor.Shape.Rank == 2 && key.StartsWith("blocks.", StringComparison.Ordinal) && key.EndsWith(".weight", StringComparison.Ordinal)
+        && (key.Contains(".self_attn.", StringComparison.Ordinal) || key.Contains(".cross_attn.", StringComparison.Ordinal)
+            || key.Contains(".mlp.", StringComparison.Ordinal));
+
+    private static void WriteFlowMatrix(string key, Tensor input, QuantizationTargetKind kind,
+        Dictionary<string, Tensor> output, List<Tensor> owned)
+    {
+        // The shared scaler mutates its accumulator. CastTo also copies a mapped F32 source.
+        using Tensor scratch = input.CastTo(DType.F32);
+        foreach (float value in scratch.AsReadOnlySpan<float>())
+        {
+            if (!float.IsFinite(value))
+                throw new HartsyInferenceException($"Non-finite value in flow matrix '{key}'.");
+        }
+        if (kind == QuantizationTargetKind.FlowBf16)
+        {
+            Tensor bf16 = scratch.CastTo(DType.BF16);
+            owned.Add(bf16);
+            output.Add(key, bf16);
+            return;
+        }
+
+        Tensor weight = CheckpointConverters.Utils.CheckpointConvertUtils.QuantizeF32ToFp8Scaled(scratch);
+        owned.Add(weight);
+        if (!float.IsFinite(weight.Fp8ScaleFactor) || weight.Fp8ScaleFactor <= 0)
+            throw new HartsyInferenceException($"'{key}' does not have a finite positive FP8 scale.");
+        Tensor scale = new(new TensorShape(1), DType.F32);
+        owned.Add(scale);
+        scale.AsSpan<float>()[0] = weight.Fp8ScaleFactor;
+        Tensor descriptor = new(new TensorShape(FlowDescriptor.Length), DType.U8);
+        owned.Add(descriptor);
+        FlowDescriptor.CopyTo(descriptor.AsSpan<byte>());
+        string layer = key[..^".weight".Length];
+        output.Add(key, weight);
+        output.Add(layer + ".weight_scale", scale);
+        output.Add(layer + ComfyQuantDescriptor.Suffix, descriptor);
+    }
+
+    /// <summary>Writes the ComfyUI safetensors formats. Each quantizes only what it can: a weight that is not
     /// an eligible rank-2 <c>.weight</c>, or is too small to be worth it, is written wide rather than forced — the
     /// same rule the GGUF policy applies, and the reason a quantized file still carries F32 norms and biases.</summary>
     /// <remarks>Streams like <see cref="WriteGguf"/>: each tensor is widened, quantized, and its wide copy freed
@@ -311,6 +378,20 @@ public static class CheckpointQuantizer
         foreach (KeyValuePair<string, Tensor> sourceEntry in source.Weights)
         {
             cancel.ThrowIfCancellationRequested();
+            if (IsFlowTarget(job.Target.Kind))
+            {
+                // Keep the complex RoPE table, conditioning, norms and heads byte-for-byte.
+                if (IsFlowLinear(sourceEntry.Key, sourceEntry.Value))
+                {
+                    WriteFlowMatrix(sourceEntry.Key, sourceEntry.Value, job.Target.Kind, output, owned);
+                    quantized++;
+                }
+                else
+                {
+                    output.Add(sourceEntry.Key, sourceEntry.Value);
+                }
+                continue;
+            }
             // `scratch` holds only what MaterializeF32 CREATED — empty when the tensor was already F32, in which
             // case `wide` is the container's mmap view and freeing it would pull the mapping out from under us.
             List<Tensor> scratch = new(1);
@@ -412,6 +493,14 @@ public static class CheckpointQuantizer
             // The digest describes the payload being written, not the source's, so it is recomputed over the same tensors.
             metadata[ArtifactMetadata.HashKey] = "0x" + SafeTensorsWriter.ComputeTensorDataSha256(output);
         }
+        if (IsFlowTarget(job.Target.Kind))
+        {
+            if (quantized == 0)
+                throw new HartsyInferenceException("The checkpoint has no eligible flow matrices.");
+            metadata.Remove("hartsy.flow_linear_dtype");
+            if (job.Target.Kind == QuantizationTargetKind.FlowBf16)
+                metadata["hartsy.flow_linear_dtype"] = "BF16";
+        }
         if (nvfp4Layers.Count > 0)
         {
             metadata["_quantization_metadata"] = Nvfp4Codec.QuantizationMetadata(nvfp4Layers);
@@ -481,6 +570,8 @@ public static class CheckpointQuantizer
         QuantizationTargetKind.Gguf => target.Preset ?? target.Policy!.BackboneDType.Name,
         QuantizationTargetKind.Fp8Scaled => "fp8-scaled",
         QuantizationTargetKind.Int8ConvRot => "int8-convrot",
+        QuantizationTargetKind.FlowBf16 => "flow-bf16",
+        QuantizationTargetKind.FlowFp8 => "flow-fp8",
         _ => "nvfp4",
     };
 
@@ -500,7 +591,7 @@ public static class CheckpointQuantizer
 
     /// <summary>Whether a parenthetical in a title is a precision or quant label rather than part of the name.</summary>
     private static bool IsPrecisionLabel(string label) =>
-        label is "bf16" or "fp16" or "fp32" or "mixed" or "fp8-scaled" or "int8-convrot" or "nvfp4" || GgufPresetLabel.IsMatch(label);
+        label is "bf16" or "fp16" or "fp32" or "mixed" or "fp8-scaled" or "int8-convrot" or "nvfp4" or "flow-bf16" or "flow-fp8" || GgufPresetLabel.IsMatch(label);
 
     /// <summary>The source's identity for a quantized copy, so SwarmUI still classifies it under the same class and keeps
     /// its license flag. Only a safetensors source carries one: a GGUF's own keys describe its container. The payload

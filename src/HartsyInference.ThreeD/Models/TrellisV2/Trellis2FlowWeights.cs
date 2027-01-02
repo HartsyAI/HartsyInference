@@ -1,16 +1,20 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using HartsyInference.Core.Configuration;
 using HartsyInference.Core.Exceptions;
 using HartsyInference.Core.Tensors;
 using HartsyInference.ModelAssets.PyTorch;
+using HartsyInference.ModelAssets.Quant;
 using HartsyInference.ModelAssets.SafeTensors;
 
 namespace HartsyInference.ThreeD.Models.TrellisV2;
 
-/// <summary>The F32 weights of one TRELLIS.2 or Pixal3D flow checkpoint, checked against its <see cref="Trellis2FlowConfig"/>.
-/// TRELLIS.2 tensors are BF16 and Pixal3D's F32; each is widened once at load, which is exact. Owns the safetensors mapping and
-/// every widened copy.</summary>
+/// <summary>The weights of one TRELLIS.2 or Pixal3D flow checkpoint, checked against its <see cref="Trellis2FlowConfig"/>.
+/// Owns the safetensors mapping, views and casts.</summary>
 public sealed class Trellis2FlowWeights : IDisposable
 {
+    private const string LinearDTypeKey = "hartsy.flow_linear_dtype";
+
     /// <summary>The dense flow's complex RoPE buffer that upstream saves with the weights; <see cref="Trellis2RopeTable"/> rebuilds it.</summary>
     private const string RopePhasesKey = "rope_phases";
 
@@ -28,15 +32,16 @@ public sealed class Trellis2FlowWeights : IDisposable
 
     public Trellis2FlowConfig Config { get; }
 
-    /// <summary>The tensors by upstream checkpoint key, all F32.</summary>
+    /// <summary>The tensors by upstream checkpoint key. Quantization companions are bound to their weights.</summary>
     public IReadOnlyDictionary<string, Tensor> Tensors { get; }
 
-    /// <summary>Opens <paramref name="safetensorsPath"/> with the architecture in its <c>.json</c> sidecar and checks every tensor.</summary>
+    /// <summary>Opens a flow with its adjacent <c>.json</c> config, or the config itself to select one group in a ComfyUI pack.</summary>
     /// <exception cref="FileNotFoundException">The checkpoint or its sidecar is missing.</exception>
     /// <exception cref="HartsyInferenceException">A tensor is missing, mis-shaped, or not in the architecture.</exception>
-    /// <param name="linearDType">What the transformer blocks' linear weights (the 1.3 B parameters) are held as: F32 (exact widening of the checkpoint),
-    /// F16 or BF16 (half the memory; the GEMM then runs in 16 bits with F32 accumulation). Null follows <see cref="EngineKnobs.FlowF16Weights"/>:
-    /// F16 when set, otherwise F32. Norm gains, biases, modulation and the small embedder and output layers stay F32.</param>
+    /// <param name="linearDType">Explicit F32, F16 or BF16 casts all block matrices, including scaled FP8.
+    /// Null retains scaled FP8 and selects F16 for other matrices when <see cref="EngineKnobs.FlowF16Weights"/> is enabled,
+    /// otherwise BF16 for checkpoints marked <c>hartsy.flow_linear_dtype=BF16</c> or F32 by default.
+    /// Norm gains, biases, modulation and the small embedder and output layers stay F32.</param>
     public static Trellis2FlowWeights Load(string safetensorsPath, DType? linearDType = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(safetensorsPath);
@@ -46,13 +51,21 @@ public sealed class Trellis2FlowWeights : IDisposable
         if (!File.Exists(sidecar))
             throw new FileNotFoundException($"TRELLIS.2 flow config not found beside the checkpoint: '{sidecar}'.", sidecar);
         Trellis2FlowConfig config = Trellis2FlowConfig.FromJson(File.ReadAllText(sidecar));
+        string prefix = string.Empty;
+        if (Path.GetExtension(safetensorsPath).Equals(".json", StringComparison.OrdinalIgnoreCase))
+            (safetensorsPath, prefix) = Trellis2FlowPack.Source(sidecar, config.HasProjection);
 
         SafeTensorsLoader loader = new();
         List<Tensor> owned = [];
         try
         {
             loader.Load(safetensorsPath);
-            return FromTensors(config, ReadTensors(loader), [loader], owned, linearDType ?? (EngineKnobs.FlowF16Weights.Value ? DType.F16 : DType.F32));
+            string? hint = loader.Metadata?.GetValueOrDefault(LinearDTypeKey);
+            if (hint is not (null or "BF16"))
+                throw new HartsyInferenceException($"TRELLIS.2 flow has unsupported {LinearDTypeKey}='{hint}'.");
+            bool bf16 = hint == "BF16";
+            DType target = linearDType ?? (EngineKnobs.FlowF16Weights.Value ? DType.F16 : bf16 ? DType.BF16 : DType.F32);
+            return FromTensors(config, ReadTensors(loader, prefix), [loader], owned, target, keepFp8: linearDType is null, requireBf16: bf16);
         }
         catch
         {
@@ -153,15 +166,28 @@ public sealed class Trellis2FlowWeights : IDisposable
     private static bool RopePhasesShapeMatches(Trellis2FlowConfig config, TensorShape shape)
         => shape.Rank == 3 && shape[0] == config.DenseTokens && shape[1] == config.HeadDim / 2 && shape[2] == 2;
 
-    /// <summary>Checks and widens already-loaded <paramref name="tensors"/>; <paramref name="loaders"/> are released with the result.</summary>
+    /// <summary>Checks already-loaded <paramref name="tensors"/>. Keeps scaled FP8 unless an explicit cast is requested.
+    /// <paramref name="loaders"/> are released with the result.</summary>
     public static Trellis2FlowWeights FromTensors(
         Trellis2FlowConfig config, IReadOnlyDictionary<string, Tensor> tensors, IEnumerable<IDisposable>? loaders = null,
         DType? linearDType = null)
-        => FromTensors(config, tensors, [.. loaders ?? []], [], linearDType ?? DType.F32);
+    {
+        List<Tensor> owned = [];
+        try
+        {
+            return FromTensors(config, tensors, [.. loaders ?? []], owned, linearDType ?? DType.F32, keepFp8: linearDType is null);
+        }
+        catch
+        {
+            foreach (Tensor t in owned)
+                t.Dispose();
+            throw;
+        }
+    }
 
     private static Trellis2FlowWeights FromTensors(
         Trellis2FlowConfig config, IReadOnlyDictionary<string, Tensor> tensors, List<IDisposable> loaders, List<Tensor> owned,
-        DType linearDType)
+        DType linearDType, bool keepFp8 = false, bool requireBf16 = false)
     {
         if (linearDType != DType.F32 && linearDType != DType.F16 && linearDType != DType.BF16)
             throw new ArgumentOutOfRangeException(nameof(linearDType), linearDType, "Flow linear weights are held as F32, F16 or BF16.");
@@ -169,30 +195,92 @@ public sealed class Trellis2FlowWeights : IDisposable
         ArgumentNullException.ThrowIfNull(tensors);
         IReadOnlyList<ShapeVaeKeyMap.TensorSpec> specs = Trellis2FlowKeyMap.Specs(config);
         HashSet<string> expected = new(specs.Select(s => s.CheckpointKey), StringComparer.Ordinal);
+        Dictionary<string, Tensor>? scaled = null;
+        foreach (ShapeVaeKeyMap.TensorSpec spec in specs)
+        {
+            string key = spec.CheckpointKey;
+            if (!tensors.TryGetValue(key, out Tensor? weight))
+                continue;
+            bool linear = IsBlockLinear(key, spec.Shape.Length);
+            if (requireBf16 && linear && weight.DType != DType.BF16)
+                throw new HartsyInferenceException($"TRELLIS.2 flow declares {LinearDTypeKey}=BF16 but '{key}' is {weight.DType}.");
+            if (weight.DType == DType.F32 || weight.DType == DType.F16 || weight.DType == DType.BF16)
+                continue;
+            if (!linear || weight.DType != DType.F8E4M3)
+                throw new HartsyInferenceException($"TRELLIS.2 flow only supports scaled E4M3 block matrices, got {weight.DType} at '{key}'.");
+            scaled ??= new Dictionary<string, Tensor>(tensors, StringComparer.Ordinal);
+            Tensor view = BindScaledWeight(key, weight, tensors, expected);
+            owned.Add(view);
+            scaled[key] = view;
+        }
+
         foreach (string key in tensors.Keys)
         {
             if (!expected.Contains(key))
                 throw new HartsyInferenceException($"TRELLIS.2 flow checkpoint holds '{key}', which the architecture does not use.");
         }
 
-        Dictionary<string, Tensor> resolved = ShapeVaeWeights.Resolve(specs, tensors, owned, "TRELLIS.2 flow", linearDType, IsBlockLinear);
+        DType StorageDType(string key, Tensor t) => !IsBlockLinear(key, t.Shape.Rank) ? DType.F32
+            : keepFp8 && t.DType.IsFp8 ? t.DType : linearDType;
+        Dictionary<string, Tensor> resolved = ShapeVaeWeights.Resolve(specs, scaled ?? tensors, owned, "TRELLIS.2 flow", StorageDType);
         return new Trellis2FlowWeights(config, resolved, loaders, owned);
     }
 
-    // The transformer blocks' linear weights: the matrices, not the rank-1 norm gains.
-    private static bool IsBlockLinear(string key, Tensor t) => IsBlockLinear(key, t.Shape.Rank);
+    private static Tensor BindScaledWeight(string key, Tensor weight, IReadOnlyDictionary<string, Tensor> tensors, HashSet<string> expected)
+    {
+        string scaleKey = key + "_scale";
+        string quantKey = key[..^".weight".Length] + ComfyQuantDescriptor.Suffix;
+        if (!tensors.TryGetValue(scaleKey, out Tensor? scale) || scale.DType != DType.F32 || scale.Shape.Rank > 1 || scale.ElementCount != 1)
+            throw new HartsyInferenceException($"TRELLIS.2 flow needs one F32 scalar at '{scaleKey}'.");
+        float factor = scale.AsReadOnlySpan<float>()[0];
+        if (!float.IsFinite(factor) || factor <= 0)
+            throw new HartsyInferenceException($"TRELLIS.2 flow '{scaleKey}' must be positive and finite.");
 
+        if (!tensors.TryGetValue(quantKey, out Tensor? blob) || ReadDescriptor(blob) is not { Format: "float8_e4m3fn" } descriptor)
+            throw new HartsyInferenceException($"TRELLIS.2 flow requires a per-tensor float8_e4m3fn descriptor at '{quantKey}'.");
+        expected.Add(scaleKey);
+        expected.Add(quantKey);
+        // A zero-copy view leaves the caller's borrowed tensor and any other usage of its bytes alone.
+        Tensor view = weight.Reshape(weight.Shape);
+        view.Fp8ScaleFactor = factor;
+        view.SkipNativeFp8Gemm |= descriptor.FullPrecisionMatMul;
+        return view;
+    }
+
+    private static ComfyQuantDescriptor? ReadDescriptor(Tensor blob)
+    {
+        if (blob.DType != DType.U8 || blob.Shape.Rank != 1 || blob.ElementCount is <= 0 or > 4096)
+            return null;
+        try
+        {
+            // Reject unimplemented layouts and malformed flags instead of silently treating them as tensorwise FP8.
+            if (JsonNode.Parse(blob.AsReadOnlySpan<byte>()) is not JsonObject root ||
+                root.Any(p => p.Key != "format" && (p.Key != "full_precision_matrix_mult" ||
+                    p.Value?.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False))))
+                return null;
+            return ComfyQuantDescriptor.TryParse(root);
+        }
+        catch (Exception e) when (e is JsonException or ArgumentException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    // The transformer blocks' linear weights: the matrices, not the rank-1 norm gains.
     private static bool IsBlockLinear(string key, int rank) =>
         key.StartsWith("blocks.", StringComparison.Ordinal) && key.EndsWith(".weight", StringComparison.Ordinal) && rank == 2;
 
-    private static Dictionary<string, Tensor> ReadTensors(SafeTensorsLoader loader)
+    private static Dictionary<string, Tensor> ReadTensors(SafeTensorsLoader loader, string prefix)
     {
         Dictionary<string, Tensor> tensors = new(loader.Descriptors.Count);
         foreach (KeyValuePair<string, SafeTensorDescriptor> entry in loader.Descriptors)
         {
-            if (entry.Key == RopePhasesKey && entry.Value.DType.IsComplex)
+            if (!entry.Key.StartsWith(prefix, StringComparison.Ordinal))
                 continue;
-            tensors[entry.Key] = loader.GetTensor(entry.Key);
+            string key = entry.Key[prefix.Length..];
+            if (key == RopePhasesKey && entry.Value.DType.IsComplex)
+                continue;
+            tensors[key] = loader.GetTensor(entry.Key);
         }
 
         return tensors;

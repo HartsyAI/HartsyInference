@@ -23,7 +23,7 @@ public sealed class QuantizeCommand : Command<QuantizeCommand.Settings>
 
         /// <summary>File to write.</summary>
         [CommandOption("-o|--out")]
-        [Description("Output .gguf path.")]
+        [Description("Output .gguf or .safetensors path.")]
         public string Out { get; init; } = "";
 
         /// <summary>Precision preset; GGUF targets only.</summary>
@@ -33,7 +33,7 @@ public sealed class QuantizeCommand : Command<QuantizeCommand.Settings>
 
         /// <summary>Output container and scheme.</summary>
         [CommandOption("--format")]
-        [Description("Output format: gguf, fp8-scaled, int8-convrot or nvfp4.")]
+        [Description("Output format: gguf, fp8-scaled, int8-convrot, nvfp4, flow-bf16 or flow-fp8 (TRELLIS.2 and Pixal3D).")]
         public string Format { get; init; } = "gguf";
 
         /// <summary>Value for the output's <c>general.architecture</c>, which is how a reader picks a key mapper.</summary>
@@ -54,6 +54,8 @@ public sealed class QuantizeCommand : Command<QuantizeCommand.Settings>
         ["fp8-scaled"] = QuantizationTargetKind.Fp8Scaled,
         ["int8-convrot"] = QuantizationTargetKind.Int8ConvRot,
         ["nvfp4"] = QuantizationTargetKind.Nvfp4,
+        ["flow-bf16"] = QuantizationTargetKind.FlowBf16,
+        ["flow-fp8"] = QuantizationTargetKind.FlowFp8,
     };
 
     /// <summary>Named presets, matched case-insensitively so <c>q4_k_m</c> works as well as <c>Q4_K_M</c>.</summary>

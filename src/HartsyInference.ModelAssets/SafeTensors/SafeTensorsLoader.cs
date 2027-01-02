@@ -105,7 +105,7 @@ public sealed class SafeTensorsLoader : IDisposable
         }
     }
 
-    private unsafe Tensor BorrowTensor(string name)
+    private unsafe Tensor BorrowTensor(string name, string? opaqueComplexName = null)
     {
         if (_handle is null)
             throw new InvalidOperationException("No safetensors file loaded. Call Load() first.");
@@ -113,7 +113,8 @@ public sealed class SafeTensorsLoader : IDisposable
         if (!Descriptors.TryGetValue(name, out SafeTensorDescriptor? descriptor))
             throw new KeyNotFoundException($"Tensor '{name}' not found in safetensors file '{FilePath}'.");
 
-        SafeTensorDTypes.ThrowIfNotMaterialisable(descriptor.DType, name, FilePath);
+        if (name != opaqueComplexName || !descriptor.DType.IsComplex)
+            SafeTensorDTypes.ThrowIfNotMaterialisable(descriptor.DType, name, FilePath);
         void* dataPtr = _handle.PointerAt(descriptor.DataOffset);
         Tensor tensor = new Tensor(dataPtr, descriptor.Shape, descriptor.DType);
         // Root the mmap so the borrowed pointer can't dangle if the caller keeps the tensor but drops the loader
@@ -125,7 +126,10 @@ public sealed class SafeTensorsLoader : IDisposable
     }
 
     /// <summary>Returns all tensors. Finish using these borrowed tensors before reloading or disposing the loader.</summary>
-    public Dictionary<string, Tensor> GetAllTensors()
+    public Dictionary<string, Tensor> GetAllTensors() => GetAllTensors(opaqueComplexName: null);
+
+    /// <summary>A converter can preserve a named complex buffer byte for byte. It must never compute on it.</summary>
+    internal Dictionary<string, Tensor> GetAllTensors(string? opaqueComplexName)
     {
         lock (_gate)
         {
@@ -133,7 +137,7 @@ public sealed class SafeTensorsLoader : IDisposable
             Dictionary<string, Tensor> tensors = new(Descriptors.Count);
             foreach (string name in Descriptors.Keys)
             {
-                tensors[name] = BorrowTensor(name);
+                tensors[name] = BorrowTensor(name, opaqueComplexName);
             }
             return tensors;
         }

@@ -13,8 +13,7 @@ internal static class ShapeVaeWeights
         IReadOnlyDictionary<string, Tensor> weights,
         List<Tensor> owned,
         string owner = "Shape VAE",
-        DType? narrowDType = null,
-        Func<string, Tensor, bool>? narrow = null)
+        Func<string, Tensor, DType>? storageDType = null)
     {
         ArgumentNullException.ThrowIfNull(weights);
         Dictionary<string, Tensor> resolved = new(specs.Count);
@@ -25,10 +24,9 @@ internal static class ShapeVaeWeights
             if (!HasShape(t, spec.Shape))
                 throw new HartsyInferenceException(
                     $"{owner} tensor '{spec.CheckpointKey}' is {ShapeText(t.Shape)}, expected {ShapeText(spec.Shape)}.");
-            // The tensors a caller opts into narrowing go straight to the narrow type: from BF16 or F32 in one pass, never through an F32 copy.
-            Tensor f = narrow is not null && narrowDType is { } target && target != DType.F32 && narrow(spec.CheckpointKey, t)
-                ? (t.DType == target ? t : t.CastTo(target))
-                : TensorCasts.EnsureF32(t);
+            // Keep matching mapped weights borrowed. Otherwise convert directly to the selected type in one pass.
+            DType target = storageDType?.Invoke(spec.CheckpointKey, t) ?? DType.F32;
+            Tensor f = t.DType == target ? t : t.CastTo(target);
             if (!ReferenceEquals(f, t)) owned.Add(f);
             resolved[spec.CheckpointKey] = f;
         }
