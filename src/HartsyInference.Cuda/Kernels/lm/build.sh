@@ -9,6 +9,7 @@ KERNELS=(
     "lm_embed_gather"
     "flash_attn_f32"
     "flash_attn_f32_split"
+    "relative_prefill_f32"
     "flash_attn_causal_f16"
     "flash_attn_decode_gqa"
     "flash_attn_decode_gqa_paged"
@@ -52,6 +53,7 @@ KERNELS=(
 SM80_ONLY=("flash_attn_causal_f16" "flash_attn_paged_prefill_f16" "ssm_channel_decay_prefill_f32" "mxfp4_linear_f32")
 # Shipped as CUDA 13.0.88 nvcc output, which the decode timings were taken on; nvrtc emits different PTX for these.
 NVCC_BUILT=(
+    "relative_prefill_f32"
     "lm_f32"
     "flash_attn_causal_f16"
     "flash_attn_decode_gqa"

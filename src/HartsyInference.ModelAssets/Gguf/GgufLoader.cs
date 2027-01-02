@@ -358,7 +358,7 @@ public sealed class GgufLoader : IDisposable
         ulong relativeOffset = *(ulong*)(ptr + offset);
         offset += 8;
 
-        DType dtype = MapGgufType(ggufType);
+        DType dtype = MapGgufType(ggufType, name);
         TensorShape shape = new TensorShape(dims.AsSpan());
 
         GgufTensorDescriptor desc = new GgufTensorDescriptor
@@ -390,7 +390,7 @@ public sealed class GgufLoader : IDisposable
     /// <summary>Maps GGUF/ggml tensor type IDs to <see cref="DType"/>. IDs follow `enum ggml_type` in ggml.h. Variants like Q4_K_S/M/L share the same block layout (id=12) — the per-tensor mix policy is encoded in the file metadata, not the type ID.
     ///
     /// <para>Note: <see cref="DType"/> registration ≠ codec availability. A type ID can be mapped here while the corresponding codec in <see cref="Codecs.GgufCodecRegistry"/> is still pending. Caller will get an explicit "no codec registered" error from the registry rather than a silent corruption.</para></summary>
-    private static DType MapGgufType(uint ggufType) => ggufType switch
+    private static DType MapGgufType(uint ggufType, string name) => ggufType switch
     {
         0 => DType.F32,
         1 => DType.F16,
@@ -422,6 +422,9 @@ public sealed class GgufLoader : IDisposable
         40 => DType.NVFP4,
         41 => DType.Q1_0,
         42 => DType.Q2_0,
+        // Keep MXFP8 bank values paired with their E8M0 grid. Other loaders cannot treat scaled FP8 as plain floats.
+        43 when name.EndsWith("_exps.weight", StringComparison.Ordinal) => DType.F8E4M3,
+        24 when name.EndsWith("_exps.mx_scale", StringComparison.Ordinal) => DType.I8,
         _ => throw new HartsyInference.Core.Exceptions.HartsyInferenceException($"Unsupported GGUF tensor type: {ggufType}. See ggml.h enum ggml_type."),
     };
 

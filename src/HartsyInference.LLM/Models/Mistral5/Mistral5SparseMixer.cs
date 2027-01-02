@@ -2,6 +2,7 @@ using System.Globalization;
 using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Attention;
 using HartsyInference.Core.Backends.Latent;
+using HartsyInference.Core.Numerics;
 using HartsyInference.Core.Tensors;
 
 namespace HartsyInference.LLM.Models.Mistral5;
@@ -22,20 +23,23 @@ public sealed class Mistral5SparseMixer : IDisposable
 
     /// <summary>Loads one indexed sparse-attention block and allocates bounded caches for one sequence.</summary>
     public Mistral5SparseMixer(IBackend backend, Mistral5Checkpoint checkpoint, int blockIndex, int capacity)
+        : this(backend, checkpoint, GetTargetPrefix(checkpoint, blockIndex), checkpoint.Config, capacity, useBf16Cache: false)
+    {
+    }
+
+    /// <summary>Loads indexed attention under an explicit layer namespace with independent K/V cache storage.</summary>
+    internal Mistral5SparseMixer(IBackend backend, Mistral5Checkpoint checkpoint, string prefix, Mistral5Config config,
+        int capacity, bool useBf16Cache)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        ArgumentNullException.ThrowIfNull(checkpoint);
         if (backend.Device != DeviceKind.Cpu)
             throw new NotSupportedException("The Mistral 5 sparse reference currently requires a CPU backend.");
         _backend = backend;
-        _config = checkpoint.Config;
-        ArgumentOutOfRangeException.ThrowIfNegative(blockIndex);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(blockIndex, _config.Blocks.Count);
+        _config = config;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(capacity, _config.ContextLength);
-        Mistral5Block block = _config.Blocks[blockIndex];
-        if (!block.HasIndexer || block.UsesDeltaProduct)
-            throw new ArgumentException("The selected block does not have a sparse attention indexer.", nameof(blockIndex));
+        if (useBf16Cache && _config.KeyValueUsesFp8)
+            throw new ArgumentException("Mistral 5 attention cannot use both BF16 and FP8 K/V storage.", nameof(useBf16Cache));
         if (_config.IndexUsesFp8 && _config.IndexHeadSize % 128 != 0)
             throw new InvalidDataException("Mistral 5 indexer FP8 requires one scale per 128 elements.");
 
@@ -46,7 +50,7 @@ public sealed class Mistral5SparseMixer : IDisposable
         int model = _config.HiddenSize, head = _config.AttentionHeadSize;
         int qColumns = checked(_config.AttentionHeads * head), kvColumns = checked(_config.KvHeads * head);
         int ih = _config.IndexHeads, id = _config.IndexHeadSize;
-        string p = string.Create(CultureInfo.InvariantCulture, $"layers.{block.MixerSlot}.attention.");
+        string p = prefix + "attention.";
         try
         {
             _q = Own(Mistral5Projection.Load(checkpoint, p + "wq", qColumns, model));
@@ -66,8 +70,9 @@ public sealed class Mistral5SparseMixer : IDisposable
             }
             else
             {
-                _keyCache = Own(new Tensor(new TensorShape(capacity, kvColumns), DType.F32));
-                _valueCache = Own(new Tensor(new TensorShape(capacity, kvColumns), DType.F32));
+                DType type = useBf16Cache ? DType.BF16 : DType.F32;
+                _keyCache = Own(new Tensor(new TensorShape(capacity, kvColumns), type));
+                _valueCache = Own(new Tensor(_keyCache.Shape, type));
                 _ = _keyCache.AsRef();
                 _ = _valueCache.AsRef();
             }
@@ -82,10 +87,15 @@ public sealed class Mistral5SparseMixer : IDisposable
     }
 
     /// <summary>Starts a new sequence without touching unused cache rows.</summary>
-    public void Reset()
+    public void Reset() => Rewind(0);
+
+    /// <summary>Discards an appended sparse tail by moving its visibility limit.</summary>
+    internal void Rewind(int position)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        _position = 0;
+        ArgumentOutOfRangeException.ThrowIfNegative(position);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(position, _position);
+        _position = position;
     }
 
     /// <summary>Projects normalized input [tokens, hidden], returns the attention update, and appends to the caches.</summary>
@@ -130,6 +140,18 @@ public sealed class Mistral5SparseMixer : IDisposable
         _position += tokens;
     }
 
+    private static string GetTargetPrefix(Mistral5Checkpoint checkpoint, int blockIndex)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        Mistral5Config config = checkpoint.Config;
+        ArgumentOutOfRangeException.ThrowIfNegative(blockIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(blockIndex, config.Blocks.Count);
+        Mistral5Block block = config.Blocks[blockIndex];
+        if (!block.HasIndexer || block.UsesDeltaProduct)
+            throw new ArgumentException("The selected block does not have a sparse attention indexer.", nameof(blockIndex));
+        return string.Create(CultureInfo.InvariantCulture, $"layers.{block.MixerSlot}.");
+    }
+
     private void AttendRow(Tensor output, Tensor query, Tensor indexedQuery, Tensor headWeights, int keyCount)
     {
         int kvHeads = _config.KvHeads, dim = _config.AttentionHeadSize, top = Math.Min(_config.IndexTopK, keyCount);
@@ -167,11 +189,20 @@ public sealed class Mistral5SparseMixer : IDisposable
     private void AppendKeyValues(Tensor input, int tokens, int columns)
     {
         TensorShape shape = new(tokens, columns);
-        using Tensor keys = _fp8Cache is null ? _keyCache!.SliceRows(_position, tokens) : new(shape, DType.F32);
-        using Tensor values = _fp8Cache is null ? _valueCache!.SliceRows(_position, tokens) : new(shape, DType.F32);
+        bool direct = _keyCache?.DType == DType.F32;
+        using Tensor keys = direct ? _keyCache!.SliceRows(_position, tokens) : new(shape, DType.F32);
+        using Tensor values = direct ? _valueCache!.SliceRows(_position, tokens) : new(shape, DType.F32);
         _k.Forward(_backend, keys, input);
         _v.Forward(_backend, values, input);
-        _fp8Cache?.Append(_position, keys, values);
+        if (_fp8Cache is not null)
+            _fp8Cache.Append(_position, keys, values);
+        else if (!direct)
+        {
+            using Tensor keyRows = _keyCache!.SliceRows(_position, tokens);
+            using Tensor valueRows = _valueCache!.SliceRows(_position, tokens);
+            StoreBf16Rows(keyRows, keys);
+            StoreBf16Rows(valueRows, values);
+        }
     }
 
     private void GatherKeyValues(Tensor keys, Tensor values, Tensor? indices, int keyCount)
@@ -189,9 +220,30 @@ public sealed class Mistral5SparseMixer : IDisposable
         {
             using Tensor keyPrefix = _keyCache!.SliceRows(0, keyCount);
             using Tensor valuePrefix = _valueCache!.SliceRows(0, keyCount);
-            _backend.CopyTo(keys, keyPrefix);
-            _backend.CopyTo(values, valuePrefix);
+            CopyCacheRows(keys, keyPrefix);
+            CopyCacheRows(values, valuePrefix);
         }
+    }
+
+    private static void StoreBf16Rows(Tensor destination, Tensor source)
+    {
+        ReadOnlySpan<float> input = source.AsReadOnlySpan<float>();
+        Span<ushort> output = destination.AsSpan<ushort>();
+        for (int i = 0; i < input.Length; i++)
+            output[i] = BFloat16Bits.FromFloat(input[i]);
+    }
+
+    private void CopyCacheRows(Tensor destination, Tensor source)
+    {
+        if (source.DType == DType.F32)
+        {
+            _backend.CopyTo(destination, source);
+            return;
+        }
+        ReadOnlySpan<ushort> input = source.AsReadOnlySpan<ushort>();
+        Span<float> output = destination.AsSpan<float>();
+        for (int i = 0; i < input.Length; i++)
+            output[i] = BFloat16Bits.ToFloat(input[i]);
     }
 
     private static void RoundTripIndexer(Span<float> values)

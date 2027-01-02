@@ -11,7 +11,7 @@ public sealed class Mistral5ShortcutMoe : IDisposable
     private readonly IBackend _backend;
     private readonly Mistral5Checkpoint _checkpoint;
     private readonly Mistral5Config _config;
-    private readonly int _block;
+    private readonly string _prefix;
     private readonly List<IDisposable> _owned = [];
     private readonly Mistral5Projection _gate, _latentDown, _latentUp, _sharedUp, _sharedDown;
     private readonly Tensor _bias, _latentNorm;
@@ -19,32 +19,31 @@ public sealed class Mistral5ShortcutMoe : IDisposable
 
     /// <summary>Loads a shortcut MoE. The caller must retain the checkpoint for selected expert lookups.</summary>
     public Mistral5ShortcutMoe(IBackend backend, Mistral5Checkpoint checkpoint, int blockIndex)
+        : this(backend, checkpoint, GetTargetPrefix(checkpoint, blockIndex), checkpoint.Config)
+    {
+    }
+
+    /// <summary>Loads the routed and shared experts from an explicit layer namespace.</summary>
+    internal Mistral5ShortcutMoe(IBackend backend, Mistral5Checkpoint checkpoint, string prefix, Mistral5Config config)
     {
         ArgumentNullException.ThrowIfNull(backend);
-        ArgumentNullException.ThrowIfNull(checkpoint);
         if (backend.Device != DeviceKind.Cpu)
             throw new NotSupportedException("The Mistral 5 shortcut MoE reference currently requires a CPU backend.");
         _backend = backend;
         _checkpoint = checkpoint;
-        _config = checkpoint.Config;
-        ArgumentOutOfRangeException.ThrowIfNegative(blockIndex);
-        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(blockIndex, _config.Blocks.Count);
-        Mistral5Block block = _config.Blocks[blockIndex];
-        if (!block.UsesExperts)
-            throw new ArgumentException("The selected block does not have a shortcut MoE.", nameof(blockIndex));
-        _block = blockIndex;
+        _config = config;
+        _prefix = prefix;
 
-        string p = string.Create(CultureInfo.InvariantCulture, $"layers.{block.MixerSlot}.");
         int dim = _config.HiddenSize, latent = _config.ExpertLatentSize, expert = _config.ExpertIntermediateSize;
         try
         {
-            _gate = Own(Mistral5Projection.Load(checkpoint, p + "gate", _config.Experts, dim));
-            _latentDown = Own(Mistral5Projection.Load(checkpoint, p + "routed_expert_down_proj", latent, dim));
-            _latentUp = Own(Mistral5Projection.Load(checkpoint, p + "routed_expert_up_proj", dim, latent));
-            _sharedUp = Own(Mistral5Projection.Load(checkpoint, p + "shared_experts.w1", expert, dim));
-            _sharedDown = Own(Mistral5Projection.Load(checkpoint, p + "shared_experts.w2", dim, expert));
-            _bias = LoadVector(checkpoint, p + "router_biases", _config.Experts);
-            _latentNorm = LoadVector(checkpoint, p + "routed_expert_norm.weight", latent);
+            _gate = Own(Mistral5Projection.Load(checkpoint, prefix + "gate", _config.Experts, dim));
+            _latentDown = Own(Mistral5Projection.Load(checkpoint, prefix + "routed_expert_down_proj", latent, dim));
+            _latentUp = Own(Mistral5Projection.Load(checkpoint, prefix + "routed_expert_up_proj", dim, latent));
+            _sharedUp = Own(Mistral5Projection.Load(checkpoint, prefix + "shared_experts.w1", expert, dim));
+            _sharedDown = Own(Mistral5Projection.Load(checkpoint, prefix + "shared_experts.w2", dim, expert));
+            _bias = LoadVector(checkpoint, prefix + "router_biases", _config.Experts);
+            _latentNorm = LoadVector(checkpoint, prefix + "routed_expert_norm.weight", latent);
         }
         catch
         {
@@ -89,7 +88,7 @@ public sealed class Mistral5ShortcutMoe : IDisposable
             for (int i = 0; i < top; i++)
             {
                 int route = t * top + i;
-                PackedMxfp4Expert e = _checkpoint.GetExpert(_block, ids[route]);
+                PackedMxfp4Expert e = _checkpoint.GetExpert(_prefix, _config, ids[route]);
                 using Tensor up = e.Up.Packed, upScale = e.Up.Recipe.Scale!;
                 using Tensor down = e.Down.Packed, downScale = e.Down.Recipe.Scale!;
                 PackedMxfp4Expert selected = expertWindow?.Read(e) ?? e;
@@ -112,6 +111,18 @@ public sealed class Mistral5ShortcutMoe : IDisposable
         Mistral5Expert.Activate(_backend, hidden, _config.FeedForwardClamp);
         _sharedDown.Forward(_backend, shared, hidden);
         _backend.Add(output, output, shared);
+    }
+
+    private static string GetTargetPrefix(Mistral5Checkpoint checkpoint, int blockIndex)
+    {
+        ArgumentNullException.ThrowIfNull(checkpoint);
+        Mistral5Config config = checkpoint.Config;
+        ArgumentOutOfRangeException.ThrowIfNegative(blockIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(blockIndex, config.Blocks.Count);
+        Mistral5Block block = config.Blocks[blockIndex];
+        if (!block.UsesExperts)
+            throw new ArgumentException("The selected block does not have a shortcut MoE.", nameof(blockIndex));
+        return string.Create(CultureInfo.InvariantCulture, $"layers.{block.MixerSlot}.");
     }
 
     private Tensor LoadVector(Mistral5Checkpoint checkpoint, string key, int size)

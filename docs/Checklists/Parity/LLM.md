@@ -158,6 +158,57 @@ projection sets use `SkipNativeFp8Gemm`. These results exclude calibrated `input
 quantization, native FP8 on SM 8.9+, Blackwell native NVFP4, upstream's own NVFP4 class run,
 Vulkan, batched requests and reads over 16,384 tokens.
 
+## Inkling 2 Mini
+
+2026-12-31, Windows, Intel Core i7-9700K CPU. [Formats and pins](../../Research/INKLING2_MINI.md).
+
+- Real IQ4_NL GGUF metadata and the official tokenizer JSON matched the expected thinking-on and thinking-off
+  prompt IDs for `Hello!` in `Inkling2ChatTests`. The GGUF check reads the header without loading weights.
+- A separate .NET 10 consumer restored the local Engine package `2.0.0-alpha.578.inkling2.1`. On the real GGUF
+  header, `BuildTokenizer`, `BuildTemplate` and `Encode` matched all 17 IDs with thinking on and all 15 with it off.
+  The package also generated three tokens from the tiny GGUF through `ITextService`.
+- `Inkling2ParityTests` uses `dump_inkling2_tiny.py` and Transformers 5.27.1, PyTorch 2.6.0 CPU F32.
+  The 8-layer model runs its four core layers three times. All 348 logits for 12 tokens match to absolute
+  error below 5e-5 with chunk sizes 12, 5 and 1. The test crosses the four-token window, three-token
+  relative extent and log-scale floor. `Inkling2HfParityTests` matches the same logits from the corresponding
+  246-tensor native layout. A 96-token test compares chunked prefill and an embedding override. Other tests
+  cover a rejected draft, cancellation and retry on a continued sequence.
+- `Inkling2VisionParityTests` uses `dump_inkling2_vision.py` with the same reference versions. A 5×3 input
+  padded to 8×4 produces two features of width four. Absolute tolerances are 2e-5 for the tiny native
+  BF16 and GGUF F32/F16/BF16 cases and 0.02 with Q8_0 on the first projector matrix.
+- `Inkling2DsparkTests` checks proposals from synthetic HF and GGUF drafts against NumPy F64 token IDs
+  after context injection, suffix rejection, replay and partial blocks. No speedup has been measured.
+- CLI CPU smoke used the tiny GGUF, synthetic projector and two images. Interleaved and repeated image
+  inputs each yielded nine prompt tokens and two completion tokens. A missing projector refused the image.
+- Local HTTP `/v1/chat/completions` returned 200 with the same nine prompt and two completion tokens
+  for ordinary and streaming requests containing two images and effort 0.42. The stream ended with `[DONE]`.
+  These synthetic runs check request handling and token accounting only.
+- For a full-dimension layout check, the CLI ran CPU prefill and one decode step with sparse, zero-filled
+  tensor payloads behind the published IQ4_NL and native model headers. The native test set quantization
+  denominators to one and included one RGB pixel. These runs check shape, loader and indexing compatibility.
+- The published IQ4_NL target and Q8_0 projector ran on a single RTX 3060 12 GiB. Against llama.cpp
+  b13876 (6ea86e841), two greedy runs matched all 27 arithmetic prompt IDs and all 33 completion IDs
+  through the final message boundary. Both answered `42` for 19 plus 23 and `Blue red` for two interleaved
+  images (160×120 blue, 120×120 red), with natural stops. Main reproduced the Jinja float and ChatML errors.
+  The baseline replay verifies the tokenizer. Its wall time cannot measure generation speed.
+- Nine HTTP cases covered a copy request with and without prompt lookup, streamed reasoning, decimal
+  effort, Chinese and Spanish answers, a single image, ordered images, a streamed tool call and the
+  tool result. The copy answers agreed, but completion lengths differed (101 and 109 tokens).
+- In an isolated SwarmUI 0.9.8.4 with LLMAssistant 2.0.0-alpha.2 and the .NET 8 build, the chat
+  WebSocket returned `HELLO` without reasoning when disabled, streamed reasoning and `221` for 17 × 13,
+  and answered `red, blue` for the two halves of an uploaded image. With separate green and red uploads,
+  the first response used hexadecimal color names (`#00FF00, #FF0000`) and missed a word-only assertion.
+  With the 16 local tools offered, the model called `swarm_docs` once and returned `Basic Usage.md` after
+  receiving the result. This two-round test took 2,027 seconds before CUDA attention acceleration.
+- With the [Unsloth Q8_0 draft](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/8078d149286eec7193795413b9e0643da6d11fa1/dspark-Inkling-2-Mini-Q8_0.gguf),
+  two speculative runs matched the same 16 greedy llama.cpp token IDs for a 32-token counting prompt.
+  The draft was slower than ordinary generation for that prompt.
+- `Inkling2QuantFileTests` checks packed down projections through GGUF loading, prefill and cached
+  decode against their F32 expansion for all 26 registered codecs. The CUDA run included mixed
+  Q4_K/Q4_1 layers. The largest absolute error across these synthetic files was 0.005612.
+  Other full-size publisher quants, native weights and the maximum context remain untested.
+  Set `HARTSY_INKLING2_WEIGHTS` to the full GGUF or native directory for the guarded CPU prefill and decode test.
+
 ## Nemotron Dory looped decoder
 
 🔬 (2026-10-17, CPU, synthetic weights)

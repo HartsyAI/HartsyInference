@@ -8,6 +8,7 @@ using HartsyInference.LLM.Maxwell;
 using HartsyInference.LLM.Generation;
 using HartsyInference.LLM.Hy4Flash;
 using HartsyInference.LLM.Ling33Flash;
+using HartsyInference.LLM.Inkling2;
 using HartsyInference.LLM.Qwen4;
 using HartsyInference.LLM.Glm5Next;
 using HartsyInference.LLM.GlmLoop;
@@ -72,7 +73,8 @@ internal static class HfTextDirectoryLoader
             TextService.RequireMaxwellPlacement(device);
         }
         // These loaders have no rank executor. The engine's layer hints are best effort only.
-        if (split && (IsSingleDeviceVision(info.ModelType) || IsStatefulFamily(info) || IsNanbeige(info)))
+        if (split && (IsSingleDeviceVision(info.ModelType) || IsStatefulFamily(info) || IsNanbeige(info)
+            || info.ModelType == Inkling2Config.Architecture))
         {
             if (device.Contains('+') || tensorParallelDegree > 1 || limits.AllowFallback == false || IsNanbeige(info))
                 throw new NotSupportedException($"The {info.ModelType} directory has no split executor. Select one device.");
@@ -326,7 +328,9 @@ internal static class HfTextDirectoryLoader
         if (ergo) RequireErgoRunnable(info);
         bool nanbeige = IsNanbeige(info);
         if (nanbeige) RequireNanbeigeRunnable(info);
-        if (!stateful && !miniMax && !ergo && !nanbeige && !IsHostReferenceFamily(info))
+        bool inkling = info.ModelType == Inkling2Config.Architecture;
+        if (inkling) Inkling2LanguageModel.ReadConfig(info.Root);
+        if (!stateful && !miniMax && !ergo && !nanbeige && !inkling && !IsHostReferenceFamily(info))
         {
             throw new HartsyInferenceException(
                 $"'{info.Root}' is a Hugging Face checkpoint with model_type '{info.ModelType}', which the Text path cannot load; "
@@ -334,13 +338,13 @@ internal static class HfTextDirectoryLoader
         }
         if (miniMax && !File.Exists(Path.Combine(info.Root, "chat_template.jinja")))
             throw new HartsyInferenceException($"'{info.Root}' has no chat_template.jinja, which the MiniMax-M3 Text path needs.");
-        if (stateful)
+        if (stateful || inkling)
         {
             bool single = string.Equals(info.ModelType, Lfm3Config.ModelType, StringComparison.Ordinal);
             bool hasWeights = single ? File.Exists(Path.Combine(info.Root, "model.safetensors")) : Directory.EnumerateFiles(info.Root, "*.safetensors").Any();
             if (!hasWeights)
                 throw new HartsyInferenceException($"'{info.Root}' has no {(single ? "model.safetensors" : "*.safetensors file")}, which the {info.ModelType} Text path needs.");
-            if (!File.Exists(Path.Combine(info.Root, "chat_template.jinja")))
+            if (!inkling && !File.Exists(Path.Combine(info.Root, "chat_template.jinja")))
                 throw new HartsyInferenceException($"'{info.Root}' has no chat_template.jinja, which the {info.ModelType} Text path needs.");
         }
         // A Kimi K3.1 directory may carry tiktoken.model instead; RequireKimiK31Runnable has already checked for one of the two.

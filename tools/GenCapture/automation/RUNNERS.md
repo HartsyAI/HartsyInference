@@ -381,3 +381,24 @@ and reference hashes before running. Require zero text and padding, per-modality
 at most 5% and maximum absolute error at most 0.25, and repeatable candidate predictions.
 Inspect the retained layer comparisons and real service output separately. This policy
 cannot establish end-to-end equivalence with upstream or replace subsequent service comparisons.
+
+## Qwen3.5 eager Q8
+
+Use `qwen35-eager-q8` with `qwen35.json` only for the dense Qwen3.5 4B Q8_0
+checkpoint and UTF-8 question pinned in [qwen35.mjs](qwen35.mjs). Store the exact question
+in `input.txt` and an empty object `{}` in `settings.json`, both without a newline. Generate
+freely on one CUDA device with Auto placement, automatic graph selection,
+thinking off, temperature zero, seed 1 and a 32-token limit. Set
+`teacherForce` to false. Record the same `capBytes` on both revisions.
+
+Price the full placement and the capped request on both builds. Main must
+refuse the cap, then generate with the full budget. The candidate must fit
+the cap and generate there. Record the loaded device, engine commit, planned
+bytes and the live eager pipeline and packed gather state in `events.json`.
+Keep the full plans and runner source in the local evidence. The loaded
+candidate must omit the extra 248,320 by 2,560 F32 embedding copy.
+
+Capture sampled IDs directly from the SSM pipeline and decode them with its
+tokenizer. Require a natural stop, the answer Paris, and byte-identical text
+and identical IDs for both alternating pairs. This checks placement and
+reply parity, not speed, image generation or broader Qwen architectures.

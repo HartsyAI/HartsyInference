@@ -82,12 +82,13 @@ internal static class MessagesFile
         };
         StringBuilder text = new();
         List<ImageData> images = [];
+        List<int> offsets = [];
         if (message.TryGetProperty("content", out JsonElement content))
         {
             if (content.ValueKind == JsonValueKind.String)
                 text.Append(content.GetString());
             else if (content.ValueKind == JsonValueKind.Array)
-                ReadParts(content, index, baseDirectory, path, text, images);
+                ReadParts(content, index, baseDirectory, path, text, images, offsets);
             else if (content.ValueKind != JsonValueKind.Null)
                 throw new ArgumentException($"Message {index} in '{path}' has 'content' that is neither a string nor an array of parts.");
         }
@@ -99,6 +100,7 @@ internal static class MessagesFile
             Role = parsed,
             Content = text.ToString(),
             Images = images.Count > 0 ? images : null,
+            ImageTextOffsets = offsets.Count > 0 ? offsets : null,
             ToolCalls = calls is { Count: > 0 } ? calls : null,
             ToolCallId = Str(message, "tool_call_id"),
             Name = Str(message, "name"),
@@ -106,7 +108,8 @@ internal static class MessagesFile
         };
     }
 
-    private static void ReadParts(JsonElement parts, int index, string baseDirectory, string path, StringBuilder text, List<ImageData> images)
+    private static void ReadParts(JsonElement parts, int index, string baseDirectory, string path, StringBuilder text,
+        List<ImageData> images, List<int> offsets)
     {
         foreach (JsonElement part in parts.EnumerateArray())
         {
@@ -114,7 +117,10 @@ internal static class MessagesFile
             if (type == "text")
                 text.Append(Str(part, "text") ?? throw new ArgumentException($"A text part of message {index} in '{path}' has no 'text'."));
             else if (type == "image_url")
+            {
                 images.Add(ReadImage(part, index, baseDirectory, path));
+                offsets.Add(text.Length);
+            }
             else
                 throw new ArgumentException($"A content part of message {index} in '{path}' has type '{type}'; the CLI reads 'text' and " +
                     $"'image_url' parts (attach one video with --video).");
