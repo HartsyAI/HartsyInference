@@ -1,7 +1,10 @@
 using System.Buffers.Binary;
 using System.Text.Json;
+using HartsyInference.ThreeD.Document;
 using HartsyInference.ThreeD.Geometry;
 using HartsyInference.ThreeD.Io;
+using HartsyInference.ThreeD.Models.UniRig;
+using HartsyInference.ThreeD.Pipelines;
 using HartsyInference.Vision.Codec;
 
 namespace HartsyInference.ThreeD.Tests.MeshPostProcess;
@@ -110,6 +113,33 @@ public sealed class PbrGlbWriterTests
         JsonElement position = root.GetProperty("accessors")[0];
         Assert.Equal(new[] { 0.0, 0.0, 0.0 }, position.GetProperty("min").EnumerateArray().Select(e => e.GetDouble()).ToArray());
         Assert.Equal(new[] { 2.0, 3.0, 1.0 }, position.GetProperty("max").EnumerateArray().Select(e => e.GetDouble()).ToArray());
+    }
+
+    [Fact]
+    public void UniRigKeepsPaintAtlasClampingAndFiltersOnBothMaps()
+    {
+        byte[] painted = PbrGlbWriter.Write(TexturedTriangle(), Material(false));
+        MeshDocument input = MeshDocumentReader.Read(painted, "glb");
+        Assert.Empty(input.Notes);
+        UniRigPreparedMesh prepared = UniRigMeshPrep.Prepare(input.MergeGeometry());
+        UniRigSkeleton skeleton = new()
+        {
+            Names = ["root"], Parents = [-1], Parts = [], Joints = [0, 0, 0], Tails = [0, 1, 0]
+        };
+        UniRigSkinResult skin = new() { JointCount = 1, VertexCount = 3, Weights = [1, 1, 1] };
+        Parsed rigged = Parse(UniRigPipeline.WriteGlb(input, prepared, skeleton, skin));
+        Parsed original = Parse(painted);
+        JsonElement sampler = Assert.Single(rigged.Root.GetProperty("samplers").EnumerateArray());
+        Assert.Equal(33071, sampler.GetProperty("wrapS").GetInt32());
+        Assert.Equal(33071, sampler.GetProperty("wrapT").GetInt32());
+        Assert.Equal(9729, sampler.GetProperty("magFilter").GetInt32());
+        Assert.Equal(9987, sampler.GetProperty("minFilter").GetInt32());
+        for (int i = 0; i < 2; i++)
+        {
+            JsonElement texture = rigged.Root.GetProperty("textures")[i];
+            Assert.Equal(0, texture.GetProperty("sampler").GetInt32());
+            Assert.Equal(ReadImage(original, i), ReadImage(rigged, texture.GetProperty("source").GetInt32()));
+        }
     }
 
     [Fact]

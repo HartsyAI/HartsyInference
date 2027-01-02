@@ -33,10 +33,10 @@ public static class MeshDocumentGlbWriter
             if (skin is not null)
             {
                 int count = checked(g.VertexCount * SkinnedGlbWriter.Influences);
-                joints = AddAccessor(bin, accessors, SkinnedGlbWriter.JointBytes(skin.Joints.AsSpan(influenceOffset, count)),
+                ReadOnlySpan<float> influenceWeights = skin.Weights.AsSpan(influenceOffset, count);
+                joints = AddAccessor(bin, accessors, SkinnedGlbWriter.JointBytes(skin.Joints.AsSpan(influenceOffset, count), influenceWeights),
                     5123, g.VertexCount, "VEC4", 34962, null);
-                weights = AddAccessor(bin, accessors, FloatBytes(skin.Weights.AsSpan(influenceOffset, count)),
-                    5126, g.VertexCount, "VEC4", 34962, null);
+                weights = AddAccessor(bin, accessors, FloatBytes(influenceWeights), 5126, g.VertexCount, "VEC4", 34962, null);
                 influenceOffset += count;
             }
             primitiveAccessors.Add([position, normal, uv, colour, index, joints, weights]);
@@ -45,14 +45,25 @@ public static class MeshDocumentGlbWriter
         int bind = skin is null ? -1 : AddAccessor(bin, accessors, FloatBytes(SkinnedGlbWriter.InverseBind(skin.Bones)),
             5126, skin.Bones.Count, "MAT4", null, null);
 
-        Dictionary<MeshImage, int> imageIndex = new(ReferenceEqualityComparer.Instance);
+        // glTF textures pair an image with a sampler. Store shared image bytes only once.
+        Dictionary<MeshImage, int> textureIndex = [];
+        Dictionary<byte[], int> imageIndex = [];
         List<(MeshImage Image, int View)> images = [];
+        List<(int Source, int Sampler)> textures = [];
+        List<MeshSampler> samplers = [];
         foreach (MeshImage image in document.Materials.SelectMany(m => m.Images))
         {
-            if (imageIndex.ContainsKey(image))
+            if (!textureIndex.TryAdd(image, textures.Count))
                 continue;
-            imageIndex[image] = images.Count;
-            images.Add((image, bin.AddView(image.Data, null)));
+            if (imageIndex.TryAdd(image.Data, images.Count))
+                images.Add((image, bin.AddView(image.Data, null)));
+            int sampler = -1;
+            if (image.Sampler != default && (sampler = samplers.IndexOf(image.Sampler)) < 0)
+            {
+                sampler = samplers.Count;
+                samplers.Add(image.Sampler);
+            }
+            textures.Add((imageIndex[image.Data], sampler));
         }
 
         using MemoryStream stream = new();
@@ -116,7 +127,7 @@ public static class MeshDocumentGlbWriter
             w.WriteEndArray();
 
             if (document.Materials.Count > 0)
-                WriteMaterials(w, document, imageIndex);
+                WriteMaterials(w, document, textureIndex);
             if (images.Count > 0)
             {
                 w.WriteStartArray("images");
@@ -129,10 +140,25 @@ public static class MeshDocumentGlbWriter
                 }
                 w.WriteEndArray();
                 w.WriteStartArray("textures");
-                for (int i = 0; i < images.Count; i++)
+                foreach ((int source, int sampler) in textures)
                 {
                     w.WriteStartObject();
-                    w.WriteNumber("source", i);
+                    w.WriteNumber("source", source);
+                    if (sampler >= 0) w.WriteNumber("sampler", sampler);
+                    w.WriteEndObject();
+                }
+                w.WriteEndArray();
+            }
+            if (samplers.Count > 0)
+            {
+                w.WriteStartArray("samplers");
+                foreach (MeshSampler sampler in samplers)
+                {
+                    w.WriteStartObject();
+                    if (sampler.MagFilter is int mag) w.WriteNumber("magFilter", mag);
+                    if (sampler.MinFilter is int min) w.WriteNumber("minFilter", min);
+                    if (sampler.WrapS is int s) w.WriteNumber("wrapS", s);
+                    if (sampler.WrapT is int t) w.WriteNumber("wrapT", t);
                     w.WriteEndObject();
                 }
                 w.WriteEndArray();
@@ -180,7 +206,7 @@ public static class MeshDocumentGlbWriter
         return GlbContainer.Assemble(stream.ToArray(), bin.ToArray());
     }
 
-    private static void WriteMaterials(Utf8JsonWriter w, MeshDocument document, Dictionary<MeshImage, int> imageIndex)
+    private static void WriteMaterials(Utf8JsonWriter w, MeshDocument document, Dictionary<MeshImage, int> textureIndex)
     {
         w.WriteStartArray("materials");
         foreach (MeshMaterial m in document.Materials)
@@ -191,20 +217,20 @@ public static class MeshDocumentGlbWriter
             w.WriteStartObject("pbrMetallicRoughness");
             WriteFloats(w, "baseColorFactor", m.BaseColorFactor);
             if (m.BaseColor is not null)
-                Texture(w, "baseColorTexture", imageIndex[m.BaseColor]);
+                Texture(w, "baseColorTexture", textureIndex[m.BaseColor]);
             w.WriteNumber("metallicFactor", m.Metallic);
             w.WriteNumber("roughnessFactor", m.Roughness);
             if (m.MetallicRoughness is not null)
-                Texture(w, "metallicRoughnessTexture", imageIndex[m.MetallicRoughness]);
+                Texture(w, "metallicRoughnessTexture", textureIndex[m.MetallicRoughness]);
             w.WriteEndObject();
             if (m.Normal is not null)
-                Texture(w, "normalTexture", imageIndex[m.Normal]);
+                Texture(w, "normalTexture", textureIndex[m.Normal]);
             if (m.Occlusion is not null)
-                Texture(w, "occlusionTexture", imageIndex[m.Occlusion]);
+                Texture(w, "occlusionTexture", textureIndex[m.Occlusion]);
             if (m.EmissiveFactor.Any(v => v != 0))
                 WriteFloats(w, "emissiveFactor", m.EmissiveFactor);
             if (m.Emissive is not null)
-                Texture(w, "emissiveTexture", imageIndex[m.Emissive]);
+                Texture(w, "emissiveTexture", textureIndex[m.Emissive]);
             if (m.AlphaMode != MeshAlphaMode.Opaque)
                 w.WriteString("alphaMode", m.AlphaMode == MeshAlphaMode.Mask ? "MASK" : "BLEND");
             if (m.AlphaMode == MeshAlphaMode.Mask)

@@ -66,7 +66,20 @@ public static partial class GlbReader
                     }
                     images[image] = loaded;
                 }
-                return loaded;
+                if (loaded is null || !TryMember(textureEntry, "sampler", out JsonElement sampler))
+                    return loaded;
+                try
+                {
+                    if (sampler.ValueKind != JsonValueKind.Number)
+                        throw new HartsyInferenceException("The sampler index must be an integer.");
+                    JsonElement entry = Item(RequiredArray(root, "samplers"), Natural(sampler, "sampler index"), "sampler");
+                    return loaded with { Sampler = ReadSampler(entry) };
+                }
+                catch (HartsyInferenceException ex)
+                {
+                    notes.Add($"Texture {texture} kept its image but uses default sampling. {ex.Message}");
+                    return loaded;
+                }
             }
 
             try
@@ -99,6 +112,26 @@ public static partial class GlbReader
             materialIndex++;
         }
         return materials;
+    }
+
+    private static MeshSampler ReadSampler(JsonElement sampler)
+    {
+        if (sampler.ValueKind != JsonValueKind.Object)
+            throw new HartsyInferenceException("The sampler must be an object.");
+        int? Mode(string name)
+        {
+            if (!TryMember(sampler, name, out JsonElement mode))
+                return null;
+            if (mode.ValueKind == JsonValueKind.Number && mode.TryGetInt32(out int value) && (name switch
+            {
+                "magFilter" => value is 9728 or 9729,
+                "minFilter" => value is 9728 or 9729 or >= 9984 and <= 9987,
+                _ => value is 33071 or 33648 or 10497,
+            }))
+                return value;
+            throw new HartsyInferenceException($"Invalid sampler mode for {name}.");
+        }
+        return new MeshSampler(Mode("magFilter"), Mode("minFilter"), Mode("wrapS"), Mode("wrapT"));
     }
 
     private static MeshImage? ReadImage(JsonElement root, byte[] bin, int index, List<string> notes)

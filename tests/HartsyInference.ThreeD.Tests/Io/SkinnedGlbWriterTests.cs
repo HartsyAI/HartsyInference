@@ -41,8 +41,8 @@ public sealed class SkinnedGlbWriterTests
     [Fact]
     public void Write_ProducesASkinWithJointsInverseBindMatricesAndWeights()
     {
-        int[] joints = [0, 1, 0, 0, 1, 2, 0, 0, 2, 0, 0, 0];
-        float[] weights = [0.75f, 0.25f, 0, 0, 0.5f, 0.5f, 0, 0, 1, 0, 0, 0];
+        int[] joints = [0, 1, 2, 0, 1, 2, 0, 0, 2, 1, 0, 0];
+        float[] weights = [0.75f, 0.25f, 0, 0, 0.5f, 0.5f, 0, 0, 1, 1e-12f, 0, 0];
         byte[] glb = SkinnedGlbWriter.Write(Triangle(), Bones(), joints, weights);
         (JsonDocument doc, byte[] bin) = Parse(glb);
         JsonElement root = doc.RootElement;
@@ -76,6 +76,10 @@ public sealed class SkinnedGlbWriterTests
         Assert.Equal(1f, rowSum, 5);
         int jointsOffset = views[jointsAccessor.GetProperty("bufferView").GetInt32()].GetProperty("byteOffset").GetInt32();
         Assert.Equal(1, BinaryPrimitives.ReadUInt16LittleEndian(bin.AsSpan(jointsOffset + 2)));
+        Assert.Equal(0, BinaryPrimitives.ReadUInt16LittleEndian(bin.AsSpan(jointsOffset + 4)));
+        Assert.Equal(2, joints[2]); // Only the serialized zero-weight slot changes.
+        Assert.Equal(1, BinaryPrimitives.ReadUInt16LittleEndian(bin.AsSpan(jointsOffset + 18)));
+        Assert.Equal(1e-12f, BinaryPrimitives.ReadSingleLittleEndian(bin.AsSpan(weightsOffset + 36)));
 
         JsonElement bind = accessors[skin.GetProperty("inverseBindMatrices").GetInt32()];
         Assert.Equal("MAT4", bind.GetProperty("type").GetString());
