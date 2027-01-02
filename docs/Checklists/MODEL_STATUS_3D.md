@@ -148,6 +148,13 @@ header on the grouped file. The independent 512 texture uses `shape2txt.` with
 `is_512=1`. Stock ComfyUI needs its own VAE and vision layouts, including the
 `naf.` group in the Pixal3D vision checkpoint.
 
+For a game mesh, add `--decimation-target 30000` to the textured command or set
+`MeshRequest.DecimationTarget` to that triangle budget. The existing native
+postprocessor reduces geometry before unwrapping and baking the generated
+volume. Use the resulting textured GLB directly for rigging. A second
+geometry-only reduction discards the UVs and material. Zero keeps the pipeline's
+default target. A nonzero target requires native texture generation.
+
 Validate geometry and native PBR together on the same subject, device, settings
 and seed as the original. Inspect both base color and lit renders across front,
 profiles, rear, top and bottom. Compare the eyes, nose, ears, wrists, fingers,

@@ -1345,6 +1345,7 @@ public static class GenerationDispatch
             Texture = parameters.GetBool("texture", false),
             Remesh = parameters.GetBoolOrNull("remesh"),
             TextureSize = textureSize,
+            DecimationTarget = parameters.GetInt("decimation-target", 0),
             Mesh = parameters.GetBool("mesh", false),
             Quality = ParseMeshQuality(parameters.GetStringOrNull("quality")),
             Preprocess = ParseMeshPreprocess(parameters.GetStringOrNull("preprocess")),

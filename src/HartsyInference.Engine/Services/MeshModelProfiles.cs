@@ -1,6 +1,7 @@
 using HartsyInference.Engine.Planning;
 using HartsyInference.Engine.Requests;
 using HartsyInference.ThreeD.Models.Hunyuan3D.Paint;
+using HartsyInference.ThreeD.Pipelines;
 
 namespace HartsyInference.Engine.Services;
 
@@ -368,12 +369,18 @@ internal static class MeshModelProfiles
         Rejected(nameof(MeshRequest.Samples)), Rejected(nameof(MeshRequest.Colors)), Rejected(nameof(MeshRequest.Chains)), Rejected(nameof(MeshRequest.Rigged)),
     ];
 
-    private static MeshFieldSpec[] NoTexture() => [Rejected(nameof(MeshRequest.Texture)), Rejected(nameof(MeshRequest.TextureSize)), Rejected(nameof(MeshRequest.Remesh))];
+    private static MeshFieldSpec[] NoTexture() =>
+    [
+        Rejected(nameof(MeshRequest.Texture)), Rejected(nameof(MeshRequest.TextureSize)),
+        Rejected(nameof(MeshRequest.DecimationTarget)), Rejected(nameof(MeshRequest.Remesh)),
+    ];
 
     private static MeshFieldSpec[] TextureOptional() =>
     [
         Used(nameof(MeshRequest.Texture), "false", null, null, null, "Also generate the PBR texture; needs the texture checkpoints beside the shape ones."),
         Used(nameof(MeshRequest.TextureSize), "2048", 16, 8192, "texels", "The baked texture's edge; needs Texture. 0 takes 2048."),
+        Used(nameof(MeshRequest.DecimationTarget), Trellis2ImageTo3DPipeline.DefaultDecimationTarget.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            1, null, "faces", "Target face count before the texture bake. Requires Texture. Zero uses the pipeline default."),
         Used(nameof(MeshRequest.Remesh), "auto", null, null, null, "Leave unset (null) for the default, which is on with Texture at a grid of 512 or 1024 (off for shape-only output and at 1536; false turns it off; do not send true back unless you mean to force it): rebuilds the surface as a closed shell on the final grid before baking (upstream's remesh=True; CPU narrow-band dual contouring): far fewer UV charts and no holes, about 10 s and 3.6 GiB of host memory at 512, thin features thicken by a voxel."),
     ];
 }

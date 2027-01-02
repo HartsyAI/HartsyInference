@@ -66,6 +66,7 @@ public sealed class MeshPlanningTests
         nameof(MeshRequest.Rigged) => request with { Rigged = true },
         nameof(MeshRequest.Texture) => request with { Texture = true },
         nameof(MeshRequest.TextureSize) => request with { TextureSize = 512 },
+        nameof(MeshRequest.DecimationTarget) => request with { DecimationTarget = 50_000 },
         nameof(MeshRequest.Mesh) => request with { Mesh = true },
         nameof(MeshRequest.Control) => request with { Control = Box() },
         nameof(MeshRequest.Quality) => request with { Quality = MeshQuality.Max },
@@ -384,6 +385,31 @@ public sealed class MeshPlanningTests
         Assert.Equal(1536, resolved.GridResolution);
         Assert.False(Trellis2RequestMapper.ToOptions(resolved).Remesh);
         MeshRequestValidator.Validate("trellis2", resolved, matterAvailable: false);
+    }
+
+    [Theory]
+    [InlineData("trellis2")]
+    [InlineData("pixal3d")]
+    public void DecimationRequiresTextureAndReportsTheEffectiveFaceTarget(string id)
+    {
+        const string field = nameof(MeshRequest.DecimationTarget);
+        MeshRequest shape = Valid(id);
+        MeshRequest textured = shape with { Texture = true };
+        MeshRequest reduced = textured with { DecimationTarget = 50_000, Quality = MeshQuality.High };
+        MeshRequest resolved = MeshQualityPresets.Resolve(id, reduced);
+
+        MeshRequestValidator.Validate(id, resolved, matterAvailable: false);
+        Assert.Equal(50_000, resolved.DecimationTarget);
+        Assert.Equal("0", MeshService.SettingsOf(id, shape).Parameters[field].Value);
+        Assert.Equal(new ResolvedParameter("1000000", ParameterSource.RecipeDefault), MeshService.SettingsOf(id, textured).Parameters[field]);
+        Assert.Equal(new ResolvedParameter("50000", ParameterSource.UserOverride), MeshService.SettingsOf(id, reduced, resolved).Parameters[field]);
+
+        Exception noTexture = Assert.Throws<NotSupportedException>(() =>
+            MeshRequestValidator.Validate(id, shape with { DecimationTarget = 1 }, matterAvailable: false));
+        Exception negative = Assert.Throws<ArgumentException>(() =>
+            MeshRequestValidator.Validate(id, textured with { DecimationTarget = -1 }, matterAvailable: false));
+        Assert.Equal(field, MeshFieldTag.FieldOf(noTexture));
+        Assert.Equal(field, MeshFieldTag.FieldOf(negative));
     }
 
     [Fact]

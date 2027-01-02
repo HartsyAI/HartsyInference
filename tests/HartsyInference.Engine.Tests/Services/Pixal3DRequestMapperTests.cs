@@ -20,10 +20,11 @@ public sealed class Pixal3DRequestMapperTests
     [Fact]
     public void ToOptions_MapsTextureAndItsSize()
     {
-        Pixal3DOptions options = Pixal3DRequestMapper.ToOptions(new MeshRequest { Texture = true, TextureSize = 1024 });
+        Pixal3DOptions options = Pixal3DRequestMapper.ToOptions(new MeshRequest { Texture = true, TextureSize = 1024, DecimationTarget = 50_000 });
 
         Assert.True(options.Texture);
         Assert.Equal(1024, options.TextureSize);
+        Assert.Equal(50_000, options.DecimationTarget);
         Assert.False(Pixal3DRequestMapper.ToOptions(new MeshRequest()).Texture);
     }
 
@@ -35,6 +36,7 @@ public sealed class Pixal3DRequestMapperTests
         Assert.Equal(0, options.Grid);
         Assert.Null(options.Seed);
         Assert.Null(options.FovRadians);
+        Assert.Equal(0, options.DecimationTarget);
     }
 
     [Fact]

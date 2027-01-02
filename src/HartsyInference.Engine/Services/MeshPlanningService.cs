@@ -182,6 +182,7 @@ public sealed class MeshPlanningService : IMeshPlanningService
         nameof(MeshRequest.Rigged) => request.Rigged,
         nameof(MeshRequest.Texture) => request.Texture,
         nameof(MeshRequest.TextureSize) => request.TextureSize != 0,
+        nameof(MeshRequest.DecimationTarget) => request.DecimationTarget != 0,
         nameof(MeshRequest.Preprocess) => request.Preprocess != MeshPreprocess.None,
         nameof(MeshRequest.PreviewTriangles) => request.PreviewTriangles != 0,
         nameof(MeshRequest.Frame) => request.Frame != MeshFrame.Native,
@@ -209,7 +210,12 @@ public sealed class MeshPlanningService : IMeshPlanningService
                 ? new ResolvedParameter(Requested(request, field.Name), ParameterSource.UserOverride)
                 : preset is int value && value.ToString(System.Globalization.CultureInfo.InvariantCulture) != field.Default
                     ? new ResolvedParameter(value.ToString(System.Globalization.CultureInfo.InvariantCulture), ParameterSource.ProfileDefault, $"the {request.Quality} preset")
-                    : new ResolvedParameter(field.Name == nameof(MeshRequest.Remesh) ? MeshRemesh.Effective(resolved ?? request, descriptor.Id).ToString().ToLowerInvariant() : field.Default, ParameterSource.RecipeDefault);
+                    : new ResolvedParameter(field.Name switch
+                    {
+                        nameof(MeshRequest.Remesh) => MeshRemesh.Effective(resolved ?? request, descriptor.Id).ToString().ToLowerInvariant(),
+                        nameof(MeshRequest.DecimationTarget) when !request.Texture => "0",
+                        _ => field.Default,
+                    }, ParameterSource.RecipeDefault);
             settings[field.Name] = parameter;
         }
         return settings;
@@ -227,6 +233,7 @@ public sealed class MeshPlanningService : IMeshPlanningService
         nameof(MeshRequest.Rigged) => request.Rigged.ToString().ToLowerInvariant(),
         nameof(MeshRequest.Texture) => request.Texture.ToString().ToLowerInvariant(),
         nameof(MeshRequest.TextureSize) => request.TextureSize.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        nameof(MeshRequest.DecimationTarget) => request.DecimationTarget.ToString(System.Globalization.CultureInfo.InvariantCulture),
         nameof(MeshRequest.Preprocess) => request.Preprocess.ToString(),
         nameof(MeshRequest.PreviewTriangles) => request.PreviewTriangles.ToString(System.Globalization.CultureInfo.InvariantCulture),
         nameof(MeshRequest.Frame) => request.Frame.ToString(),
