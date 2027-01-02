@@ -1,12 +1,12 @@
 # HartsyInference
 
 [![.NET 10 SDK](https://img.shields.io/badge/SDK-.NET_10-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
-[![C#](https://img.shields.io/badge/engine-C%23-239120)](src/)
-[![CUDA](https://img.shields.io/badge/GPU-CUDA-76B900?logo=nvidia)](src/HartsyInference.Cuda/Kernels/README.md)
-[![Vulkan](https://img.shields.io/badge/GPU-Vulkan-AC162C?logo=vulkan)](docs/Checklists/VULKAN_STATUS.md)
-[![FFmpeg](https://img.shields.io/badge/media-FFmpeg-007808?logo=ffmpeg)](docs/SETTINGS.md#video-tools)
+[![C#](https://img.shields.io/badge/engine-C%23-239120)](https://github.com/HartsyAI/HartsyInference/tree/main/src/)
+[![CUDA](https://img.shields.io/badge/GPU-CUDA-76B900?logo=nvidia)](https://github.com/HartsyAI/HartsyInference/blob/main/src/HartsyInference.Cuda/Kernels/README.md)
+[![Vulkan](https://img.shields.io/badge/GPU-Vulkan-AC162C?logo=vulkan)](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/VULKAN_STATUS.md)
+[![FFmpeg](https://img.shields.io/badge/media-FFmpeg-007808?logo=ffmpeg)](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md#video-tools)
 [![NuGet](https://img.shields.io/nuget/vpre/HartsyInference)](https://www.nuget.org/packages/HartsyInference)
-[![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/HartsyAI/HartsyInference/blob/main/LICENSE)
 
 ## Why I built this
 
@@ -23,14 +23,14 @@ HartsyInference loads and runs AI models through C# services, a command line, an
 The current GPU backends are **CUDA and Vulkan**. A CPU backend also provides execution and reference implementations. More GPU backends are planned. Backend coverage varies by model and operation.
 
 - **Many kinds of models in one engine.** Images, video, language and vision-language, speech, music, transcription, voice conversion, audio effects, vision, restoration, 3D, interactive worlds, embeddings, decision models and neural signals.
-- **An attention system built for different model architectures.** A shared contract describes masks, positions, layouts, precision and cache semantics. Backend planners select compatible implementations, including dense, fused, grouped-query and model-specific sparse paths. See the [attention contract](docs/ATTENTION_CONTRACT.md), [coverage requirements](docs/ATTENTION_SUPPORT.md) and [compatibility guide](docs/ATTENTION_COMPATIBILITY.md).
-- **Custom GPU kernels and vendor acceleration.** The repository contains CUDA kernels and Vulkan shaders for tensor operations, attention, quantized matrix operations, image processing and model-specific workloads. CUDA also uses NVIDIA libraries such as cuBLAS and cuDNN. [CUDA packaging](src/HartsyInference.Cuda/Kernels/README.md) and [backend operations](docs/BACKEND_OPS.md) describe the boundary.
-- **Checkpoint and adapter tools.** Load supported safetensors, GGUF and selected PyTorch checkpoint layouts. ModelAssets supplies quantization codecs, checkpoint conversion, tokenizers and LoRA handling. Supported formats and adapter combinations depend on the model path. See [host integration](docs/HOST_INTEGRATION.md) and [model guidance](docs/SUPPORTED_MODELS.md).
-- **Control over memory and execution.** Weight residency, streaming, quantized formats, KV caches, CUDA graphs and multiple GPU placement are available on compatible paths. See [memory and settings](docs/SETTINGS.md), [multiple GPUs](docs/MULTI_GPU.md) and [LLM execution](docs/HETEROGENEOUS_EXECUTION.md).
+- **An attention system built for different model architectures.** A shared contract describes masks, positions, layouts, precision and cache semantics. Backend planners select compatible implementations, including dense, fused, grouped-query and model-specific sparse paths. See the [attention contract](https://github.com/HartsyAI/HartsyInference/blob/main/docs/ATTENTION_CONTRACT.md), [coverage requirements](https://github.com/HartsyAI/HartsyInference/blob/main/docs/ATTENTION_SUPPORT.md) and [compatibility guide](https://github.com/HartsyAI/HartsyInference/blob/main/docs/ATTENTION_COMPATIBILITY.md).
+- **Custom GPU kernels and vendor acceleration.** The repository contains CUDA kernels and Vulkan shaders for tensor operations, attention, quantized matrix operations, image processing and model-specific workloads. CUDA also uses NVIDIA libraries such as cuBLAS and cuDNN. [CUDA packaging](https://github.com/HartsyAI/HartsyInference/blob/main/src/HartsyInference.Cuda/Kernels/README.md) and [backend operations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/BACKEND_OPS.md) describe the boundary.
+- **Checkpoint and adapter tools.** Load supported safetensors, GGUF and selected PyTorch checkpoint layouts. ModelAssets supplies quantization codecs, checkpoint conversion, tokenizers and LoRA handling. Supported formats and adapter combinations depend on the model path. See [host integration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/HOST_INTEGRATION.md) and [model guidance](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SUPPORTED_MODELS.md).
+- **Control over memory and execution.** Weight residency, streaming, quantized formats, KV caches, CUDA graphs and multiple GPU placement are available on compatible paths. See [memory and settings](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md), [multiple GPUs](https://github.com/HartsyAI/HartsyInference/blob/main/docs/MULTI_GPU.md) and [LLM execution](https://github.com/HartsyAI/HartsyInference/blob/main/docs/HETEROGENEOUS_EXECUTION.md).
 - **One service contract for applications and hosts.** Native and OpenAI-compatible HTTP routes sit on the engine services. Model recipes expose defaults without loading weights. Hosts can query `GET /v1/native/recipes` and `POST /v1/native/recipes/describe`.
 - **Inference without a Python runtime.** Model execution lives in C#. Native GPU libraries and optional media tools still have their own requirements. Python is used in source build tooling and offline reference tests.
 
-The project aims to reduce integration friction and startup overhead. Performance depends on the checkpoint, precision, hardware, memory and workload. Use the [reviewed benchmarks](benchmarks/README.md) and [parity evidence](docs/Checklists/PARITY_VERIFICATION.md) for measured comparisons.
+The project aims to reduce integration friction and startup overhead. Performance depends on the checkpoint, precision, hardware, memory and workload. Use the [reviewed benchmarks](https://github.com/HartsyAI/HartsyInference/blob/main/benchmarks/README.md) and [parity evidence](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/PARITY_VERIFICATION.md) for measured comparisons.
 
 ## Get started
 
@@ -59,7 +59,7 @@ ImageResult image = await engine.Images.GenerateAsync(
 // image.Rgb contains image.Width * image.Height * 3 RGB24 bytes.
 ```
 
-See [host integration](docs/HOST_INTEGRATION.md) for services, model folders and memory policy.
+See [host integration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/HOST_INTEGRATION.md) for services, model folders and memory policy.
 
 ### Run from source
 
@@ -74,7 +74,7 @@ dotnet run -c Release -f net10.0 --project src/HartsyInference.API
 ```
 
 The API serves [native and OpenAI-compatible endpoints](https://github.com/HartsyAI/HartsyInference/tree/main/src/HartsyInference.API/Endpoints).
-See [deployment](deploy/README.md) before hosting.
+See [deployment](https://github.com/HartsyAI/HartsyInference/blob/main/deploy/README.md) before hosting.
 
 ### Generate in SwarmUI
 
@@ -87,18 +87,18 @@ Place a supported checkpoint in its model folder and refresh the list.
 
 ## Model catalog
 
-The tables below were read from the executable [model catalog](src/HartsyInference.Engine/Registry/ModelCatalog.cs), including its split catalogs, for this README revision. They contain **308 catalog entries across 16 model types**. Entries include families, individual variants and structural work in progress. This is not a count of independently verified checkpoints.
+The tables below were read from the executable [model catalog](https://github.com/HartsyAI/HartsyInference/blob/main/src/HartsyInference.Engine/Registry/ModelCatalog.cs), including its split catalogs, for this README revision. They contain **308 catalog entries across 16 model types**. Entries include families, individual variants and structural work in progress. This is not a count of independently verified checkpoints.
 
 **Verified** means the catalog records end-to-end reference verification for a listed path. **Pending** means validation remains open. **Structural** means the interfaces exist and implementation may be incomplete. None of these labels promises every checkpoint, feature or backend works. **CLI** indicates whether the catalog marks the entry as drivable from the command line.
 
-Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](docs/Checklists/MODEL_STATUS.md) and [Vulkan status](docs/Checklists/VULKAN_STATUS.md) before selecting a deployment. To get the catalog for the version you actually run, use `hartsy list`, `hartsy list image --verified`, the .NET `ModelCatalog.All` API or `GET /admin/catalog`. Refresh this snapshot from that API when models change.
+Use [model status and evidence](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SUPPORTED_MODELS.md), [per-model status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS.md) and [Vulkan status](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/VULKAN_STATUS.md) before selecting a deployment. To get the catalog for the version you actually run, use `hartsy list`, `hartsy list image --verified`, the .NET `ModelCatalog.All` API or `GET /admin/catalog`. Refresh this snapshot from that API when models change.
 
 ### Image generation and editing
 
 <details>
 <summary>58 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_IMAGE.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_IMAGE.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -168,7 +168,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>30 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_VIDEO.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VIDEO.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -210,7 +210,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>59 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_LLM.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_LLM.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -281,7 +281,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>30 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_AUDIO.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -323,7 +323,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>9 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_AUDIO.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -344,7 +344,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>13 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_AUDIO.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -369,7 +369,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>1 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_AUDIO.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -382,7 +382,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>2 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_AUDIO.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -396,7 +396,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>6 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_AUDIO.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -414,7 +414,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>52 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_VISION.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -478,7 +478,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>15 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_VISION.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_VISION.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -505,7 +505,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>22 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_3D.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_3D.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -539,7 +539,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>7 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_WORLD.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_WORLD.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -558,7 +558,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>1 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_LLM.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_LLM.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -571,7 +571,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>2 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_LLM.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_LLM.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -585,7 +585,7 @@ Use [model status and evidence](docs/SUPPORTED_MODELS.md), [per-model status](do
 <details>
 <summary>1 catalog entries</summary>
 
-[Status and limitations](docs/Checklists/MODEL_STATUS_AUDIO.md)
+[Status and limitations](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/MODEL_STATUS_AUDIO.md)
 
 | Model | Catalog ID | Status | CLI |
 |---|---|---|---|
@@ -627,25 +627,25 @@ Using HartsyInference in your own project? [Contact us through a GitHub issue](h
 
 ## Requirements and dependencies
 
-Use the .NET 10 SDK for source builds. Published libraries target .NET 8 and .NET 10. CUDA needs a compatible NVIDIA GPU, driver and userspace libraries. Package users receive precompiled PTX and do not need a CUDA compiler. Source builds use Python to verify pinned kernel artifacts. Rebuilding kernels has additional [Linux toolchain requirements](src/HartsyInference.Cuda/Kernels/README.md).
+Use the .NET 10 SDK for source builds. Published libraries target .NET 8 and .NET 10. CUDA needs a compatible NVIDIA GPU, driver and userspace libraries. Package users receive precompiled PTX and do not need a CUDA compiler. Source builds use Python to verify pinned kernel artifacts. Rebuilding kernels has additional [Linux toolchain requirements](https://github.com/HartsyAI/HartsyInference/blob/main/src/HartsyInference.Cuda/Kernels/README.md).
 
-Vulkan needs a compatible driver and device support for the operations your model uses. See [Vulkan coverage](docs/Checklists/VULKAN_STATUS.md). CPU execution is also available, with its own model and format limits.
+Vulkan needs a compatible driver and device support for the operations your model uses. See [Vulkan coverage](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/VULKAN_STATUS.md). CPU execution is also available, with its own model and format limits.
 
 ### External runtime components
 
 | Component | Where it is used |
 |---|---|
 | .NET and ASP.NET Core | Managed execution and the optional HTTP host. |
-| NVIDIA CUDA driver, cuBLAS and cuDNN | CUDA device access, matrix multiplication, convolution and supported fused attention paths. Library discovery and optional downloads are configurable in [settings](docs/SETTINGS.md). |
-| NVIDIA NCCL | Optional CUDA collective communication for supported multi-GPU paths. See [multi-GPU setup](docs/MULTI_GPU.md). |
+| NVIDIA CUDA driver, cuBLAS and cuDNN | CUDA device access, matrix multiplication, convolution and supported fused attention paths. Library discovery and optional downloads are configurable in [settings](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md). |
+| NVIDIA NCCL | Optional CUDA collective communication for supported multi-GPU paths. See [multi-GPU setup](https://github.com/HartsyAI/HartsyInference/blob/main/docs/MULTI_GPU.md). |
 | NVIDIA NVML and NVTX | GPU memory reporting on supported paths and optional profiling markers. |
 | Vulkan loader and GPU driver | Vulkan compute execution. The project supplies its own bindings and shaders. |
-| FFmpeg and ffprobe | Optional media probing, decoding and encoding through external executables. See [media setup](docs/SETTINGS.md#video-tools). The optional Windows download is a GPLv3-enabled build with its own license. |
+| FFmpeg and ffprobe | Optional media probing, decoding and encoding through external executables. See [media setup](https://github.com/HartsyAI/HartsyInference/blob/main/docs/SETTINGS.md#video-tools). The optional Windows download is a GPLv3-enabled build with its own license. |
 | tar and xz | Required when using custom native-library tar.xz archives. |
 
 ### Managed packages and development tools
 
-Exact versions are maintained in [Directory.Packages.props](Directory.Packages.props). These packages are used by the projects that reference them.
+Exact versions are maintained in [Directory.Packages.props](https://github.com/HartsyAI/HartsyInference/blob/main/Directory.Packages.props). These packages are used by the projects that reference them.
 
 | Package or tool | Purpose |
 |---|---|
@@ -665,24 +665,24 @@ Exact versions are maintained in [Directory.Packages.props](Directory.Packages.p
 
 The C# engine includes adaptations of upstream implementations and data. Attribution and licenses live beside the affected files.
 
-- [OpenCV and SciPy](src/HartsyInference.Core/Imaging/NOTICE) for selected image processing algorithms.
-- [MNE-Python and scikit-learn](src/HartsyInference.Audio/Dsp/Filtering/NOTICE) for selected signal filtering, resampling and scaling routines.
-- [Open Vision Banana and Pillow](src/HartsyInference.Engine/Vision/OpenVisionBanana/NOTICE) for model-specific evaluation data and image handling.
-- [NVIDIA FlexiCubes](src/HartsyInference.ThreeD/Models/Sam3dObjects/NOTICE) for mesh extraction lookup tables.
-- [Cosmos](src/HartsyInference.Video/Models/Cosmos/NOTICE) has additional model notices.
+- [OpenCV and SciPy](https://github.com/HartsyAI/HartsyInference/blob/main/src/HartsyInference.Core/Imaging/NOTICE) for selected image processing algorithms.
+- [MNE-Python and scikit-learn](https://github.com/HartsyAI/HartsyInference/blob/main/src/HartsyInference.Audio/Dsp/Filtering/NOTICE) for selected signal filtering, resampling and scaling routines.
+- [Open Vision Banana and Pillow](https://github.com/HartsyAI/HartsyInference/blob/main/src/HartsyInference.Engine/Vision/OpenVisionBanana/NOTICE) for model-specific evaluation data and image handling.
+- [NVIDIA FlexiCubes](https://github.com/HartsyAI/HartsyInference/blob/main/src/HartsyInference.ThreeD/Models/Sam3dObjects/NOTICE) for mesh extraction lookup tables.
+- [Cosmos](https://github.com/HartsyAI/HartsyInference/blob/main/src/HartsyInference.Video/Models/Cosmos/NOTICE) has additional model notices.
 
-Model architectures, tokenizer assets and checkpoints also come from their respective publishers. The catalog and [model research](docs/Research/) identify upstream sources and release-specific requirements. The engine's MIT license does not replace third-party or model licenses.
+Model architectures, tokenizer assets and checkpoints also come from their respective publishers. The catalog and [model research](https://github.com/HartsyAI/HartsyInference/tree/main/docs/Research/) identify upstream sources and release-specific requirements. The engine's MIT license does not replace third-party or model licenses.
 
 ## Benchmarks, documentation and contributing
 
-[![Reviewed community benchmark results](https://raw.githubusercontent.com/HartsyAI/HartsyInference/main/benchmarks/generated/overview.svg)](benchmarks/README.md)
+[![Reviewed community benchmark results](https://raw.githubusercontent.com/HartsyAI/HartsyInference/main/benchmarks/generated/overview.svg)](https://github.com/HartsyAI/HartsyInference/blob/main/benchmarks/README.md)
 
-Use the [benchmark guide](benchmarks/README.md) to submit reproducible measurements and the [explorer](https://hartsyai.github.io/HartsyInference/) to compare accepted runs on matching workloads.
+Use the [benchmark guide](https://github.com/HartsyAI/HartsyInference/blob/main/benchmarks/README.md) to submit reproducible measurements and the [explorer](https://hartsyai.github.io/HartsyInference/) to compare accepted runs on matching workloads.
 
-[Documentation map](docs/README.md) · [Host integration](docs/HOST_INTEGRATION.md) · [Deployment](deploy/README.md) · [Troubleshooting](docs/Checklists/TROUBLESHOOTING.md) · [Contributing](CONTRIBUTING.md) · [Open an issue](https://github.com/HartsyAI/HartsyInference/issues/new)
+[Documentation map](https://github.com/HartsyAI/HartsyInference/blob/main/docs/README.md) · [Host integration](https://github.com/HartsyAI/HartsyInference/blob/main/docs/HOST_INTEGRATION.md) · [Deployment](https://github.com/HartsyAI/HartsyInference/blob/main/deploy/README.md) · [Troubleshooting](https://github.com/HartsyAI/HartsyInference/blob/main/docs/Checklists/TROUBLESHOOTING.md) · [Contributing](https://github.com/HartsyAI/HartsyInference/blob/main/CONTRIBUTING.md) · [Open an issue](https://github.com/HartsyAI/HartsyInference/issues/new)
 
 Contributions that improve model coverage, correctness, performance, documentation and real hardware evidence are welcome. Check the model status documents for work still awaiting validation.
 
 ## License
 
-HartsyInference code and packages are [MIT licensed](LICENSE), subject to the notices for included third-party material. Model weights retain their publishers' licenses. Check each checkpoint's terms for commercial use, hosting, redistribution and attribution.
+HartsyInference code and packages are [MIT licensed](https://github.com/HartsyAI/HartsyInference/blob/main/LICENSE), subject to the notices for included third-party material. Model weights retain their publishers' licenses. Check each checkpoint's terms for commercial use, hosting, redistribution and attribution.
