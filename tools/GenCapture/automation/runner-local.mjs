@@ -1,3 +1,4 @@
+import {qwen35Capture} from './qwen35.mjs';
 import {magiCapture} from './magi2.mjs';
 // Only the operator runs this module. File names come from the fixed endpoint contract.
 import {readFileSync} from 'node:fs';
@@ -90,7 +91,7 @@ function captureRunner(directory, policy, required) {
     && Object.keys(config.generation).length > 0, 'runner configuration');
   const traceSha256 = hash(read('trace.log'));
   requireValue(['frames.rgb', 'control.rgb', 'original.rgb', 'transcript.json', 'reply.json', 'turns.json',
-    'vision.json', 'mtp.json', 'occupancy.f32', 'inkling2.json'].includes(required), 'runner output');
+    'qwen35.json', 'vision.json', 'mtp.json', 'occupancy.f32', 'inkling2.json'].includes(required), 'runner output');
   const bytes = read(required);
   const rawSha256 = hash(bytes);
   const d = {policy, runnerSha256, binarySha256, rawSha256, traceSha256};
@@ -101,6 +102,7 @@ function captureRunner(directory, policy, required) {
     values = bytes;
   } else if (required === 'reply.json') output = cancellation(bytes, commit, d, values);
   else if (required === 'inkling2.json') output = inklingCapture(bytes, read, config, d, values);
+  else if (required === 'qwen35.json') output = qwen35Capture(bytes, read, config, d, values);
   else if (required === 'turns.json') output = mappedTurns(bytes, read('events.json'), config.generation, d, values);
   else if (required === 'mtp.json') output = mtpCapture(bytes, read, d, values);
   else if (required === 'vision.json') output = visionTurns(bytes, read, config, d, values);
