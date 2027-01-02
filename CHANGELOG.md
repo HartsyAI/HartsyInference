@@ -3,6 +3,11 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
+## alpha.583
+
+- Save and resume MAGI-2 video and audio after each step, and decode a preview of saved progress.
+- Profile MAGI-2 stages and optionally reserve expert RAM for sequential reads of compressed weights.
+
 ## alpha.582
 
 - Run Inkling 2 Mini GGUF and safetensors checkpoints with text and image inputs, reasoning effort, tools and configurable loop counts.
