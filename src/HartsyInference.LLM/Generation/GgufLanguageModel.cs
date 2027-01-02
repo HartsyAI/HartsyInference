@@ -175,6 +175,8 @@ public sealed class GgufLanguageModel : IDisposable
 
         // llama.cpp strips a BOS the template rendered first, then its tokenizer adds one, so such a prompt starts with exactly one.
         bool prependBos = meta.GetBool("tokenizer.ggml.add_bos_token", false);
+        if (meta.GetString("general.architecture") == Inkling2.Inkling2Config.Architecture)
+            return new Inkling2ChatTemplate(chatTemplate, prependBos);
         try
         {
             JinjaChatTemplate template = new(chatTemplate, prependBos);
@@ -324,6 +326,8 @@ public sealed class GgufLanguageModel : IDisposable
     {
         if (SsmArchitectures.Contains(handle.Architecture))
             throw new NotSupportedException($"'{handle.Architecture}' is a state-space (non-transformer) architecture — load it via HartsyInference.LLM.Ssm.SsmLanguageModel, not GgufLanguageModel.");
+        if (handle.Architecture == Inkling2.Inkling2Config.Architecture)
+            throw new NotSupportedException("Load inkling2_loop through Inkling2LanguageModel.Load or Engine.Text.");
         if (Looped.LoopedConfigFactory.Architectures.Contains(handle.Architecture))
             throw new NotSupportedException($"'{handle.Architecture}' is a looped (latent-recurrent) architecture — load it via HartsyInference.LLM.Looped.LoopedLanguageModel, not GgufLanguageModel.");
 

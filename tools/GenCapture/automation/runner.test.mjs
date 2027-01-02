@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import {compareRunner} from './runner-local.mjs';
 import {inklingInputs, inklingModel, inklingSettings} from './inkling2.mjs';
+import {question, qwen35Model} from './qwen35.mjs';
 import {hash} from './validation.mjs';
 import {validateReceipt} from './receipt.mjs';
 
@@ -620,4 +621,27 @@ test('MAGI-2 binds both modalities, all frames, repeated tail and the independen
     assert.throws(() => run(f => f['prediction.f32'].writeFloatLE(1.1, row * 4)), /PyTorch/);
   assert.throws(() => run(f => f['prediction.f32'].writeFloatLE(1.02, 64 * 4)), /repeatable/);
   assert.throws(() => run(f => f['prediction.f32'].writeFloatLE(0.1, 112 * 4)), /padding/);
+});
+
+test('Qwen3.5 Q8 requires identical free answers and proof of the constrained CUDA route', t => {
+  const policy = 'qwen35-eager-q8';
+  const run = alter => capture(t, policy, 'qwen35.json', changed => ({
+    'input.txt': Buffer.from(question), 'settings.json': {},
+    'qwen35.json': {text: 'Paris', decoded: 'Paris', tokenIds: [123], stop: 'Stop', promptTokens: 24, completionTokens: 1},
+    'events.json': {revision: changed ? candidate : baseline, backend: 'cuda:0', architecture: 'qwen35',
+      fullBytes: 10 * 2 ** 30, constrainedFits: changed, loadedBytes: (changed ? 8 : 10) * 2 ** 30,
+      eager: changed, packedBytes: changed ? 248320 * 2560 * 4 : 0},
+  }), alter, {policy, placement: 'auto', graphDecode: null, temperature: 0, seed: 1, maxTokens: 32,
+    enableThinking: false, teacherForce: false, capBytes: 9 * 2 ** 30}, {modelSha256: qwen35Model, inputsSha256: hash(question), settingsSha256: hash('{}')});
+  const receipt = run();
+  for (const path of ['input.txt', 'settings.json'])
+    assert.throws(() => run(f => { f[path] = Buffer.from('other'); }), /input and settings/);
+  assert.throws(() => run(f => { f['qwen35.json'].tokenIds[0]++; }), /value 0 differs/);
+  for (const change of [{decoded: 'Rome'}, {stop: 'Length'}, {tokenIds: []}, {tokenIds: [-1]}])
+    assert.throws(() => run(f => Object.assign(f['qwen35.json'], change)), /free reply/);
+  for (const change of [{eager: false}, {backend: 'cpu'}, {packedBytes: 0}, {revision: baseline},
+    {fullBytes: 8 * 2 ** 30}, {loadedBytes: 10 * 2 ** 30}, {constrainedFits: false}])
+    assert.throws(() => run(f => Object.assign(f['events.json'], change)), /Qwen3.5/);
+  receipt.pairs[0].baseline.direct.route.constrainedFits = true;
+  assert.throws(() => validateReceipt(receipt, pr), /constrained placement/);
 });

@@ -202,10 +202,25 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
     /// <summary>Experts this block holds.</summary>
     internal int LocalExperts => _localExperts;
 
-    private (Func<int, Tensor> GateUp, Func<int, Tensor> Down)? _readExpert;
+    /// <summary>A selected expert projection, borrowed from a stable mapped bank or owned for this call.</summary>
+    internal readonly record struct StreamedProjection(Tensor Weight, float Scale = 1f, bool Borrowed = false,
+        Action<Tensor, Tensor, Tensor>? Project = null) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (!Borrowed) Weight.Dispose();
+        }
+    }
+
+    private (Func<IBackend, int, StreamedProjection> GateUp, Func<IBackend, int, StreamedProjection> Down)? _readExpert;
 
     /// <summary>Load the router and dense projections, then read owned F32 matrices only for selected experts on the host path.</summary>
     internal void LoadStreamedExperts(IReadOnlyDictionary<string, Tensor> weights, string prefix, Func<int, Tensor> gateUp, Func<int, Tensor> down)
+        => LoadStreamedExperts(weights, prefix, (_, index) => new StreamedProjection(gateUp(index)), (_, index) => new StreamedProjection(down(index)));
+
+    /// <summary>Read selected matrices as borrowed views when the backend consumes their packed type, or as owned F32 copies.</summary>
+    internal void LoadStreamedExperts(IReadOnlyDictionary<string, Tensor> weights, string prefix,
+        Func<IBackend, int, StreamedProjection> gateUp, Func<IBackend, int, StreamedProjection> down)
     {
         LoadWeights(weights, prefix);
         if (!_moe.GatedRoutedExperts || IsExpertShard || _upW.Length != 0 || UseHostExpertRuntime)
@@ -762,8 +777,10 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
 
         // 1. Router logits, read to host for top-k selection.
         float[] logits = new float[(long)n * e];
-        List<int>[] expertTokens = new List<int>[e];
-        List<float>[] expertWeights = new List<float>[e];
+        bool single = n == 1 && _readExpert is not null && _moe.Activation == ActivationKind.Situ
+            && _moe.ExpertGroupCount == 0 && !FoldsSharedExpert && _offload is null && !UseHostExpertRuntime;
+        List<int>[] expertTokens = single ? [] : new List<int>[e];
+        List<float>[] expertWeights = single ? [] : new List<float>[e];
         // On a latent block the caller passes the logits, so this scope nests inside the caller's moe.routed scope.
         using (StageProfiler.Begin(backend, "moe", "router"))
         {
@@ -784,12 +801,16 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
             }
 
             // 2. Per-token top-k routing → per-expert token groups + weights.
-            for (int i = 0; i < e; i++) { expertTokens[i] = []; expertWeights[i] = []; }
-            if (_moe.ExpertGroupCount > 0)
-                RouteGroupLimited(logits, n, e, topK, expertTokens, expertWeights, rowRouter);
-            else
-                Route(logits, n, e, topK, expertTokens, expertWeights);
+            if (!single)
+            {
+                for (int i = 0; i < e; i++) { expertTokens[i] = []; expertWeights[i] = []; }
+                if (_moe.ExpertGroupCount > 0)
+                    RouteGroupLimited(logits, n, e, topK, expertTokens, expertWeights, rowRouter);
+                else
+                    Route(logits, n, e, topK, expertTokens, expertWeights);
+            }
         }
+        if (single) return StreamedDecode(backend, x, logits, topK);
 
         // 3. Output accumulator, seeded with the shared expert (if any).
         Tensor output = new(new TensorShape(1, n, _hidden), DType.F32);
@@ -856,6 +877,34 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         return output;
     }
 
+    /// <summary>A single token uses every chosen expert's whole output. Avoid per-expert row lists and index uploads.</summary>
+    private Tensor StreamedDecode(IBackend backend, Tensor x, float[] logits, int topK)
+    {
+        int[] ids = new int[topK];
+        float[] weights = new float[topK];
+        RouteRow(logits, 0, logits.Length, topK, new float[logits.Length], new float[logits.Length], ids, weights);
+        Array.Sort(ids, weights); // Keep the batched path's ascending expert accumulation order.
+        Tensor result = new(new TensorShape(1, 1, _hidden), DType.F32);
+        try
+        {
+            using Tensor scratch = new(result.Shape, DType.F32);
+            for (int i = 0; i < topK; i++)
+            {
+                using Tensor row = RoutedExpert(backend, x, 1, ids[i]);
+                bool toResult = (topK - i) % 2 == 1;
+                Tensor destination = toResult ? result : scratch;
+                if (i == 0) backend.Scale(destination, row, weights[i]);
+                else backend.AffineMix(destination, toResult ? scratch : result, row, 1f, weights[i]);
+            }
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
+    }
+
     /// <summary>Starts reading the selected routed experts that are not on the device into the page cache with parallel readers
     /// (<see cref="MappedTensorPrefetch"/>), so the per-expert loop's uploads copy from memory instead of waiting on storage one expert at a
     /// time. An empty batch when <c>numerics.moeExpertPrefetchThreads</c> is 0 or nothing needs reading. Fills
@@ -916,13 +965,23 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
         if (_readExpert is { } read)
         {
             int intermediate = _moe.MoeIntermediateSize;
-            using Tensor fused = read.GateUp(expert);
-            using Tensor down = read.Down(expert);
-            RequireShape(fused, "gate_up_proj", 2 * intermediate, _hidden);
-            RequireShape(down, "down_proj", _hidden, intermediate);
-            using Tensor gate = fused.SliceRows(0, intermediate);
-            using Tensor up = fused.SliceRows(intermediate, intermediate);
-            return NormExpertRows(backend, SwiGlu(backend, x, rows, gate, up, down, intermediate, _hidden), expert);
+            using StreamedProjection fused = read.GateUp(backend, expert);
+            using StreamedProjection down = read.Down(backend, expert);
+            RequireShape(fused.Weight, "gate_up_proj", 2 * intermediate, _hidden);
+            RequireShape(down.Weight, "down_proj", _hidden, intermediate);
+            if (_moe.Activation == ActivationKind.Situ)
+            {
+                // One [gate | up] GEMM keeps the bank's cache identity and feeds the backend GLU without a concat.
+                using Tensor packed = ProjectScaledExpert(backend, x, rows, fused);
+                using Tensor comb = new(new TensorShape(1, rows, intermediate), DType.F32);
+                backend.Glu(comb, packed, GatedFfn.GluFor(_moe.Activation, _moe.ActivationSituBeta, _moe.ActivationSituLinearBeta));
+                return NormExpertRows(backend, ProjectScaledExpert(backend, comb, rows, down), expert);
+            }
+            if (fused.Scale != 1f || down.Scale != 1f)
+                throw new NotSupportedException("Scaled streamed banks require SiTU.");
+            using Tensor gate = fused.Weight.SliceRows(0, intermediate);
+            using Tensor up = fused.Weight.SliceRows(intermediate, intermediate);
+            return NormExpertRows(backend, SwiGlu(backend, x, rows, gate, up, down.Weight, intermediate, _hidden), expert);
         }
         Tensor raw = _packed is not null
             ? PackedSwiGlu(backend, x, rows, _packed[local])
@@ -930,6 +989,25 @@ public sealed class MoeFeedForward(MoeConfig moe, int hiddenSize, bool lowVram)
                 ? SwiGlu(backend, x, rows, _gateW[local], _upW[local], _downW[local], _moe.MoeIntermediateSize, _hidden)
                 : UngatedFfn(backend, x, rows, _upW[local], _downW[local], _moe.MoeIntermediateSize, _hidden);
         return NormExpertRows(backend, raw, expert);
+    }
+
+    private Tensor ProjectScaledExpert(IBackend backend, Tensor input, int rows, StreamedProjection matrix)
+    {
+        Tensor result = new(new TensorShape(1, rows, matrix.Weight.Shape[0]), DType.F32);
+        try
+        {
+            // Fused quantized GEMV kernels have no alpha. Scale each projection explicitly, before the nonlinearity.
+            using Tensor? raw = matrix.Scale == 1f ? null : new Tensor(result.Shape, DType.F32);
+            if (matrix.Project is { } project) project(raw ?? result, input, matrix.Weight);
+            else ProjectGatedExpert(backend, raw ?? result, input, matrix.Weight, shared: false);
+            if (raw is not null) backend.Scale(result, raw, matrix.Scale);
+            return result;
+        }
+        catch
+        {
+            result.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Ungated FFN over <paramref name="rows"/> tokens to <paramref name="width"/> outputs: <c>down(act(up(x)))</c> under <see cref="MoeConfig.Activation"/>

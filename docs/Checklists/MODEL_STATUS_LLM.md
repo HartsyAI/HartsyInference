@@ -170,6 +170,9 @@ IQ2_XS/IQ2_XXS/IQ1_S/IQ1_M by known-block test only, no small published file).
 - Nemotron 3.5 Decision 8B NVFP4 has [CPU/CUDA checks](Parity/LLM.md).
   Keep LICENSE and NOTICE with the OpenMDW-1.1 weights.
 - Dory 1.0 supports 1–4 loops. Synthetic scalar-reference checks leave the pinned Q5_K_M open.
+- [Inkling 2 Mini](../Research/INKLING2_MINI.md) supports mainline GGUF and native text and vision weights.
+  [Verification](Parity/LLM.md#inkling-2-mini) covers the published IQ4_NL and Q8_0 projector on a 12 GiB
+  RTX 3060, llama.cpp comparison, HTTP tools and SwarmUI chat. Other published weights have limited coverage.
 - SenseNova-Loop-9B repeats physical layers 4–27 with separate KV and recurrent state.
   [Trunk evidence](Parity/LLM.md) is separate from the 2026-12-03 extension test
   (thinking on/off, tool execution and image). All old image answers predate the

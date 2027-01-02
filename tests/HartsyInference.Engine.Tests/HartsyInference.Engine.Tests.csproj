@@ -35,6 +35,8 @@
     <None Include="..\HartsyInference.Diffusion.Tests\Fixtures\bernini_tiny\meta.json" Link="Fixtures\bernini_tiny\meta.json" CopyToOutputDirectory="PreserveNewest" />
     <!-- The tiny Qwen4 vision checkpoint and its transformers dump (tests/python-reference/qwen4/dump_tiny_vision.py). -->
     <None Include="Fixtures\Qwen4\tiny_vision\**" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\HartsyInference.LLM.Tests\Fixtures\Inkling2\tiny.gguf" Link="Fixtures\Inkling2\tiny.gguf" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="..\Shared\Inkling2VisionFixture.cs" Link="Shared\Inkling2VisionFixture.cs" />
     <!-- One spoken sentence (16 kHz mono) and Whisper-base's word times for it; the user-speech stand-in tests stream it. -->
     <None Include="Fixtures\Duo\user_speech_16k.*" Link="Fixtures\Duo\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <None Include="Fixtures\Duo\duo_intent_*.json" Link="Fixtures\Duo\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />

@@ -72,6 +72,7 @@ public sealed class MessagesFileTests : IDisposable
         TextMessage message = Assert.Single(MessagesFile.Load(file, null).Messages);
 
         Assert.Equal("What is this?", message.Content);
+        Assert.Equal([13, 13], message.ImageTextOffsets);
         Assert.Equal([(2, 3), (4, 4)], message.Images!.Select(i => (i.Width, i.Height)));
     }
 
