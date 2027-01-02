@@ -113,6 +113,21 @@ one GPU and two RAM slots. Relative L2 was 0.00003355 and maximum absolute error
 This checks one forward on prepared inputs. It excludes full CUDA denoising, unquantized weights, the prompt encoder,
 the sampling loop, media decoding and generation quality.
 
+### MAGI-2 sampling recovery
+
+Set `Magi2Request.CheckpointDirectory` to a dedicated local directory. The service replaces
+`sampling.safetensors` after both Euler updates and before reporting each step. A subsequent
+call with the same prompt, seed, dimensions, duration, step count and model files restores the
+last completed step. A completed run can be decoded again without sampling. Set
+`PreviewCheckpoint` to decode saved intermediate latents after stopping a run. A preview may
+still contain noise. Only one call may use the directory at once.
+
+The identity includes filenames, sizes, header hashes and modification times. Use trusted model
+files, since this does not hash entire weight files. Cache budgets may change between attempts.
+Use a new directory to force a fresh sample. Persistence defaults off.
+Run `Magi2GenerationTests.ResumeClip` with the five model variables below to compare interrupted
+and uninterrupted two-step sampling, including RGB frames and both PCM channels.
+
 ### MAGI-2 joint sampling
 
 2026-12-29, noncommercial smoke checks on an RTX 3060 and the W4A8 checkpoint above. Set

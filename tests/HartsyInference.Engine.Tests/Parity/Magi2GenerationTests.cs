@@ -253,9 +253,49 @@ public sealed class Magi2GenerationTests(ITestOutputHelper log)
         }
     }
 
-    private sealed class StepCounter : IProgress<int>
+    [RealWeightsFact("MAGI2_W4A8", "MAGI2_TEXT", "MAGI2_WAN", "MAGI2_EAR", "MAGI2_STATS")]
+    [Trait("Category", "GpuIntegration")]
+    public async Task ResumeClip()
     {
-        public int Completed { get; private set; }
+        DirectoryInfo directory = Directory.CreateTempSubdirectory();
+        try
+        {
+            Magi2Request request = new(PathFor("W4A8"), PathFor("TEXT"), PathFor("WAN"), PathFor("EAR"), PathFor("STATS"),
+                "Rain", 32, 32, 0.24, 42, Steps: 2);
+            using InferenceEngine engine = new("cuda");
+            VideoGenerationResult expected = await engine.Video.GenerateMagi2Async(request);
+            request = request with { CheckpointDirectory = directory.FullName };
+            using CancellationTokenSource stop = new();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                engine.Video.GenerateMagi2Async(request, new StopAfterFirst(stop), stop.Token));
+            VideoGenerationResult preview = await engine.Video.GenerateMagi2Async(request with { PreviewCheckpoint = true });
+            Assert.Equal(6, preview.Frames.Count);
+            StepCounter progress = new(1);
+            VideoGenerationResult resumed = await engine.Video.GenerateMagi2Async(request, progress);
+            Assert.Equal(2, progress.Completed);
+            Assert.Equal(expected.Frames.Count, resumed.Frames.Count);
+            for (int i = 0; i < expected.Frames.Count; i++)
+                Assert.Equal(expected.Frames[i].Rgb, resumed.Frames[i].Rgb);
+            Assert.Equal(expected.Audio!.Channels, resumed.Audio!.Channels);
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private sealed class StopAfterFirst(CancellationTokenSource stop) : IProgress<int>
+    {
+        public void Report(int step)
+        {
+            Assert.Equal(1, step);
+            stop.Cancel();
+        }
+    }
+
+    private sealed class StepCounter(int initial = 0) : IProgress<int>
+    {
+        public int Completed { get; private set; } = initial;
 
         public void Report(int step)
         {

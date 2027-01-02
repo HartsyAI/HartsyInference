@@ -27,7 +27,7 @@ internal static class Magi2Sampler
     /// <summary>Fill owned F32 [1,48,T,H,W] and [A,64] latent buffers. Inputs and checkpoint are borrowed.</summary>
     public static void Sample(IBackend host, ShardedSafeTensorSet source, Tensor text, Tensor video, Tensor audio,
         long seed, int steps = 16, Magi2Residency? residency = null, CancellationToken cancel = default,
-        Action<int>? progress = null, bool prefetch = true, IBackend? transformerBackend = null)
+        Action<int>? progress = null, bool prefetch = true, IBackend? transformerBackend = null, int startStep = 0)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(steps);
         if (video.DType != DType.F32 || video.Shape.Rank != 5 || video.Shape[0] != 1 || video.Shape[1] != 48 ||
@@ -59,11 +59,16 @@ internal static class Magi2Sampler
         FlowMatchEulerDiscreteScheduler vs = new(7), audioSchedule = new(3);
         vs.SetTimesteps(steps);
         audioSchedule.SetTimesteps(steps);
-        Noise(video, seed, "base_video");
-        Noise(audio, seed, "base_audio");
+        if ((uint)startStep >= (uint)steps)
+            throw new ArgumentOutOfRangeException(nameof(startStep));
+        if (startStep == 0)
+        {
+            Noise(video, seed, "base_video");
+            Noise(audio, seed, "base_audio");
+        }
         Magi2Transformer transformer = new(source, packed: true, residency);
         StridedView slots = VideoSlots(v);
-        for (int step = 0; step < steps; step++)
+        for (int step = startStep; step < steps; step++)
         {
             cancel.ThrowIfCancellationRequested();
             DiTUtils.SinusoidalTimestepEmbedding(videoTime, vs.SigmaAt(step) * 1000, v, 64);
