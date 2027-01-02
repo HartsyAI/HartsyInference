@@ -3,6 +3,7 @@ using HartsyInference.Core.Configuration;
 using HartsyInference.Engine.Placement;
 using HartsyInference.Engine.Requests;
 using HartsyInference.LLM.Generation;
+using HartsyInference.LLM.Inkling2;
 using HartsyInference.LLM.Looped;
 using HartsyInference.LLM.Multimodal;
 using HartsyInference.LLM.Ssm;
@@ -48,6 +49,9 @@ internal sealed class TextDeviceSlot
 
     /// <summary>The loaded GGUF looped (latent-recurrent) model (Dory), or null. Its <see cref="Pipeline"/> is built over the model's own generation adapter.</summary>
     public LoopedLanguageModel? Looped { get; set; }
+
+    /// <summary>Mapped Inkling 2 decoder and optional in-file image tower.</summary>
+    public Inkling2LanguageModel? Inkling2 { get; set; }
 
     /// <summary>The loaded host reference model (DeepSeek-V4.1, ERNIE-5.5 or Kimi K3.1), or null. Its <see cref="Pipeline"/> is built over the model's own generation adapter. The slot's <see cref="Backend"/> is a CPU backend for DeepSeek-V4.1, and the requested device for ERNIE-5.5 and Kimi K3.1.</summary>
     public IHostReferenceTextModel? HostReference { get; set; }

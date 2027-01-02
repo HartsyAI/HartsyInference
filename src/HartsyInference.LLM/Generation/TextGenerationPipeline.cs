@@ -84,6 +84,14 @@ public sealed class TextGenerationPipeline
         ct.ThrowIfCancellationRequested();
         int[] promptIds = BuildPromptIds(request);
         if (promptIds.Length == 0) throw new ArgumentException("Prompt produced zero tokens.", nameof(request));
+        if (request.PromptEmbeddings is { } embeds)
+        {
+            // Image placeholder IDs alone cannot identify a cached prefix.
+            if (_model is null || reuse is not null)
+                throw new NotSupportedException("An image prompt needs a fresh sequence on a single generation model.");
+            if (embeds.DType != DType.F32 || embeds.Shape != new TensorShape(1, promptIds.Length, _model.Info.HiddenSize))
+                throw new ArgumentException("Prompt embeddings must contain one F32 hidden row per prompt token.", nameof(request));
+        }
 
         int vocab = _tp?.Config.VocabSize ?? _model!.Info.VocabSize;
         SamplerChain sampler = SamplerChain.FromOptions(request.Sampling, _tokenizer, vocab);
@@ -151,10 +159,16 @@ public sealed class TextGenerationPipeline
             bool stopped;
             int next;
             Span<float> scoreScratch;
+            bool specDecodeRequested = request.SpeculativeDecode ?? EngineKnobs.SpecDecode.Value;
+            bool canSpeculate = scores is null && request.Sampling.Greedy && !request.Sampling.HasJsonConstraint
+                && _model!.Capabilities.SupportsSpeculation && specDecodeRequested;
+            ISpeculativeDraftProvider? sequenceDraft = canSpeculate && DraftSelector is null && _model is ISequenceDraft modelDraft
+                ? modelDraft.OpenDraft(cache) : null;
             // Logits for the LAST prompt position only: sampling reads a single row (see GenericTransformerModel.Prefill).
             // reusedLen is always < promptIds.Length (AcquireCache clamps it), so this chunk is never empty.
             Tensor ProjectLast(Tensor hidden) => interruptible?.ProjectLogits(hidden, 1, ct) ?? _model!.ProjectLogits(hidden, 1);
-            using (Tensor hidden = _model!.Prefill(new PrefillChunk(promptIds.AsMemory(reusedLen), reusedLen, LastRowOnly: true), cache, ct))
+            using (Tensor hidden = _model!.Prefill(new PrefillChunk(promptIds.AsMemory(reusedLen), reusedLen,
+                LastRowOnly: true, Embeds: request.PromptEmbeddings), cache, ct))
             using (Tensor logits = ProjectLast(hidden))
             {
                 Span<float> lastRow = LastRow(logits, 1, vocab);
@@ -195,7 +209,6 @@ public sealed class TextGenerationPipeline
             // one plain decode step apiece. Mutually exclusive with graph decode (graph decode wins when both are
             // eligible — it's the more mature, unconditionally-faster path). See GenerateSpeculative's doc for why
             // this is restricted to greedy, non-JSON-mode requests.
-            bool specDecodeRequested = request.SpeculativeDecode ?? EngineKnobs.SpecDecode.Value;
             // An implicit graph that cannot be recorded (a weight left non-resident, a shape its kernels exclude, too little VRAM for the
             // extra buffers) must not turn a request that worked eagerly into an error: capture first, and drop to the eager loop if it throws.
             GraphDecodeSession? graphSession = null;
@@ -212,8 +225,7 @@ public sealed class TextGenerationPipeline
                     useGraphDecode = false;
                 }
             }
-            bool useSpecDecode = scores is null && !useGraphDecode && request.Sampling.Greedy && !request.Sampling.HasJsonConstraint
-                && _model.Capabilities.SupportsSpeculation && specDecodeRequested;
+            bool useSpecDecode = canSpeculate && !useGraphDecode;
 
             if (useGraphDecode)
             {
@@ -221,7 +233,7 @@ public sealed class TextGenerationPipeline
             }
             else if (useSpecDecode)
             {
-                stopped = GenerateSpeculative(request, cache, promptIds, sampler, next, generated, stops, onToken, ct);
+                stopped = GenerateSpeculative(request, cache, promptIds, sampler, next, generated, stops, onToken, sequenceDraft, ct);
             }
             else
             {
@@ -593,7 +605,8 @@ public sealed class TextGenerationPipeline
     /// <remarks>Each round drafts up to <see cref="SpecMaxDraftTokens"/> tokens via <see cref="DraftSelector"/> when one is set, otherwise via <see cref="DefaultSpecDraftProvider"/> (n-gram match against the prompt + generated-so-far) and verifies them in ONE batched forward pass, reusing the same prefill-shaped <see cref="GenericTransformer.Forward"/> call with a short token span at an arbitrary <c>posStart</c> against an already-partially-filled cache. The longest correct prefix (verified against this model's own greedy pick, row by row) is accepted; a rejected or never-drafted token still costs exactly one forward call, same as the eager loop, so this is a pure speedup on repetitive content and a no-op tax otherwise. Every accepted token's history-dependent sampler state (repetition penalty) is computed in the same left-to-right order the eager loop uses, so output is byte-identical to plain greedy decode. Rejected draft tokens' KV entries were already physically written by the verification forward pass (unavoidable — verification needs every candidate present in the batch before any is judged), so <see cref="IKvCache.Truncate"/> rolls them back on partial/zero acceptance.
     /// <para>Requires <see cref="SamplingOptions.Greedy"/> (no order-independent way to reproduce a non-greedy multinomial draw out of sequence) and excludes JSON grammar mode (its incremental state walker isn't designed to roll back mid-token) — both enforced by the caller's dispatch gate, not re-checked here.</para></remarks>
     private bool GenerateSpeculative(GenerationRequest request, ISequenceState cache, int[] promptIds, SamplerChain sampler,
-        int firstToken, List<int> generated, HashSet<int> stops, Action<int>? onToken, CancellationToken ct)
+        int firstToken, List<int> generated, HashSet<int> stops, Action<int>? onToken, ISpeculativeDraftProvider? sequenceDraft,
+        CancellationToken ct)
     {
         int vocab = _model!.Info.VocabSize;
         int next = firstToken;
@@ -613,7 +626,7 @@ public sealed class TextGenerationPipeline
                 request.MaxTokens - generated.Count);
             // A null provider means the selector disabled speculation: the round then verifies zero drafted tokens,
             // which is the plain one-token decode step and emits the same token.
-            ISpeculativeDraftProvider? provider = selector is null ? DefaultSpecDraftProvider : selector.Select();
+            ISpeculativeDraftProvider? provider = selector is null ? sequenceDraft ?? DefaultSpecDraftProvider : selector.Select();
             long roundStart = selector is null ? 0 : Stopwatch.GetTimestamp();
             int[] draft = provider is null ? [] : provider.Propose(promptIds, generated, maxDraft);
             int k = draft.Length;

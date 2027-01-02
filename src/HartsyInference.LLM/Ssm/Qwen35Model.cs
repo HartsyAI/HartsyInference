@@ -444,7 +444,8 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
         type != DType.F32 && type != DType.F16 && type != DType.BF16 && !(type.IsQuantized && loop);
 
     /// <summary>Loads with the device's exact packed format set.</summary>
-    internal static Qwen35Model Load(string ggufPath, int maxSequenceLength, bool dequantizeToF32, IReadOnlySet<DType>? supported)
+    internal static Qwen35Model Load(string ggufPath, int maxSequenceLength, bool dequantizeToF32, IReadOnlySet<DType>? supported,
+        bool packedGather = false)
     {
         // QUANT-RESIDENT load (2026-07-24): weights stay in their GGUF quantization so every
         // backend.Linear dispatches the fused quant GEMV / dp4a decode paths — the previous
@@ -505,7 +506,7 @@ public sealed unsafe partial class Qwen35Model : IDisposable, ISsmModel, ISsmGra
             bool loopGather = string.Equals(handle.Metadata.GetString("general.architecture"), SenseNovaLoopArchitecture,
                 StringComparison.OrdinalIgnoreCase);
             if (embQ.DType == DType.F32) w["__embed_f32"] = embQ;
-            else if (NeedsEmbeddingCopy(embQ.DType, loopGather))
+            else if (NeedsEmbeddingCopy(embQ.DType, loopGather || packedGather))
             {
                 Tensor embF32 = embQ.DType.IsQuantized ? GgufDequantizer.Dequantize(embQ, DType.F32) : embQ.CastTo(DType.F32);
                 converted.Add(embF32);

@@ -228,6 +228,28 @@ public sealed class HybridCpuReplacementTests
     }
 
     [Fact]
+    public void EagerQ8GatherReadsIdenticalRowsWithoutAFullHostCopy()
+    {
+        using Fixture fixture = new(moe: false, untile: false, nonzeroEmbedding: true);
+        using GgufLoader header = new();
+        header.Load(fixture.Path);
+        BackendCapabilities cuda = new() { Name = "cuda", SupportsQuantized = true };
+        HybridMemoryProfile profile = HybridMemoryProfile.Read(header, cuda, 32, null, null);
+        Assert.Equal(257 * 32 * sizeof(float), profile.PackedGatherBytes);
+        using Qwen35Model expanded = Qwen35Model.Load(fixture.Path, 32);
+        using Qwen35Model packed = Qwen35Model.Load(fixture.Path, 32, false, null, packedGather: true);
+        long Owned(Qwen35Model model) => model.OwnedGgufWeights.Sum(t => t.OwnedHostBytes);
+        Assert.Equal(profile.PackedGatherBytes, Owned(expanded) - Owned(packed));
+        int[] ids = [0, 256, 42, 0];
+        using Tensor expected = new(new TensorShape(1, ids.Length, 32), DType.F32);
+        using Tensor actual = new(expected.Shape, DType.F32);
+        expanded.EmbedLookup(expected, ids);
+        packed.EmbedLookup(actual, ids);
+        Assert.Equal(1f, expected.AsSpan<float>()[0]);
+        Assert.Equal(expected.AsSpan<float>().ToArray(), actual.AsSpan<float>().ToArray());
+    }
+
+    [Fact]
     public void EagerOnlyBackendDoesNotUploadTheGraphEmbeddingTable()
     {
         using IDisposable settings = KnobProfile.Create("hybrid-embedding").With(EngineKnobs.SsmGraph, true).Push();
@@ -466,7 +488,8 @@ public sealed class HybridCpuReplacementTests
         };
         public long Expected { get; }
 
-        public Fixture(bool moe, bool untile, bool mixedRouters = false, int? loopStreams = null, bool[]? slotMask = null, int loopCount = 2)
+        public Fixture(bool moe, bool untile, bool mixedRouters = false, int? loopStreams = null, bool[]? slotMask = null, int loopCount = 2,
+            bool nonzeroEmbedding = false)
         {
             try
             {
@@ -519,7 +542,20 @@ public sealed class HybridCpuReplacementTests
                 void Add(string key, DType type, params long[] shape)
                 {
                     TensorShape dims = new(shape);
-                    writer.AddTensor(key, dims, type, () => new Tensor(dims, type));
+                    writer.AddTensor(key, dims, type, () =>
+                    {
+                        Tensor tensor = new(dims, type);
+                        if (nonzeroEmbedding && key == "token_embd.weight")
+                        {
+                            Span<byte> bytes = tensor.AsSpan<byte>();
+                            for (int i = 0; i < bytes.Length; i += 34)
+                            {
+                                BitConverter.TryWriteBytes(bytes[i..], (Half)1);
+                                bytes.Slice(i + 2, 32).Fill((byte)(1 + i / 34 % 100));
+                            }
+                        }
+                        return tensor;
+                    });
                     // CPU widens every Q8 projection and host-consumed half tensor.
                     if (type != DType.F32) elements += dims.ElementCount;
                 }

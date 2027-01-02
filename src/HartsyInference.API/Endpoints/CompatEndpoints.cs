@@ -431,6 +431,7 @@ public static class CompatEndpoints
 
         RefuseUnsupported(req);
         ImageBudget imageBudget = new();
+        (int? effort, double? level) = ParseReasoningEffort(req.ReasoningEffort ?? req.ChatTemplateKwargs?.ReasoningEffort);
         TextRequest request = new TextRequest
         {
             Memory = req.Hartsy?.Memory,
@@ -446,12 +447,14 @@ public static class CompatEndpoints
             PenaltyLastN = req.RepeatLastN,
             StopSequences = ParseStop(req.Stop),
             Seed = req.Seed.HasValue ? (long)req.Seed.Value : -1,
-            ReasoningEffort = ParseReasoningEffort(req.ReasoningEffort),
+            ReasoningEffort = effort,
+            InklingReasoningEffort = level,
             Loops = ParseLoops(req.Loops),
             EnableThinking = ResolveThinking(req.Thinking, req.ChatTemplateKwargs),
             User = req.User,
             Priority = ParsePriority(req.Priority),
             Greedy = req.Temperature is 0f,
+            SpeculativeDecode = req.SpeculativeDecode,
             Tools = (!toolsSuppressed && req.Tools is { Count: > 0 })
                 ? [.. req.Tools.Select(t => new ToolDefinition
                     {
@@ -518,12 +521,12 @@ public static class CompatEndpoints
     };
 
     /// <summary>One OpenAI message → native <see cref="TextMessage"/>, carrying an assistant turn's <c>tool_calls</c> and a tool turn's <c>tool_call_id</c>/<c>name</c>.</summary>
-    /// <remarks>Array content keeps the order of its text parts, joined into one string, and of its images, in a separate list. A native message holds one text and its
-    /// images apart, so where an image sat between text parts is lost.</remarks>
+    /// <remarks>Keep image positions in the joined text for templates that can render interleaved input.</remarks>
     internal static TextMessage ToTextMessage(ChatMessageDto m, ImageBudget? budget = null)
     {
         budget ??= new ImageBudget();
         List<NativeImageData> images = [];
+        List<int>? offsets = null;
         VideoClip? video = null;
         StringBuilder text = new();
         foreach (ChatContentPart part in m.Content?.Parts ?? Array.Empty<ChatContentPart>())
@@ -535,6 +538,7 @@ public static class CompatEndpoints
                 NativeImageData image = DecodeImageUrl(part.ImageUrl);
                 budget.Take(image);
                 images.Add(image);
+                (offsets ??= []).Add(text.Length);
             }
             else if (part.Type == "video_url")
             {
@@ -550,6 +554,7 @@ public static class CompatEndpoints
             Role = ParseRole(m.Role),
             Content = m.Content?.Text ?? text.ToString(),
             Images = images.Count > 0 ? images : null,
+            ImageTextOffsets = offsets,
             Video = video,
             ToolCalls = m.ToolCalls is { Count: > 0 } ? [.. m.ToolCalls.Select(ToNativeToolCall)] : null,
             ToolCallId = m.ToolCallId,
@@ -662,15 +667,13 @@ public static class CompatEndpoints
         _ => throw new ArgumentException("loops must be a positive integer (the recurrent-block pass count of a looped model)."),
     };
 
-    /// <summary>OpenAI <c>reasoning_effort</c>: a name the engine defines (<c>low</c>, <c>high</c>, <c>max</c>) or an integer in [1, 100]. A string or a number is read
-    /// by <see cref="EncodeOptions.ParseReasoningEffort"/>, the parser the CLI uses; anything else is the caller's error.</summary>
-    internal static int? ParseReasoningEffort(JsonElement? value) => value?.ValueKind switch
+    /// <summary>Reads the same named and numeric reasoning efforts as the CLI.</summary>
+    internal static (int? Effort, double? InklingLevel) ParseReasoningEffort(JsonElement? value) => value?.ValueKind switch
     {
-        null or JsonValueKind.Null => null,
-        JsonValueKind.String => EncodeOptions.ParseReasoningEffort(value.Value.GetString()!),
-        // The number as written: only plain digits are an integer effort, so 1.5 and 1e2 are refused.
-        JsonValueKind.Number => EncodeOptions.ParseReasoningEffort(value.Value.GetRawText()),
-        _ => throw new ArgumentException($"reasoning_effort must be a name (low, high, max) or an integer in [1, {EncodeOptions.MaxReasoningEffort}]."),
+        null or JsonValueKind.Null => (null, null),
+        JsonValueKind.String => Inkling2ChatTemplate.ParseEffort(value.Value.GetString()),
+        JsonValueKind.Number => Inkling2ChatTemplate.ParseEffort(value.Value.GetRawText()),
+        _ => throw new ArgumentException("reasoning_effort must be a name or number."),
     };
 
     /// <summary>OpenAI <c>thinking</c>: <c>enabled</c> or <c>disabled</c>. Unset leaves the template's default.</summary>

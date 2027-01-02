@@ -14,12 +14,14 @@ public sealed class Mistral5Checkpoint : IDisposable
     internal const int ProjectionWindowRows = 256;
     private readonly ShardedSafeTensorSet _weights;
     private readonly JsonElement _vision;
+    private readonly string _paramsPath;
 
-    private Mistral5Checkpoint(Mistral5Config config, ShardedSafeTensorSet weights, JsonElement vision)
+    private Mistral5Checkpoint(Mistral5Config config, ShardedSafeTensorSet weights, JsonElement vision, string paramsPath)
     {
         Config = config;
         _weights = weights;
         _vision = vision;
+        _paramsPath = paramsPath;
     }
 
     /// <summary>The architecture read from the params file beside the weights.</summary>
@@ -67,14 +69,15 @@ public sealed class Mistral5Checkpoint : IDisposable
         string fullPath = Path.GetFullPath(path);
         bool directory = Directory.Exists(fullPath);
         string root = directory ? fullPath : Path.GetDirectoryName(fullPath)!;
-        string parameters = File.ReadAllText(Path.Combine(root, "params.json"));
+        string paramsPath = Path.Combine(root, "params.json");
+        string parameters = File.ReadAllText(paramsPath);
         Mistral5Config config = Mistral5Config.Parse(parameters);
         using JsonDocument document = JsonDocument.Parse(parameters);
         JsonElement vision = document.RootElement.TryGetProperty("vision_encoder", out JsonElement media) ? media.Clone() : default;
         ShardedSafeTensorSet weights = directory
             ? ShardedSafeTensorSet.OpenIndex(root, options: null, indexFileName: IndexFile)
             : ShardedSafeTensorSet.OpenFiles([fullPath]);
-        return new(config, weights, vision);
+        return new(config, weights, vision, paramsPath);
     }
 
     internal Mistral5VisionTower VisionTower() => FindVisionTower()
@@ -100,6 +103,9 @@ public sealed class Mistral5Checkpoint : IDisposable
             || pair.Key.StartsWith("vision_language_adapter.", StringComparison.Ordinal)
             || pair.Key.StartsWith("pre_mm_projector_norm.", StringComparison.Ordinal)
             || pair.Key.StartsWith("patch_merger.", StringComparison.Ordinal)).Sum(static pair => pair.Value.ByteLength));
+
+    /// <summary>Reads draft settings only for callers constructing a native MTP component.</summary>
+    internal Mistral5Config ReadDraftConfig() => Mistral5Config.ParseDraft(File.ReadAllText(_paramsPath), Config);
 
     internal (long Dense, long Experts) EstimateMappedBytes()
     {
@@ -226,10 +232,28 @@ public sealed class Mistral5Checkpoint : IDisposable
         if (!block.UsesExperts)
             throw new ArgumentException("The selected Mistral 5 block has no routed experts.", nameof(blockIndex));
 
-        string prefix = string.Create(CultureInfo.InvariantCulture, $"layers.{block.MixerSlot}.experts.{expertIndex}.");
-        PackedMxfp4Projection up = Projection(prefix + "w1", Config.ExpertIntermediateSize, Config.ExpertLatentSize);
-        PackedMxfp4Projection down = Projection(prefix + "w2", Config.ExpertLatentSize, Config.ExpertIntermediateSize);
-        return new(null, up, down);
+        string prefix = string.Create(CultureInfo.InvariantCulture, $"layers.{block.MixerSlot}.");
+        return GetExpert(prefix, Config, expertIndex);
+    }
+
+    /// <summary>Maps one packed expert under the target or draft layer namespace.</summary>
+    internal PackedMxfp4Expert GetExpert(string layerPrefix, Mistral5Config config, int expertIndex)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(expertIndex);
+        ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(expertIndex, config.Experts);
+        string prefix = string.Create(CultureInfo.InvariantCulture, $"{layerPrefix}experts.{expertIndex}.");
+        PackedMxfp4Projection up = Projection(prefix + "w1", config.ExpertIntermediateSize, config.ExpertLatentSize);
+        try
+        {
+            PackedMxfp4Projection down = Projection(prefix + "w2", config.ExpertLatentSize, config.ExpertIntermediateSize);
+            return new(null, up, down);
+        }
+        catch
+        {
+            up.Packed.Dispose();
+            up.Recipe.Scale!.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Packs a selected Nano BF16 projection from its native F32 scale companion into caller-owned tensors.</summary>
@@ -243,7 +267,21 @@ public sealed class Mistral5Checkpoint : IDisposable
     }
 
     private PackedMxfp4Projection Projection(string key, int rows, int columns)
-        => PackedMxfp4Projection.Create(GetTensor(key + ".weight"), GetTensor(key + ".weight_scale"), rows, columns, key);
+    {
+        Tensor packed = GetTensor(key + ".weight");
+        Tensor? scale = null;
+        try
+        {
+            scale = GetTensor(key + ".weight_scale");
+            return PackedMxfp4Projection.Create(packed, scale, rows, columns, key);
+        }
+        catch
+        {
+            scale?.Dispose();
+            packed.Dispose();
+            throw;
+        }
+    }
 
     /// <inheritdoc/>
     public void Dispose() => _weights.Dispose();

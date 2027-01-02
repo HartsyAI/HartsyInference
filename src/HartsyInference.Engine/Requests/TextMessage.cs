@@ -12,6 +12,10 @@ public sealed record TextMessage
     /// <summary>Attached images for multimodal turns; null/empty for text-only.</summary>
     public IReadOnlyList<ImageData>? Images { get; init; }
 
+    /// <summary>For interleaved input, the UTF-16 offset in <see cref="Content"/> of each image in order. Inkling 2 places
+    /// images before the text when this is null.</summary>
+    public IReadOnlyList<int>? ImageTextOffsets { get; init; }
+
     /// <summary>An attached video container (decoded with ffmpeg and sampled per the model's video settings), for video-capable models.
     /// A model without video input refuses a request that carries one.</summary>
     public VideoClip? Video { get; init; }
@@ -29,6 +33,6 @@ public sealed record TextMessage
     /// <summary>Name of the tool a <see cref="TextRole.Tool"/> turn answers for (OpenAI's <c>name</c>).</summary>
     public string? Name { get; init; }
 
-    /// <summary>The model's reasoning for an assistant turn, carried back in a conversation. The prompt builder does not render it yet.</summary>
+    /// <summary>Prior assistant reasoning, for templates that render it in the conversation.</summary>
     public string? ReasoningContent { get; init; }
 }

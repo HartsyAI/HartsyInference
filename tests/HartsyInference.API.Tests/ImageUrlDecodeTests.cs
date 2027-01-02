@@ -13,6 +13,30 @@ public sealed class ImageUrlDecodeTests
     private static string DataUri(byte[] png) => "data:image/png;base64," + Convert.ToBase64String(png);
 
     [Fact]
+    public void InterleavedImagesKeepTheirOffsetsInTheJoinedText()
+    {
+        string png = DataUri(TestPngBuilder.RotatedTransparentPage());
+        ChatMessageDto dto = new()
+        {
+            Role = "tool",
+            Content = new ChatMessageContent
+            {
+                Parts =
+                [
+                    new ChatContentPart { Type = "image_url", ImageUrl = png },
+                    new ChatContentPart { Type = "text", Text = "🍎" },
+                    new ChatContentPart { Type = "image_url", ImageUrl = png },
+                    new ChatContentPart { Type = "text", Text = "tree" },
+                ],
+            },
+        };
+        TextMessage message = CompatEndpoints.ToTextMessage(dto);
+        Assert.Equal("🍎tree", message.Content);
+        Assert.Equal([0, 2], message.ImageTextOffsets);
+        Assert.Equal(2, message.Images!.Count);
+    }
+
+    [Fact]
     public void APngTurnedByItsOrientationChunkComesBackUprightWithItsAlpha()
     {
         NativeImageData image = CompatEndpoints.DecodeImageUrl(DataUri(TestPngBuilder.RotatedTransparentPage()));
