@@ -29,8 +29,11 @@ internal static class TextSamplingDefaults
         Thinking: new Mode(Temperature: 1.0, TopP: 0.95, TopK: 20, MinP: 0.0, RepetitionPenalty: 1.0),
         NonThinking: new Mode(Temperature: 0.7, TopP: 0.80, TopK: 20, MinP: 0.0, RepetitionPenalty: 1.0));
 
+    private static readonly Mode Inkling2 = new(Temperature: 1.0, TopP: 1.0, TopK: 50, MinP: 0.0, RepetitionPenalty: 1.0);
+
     private static readonly Dictionary<string, Recommendation> ByArchitecture = new(StringComparer.Ordinal)
     {
+        [LLM.Inkling2.Inkling2Config.Architecture] = new(Inkling2, Inkling2),
         [SsmLanguageModel.Qwen4GgufArchitecture] = Qwen4,   // the GGUF architecture key: "qwen4exp", whatever the file is called
         [Qwen4TextModel.ModelType] = Qwen4,                 // the Hugging Face model_type: "qwen4_moe"
     };
@@ -38,6 +41,7 @@ internal static class TextSamplingDefaults
     // Kept apart from the recommendations: a family that gets a sampling recommendation does not start thinking by default with it.
     private static readonly HashSet<string> ThinkingByDefault = new(StringComparer.Ordinal)
     {
+        LLM.Inkling2.Inkling2Config.Architecture,
         SsmLanguageModel.Qwen4GgufArchitecture,
         Qwen4TextModel.ModelType,
     };
@@ -46,23 +50,23 @@ internal static class TextSamplingDefaults
     internal static string? ArchitectureOf(TextDeviceSlot slot)
         => slot.SsmModel?.Architecture
             ?? (slot.HostReference is Qwen4TextModel ? Qwen4TextModel.ModelType : null)
-            ?? slot.Model?.Architecture ?? slot.Looped?.Architecture ?? slot.TpCheckpoint?.Architecture;
+            ?? slot.Model?.Architecture ?? slot.Looped?.Architecture ?? slot.Inkling2?.Architecture ?? slot.TpCheckpoint?.Architecture;
 
     /// <summary>Whether a request that sets neither a thinking switch nor an effort renders in thinking mode on
-    /// <paramref name="architecture"/>. Qwen4's reference
-    /// encoder maps an unset switch and effort to <c>high</c>, so it thinks; every other family's template reads an unset switch as off.</summary>
+    /// <paramref name="architecture"/>. Qwen4 and Inkling 2 default to <c>high</c>.</summary>
     internal static bool ThinksByDefault(string? architecture) => architecture is not null && ThinkingByDefault.Contains(architecture);
 
     /// <summary>Whether the request renders in thinking mode: its switch when set, else thinking when it names an effort (the encoders
     /// read an effort as asking for
     /// thinking), else the architecture's default. The sampler reads the mode the prompt renders in.</summary>
     internal static bool IsThinking(TextRequest request, string? architecture = null) =>
-        request.EnableThinking ?? (request.ReasoningEffort is not null || ThinksByDefault(architecture));
+        request.EnableThinking ?? (request.InklingReasoningEffort is double level
+            ? level > 0 : request.ReasoningEffort is not null || ThinksByDefault(architecture));
 
     /// <summary>The request with its unset thinking switch filled in for an architecture that thinks by default, so every route that
     /// renders it (text, image) agrees. A switch or effort the request sets is kept.</summary>
     internal static TextRequest WithDefaultThinking(TextRequest request, string? architecture) =>
-        request.EnableThinking is null && request.ReasoningEffort is null &&
+        request.EnableThinking is null && request.ReasoningEffort is null && request.InklingReasoningEffort is null &&
             ThinksByDefault(architecture) ? request with { EnableThinking = true } : request;
 
     /// <summary>The recommendation for <paramref name="architecture"/>, or null when it has none.</summary>

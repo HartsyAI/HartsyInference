@@ -57,6 +57,9 @@ public sealed class SsmGenerationPipeline
         catch (Exception ex) { HartsyInference.Core.Logging.Logs.Warning($"ssm weight preload failed (continuing lazy): {ex.Message}"); }
     }
 
+    /// <summary>Prevent a later greedy request from uploading a table excluded at placement.</summary>
+    internal bool EagerDecodeOnly { get; init; }
+
     /// <summary>Uploads the tables graph decode reads (the F32 embedding table, 3.9 GB for a 248 K-token vocabulary) and says whether the device kept them resident. On Windows the
     /// engine's preload guard leaves a table that would take the free memory below <c>vram.preloadHeadroomMb</c> on the host, and the captured gather then uploads it on every step:
     /// Qwen3.5-9B Q4_K_M measured 1.3 tok/s with graph decode against 41 eager on an RTX 3060. A backend that reports no device memory is not asked.</summary>
@@ -104,7 +107,7 @@ public sealed class SsmGenerationPipeline
         ISsmPrefixReuse? reuse = reuseKey is null ? null : _model as ISsmPrefixReuse;
         int reused = reuse?.ReusePrefix(promptIds, maxTokens, reuseKey!) ?? 0;
         if (reuse is null) _model.ResetState();
-        bool useGraph = request.Sampling.Greedy && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
+        bool useGraph = !EagerDecodeOnly && request.Sampling.Greedy && !request.Sampling.HasJsonConstraint && !request.Sampling.HasHostPenalty
             && request.Sampling.RepetitionPenalty == 1.0f && _model is ISsmGraphDecodable { GraphDecodeReady: true }
             && _backend.GraphDecodeSupported && EngineKnobs.SsmGraph.Value
             && GraphDecodeFits(_model, promptIds.Length, maxTokens);

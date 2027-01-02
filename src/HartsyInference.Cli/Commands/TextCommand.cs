@@ -126,11 +126,6 @@ public sealed class TextCommand : Command<TextCommand.Settings>
         [Description("Print only the answer of a reasoning model; its thinking still runs but is not shown (streamed runs show it dimmed by default).")]
         public bool HideThinking { get; init; }
 
-        /// <summary>Reasoning effort for models that take one (DeepSeek-V4.1 thinking mode): <c>low</c>, <c>high</c>, <c>max</c>, or an integer in [1, 100]. Unset uses the template default.</summary>
-        [CommandOption("--reasoning-effort")]
-        [Description("Reasoning effort for models that take one (DeepSeek-V4.1 thinking): low, high, max, or an integer in [[1, 100]].")]
-        public string? ReasoningEffort { get; init; }
-
         /// <summary>Recurrent-block passes for a looped model (Dory: 1 to 4); unset uses the checkpoint's default. Ignored by other models.</summary>
         [CommandOption("--loops")]
         [Description("Recurrent-block passes for a looped model (Dory: 1 fastest, 4 most accurate). Unset uses the checkpoint default.")]
@@ -286,7 +281,8 @@ public sealed class TextCommand : Command<TextCommand.Settings>
 
         if (settings.ForcesGreedyTemperature)
         {
-            AnsiConsole.MarkupLine("[yellow]--graph-decode requires greedy sampling; forcing --temperature to 0.[/]");
+            string option = settings.GraphDecode ? "--graph-decode" : "--speculative-decode";
+            AnsiConsole.MarkupLine($"[yellow]{option} requires greedy sampling. Setting --temperature to 0.[/]");
         }
 
         EngineOptions? options;
@@ -334,8 +330,6 @@ public sealed class TextCommand : Command<TextCommand.Settings>
             parameters.Put("thinking", thinking ? "true" : "false");
         else if (settings.NoThinking)
             parameters.Put("thinking", "false");
-        if (settings.ReasoningEffort is { Length: > 0 } effort)
-            parameters.Put("reasoning-effort", effort);
         parameters.Put("hide-thinking", settings.HideThinking ? "true" : "false");
         if (settings.Loops is { } loops)
         {

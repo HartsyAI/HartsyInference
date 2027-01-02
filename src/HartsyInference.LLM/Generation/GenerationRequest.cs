@@ -1,3 +1,4 @@
+using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.ChatTemplates;
 using HartsyInference.LLM.Sampling;
 
@@ -31,6 +32,9 @@ public sealed record GenerationRequest
     /// <summary>Reasoning effort in [1, 100] for a template that takes one (DeepSeek-V4.1 thinking mode); null uses the template's default. Templates without one ignore it.</summary>
     public int? ReasoningEffort { get; init; }
 
+    /// <summary>Inkling 2's native effort in [0, 0.99]. Takes precedence over <see cref="ReasoningEffort"/>.</summary>
+    public double? InklingReasoningEffort { get; init; }
+
     /// <summary>Passes of the recurrent block for a looped (latent-recurrent) model such as Dory, 1 up to the loaded model's maximum (4 by default):
     /// more loops trade latency for accuracy from the same weights. Null takes the checkpoint's default; other models ignore it.</summary>
     public int? Loops { get; init; }
@@ -38,6 +42,9 @@ public sealed record GenerationRequest
 
     /// <summary>Pre-tokenized prompt ids; when set, templating and tokenization are skipped entirely.</summary>
     public IReadOnlyList<int>? RawTokenIds { get; init; }
+
+    /// <summary>Borrowed F32 prompt rows with image features spliced in. Valid only with a fresh, unscheduled sequence.</summary>
+    internal Tensor? PromptEmbeddings { get; init; }
 
     /// <summary>Maximum number of new tokens to generate.</summary>
     public int MaxTokens { get; init; } = 256;
@@ -69,7 +76,8 @@ public sealed record GenerationRequest
     /// <summary>The messages the template actually renders: <see cref="Messages"/> with <see cref="SystemPrompt"/> prepended as a system turn unless they already open with one; null when <see cref="Messages"/> is null. Parsers must resolve their initial state from this view, not from <see cref="Messages"/>.</summary>
     public IReadOnlyList<ChatMessage>? EffectiveMessages() => Messages is null ? null : PromptBuilder.WithSystemPrompt(Messages, SystemPrompt);
 
-    /// <summary>Overrides whether prompt-lookup speculative decoding is attempted (null defers to <c>numerics.specDecode</c>); requires greedy non-JSON <see cref="Sampling"/>, is skipped when <see cref="GraphDecode"/> is eligible, and uses no draft model — drafts come from n-gram matches against the prompt/generated-so-far, so it speeds up repetitive content but costs nothing extra on prose (an unmatched draft degenerates to one plain decode step).</summary>
+    /// <summary>Enables greedy non-JSON speculative decoding. Uses a configured or model-provided draft when available,
+    /// otherwise prompt lookup. Null defers to <c>numerics.specDecode</c>. Graph replay takes precedence.</summary>
     public bool? SpeculativeDecode { get; init; }
 
     /// <summary>Sizes a FRESH retained sequence's KV capacity (tokens) when

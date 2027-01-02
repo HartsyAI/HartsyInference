@@ -21,6 +21,9 @@ public sealed unsafe class Codec_IQ4_NL : GgufCodecBase
         -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
     };
 
+    /// <summary>Signed reconstruction levels in packed nibble order, shared with direct IQ4_NL projections.</summary>
+    public static ReadOnlySpan<sbyte> Codebook => KValues;
+
     public override void DequantizeToF32(byte* src, float* dst, long elementCount)
     {
         long numBlocks = (elementCount + BlockElems - 1) / BlockElems;

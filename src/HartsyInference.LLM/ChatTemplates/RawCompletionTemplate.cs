@@ -14,6 +14,7 @@ public sealed class RawCompletionTemplate : IChatTemplate
 {
     private readonly int[] _prefix;
     private readonly int[] _suffix;
+    private int? ImageTokenId { get; init; }
 
     /// <summary>A template that adds no special ids.</summary>
     public RawCompletionTemplate() : this([], [])
@@ -32,6 +33,9 @@ public sealed class RawCompletionTemplate : IChatTemplate
     /// <inheritdoc/>
     public string Name => "raw";
 
+    /// <summary>For a base vision model, emit a trusted image id at each attachment, preserving the tokenizer's raw sequence framing.</summary>
+    internal RawCompletionTemplate WithImageToken(int imageTokenId) => new(_prefix, _suffix) { ImageTokenId = imageTokenId };
+
     /// <inheritdoc/>
     /// <remarks>No chat structure to speak of — <paramref name="addGenerationPrompt"/> and <paramref name="enableThinking"/> are accepted for interface parity but ignored. Messages, the system prompt included, are joined with a blank line.</remarks>
     public int[] Encode(ILlmTokenizer tokenizer, IReadOnlyList<ChatMessage> messages, bool addGenerationPrompt, bool? enableThinking = null)
@@ -40,12 +44,32 @@ public sealed class RawCompletionTemplate : IChatTemplate
         ArgumentNullException.ThrowIfNull(messages);
 
         StringBuilder sb = new();
+        List<int>? pieces = null;
         for (int i = 0; i < messages.Count; i++)
         {
             if (i > 0) sb.Append("\n\n");
-            sb.Append(messages[i].Content);
+            if (ImageTokenId is not int imageTokenId || messages[i].Blocks is not { Count: > 0 } blocks)
+            {
+                sb.Append(messages[i].Content);
+                continue;
+            }
+            foreach (ContentBlock block in blocks)
+            {
+                if (block is TextBlock content)
+                    sb.Append(content.Text);
+                else if (block is ImageBlock)
+                {
+                    pieces ??= [.. _prefix];
+                    if (sb.Length > 0) pieces.AddRange(tokenizer.EncodeOrdinary(sb.ToString()));
+                    sb.Clear();
+                    pieces.Add(imageTokenId);
+                }
+                else
+                    throw new NotSupportedException("Raw multimodal prompts accept text and image blocks.");
+            }
         }
-        int[] text = tokenizer.EncodeOrdinary(sb.ToString());
+        int[] text = sb.Length > 0 ? tokenizer.EncodeOrdinary(sb.ToString()) : [];
+        if (pieces is not null) return [.. pieces, .. text, .. _suffix];
         if (_prefix.Length == 0 && _suffix.Length == 0) return text;
         return [.. _prefix, .. text, .. _suffix];
     }

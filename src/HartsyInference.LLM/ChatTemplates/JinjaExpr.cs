@@ -340,12 +340,16 @@ internal sealed class BinaryExpr(string op, Expr left, Expr right) : Expr
     }
 }
 
-/// <summary>Unary <c>-x</c> — negates as a long, matching <see cref="BinaryExpr"/>'s integer arithmetic (every Jinja number literal here is a long).</summary>
+/// <summary>Unary <c>-x</c>, retaining the operand's numeric type.</summary>
 internal sealed class UnaryMinusExpr(Expr operand) : Expr
 {
     public override IEnumerable<Expr> Children => [operand];
 
-    public override object? Eval(JinjaEngine.Scope scope) => -(long)Values.ToD(operand.Eval(scope));
+    public override object? Eval(JinjaEngine.Scope scope)
+    {
+        object? value = operand.Eval(scope);
+        return value is double d ? (object)-d : -(long)Values.ToD(value);
+    }
 }
 
 internal sealed class TernaryExpr(Expr cond, Expr ifTrue, Expr ifFalse) : Expr
@@ -391,6 +395,8 @@ internal sealed class FilterExpr(Expr inner, string name, List<Expr> args) : Exp
             case "items":
                 if (v is Dictionary<string, object?> dict) return dict.Select(kv => (object?)new List<object?> { kv.Key, kv.Value }).ToList();
                 throw new InvalidOperationException("Jinja filter 'items' needs a mapping.");
+            case "float": return Float(v, scope);
+            case "dictsort": return DictSort(v, scope);
             case "tojson": return Values.ToJson(v, ReadJsonStyle(scope));
             case "selectattr": return SelectAttribute(v, scope, keep: true);
             case "rejectattr": return SelectAttribute(v, scope, keep: false);
@@ -405,6 +411,38 @@ internal sealed class FilterExpr(Expr inner, string name, List<Expr> args) : Exp
                   return (onFalsy ? !Values.Truthy(v) : v is null) && args.Count > 0 ? args[0].Eval(scope) : v; }
             default: throw new NotSupportedException($"Jinja filter '{name}'");
         }
+    }
+
+    /// <summary>Jinja's float conversion with a caller-supplied fallback for unconvertible values.</summary>
+    private object? Float(object? value, JinjaEngine.Scope scope)
+    {
+        if (Values.IsNum(value)) return Values.ToD(value);
+        if (value is bool flag) return flag ? 1.0 : 0.0;
+        if (value is string s && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double number)) return number;
+        return args.Count == 0 ? 0.0 : args[0].Eval(scope);
+    }
+
+    /// <summary>Jinja dictsort returns key/value pairs in stable order. Inkling sorts tool argument keys case-sensitively.</summary>
+    private List<object?> DictSort(object? value, JinjaEngine.Scope scope)
+    {
+        if (value is not Dictionary<string, object?> map) throw new InvalidOperationException("Jinja filter 'dictsort' needs a mapping.");
+        (List<object?> positional, Dictionary<string, object?> named) = Evaluate(scope);
+        object? Option(int index, string key) => positional.Count > index ? positional[index] : named.GetValueOrDefault(key);
+        bool caseSensitive = Values.Truthy(Option(0, "case_sensitive"));
+        object? by = Option(1, "by");
+        if (by is not (null or "key" or "value")) throw new FormatException("Jinja 'dictsort' sorts by key or value.");
+        bool reverse = Values.Truthy(Option(2, "reverse"));
+        object? SortKey(KeyValuePair<string, object?> entry)
+        {
+            object? key = by is "value" ? entry.Value : entry.Key;
+            return !caseSensitive && key is string text ? text.ToLowerInvariant() : key;
+        }
+        Comparer<object?> comparer = Comparer<object?>.Create(static (a, b) =>
+            a is string x && b is string y ? string.CompareOrdinal(x, y)
+            : Values.IsNum(a) && Values.IsNum(b) ? Values.ToD(a).CompareTo(Values.ToD(b))
+            : throw new InvalidOperationException("Jinja 'dictsort' needs comparable values."));
+        return (reverse ? map.OrderByDescending(SortKey, comparer) : map.OrderBy(SortKey, comparer))
+            .Select(static kv => (object?)new List<object?> { kv.Key, kv.Value }).ToList();
     }
 
     /// <summary>The arguments of the filter call split into positional values and <c>name=value</c> ones.</summary>
@@ -853,7 +891,7 @@ internal static class ExprParser
             if (t.TrySymbol("."))
             {
                 // Jinja also reads `list.0` as the item at that index.
-                if (t.TryNumber(out long item)) e = new IndexExpr(e, new LiteralExpr(item));
+                if (t.TryNumber(out object? item, integerOnly: true)) e = new IndexExpr(e, new LiteralExpr(item));
                 else e = new MemberExpr(e, t.ReadIdent());
             }
             else if (t.TrySymbol("["))
@@ -920,7 +958,7 @@ internal static class ExprParser
     private static Expr ParsePrimary(Tokenizer t)
     {
         if (t.TryString(out string str)) return new LiteralExpr(str);
-        if (t.TryNumber(out long num)) return new LiteralExpr(num);
+        if (t.TryNumber(out object? num)) return new LiteralExpr(num);
         if (t.TrySymbol("("))
         {
             if (t.TrySymbol(")")) return new ListLiteralExpr([]);
@@ -1131,14 +1169,27 @@ internal sealed class Tokenizer
         return true;
     }
 
-    public bool TryNumber(out long value)
+    public bool TryNumber(out object? value, bool integerOnly = false)
     {
         SkipWs();
-        value = 0;
+        value = null;
         int start = _p;
         while (_p < _s.Length && char.IsDigit(_s[_p])) _p++;
         if (_p == start) return false;
-        value = long.Parse(_s.AsSpan(start, _p - start), CultureInfo.InvariantCulture);
+        int wholeEnd = _p;
+        if (!integerOnly && _p + 1 < _s.Length && _s[_p] == '.' && char.IsAsciiDigit(_s[_p + 1]))
+        {
+            _p++;
+            while (_p < _s.Length && char.IsAsciiDigit(_s[_p])) _p++;
+        }
+        if (!integerOnly && _p < _s.Length && _s[_p] is 'e' or 'E')
+        {
+            _p++;
+            if (_p < _s.Length && _s[_p] is '+' or '-') _p++;
+            while (_p < _s.Length && char.IsAsciiDigit(_s[_p])) _p++;
+        }
+        ReadOnlySpan<char> literal = _s.AsSpan(start, _p - start);
+        value = _p == wholeEnd ? (object)long.Parse(literal, CultureInfo.InvariantCulture) : double.Parse(literal, CultureInfo.InvariantCulture);
         return true;
     }
 

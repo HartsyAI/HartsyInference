@@ -34,6 +34,7 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\ForwardingBackend.cs" Link="Shared\ForwardingBackend.cs" />
+    <Compile Include="..\Shared\Inkling2VisionFixture.cs" Link="Shared\Inkling2VisionFixture.cs" />
     <Compile Include="..\Shared\NemotronTinyRelease.cs" Link="Shared\NemotronTinyRelease.cs" />
     <Compile Include="..\Shared\ClefTinyRelease.cs" Link="Shared\ClefTinyRelease.cs" />
     <Compile Include="..\Shared\RealWeightsFactAttribute.cs" Link="Shared\RealWeightsFactAttribute.cs" />
