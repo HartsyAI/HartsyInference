@@ -82,7 +82,11 @@ internal sealed partial class DeFormerNetwork
         {
             string block = $"bottleneck.blocks.{i}";
             Axis(slots, bins, block + ".time_attn", time, acrossTime: true, cancel);
-            Axis(slots, bins, block + ".freq_attn", freq, acrossTime: false, cancel);
+            // The MLP is row-local. CUDA can consume the complete frequency groups before the host transpose.
+            string mlp = block + ".mlp";
+            bool deviceMlp = _backend.Device.IsCuda;
+            Axis(slots, bins, block + ".freq_attn", freq, acrossTime: false, cancel, deviceMlp ? mlp : null);
+            if (deviceMlp) continue;
             for (int row = 0; row < pixels * Slots; row += BatchRows)
             {
                 cancel.ThrowIfCancellationRequested();
@@ -90,14 +94,15 @@ internal sealed partial class DeFormerNetwork
                 using Tensor batch = new(new TensorShape(count, _width), DType.F32);
                 Span<float> values = slots.AsSpan(row * _width, count * _width);
                 values.CopyTo(batch.AsSpan<float>());
-                FeedForward(block + ".mlp", batch);
+                FeedForward(mlp, batch);
                 batch.AsReadOnlySpan<float>().CopyTo(values);
             }
         }
         return slots;
     }
 
-    private void Axis(float[] slots, int bins, string name, Positions positions, bool acrossTime, CancellationToken cancel)
+    private void Axis(float[] slots, int bins, string name, Positions positions, bool acrossTime, CancellationToken cancel,
+        string? mlp = null)
     {
         int groups = acrossTime ? bins : Time;
         int tokens = acrossTime ? Time : bins;
@@ -109,6 +114,11 @@ internal sealed partial class DeFormerNetwork
             using Tensor rows = new(new TensorShape(count * Slots * tokens, _width), DType.F32);
             Transfer(rows.AsSpan<float>(), false);
             Attention(name, rows, positions);
+            if (mlp is not null)
+            {
+                cancel.ThrowIfCancellationRequested();
+                FeedForward(mlp, rows);
+            }
             Transfer(rows.AsSpan<float>(), true);
 
             void Transfer(Span<float> values, bool writeBack)
