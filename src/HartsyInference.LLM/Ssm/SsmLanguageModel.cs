@@ -37,7 +37,11 @@ public sealed class SsmLanguageModel : IDisposable
     /// <summary>Loads the GGUF at <paramref name="path"/>, whose <c>general.architecture</c> is <paramref name="architecture"/> (caller already knows this from a cheap metadata peek — see <see cref="IsSsmArchitecture"/>).</summary>
     /// <param name="dequantizeToF32">For the Qwen3.5 family: expand the quantized weights to F32 at load (a backend without a quantized multiply).</param>
     /// <param name="backend">The backend a <c>qwen4exp</c> trunk runs on (CPU or CUDA); the other architectures ignore it.</param>
-    public static SsmLanguageModel Load(string path, string architecture, bool dequantizeToF32 = false, IBackend? backend = null)
+    public static SsmLanguageModel Load(string path, string architecture, bool dequantizeToF32 = false, IBackend? backend = null) =>
+        Load(path, architecture, dequantizeToF32, backend, packedGather: false);
+
+    /// <summary>Use on-demand embedding rows when the placement has excluded the graph table.</summary>
+    internal static SsmLanguageModel Load(string path, string architecture, bool dequantizeToF32, IBackend? backend, bool packedGather)
     {
         if (architecture == Qwen4GgufArchitecture) return LoadQwen4Gguf(path, backend ?? throw new ArgumentNullException(nameof(backend), "The qwen4exp route needs a backend."));
         ISsmModel model = architecture switch
@@ -47,7 +51,7 @@ public sealed class SsmLanguageModel : IDisposable
             "rwkv7" => Rwkv7Model.Load(path),
             "rwkv6" or "rwkv" => RwkvModel.Load(path),
             "qwen35" or "qwen35moe" or "sensenova_loop" => Qwen35Model.Load(path, Qwen35Model.MaxAttnSeqLen, dequantizeToF32,
-                backend?.Capabilities.QuantizedTypes),
+                backend?.Capabilities.QuantizedTypes, packedGather),
             _ => throw new NotSupportedException($"'{architecture}' is not a supported SSM architecture."),
         };
         try
