@@ -1,3 +1,4 @@
+import {qwen35Identity} from './qwen35.mjs';
 import {magiIdentity} from './magi2.mjs';
 // Pure policy checks shared between local replay and the review workflow. No user-defined predicates or thresholds.
 import {digest, matches, positive, requireValue} from './validation.mjs';
@@ -18,6 +19,7 @@ const policies = new Map([
   ['text-cancellation', 'reply.json'],
   ['mistral5-mtp', 'mtp.json'],
   ['mistral5-vision', 'vision.json'],
+  ['qwen35-eager-q8', 'qwen35.json'],
   ['qwen4-mapped-trim', 'turns.json'],
   ['qwen4-host-gather', 'turns.json'],
   ['timed-transcript', 'transcript.json'],
@@ -28,6 +30,7 @@ export function runnerSummary(policy, count) {
   if (policy === 'inkling2-reference' && positive(count))
     return count + ' exact text completion IDs and two ordered image colors';
   const units = {'frames.rgb': 'RGB bytes with matched stereo', 'control.rgb': 'RGB values', 'original.rgb': 'RGB values', 'reply.json': 'scored tokens',
+    'qwen35.json': 'Qwen3.5 Q8 generated token IDs with constrained CUDA placement',
     'turns.json': 'cold and warm generated token IDs', 'transcript.json': 'aligned words', 'occupancy.f32': 'voxel logits',
     'mtp.json': 'greedy Nano completion IDs with checked target and draft cursors',
     'vision.json': 'scored control tokens and the Nano image transition'};
@@ -66,6 +69,7 @@ export function runnerIdentity(receipt, pair, name, builds, seen) {
     visionIdentity(arm, candidate);
     return identity;
   }
+  if (receipt.required === 'qwen35.json') return [...identity, ...qwen35Identity(arm, candidate)];
   if (receipt.required === 'turns.json') return [...identity, ...mappedIdentity(arm, candidate ? pair.baseline.direct : null)];
   if (receipt.required === 'reply.json') {
     const e = d.events;
