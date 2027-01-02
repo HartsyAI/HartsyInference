@@ -162,7 +162,11 @@ public sealed class MeshAssetTests : IDisposable
         Assert.Empty(service.MissingAssets(spec));
         Assert.Empty(ModelDownloader.MissingAssets(entry, folder));
         Assert.True(inventory.Paths.Count(path => path == file) >= 3);
-        Assert.Equal(new FileInfo(file).Length, inventory.Status.Assets.Where((_, i) => inventory.Paths[i] == file).Sum(row => row.SizeBytes));
+        long?[] sizes = [.. inventory.Status.Assets.Where((_, i) => inventory.Paths[i] == file).Select(row => row.SizeBytes)];
+        Assert.All(sizes, size => Assert.True(size > 0));
+        // Some catalogs list only the three shape flows. The unlisted texture group has three F32 scalars here.
+        long uncatalogued = entry.Assets.Any(a => a.FileName == Trellis2ModelFiles.TextureFlow1024File) ? 0 : 3 * sizeof(float);
+        Assert.Equal(new FileInfo(file).Length - uncatalogued, sizes.Sum());
         ModelPrefetchResult result = await ModelPrefetchService.PrefetchMeshAsync(spec, null,
             (_, _) => throw new InvalidOperationException("No download expected"), CancellationToken.None);
         Assert.Equal(Path.Combine(folder, Trellis2ModelFiles.PipelineFile), result.PrimaryPath);
