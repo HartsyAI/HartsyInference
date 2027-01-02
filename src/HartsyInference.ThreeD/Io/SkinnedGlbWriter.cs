@@ -179,12 +179,16 @@ public static class SkinnedGlbWriter
         return matrices;
     }
 
-    internal static byte[] JointBytes(ReadOnlySpan<int> values)
+    /// <summary>glTF expects joint index zero in unused slots. Keep every nonzero influence, however small.</summary>
+    internal static byte[] JointBytes(ReadOnlySpan<int> values, ReadOnlySpan<float> weights)
     {
         byte[] bytes = new byte[2 * values.Length];
         for (int i = 0; i < values.Length; i++)
         {
-            BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(2 * i), (ushort)values[i]);
+            if (weights[i] != 0f)
+            {
+                BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(2 * i), (ushort)values[i]);
+            }
         }
 
         return bytes;

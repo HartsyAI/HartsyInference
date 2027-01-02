@@ -120,6 +120,25 @@ public sealed class PaintGeometryTests
         Assert.Equal(PaintViewCandidate.Fixed, chosen.Take(6).ToList());
     }
 
+    [Theory]
+    [InlineData(0f, 0f, true)]
+    [InlineData(0.001f, 0f, false)]
+    [InlineData(0f, 1f, false)]
+    public void TexelSurface_AcceptsASplitUvEdgeButRejectsPointContactAndFolds(float endpointOffset, float fold, bool visible)
+    {
+        // Two UV islands share the diagonal in space only when both endpoints coincide.
+        Mesh mesh = new()
+        {
+            Vertices = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 1, endpointOffset, 0, 1, 1, fold],
+            Indices = [0, 1, 2, 3, 4, 5],
+            Uvs = [0, 0, 0.5f, 0, 0, 0.5f, 0.5f, 1, 1, 0.5f, 1, 1],
+        };
+        PaintTexelSurface surface = PaintTexelSurface.Create(PaintMeshFrame.Create(mesh), mesh.Uvs!, 16, 16);
+
+        Assert.Equal(visible, surface.TryVisibleTriangle(0, 2, out int owner));
+        Assert.Equal(0, owner);
+    }
+
     [Fact]
     public void BackProjection_OfThePositionMapRecoversEachTexelsOwnPosition()
     {
@@ -149,6 +168,48 @@ public sealed class PaintGeometryTests
     }
 
     [Fact]
+    public void BackProjection_FollowsPixelCentresAndExcludesBackgroundAcrossTheOutline()
+    {
+        // The outline must cross pixel footprints. At 32 it coincides with the pixel centres.
+        const int side = 35;
+        Mesh plane = Plane();
+        PaintMeshFrame frame = PaintMeshFrame.Create(plane);
+        PaintViewRenderer renderer = new(frame);
+        PaintTexelSurface surface = PaintTexelSurface.Create(frame, plane.Uvs!, 128, 128);
+        PaintViewProjection view = renderer.Project(0, 0);
+        int[] faces = renderer.Rasterize(0, 0, side).FaceIds;
+        float[] image = new float[side * side * 3];
+        for (int p = 0; p < faces.Length; p++)
+        {
+            image[p * 3] = (float)(p % side) / (side - 1);
+            image[p * 3 + 1] = (float)(p / side) / (side - 1);
+            image[p * 3 + 2] = faces[p] == 0 ? 1 : 0;
+        }
+        PaintViewBake bake = PaintBackProjector.Project(renderer, surface, image, side, 3, 0, 0,
+            new PaintBakeOptions { UnreliableBoundaryScale = 0 });
+        int interior = 0, edge = 0;
+        for (int i = 0; i < surface.Count; i++)
+        {
+            if (bake.Weights[i] == 0)
+                continue;
+            int p = i * 3;
+            Assert.Equal(0, bake.Colors[p + 2]);
+            (double x, double y, _, _) = PaintCamera.Transform(view.WorldToCamera,
+                surface.Positions[p], surface.Positions[p + 1], surface.Positions[p + 2]);
+            double u = x / PaintCamera.OrthoScale + 0.5, v = y / PaintCamera.OrthoScale + 0.5;
+            if (Math.Abs(u - 0.5) < 0.2 && Math.Abs(v - 0.5) < 0.2)
+            {
+                Assert.Equal(u, bake.Colors[p], 5);
+                Assert.Equal(v, bake.Colors[p + 1], 5);
+                interior++;
+            }
+            else if (Math.Abs(u - bake.Colors[p]) > 1e-4 || Math.Abs(v - bake.Colors[p + 1]) > 1e-4)
+                edge++;
+        }
+        Assert.True(interior > 0 && edge > 0, $"Expected both interior and clipped samples. Got {interior} interior and {edge} clipped.");
+    }
+
+    [Fact]
     public void BackProjection_IgnoresAViewThatSeesTheSurfaceEdgeOn()
     {
         Mesh plane = Plane();
@@ -174,12 +235,12 @@ public sealed class PaintGeometryTests
             b.Weights[i] = 0.5f;
         }
 
-        PaintTextureMerger skipping = new(surface, 1, new PaintBakeOptions { CosineExponent = 2.0 });
+        PaintTextureMerger skipping = new(surface, 1, new PaintBakeOptions { CosineExponent = 2.0, SkipOverlap = 0.99 });
         Assert.True(skipping.Add(a, 1.0));
         Assert.False(skipping.Add(b, 1.0));
         Assert.Equal(1f, skipping.Finish().Texture[surface.Texels[0]], 5);
 
-        PaintTextureMerger blending = new(surface, 1, new PaintBakeOptions { CosineExponent = 2.0, SkipOverlap = 2.0 });
+        PaintTextureMerger blending = new(surface, 1, new PaintBakeOptions { CosineExponent = 2.0 });
         Assert.True(blending.Add(a, 1.0));
         Assert.True(blending.Add(b, 1.0));
         (float[] mixed, bool[] painted) = blending.Finish();

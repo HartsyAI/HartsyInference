@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Text;
+using System.Text.Json;
 using HartsyInference.ThreeD.Document;
 using HartsyInference.ThreeD.Export;
 using HartsyInference.ThreeD.Geometry;
@@ -98,6 +99,49 @@ public sealed class MeshExportTests
     }
 
     [Fact]
+    public void SharedImageKeepsSeparateSamplersWithoutDuplicatingItsBytes()
+    {
+        string data = Convert.ToBase64String(Png(10).Data);
+        byte[] glb = RawGlb($$$"""
+            ,"images":[{"uri":"data:image/png;base64,{{{data}}}"}],
+            "samplers":[{"wrapS":33648,"minFilter":9728}],
+            "textures":[{"source":0,"sampler":0},{"source":0}],
+            "materials":[{"normalTexture":{"index":0},"emissiveTexture":{"index":1}}]
+            """, """{"attributes":{"POSITION":0},"material":0}""");
+        MeshDocument input = GlbReader.ParseDocument(glb);
+        Assert.Empty(input.Notes);
+        using JsonDocument json = JsonDocument.Parse(GlbContainer.Split(MeshDocumentGlbWriter.Write(input)).Json);
+        JsonElement root = json.RootElement;
+        Assert.Single(root.GetProperty("images").EnumerateArray());
+        JsonElement sampler = Assert.Single(root.GetProperty("samplers").EnumerateArray());
+        Assert.Equal(33648, sampler.GetProperty("wrapS").GetInt32());
+        Assert.Equal(9728, sampler.GetProperty("minFilter").GetInt32());
+        Assert.False(sampler.TryGetProperty("magFilter", out _));
+        Assert.False(sampler.TryGetProperty("wrapT", out _));
+        Assert.Equal(0, root.GetProperty("textures")[0].GetProperty("sampler").GetInt32());
+        Assert.False(root.GetProperty("textures")[1].TryGetProperty("sampler", out _));
+        MeshExport obj = new ObjExporter().Export(input, "shared");
+        Assert.Contains(obj.Notes, note => note.Contains("wrap and filter"));
+        Assert.Single(obj.Files, f => f.ContentType == "image/png");
+    }
+
+    [Theory]
+    [InlineData("9", "{}")]
+    [InlineData("0", "{\"magFilter\":9987}")]
+    [InlineData("0", "{\"wrapT\":\"repeat\"}")]
+    public void BadSamplerKeepsItsImageWithANote(string index, string sampler)
+    {
+        string data = Convert.ToBase64String(Png(10).Data);
+        byte[] glb = RawGlb($$$"""
+            ,"images":[{"uri":"data:image/png;base64,{{{data}}}"}],"samplers":[{{{sampler}}}],
+            "textures":[{"source":0,"sampler":{{{index}}}}],"materials":[{"normalTexture":{"index":0}}]
+            """, """{"attributes":{"POSITION":0},"material":0}""");
+        MeshDocument input = GlbReader.ParseDocument(glb);
+        Assert.Equal(Png(10).Data, input.Materials[0].Normal!.Data);
+        Assert.Contains("default sampling", Assert.Single(input.Notes));
+    }
+
+    [Fact]
     public void APrimitiveWithoutIndicesIsReadAsATriangleSoup()
     {
         byte[] glb = RawGlb("", """{"attributes":{"POSITION":0}}""");
@@ -149,7 +193,7 @@ public sealed class MeshExportTests
         Assert.Contains(document.Notes, n => n.StartsWith("Normals (NORMAL) could not be read"));
         Assert.Contains(document.Notes, n => n.StartsWith("Material 0: the baseColorTexture could not be read"));
         Assert.Contains(document.Notes, n => n.StartsWith("Material 1 could not be read and was replaced"));
-        Assert.Contains(document.Notes, n => n.StartsWith("Texture samplers"));
+        Assert.DoesNotContain(document.Notes, n => n.Contains("sampler"));
         Assert.Contains(document.Notes, n => n.Contains("KHR_materials_sheen, KHR_texture_transform"));
     }
 

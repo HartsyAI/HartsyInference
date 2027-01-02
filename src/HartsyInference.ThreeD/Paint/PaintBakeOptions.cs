@@ -18,6 +18,9 @@ public sealed record PaintBakeOptions
     /// <summary>Lower and upper hysteresis threshold of the depth edge detector, on the 8-bit normalised depth image.</summary>
     public (int Low, int High) DepthEdgeThresholds { get; init; } = (30, 80);
 
-    /// <summary>A view is skipped when more than this fraction of its trusted texels are already painted.</summary>
-    public double SkipOverlap { get; init; } = 0.99;
+    /// <summary>Legacy whole-view rejection above this fraction of previously painted texels. One retains every useful view.</summary>
+    public double SkipOverlap { get; init; } = 1.0;
+
+    /// <summary>Replay the upstream bake's full-width coordinate scale and unmasked colour interpolation.</summary>
+    public bool MatchUpstreamSampling { get; init; }
 }

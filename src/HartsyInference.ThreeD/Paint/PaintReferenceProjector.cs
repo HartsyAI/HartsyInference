@@ -110,10 +110,8 @@ public static class PaintReferenceProjector
 
     /// <summary>Writes the picture into the albedo texels the front camera sees, at the picture's own resolution: each texel is placed in the picture through the front
     /// camera and <paramref name="placement"/>'s scale and offset, depth-tested against the front view so only the first surface takes it, and sampled once (bicubic).
-    /// The picture replaces the merged views on surfaces facing the camera at least <see cref="TexelFacingFull"/> and fades out by facing alone down to <see cref="TexelFacingNone"/>,
-    /// so no texel mixes the picture's features with the generated views' differently placed ones; along the subject's outline it needs a squarer facing, so the picture's drawn
-    /// outline is not stretched over surfaces turning away. A texel no view painted takes the picture outright.
-    /// Returns how many texels took the picture.</summary>
+    /// The picture fades from <see cref="TexelFacingFull"/> to <see cref="TexelFacingNone"/> and needs stronger evidence near an outline or in a hole.
+    /// Returns the number of texels that took a picture.</summary>
     /// <param name="texture">The merged albedo, three floats per texel in [0, 1], <c>surface.Width * surface.Height</c> texels; changed in place.</param>
     /// <param name="known">Which texels the views painted; texels the picture paints are set.</param>
     /// <param name="rgb">The picture, RGB bytes, row 0 first, at its own size (<paramref name="width"/> by <paramref name="height"/>).</param>
@@ -125,14 +123,8 @@ public static class PaintReferenceProjector
         return ApplyToTexels([new PaintReferencePicture(placement, rgb, alpha, width, height)], renderer, surface, texture, known, depthThreshold, cancellationToken);
     }
 
-    /// <summary>Bakes several pictures of the subject, each through its own camera, as <see cref="ApplyToTexels(PaintReferenceProjection, PaintViewRenderer,
-    /// PaintTexelSurface, float[], bool[], byte[], byte[], int, int, double, CancellationToken)"/> bakes one. Where several pictures see a texel they are
-    /// laid over each other in rank, each taking its facing weight of what the pictures above it left uncovered, and the stack replaces the views by the
-    /// share it covers. The first picture (the caller's own, before any drawn side) leads wherever it faces its camera at least <see cref="FirstPictureLeads"/>;
-    /// on surfaces it sees more obliquely the pictures go by facing, squarest first, with a short blend between the two orders over
-    /// <see cref="FirstPictureLeadBand"/>. Blending two pictures where both are at full weight laid their differently drawn features over each other (a cheek
-    /// at 45 degrees took half the front picture's face and half a side drawing's); letting the front lead everywhere it reached put the front picture's fur
-    /// collar on a head's side, cut off where the collar ends, where a side picture sees the head squarely. Returns how many texels took a picture.</summary>
+    /// <summary>Chooses the clearest visible camera at each texel. Prefer the front in a close match so conflicting drawings
+    /// do not paint two sets of features. Missing or rejected cameras have no effect on the others' priority.</summary>
     public static int ApplyToTexels(IReadOnlyList<PaintReferencePicture> pictures, PaintViewRenderer renderer, PaintTexelSurface surface, float[] texture, bool[] known,
         double depthThreshold, CancellationToken cancellationToken = default)
     {
@@ -158,45 +150,33 @@ public static class PaintReferenceProjector
         int written = 0;
         Parallel.For(0, surface.Count, new ParallelOptions { CancellationToken = cancellationToken }, i =>
         {
-            int n = cameras.Length;
-            Span<float> colours = stackalloc float[n * 3], weights = stackalloc float[n], facings = stackalloc float[n], colour = stackalloc float[3],
-                other = stackalloc float[3];
-            Span<int> order = stackalloc int[n];
-            int contributors = 0;
-            float firstFacing = -1f;
-            for (int k = 0; k < n; k++)
-            {
-                if (!cameras[k].Sample(surface.Positions, i, depthThreshold, colours.Slice(contributors * 3, 3), out float w, out float facing))
-                    continue;
-                weights[contributors] = w;
-                facings[contributors] = facing;
-                if (k == 0)
-                    firstFacing = facing;
-                contributors++;
-            }
-            if (contributors == 0)
-                return;
-            float weight;
-            if (contributors == 1)
-            {
-                // One picture keeps its own colour exactly, at its own weight.
-                colours[..3].CopyTo(colour);
-                weight = weights[0];
-            }
-            else
-            {
-                // How far the first picture leads: fully where it faces its camera squarely enough, not at all below the band.
-                float lead = firstFacing < 0f ? 0f : Math.Clamp((firstFacing - (FirstPictureLeads - FirstPictureLeadBand)) / FirstPictureLeadBand, 0f, 1f);
-                weight = Stack(colours, weights, facings, order, contributors, lead > 0f, colour);
-                if (lead < 1f)
-                {
-                    float byFacing = Stack(colours, weights, facings, order, contributors, false, other);
-                    for (int c = 0; c < 3; c++)
-                        colour[c] = lead * colour[c] + (1f - lead) * other[c];
-                    weight = lead * weight + (1f - lead) * byFacing;
-                }
-            }
+            Span<float> colour = stackalloc float[3], candidate = stackalloc float[3];
             int texel = surface.Texels[i];
+            double best = 0, bestAzimuth = double.MaxValue;
+            float weight = 0f;
+            for (int k = 0; k < cameras.Length; k++)
+            {
+                if (!cameras[k].Sample(surface, i, depthThreshold, candidate, out float facing))
+                    continue;
+                PaintReferenceProjection placement = pictures[k].Placement;
+                // In orthographic projection the worst-axis source footprint grows as 1 / cosine.
+                // Prefer face-on views, then finer pixels. A coarse image cannot beat a sharp one just by arriving first.
+                float confidence = Math.Clamp((facing - TexelFacingNone) / (TexelFacingFull - TexelFacingNone), 0f, 1f);
+                if (!known[texel] && confidence < 0.5f)
+                    continue;
+                double score = facing * confidence * placement.Scale;
+                if (placement.Azimuth == 0 && placement.Elevation == 0 && facing >= FirstPictureLeads)
+                    score *= 1 + FirstPictureLeadBand;
+                if (score < best || (score == best && placement.Azimuth >= bestAzimuth))
+                    continue;
+                best = score;
+                bestAzimuth = placement.Azimuth;
+                candidate.CopyTo(colour);
+                weight = confidence;
+            }
+            // Leave low-confidence holes for the existing surface inpaint instead of amplifying a weak sample.
+            if (weight <= 0f)
+                return;
             if (!known[texel])
                 weight = 1f;
             for (int c = 0; c < 3; c++)
@@ -207,66 +187,35 @@ public static class PaintReferenceProjector
         return written;
     }
 
-    /// <summary>In the multi-picture <see cref="ApplyToTexels(IReadOnlyList{PaintReferencePicture}, PaintViewRenderer, PaintTexelSurface, float[], bool[], double, CancellationToken)"/>,
-    /// the first picture leads on surfaces facing its camera at least this squarely (smoothed cosine; about 57 degrees off its axis), which keeps a face's cheeks
-    /// on the front picture.</summary>
-    public const float FirstPictureLeads = 0.55f;
+    /// <summary>Minimum facing for a front picture to win a close match.</summary>
+    public const float FirstPictureLeads = 0.7f;
 
-    /// <summary>The facing band below <see cref="FirstPictureLeads"/> over which the first picture's lead fades into the order by facing.</summary>
+    /// <summary>Fractional preference for the front when multiple cameras have comparable detail.</summary>
     public const float FirstPictureLeadBand = 0.1f;
-
-    // Lays the sampled pictures over each other, each taking its weight of what the ones above left uncovered: the first sampled picture first when
-    // firstLeads (it is the caller's first picture whenever that one was sampled), the rest by facing, squarest first. Writes the colour and returns the
-    // share covered.
-    private static float Stack(Span<float> colours, Span<float> weights, Span<float> facings, Span<int> order, int count, bool firstLeads, Span<float> colour)
-    {
-        for (int r = 0; r < count; r++)
-            order[r] = r;
-        int start = firstLeads ? 1 : 0;
-        for (int a = start + 1; a < count; a++)
-            for (int b = a; b > start && facings[order[b]] > facings[order[b - 1]]; b--)
-                (order[b], order[b - 1]) = (order[b - 1], order[b]);
-        float uncovered = 1f;
-        colour.Clear();
-        for (int r = 0; r < count; r++)
-        {
-            int s = order[r];
-            float share = weights[s] * uncovered;
-            for (int c = 0; c < 3; c++)
-                colour[c] += share * colours[s * 3 + c];
-            uncovered *= 1f - weights[s];
-        }
-        float covered = 1f - uncovered;
-        if (covered > 0f)
-            for (int c = 0; c < 3; c++)
-                colour[c] /= covered;
-        else
-            colours.Slice(order[0] * 3, 3).CopyTo(colour);
-        return covered;
-    }
 
     // One picture's camera for the texel bake: the depth buffer and facing from that camera, the picture's subject masks and its placement.
     private sealed class PictureCamera
     {
         private readonly PaintReferencePicture _picture;
-        private readonly ViewRaster _raster;
-        private readonly float[] _depth, _faceFacing;
+        private readonly int[] _faceIds;
+        private readonly float[] _depth, _faceFacing, _camera;
         private readonly bool[] _inner, _deep;
         private readonly PaintOccluderAlignment? _alignment;
         private readonly double[] _worldToCamera;
         private readonly int _side;
 
         private PictureCamera(PaintReferencePicture picture, ViewRaster raster, float[] depth, float[] faceFacing, bool[] inner, bool[] deep,
-            PaintOccluderAlignment? alignment, double[] worldToCamera, int side)
+            PaintOccluderAlignment? alignment, PaintViewProjection view, int side)
         {
             _picture = picture;
-            _raster = raster;
+            _faceIds = raster.FaceIds;
             _depth = depth;
             _faceFacing = faceFacing;
             _inner = inner;
             _deep = deep;
             _alignment = alignment;
-            _worldToCamera = worldToCamera;
+            _worldToCamera = view.WorldToCamera;
+            _camera = view.Camera;
             _side = side;
         }
 
@@ -292,13 +241,12 @@ public static class PaintReferenceProjector
             bool[] deep = Erode(subject, width, height, Math.Max(2, Math.Max(width, height) / OutlineShare));
             PaintOccluderAlignment? alignment = PaintOccluderAlignment.Create(depth, raster.FaceIds, side, picture.Rgb, subject, width, height, placement,
                 cancellationToken);
-            return new PictureCamera(picture, raster, depth, faceFacing, inner, deep, alignment, view.WorldToCamera, side);
+            return new PictureCamera(picture, raster, depth, faceFacing, inner, deep, alignment, view, side);
         }
 
-        // The picture's colour at surface point i, its facing weight (0 to 1, by facing alone) and the smoothed facing; false where the picture does not reach.
-        public bool Sample(float[] positions, int i, double depthThreshold, Span<float> colour, out float weight, out float facing)
+        public bool Sample(PaintTexelSurface surface, int i, double depthThreshold, Span<float> colour, out float facing)
         {
-            weight = 0f;
+            float[] positions = surface.Positions;
             facing = 0f;
             int side = _side;
             double toView = 1.0 / (PaintCamera.OrthoScale * 0.5);
@@ -306,13 +254,11 @@ public static class PaintReferenceProjector
             double u = cx * toView * 0.5 + 0.5, v = cy * toView * 0.5 + 0.5;
             if (u < 0 || u >= 1 || v < 0 || v >= 1)
                 return false;
-            int pixel = (int)(v * side) * side + (int)(u * side);
-            int face = _raster.FaceIds[pixel];
-            if (face == 0 || !VisibleNear(_raster.FaceIds, _depth, side, pixel, cz, depthThreshold))
+            int px = (int)(u * side), py = (int)(v * side), pixel = py * side + px;
+            if (Math.Abs(cz - _depth[pixel]) >= depthThreshold || !surface.TryVisibleTriangle(i, _faceIds[pixel], out int triangle))
                 return false;
-            facing = _faceFacing[face - 1];
-            weight = Math.Clamp((facing - TexelFacingNone) / (TexelFacingFull - TexelFacingNone), 0f, 1f);
-            if (weight <= 0f)
+            facing = _faceFacing[triangle];
+            if (facing <= TexelFacingNone || surface.Occluded(triangle, _faceIds, side, px, py, _camera, cx, cy, cz))
                 return false;
             // The same mapping Project fitted: picture pixel = Scale * view coordinate + Offset, at pixel centres.
             // A nearer part the mesh put off the drawing samples it shifted onto its own edge.
@@ -332,35 +278,16 @@ public static class PaintReferenceProjector
     // Passes of neighbour averaging on the vertex facing in ApplyToTexels.
     private const int FacingSmoothingPasses = 3;
 
-    /// <summary>In <see cref="ApplyToTexels"/>, the picture fully replaces the views on surfaces facing the front camera at least this squarely (smoothed cosine; about 63 degrees off
-    /// the view axis, where the picture is stretched about twice).</summary>
-    public const float TexelFacingFull = 0.45f;
+    /// <summary>Fully replace generated colour up to about 32 degrees from the view axis.</summary>
+    public const float TexelFacingFull = 0.85f;
 
-    /// <summary>In <see cref="ApplyToTexels"/>, surfaces turned further than this (about 78 degrees) keep the views: the picture would be a streak there.</summary>
-    public const float TexelFacingNone = 0.2f;
+    /// <summary>Reject direct samples stretched more than about 1.82 times their face-on width.</summary>
+    public const float TexelFacingNone = 0.55f;
 
     // The band along the subject's outline, as a share of the picture's longer side (about 11 px on a 1400 px picture), where only surfaces facing the camera at least
     // OutlineFacing (about 45 degrees) take the picture.
     private const int OutlineShare = 128;
     private const float OutlineFacing = 0.7f;
-
-    // A texel is visible when its depth matches the front depth buffer at its pixel or at one of the eight around it: on a fold the nearest pixel can belong to the other side of the
-    // edge while the texel itself is in plain view.
-    private static bool VisibleNear(int[] faceIds, float[] depth, int side, int pixel, double z, double threshold)
-    {
-        int px = pixel % side, py = pixel / side;
-        for (int dy = -1; dy <= 1; dy++)
-            for (int dx = -1; dx <= 1; dx++)
-            {
-                int x = px + dx, y = py + dy;
-                if (x < 0 || y < 0 || x >= side || y >= side)
-                    continue;
-                int p = y * side + x;
-                if (faceIds[p] > 0 && Math.Abs(z - depth[p]) < threshold)
-                    return true;
-            }
-        return false;
-    }
 
     // How squarely each triangle faces the camera, from vertex normals (area-weighted face normals) averaged with their neighbours over a few passes: the shape models' meshes are
     // bumpy at the scale of a few triangles, and a per-triangle facing turns small creases (an eyelid, a brow line) into slivers that drop out of the projection.
@@ -410,9 +337,13 @@ public static class PaintReferenceProjector
                 if (count[v] > 0)
                     facing[v] = sum[v] / count[v];
         }
-        float[] faceFacing = new float[faces];
+        // Smoothing may lower confidence but must never hide a near-edge-on triangle.
+        float[] faceFacing = FaceFacing(camera, indices);
         for (int t = 0; t < faces; t++)
-            faceFacing[t] = (facing[indices[t * 3]] + facing[indices[t * 3 + 1]] + facing[indices[t * 3 + 2]]) / 3f;
+        {
+            float smooth = (facing[indices[t * 3]] + facing[indices[t * 3 + 1]] + facing[indices[t * 3 + 2]]) / 3f;
+            faceFacing[t] = MathF.Min(faceFacing[t], smooth);
+        }
         return faceFacing;
     }
 

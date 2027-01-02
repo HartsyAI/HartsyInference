@@ -47,7 +47,8 @@ public static class PbrMeshPostProcessor
             HoleFillMaxPerimeter = options.HoleFillMaxPerimeter,
             HoleFillMaxWidth = options.OpeningWidthRatio * MeshOps.BoundingBoxDiagonal(mesh.Vertices),
         };
-        Mesh toReduce = options.RemeshResolution > 0 ? Remesh(source, bvh, volume, options, cancellationToken) : source;
+        double outerShellOffset = 0;
+        Mesh toReduce = options.RemeshResolution > 0 ? Remesh(source, bvh, volume, options, cancellationToken, out outerShellOffset) : source;
         Mesh reduced = MeshDecimator.DecimateStaged(toReduce, options.DecimationTarget, options.IntermediateFactor, between,
             cancellationToken: cancellationToken);
         MeshOps.ComputeVertexNormals(reduced);
@@ -63,7 +64,7 @@ public static class PbrMeshPostProcessor
 
         int size = options.TextureSize;
         BakedAttributes baked = TextureBaker.Bake(unwrapped.Mesh, options.SnapToSourceSurface ? bvh : null, volume, size, size,
-            cancellationToken);
+            outerShellOffset, cancellationToken);
         PbrMaterial material = BuildMaterial(baked, layout, options);
         int covered = 0;
         foreach (bool c in baked.Covered)
@@ -72,19 +73,23 @@ public static class PbrMeshPostProcessor
     }
 
     // Upstream centres the grid on the attribute volume and widens it by three bands of the remesh resolution; the projection back stays 0, as in its demo app (the function default is 0.9).
-    private static Mesh Remesh(Mesh source, TriangleBvh bvh, SparseAttributeVolume volume, PbrPostProcessOptions options, CancellationToken cancellationToken)
+    private static Mesh Remesh(Mesh source, TriangleBvh bvh, SparseAttributeVolume volume, PbrPostProcessOptions options,
+        CancellationToken cancellationToken, out double outerShellOffset)
     {
         const double Band = 1.0;
         int res = options.RemeshResolution;
         double extent = Math.Max(volume.GridSize.X, Math.Max(volume.GridSize.Y, volume.GridSize.Z)) * (double)volume.VoxelSize;
         Vector3 center = volume.Origin + new Vector3(volume.GridSize.X, volume.GridSize.Y, volume.GridSize.Z) * (volume.VoxelSize * 0.5f);
+        double scale = (res + 3 * Band) / res * extent;
+        // The remesher offsets the surface by Band cells of its padded grid, not by the attribute volume's voxel size.
+        outerShellOffset = options.RemeshOuterShellOnly ? Band * scale / res : 0;
         NarrowBandRemeshOptions remesh = new()
         {
             Resolution = res,
             Band = Band,
             OuterShellOnly = options.RemeshOuterShellOnly,
             Center = center,
-            Scale = (res + 3 * Band) / res * extent,
+            Scale = scale,
         };
         return NarrowBandRemesher.Remesh(source, remesh, bvh, cancellationToken);
     }

@@ -1,7 +1,6 @@
 namespace HartsyInference.ThreeD.Paint;
 
-/// <summary>Merges per-view bakes into one texture (<c>MeshRender.fast_bake_texture</c>): each view weighs <c>viewWeight * cos^exponent</c> per texel, a
-/// view whose trusted texels are almost all painted already is skipped, and the texture is the weighted mean.</summary>
+/// <summary>Merges generated views by per-texel confidence (view weight times the viewing cosine raised to a power).</summary>
 public sealed class PaintTextureMerger
 {
     private readonly PaintTexelSurface _surface;
@@ -31,27 +30,36 @@ public sealed class PaintTextureMerger
         ArgumentNullException.ThrowIfNull(view);
         if (view.Weights.Length != _trust.Length || view.Channels != Channels)
             throw new ArgumentException("The view bake does not match the surface or channel count.", nameof(view));
-        int seen = 0, painted = 0;
-        float[] weight = new float[_trust.Length];
-        for (int i = 0; i < weight.Length; i++)
+        // Whole-view rejection exists only for reproducing older bakes. A fully covered view can still
+        // be the sharpest at a seam, and rejecting it depends on the order the cameras arrive in.
+        if (_options.SkipOverlap < 1.0)
         {
-            weight[i] = (float)(viewWeight * Math.Pow(view.Weights[i], _options.CosineExponent));
-            if (weight[i] > 0f)
+            int seen = 0, painted = 0;
+            for (int i = 0; i < _trust.Length; i++)
             {
+                if (view.Weights[i] <= 0f)
+                    continue;
                 seen++;
                 if (_trust[i] > 0f)
                     painted++;
             }
+            if (seen == 0 || (double)painted / seen > _options.SkipOverlap)
+                return false;
         }
-        if (seen == 0 || (double)painted / seen > _options.SkipOverlap)
-            return false;
-        for (int i = 0; i < weight.Length; i++)
+        bool added = false;
+        for (int i = 0; i < _trust.Length; i++)
         {
+            if (view.Weights[i] <= 0f)
+                continue;
+            float weight = (float)(viewWeight * Math.Pow(view.Weights[i], _options.CosineExponent));
+            if (!(weight > 0f))
+                continue;
             for (int c = 0; c < Channels; c++)
-                _sum[i * Channels + c] += view.Colors[i * Channels + c] * weight[i];
-            _trust[i] += weight[i];
+                _sum[i * Channels + c] += view.Colors[i * Channels + c] * weight;
+            _trust[i] += weight;
+            added = true;
         }
-        return true;
+        return added;
     }
 
     /// <summary>The merged texture (row-major, row 0 first) and a mask of the texels any view painted.</summary>

@@ -83,12 +83,22 @@ public sealed class HunyuanPaintPipeline
         int size = options.ViewResolution;
         _stage.Restart();
         List<string> warnings = [];
-        if (mesh.Uvs is null)
+        if (!UvChartValidator.CanBake(mesh, cancellationToken))
         {
+            if (mesh.Uvs is not null)
+                warnings.Add("Paint generated new UVs because the supplied layout could not be baked into one non-overlapping 0–1 atlas.");
             // Charts grow across shared vertices only: a mesh whose vertices are split along every face (a triangle soup, or a decimated mesh with duplicated seam vertices)
             // unwraps into thousands of one-face charts, an atlas that is mostly padding and a bake that is mostly inpainting. Merge them first.
             mesh = WeldForUnwrap(mesh);
-            UvUnwrapResult unwrapped = UvUnwrapper.Unwrap(mesh, new UvUnwrapOptions { TextureSize = options.TextureSize }, cancellationToken);
+            // Limit the foreshortening of absorbed faces. Reserve the steepest projection for sub-mean-size facets.
+            UvUnwrapOptions unwrap = new()
+            {
+                TextureSize = options.TextureSize,
+                AbsorbConeHalfAngleDegrees = 65,
+                SteepAbsorbConeHalfAngleDegrees = 72,
+                SteepAbsorbMaxAreaRatio = 0.5,
+            };
+            UvUnwrapResult unwrapped = UvUnwrapper.Unwrap(mesh, unwrap, cancellationToken);
             mesh = unwrapped.Mesh;
             Stage($"uv unwrap ({unwrapped.ChartCount} charts)");
             if (PaintInputAudit.TornMeshWarning(faceCount: mesh.TriangleCount, chartCount: unwrapped.ChartCount) is { } torn)

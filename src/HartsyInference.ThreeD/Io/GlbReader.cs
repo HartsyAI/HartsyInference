@@ -65,11 +65,9 @@ public static partial class GlbReader
         };
     }
 
-    /// <summary>Notes the material features a document has no field for: texture samplers and material or texture extensions.</summary>
+    /// <summary>Notes material and texture extensions the document cannot carry.</summary>
     private static void NoteUncarriedMaterialFeatures(JsonElement root, List<string> notes)
     {
-        if (TryArray(root, "textures", out JsonElement textures) && textures.GetArrayLength() > 0 && TryArray(root, "samplers", out JsonElement samplers) && samplers.GetArrayLength() > 0)
-            notes.Add("Texture samplers (wrap and filter modes) are not carried; textures repeat and filter linearly.");
         if (TryArray(root, "extensionsUsed", out JsonElement used))
         {
             string[] dropped = [.. used.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.String).Select(e => e.GetString()!)

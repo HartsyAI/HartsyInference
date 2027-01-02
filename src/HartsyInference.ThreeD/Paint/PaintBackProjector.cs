@@ -22,11 +22,8 @@ public static class PaintBackProjector
         ViewRaster raster = ViewRasterizer.Rasterize(view.Clip, frame.Indices, resolution, resolution, cancellationToken);
 
         float[] depth = InterpolateDepth(raster, view.Camera, frame.Indices);
-        float[] cosine = ViewCosines(raster, view.Camera, frame.Indices, options.AngleThresholdDegrees);
+        float[] cosine = ViewCosines(view.Camera, frame.Indices, options.AngleThresholdDegrees);
         bool[] trusted = TrustedMask(raster, depth, options, resolution);
-        for (int p = 0; p < cosine.Length; p++)
-            if (!trusted[p])
-                cosine[p] = 0f;
 
         double scale = 1.0 / (PaintCamera.OrthoScale * 0.5);
         double[] w2c = view.WorldToCamera;
@@ -42,17 +39,38 @@ public static class PaintBackProjector
             int px = Math.Clamp((int)((vx * 0.5 + 0.5) * resolution), 0, resolution - 1);
             int py = Math.Clamp((int)((vy * 0.5 + 0.5) * resolution), 0, resolution - 1);
             int pixel = py * resolution + px;
-            if (!(Math.Abs(cz - depth[pixel]) < options.DepthThreshold) || !(cosine[pixel] > 0f))
+            if (!trusted[pixel] || !(Math.Abs(cz - depth[pixel]) < options.DepthThreshold)
+                || !surface.TryVisibleTriangle(i, raster.FaceIds[pixel], out int triangle) || !(cosine[triangle] > 0f)
+                || surface.Occluded(triangle, raster.FaceIds, resolution, px, py, view.Camera, cx, cy, cz))
                 return;
-            double wx = (vx * 0.5 + 0.5) * resolution - px, wy = (vy * 0.5 + 0.5) * resolution - py;
-            int px1 = Math.Min(px + 1, resolution - 1), py1 = Math.Min(py + 1, resolution - 1);
-            for (int c = 0; c < channels; c++)
+            // The rasterizer spans [0, resolution - 1]. A pixel on the far side of a silhouette or fold
+            // can pass the nearest-sample test but must not contribute its colour to this texel.
+            int span = options.MatchUpstreamSampling ? resolution : resolution - 1;
+            double x = Math.Min((vx * 0.5 + 0.5) * span, resolution - 1), y = Math.Min((vy * 0.5 + 0.5) * span, resolution - 1);
+            int x0 = (int)x, y0 = (int)y;
+            double wx = x - x0, wy = y - y0;
+            double sum = 0;
+            for (int dy = 0; dy <= 1; dy++)
             {
-                double top = imageArray[(py * resolution + px) * channels + c] * (1 - wx) + imageArray[(py * resolution + px1) * channels + c] * wx;
-                double bottom = imageArray[(py1 * resolution + px) * channels + c] * (1 - wx) + imageArray[(py1 * resolution + px1) * channels + c] * wx;
-                bake.Colors[i * channels + c] = (float)(top * (1 - wy) + bottom * wy);
+                for (int dx = 0; dx <= 1; dx++)
+                {
+                    double w = (dx == 0 ? 1 - wx : wx) * (dy == 0 ? 1 - wy : wy);
+                    int p = (y0 + dy) * resolution + x0 + dx;
+                    if (w <= 0)
+                        continue;
+                    if (!options.MatchUpstreamSampling && (!trusted[p] || !(Math.Abs(cz - depth[p]) < options.DepthThreshold)
+                        || !surface.TryVisibleTriangle(i, raster.FaceIds[p], out _)))
+                        continue;
+                    sum += w;
+                    for (int c = 0; c < channels; c++)
+                        bake.Colors[i * channels + c] += (float)(w * imageArray[p * channels + c]);
+                }
             }
-            bake.Weights[i] = cosine[pixel];
+            if (sum <= 0)
+                return;
+            for (int c = 0; c < channels; c++)
+                bake.Colors[i * channels + c] /= (float)sum;
+            bake.Weights[i] = cosine[triangle];
         });
         return bake;
     }
@@ -65,7 +83,7 @@ public static class PaintBackProjector
         return raster.Interpolate(z, indices, 1);
     }
 
-    private static float[] ViewCosines(ViewRaster raster, float[] camera, int[] indices, double angleThresholdDegrees)
+    private static float[] ViewCosines(float[] camera, int[] indices, double angleThresholdDegrees)
     {
         float threshold = (float)Math.Cos(angleThresholdDegrees * Math.PI / 180.0);
         float[] faceCosine = new float[indices.Length / 3];
@@ -79,11 +97,7 @@ public static class PaintBackProjector
             float cos = len > 1e-12f ? -nz / len : 0f;
             faceCosine[t] = cos < threshold ? 0f : cos;
         }
-        float[] cosine = new float[raster.FaceIds.Length];
-        for (int p = 0; p < cosine.Length; p++)
-            if (raster.FaceIds[p] > 0)
-                cosine[p] = faceCosine[raster.FaceIds[p] - 1];
-        return cosine;
+        return faceCosine;
     }
 
     private static bool[] TrustedMask(ViewRaster raster, float[] depth, PaintBakeOptions options, int resolution)

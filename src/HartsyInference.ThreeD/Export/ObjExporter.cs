@@ -18,9 +18,11 @@ public sealed class ObjExporter : IMeshExporter
         string stem = MeshFileNames.Stem(name);
         List<string> notes = MeshExporters.CommonNotes(document, carriesMotion: false);
         List<MeshExportFile> files = [];
-        Dictionary<MeshImage, string> imageNames = new(ReferenceEqualityComparer.Instance);
+        Dictionary<byte[], string> imageNames = [];
         string[] names = MaterialNames(document);
         string mtl = WriteMtl(document, stem, names, files, imageNames, notes);
+        if (document.Materials.SelectMany(m => m.Images).Any(image => image.Sampler != default))
+            notes.Add("OBJ export drops texture wrap and filter modes.");
         if (document.Primitives.Any(p => p.Geometry.VertexColors is not null))
             notes.Add("Vertex colours were dropped; OBJ has no standard place for them.");
 
@@ -79,7 +81,7 @@ public sealed class ObjExporter : IMeshExporter
         return new MeshExport(files, notes);
     }
 
-    private static string WriteMtl(MeshDocument document, string stem, string[] names, List<MeshExportFile> files, Dictionary<MeshImage, string> imageNames, List<string> notes)
+    private static string WriteMtl(MeshDocument document, string stem, string[] names, List<MeshExportFile> files, Dictionary<byte[], string> imageNames, List<string> notes)
     {
         StringBuilder mtl = new();
         mtl.Append("# HartsyInference\n");
@@ -110,14 +112,14 @@ public sealed class ObjExporter : IMeshExporter
         return mtl.ToString();
     }
 
-    private static void Slot(StringBuilder mtl, string keyword, MeshImage? image, string name, List<MeshExportFile> files, Dictionary<MeshImage, string> imageNames)
+    private static void Slot(StringBuilder mtl, string keyword, MeshImage? image, string name, List<MeshExportFile> files, Dictionary<byte[], string> imageNames)
     {
         if (image is null)
             return;
-        if (!imageNames.TryGetValue(image, out string? file))
+        if (!imageNames.TryGetValue(image.Data, out string? file))
         {
             file = $"{name}.{image.Extension}";
-            imageNames[image] = file;
+            imageNames[image.Data] = file;
             files.Add(new MeshExportFile(file, image.MimeType, image.Data));
         }
         mtl.Append(keyword).Append(' ').Append(file).Append('\n');
