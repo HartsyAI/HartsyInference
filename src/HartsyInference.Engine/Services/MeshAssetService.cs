@@ -75,8 +75,7 @@ public sealed class MeshAssetService : IMeshAssetService
                 RelativePath = Relative(asset),
                 Required = !IsOptional(asset),
                 Present = path is not null,
-                // Several stages can be groups in a single diffusion file. Count its bytes once.
-                SizeBytes = path is null ? null : packed && paths.Contains(path) ? 0 : new FileInfo(path).Length,
+                SizeBytes = path is null ? null : packed ? pack!.SizeOf(asset.FileName) : new FileInfo(path).Length,
                 Gated = gated,
                 Blocker = path is null && blockedByToken ? MeshAssetBlockerKind.Gated : null,
                 Instructions = path is null && blockedByToken ? GatedInstructions(asset.Repo) : null,

@@ -17,13 +17,16 @@ internal sealed class Trellis2FlowPack
         [TextureFlow512File] = "shape2txt.",
     };
 
-    private readonly Dictionary<string, string> _paths = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (string Path, long Bytes)> _groups = new(StringComparer.Ordinal);
 
     /// <summary>Whether a catalog filename identifies one of the flow weights.</summary>
     internal static bool IsFlow(string file) => Prefixes.ContainsKey(file);
 
     /// <summary>Physical file for inventory. A missing group in a packed install never falls back to a split file.</summary>
-    internal string? PathFor(string file) => _paths.GetValueOrDefault(file);
+    internal string? PathFor(string file) => _groups.GetValueOrDefault(file).Path;
+
+    /// <summary>Count each group's bytes, including the file header once. A zero size signals a broken install to Swarm.</summary>
+    internal long SizeOf(string file) => _groups[file].Bytes;
 
     /// <summary>Locate a packed install using headers only. Null leaves legacy directories unchanged.</summary>
     internal static Trellis2FlowPack? Find(string folder, bool pixal)
@@ -49,17 +52,30 @@ internal sealed class Trellis2FlowPack
         SafeTensorHeader header = SafeTensorHeaderReader.Read(path);
         if ((header.Metadata?.GetValueOrDefault("is_512") == "1") != texture512)
             throw new HartsyInferenceException($"ComfyUI texture resolution metadata 'is_512' disagrees with '{path}'.");
-        foreach (string key in header.Tensors.Keys)
-        {
-            if (!Prefixes.Any(p => (p.Key == TextureFlow512File) == texture512 && key.StartsWith(p.Value, StringComparison.Ordinal)))
-                throw new HartsyInferenceException($"Unexpected tensor '{key}' in ComfyUI flow pack '{path}'.");
-        }
+        long overhead = header.DataStart;
+        int matched = 0;
         foreach ((string file, string prefix) in Prefixes)
         {
-            if ((file == TextureFlow512File) == texture512 && header.Tensors.ContainsKey(prefix + "input_layer.weight")
+            if ((file == TextureFlow512File) != texture512)
+                continue;
+            long bytes = 0;
+            foreach ((string key, SafeTensorDescriptor tensor) in header.Tensors)
+            {
+                if (key.StartsWith(prefix, StringComparison.Ordinal))
+                {
+                    matched++;
+                    bytes += tensor.ByteLength;
+                }
+            }
+            if (bytes > 0 && header.Tensors.ContainsKey(prefix + "input_layer.weight")
                 && header.Tensors.ContainsKey(prefix + "blocks.0.self_attn.to_qkv.weight") && header.Tensors.ContainsKey(prefix + "out_layer.weight"))
-                _paths.Add(file, path);
+            {
+                _groups.Add(file, (path, bytes + overhead));
+                overhead = 0;
+            }
         }
+        if (matched != header.Tensors.Count)
+            throw new HartsyInferenceException($"Unexpected tensor group in ComfyUI flow pack '{path}'.");
     }
 
     /// <summary>The per-stage config for a packed group or the ordinary checkpoint in a split install.</summary>
