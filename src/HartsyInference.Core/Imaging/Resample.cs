@@ -68,6 +68,95 @@ public static class Resample
         }
     }
 
+    /// <summary>OpenCV INTER_AREA on RGB8 promoted to F32, with results still in the 0–255 range.</summary>
+    public static void AreaHwc8OpenCv(ReadOnlySpan<byte> src, int srcW, int srcH, int channels, Span<float> dst, int dstW, int dstH)
+    {
+        ValidateArgs(src.Length, srcW, srcH, dst.Length, dstW, dstH, channels);
+        if (dstW == srcW && dstH == srcH)
+        {
+            for (int i = 0; i < src.Length; i++) dst[i] = src[i];
+            return;
+        }
+
+        if (dstW > srcW || dstH > srcH)
+        {
+            // OpenCV uses two taps when either axis grows. Its grid is area-aligned, not half-pixel bilinear.
+            (int Lo, int Hi, float Fraction)[] cols = AreaLinearAxis(srcW, dstW), rows = AreaLinearAxis(srcH, dstH);
+            for (int y = 0; y < dstH; y++)
+            for (int x = 0; x < dstW; x++)
+            {
+                (int x0, int x1, float fx) = cols[x];
+                (int y0, int y1, float fy) = rows[y];
+                for (int c = 0; c < channels; c++)
+                {
+                    float top = src[(y0 * srcW + x0) * channels + c] * (1 - fx) + src[(y0 * srcW + x1) * channels + c] * fx;
+                    float bottom = src[(y1 * srcW + x0) * channels + c] * (1 - fx) + src[(y1 * srcW + x1) * channels + c] * fx;
+                    dst[(y * dstW + x) * channels + c] = top * (1 - fy) + bottom * fy;
+                }
+            }
+            return;
+        }
+
+        AreaCoverage[] xCoverage = AreaShrinkAxis(srcW, dstW), yCoverage = AreaShrinkAxis(srcH, dstH);
+        for (int oy = 0; oy < dstH; oy++)
+        for (int ox = 0; ox < dstW; ox++)
+        {
+            AreaCoverage horizontal = xCoverage[ox], vertical = yCoverage[oy];
+            int to = (oy * dstW + ox) * channels;
+            for (int c = 0; c < channels; c++)
+            {
+                float sum = 0;
+                for (int y = vertical.First; y <= vertical.Last; y++)
+                {
+                    float row = 0;
+                    for (int x = horizontal.First; x <= horizontal.Last; x++)
+                        row += src[(y * srcW + x) * channels + c] * horizontal.Weight(x);
+                    sum += row * vertical.Weight(y);
+                }
+                dst[to + c] = sum;
+            }
+        }
+    }
+
+    private static AreaCoverage[] AreaShrinkAxis(int source, int target)
+    {
+        double scale = 1 / ((double)target / source);
+        AreaCoverage[] result = new AreaCoverage[target];
+        for (int index = 0; index < target; index++)
+        {
+            double left = index * scale, right = left + scale;
+            double width = Math.Min(scale, source - left);
+            int last = Math.Min((int)Math.Floor(right), source - 1);
+            int first = Math.Min((int)Math.Ceiling(left), last);
+            float edge = first - left > 1e-3 ? (float)((first - left) / width) : 0;
+            float weight = (float)(1 / width);
+            float tail = right - last > 1e-3 ? (float)(Math.Min(Math.Min(right - last, 1), width) / width) : 0;
+            result[index] = edge > 0 ? new(first - 1, last, edge, weight, tail)
+                : new(first, last, first == last ? tail : weight, weight, tail);
+        }
+        return result;
+    }
+
+    private readonly record struct AreaCoverage(int First, int Last, float Head, float Interior, float Tail)
+    {
+        internal float Weight(int index) => index == First ? Head : index == Last ? Tail : Interior;
+    }
+
+    private static (int Lo, int Hi, float Fraction)[] AreaLinearAxis(int source, int target)
+    {
+        double inverse = (double)target / source;
+        double scale = 1 / inverse;
+        (int Lo, int Hi, float Fraction)[] result = new (int, int, float)[target];
+        for (int index = 0; index < target; index++)
+        {
+            int lo = Math.Min((int)Math.Floor(index * scale), source - 1);
+            float fraction = (float)(index + 1 - (lo + 1) * inverse);
+            fraction = fraction <= 0 ? 0 : fraction - MathF.Floor(fraction);
+            result[index] = (lo, Math.Min(lo + 1, source - 1), fraction);
+        }
+        return result;
+    }
+
     /// <summary>Separable triangle (bilinear) resize of interleaved 8-bit pixels with PIL <c>BILINEAR</c> semantics,
     /// which is what torchvision <c>Resize</c> applies to PIL images: antialiased (kernel stretched by the downscale
     /// factor) when <paramref name="antialias"/> is set, half-pixel centers, border taps clipped and renormalized.

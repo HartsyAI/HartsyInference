@@ -1,14 +1,20 @@
+using HartsyInference.Core.Backends;
 using HartsyInference.Core.Backends.Cpu;
+using HartsyInference.Core.Memory.Host;
 using HartsyInference.Core.Moe;
 using HartsyInference.Core.Tensors;
 using HartsyInference.LLM.Models.Mistral5;
+using HartsyInference.LLM.Transformer.Quant;
+using HartsyInference.ModelAssets.BlockScale;
 using HartsyInference.ModelAssets.SafeTensors;
+using HartsyInference.Tests.Shared;
 using Xunit;
 
 namespace HartsyInference.LLM.Tests.Mistral5;
 
 public sealed class Mistral5ConfigTests
 {
+    private const int PackedExpertBytes = 2 * (64 * 32 / 2 + 64 * 32 / 32);
     private const string Params = """
         {
           "dim": 32, "hidden_dim": 64, "vocab_size": 256,
@@ -83,8 +89,11 @@ public sealed class Mistral5ConfigTests
         Assert.Equal(config.RouterScale * secondRaw / (firstRaw + secondRaw), weights.AsReadOnlySpan<float>()[1], 6);
     }
 
-    [Fact]
-    public void MappedProjectionPreservesPartialWindowAndReducesBudget()
+    [Theory]
+    [InlineData("M-*-M", 0)]
+    [InlineData("M-*EM", PackedExpertBytes)]
+    [InlineData("ME*EM", PackedExpertBytes)]
+    public void MappedProjectionPreservesPartialWindowAndReducesBudget(string pattern, int expertBytes)
     {
         const int width = 32;
         const int rows = 517;
@@ -94,7 +103,8 @@ public sealed class Mistral5ConfigTests
         {
             string checkpointPath = Path.Combine(folder.FullName, "model.safetensors");
             File.WriteAllText(Path.Combine(folder.FullName, "params.json"),
-                Params.Replace("BIAS", "logit", StringComparison.Ordinal).Replace("DECAY", "-20", StringComparison.Ordinal));
+                Params.Replace("BIAS", "logit", StringComparison.Ordinal).Replace("DECAY", "-20", StringComparison.Ordinal)
+                    .Replace("M-*EM", pattern, StringComparison.Ordinal));
             using Tensor original = new(new TensorShape(rows, width), DType.F32);
             Span<float> values = original.AsSpan<float>();
             for (int i = 0; i < values.Length; i++)
@@ -108,7 +118,7 @@ public sealed class Mistral5ConfigTests
             checkpoint.MapDenseProjections = true;
             using Mistral5Projection mapped = Mistral5Projection.Load(checkpoint, prefix, rows, width);
             long mappedBytes = checkpoint.EstimateHostBytes(32, 2);
-            Assert.Equal((rows * width - Mistral5Checkpoint.ProjectionWindowRows * (width + 2)) * sizeof(float),
+            Assert.Equal((rows * width - Mistral5Checkpoint.ProjectionWindowRows * (width + 2)) * sizeof(float) - expertBytes,
                 residentBytes - mappedBytes);
 
             using CpuBackend backend = new();
@@ -125,6 +135,156 @@ public sealed class Mistral5ConfigTests
         finally
         {
             folder.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ExpertWindowReusesBothPackedProjectionsAndScalesAcrossRoutes()
+    {
+        DirectoryInfo folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            string path = Path.Combine(folder.FullName, "model.safetensors");
+            File.WriteAllText(Path.Combine(folder.FullName, "params.json"),
+                Params.Replace("BIAS", "score", StringComparison.Ordinal).Replace("DECAY", "null", StringComparison.Ordinal));
+            WriteExperts(path);
+            using Mistral5Checkpoint checkpoint = Mistral5Checkpoint.Open(path);
+            Assert.Equal(PackedExpertBytes, Mistral5ExpertWindow.RequiredBytes(checkpoint.Config));
+            using Mistral5ExpertWindow window = new(checkpoint.Config);
+            using CpuBackend backend = new();
+            using Tensor input = new(new TensorShape(1, 32), DType.F32);
+            using Tensor hidden = new(new TensorShape(1, 64), DType.F32);
+            using Tensor expected = new(input.Shape, DType.F32);
+            using Tensor actual = new(input.Shape, DType.F32);
+            input.AsSpan<float>().Fill(0.25f);
+            PackedMxfp4Expert? previous = null;
+            for (int id = 0; id < 2; id++)
+            {
+                PackedMxfp4Expert source = checkpoint.GetExpert(1, id);
+                using Tensor up = source.Up.Packed, upScale = source.Up.Recipe.Scale!;
+                using Tensor down = source.Down.Packed, downScale = source.Down.Recipe.Scale!;
+                PackedMxfp4Expert staged = window.Read(source);
+                AssertCopy(up, staged.Up.Packed, previous?.Up.Packed);
+                AssertCopy(upScale, staged.Up.Recipe.Scale!, previous?.Up.Recipe.Scale);
+                AssertCopy(down, staged.Down.Packed, previous?.Down.Packed);
+                AssertCopy(downScale, staged.Down.Recipe.Scale!, previous?.Down.Recipe.Scale);
+                Mistral5Expert.Forward(backend, expected, input, hidden, source, checkpoint.Config.FeedForwardClamp);
+                Mistral5Expert.Forward(backend, actual, input, hidden, staged, checkpoint.Config.FeedForwardClamp);
+                Assert.Equal(expected.AsReadOnlySpan<float>().ToArray(), actual.AsReadOnlySpan<float>().ToArray());
+                previous = staged;
+            }
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+
+        static void AssertCopy(Tensor source, Tensor copy, Tensor? previous)
+        {
+            Assert.True(MappedTensorReads.IsMappedView(source));
+            Assert.False(MappedTensorReads.IsMappedView(copy));
+            if (previous is not null)
+                Assert.Same(previous, copy);
+            Assert.Equal(source.Shape, copy.Shape);
+            Assert.Equal(source.AsReadOnlySpan<byte>().ToArray(), copy.AsReadOnlySpan<byte>().ToArray());
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ResidentFp8ProjectionReusesBudgetedF32WeightAndMatchesBlockWidening(bool mapDenseProjections)
+    {
+        const string prefix = "layers.0.attention.wq";
+        const string quantization = """
+            "quantization": {"qformat_weight": "fp8_e4m3", "qscheme_weight": "BLOCK", "block_size_in": 32, "block_size_out": 1},
+            """;
+        DirectoryInfo folder = Directory.CreateTempSubdirectory();
+        try
+        {
+            string path = Path.Combine(folder.FullName, "model.safetensors");
+            // Isolate the scaled projection budget from any workspace used by routed experts.
+            File.WriteAllText(Path.Combine(folder.FullName, "params.json"), Params.Replace("BIAS", "score", StringComparison.Ordinal)
+                .Replace("M-*EM", "M-*-M", StringComparison.Ordinal)
+                .Replace("DECAY", "null", StringComparison.Ordinal).Insert(1, quantization));
+            using Tensor original = new(new TensorShape(4, 64), DType.F32);
+            Span<float> values = original.AsSpan<float>();
+            for (int i = 0; i < values.Length; i++)
+                values[i] = (i % 43 - 21) / 32f;
+            using Tensor weight = original.CastTo(DType.BF16);
+            using Tensor scale = new(new TensorShape(4, 2), DType.F32);
+            for (int i = 0; i < 8; i++)
+                scale.AsSpan<float>()[i] = i % 2 == 0 ? 0.125f : 0.0625f;
+            SafeTensorsMerger.Write(path, [new(prefix + ".weight", weight), new(prefix + ".qscale_weight", scale)]);
+
+            using Mistral5Checkpoint checkpoint = Mistral5Checkpoint.Open(path);
+            checkpoint.MapDenseProjections = mapDenseProjections;
+            long stateBytes = checkpoint.EstimateSequenceBytes(32) + checkpoint.EstimateScratchBytes(32, 2);
+            long residentBytes = (weight.Shape.ElementCount + scale.Shape.ElementCount) * sizeof(float);
+            Assert.Equal(residentBytes, checkpoint.EstimateHostBytes(32, 2) - stateBytes);
+            using Mistral5Projection projection = Mistral5Projection.Load(checkpoint, prefix, 4, 64);
+            using Tensor packed = new(weight.Shape, DType.F8E4M3);
+            using Tensor exponents = new(scale.Shape, DType.U8);
+            Fp8BlockE8M0Codec.QuantizeBf16Rows(packed, exponents, weight, scale);
+            using CpuBackend backend = new();
+            List<Tensor> observed = [];
+            IBackend traced = ForwardingBackend.Create(backend, (_, _, matrix, _) =>
+            {
+                observed.Add(matrix);
+                return false;
+            });
+            using Tensor input = new(new TensorShape(2, 64), DType.F32);
+            using Tensor reference = new(new TensorShape(2, 4), DType.F32);
+            using Tensor actual = new(reference.Shape, DType.F32);
+            for (int trial = 0; trial < 2; trial++)
+            {
+                Span<float> inputs = input.AsSpan<float>();
+                for (int i = 0; i < inputs.Length; i++)
+                    inputs[i] = (i % 17 - 8 + trial) / 16f;
+                backend.Fp8BlockLinear(reference, input, packed, scale, null, blockRows: 1, blockCols: 32);
+                projection.Forward(traced, actual, input);
+                Assert.Equal(reference.AsReadOnlySpan<float>().ToArray(), actual.AsReadOnlySpan<float>().ToArray());
+                Assert.Equal(trial + 1, observed.Count);
+                Assert.Same(observed[0], observed[trial]);
+                Assert.Equal(DType.F32, observed[trial].DType);
+                Assert.True(observed[trial].OwnsMemory);
+            }
+        }
+        finally
+        {
+            folder.Delete(recursive: true);
+        }
+    }
+
+    private static void WriteExperts(string path)
+    {
+        List<KeyValuePair<string, Tensor>> tensors = [];
+        try
+        {
+            for (int id = 0; id < 2; id++)
+            {
+                Add($"layers.2.experts.{id}.w1", 64, 32, 2 * id);
+                Add($"layers.2.experts.{id}.w2", 32, 64, 2 * id + 1);
+            }
+            SafeTensorsMerger.Write(path, tensors);
+        }
+        finally
+        {
+            foreach (KeyValuePair<string, Tensor> entry in tensors)
+                entry.Value.Dispose();
+        }
+
+        void Add(string prefix, int rows, int columns, int seed)
+        {
+            Tensor packed = new(new TensorShape(rows, columns / 2), DType.U8);
+            tensors.Add(new(prefix + ".weight", packed));
+            Tensor scale = new(new TensorShape(rows, columns / 32), DType.U8);
+            tensors.Add(new(prefix + ".weight_scale", scale));
+            Span<byte> weights = packed.AsSpan<byte>(), scales = scale.AsSpan<byte>();
+            for (int i = 0; i < weights.Length; i++)
+                weights[i] = (byte)((1 + (i + seed) % 7) | ((1 + (2 * i + seed) % 7) << 4));
+            for (int i = 0; i < scales.Length; i++)
+                scales[i] = (byte)(119 + (i + seed) % 6);
         }
     }
 

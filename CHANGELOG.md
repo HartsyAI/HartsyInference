@@ -3,9 +3,13 @@
 All notable changes to HartsyInference are recorded here. Versions follow `2.0.0-alpha.N`. The single source of truth is
 `<VersionPrefix>`/`<VersionSuffix>` in `Directory.Build.props`. Dates are UTC.
 
-## alpha.580
+## alpha.581
 
 - Run Inkling 2 Mini GGUF and safetensors checkpoints with text and image inputs, reasoning effort, tools and configurable loop counts.
+
+## alpha.580
+
+- Add local CPU image input and reasoning effort controls for Mistral 5 Nano.
 
 ## alpha.579
 

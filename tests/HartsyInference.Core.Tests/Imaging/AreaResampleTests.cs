@@ -6,6 +6,20 @@ namespace HartsyInference.Core.Tests.Imaging;
 /// <summary>Pixel-area averaging (<c>Resample.AreaHwc8</c>), the shrink mode of OpenCV's resize.</summary>
 public sealed class AreaResampleTests
 {
+    [Theory]
+    [InlineData(2, 1, new float[] { 45.666668f, 175.000015f })]
+    [InlineData(2, 3, new float[] { 17f, 145.000015f, 45.666664f, 175f, 74.333328f, 205f })]
+    [InlineData(5, 3, new float[] { 11f, 17f, 29f, 145.000015f, 203f, 27f, 45.666664f, 83f, 175f, 221f,
+        43f, 74.333328f, 137f, 205f, 239f })]
+    public void F32AreaMatchesOpenCvForDecimationEnlargementAndMixedAxes(int width, int height, float[] expected)
+    {
+        byte[] source = [11, 29, 203, 43, 137, 239];
+        float[] pixels = new float[width * height];
+        Resample.AreaHwc8OpenCv(source, 3, 2, 1, pixels, width, height);
+        for (int i = 0; i < pixels.Length; i++)
+            Assert.InRange(pixels[i], expected[i] - 3e-5f, expected[i] + 3e-5f);
+    }
+
     [Fact]
     public void AWholeNumberShrink_IsTheMeanOfEachBlock()
     {

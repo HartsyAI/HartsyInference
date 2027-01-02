@@ -122,6 +122,129 @@ If the baseline no longer exhibits the stated defect, the corresponding repair
 policy will fail. Repeat the investigation against current main. Do not substitute
 an unchanged workload or relabel an earlier capture.
 
+## Native Mistral 5 Nano image handoff
+
+Use `mistral5-vision` with required output `vision.json` for the initial CPU image
+implementation. The comparison requires two alternating pairs. Each run starts a
+fresh Engine, generates a scored text control and then submits an image to the
+same Engine without an intervening unload. The control must stay resident.
+The operator must inspect the actual results and the placement trace. The
+synthetic fixtures in `runner.test.mjs` exercise the checker only.
+
+Use the consolidated Nano checkpoint whose full-file SHA-256 is
+`c8683430934445e41983ceca13ed79dc3cf7a6609dee539b9b6fb51bdaf517ea`.
+Retain the native tokenizer and parameter file hashes in the affected-path proof.
+Write `input.rgb` as 56 × 28 interleaved RGB24, row-major, the first 28 columns pure red and
+the other 28 pure blue. Its SHA-256 is the manifest's `inputsSha256`. The checker
+constructs all 4,704 expected bytes independently. Include `input.rgb`,
+`events.json`, `vision.json` and `settings.json` in the hashed run files.
+Use the same empty settings file as the runner, the two UTF-8 bytes `{}` with
+no trailing newline. Set `settingsSha256` to its digest in the configuration
+and manifest. Use exactly the following generation options on all four runs.
+
+```json
+{
+  "policy": "mistral5-vision",
+  "promptIds": [1, 2599, 9056, 1398, 10188, 1460],
+  "prompt": "Left and right colors?",
+  "width": 56, "height": 28, "threads": 2,
+  "temperature": 0, "greedy": true, "seed": 1, "effort": 50,
+  "maxTokens": 96, "textMaxTokens": 2, "ramGiB": 20, "reserveGiB": 2
+}
+```
+
+1. For the text turn use the raw IDs with a two-token limit and request scores.
+   Save `text` in `vision.json` with the result's `Text`, string `Stop`, `PromptTokens`,
+   `CachedPromptTokens`, `CompletionTokens` and full `TokenScores`. Require ` Paris.`
+   including the leading space, IDs 13125 and 1046, and the length stop.
+   Both greedy IDs, both top IDs and all log probabilities must match across runs.
+2. For the image turn use the chat prompt, effort 50 and the 96-token limit.
+   Image requests do not expose scores. The independent answer is determined
+   by the two halves of the input. Save `image` alongside `text`. On main its only
+   fields are `error` equal to `NotSupportedException` and `message` equal to
+   `Mistral 5 preview accepts text turns without images or tools.` On the candidate,
+   record the exact five fields `Text`, `Stop`, `PromptTokens`, `CachedPromptTokens`
+   and `CompletionTokens` from the successful result. Require `Left: red. Right: blue.`,
+   natural `Stop`, 23 uncached prompt tokens and the reference count of 76 completion
+   tokens. The count comes from the earlier trained Nano run of this fixture.
+   Exclude private reasoning. Leave retention and `AlwaysFreeMemory` unset. Allow at
+   least 45 minutes for the image turn on a two-worker CPU.
+3. Under the idle slot lock, observe the loaded decoder before and after the image
+   request. Compare host model object identity, since the slot itself is reused.
+   Record the 40-character build SHA as `revision` and the measured `sameEngine`,
+   `initial`, `after`, `sameDecoder` and `unloaded` in `events.json`. Both arms must
+   start with `widened`. Main retains that decoder after refusing the image.
+   The candidate replaces it with a `mapped` decoder. Check cleanup after the
+   final explicit unload. Record RAM, OS commit, peak process memory and separate
+   turn timings in the trace. A policy cap alone cannot demonstrate that the old
+   decoder had to be released before replacement. Verify that branch separately.
+
+The receipt compares the common text control and validates each arm's distinct
+image outcome. It does not authorize image edits, other models, GPU paths or
+general unscored text comparisons.
+
+## Native Mistral 5 Nano greedy MTP
+
+Use `mistral5-mtp` with required output `mtp.json` only for the CPU target and
+draft decoders. This checks one widened target with five freely generated
+tokens. It covers neither public service routing nor mapped weights, arbitrary
+unscored text, image inputs or a speed claim.
+
+Run the same reviewed harness source and relative command in four fresh
+processes A1, B1, A2, B2. Pin both revisions, the checkpoint, parameters,
+tokenizer, prompt, empty settings, generation recipe and independent reference
+before running. Verify the full loaded Core and LLM assembly revisions, use the
+LLM DLL digest for `binarySha256` and keep both binary inventories. Require the
+specific path for each revision. Fail on a missing draft, fallback, teacher
+forcing, stop before five tokens or any replay of precomputed predictions.
+
+Use compact UTF-8 JSON in the field order shown, without a BOM, indentation
+or trailing newline. Write `[1,21424]` to `prompt.json` and `{}` to `settings.json`.
+Hash those exact bytes for `inputsSha256` and `settingsSha256`. The model SHA-256
+is `c8683430934445e41983ceca13ed79dc3cf7a6609dee539b9b6fb51bdaf517ea`.
+Write `config.json` in the order `backend`, `device`, `settingsSha256`,
+`modelSha256`, `inputsSha256`, `generation`. Use `cpu`, the actual device
+description and the fixed generation object below. Greedy argmax uses no RNG.
+
+```json
+{"policy":"mistral5-mtp","threads":2,"greedy":true,"temperature":0,"seed":null,"maxTokens":5,"capacity":6,"maxChunk":4,"projection":"widened","ramBytes":21474836480,"draftReserveBytes":3221225472,"snapshotBudgetBytes":126615552,"paramsSha256":"71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297","tokenizerSha256":"27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"}
+```
+
+Both arms prefill the two raw IDs and pick the first pending token from
+the target. The baseline appends one pending token at a time. The candidate
+primes the shifted draft with 21424 and the preceding target hidden row,
+then uses `GreedyRound` until the four remaining tokens are emitted. Read
+both cache lengths after each commit. The final prediction stays pending.
+
+1. Serialize the actual output IDs and their native tokenizer decoding to
+   `mtp.json`. The expected bytes are
+   `{"tokenIds":[1266,48075,1376,9757,2615],"text":"\n\nReady to continue your"}`.
+2. Record the observed `events.json` fields in the order below. Replace each
+   revision placeholder with the actual full assembly SHA. The target budget
+   after reserves is 18,126,995,456 bytes. Check the measured host working set
+   separately from the decoder estimate.
+3. Write a distinct `trace.log` JSON record per process with `revision`,
+   `recordedUtc`, `runnerSha256`, `binarySha256`, `commandSha256`, `configSha256`,
+   `eventsSha256`, `outputSha256`, `timing` in that order. Use the manifest values
+   and raw file digests of `command.json`, `config.json`, `events.json` and
+   `mtp.json`. Record nonoverlapping durations in integer microseconds as
+   `hashUs`, `loadUs`, `prefillUs`, `primeUs`, `roundUs`. Include the first pick
+   with prefill. Use zero prime time on the baseline. All other times must
+   be positive. Record one array entry per round in `roundUs`. The sum must
+   fit the process wall time allowing one millisecond for rounding.
+4. Retain independent process logs, raw per-round observations, measured
+   peaks, the reference, candidate-only eager-first and draft-first checks
+   and rollback tests with the affected-path proof. Verify the actual execution
+   path and output manually. A digest alone cannot establish model execution.
+
+```json
+{"revision":"BASE_SHA","mode":"eager","targetNeedBytes":17117295240,"prefilled":2,"draftPrimed":null,"firstToken":1266,"emittedPerRound":[1,1,1,1],"targetLengths":[3,4,5,6],"draftLengths":null}
+```
+
+```json
+{"revision":"HEAD_SHA","mode":"mtp","targetNeedBytes":17117295240,"prefilled":2,"draftPrimed":1,"firstToken":1266,"emittedPerRound":[1,2,1],"targetLengths":[3,5,6],"draftLengths":[2,4,5]}
+```
+
 ## Mapped Qwen4
 
 Run one cold and one follow-up request in each process on the same physical CUDA

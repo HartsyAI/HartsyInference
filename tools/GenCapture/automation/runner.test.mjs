@@ -13,16 +13,18 @@ const pr = {state: 'open', base: {ref: 'main', sha: baseline}, head: {sha: candi
 const modelSha256 = hash('model'), inputsSha256 = hash('input');
 const generation = {width: 1, height: 1, replacementSha256: hash('new model'), samples: 16000, rateHz: 16000};
 
-function capture(t, policy, required, outputs, alter = () => {}, options = generation,
-  assets = {settingsSha256: null, modelSha256, inputsSha256}) {
+function capture(t, policy, required, outputs, alter = () => {}, options = generation, defaults = {}) {
   const root = mkdtempSync(path.join(tmpdir(), 'runner-replay-'));
   t.after(() => rmSync(root, {recursive: true}));
-  const config = {backend: 'cuda:0', device: 'GPU', ...assets, generation: options};
+  const {backend = 'cuda:0', backendKind = 'cuda', device = 'GPU', peakVramBytes = 100,
+    modelSha256: model = modelSha256, inputsSha256: inputs = inputsSha256} = defaults;
+  const config = {backend, device, settingsSha256: defaults.settingsSha256 ?? null,
+    modelSha256: model, inputsSha256: inputs, generation: options};
   function write(n, commit) {
     const dir = path.join(root, String(n));
     mkdirSync(dir);
-    const run = {policy, commit, ...config, backendKind: 'cuda', recordedUtc: new Date(1750000000000 + n * 1000).toISOString(),
-      peakRamBytes: 200, peakVramBytes: 100, wallMs: 300, binarySha256: hash(commit), runnerSha256: hash('source'), fileHashes: {}};
+    const run = {policy, commit, ...config, backendKind, recordedUtc: new Date(1750000000000 + n * 1000).toISOString(),
+      peakRamBytes: 200, peakVramBytes, wallMs: 300, binarySha256: hash(commit), runnerSha256: hash('source'), fileHashes: {}};
     const files = {'config.json': config, 'command.json': ['dotnet', 'Runner.dll'], 'trace.log': 'trace ' + n,
       ...outputs(commit === candidate)};
     if (n === 4) alter(files, run);
@@ -35,8 +37,9 @@ function capture(t, policy, required, outputs, alter = () => {}, options = gener
     return dir;
   }
   const pair = n => compareRunner(write(n, baseline), write(n + 1, candidate), policy, required);
-  const coverage = {policy, exercise: 'Generate and compare', limits: 'One GPU', paths: ['path.cs'], proofSha256: hash('evidence')};
-  const receipt = {version: 2, coverage, evidence: 'run', baseline, candidate, required, modelSha256: config.modelSha256, inputsSha256: config.inputsSha256,
+  const coverage = {policy, exercise: 'Generate and compare', limits: backendKind === 'cpu' ? 'CPU only' : 'One GPU',
+    paths: ['path.cs'], proofSha256: hash('evidence')};
+  const receipt = {version: 2, coverage, evidence: 'run', baseline, candidate, required, modelSha256: model, inputsSha256: inputs,
     pairs: [pair(1), pair(3)]};
   validateReceipt(receipt, pr);
   return receipt;
@@ -163,6 +166,219 @@ test('text cancellation includes real decoded replies, every score, lease state 
   assert.throws(() => run(files => {
     Object.assign(files['reply.json'].scored.TokenScores[0], {LogProb: -0.1, TopLogProb: -0.1});
   }), /differs/);
+});
+
+const nanoVisionGeneration = {policy: 'mistral5-vision', promptIds: [1, 2599, 9056, 1398, 10188, 1460],
+  prompt: 'Left and right colors?', width: 56, height: 28, threads: 2, temperature: 0, greedy: true,
+  seed: 1, effort: 50, maxTokens: 96, textMaxTokens: 2, ramGiB: 20, reserveGiB: 2};
+const nanoVisionModel = 'c8683430934445e41983ceca13ed79dc3cf7a6609dee539b9b6fb51bdaf517ea';
+const nanoVisionRefusal = 'Mistral 5 preview accepts text turns without images or tools.';
+const nanoVisionReply = 'Left: red. Right: blue.';
+const nanoVisionInput = Buffer.alloc(56 * 28 * 3);
+for (let pixelIndex = 0; pixelIndex < 56 * 28; pixelIndex++) {
+  nanoVisionInput[pixelIndex * 3 + (pixelIndex % 56 < 28 ? 0 : 2)] = 255;
+}
+
+// In-memory policy fixtures only. Generation evidence is captured by the separate runner.
+function nanoVision(t, alter, outputs = nanoVisionOutputs, input = nanoVisionInput, options = nanoVisionGeneration) {
+  return capture(t, 'mistral5-vision', 'vision.json', changed => ({
+    'input.rgb': Buffer.from(input), 'settings.json': {}, ...outputs(changed),
+  }), alter, options, {
+    backend: 'cpu', backendKind: 'cpu', device: 'CPU', peakVramBytes: null,
+    modelSha256: nanoVisionModel, inputsSha256: hash(input), settingsSha256: hash('{}'),
+  });
+}
+
+function nanoVisionOutputs(changed) {
+  return {
+    'events.json': {revision: changed ? candidate : baseline, sameEngine: true, initial: 'widened',
+      after: changed ? 'mapped' : 'widened', sameDecoder: !changed, unloaded: true},
+    'vision.json': {
+      text: {Text: ' Paris.', PromptTokens: 6, CompletionTokens: 2, CachedPromptTokens: 0, Stop: 'Length',
+        TokenScores: [
+          {TokenId: 13125, TopTokenId: 13125, LogProb: -0.2959185, TopLogProb: -0.2959185},
+          {TokenId: 1046, TopTokenId: 1046, LogProb: -0.8751571, TopLogProb: -0.8751571},
+        ]},
+      image: changed
+        ? {Text: nanoVisionReply, Stop: 'Stop', PromptTokens: 23, CompletionTokens: 76, CachedPromptTokens: 0}
+        : {error: 'NotSupportedException', message: nanoVisionRefusal},
+    },
+  };
+}
+
+test('Mistral 5 rejects memory overrides even when all four runs agree', t => {
+  for (const extra of [{alwaysFreeMemory: false}, {retention: 'keep'}]) {
+    const options = {...nanoVisionGeneration, ...extra};
+    assert.throws(() => nanoVision(t, undefined, undefined, undefined, options), /Nano text and image generation settings/);
+  }
+});
+
+test('Mistral 5 binds the empty settings file to the capture and receipt', t => {
+  assert.throws(() => nanoVision(t, files => { delete files['settings.json']; }), /settings\.json/);
+  assert.throws(() => nanoVision(t, undefined, changed => ({
+    ...nanoVisionOutputs(changed), 'settings.json': {alwaysFreeMemory: false},
+  })), /Nano settings/);
+  const receipt = nanoVision(t);
+  for (const pair of receipt.pairs) {
+    pair.baseline.settingsSha256 = pair.candidate.settingsSha256 = hash('{"retention":"keep"}');
+  }
+  assert.throws(() => validateReceipt(receipt, pr), /Nano settings/);
+});
+
+test('Mistral 5 compares scored text, the exact main refusal and the mapped image reply', t => {
+  const receipt = nanoVision(t);
+  assert.equal(receipt.modelSha256, nanoVisionModel);
+  assert.equal(receipt.inputsSha256, '23ee39c991ad62a2ee3817e192bc649201119eac1912dc8ae5339373d82a3815');
+  for (const pair of receipt.pairs) {
+    assert.deepEqual(pair.baseline.direct.events, nanoVisionOutputs(false)['events.json']);
+    assert.deepEqual(pair.candidate.direct.events, nanoVisionOutputs(true)['events.json']);
+    assert.equal(pair.baseline.direct.imageSha256, hash(nanoVisionRefusal));
+    assert.equal(pair.candidate.direct.imageSha256, hash(nanoVisionReply));
+    assert.equal(pair.baseline.direct.imageTokens, 0);
+    assert.equal(pair.candidate.direct.imageTokens, 76);
+  }
+});
+
+test('Mistral 5 rejects incorrect source pixels, scored text, refusal, reply and cache transitions', t => {
+  const wrongInput = Buffer.from(nanoVisionInput);
+  wrongInput[0] = 254;
+  assert.throws(() => nanoVision(t, undefined, undefined, wrongInput));
+  assert.throws(() => nanoVision(t, files => { files['vision.json'].text.TokenScores[0].TopTokenId++; }));
+  assert.throws(() => nanoVision(t, files => { files['vision.json'].text.TokenScores[1].LogProb -= 0.1; }));
+  assert.throws(() => nanoVision(t, files => { files['vision.json'].text.TokenIds = [5, 6]; }));
+  assert.throws(() => nanoVision(t, files => { files['vision.json'].text.error = 'failed'; }));
+  for (const change of [{Text: 'Left: blue. Right: red.'}, {Stop: 'Length'}, {CompletionTokens: 0},
+    {CompletionTokens: 96}, {CachedPromptTokens: 1}, {PromptTokens: 22}]) {
+    assert.throws(() => nanoVision(t, files => Object.assign(files['vision.json'].image, change)));
+  }
+  for (const change of [{initial: 'mapped'}, {after: 'widened'}, {sameEngine: false}, {sameDecoder: true}, {unloaded: false}]) {
+    assert.throws(() => nanoVision(t, files => Object.assign(files['events.json'], change)));
+  }
+  assert.throws(() => nanoVision(t, undefined, changed => {
+    const files = nanoVisionOutputs(changed);
+    if (!changed) files['vision.json'].image.message += ' ';
+    return files;
+  }));
+});
+
+test('Mistral 5 requires repeatable image token counts and validates receipt claims', t => {
+  assert.throws(() => nanoVision(t, files => { files['vision.json'].image.CompletionTokens = 77; }));
+  assert.throws(() => nanoVision(t, undefined, changed => {
+    const files = nanoVisionOutputs(changed);
+    if (changed) files['vision.json'].image.CompletionTokens = 1;
+    return files;
+  }));
+  const receipt = nanoVision(t);
+  const sameWrongCount = structuredClone(receipt);
+  for (const pair of sameWrongCount.pairs) pair.candidate.direct.imageTokens = 77;
+  assert.throws(() => validateReceipt(sameWrongCount, pr));
+  for (const change of [{imageTokens: 77}, {imageTokens: 0}, {imageTokens: 96}, {imageSha256: hash('different answer')}]) {
+    const bad = structuredClone(receipt);
+    Object.assign(bad.pairs[1].candidate.direct, change);
+    assert.throws(() => validateReceipt(bad, pr));
+  }
+  const bad = structuredClone(receipt);
+  bad.pairs[1].baseline.direct.imageSha256 = hash(nanoVisionReply);
+  assert.throws(() => validateReceipt(bad, pr));
+});
+
+// These independent synthetic records exercise the wire format only. No model runs in CI.
+const mtpSettings = {policy: 'mistral5-mtp', threads: 2, greedy: true, temperature: 0, seed: null, maxTokens: 5,
+  capacity: 6, maxChunk: 4, projection: 'widened', ramBytes: 21474836480, draftReserveBytes: 3221225472,
+  snapshotBudgetBytes: 126615552,
+  paramsSha256: '71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297',
+  tokenizerSha256: '27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c'};
+
+function nanoMtp(t, alter, changeAll = () => {}, options = mtpSettings) {
+  const config = {backend: 'cpu', device: 'CPU', settingsSha256: hash('{}'), modelSha256: nanoVisionModel,
+    inputsSha256: hash('[1,21424]'), generation: options};
+  const digest = value => hash(JSON.stringify(value));
+  let n = 0;
+  return capture(t, 'mistral5-mtp', 'mtp.json', changed => {
+    const revision = changed ? candidate : baseline;
+    const output = {tokenIds: [1266, 48075, 1376, 9757, 2615], text: '\n\nReady to continue your'};
+    const events = {revision, mode: changed ? 'mtp' : 'eager', targetNeedBytes: 17117295240,
+      prefilled: 2, draftPrimed: changed ? 1 : null, firstToken: 1266,
+      emittedPerRound: changed ? [1, 2, 1] : [1, 1, 1, 1],
+      targetLengths: changed ? [3, 5, 6] : [3, 4, 5, 6], draftLengths: changed ? [2, 4, 5] : null};
+    const timing = {hashUs: 10500, loadUs: 8000, prefillUs: 5000, primeUs: changed ? 950 : 0,
+      roundUs: changed ? [3100, 4000, 3000] : [3000, 3100, 3000, 2900]};
+    const files = {'prompt.json': [1, 21424], 'settings.json': {}, 'events.json': events, 'mtp.json': output};
+    changeAll(files, timing, changed);
+    files['trace.log'] = {revision, recordedUtc: new Date(1750000000000 + ++n * 1000).toISOString(),
+      runnerSha256: hash('source'), binarySha256: hash(revision), commandSha256: digest(['dotnet', 'Runner.dll']),
+      configSha256: digest(config), eventsSha256: digest(events), outputSha256: digest(output), timing};
+    return files;
+  }, alter, options, {...config, backendKind: 'cpu', peakVramBytes: null});
+}
+
+test('Nano MTP checks independent greedy IDs, decoded bytes and the shifted committed cursors', t => {
+  const receipt = nanoMtp(t);
+  for (const {baseline: a, candidate: b} of receipt.pairs) {
+    assert.equal(a.direct.count, 5);
+    assert.equal(a.outputSha256, hash('[1266,48075,1376,9757,2615]'));
+    assert.equal(b.generatedSha256, hash('\n\nReady to continue your'));
+    assert.deepEqual(a.direct.events.targetLengths, [3, 4, 5, 6]);
+    assert.deepEqual(b.direct.events.draftLengths, [2, 4, 5]);
+    assert.notEqual(a.direct.eventsSha256, b.direct.eventsSha256);
+    assert.notEqual(a.direct.traceSha256, b.direct.traceSha256);
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(receipt)) <= 48000);
+});
+
+test('Nano MTP rejects matching bad inputs, extra settings and identical wrong generations', t => {
+  for (const change of [{threads: 1}, {projection: 'mapped'}, {draft: true}, {tokenizerSha256: hash('other')},
+    {snapshotBudgetBytes: 0}, {seed: 1}, {capacity: 7}, {maxChunk: 1}])
+    assert.throws(() => nanoMtp(t, undefined, undefined, {...mtpSettings, ...change}), /CPU inputs and configuration/);
+  for (const alter of [
+    f => { f['prompt.json'][1]++; },
+    f => { f['settings.json'].retention = true; },
+    f => { f['mtp.json'].tokenIds[4]++; },
+    f => { f['mtp.json'].tokenIds.pop(); },
+    f => { f['mtp.json'].text = 'Ready to continue your'; },
+    f => { f['mtp.json'].teacherForced = true; },
+  ]) assert.throws(() => nanoMtp(t, undefined, alter), /Nano MTP/);
+});
+
+test('Nano MTP rejects fallback, incorrect advancement and incomplete or implausible traces', t => {
+  for (const change of [{mode: 'eager'}, {revision: baseline}, {prefilled: 1}, {draftPrimed: 2},
+    {targetNeedBytes: 1}, {firstToken: 1267}, {emittedPerRound: [1, 1, 1, 1]}, {targetLengths: [3, 4, 6]},
+    {draftLengths: [2, 4, 6]}, {draftLengths: null}, {bypass: true}])
+    assert.throws(() => nanoMtp(t, undefined, (files, _, b) => {
+      if (b) Object.assign(files['events.json'], change);
+    }), /execution path/);
+  assert.throws(() => nanoMtp(t, undefined, (f, _, b) => { if (!b) f['events.json'].draftPrimed = 0; }), /execution path/);
+  for (const change of [{primeUs: 0}, {hashUs: -1}, {loadUs: 1.5}, {roundUs: [1, 2]}, {roundUs: [1, 2, 0]},
+    {prefillUs: 300000}, {roundUs: [Number.MAX_SAFE_INTEGER, 1, 1]}])
+    assert.throws(() => nanoMtp(t, undefined, (_, timing, b) => { if (b) Object.assign(timing, change); }), /Nano MTP/);
+  assert.throws(() => nanoMtp(t, f => { delete f['events.json']; }), /events\.json/);
+  assert.throws(() => nanoMtp(t, f => { f['trace.log'].eventsSha256 = hash('other'); }), /trace binding/);
+  assert.throws(() => nanoMtp(t, f => { f['command.json'].push('--draft'); }), /trace binding/);
+});
+
+test('Nano MTP review independently binds the fixed result, traces and both execution roles', t => {
+  const good = nanoMtp(t);
+  for (const change of [
+    a => { a.direct.events.mode = 'eager'; },
+    a => { a.direct.events.targetLengths[1]--; },
+    a => { a.direct.events.draftLengths[2]++; },
+    a => { a.direct.eventsSha256 = hash('other'); },
+    a => { a.direct.timing.roundUs[0]++; },
+    a => { a.direct.traceSha256 = hash('other'); },
+    a => { a.direct.rawSha256 = hash('other'); },
+    a => { a.generatedSha256 = hash('different text'); },
+    a => { a.outputSha256 = hash('wrong IDs'); },
+    a => { a.commandSettingsSha256 = hash('other'); },
+    a => { a.settingsSha256 = null; },
+    a => { a.backend = a.backendKind = 'cuda'; a.peakVramBytes = 50; },
+  ]) {
+    const bad = structuredClone(good);
+    for (const pair of bad.pairs) change(pair.candidate);
+    assert.throws(() => validateReceipt(bad, pr), /Nano MTP/);
+  }
+  const reversed = structuredClone(good);
+  reversed.pairs[0].baseline.direct.events = reversed.pairs[0].candidate.direct.events;
+  assert.throws(() => validateReceipt(reversed, pr), /execution path/);
 });
 
 function mapped(t, policy, alter, cacheMb = 0) {
